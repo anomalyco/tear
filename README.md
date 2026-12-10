@@ -7,7 +7,7 @@
 Paste this into your agent:
 
 ```text
-Install @anomaly/tear as a dev dependency, read node_modules/@anomaly/tear/skills/tear/SKILL.md and follow it. Look for bugs in this repo by writing Tear models. Only track state in a model when necessary; focus on writing quick models to find likely bugs.
+Read https://raw.githubusercontent.com/anomalyco/tear/dev/skills/tear/SKILL.md and follow it. Look for bugs in this repo by writing Tear models. Only track state in a model when necessary; focus on writing quick models to find likely bugs.
 ```
 
 **tear** is a toolkit for finding concurrency, state, and protocol bugs in real software—combining deterministic tests that drive real apps (one process, a whole system of apps, or a browser component) with native multi-language property-based testing.
