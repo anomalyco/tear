@@ -298,7 +298,7 @@ describe("stage-release.ts consistency, validation & hardening", () => {
       expect(pkg["os"]).toEqual([spec.os]);
       expect(pkg["cpu"]).toEqual([spec.cpu]);
       expect(pkg["files"]).toEqual(["bin/", "README.md", "LICENSE"]);
-      expect(pkg["license"]).toBe("MIT OR Apache-2.0");
+      expect(pkg["license"]).toBe("MIT");
       expect(pkg["publishConfig"]).toEqual({ access: "public" });
       expect(pkg["preferUnplugged"]).toBe(true);
       if (spec.os === "linux") {
@@ -309,7 +309,9 @@ describe("stage-release.ts consistency, validation & hardening", () => {
       expect(fs.existsSync(staged.binaryDest)).toBe(true);
       expect(path.basename(staged.binaryDest)).toBe(spec.binaryName);
       expect(fs.existsSync(path.join(staged.packageDir, "README.md"))).toBe(true);
-      expect(fs.existsSync(path.join(staged.packageDir, "LICENSE"))).toBe(true);
+      expect(fs.readFileSync(path.join(staged.packageDir, "LICENSE"), "utf8")).toBe(
+        fs.readFileSync(path.join(DEFAULT_REPO_ROOT, "LICENSE"), "utf8"),
+      );
       if (spec.os !== "win32" && process.platform !== "win32") {
         expect(fs.statSync(staged.binaryDest).mode & 0o777).toBe(0o755);
       }

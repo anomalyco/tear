@@ -2,7 +2,7 @@
 name = "tear-mbt-core"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 description = "The engine for tests that drive real apps: seeded choice tapes, concurrent rounds, systems, shrinking and replay"
 
 [dependencies]

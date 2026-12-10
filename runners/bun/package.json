@@ -1,6 +1,7 @@
 {
   "name": "@tear/bun-runner",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Transparent bun test DST runner (Rings 0-3) powered by tear",
   "private": true,
   "type": "module",
