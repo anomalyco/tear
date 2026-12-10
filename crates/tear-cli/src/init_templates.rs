@@ -326,14 +326,34 @@ pub fn scaffold_host_rust(dest: &Path, name: &str, repo_root: Option<&Path>) -> 
     Ok(())
 }
 
+/// A Swift target/module name from a directory basename: identifiers cannot contain `-`, and
+/// one that starts with a digit needs a letter first.
+pub(crate) fn swift_target(name: &str) -> String {
+    let target: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let target = if target.is_empty() {
+        "HostApp".to_owned()
+    } else {
+        target
+    };
+    if target.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("h{target}")
+    } else {
+        target
+    }
+}
+
 pub fn scaffold_host_swift(dest: &Path, name: &str, repo_root: &Path) -> CliResult<()> {
+    let target = swift_target(name);
     let swift_helper_path = repo_root.join("hosts/swift");
     let pkg_swift = format!(
         r#"// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
-    name: {name:?},
+    name: {target:?},
     platforms: [.macOS(.v15)],
     dependencies: [
         // SwiftPM names local packages by their directory basename ("swift"), so keep this
@@ -342,7 +362,7 @@ let package = Package(
     ],
     targets: [
         .executableTarget(
-            name: {name:?},
+            name: {target:?},
             dependencies: [
                 .product(name: "TearHost", package: "swift"),
             ],
@@ -355,12 +375,13 @@ let package = Package(
 )
 "#,
         dep_path = swift_helper_path.to_string_lossy(),
-        src_path = format!("Sources/{name}"),
+        src_path = format!("Sources/{target}"),
     );
     let main_swift = r#"import Foundation
 import TearHost
 
-enum CounterAction: Codable, Sendable {
+/// One counter action on the wire: `{"Add":{"n":N}}`.
+enum CounterAction: Codable, Sendable, Equatable {
     case add(n: Int)
 
     private struct AnyKey: CodingKey {
@@ -384,7 +405,7 @@ enum CounterAction: Codable, Sendable {
         let container = try decoder.container(keyedBy: AnyKey.self)
         let keys = container.allKeys
         guard keys.count == 1, keys[0].stringValue == "Add" else {
-            throw TestFailure.assert("invalid-action", "invalid action")
+            throw TestFailure.assert("invalid-action", "expected {\"Add\":{\"n\":N}}")
         }
         let payload = try container.decode(AddPayload.self, forKey: keys[0])
         self = .add(n: payload.n)
@@ -392,63 +413,106 @@ enum CounterAction: Codable, Sendable {
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: AnyKey.self)
-        let key = AnyKey(stringValue: "Add")!
+        guard let key = AnyKey(stringValue: "Add") else {
+            throw TestFailure.assert("invalid-action", "expected {\"Add\":{\"n\":N}}")
+        }
         try container.encode(AddPayload(n: n), forKey: key)
     }
 
-    private var n: Int {
+    var n: Int {
         switch self {
         case .add(let n): n
         }
     }
 }
 
-struct CounterReply: Encodable, Sendable {
+/// The app's reply and snapshot: `{"total":N}`.
+struct CounterSnapshot: Codable, Sendable, Equatable {
     let total: Int64
-
-    private enum CodingKeys: String, CodingKey {
-        case total = "Total"
-    }
 }
 
 /// The app for one trial: a running total.
-final class Counter: @unchecked Sendable {
-    let lock = NSLock()
-    var total: Int64 = 0
+///
+/// The planted bug `--plant-bug` turns on makes the total skip a count once it reaches three;
+/// `--fixed` serves the same app without it.
+final class Counter: TearHostApp, @unchecked Sendable {
+    typealias Action = CounterAction
+    typealias Reply = CounterSnapshot
+    typealias Snap = CounterSnapshot
+
+    private let lock = NSLock()
+    private let bug: String?
+    private var total: Int64 = 0
+
+    convenience init(ctx: HostCtx) throws {
+        self.init(bug: ctx.bug)
+    }
+
+    init(bug: String?) {
+        self.bug = bug
+    }
+
+    func act(_ action: CounterAction, ctx: HostCtx) throws -> CounterSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        total += Int64(action.n)
+        if bug == "skip" && total >= 3 {
+            total += 1
+        }
+        if total < 0 {
+            throw TestFailure.assert("total-non-negative", "the total went negative")
+        }
+        return CounterSnapshot(total: total)
+    }
+
+    func observe(ctx: HostCtx) -> CounterSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return CounterSnapshot(total: total)
+    }
+}
+
+/// The test's optional oracle: the total the actions add up to.
+struct CounterState: Sendable, Equatable, Encodable {
+    var promised: Int64 = 0
 }
 
 struct CounterTest: TearTest {
-    typealias App = Counter
+    typealias State = CounterState
     typealias Action = CounterAction
-    typealias Reply = CounterReply
-    typealias State = Void
 
     func info() -> TestInfo {
-        TestInfo(id: "counter", description: "a counter, served by this host process", maxSteps: 12)
+        TestInfo(
+            id: "counter",
+            description: "a counter whose planted bug skips a count",
+            maxSteps: 12,
+            bug: "skip"
+        )
     }
 
-    func open(ctx: Ctx<State>) throws -> Counter {
-        Counter()
+    func hosts() -> [String: AnyTearHost] {
+        ["counter": AnyTearHost(Counter.self)]
     }
 
-    func choices(app: Counter, ctx: Ctx<State>) -> [Choice<CounterAction>] {
-        [.exact(.add(n: 1)), .exact(.add(n: 2)).weight(3)]
+    func state() -> CounterState {
+        CounterState()
     }
 
-    func act(app: Counter, action: CounterAction, ctx: Ctx<State>) throws -> CounterReply {
-        app.lock.lock()
-        defer { app.lock.unlock() }
-        app.total += Int64(action.n)
-        if app.total < 0 {
-            throw TestFailure.assert("total-non-negative", "the total went negative")
+    func choices(_ w: World<CounterState>) -> [Choice<CounterAction>] {
+        [.exact(.add(n: 1), weight: 3), .exact(.add(n: 2))]
+    }
+
+    func act(_ w: inout World<CounterState>, _ action: CounterAction) throws {
+        w.state.promised += Int64(action.n)
+        _ = w.send("counter", action)
+    }
+
+    func check(_ w: World<CounterState>) throws {
+        guard let snapshot = w.snapshot("counter") else { return }
+        let seen = try decodeJSON(snapshot, as: CounterSnapshot.self)
+        if seen.total != w.state.promised {
+            throw TestFailure.mismatch("total", expected: w.state.promised, observed: seen.total)
         }
-        return CounterReply(total: app.total)
-    }
-
-    func observe(app: Counter) -> JSONValue {
-        app.lock.lock()
-        defer { app.lock.unlock() }
-        return .object(["total": .int(app.total)])
     }
 }
 
@@ -459,13 +523,21 @@ serveTests(CounterTest())
 
 A Swift host process speaking tear's host protocol via `TearHost`.
 
-## Run it with tear
-
-Build it (`swift build -j 2`), then point tear at the binary:
+## Build and run with tear
 
 ```sh
-tear test --host '{}/.build/debug/{name}'
+swift build -j 2
+tear test --host '{}/.build/debug/{target}'
 ```
+
+The test is compiled into the host: `tear test` asks it to describe itself over the host
+protocol, then runs the trials in this process.
+
+## Module name
+
+Swift identifiers cannot contain a `-`, so the target and module are `{target}` even though this
+directory is `{name}`. `Package.swift` names the target, the source directory and the binary all
+`{target}`.
 
 ## Package identity note
 
@@ -475,10 +547,224 @@ works whenever this host lives in a directory not also named `swift`.
 "#,
         dest.display()
     );
-    let src_dir = dest.join("Sources").join(name);
+    let src_dir = dest.join("Sources").join(&target);
     fs::create_dir_all(&src_dir).map_err(err)?;
     fs::write(dest.join("Package.swift"), pkg_swift).map_err(err)?;
     fs::write(src_dir.join("main.swift"), main_swift).map_err(err)?;
     fs::write(dest.join("README.md"), readme).map_err(err)?;
+    Ok(())
+}
+
+/// A Kotlin package segment from a directory basename: lower-case letters, digits and `_`,
+/// never starting with a digit (`my-app` becomes `my_app`, `9lives` becomes `p_9lives`).
+pub(crate) fn kotlin_package(name: &str) -> String {
+    let pkg: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if pkg.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("p_{pkg}")
+    } else {
+        pkg
+    }
+}
+
+const KOTLIN_BUILD: &str = r#"plugins {
+    kotlin("jvm") version "2.4.21"
+    application
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // The included build in settings.gradle.kts substitutes this coordinate from source.
+    implementation("dev.tear:tear-host:0.1.0")
+}
+
+kotlin {
+    jvmToolchain(17)
+}
+
+application {
+    mainClass.set("__MAIN_CLASS__")
+}
+"#;
+
+const KOTLIN_MAIN: &str = r#"package __PACKAGE__
+
+import dev.tear.host.Choice
+import dev.tear.host.HostCtx
+import dev.tear.host.TearHostApp
+import dev.tear.host.TearTest
+import dev.tear.host.TestFailure
+import dev.tear.host.World
+import dev.tear.host.json.JsonObject
+import dev.tear.host.json.JsonValue
+import dev.tear.host.json.asLong
+import dev.tear.host.json.jsonLong
+import dev.tear.host.json.jsonObj
+import dev.tear.host.serveTests
+import dev.tear.host.wire.TestInfo
+
+/** The one action this counter takes: `{"Add":{"n":N}}`. */
+private fun add(n: Long): JsonValue = jsonObj("Add" to jsonObj("n" to jsonLong(n)))
+
+private fun badAction(): Nothing =
+    throw TestFailure.assertion("action", "expected {\"Add\":{\"n\":N}}")
+
+private fun JsonValue.added(): Long {
+    val payload = (this as? JsonObject)?.get("Add") as? JsonObject ?: badAction()
+    return payload["n"]?.asLong ?: badAction()
+}
+
+private fun JsonValue.promised(): Long =
+    ((this as? JsonObject)?.get("promised")?.asLong) ?: 0L
+
+private fun promised(value: Long): JsonValue = jsonObj("promised" to jsonLong(value))
+
+fun main() = serveTests(CounterTest())
+
+/**
+ * The app: a running total. The planted bug `--plant-bug` turns on skips a count once the total
+ * reaches three; `--fixed` serves the same app without it.
+ */
+class CounterHost(private val ctx: HostCtx) : TearHostApp {
+    private var total = 0L
+
+    override fun act(action: JsonValue): JsonValue {
+        total += action.added()
+        if (ctx.bug == "skip" && total >= 3) total += 1
+        return snapshot()
+    }
+
+    override fun observe(): JsonValue = snapshot()
+
+    private fun snapshot(): JsonValue = jsonObj("total" to jsonLong(total))
+}
+
+/** The test tear lists and runs in this process, with the totals as its oracle. */
+class CounterTest : TearTest<JsonValue> {
+    override fun info(): TestInfo = TestInfo(
+        id = "counter",
+        description = "a counter whose planted bug skips a count",
+        maxSteps = 12,
+        bug = "skip",
+        hosts = listOf("counter"),
+    )
+
+    override fun hosts(): Map<String, (HostCtx) -> TearHostApp> =
+        mapOf("counter" to { ctx -> CounterHost(ctx) })
+
+    override fun state(): JsonValue = promised(0)
+
+    override fun choices(w: World<JsonValue>): List<Choice> = listOf(
+        Choice.exact(add(1), weight = 3),
+        Choice.exact(add(2)),
+    )
+
+    override fun act(w: World<JsonValue>, action: JsonValue) {
+        w.send("counter", action)
+        w.state = promised(w.state.promised() + action.added())
+    }
+
+    override fun check(w: World<JsonValue>) {
+        val snapshot = w.snapshot("counter") as? JsonObject ?: return
+        val observed = snapshot["total"]?.asLong ?: return
+        val expected = w.state.promised()
+        if (observed != expected) {
+            throw TestFailure.mismatch("total", jsonLong(expected), jsonLong(observed))
+        }
+    }
+}"#;
+
+const KOTLIN_README: &str = r#"# __NAME__
+
+A Kotlin/JVM host process speaking tear's host protocol (version 4) via `dev.tear.host`.
+
+## Build
+
+```sh
+./gradlew installDist
+```
+
+`installDist` writes a launcher at `build/install/__NAME__/bin/__NAME__`. The Gradle wrapper is
+copied from the tear checkout's `hosts/kotlin` when it has one; if `./gradlew` is missing, run
+`gradle installDist` instead (or add a wrapper once with `gradle wrapper --gradle-version 9.8.2`).
+
+## Run it with tear
+
+```sh
+tear test --host '__DIR__/build/install/__NAME__/bin/__NAME__'
+```
+
+`tear test` spawns the launcher, which inherits the host-protocol channel (`TEAR_CHANNEL_FDS`)
+and serves the test compiled into this app.
+
+## Drive it through a socket
+
+Start the host yourself so it dials tear instead of using inherited file descriptors:
+
+```sh
+TEAR_SOCKET=127.0.0.1:9000 __DIR__/build/install/__NAME__/bin/__NAME__
+```
+
+Then, in another terminal:
+
+```sh
+tear test --listen 127.0.0.1:9000
+```
+
+This is the path Android and iOS devices use through `adb reverse` or a simulator bridge.
+"#;
+
+/// Whether the checkout's Kotlin helper ships a Gradle wrapper this scaffold can copy.
+pub(crate) fn kotlin_has_wrapper(repo_root: &Path) -> bool {
+    repo_root.join("hosts/kotlin/gradlew").is_file()
+}
+
+pub fn scaffold_host_kotlin(dest: &Path, name: &str, repo_root: &Path) -> CliResult<()> {
+    let package = kotlin_package(name);
+    let kotlin_helper = repo_root.join("hosts/kotlin");
+    let settings = format!(
+        "rootProject.name = {name:?}\n\n// Build the tear checkout's Kotlin host helper from source; it isn't published.\nincludeBuild({helper:?})\n",
+        helper = kotlin_helper.to_string_lossy()
+    );
+    let build = KOTLIN_BUILD.replace("__MAIN_CLASS__", &format!("{package}.MainKt"));
+    let main = KOTLIN_MAIN.replace("__PACKAGE__", &package);
+    let readme = KOTLIN_README
+        .replace("__DIR__", &dest.to_string_lossy())
+        .replace("__NAME__", name);
+    let src_dir = dest.join("src/main/kotlin").join(&package);
+    fs::create_dir_all(&src_dir).map_err(err)?;
+    fs::write(dest.join("settings.gradle.kts"), settings).map_err(err)?;
+    fs::write(dest.join("build.gradle.kts"), build).map_err(err)?;
+    fs::write(src_dir.join("Main.kt"), main).map_err(err)?;
+    fs::write(dest.join("README.md"), readme).map_err(err)?;
+    fs::write(dest.join(".gitignore"), "build/\n.gradle/\n").map_err(err)?;
+    // Copy the helper's wrapper so `./gradlew installDist` works offline out of the box.
+    for rel in [
+        "gradlew",
+        "gradlew.bat",
+        "gradle/wrapper/gradle-wrapper.jar",
+        "gradle/wrapper/gradle-wrapper.properties",
+    ] {
+        let from = kotlin_helper.join(rel);
+        if !from.is_file() {
+            continue;
+        }
+        let to = dest.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(err)?;
+        }
+        fs::copy(&from, &to).map_err(err)?;
+    }
     Ok(())
 }

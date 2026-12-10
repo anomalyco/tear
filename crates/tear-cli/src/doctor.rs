@@ -7,30 +7,41 @@ use std::time::{Duration, Instant};
 pub const HELP: &str = "\
 tear doctor — check the host OS and architecture and the toolchains tear uses
 
-Reports the host's OS and architecture, and which of cargo, rustc, bun, node, swift and ffmpeg
-are on PATH (bun from TEAR_BUN, node from TEAR_NODE and ffmpeg from TEAR_FFMPEG when set).
+Reports the host's OS and architecture, and which of cargo, rustc, bun, node, swift, ffmpeg,
+java, adb and simctl are available (bun from TEAR_BUN, node from TEAR_NODE, ffmpeg from
+TEAR_FFMPEG, java from TEAR_JAVA, adb from TEAR_ADB and xcrun from TEAR_XCRUN when set).
 cargo, rustc and bun run Rust and TypeScript tests, hosts and property tests; node runs
 js({ engine: \"node\" }) hosts; swift runs Swift hosts and TearPBT; ffmpeg lets tear view write
---video. A missing toolchain is reported, never a failure.
+--video; java runs Kotlin/JVM hosts; adb installs and drives Android apps on devices and
+emulators; simctl drives iOS simulators (macOS only, via xcrun simctl). A missing toolchain is
+reported, never a failure.
 
 USAGE:
   tear doctor [--json] [--out FILE]
 
 EXIT CODES:
-  0  Linux or macOS
+  0  Linux, macOS or Windows
   2  any other OS (tear is untested there)
 
 EXAMPLES:
   tear doctor
   tear doctor --json";
 
-/// A toolchain tear can use: its name, the command that runs it, and what it's for.
+/// A toolchain tear can use: what runs it, the arguments that make it report itself, and why
+/// tear cares.
 struct Tool {
     name: &'static str,
-    program: String,
+    /// Candidate programs, most preferred first; the first that answers is the one reported.
+    programs: Vec<String>,
+    /// The arguments that print a version, or prove a subcommand is installed.
+    args: Vec<String>,
     role: &'static str,
     optional: bool,
 }
+
+/// What a probe found: `Some(Some(version))` when it answered with a version line, `Some(None)`
+/// when it is installed but has no version to report, and `None` when it is missing.
+type Probe = Option<Option<String>>;
 
 pub fn report() -> CliResult<Outcome> {
     let os = std::env::consts::OS;
@@ -42,18 +53,22 @@ pub fn report() -> CliResult<Outcome> {
     )];
     let mut toolchains = Map::new();
     for tool in tools() {
-        let version = version_of(tool.name, &tool.program);
+        let (probe, program) = probe_tool(&tool);
+        let version = probe.clone().flatten();
+        let found = probe.is_some();
+        let command = command_label(&tool, &program);
         let kind = if tool.optional { "optional" } else { "core" };
-        lines.push(match &version {
-            Some(v) => format!("{}: {v}", tool.name),
-            None => format!("{}: not found ({kind}; {})", tool.name, tool.role),
+        lines.push(match (&version, found) {
+            (Some(v), _) => format!("{}: {v}", tool.name),
+            (None, true) => format!("{}: {command} (installed)", tool.name),
+            (None, false) => format!("{}: not found ({kind}; {})", tool.name, tool.role),
         });
         toolchains.insert(
             tool.name.to_owned(),
             json!({
-                "found": version.is_some(),
+                "found": found,
                 "version": version,
-                "command": tool.program,
+                "command": command,
                 "optional": tool.optional,
                 "role": tool.role,
             }),
@@ -87,44 +102,111 @@ fn tools() -> Vec<Tool> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default.to_owned())
     };
+    let tool = |name: &'static str, program: String, role: &'static str, optional: bool| Tool {
+        name,
+        args: probe_args(name, &program),
+        programs: vec![program],
+        role,
+        optional,
+    };
     vec![
+        tool(
+            "cargo",
+            "cargo".to_owned(),
+            "builds and runs Rust tests, hosts and property tests",
+            false,
+        ),
+        tool(
+            "rustc",
+            "rustc".to_owned(),
+            "compiles Rust tests, hosts and property tests",
+            false,
+        ),
+        tool(
+            "bun",
+            from_env("TEAR_BUN", "bun"),
+            "runs TypeScript tests, hosts, systems and property tests",
+            false,
+        ),
+        tool(
+            "node",
+            from_env("TEAR_NODE", "node"),
+            "runs js({ engine: \"node\" }) hosts in deterministic systems",
+            true,
+        ),
+        tool(
+            "swift",
+            "swift".to_owned(),
+            "runs Swift hosts and TearPBT",
+            true,
+        ),
+        tool(
+            "ffmpeg",
+            from_env("TEAR_FFMPEG", "ffmpeg"),
+            "lets tear view write --video",
+            true,
+        ),
+        tool(
+            "java",
+            from_env("TEAR_JAVA", "java"),
+            "runs Kotlin/JVM hosts (needed by `tear init --kind host --lang kotlin`)",
+            true,
+        ),
         Tool {
-            name: "cargo",
-            program: "cargo".to_owned(),
-            role: "builds and runs Rust tests, hosts and property tests",
-            optional: false,
-        },
-        Tool {
-            name: "rustc",
-            program: "rustc".to_owned(),
-            role: "compiles Rust tests, hosts and property tests",
-            optional: false,
-        },
-        Tool {
-            name: "bun",
-            program: from_env("TEAR_BUN", "bun"),
-            role: "runs TypeScript tests, hosts, systems and property tests",
-            optional: false,
-        },
-        Tool {
-            name: "node",
-            program: from_env("TEAR_NODE", "node"),
-            role: "runs js({ engine: \"node\" }) hosts in deterministic systems",
+            name: "adb",
+            args: probe_args("adb", "adb"),
+            programs: adb_programs(),
+            role: "installs and drives Android apps on devices and emulators",
             optional: true,
         },
-        Tool {
-            name: "swift",
-            program: "swift".to_owned(),
-            role: "runs Swift hosts and TearPBT",
-            optional: true,
-        },
-        Tool {
-            name: "ffmpeg",
-            program: from_env("TEAR_FFMPEG", "ffmpeg"),
-            role: "lets tear view write --video",
-            optional: true,
-        },
+        tool(
+            "simctl",
+            from_env("TEAR_XCRUN", "xcrun"),
+            "drives iOS simulators (`xcrun simctl`; macOS only)",
+            true,
+        ),
     ]
+}
+
+/// `adb` is usually on PATH, but the Android SDK also ships one when it isn't.
+fn adb_programs() -> Vec<String> {
+    let from_env = |var: &str| std::env::var(var).ok().filter(|s| !s.is_empty());
+    let mut programs = Vec::new();
+    if let Some(program) = from_env("TEAR_ADB") {
+        programs.push(program);
+    }
+    programs.push("adb".to_owned());
+    if let Some(home) = from_env("ANDROID_HOME") {
+        programs.push(format!("{home}/platform-tools/adb"));
+    }
+    if let Some(home) = from_env("HOME") {
+        programs.push(format!("{home}/Library/Android/sdk/platform-tools/adb"));
+    }
+    programs
+}
+
+/// Probes every candidate until one answers; the returned program is the one that did, or the
+/// preferred candidate when none did.
+fn probe_tool(tool: &Tool) -> (Probe, String) {
+    let preferred = tool.programs.first().cloned().unwrap_or_default();
+    // simctl only exists on macOS; elsewhere it stays a reported, optional, missing tool.
+    if tool.name == "simctl" && !cfg!(target_os = "macos") {
+        return (None, preferred);
+    }
+    for candidate in &tool.programs {
+        if let Some(probe) = probe(tool.name, candidate, &tool.args, probe_timeout()) {
+            return (Some(probe), candidate.clone());
+        }
+    }
+    (None, preferred)
+}
+
+fn command_label(tool: &Tool, program: &str) -> String {
+    if tool.name == "simctl" {
+        format!("{program} simctl")
+    } else {
+        program.to_owned()
+    }
 }
 
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 5_000;
@@ -153,12 +235,17 @@ fn version_flag(tool_name: &str, program: &str) -> &'static str {
     }
 }
 
-const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
-
-/// The first line `program` prints for its version, or `None` when it can't be run or times out.
-fn version_of(tool_name: &str, program: &str) -> Option<String> {
-    version_of_with_timeout(tool_name, program, probe_timeout())
+/// The arguments each tool needs to report itself. `java -version` writes to stderr and
+/// `--version` fails on Java 8; `simctl` is an `xcrun` subcommand with no version flag.
+fn probe_args(tool_name: &str, program: &str) -> Vec<String> {
+    match tool_name {
+        "java" | "kotlin" | "kotlinc" => vec!["-version".to_owned()],
+        "simctl" => vec!["simctl".to_owned(), "help".to_owned()],
+        _ => vec![version_flag(tool_name, program).to_owned()],
+    }
 }
+
+const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
 
 fn kill_probe_child(child: &mut std::process::Child) {
     #[cfg(unix)]
@@ -176,10 +263,9 @@ fn kill_probe_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn version_of_with_timeout(tool_name: &str, program: &str, timeout: Duration) -> Option<String> {
-    let flag = version_flag(tool_name, program);
+fn probe(tool_name: &str, program: &str, args: &[String], timeout: Duration) -> Probe {
     let mut cmd = Command::new(program);
-    cmd.arg(flag)
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -234,6 +320,12 @@ fn version_of_with_timeout(tool_name: &str, program: &str, timeout: Duration) ->
         let _ = stderr_handle.join();
         return None;
     }
+    // `xcrun simctl help` only proves the subcommand exists; it has no version to report.
+    if tool_name == "simctl" {
+        let _ = stdout_handle.join();
+        let _ = stderr_handle.join();
+        return Some(None);
+    }
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
     let text = if stdout.is_empty() { stderr } else { stdout };
@@ -241,7 +333,14 @@ fn version_of_with_timeout(tool_name: &str, program: &str, timeout: Duration) ->
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(str::to_owned)
+        .map(|l| Some(l.to_owned()))
+}
+
+/// The first line `program` prints for its version, or `None` when it can't be run or times out.
+#[cfg(test)]
+fn version_of_with_timeout(tool_name: &str, program: &str, timeout: Duration) -> Option<String> {
+    let args = probe_args(tool_name, program);
+    probe(tool_name, program, &args, timeout).flatten()
 }
 
 #[cfg(test)]
@@ -256,6 +355,63 @@ mod tests {
         assert_eq!(version_flag("ffmpeg", "/custom/my-video-tool"), "-version");
         assert_eq!(version_flag("bun", "bun"), "--version");
         assert_eq!(version_flag("node", "/usr/bin/node"), "--version");
+    }
+
+    #[test]
+    fn java_uses_single_dash_and_simctl_is_a_subcommand() {
+        assert_eq!(probe_args("java", "java"), vec!["-version".to_owned()]);
+        assert_eq!(
+            probe_args("adb", "/sdk/platform-tools/adb"),
+            vec!["--version".to_owned()]
+        );
+        assert_eq!(
+            probe_args("simctl", "xcrun"),
+            vec!["simctl".to_owned(), "help".to_owned()]
+        );
+    }
+
+    #[test]
+    fn mobile_and_jvm_toolchains_are_optional_and_present() {
+        let tools = tools();
+        let by_name = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
+        for name in ["java", "adb", "simctl"] {
+            assert!(
+                tools.iter().any(|t| t.name == name),
+                "missing {name}: {:?}",
+                tools.iter().map(|t| t.name).collect::<Vec<_>>()
+            );
+            assert!(by_name(name).optional, "{name} must be optional");
+        }
+        assert_eq!(by_name("java").args, vec!["-version".to_owned()]);
+        assert_eq!(by_name("adb").args, vec!["--version".to_owned()]);
+        assert_eq!(
+            by_name("simctl").args,
+            vec!["simctl".to_owned(), "help".to_owned()]
+        );
+        assert!(
+            by_name("adb").programs.iter().any(|p| p == "adb"),
+            "{:?}",
+            by_name("adb").programs
+        );
+        let android_home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            by_name("adb")
+                .programs
+                .iter()
+                .any(|p| p.ends_with("platform-tools/adb")),
+            "{:?}",
+            by_name("adb").programs
+        );
+        assert!(!android_home.is_empty() || cfg!(windows));
+    }
+
+    #[test]
+    fn simctl_command_names_the_subcommand() {
+        let tools = tools();
+        let simctl = tools.iter().find(|t| t.name == "simctl").unwrap();
+        assert_eq!(command_label(simctl, "xcrun"), "xcrun simctl");
+        let cargo = tools.iter().find(|t| t.name == "cargo").unwrap();
+        assert_eq!(command_label(cargo, "/opt/cargo"), "/opt/cargo");
     }
 
     #[cfg(unix)]
