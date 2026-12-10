@@ -136,3 +136,7 @@ After `bun add -d @anomaly/tear` (or `npm install -D @anomaly/tear`), the same f
 - **[The tear book](web/book/src/content/docs/)** (not hosted yet; read it on GitHub) is the user documentation: choosing a layer, writing tests, deterministic systems, components, hosts, fake services, concurrency, failures, runs and replay, the viewer, property-based testing in [TypeScript](pbt/typescript/README.md), [Rust](crates/tear-pbt/README.md) and [Swift](pbt/swift/README.md), guides, and the CLI, host-protocol and Rust API references.
 - **[Internal docs](docs/README.md)** for working on tear: the [architecture overview](docs/architecture/overview.md), design history and research in [`docs/architecture/`](docs/architecture/README.md), and plans in [`docs/plans/`](docs/plans/README.md) (what's being built next, what's done, and what's deliberately not planned).
 - **[Principles](PRINCIPLES.md)**, the **[determinism boundary framework](DETERMINISM.md)** (deciding native Rings 0–2 vs. in-host Ring 3), and the **[contributor and agent guide](AGENTS.md)**.
+
+## License
+
+[MIT](LICENSE).

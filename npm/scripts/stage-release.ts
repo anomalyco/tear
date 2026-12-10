@@ -93,10 +93,6 @@ export const TARGETS: Readonly<Record<TargetKey, TargetSpec>> = Object.freeze({
 
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
-const LICENSE_TEXT = `Dual-licensed under MIT or Apache-2.0 at your option.
-
-See https://github.com/anomalyco/tear for full license terms.
-`;
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, "..", "..");
@@ -252,6 +248,13 @@ export function checkReleaseConsistency(repoRoot: string = DEFAULT_REPO_ROOT): C
   const skillSource = path.join(repoRoot, "skills", "tear", "SKILL.md");
   if (!fs.existsSync(skillSource)) {
     errors.push("missing agent skill: skills/tear/SKILL.md");
+  }
+  // Every package ships the repository's MIT license.
+  if (!fs.existsSync(path.join(repoRoot, "LICENSE"))) {
+    errors.push("missing LICENSE at the repository root");
+  }
+  if (pkg["license"] !== "MIT") {
+    errors.push(`npm/tear/package.json license must be "MIT", found ${JSON.stringify(pkg["license"])}`);
   }
   const filesField = pkg["files"];
   if (!Array.isArray(filesField) || !filesField.includes("skills")) {
@@ -476,7 +479,7 @@ export function stagePlatformPackage(opts: StagePlatformOptions): StagedPlatform
     name: spec.packageName,
     version: opts.version,
     description: `Prebuilt tear CLI binary for ${spec.key} (${spec.rustTarget})`,
-    license: "MIT OR Apache-2.0",
+    license: "MIT",
     repository: {
       type: "git",
       url: "https://github.com/anomalyco/tear.git",
@@ -524,7 +527,7 @@ export function stagePlatformPackage(opts: StagePlatformOptions): StagedPlatform
         "",
       ].join("\n"),
     );
-    fs.writeFileSync(path.join(packageDir, "LICENSE"), LICENSE_TEXT);
+    fs.copyFileSync(path.join(DEFAULT_REPO_ROOT, "LICENSE"), path.join(packageDir, "LICENSE"));
   }
 
   return {
@@ -606,7 +609,7 @@ export function stageMetaPackage(opts: StageMetaOptions): StagedMetaPackage {
     if (process.platform !== "win32") {
       fs.chmodSync(binDest, 0o755);
     }
-    fs.writeFileSync(path.join(packageDir, "LICENSE"), LICENSE_TEXT);
+    fs.copyFileSync(path.join(DEFAULT_REPO_ROOT, "LICENSE"), path.join(packageDir, "LICENSE"));
   }
 
   return {
@@ -720,7 +723,7 @@ export function stageAdapterPackage(opts: StageAdapterOptions): StagedAdapterPac
     );
     fs.cpSync(distSrc, path.join(packageDir, "dist"), { recursive: true });
     fs.copyFileSync(readmeSrc, path.join(packageDir, "README.md"));
-    fs.writeFileSync(path.join(packageDir, "LICENSE"), LICENSE_TEXT);
+    fs.copyFileSync(path.join(DEFAULT_REPO_ROOT, "LICENSE"), path.join(packageDir, "LICENSE"));
   }
 
   return {

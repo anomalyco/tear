@@ -3,7 +3,7 @@
   "version": "0.3.1",
   "description": "Deterministic simulation testing, model-based testing, property-based testing, and CLI for TypeScript",
   "type": "module",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/anomalyco/tear.git",

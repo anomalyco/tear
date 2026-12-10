@@ -2,7 +2,7 @@
 name = "tear-det"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 description = "Native OS determinism layer (Rings 0-2): TearShm, C shared shims (Linux/macOS/Windows), portable libm, SQLite extension, and OS sandbox helpers"
 
 [target.'cfg(unix)'.dependencies]

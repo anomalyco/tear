@@ -3,7 +3,7 @@
   "version": "0.3.1",
   "description": "Playwright/Chromium browser() platform adapter and *.tear.tsx component testing for @anomaly/tear",
   "type": "module",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/anomalyco/tear.git",
