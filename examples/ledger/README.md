@@ -1,7 +1,7 @@
 # Ledger Example
 
-One small ledger app, implemented three times — Rust, TypeScript and Swift — with one tear test
-per implementation. Each test opens the real app, lists the deposits and withdrawals its balance
+One small ledger app, implemented four times — Rust, TypeScript, Swift and Kotlin — with one tear
+test per implementation. Each test opens the real app, lists the deposits and withdrawals its balance
 allows, sends the chosen one, checks the reply it receives, and checks the app at quiet.
 
 ## App Specification
@@ -32,7 +32,7 @@ allows, sends the chosen one, checks the reply it receives, and checks the app a
 
 ## The Tests
 
-The three tests are the same test in three languages:
+The four tests are the same test in four languages:
 
 - **Choices read the app.** A deposit is always offered; once `balance > 0`, withdrawing the whole
   balance (capped at 50) and a generated withdrawal are offered too.
@@ -46,8 +46,9 @@ The three tests are the same test in three languages:
   race bug), the audit total must equal the balance (the audit bug), and no `overdrawn` event may
   be in the step's events (the event bug).
 - **`concurrency: 2`.** A step may be two actions started together. Rust uses `parallel_round`,
-  Swift starts both actions on global queues, and TypeScript's default round starts both acts in
-  one tick. The balance invariant covers the race.
+  Swift starts both actions on global queues, TypeScript's default round starts both acts in one
+  tick, and Kotlin starts one thread per action behind a `CountDownLatch`. The balance invariant
+  covers the race.
 
 ## Running
 
@@ -71,7 +72,23 @@ swift build -j 2 --package-path examples/ledger/hosts/swift
 tear test --host examples/ledger/hosts/swift/.build/debug/ledger-host --plant-bug --runs 50
 tear test --host examples/ledger/hosts/swift/.build/debug/ledger-host --bug-name withdraw --runs 50
 tear test --host examples/ledger/hosts/swift/.build/debug/ledger-host --runs 50
+
+# Kotlin: build the JVM launcher once, then run it as the host
+# (the launcher speaks protocol v4 on TEAR_CHANNEL_FDS=3,4, so its stdout stays free for logs)
+(cd examples/ledger/hosts/kotlin && ./gradlew --offline installDist)
+tear test --host examples/ledger/hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin --plant-bug --runs 100
+tear test --host examples/ledger/hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin --bug-name withdraw --runs 100
+tear test --host examples/ledger/hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin --runs 100
+
+# A chatty host proves the channel is isolated from stdout: the log lands on tear's stderr,
+# behind [host ledger-kotlin], and no protocol frame is ever printed.
+LEDGER_CHATTY=1 tear test --host examples/ledger/hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin --host-stderr --runs 20
 ```
+
+The Kotlin host is skipped on machines without a JVM: the example's Rust suite
+(`examples/ledger/tests/kotlin_host.rs`) runs `TEAR_SKIP_KOTLIN_HOST=1` as a skip, and treats a
+missing `java` the same way. It builds the launcher at most once per test binary and only when a
+source file is newer than it.
 
 A failing run prints the shrunk steps and a replay command; rerunning it reproduces the same
 failure (exit 1). For example:
@@ -89,7 +106,14 @@ tear test examples/ledger/hosts/typescript/ledger.tear.ts ledger-ts --bug-name w
 cargo test --manifest-path examples/ledger/Cargo.toml
 bun test examples/ledger/hosts/typescript
 swift test -j 2 --package-path examples/ledger/hosts/swift
+(cd examples/ledger/hosts/kotlin && ./gradlew --offline test)
 ```
+
+The Kotlin suite (`LedgerHostTest`) drives `LedgerTest` through `serveTestsOn`, the same way the
+Swift suite serves raw v4 frames, covering the clean app and all four bugs. The example's Rust
+suite (`tests/kotlin_host.rs`) then runs the installed launcher through the real `tear`: the clean
+app at `--runs 50`, each bug at `--runs 100` with its failure identity, its shrink and its replay,
+and the chatty-stdout run.
 
 The Rust unit tests drive the host and test objects directly, the Swift suite serves the test
 over the host protocol, and the TypeScript suite drives the test's world in process. When
@@ -113,3 +137,9 @@ TEAR_BIN=/path/to/tear bun test examples/ledger/hosts/typescript
 | `hosts/swift/Sources/LedgerCore/LedgerTest.swift` | the Swift test (`TearTest`) |
 | `hosts/swift/Sources/ledger-host/main.swift` | the Swift host: `serveTests(LedgerTest())` |
 | `hosts/swift/Tests/LedgerHostTests` | the Swift example's own tests |
+| `hosts/kotlin/src/main/kotlin/dev/tear/examples/ledger/Ledger.kt` | the Kotlin app (`TearHostApp`, one thread per action in a round) |
+| `hosts/kotlin/src/main/kotlin/dev/tear/examples/ledger/LedgerTest.kt` | the Kotlin test (`TearTest`) |
+| `hosts/kotlin/src/main/kotlin/dev/tear/examples/ledger/Main.kt` | the Kotlin host: `serveTests(LedgerTest())` |
+| `hosts/kotlin/src/test/kotlin/dev/tear/examples/ledger/LedgerHostTest.kt` | the Kotlin example's own JUnit 4 tests |
+| `hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin` | the launcher `tear test --host` runs (`./gradlew installDist`) |
+| `tests/kotlin_host.rs` | the Rust suite that drives the Kotlin host through the real `tear` |
