@@ -268,6 +268,14 @@ pub trait FakeApp {
         Vec::new()
     }
 
+    /// Delivers the step's service replies, as a host's reply hook would.
+    fn reply(&mut self) -> Result<Idle, HostError> {
+        Ok(Idle {
+            state: self.state(),
+            ..Idle::default()
+        })
+    }
+
     /// Why the host's turn failed, when it did.
     fn turn_error(&self) -> Option<HostError> {
         None
@@ -356,10 +364,10 @@ impl<T: FakeApp> HostAdapter for Adapter<T> {
                 Some(error) => Reply::Settled(Err(error)),
                 None => Reply::Settled(Ok(app.settle())),
             },
-            Need::Reply { .. } => Reply::Replied(Ok(Idle {
-                state: app.state(),
-                ..Idle::default()
-            })),
+            Need::Reply { .. } => match app.reply() {
+                Ok(idle) => Reply::Replied(Ok(idle)),
+                Err(e) => Reply::Replied(Err(e.with_state(app.state()))),
+            },
             Need::Check { .. } => Reply::Checked(Ok(Checked {
                 failures: app.check(),
                 state: app.state(),
