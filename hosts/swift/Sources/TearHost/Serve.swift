@@ -18,6 +18,11 @@ private final class LockedWriter: @unchecked Sendable {
     func send(_ frame: String) {
         lock.lock()
         defer { lock.unlock() }
+        // A frame that already fits is written as it is: no UTF-8 copy just to measure it.
+        guard frame.utf8.count > maxFrameBytes else {
+            writeFn(frame)
+            return
+        }
         let sid = nextStreamId
         nextStreamId &+= 1
         if let lines = try? encodeChunkedFrame(frame, streamId: sid) {
@@ -30,16 +35,22 @@ private final class LockedWriter: @unchecked Sendable {
     }
 }
 
+/// Writes whole frames to a file descriptor: one write loop per frame, no `FileHandle` copy and no
+/// buffering that could hold a reply back.
+private let ignoreSigpipeOnce: Void = {
+    _ = signal(SIGPIPE, SIG_IGN)
+}()
+
 private final class ProtocolFileWriter: @unchecked Sendable {
-    private let handle: FileHandle
+    private let fd: Int32
 
     init(fileDescriptor: Int32) {
-        self.handle = FileHandle(fileDescriptor: fileDescriptor, closeOnDealloc: true)
+        _ = ignoreSigpipeOnce
+        self.fd = fileDescriptor
     }
 
     func write(_ frame: String) {
-        guard let data = frame.data(using: .utf8) else { return }
-        try? handle.write(contentsOf: data)
+        writeAll(fd, Array(frame.utf8))
     }
 }
 
@@ -66,37 +77,67 @@ private func wireEvents(_ events: [HostEvent], node: String, tNs: UInt64) -> [Wi
     events.map { WireEvent(node: node, name: $0.name, tNs: tNs, data: $0.data) }
 }
 
-/// Reads lines from a file descriptor (tear's channel, or a socket).
+/// Reads newline-terminated frames from a file descriptor (tear's channel, or a socket) with one
+/// reused 64 KiB read buffer, and refuses a line longer than `maxFrameBytes + 2` as soon as it
+/// crosses that bound, instead of letting the pending buffer grow without limit.
 final class FDLineReader {
     private let fd: Int32
-    private var buffer: [UInt8] = []
+    private let maxLineBytes: Int
+    private var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+    private var start = 0
+    private var end = 0
+    private var pending: [UInt8] = []
     private var eof = false
+    /// Why reading stopped, when a line was too large; the peers' frames are then unusable.
+    private(set) var failure: ProtocolError?
 
-    init(fd: Int32) {
+    init(fd: Int32, maxLineBytes: Int = maxFrameBytes) {
         self.fd = fd
+        self.maxLineBytes = maxLineBytes
+        self.pending.reserveCapacity(4096)
     }
 
-    /// The next line without its newline, or nil at end of input.
+    /// The next line without its newline, or nil at end of input (or after `failure`).
     func readLine() -> String? {
-        while true {
-            if let nl = buffer.firstIndex(of: UInt8(ascii: "\n")) {
-                let line = Array(buffer[..<nl])
-                buffer.removeSubrange(...nl)
-                return String(decoding: line, as: UTF8.self)
+        while failure == nil {
+            if start < end {
+                if let nl = chunk[start..<end].firstIndex(of: UInt8(ascii: "\n")) {
+                    pending.append(contentsOf: chunk[start..<nl])
+                    start = nl + 1
+                    return takeLine()
+                }
+                pending.append(contentsOf: chunk[start..<end])
+                start = end
+                if exceededLimit() { return nil }
             }
             if eof {
-                if buffer.isEmpty { return nil }
-                defer { buffer.removeAll() }
-                return String(decoding: buffer, as: UTF8.self)
+                guard !pending.isEmpty else { return nil }
+                return takeLine()
             }
-            var chunk = [UInt8](repeating: 0, count: 65536)
             let n = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
             if n > 0 {
-                buffer.append(contentsOf: chunk[..<n])
-            } else if n == 0 || errno != EINTR {
+                start = 0
+                end = n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
                 eof = true
             }
         }
+        return nil
+    }
+
+    private func exceededLimit() -> Bool {
+        guard pending.count > maxLineBytes + 2 else { return false }
+        failure = ProtocolError("frame too large: one line exceeds \(maxLineBytes + 2) bytes")
+        pending.removeAll(keepingCapacity: false)
+        return true
+    }
+
+    private func takeLine() -> String? {
+        if exceededLimit() { return nil }
+        defer { pending.removeAll(keepingCapacity: true) }
+        return String(decoding: pending, as: UTF8.self)
     }
 }
 
@@ -125,9 +166,139 @@ func writeAll(_ fd: Int32, _ bytes: [UInt8]) {
     }
 }
 
-/// Connects to tear's Unix socket at `path` and sends the hello for host `name`; returns the
-/// connected descriptor.
-public func dialTear(path: String, name: String) throws -> Int32 {
+/// The hello line a host sends after dialing tear's socket, with `name` escaped as JSON.
+public func helloLine(name: String) -> String {
+    let quoted = (try? makeJSONEncoder().encode(name))
+        .flatMap { String(data: $0, encoding: .utf8) } ?? "\"main\""
+    return "{\"v\":\(protocolVersion),\"hello\":\"host\",\"name\":\(quoted)}\n"
+}
+
+/// Where a host dials tear.
+public enum TearTarget: Sendable, Equatable {
+    case tcp(host: String, port: UInt16)
+    case unix(path: String)
+}
+
+private func stripped(_ raw: String, _ prefix: String) -> String? {
+    guard raw.hasPrefix(prefix) else { return nil }
+    return String(raw.dropFirst(prefix.count))
+}
+
+private func looksLikeHostPort(_ raw: String) -> Bool {
+    if raw.hasPrefix("[") { return true }
+    guard let colon = raw.lastIndex(of: ":") else { return false }
+    let port = raw[raw.index(after: colon)...]
+    guard !port.isEmpty, port.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+    let host = raw[..<colon]
+    return !host.isEmpty && !host.contains("/")
+}
+
+private func parseTCPHostPort(_ text: String, _ raw: String) throws -> TearTarget {
+    if text.hasPrefix("[") {
+        guard let close = text.firstIndex(of: "]") else {
+            throw HostError("TCP target '\(raw)' has no closing ']'")
+        }
+        let host = String(text[text.index(after: text.startIndex)..<close])
+        let rest = text[text.index(after: close)...]
+        guard !host.isEmpty else { throw HostError("TCP target '\(raw)' has no host") }
+        guard rest.hasPrefix(":") else { throw HostError("TCP target '\(raw)' needs host:port") }
+        guard let port = UInt16(rest.dropFirst()), port != 0 else {
+            throw HostError("TCP target '\(raw)' needs a port")
+        }
+        return .tcp(host: host, port: port)
+    }
+    guard let colon = text.lastIndex(of: ":"), !text[..<colon].contains("/") else {
+        throw HostError("TCP target '\(raw)' needs host:port")
+    }
+    let host = String(text[..<colon])
+    guard !host.isEmpty else { throw HostError("TCP target '\(raw)' has no host") }
+    guard let port = UInt16(text[text.index(after: colon)...]), port != 0 else {
+        throw HostError("TCP target '\(raw)' needs a port")
+    }
+    return .tcp(host: host, port: port)
+}
+
+/// Parses a dial target: `tcp://127.0.0.1:9000`, `127.0.0.1:9000`, `[::1]:9000`,
+/// `localhost:9000`, `unix:///tmp/tear.sock`, or a Unix socket path such as `/tmp/tear.sock`.
+public func parseTearTarget(_ raw: String) throws -> TearTarget {
+    guard !raw.isEmpty else { throw HostError("empty channel target") }
+    if let rest = stripped(raw, "tcp://") {
+        return try parseTCPHostPort(rest, raw)
+    }
+    if let rest = stripped(raw, "unix://") {
+        guard !rest.isEmpty else { throw HostError("socket target '\(raw)' has no path") }
+        return .unix(path: rest.hasPrefix("/") ? rest : "/" + rest)
+    }
+    if raw.hasPrefix("/") || raw.hasPrefix("./") || raw.hasPrefix("../") || raw.hasPrefix("~") {
+        return .unix(path: raw)
+    }
+    if looksLikeHostPort(raw) {
+        return try parseTCPHostPort(raw, raw)
+    }
+    return .unix(path: raw)
+}
+
+/// Turns Nagle off on a connected TCP socket, before the first byte, and keeps a closed peer from
+/// raising `SIGPIPE` on Darwin. A failure to set `TCP_NODELAY` is an error, not a silent
+/// fallback: Nagle costs tens of milliseconds per request/response step.
+private func configureTCPSocket(_ fd: Int32, _ target: String) throws {
+    var one: Int32 = 1
+    let size = socklen_t(MemoryLayout<Int32>.size)
+    guard setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, size) == 0 else {
+        let err = errno
+        close(fd)
+        throw HostError("TCP_NODELAY on \(target): errno \(err)")
+    }
+    #if canImport(Darwin)
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, size)
+    #endif
+}
+
+/// Dials `host:port` over TCP (via `getaddrinfo`, so IPv4, IPv6 and names all work) and turns
+/// Nagle off before anything is written. Works on macOS, the iOS Simulator, iOS and Linux.
+public func dialTearTCP(host: String, port: UInt16) throws -> Int32 {
+    #if os(Linux)
+    let streamType = Int32(SOCK_STREAM.rawValue)
+    #else
+    let streamType = SOCK_STREAM
+    #endif
+    var hints = addrinfo()
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = streamType
+    hints.ai_protocol = IPPROTO_TCP
+    var resolved: UnsafeMutablePointer<addrinfo>?
+    let status = getaddrinfo(host, String(port), &hints, &resolved)
+    guard status == 0, let first = resolved else {
+        let message = status == 0
+            ? "no address"
+            : (gai_strerror(status).map { String(cString: $0) } ?? "error \(status)")
+        throw HostError("resolving \(host):\(port): \(message)")
+    }
+    defer { freeaddrinfo(first) }
+    var last = ECONNREFUSED
+    var cursor: UnsafeMutablePointer<addrinfo>? = first
+    while let candidate = cursor {
+        let fd = socket(
+            candidate.pointee.ai_family, candidate.pointee.ai_socktype,
+            candidate.pointee.ai_protocol
+        )
+        if fd >= 0 {
+            if connect(fd, candidate.pointee.ai_addr, candidate.pointee.ai_addrlen) == 0 {
+                try configureTCPSocket(fd, "\(host):\(port)")
+                return fd
+            }
+            last = errno
+            close(fd)
+        } else {
+            last = errno
+        }
+        cursor = candidate.pointee.ai_next
+    }
+    throw HostError("connecting to \(host):\(port): errno \(last)")
+}
+
+/// Connects to the Unix socket at `path`; returns the connected descriptor, with no hello written.
+public func dialTearUnix(path: String) throws -> Int32 {
     #if os(Linux)
     let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
     #else
@@ -156,9 +327,65 @@ public func dialTear(path: String, name: String) throws -> Int32 {
         close(fd)
         throw HostError("connecting to \(path): errno \(err)")
     }
-    let hello = "{\"v\":\(protocolVersion),\"hello\":\"host\",\"name\":\"\(name)\"}\n"
-    writeAll(fd, Array(hello.utf8))
     return fd
+}
+
+/// Connects to tear's Unix socket at `path` and sends the hello for host `name`; returns the
+/// connected descriptor.
+public func dialTear(path: String, name: String) throws -> Int32 {
+    let fd = try dialTearUnix(path: path)
+    writeAll(fd, Array(helloLine(name: name).utf8))
+    return fd
+}
+
+/// The descriptors this process serves on, and whether the host owes tear a hello first.
+struct TearChannel {
+    var read: Int32
+    var write: Int32
+    var sendsHello: Bool
+}
+
+private func duplicating(_ fd: Int32, sendsHello: Bool) throws -> TearChannel {
+    let copy = dup(fd)
+    guard copy >= 0 else {
+        let err = errno
+        close(fd)
+        throw HostError("dup: errno \(err)")
+    }
+    return TearChannel(read: fd, write: copy, sendsHello: sendsHello)
+}
+
+/// Picks this process's channel from the environment, in tear's order: `TEAR_CHANNEL_FDS`, then
+/// `TEAR_CHANNEL_ADDR` (TCP, TCP_NODELAY, no hello), then `TEAR_SOCKET` (TCP or Unix,
+/// TCP_NODELAY when TCP, with hello), then stdin and stdout.
+func selectTearChannel(_ env: [String: String]) throws -> TearChannel {
+    if let fds = channelFDs(env["TEAR_CHANNEL_FDS"]) {
+        // The app's own children shouldn't inherit the channel.
+        _ = fcntl(fds.read, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fds.write, F_SETFD, FD_CLOEXEC)
+        return TearChannel(read: fds.read, write: fds.write, sendsHello: false)
+    }
+    if let address = env["TEAR_CHANNEL_ADDR"] {
+        guard case .tcp(let host, let port) = try parseTearTarget(address) else {
+            throw HostError("TEAR_CHANNEL_ADDR must be a TCP address, not '\(address)'")
+        }
+        return try duplicating(try dialTearTCP(host: host, port: port), sendsHello: false)
+    }
+    if let socket = env["TEAR_SOCKET"] {
+        switch try parseTearTarget(socket) {
+        case .tcp(let host, let port):
+            return try duplicating(try dialTearTCP(host: host, port: port), sendsHello: true)
+        case .unix(let path):
+            return try duplicating(try dialTearUnix(path: path), sendsHello: true)
+        }
+    }
+    let output = dup(STDOUT_FILENO)
+    guard output >= 0 else { throw HostError("dup(stdout): errno \(errno)") }
+    return TearChannel(read: STDIN_FILENO, write: output, sendsHello: false)
+}
+
+private func reportError(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
 private struct OpenTrial {
@@ -197,43 +424,46 @@ private struct QueuedAct {
 ///
 /// - started by tear, `TEAR_CHANNEL_FDS` names two descriptors (`3,4`): requests come in on the
 ///   first and frames go out on the second, and stdout and stderr stay the app's;
-/// - started elsewhere with `TEAR_SOCKET` set, the host dials tear's socket and says hello as
-///   host `TEAR_HOST` (default `main`);
-/// - with neither, stdin and stdout, for driving a host by hand.
+/// - `TEAR_CHANNEL_ADDR` (a TCP address such as `tcp://127.0.0.1:9000`): the host dials it with
+///   TCP_NODELAY and sends no hello, the way tear's own child channel works;
+/// - `TEAR_SOCKET`, a TCP address or a Unix socket path: the host dials it (TCP_NODELAY when TCP)
+///   and says hello as host `TEAR_HOST` (default `main`);
+/// - with none of them, stdin and stdout, for driving a host by hand.
+///
+/// For a channel that must not exit the process (an iOS Simulator app, an XCTest bundle), use
+/// `connectAndServe(_:target:hostName:sendHello:)` or `serveOnTCP(_:host:port:hostName:sendHello:)`.
 public func serveTests(_ tests: [AnyTearTest]) -> Never {
     let env = ProcessInfo.processInfo.environment
     // Processes the app starts don't get the channel, so they mustn't be told they have it.
     unsetenv("TEAR_CHANNEL_FDS")
+    unsetenv("TEAR_CHANNEL_ADDR")
+    unsetenv("TEAR_SOCKET")
     // The app's stdout is a pipe to tear's trial log: flush it line by line, not when the
     // buffer fills or the process exits.
     tear_host_line_buffer_stdout()
-    let input: Int32
-    let output: Int32
-    if let fds = channelFDs(env["TEAR_CHANNEL_FDS"]) {
-        // The app's own children shouldn't inherit the channel.
-        _ = fcntl(fds.read, F_SETFD, FD_CLOEXEC)
-        _ = fcntl(fds.write, F_SETFD, FD_CLOEXEC)
-        (input, output) = (fds.read, fds.write)
-    } else if let path = env["TEAR_SOCKET"] {
-        do {
-            let fd = try dialTear(path: path, name: env["TEAR_HOST"] ?? "main")
-            (input, output) = (fd, dup(fd))
-        } catch {
-            FileHandle.standardError.write(Data("\(error)\n".utf8))
-            exit(1)
-        }
-    } else {
-        (input, output) = (STDIN_FILENO, dup(STDOUT_FILENO))
+    let channel: TearChannel
+    do {
+        channel = try selectTearChannel(env)
+    } catch {
+        reportError("\(error)")
+        exit(1)
     }
-    let reader = FDLineReader(fd: input)
-    let protoWriter = ProtocolFileWriter(fileDescriptor: output)
-    let ok = serveTestsInternal(
+    if channel.sendsHello {
+        writeAll(channel.write, Array(helloLine(name: env["TEAR_HOST"] ?? "main").utf8))
+    }
+    let reader = FDLineReader(fd: channel.read)
+    let protoWriter = ProtocolFileWriter(fileDescriptor: channel.write)
+    var ok = serveTestsInternal(
         tests,
         readLine: { reader.readLine() },
         write: { frame in
             protoWriter.write(frame)
         }
     )
+    if let failure = reader.failure {
+        reportError("\(failure.message)")
+        ok = false
+    }
 
     fflush(nil)
     exit(ok ? 0 : 1)
@@ -247,6 +477,101 @@ public func serveTests<T: TearTest>(_ test: T) -> Never {
 /// Serves tests of one concrete type.
 public func serveTests<T: TearTest>(_ tests: [T]) -> Never {
     serveTests(tests.map { AnyTearTest($0) })
+}
+
+/// Serves tests over a dialed connection until the peer hangs up, then returns: the embedded form
+/// for an iOS Simulator app or an XCTest bundle, which must not `exit` and must not touch stdout.
+///
+/// `target` is a TCP endpoint (`tcp://127.0.0.1:9000`, `127.0.0.1:9000`, `[::1]:9000`,
+/// `localhost:9000`) or a Unix socket path; TCP is dialed with Nagle off. `sendHello` writes the
+/// host hello as `hostName` before the first frame (tear's `TEAR_SOCKET` expects it; a channel
+/// like `TEAR_CHANNEL_ADDR`, which tear accepted, does not).
+///
+/// Throws when the connection can't be made or the peer breaks the protocol; the connection is
+/// closed on return either way. Nothing is printed, and `tear_host_line_buffer_stdout()` is never
+/// called.
+public func connectAndServe(
+    _ tests: [AnyTearTest],
+    target: String,
+    hostName: String = "main",
+    sendHello: Bool = true
+) throws {
+    let fd: Int32
+    switch try parseTearTarget(target) {
+    case .tcp(let host, let port):
+        fd = try dialTearTCP(host: host, port: port)
+    case .unix(let path):
+        fd = try dialTearUnix(path: path)
+    }
+    try serveDialed(tests, fd: fd, hostName: hostName, sendHello: sendHello)
+}
+
+/// Serves one test over `target`; see `connectAndServe(_:target:hostName:sendHello:)`.
+public func connectAndServe<T: TearTest>(
+    _ test: T,
+    target: String,
+    hostName: String = "main",
+    sendHello: Bool = true
+) throws {
+    try connectAndServe([AnyTearTest(test)], target: target, hostName: hostName, sendHello: sendHello)
+}
+
+/// Dials `host:port` over TCP and serves there, with Nagle off: `connectAndServe` for the common
+/// loopback case. Non-exiting; see `connectAndServe(_:target:hostName:sendHello:)`.
+public func serveOnTCP(
+    _ tests: [AnyTearTest],
+    host: String = "127.0.0.1",
+    port: UInt16,
+    hostName: String = "main",
+    sendHello: Bool = true
+) throws {
+    let fd = try dialTearTCP(host: host, port: port)
+    try serveDialed(tests, fd: fd, hostName: hostName, sendHello: sendHello)
+}
+
+/// Says hello (when asked) and serves on a connected descriptor, closing it on return.
+private func serveDialed(
+    _ tests: [AnyTearTest],
+    fd: Int32,
+    hostName: String,
+    sendHello: Bool
+) throws {
+    let output = dup(fd)
+    guard output >= 0 else {
+        let err = errno
+        close(fd)
+        throw HostError("dup: errno \(err)")
+    }
+    defer {
+        close(output)
+        close(fd)
+    }
+    if sendHello {
+        writeAll(output, Array(helloLine(name: hostName).utf8))
+    }
+    try serveOnDescriptor(tests, input: fd, output: output)
+}
+
+/// Serves on an already-connected pair of descriptors without exiting, throwing instead of
+/// reporting to stderr: the non-exiting core shared by `connectAndServe` and `serveOnTCP`.
+func serveOnDescriptor(_ tests: [AnyTearTest], input: Int32, output: Int32) throws {
+    let reader = FDLineReader(fd: input)
+    let writer = ProtocolFileWriter(fileDescriptor: output)
+    var reported: String?
+    let ok = serveTestsInternal(
+        tests,
+        readLine: { reader.readLine() },
+        write: { frame in
+            writer.write(frame)
+        },
+        report: { reported = $0 }
+    )
+    if let failure = reader.failure {
+        throw failure
+    }
+    guard ok else {
+        throw HostError(reported ?? "the host protocol ended with an error")
+    }
 }
 
 /// Serves tests over any line source and frame sink (used by `serveTests` and tests).
@@ -280,7 +605,8 @@ public func serveTestsOn<T: TearTest>(
 func serveTestsInternal(
     _ tests: [AnyTearTest],
     readLine: () -> String?,
-    write: @escaping @Sendable (String) -> Void
+    write: @escaping @Sendable (String) -> Void,
+    report: (String) -> Void = { reportError($0) }
 ) -> Bool {
     let writer = LockedWriter(write)
     var reassembler = FrameReassembler()
@@ -361,7 +687,7 @@ func serveTestsInternal(
             guard let assembled = try reassembler.pushLine(rawLine) else { continue }
             line = assembled
         } catch {
-            FileHandle.standardError.write(Data("\(error)\n".utf8))
+            report("\(error)")
             return false
         }
         let decoded: (id: Int, request: Request)
@@ -652,7 +978,7 @@ func serveTestsInternal(
         try reassembler.finish()
         return true
     } catch {
-        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        report("\(error)")
         return false
     }
 }
