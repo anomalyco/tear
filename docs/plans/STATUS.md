@@ -20,6 +20,7 @@ Nothing right now.
 
 ## Next
 
+- **[python.md](python.md):** Python as a fourth language, for property tests and model-test hosts.
 - **External product dogfooding:** run multi-node `*.system.ts` suites and `tear export` regressions against external applications (such as OpenCode's TUI + server), folding any general runtime gaps into the shared adapters without adding product-specific logic to tear.
 
 ## Decided
