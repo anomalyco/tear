@@ -10,7 +10,7 @@ Paste this into your agent:
 Read https://raw.githubusercontent.com/anomalyco/tear/dev/skills/tear/SKILL.md and follow it. Look for bugs in this repo by writing Tear models. Only track state in a model when necessary; focus on writing quick models to find likely bugs.
 ```
 
-**tear** is a toolkit for finding concurrency, state, and protocol bugs in real software—combining deterministic tests that drive real apps (one process, a whole system of apps, or a browser component) with native multi-language property-based testing.
+**tear** is a toolkit for finding concurrency, state, and protocol bugs in real software—combining deterministic tests that drive real apps (one process, a whole system of apps, a browser component, or an app on a phone or simulator) with native multi-language property-based testing.
 
 ## What you get
 
@@ -97,10 +97,52 @@ npm install --global @anomaly/tear
 
 ```sh
 tear init my-test --kind host --lang swift    # scaffold a SwiftPM package serving a test
-(cd my-test && swift build)
-tear test --host my-test/.build/debug/my-test --plant-bug
-tear test --host my-test/.build/debug/my-test --replay <token>
+(cd my-test && swift build -j 2)
+tear test --host my-test/.build/debug/mytest --plant-bug
+tear test --host my-test/.build/debug/mytest --replay <token>
 ```
+
+### Kotlin
+
+**Install.** Add the `hosts/kotlin` build to your project, or depend on it by path: `:tear-host` is a pure Kotlin/JVM library (JDK 17 or later, Gradle 8.11+, zero third-party runtime dependencies), and `:tear-host-android` adds the Android/Compose adapter when an Android SDK is present.
+
+A Kotlin test is a `TearHostApp` and a `TearTest` served by `tear-host`'s `serveTests`:
+
+```kotlin
+class CounterTest : TearTest<State> {
+    override fun info() = TestInfo(id = "counter", hosts = listOf("main"))
+    override fun hosts() = mapOf("main" to { ctx: HostCtx -> CounterApp(ctx) })
+    // choices, act, reply and check
+}
+```
+
+**Use it.**
+
+```sh
+tear init my-test --kind host --lang kotlin    # scaffold a Gradle host project
+(cd my-test && ./gradlew installDist -q)
+tear test --host my-test/build/install/my-test/bin/my-test --plant-bug
+# Or dial in over loopback TCP (no target file needed):
+tear test --listen 127.0.0.1:9000              # then start the host with TEAR_SOCKET=127.0.0.1:9000
+```
+
+### iOS and Android
+
+An app inside a simulator, emulator or phone can't be started by tear, and it inherits none of tear's descriptors. Its host **dials in** instead: tear listens on loopback TCP (`--listen 127.0.0.1:<port>`), the app connects and says hello, and the trial runs as it does anywhere else.
+
+```sh
+# Start tear first: it binds loopback and waits up to 30 seconds for the host to dial in.
+tear test --listen 127.0.0.1:9000
+
+# Android, in another terminal: forward the port, then run the instrumented host test.
+adb reverse tcp:9000 tcp:9000
+./gradlew :app:connectedDebugAndroidTest
+
+# iOS: run the app or its test target from Xcode. The simulator shares the Mac's loopback,
+# so its host dials 127.0.0.1:9000 directly; a device needs a USB port forward.
+```
+
+The iOS host is a Swift `TearHostApp` with `connectAndServe` (non-exiting, for an app or an `XCTest` bundle) and `MainActorTearHostApp` plus `MainActorHostBox` for a `@MainActor` model. The Android host is a Kotlin `TearHostApp`: `TearAndroidHostRunner` runs it from an instrumented test and `ComposeClockBridge` parks Compose's `MainTestClock`. The book's [mobile page](web/book/src/content/docs/mbt/mobile.mdx) has the full guide.
 
 All commands print concise human-readable output on terminals and accept `--json` (plus `--out <FILE>`) for scripts. Exit codes are uniform: **`0` pass, `1` fail/counterexample, `2` bounded/inconclusive, `3` usage or infrastructure error**.
 
@@ -133,7 +175,7 @@ After `bun add -d @anomaly/tear` (or `npm install -D @anomaly/tear`), the same f
 
 ## Documentation
 
-- **[The tear book](web/book/src/content/docs/)** (not hosted yet; read it on GitHub) is the user documentation: choosing a layer, writing tests, deterministic systems, components, hosts, fake services, concurrency, failures, runs and replay, the viewer, property-based testing in [TypeScript](pbt/typescript/README.md), [Rust](crates/tear-pbt/README.md) and [Swift](pbt/swift/README.md), guides, and the CLI, host-protocol and Rust API references.
+- **[The tear book](web/book/src/content/docs/)** (not hosted yet; read it on GitHub) is the user documentation: choosing a layer, writing tests, deterministic systems, components, hosts, mobile apps (iOS and Android hosts that dial in), fake services, concurrency, failures, runs and replay, the viewer, property-based testing in [TypeScript](pbt/typescript/README.md), [Rust](crates/tear-pbt/README.md) and [Swift](pbt/swift/README.md), guides, and the CLI, host-protocol and Rust API references.
 - **[Internal docs](docs/README.md)** for working on tear: the [architecture overview](docs/architecture/overview.md), design history and research in [`docs/architecture/`](docs/architecture/README.md), and plans in [`docs/plans/`](docs/plans/README.md) (what's being built next, what's done, and what's deliberately not planned).
 - **[Principles](PRINCIPLES.md)**, the **[determinism boundary framework](DETERMINISM.md)** (deciding native Rings 0–2 vs. in-host Ring 3), and the **[contributor and agent guide](AGENTS.md)**.
 

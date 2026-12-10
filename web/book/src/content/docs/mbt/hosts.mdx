@@ -7,7 +7,9 @@ sidebar:
 
 import { Aside } from '@astrojs/starlight/components';
 
-A **host** is where a real app runs for a test. Every test composes hosts by name: `hosts: { client: clientHost, edge: edgeHost }`. A **local host** (`host({...})`) runs its app in the test's own process. A **process host** (`js()`, `effectHost()`, `browser()`, `cloudflare()`) runs it in a process of its own, with tear carrying every message, clock reading and scheduling choice between nodes. You write the app and the host; the helper does the serving.
+A **host** is where a real app runs for a test. Every test composes hosts by name: `hosts: { client: clientHost, edge: edgeHost }`. A **local host** (`host({...})`) runs its app in the test's own process. A **process host** (`js()`, `effectHost()`, `browser()`, `cloudflare()`) runs it in a process of its own, with tear carrying every message, clock reading and scheduling choice between nodes. You write the app and the host; the helper does the serving, in TypeScript (`@tear/host`), Rust (`tear-host`), Swift (`TearHost`) or Kotlin (`tear-host`).
+
+A host doesn't have to run beside tear. A host on another machine, or inside a phone app, **dials in**: tear listens on a Unix socket or a loopback TCP address, the host connects and says hello, and the trial runs the same way. [Mobile apps](/tear-docs/mbt/mobile/) covers that route; everything on this page applies to it unchanged.
 
 <Aside type="tip" title="When to use this">
 Read this page when a test needs more than `open`, `choices`, `act`, `reply` and `check`:
@@ -93,6 +95,8 @@ A process-host test's `act` records sends, service replies and environment chang
 
 All of a test's hosts are local or all are process hosts. Mixing them is refused with a clear error.
 
+A host written with another language's helper is a process host too: a Rust crate serving a `tear_host::Test`, a Swift `TearHostApp`, or a Kotlin `TearHostApp`. tear starts it like the four kinds when it can — `tear test <crate>`, `--host '<command>'`, or the language's own binary — or, with `tear test <file> --listen <PATH|HOST:PORT>`, waits for a host started elsewhere to dial in. The last form is the only one available on a phone, where the platform owns the process.
+
 ## Capabilities at a glance
 
 | Capability | Hook or field | Local host | Process host |
@@ -106,6 +110,7 @@ All of a test's hosts are local or all are process hosts. Mixing them is refused
 | Snapshot for recordings and the viewer | `observe(app, ctx)` | yes | adapter `observe` |
 | Files, events and service addresses | `ctx` | yes | adapter `ctx` |
 | Messages between nodes, held links, cuts | `w.deliveries`, `w.env` | no | yes |
+| A host started elsewhere that dials in | `tear test --listen`, `TEAR_SOCKET` | no | yes: one host, one test, Unix socket or loopback TCP |
 
 ## The virtual clock
 
@@ -299,7 +304,7 @@ let index = self
 // tasks[index] is the task the schedule chose; run it until its next yield.
 ```
 
-`Task::new(id)` takes an opaque id; `.labeled("charge")` gives it the stable name a saved schedule addresses. `StepScheduler` follows the same rule and the same seeded draws as the TypeScript schedulers.
+`Task::new(id)` takes an opaque id; `.labeled("charge")` gives it the stable name a saved schedule addresses. `StepScheduler` follows the same rule and the same seeded draws as the TypeScript schedulers, and the Kotlin helper ships the same type for a host that runs its own tasks.
 
 Swift hosts don't take a scheduler. An app that needs its own task order should run it on a deterministic executor of its own and report `nextTimerNs`.
 
@@ -370,6 +375,8 @@ A step is drawn as one action or up to `concurrency` actions from one `choices` 
 - **`settle-did-work`** means `choices`, `check` or `observe` changed the app: scheduled a timer, ran a task or sent a message while it was only being read. Gated database statements are the exception: a read-only hook's statements are released in default order and never become decisions.
 - **A thrown `Error`** that isn't an assertion is reported as `error:{phase}`, with its message and the host's stack.
 - **Host output stays off the channel.** tear talks over file descriptors 3 and 4, so anything the app prints to stdout or stderr can't corrupt a frame. `--host-stderr` echoes it, each line prefixed with the host's name.
+- **A dial-in host serves one test, and waits 30 seconds to be accepted.** `--listen` binds one socket or loopback TCP address, serves one test over one connection, and gives a host 30 seconds to connect and send its hello. A system's hosts are still started by tear.
+- **A device has no descriptors to inherit.** An app in a simulator or on a phone dials in over loopback TCP (or a Unix socket inside its own sandbox); `TEAR_CHANNEL_FDS` is only for a host tear starts itself. Its output goes to the platform's log, not to tear's channel.
 
 ## Scaffold a host
 
@@ -377,13 +384,19 @@ A step is drawn as one action or up to `concurrency` actions from one `choices` 
 tear init my-ts-host --kind host --lang typescript
 tear init my-rust-host --kind host --lang rust
 tear init my-swift-host --kind host --lang swift
+tear init my-kotlin-host --kind host --lang kotlin
 ```
 
-Each writes a small counter test and its run instructions. `tear test <dir>/Cargo.toml` runs the Rust one; the TypeScript and Swift ones run with `--host`.
+Each writes a small counter test and its run instructions. `tear test <dir>/Cargo.toml` runs the Rust one; the TypeScript and Swift ones run with `--host`; the Kotlin one is a Gradle project with a `main` that serves from `TEAR_SOCKET`, so it runs with `--host` too, or you start it yourself and pass `--listen`:
+
+```sh
+tear test my-host.tests.tear.ts --listen 127.0.0.1:9000
+```
 
 ## Next
 
 - [Writing a test](/tear-docs/mbt/writing-tests/): the hooks these capabilities plug into.
+- [Mobile apps](/tear-docs/mbt/mobile/): a host in an iOS or Android app that dials in.
 - [Concurrency](/tear-docs/mbt/concurrency/): concurrency, races and schedules.
 - [Deterministic tests](/tear-docs/mbt/systems/): several hosts on one clock.
 - [Host protocol](/tear-docs/reference/host-protocol/): every request and reply.

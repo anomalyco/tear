@@ -1,11 +1,11 @@
 ---
 title: Host protocol
-description: The JSON-lines protocol between tear and a host or driver process, version 4, frame by frame.
+description: The JSON-lines protocol between tear and a host or driver process, version 4, frame by frame, over a socket or a loopback TCP connection.
 sidebar:
   order: 2
 ---
 
-A **host** is a process that runs your apps for a test: the local hosts of a test served in one host process, one node of a deterministic test (a process host), or a component. tear starts it (or waits for it to dial in), sends it one request at a time, and the host replies once the node it was asked about is **quiet**. A **driver** is the process that runs a test's own hooks when its hosts are process hosts: it speaks the same framing with the test's own needs.
+A **host** is a process that runs your apps for a test: the local hosts of a test served in one host process, one node of a deterministic test (a process host), or a component. tear starts it, or waits for it to dial in over a Unix socket or a loopback TCP address — the route a host inside a phone app takes. Then tear sends it one request at a time, and the host replies once the node it was asked about is **quiet**. A **driver** is the process that runs a test's own hooks when its hosts are process hosts: it speaks the same framing with the test's own needs.
 
 There is one protocol, version 4, for every host:
 
@@ -21,36 +21,62 @@ This page is the full specification. You only need it to write a host without on
 |---|---|---|
 | Rust | `tear_host::serve_tests` with a `Host` and a `Test` | `crates/tear-host` |
 | TypeScript | `serveTests` and `host()` from `@anomaly/tear/host`; `js()`, `effectHost()`, `browser()`, `cloudflare()` process hosts | `hosts/typescript`, `hosts/browser`, `hosts/cloudflare` |
-| Swift | `serveTests` from `TearHost`, with a `TearHostApp` and a `TearTest` | `hosts/swift` |
+| Swift | `serveTests` from `TearHost`, with a `TearHostApp` and a `TearTest`; `connectAndServe` for a host embedded in a simulator or device app | `hosts/swift` |
+| Kotlin | `serveTests` from `tear-host`, with a `TearHostApp` and a `TearTest`; `connectAndServe` for a host in an instrumented Android test | `hosts/kotlin` |
 
-The frame types and strict codecs are `tear_protocol::wire` and `tear_protocol::driver` in `crates/tear-protocol` on tear's side, `hosts/typescript/src/system/protocol.ts` on the TypeScript side, and `Protocol.swift` on the Swift side. Cross-language tests hold them to the same bytes.
+The frame types and strict codecs are `tear_protocol::wire` and `tear_protocol::driver` in `crates/tear-protocol` on tear's side, `hosts/typescript/src/system/protocol.ts` on the TypeScript side, `Protocol.swift` on the Swift side, and `hosts/kotlin/tear-host/src/main/kotlin/dev/tear/host/wire/` on the Kotlin side. Cross-language tests hold them to the same bytes: the Kotlin helper's golden frames are copied from `crates/tear-protocol/tests/v4.rs`, so a frame it writes is the frame Rust writes.
 
 ## Channels
+
+A host and tear talk over exactly one of these, chosen in this order: `TEAR_CHANNEL_FDS`, then `TEAR_CHANNEL_ADDR`, then `TEAR_SOCKET`, then stdin and stdout. The first one present in the environment wins; the helper never mixes two.
 
 | Channel | Direction | Contents |
 |---|---|---|
 | fd 3 (`TEAR_CHANNEL_FDS`, first) | tear → host | Requests, one JSON object per line, UTF-8, ending in `\n`. |
 | fd 4 (`TEAR_CHANNEL_FDS`, second) | host → tear | Replies only, one JSON object per line. Any other line fails the run as stray output. |
-| `TEAR_CHANNEL_ADDR` | both | A loopback TCP address (`host:port`), used where descriptors can't be passed (Windows); same framing. |
-| `TEAR_SOCKET` | both | A Unix socket a host started elsewhere dials; same framing after a hello. |
+| `TEAR_CHANNEL_ADDR` | both | A loopback TCP address (`host:port`) where tear listens and the host connects, used where descriptors can't be passed (Windows); same framing, no hello. |
+| `TEAR_SOCKET` (path) | both | The Unix socket `tear test --listen <PATH>` bound; the host dials it and sends a hello. |
+| `TEAR_SOCKET` (TCP) | both | `tcp://host:port`, the loopback listener `tear test --listen <HOST:PORT>` bound; the host dials it and sends a hello. |
 | stdout and stderr | host → tear | The app's own output. tear keeps the last 64 KiB of the trial's log and appends it to a failure. |
 | stdin | | `/dev/null` when tear starts the host; the channel when driving a host by hand. |
 
 tear names the two descriptors in `TEAR_CHANNEL_FDS=3,4`: read requests from the first, write replies to the second. Because the channel isn't stdout, nothing the app prints can reach it, whether it writes before the helper starts serving, through a logger on fd 1, or from a child process. Hosts remove `TEAR_CHANNEL_FDS` from the environment before starting the app, so children don't inherit descriptors they don't have.
 
-A host that **dials in** connects to `TEAR_SOCKET` and sends one hello line before any request:
+### `tear test --listen`
+
+`--listen` is the standalone form of `TEAR_SOCKET`: tear starts no host and waits for one to dial in. It takes a Unix socket path or a loopback TCP address, and it prints the address it bound on stderr, so a script can read a port the kernel chose:
+
+```text
+tear: listening on /tmp/my-host.sock
+tear: listening on 127.0.0.1:37421
+```
+
+A host that never shows up ends the run with `no host dialed 127.0.0.1:37421 within 30.0s (start it with TEAR_SOCKET=127.0.0.1:37421)`.
+
+| `--listen` value | Listener | Host dials |
+|---|---|---|
+| `/tmp/my-host.sock` | A Unix socket (a stale socket at that path is replaced; a file or directory is refused) | `TEAR_SOCKET=/tmp/my-host.sock` |
+| `127.0.0.1:9000` | A loopback TCP listener on port 9000 | `TEAR_SOCKET=tcp://127.0.0.1:9000` |
+| `localhost:9000` or `[::1]:9000` | The first loopback family that binds | The literal address tear prints |
+| `127.0.0.1:0` | A loopback TCP listener on a free port | The `tcp://` address tear prints |
+
+TCP listening is **loopback only**: `127.0.0.1`, `localhost` and `[::1]` are accepted, and `0.0.0.0`, `::` or any name that resolves off this machine are refused before binding. The channel has no authentication, so keep it on the loopback interface and forward a port from a device (`adb reverse`, `adb forward`, usbmuxd) rather than listening on a network. tear sets `TCP_NODELAY` on an accepted connection before it reads the hello, so a request and its reply aren't held back by Nagle's algorithm, and it binds the resolved literal rather than the name, so DNS can't move the listener between the check and the bind.
+
+A host that **dials in** connects to the address in `TEAR_SOCKET` and sends one hello line before any request, identical over a Unix socket and over TCP:
 
 ```json
 {"v":4,"hello":"host","name":"server"}
 ```
 
-`name` is the host's name (`TEAR_HOST`, default `main`); tear checks it when a run names the host. Without `TEAR_CHANNEL_FDS`, `TEAR_CHANNEL_ADDR` or `TEAR_SOCKET`, the helpers serve on stdin and stdout, for driving a host by hand.
+`name` is the host's name (`TEAR_HOST`, default `main`); tear checks it when a run names the host. A `tcp://` value is the same dial as a path; the `TEAR_CHANNEL_ADDR` form skips the hello, because the connection there is tear's own channel. Without any of them, the helpers serve on stdin and stdout, for driving a host by hand.
 
 A test's process hosts are started with `TEAR_ROLE=host`, `TEAR_HOST=<name>`, `TZ=UTC` and `LC_ALL=C`; its driver gets `TEAR_ROLE=driver`. (`TZ` and `LC_ALL` are also pinned for a `*.tear.ts` host by `@anomaly/tear/mbt`.)
 
 ### Timeouts and failure
 
 Each request has a timeout: 10 seconds by default (`TEAR_CALL_TIMEOUT_MS` overrides it, capped at 24 hours), and for `open` 30 seconds once the host process is running. A fresh host process gets 120 seconds for its first `open`, its startup included (`TEAR_OPEN_TIMEOUT_MS` overrides it, capped at 24 hours). A host tear starts again (its process exited, or its planted bug changed) is fresh too, and its `open` gets that time. A reply that doesn't arrive, an exit, or a malformed frame ends the trial as `node:{node}` or `error:{phase}` with the host's stderr attached.
+
+A `--listen` run has one more deadline: the **dial-in accept timeout of 30 seconds**. tear accepts the connection, sets `TCP_NODELAY` on it, and reads the hello under an absolute 30-second deadline, so a peer that trickles bytes can't extend it. A host that never connects, or connects and sends nothing, ends the run with an error naming the address and the environment variable that starts the host, instead of waiting for the reply timeout. The same connection then serves every trial of the run.
 
 ## Conventions
 
@@ -306,10 +332,11 @@ With `tear test --record <DIR>`, every host's `open` carries `recordDir`, a fres
 
 ## Protocol tests
 
-The Rust codecs and the TypeScript codecs are held to the same bytes: `crates/tear-protocol/tests/v4.rs` has round-trip and rejection tests for every frame and field, and `hosts/typescript/test/system/protocol.test.ts` checks the TypeScript side against the same fixtures.
+The Rust, TypeScript and Kotlin codecs are held to the same bytes: `crates/tear-protocol/tests/v4.rs` has round-trip and rejection tests for every frame and field, `hosts/typescript/test/system/protocol.test.ts` checks the TypeScript side against the same fixtures, and `hosts/kotlin/tear-host/src/test/resources/wire/` holds the Kotlin helper's golden frames, copied from the Rust fixtures. Swift has its own protocol tests over the same frames.
 
 ## Next
 
 - [Hosts in any language](/tear-docs/mbt/hosts/): the helpers, and a host from scratch.
+- [Mobile apps](/tear-docs/mbt/mobile/): a host inside an iOS or Android app, dialing in over a socket or TCP.
 - [Rust API](/tear-docs/reference/rust-api/): `tear_host::Host`, `Test` and `serve_tests`.
 - [Failure identities](/tear-docs/reference/failure-identities/): what tear makes of a `FailureWire`.

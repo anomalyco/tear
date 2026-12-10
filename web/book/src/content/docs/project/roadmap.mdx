@@ -5,7 +5,7 @@ sidebar:
   order: 3
 ---
 
-This page says where tear is: what's finished and usable today, what's known to be broken or unreliable, and what has been deliberately left out. It's drawn from the project's plans and was last updated on 3 December 2026.
+This page says where tear is: what's finished and usable today, what's known to be broken or unreliable, and what has been deliberately left out. It's drawn from the project's plans and was last updated on 10 December 2026.
 
 ## Done
 
@@ -13,13 +13,15 @@ This page says where tear is: what's finished and usable today, what's known to 
 
 tear's tests drive the real app:
 
-- **One test object**, in TypeScript (`test({...})` in a `*.tear.ts` file), Rust (`tear_host::Host` and `Test`) or Swift (`TearHostApp` and `TearTest`). It composes hosts, lists choices for the next step, sends actions, receives each reply, and checks assertions and invariants at quiet. Choices read the real apps; a reference state is optional.
+- **One test object**, in TypeScript (`test({...})` in a `*.tear.ts` file), Rust (`tear_host::Host` and `Test`), Swift (`TearHostApp` and `TearTest`) or Kotlin (`TearHostApp` and `TearTest`). It composes hosts, lists choices for the next step, sends actions, receives each reply, and checks assertions and invariants at quiet. Choices read the real apps; a reference state is optional.
 - **Assertions with identities.** `expect(actual, name).toEqual(...)` / `.toMatch(...)`, `assert`, `fail` and `knownBug` (every name required); failures are named `assert:{name}`, `assert:{name}@{path}`, `error:{phase}` or `known-bug:{name}`.
 - **Concurrency.** A test can act several actions in one step (`concurrency`), with tear drawing them from the same choices; a local host's `round` decides how they overlap.
 - **Deterministic systems** (`*.system.ts`): several process hosts as one system with tear as their only network, clock and scheduler; fake services, held links, cuts, timers, restarts and evictions; the test runs in a driver process and reads every node's snapshots and open calls.
 - **Components** (`*.tear.tsx`): a browser page as a one-host test, with the same test object and a `mount(root, ctx)` entry.
-- **Host protocol version 4:** `describe`, `open`, `choices`, `act`, `turn`, `settle`, `check`, `reply`, `evict` and `close`, structured failures, commands from `act`, the test's state on every reply, and a driver protocol with `act` and `reply`.
-- **`tear test`** runs `*.tear.ts`, `*.system.ts`, `*.tear.tsx`, Rust crates that depend on `tear-host`, and any host command given with `--host`. It finds failures, shrinks them, prints `tpbt1_` replay tokens, and `--replay` reproduces them exactly.
+- **Host protocol version 4:** `describe`, `open`, `choices`, `act`, `turn`, `settle`, `check`, `reply`, `evict` and `close`, structured failures, commands from `act`, the test's state on every reply, and a driver protocol with `act` and `reply`. The same frames travel over file descriptors, a Unix socket or a loopback TCP connection.
+- **Hosts that dial in.** A host written in TypeScript, Rust, Swift or Kotlin can be started elsewhere and connect to tear: Unix sockets and loopback TCP, a hello frame, and a 30-second accept timeout. The helpers exist for all four languages, and the Kotlin one ships its own Android module.
+- **Mobile apps.** An iOS app with a Swift `TearHostApp`, or an Android app with a Kotlin `TearHostApp` (Compose included, on a paused `MainTestClock`), runs as a host on a simulator, emulator or device and dials in over loopback TCP — `adb reverse` on Android, the shared loopback of the simulator on iOS. The test, shrinking, replay and recording are the same.
+- **`tear test`** runs `*.tear.ts`, `*.system.ts`, `*.tear.tsx`, Rust crates that depend on `tear-host`, and any host command given with `--host`, or waits for a host started elsewhere with `--listen` (a Unix socket path or a loopback TCP address). It finds failures, shrinks them, prints `tpbt1_` replay tokens, and `--replay` reproduces them exactly.
 - **`tear view`** plays a recording (`--record`), summarizes it (`--info`) or exports an MP4; `tear view --explore` serves the live state tree for tests, systems and components.
 - **`tear export`** compiles a token into a standalone Vitest, Jest or Bun regression test that replays the actions through the test itself; **`tear pin`** keeps tokens in `tear.pins.json` and exports them in a batch.
 
@@ -38,7 +40,7 @@ Three native libraries (`@anomaly/tear/pbt`, `tear-pbt`, `TearPBT`) over one Rus
 
 ### One CLI
 
-`tear test`, `tear export`, `tear pin`, `tear view`, `tear det`, `tear pbt verify`, `tear doctor` and `tear init`, with human-readable output or `--json`, and exit codes 0 pass, 1 fail, 2 bounded or inconclusive, 3 usage or infrastructure error.
+`tear test`, `tear export`, `tear pin`, `tear view`, `tear det`, `tear pbt verify`, `tear doctor` and `tear init`, with human-readable output or `--json`, and exit codes 0 pass, 1 fail, 2 bounded or inconclusive, 3 usage or infrastructure error. `tear test --listen` takes a Unix socket or a loopback TCP address, and `tear init --kind host` scaffolds a TypeScript, Rust, Swift or Kotlin host.
 
 ## Known issues
 
@@ -47,6 +49,11 @@ Three native libraries (`@anomaly/tear/pbt`, `tear-pbt`, `TearPBT`) over one Rus
 - **Shrinking is bounded.** `--max-trials` and `--max-stalls` cap a shrink; a failure that replays very slowly may stop at a larger step list than its minimum. `--no-shrink` returns the token as found.
 - **Exported regression tests cover TypeScript targets.** `tear export` and `tear pin` compile `*.tear.ts`, `*.system.ts` and `*.tear.tsx` files. Rust and Swift hosts replay through `tear test --replay` and their own suites.
 - **The browser and Cloudflare adapters need their toolchains.** `browser()` needs Chromium through Playwright; `cloudflare()` runs under Bun. `tear doctor` reports what's missing.
+- **A device only has the TCP channel.** An app in a simulator or on a phone inherits no descriptors and can't reach the machine's file system, so `TEAR_CHANNEL_FDS` and a Unix socket outside its sandbox are out. It dials in over loopback TCP, through `adb reverse` (Android) or a USB port forward (an iPhone or iPad); the simulator shares the Mac's loopback.
+- **`--listen` is still one host and one test.** It doesn't run a system's hosts and doesn't take components. A test that needs several apps on a device composes them as one host.
+- **No native determinism on a device.** Ring 0–2 is a desktop feature; a mobile run's determinism is what the host provides (a virtual clock, a task scheduler on the app's own tasks) plus the platform's real threads and I/O.
+- **The Kotlin host is the newest helper.** It is held to the same protocol fixtures as Rust, TypeScript and Swift, but it has less field time than they do, and its Android module needs a real SDK (the core JVM library builds without one).
+- **Device setup is on you.** tear starts no simulator and installs nothing on a device: Xcode or `xcodebuild`, `adb reverse`, and a Gradle instrumentation task are the user's commands, and the 30-second dial-in timeout is the window to get them going.
 
 ## Not planned for now
 
@@ -57,10 +64,14 @@ Ideas that have been considered and set aside, with the reason. Each will be rev
 | Using an app's own test hooks, such as a built-in simulation mode | Not until there's a generic way to do it: nothing app-specific goes in tear. |
 | Codecs for one provider's wire format | tear ships only generic codecs (HTTP, JSON, text and bytes, server-sent events). |
 | An in-process task hook for a runtime that doesn't expose its ready queue (Tokio, say) | `tear_host::StepScheduler` and `@anomaly/tear/host/effect` cover hosts that schedule their own tasks; bring more back when a native host needs it. |
+| UI-level automation on a phone (XCUITest taps, UIAutomator by accessibility id) | tear drives the app's own model through a host, not its pixels. The host runs inside the app or its test target; a tap that only exists in the view tree is not an action it can choose. |
+| Ring 0–2 determinism inside a simulator or device | The sandbox, shims and injected clock are desktop mechanisms. On a phone the platform owns the process and forbids what they patch, so mobile determinism stays host-side. |
 
 ## Decisions already made
 
 - **One kind of test.** A test opens the real app; there is no separate model process and no in-memory exploration. Reference state is optional.
+- **A dial-in host is a host, not a bridge.** A phone app connects to the same protocol over a socket or loopback TCP and says the same hello; there is no in-app test harness, no second protocol and no special RPC for mobile. Port forwarding is the platform's problem, not tear's.
+- **Kotlin is one generic helper.** `hosts/kotlin` mirrors the Swift and Rust helpers and holds nothing app-specific; the Android module adds a clock, an instrumentation runner and transports, and is included only when an SDK is present.
 - **CI runs a narrow check.** GitHub Actions checks the TypeScript hosts and Rust clippy; the full suite runs locally before each merge. See [Contributing](/tear-docs/project/contributing/#local-checks).
 - **This book is the only user documentation.** The repository's `docs/` folder holds internal docs only: an [architecture overview](https://github.com/anomalyco/tear/blob/dev/docs/architecture/overview.md), design history and research, and the [plans](https://github.com/anomalyco/tear/blob/dev/docs/plans/README.md) this page is drawn from.
 

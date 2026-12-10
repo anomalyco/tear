@@ -20,8 +20,10 @@ Follow this page once per machine. Install the CLI first: everything in the [Qui
 | **The `tear` CLI & TypeScript SDK** (`@anomaly/tear`) | Bun or Node.js (installs the prebuilt native `tear` binary automatically); Rust and Cargo (stable) only to build from source | Linux, macOS, Windows |
 | **Model-based tests in TypeScript** (`@anomaly/tear/mbt`: `*.tear.ts`, `*.system.ts`, `*.tear.tsx`) | The `tear` CLI and Bun; Node.js 26 or later only for `js({ engine: "node" })` hosts; `ffmpeg` only for `tear view --video` | Linux, macOS, Windows |
 | **Model-based tests in Rust** (`tear-host`) | Rust and Cargo; the test is a crate binary that calls `serve_tests`, built and run by `tear test` | Linux, macOS, Windows |
-| **Model-based tests in Swift** (`TearHost`) | Swift 6.0 or later; the test is a host binary that calls `serveTests` | Linux, macOS |
-| **Hosts** in TypeScript, Rust or Swift | Bun (`@anomaly/tear/host`), Cargo (`tear-host`), Swift 6.0+ (`TearHost`) | Linux, macOS, Windows (Swift: Linux, macOS) |
+| **Model-based tests in Swift** (`TearHost`) | Swift 6.0 or later; the test is a host binary that calls `serveTests` | Linux, macOS, iOS |
+| **Model-based tests in Kotlin** (`tear-host`) | JDK 17 or later and Gradle; the test is a host on the JVM that calls `serveTests` | Linux, macOS, Windows (JVM); Android 7.0+ (API 24) for the Android module |
+| **Mobile apps** (iOS Simulator, Android emulator or device) | For iOS: macOS with Xcode and an iOS simulator. For Android: an Android SDK with `platform-tools` (`adb`) and an emulator or a USB device. | `tear test` runs on the machine; the app runs on the simulator or device |
+| **Hosts** in TypeScript, Rust, Swift or Kotlin | Bun (`@anomaly/tear/host`), Cargo (`tear-host`), Swift 6.0+ (`TearHost`), JDK 17+ and Gradle (`tear-host`) | Linux, macOS, Windows (Swift: Linux, macOS, iOS; Kotlin: JVM and Android) |
 | **Browser components** (`*.tear.tsx`) | `@anomaly/tear-browser` (Playwright/Chromium) | Linux, macOS, Windows |
 | **Cloudflare apps** (Workers, Durable Objects, D1, KV) | `@anomaly/tear-cloudflare` (`workerd`) | Linux, macOS, Windows |
 | **Property tests in TypeScript** (`@anomaly/tear/pbt`) | Bun or Node.js. Adapters also exist for Node.js's `node:test`, Vitest and Jest. | Linux, macOS, Windows |
@@ -30,10 +32,10 @@ Follow this page once per machine. Install the CLI first: everything in the [Qui
 | **Static DST tests** (`tear export` into `@anomaly/tear/vitest`, `/jest`, `/bun`) | The `tear` CLI and the runner you target | Linux, macOS, Windows |
 | **Cross-language conformance** (`tear pbt verify`) | Bun, Python 3, Rust and Swift | Linux, macOS |
 
-tear's own development uses Rust 1.98, Bun 1.4 and Swift 6.2.3. Older stable toolchains may work but aren't tested.
+tear's own development uses Rust 1.98, Bun 1.4 and Swift 6.2.3. A Kotlin host builds with JDK 17 or later and Gradle 8.11 or later (9.x for the Android module). Older stable toolchains may work but aren't tested.
 
 <Aside type="note" title="TypeScript via npm; Rust & Swift via checkout or Git">
-TypeScript projects install the all-in-one `@anomaly/tear` npm package (the native `tear` CLI binary via platform optional dependencies, plus `/pbt`, `/mbt`, `/host`, `/dst`, `/bun`, `/vitest`, and `/jest` exports), plus the optional `@anomaly/tear-browser` and `@anomaly/tear-cloudflare` adapters. Rust and Swift libraries come from a local checkout (or Git repository) via `tear init`: a CLI installed with `cargo install --git` pins the release's Git tag rather than a path into cargo's source cache, so the scaffold can be committed.
+TypeScript projects install the all-in-one `@anomaly/tear` npm package (the native `tear` CLI binary via platform optional dependencies, plus `/pbt`, `/mbt`, `/host`, `/dst`, `/bun`, `/vitest`, and `/jest` exports), plus the optional `@anomaly/tear-browser` and `@anomaly/tear-cloudflare` adapters. Rust, Swift and Kotlin libraries come from a local checkout (or Git repository) via `tear init --kind host`.
 </Aside>
 
 ## Install for TypeScript (npm)
@@ -168,9 +170,12 @@ A host serves one or more tests over tear's protocol. Scaffold one in the langua
 tear init my-ts-host --kind host --lang typescript
 tear init my-rust-host --kind host --lang rust
 tear init my-swift-host --kind host --lang swift
+tear init my-kotlin-host --kind host --lang kotlin
 ```
 
-A TypeScript host runs with `tear test --host 'bun host.ts'`; a Rust crate is found and built by `tear test path/to/Cargo.toml`; a Swift host is a binary you build and pass to `tear test --host`. Each scaffold implements the same `Test` / `TearTest` hooks: `open`, `choices`, `act`, `check`.
+A TypeScript host runs with `tear test --host 'bun host.ts'`; a Rust crate is found and built by `tear test path/to/Cargo.toml`; a Swift host is a binary you build and pass to `tear test --host`; a Kotlin host is a Gradle project whose `main` serves from `TEAR_SOCKET`, so it runs the same way, or you start it yourself and pass `--listen`. Each scaffold implements the same `Test` / `TearTest` hooks: `open`, `choices`, `act`, `check`.
+
+`--lang kotlin` is for hosts only: tests are written in TypeScript, whatever the app's language.
 
 ### Property tests
 
@@ -200,6 +205,32 @@ You don't install the property-testing libraries globally. Scaffold a project, o
   </TabItem>
 </Tabs>
 
+## Mobile testing
+
+An app on a phone or in a simulator can't be started by tear: the platform owns the process, and a sandboxed app inherits none of tear's descriptors. Instead, the app's host **dials in** to a listener tear opened, over loopback TCP or a Unix socket. [Mobile apps](/tear-docs/mbt/mobile/) is the full guide; this is the setup.
+
+**What you need.**
+
+- **iOS:** macOS with Xcode and an iOS simulator. The `TearHost` package is added to the app or its test target. The simulator shares the Mac's loopback, so `--listen 127.0.0.1:9000` works as it does for any host.
+- **Android:** an Android SDK with `platform-tools` (for `adb`), a JDK, and an emulator or a USB device. The app depends on `tear-host` (and `tear-host-android` for Compose and the instrumentation runner).
+
+**Run one.** Start tear first; it waits up to 30 seconds for the dial:
+
+```sh
+tear test tests/counter.tear.ts --listen 127.0.0.1:9000
+```
+
+Then start the app's host. On Android, forward the port and run the instrumented test:
+
+```sh
+adb reverse tcp:9000 tcp:9000
+./gradlew :app:connectedDebugAndroidTest
+```
+
+On iOS, run the app or its test target from Xcode, or with `xcodebuild test`, and let the host dial `127.0.0.1:9000`. A physical iPhone or iPad has no shared loopback: forward a port from the Mac (usbmuxd's `iproxy`) or use the simulator.
+
+**What doesn't change.** The test file, the choices, the assertions, shrinking, replay and recording are all the same. What doesn't run on a device is native determinism: there is no Ring 0–2 sandbox inside an app, so determinism is what the host provides (a virtual clock, a task scheduler), and the rest is the app's real threads and I/O.
+
 ## Native determinism (Ring 1)
 
 Ring 1 (`tear-det`) is **default-on across all three desktop platforms**, with no manual setup required:
@@ -212,26 +243,31 @@ Ring 1 (`tear-det`) is **default-on across all three desktop platforms**, with n
 
 Non-browser process hosts launched by `tear test`, workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest`, and `@anomaly/tear/bun`, and processes started with `tear det exec` enable Ring 1 by default (set `TEAR_DET=0` to opt out for debugging). `browser()` hosts (including `*.tear.tsx` components) use Ring-2 CDP `VirtualTime`, and local-host tests can opt into Ring 1 with `TEAR_DET=1`.
 
+Ring 1 is a desktop feature. A host inside an iOS or Android app gets no native sandbox and no injected shims: a mobile run's determinism is what the host provides (its virtual clock, its task scheduler) and the platform's own scheduling. That is why the [mobile page](/tear-docs/mbt/mobile/) talks about host-side determinism rather than rings.
+
 ## Check your machine
 
 ```sh
 tear doctor
 ```
 
-`tear doctor` reports your OS and architecture and which of the toolchains tear uses are on your `PATH`: `cargo` and `rustc` (Rust hosts and property tests), `bun` (TypeScript tests, hosts, systems and property tests; `TEAR_BUN` overrides it), and, optionally, `node` (`js({ engine: "node" })` hosts in systems; `TEAR_NODE` overrides it), `swift` (Swift hosts and `TearPBT`) and `ffmpeg` (`tear view --video`; `TEAR_FFMPEG` overrides it). A machine with everything installed prints lines like these:
+`tear doctor` reports your OS and architecture and which of the toolchains tear uses are on your `PATH`: `cargo` and `rustc` (Rust hosts and property tests), `bun` (TypeScript tests, hosts, systems and property tests; `TEAR_BUN` overrides it), and, optionally, `node` (`js({ engine: "node" })` hosts in systems; `TEAR_NODE` overrides it), `swift` (Swift hosts and `TearPBT`), `java` (Kotlin hosts), `adb` (Android Emulator/devices), `simctl` (iOS Simulator on macOS), and `ffmpeg` (`tear view --video`; `TEAR_FFMPEG` overrides it). A machine with everything installed prints lines like these:
 
 ```text
 PASS tear doctor
-  Host: linux/x86_64
-  cargo: cargo 1.98.1 (797e8a9bc 2026-08-05)
-  rustc: rustc 1.98.1 (48a229cea 2026-09-01)
+  Host: macos/aarch64
+  cargo: cargo 1.99.1 (...)
+  rustc: rustc 1.99.1 (...)
   bun: 1.4.2
   node: v26.7.0
-  swift: Swift version 6.2.3 (swift-6.2.3-RELEASE)
-  ffmpeg: ffmpeg version n9.0.1 Copyright (c) 2000-2026 the FFmpeg developers
+  swift: swift-driver version: ...
+  java: openjdk version "21.0.5" ...
+  adb: Android Debug Bridge version ...
+  simctl: (installed)
+  ffmpeg: ffmpeg version ...
 ```
 
-A missing toolchain is listed as `not found`, with what it's for, and never fails the check: install only what the parts you use need. `tear doctor` exits with `0` on Linux and macOS, and with `2` on any other OS, where tear is untested. `tear doctor --json` reports the same as one JSON document, with a `toolchains` entry per tool.
+A missing toolchain is listed as `not found`, with what it's for, and never fails the check: install only what the parts you use need. `tear doctor` exits with `0` on Linux, macOS and Windows, and with `2` on any other OS, where tear is untested. `tear doctor --json` reports the same as one JSON document, with a `toolchains` entry per tool.
 
 ## Next
 
@@ -240,4 +276,5 @@ A missing toolchain is listed as `not found`, with what it's for, and never fail
   <LinkCard title="Choosing a layer" href="/tear-docs/start/choosing-a-layer/" description="Decide which part of tear fits what you're testing." />
   <LinkCard title="Writing tests" href="/tear-docs/mbt/writing-tests/" description="The test object: choices, optional state and assertions." />
   <LinkCard title="CLI reference" href="/tear-docs/reference/cli/" description="Every command and flag." />
+  <LinkCard title="Mobile apps" href="/tear-docs/mbt/mobile/" description="Test an iOS or Android app through a host that dials in." />
 </CardGrid>
