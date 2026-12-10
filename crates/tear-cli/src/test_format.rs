@@ -59,8 +59,10 @@ OPTIONS:
   --jobs <N>          Tests run at once, counted in processes (default: the number of CPUs); a
                       MySQL host is two (its host and its server); one system alone runs its trials
                       on up to N workers
-  --listen <PATH>     Don't start the host: wait for one started elsewhere to dial this Unix
-                      socket (give it TEAR_SOCKET=<PATH>); one test, a host process suite
+  --listen <ADDR>     Don't start the host: wait for one started elsewhere to dial in. ADDR is a
+                      Unix socket path or a loopback TCP address (127.0.0.1:PORT, localhost:PORT,
+                      [::1]:PORT; port 0 picks one and is printed); the host gets TEAR_SOCKET.
+                      One test: with no target, the one the dialing host serves (--test picks it)
   --conditions <C>    Export conditions for every Bun process of a *.tear.ts, *.system.ts or
                       *.tear.tsx file (comma-separated or repeated)
   --json              Emit structured JSON on stdout

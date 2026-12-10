@@ -1,12 +1,21 @@
-//! A host started somewhere else (a docker-compose service, a fixture) that dials tear's socket
-//! (`TEAR_SOCKET`) and says hello. The same frames as a process host follow on that
-//! connection, one trial after another.
+//! A host started somewhere else (a docker-compose service, a fixture, an emulator app) that
+//! dials tear's socket (`TEAR_SOCKET`) and says hello. The same frames as a process host follow
+//! on that connection, one trial after another.
+//!
+//! A host can dial a Unix socket path where the platform has one (protected by the filesystem's
+//! permissions), or a loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT`) everywhere: an
+//! Android emulator, a tunnel or `adb reverse` reach the same listener. TCP is loopback-only
+//! unless a caller passes a non-loopback address straight to [`SocketLink::listen_addr`].
 
 use super::{format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -19,19 +28,230 @@ use tear_protocol::{decode_hello, Limits, OpenCall, ProtocolError};
 /// The longest hello line read from a host that dials in, newline included.
 const MAX_HELLO_BYTES: usize = 64 * 1024;
 
+/// What a host dials: a Unix socket path where the platform has one, or a TCP address anywhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListenTarget {
+    /// A Unix socket path, given to the host as `TEAR_SOCKET`.
+    #[cfg(unix)]
+    Unix(PathBuf),
+    /// A TCP address. Only loopback addresses are accepted by [`parse_listen_target`].
+    Tcp(SocketAddr),
+}
+
+/// Parses a `--listen` value: a loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT`,
+/// `localhost:PORT`, each with an optional `tcp://` prefix and port 0) or, where the platform
+/// has Unix sockets, a path.
+///
+/// Non-loopback addresses are refused: a dial-in listener that isn't on this machine is reachable
+/// by anything on the network, so a remote device should use `adb reverse` or a tunnel instead.
+pub fn parse_listen_target(raw: &str) -> Result<ListenTarget, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(
+            "--listen needs a Unix socket path or a loopback TCP address (127.0.0.1:PORT)"
+                .to_owned(),
+        );
+    }
+    let tcp_prefixed = raw.starts_with("tcp://");
+    let rest = raw.strip_prefix("tcp://").unwrap_or(raw);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.is_empty() {
+        return Err(format!(
+            "--listen {raw}: tcp:// needs an address like 127.0.0.1:0"
+        ));
+    }
+    if let Ok(addr) = rest.parse::<SocketAddr>() {
+        if !addr.ip().is_loopback() {
+            return Err(loopback_only(rest));
+        }
+        return Ok(ListenTarget::Tcp(addr));
+    }
+    if let Some((host, port)) = rest.rsplit_once(':') {
+        if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
+            let Ok(port) = port.parse::<u16>() else {
+                return Err(format!(
+                    "--listen {rest}: {port} is not a TCP port (0-65535)"
+                ));
+            };
+            let addr = if host == "localhost" {
+                SocketAddr::from(([127, 0, 0, 1], port))
+            } else {
+                match host.parse::<IpAddr>() {
+                    Ok(ip) if ip.is_loopback() => SocketAddr::new(ip, port),
+                    _ => return Err(loopback_only(rest)),
+                }
+            };
+            return Ok(ListenTarget::Tcp(addr));
+        }
+    }
+    if tcp_prefixed || matches!(rest, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
+        return Err(format!(
+            "--listen {rest}: a TCP address needs a port (127.0.0.1:PORT)"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        Ok(ListenTarget::Unix(PathBuf::from(rest)))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(format!(
+            "--listen {rest}: a host that dials in on this platform needs a loopback TCP address \
+             like 127.0.0.1:0 (or tcp://127.0.0.1:PORT)"
+        ))
+    }
+}
+
+fn loopback_only(what: &str) -> String {
+    format!(
+        "--listen {what}: --listen TCP only binds loopback addresses (127.0.0.1:PORT, [::1]:PORT \
+         or localhost:PORT); use adb reverse or a tunnel for remote devices"
+    )
+}
+
+/// The socket a host dials, on either transport.
+enum Listener {
+    #[cfg(unix)]
+    Unix {
+        listener: UnixListener,
+        path: PathBuf,
+    },
+    Tcp {
+        listener: TcpListener,
+    },
+}
+
+impl Listener {
+    fn accept(&self) -> io::Result<(Stream, Option<SocketAddr>)> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { listener, .. } => listener
+                .accept()
+                .map(|(stream, _)| (Stream::Unix(stream), None)),
+            Self::Tcp { listener } => listener
+                .accept()
+                .map(|(stream, peer)| (Stream::Tcp(stream), Some(peer))),
+        }
+    }
+
+    /// Removes the socket file a Unix listener leaves behind; TCP leaves nothing.
+    fn cleanup(&self) {
+        #[cfg(unix)]
+        if let Self::Unix { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// One accepted connection, on either transport.
+enum Stream {
+    #[cfg(unix)]
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(buf),
+            Self::Tcp(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(buf),
+            Self::Tcp(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.flush(),
+            Self::Tcp(stream) => stream.flush(),
+        }
+    }
+}
+
+impl Stream {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => Self::Unix(stream.try_clone()?),
+            Self::Tcp(stream) => Self::Tcp(stream.try_clone()?),
+        })
+    }
+
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.set_nonblocking(on),
+            Self::Tcp(stream) => stream.set_nonblocking(on),
+        }
+    }
+
+    /// Nagle does not exist on a Unix socket, so that arm is a no-op.
+    fn set_nodelay(&self, on: bool) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(_) => Ok(()),
+            Self::Tcp(stream) => stream.set_nodelay(on),
+        }
+    }
+
+    fn nodelay(&self) -> Option<bool> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+            Self::Tcp(stream) => stream.nodelay().ok(),
+        }
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.shutdown(how),
+            Self::Tcp(stream) => stream.shutdown(how),
+        }
+    }
+}
+
+/// A stream whose read timeout can be moved while a hello is read.
+trait TimedRead: Read {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+impl TimedRead for Stream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.set_read_timeout(timeout),
+            Self::Tcp(stream) => stream.set_read_timeout(timeout),
+        }
+    }
+}
+
 struct Connection {
     name: String,
-    stream: UnixStream,
+    stream: Stream,
     rx: Receiver<ReaderMsg>,
     in_flight: Arc<AtomicUsize>,
 }
 
-/// A [`HostLink`] that listens on a Unix socket for a host to dial in, with native stand-in
-/// services. The host's connection runs every trial; if it hangs up, the next trial waits for
-/// it (or another) to dial again.
+/// A [`HostLink`] that listens for a host to dial in (a Unix socket path or a loopback TCP
+/// address), with native stand-in services. The host's connection runs every trial; if it hangs
+/// up, the next trial waits for it (or another) to dial again.
 pub struct SocketLink {
-    path: PathBuf,
-    listener: UnixListener,
+    listener: Listener,
+    /// The path or the bound address, as the host is told it (`TEAR_SOCKET`).
+    display: String,
+    /// The bound address of a TCP listener, with port 0 resolved.
+    bound: Option<SocketAddr>,
     /// Only a host that says this name in its hello (`TEAR_HOST`) is taken.
     expect: Option<String>,
     accept_timeout: Duration,
@@ -45,10 +265,26 @@ pub struct SocketLink {
 }
 
 impl SocketLink {
+    fn base(listener: Listener, display: String, bound: Option<SocketAddr>) -> Self {
+        Self {
+            listener,
+            display,
+            bound,
+            expect: None,
+            accept_timeout: Duration::from_secs(30),
+            conn: None,
+            opened: false,
+            accepted: 0,
+            standins: Standins::default(),
+            limits: Limits::default(),
+        }
+    }
+
     /// Listens at `path`, which the host gets as `TEAR_SOCKET`. A socket already there (left by
     /// an earlier run) is replaced; anything else there (a file, a symlink, a directory) is left
     /// alone and refused.
-    pub fn listen(path: impl AsRef<Path>) -> std::io::Result<Self> {
+    #[cfg(unix)]
+    pub fn listen(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(&path)?,
@@ -60,30 +296,70 @@ impl SocketLink {
                 } else {
                     "a file"
                 };
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
                     format!(
                         "{} is {what}, not a socket: tear only replaces a stale socket there (give --listen a new path)",
                         path.display()
                     ),
                 ));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        let display = path.display().to_string();
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
-        Ok(Self {
-            path,
-            listener,
-            expect: None,
-            accept_timeout: Duration::from_secs(30),
-            conn: None,
-            opened: false,
-            accepted: 0,
-            standins: Standins::default(),
-            limits: Limits::default(),
-        })
+        Ok(Self::base(Listener::Unix { listener, path }, display, None))
+    }
+
+    /// Listens on a loopback TCP `addr` (port 0 takes an ephemeral one; read it back with
+    /// [`SocketLink::local_addr`]). The host gets `TEAR_SOCKET=<addr>`.
+    pub fn listen_addr(addr: SocketAddr) -> io::Result<Self> {
+        if !addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                loopback_only(&addr.to_string()),
+            ));
+        }
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let bound = listener.local_addr()?;
+        Ok(Self::base(
+            Listener::Tcp { listener },
+            bound.to_string(),
+            Some(bound),
+        ))
+    }
+
+    /// Listens on what a `--listen` value names: a loopback TCP address or a Unix socket path.
+    pub fn listen_on(target: &str) -> Result<Self, String> {
+        match parse_listen_target(target)? {
+            #[cfg(unix)]
+            ListenTarget::Unix(path) => {
+                Self::listen(&path).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            ListenTarget::Tcp(addr) => Self::listen_addr(addr).map_err(|e| format!("{addr}: {e}")),
+        }
+    }
+
+    /// The bound address of a TCP listener (None for a Unix socket).
+    pub const fn local_addr(&self) -> Option<SocketAddr> {
+        self.bound
+    }
+
+    /// The Unix socket path (None for a TCP listener).
+    #[cfg(unix)]
+    pub fn path(&self) -> Option<&Path> {
+        match &self.listener {
+            Listener::Unix { path, .. } => Some(path),
+            Listener::Tcp { .. } => None,
+        }
+    }
+
+    /// What the host is told to dial: `127.0.0.1:PORT` (the bound port) or the socket path.
+    pub fn display_addr(&self) -> String {
+        self.display.clone()
     }
 
     /// Takes only a host whose hello names it `name`.
@@ -98,13 +374,15 @@ impl SocketLink {
         self
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// How many host connections this link has taken.
     pub const fn accepted(&self) -> usize {
         self.accepted
+    }
+
+    /// Whether the connected host's socket has `TCP_NODELAY` set; None for a Unix socket or no
+    /// connection. A TCP host without it pays Nagle's delayed ACK on every step.
+    pub fn nodelay(&self) -> Option<bool> {
+        self.conn.as_ref()?.stream.nodelay()
     }
 
     fn accept(&mut self) -> Result<(), String> {
@@ -115,7 +393,12 @@ impl SocketLink {
                 return Err(self.no_host_dialed());
             }
             match self.listener.accept() {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
+                    // Before the hello is read: a benchmark that silently falls back to Nagle is
+                    // a lie, so a TCP host's failure to set it is said out loud.
+                    if let Err(e) = stream.set_nodelay(true) {
+                        eprintln!("tear: TCP_NODELAY on {}: {e}", self.display);
+                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     match self.greet(stream, remaining.max(Duration::from_millis(100))) {
                         Ok(conn) => {
@@ -124,19 +407,22 @@ impl SocketLink {
                             return Ok(());
                         }
                         // A connection that isn't our host is dropped; keep listening.
-                        Err(problem) => eprintln!(
-                            "tear: refused a connection on {}: {problem}",
-                            self.path.display()
-                        ),
+                        Err(problem) => {
+                            let from = peer.map_or_else(String::new, |p| format!(" from {p}"));
+                            eprintln!(
+                                "tear: refused a connection{from} on {}: {problem}",
+                                self.display
+                            );
+                        }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         return Err(self.no_host_dialed());
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
-                Err(e) => return Err(format!("accepting on {}: {e}", self.path.display())),
+                Err(e) => return Err(format!("accepting on {}: {e}", self.display)),
             }
         }
     }
@@ -144,15 +430,15 @@ impl SocketLink {
     fn no_host_dialed(&self) -> String {
         format!(
             "no host dialed {} within {:.1}s (start it with TEAR_SOCKET={})",
-            self.path.display(),
+            self.display,
             self.accept_timeout.as_secs_f64(),
-            self.path.display()
+            self.display
         )
     }
 
     /// Reads the host's hello (at most `MAX_HELLO_BYTES`, all of it within `timeout`), then hands
     /// the rest of the connection to a frame reader.
-    fn greet(&self, stream: UnixStream, timeout: Duration) -> Result<Connection, String> {
+    fn greet(&self, stream: Stream, timeout: Duration) -> Result<Connection, String> {
         stream.set_nonblocking(false).map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
         let line = read_hello(&mut reader, Instant::now() + timeout)?;
@@ -194,7 +480,10 @@ impl SocketLink {
 
 /// Reads up to the hello's newline, refusing a longer line or one that isn't done by `deadline`
 /// (a peer trickling bytes can't stretch it: each read waits only what's left).
-fn read_hello(reader: &mut BufReader<UnixStream>, deadline: Instant) -> Result<Vec<u8>, String> {
+fn read_hello<S: TimedRead>(
+    reader: &mut BufReader<S>,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
     let mut line = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -231,7 +520,7 @@ impl Drop for SocketLink {
     fn drop(&mut self) {
         self.hang_up();
         self.standins.stop();
-        let _ = std::fs::remove_file(&self.path);
+        self.listener.cleanup();
     }
 }
 
@@ -356,11 +645,14 @@ impl HostLink for SocketLink {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use tear_protocol::{encode_hello, Hello};
 
     /// A host that dialed in for describe: the open that reuses its connection is still its
     /// first open, so it keeps the first-open deadline.
+    #[cfg(unix)]
     #[test]
     fn a_dialed_in_host_keeps_the_first_open_deadline_until_it_opens() {
         let dir = tempfile::tempdir().unwrap();
@@ -395,5 +687,17 @@ mod tests {
             "a host that has opened keeps the shorter deadline"
         );
         drop(host.join().unwrap());
+    }
+
+    /// A TCP listener on port 0 reports the port the kernel chose, so a host can dial it.
+    #[test]
+    fn a_tcp_listener_reports_the_port_the_kernel_chose() {
+        let link = SocketLink::listen_addr("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = link.local_addr().expect("a TCP listener has an address");
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+        assert_ne!(addr.port(), 0, "port 0 is resolved to the bound port");
+        assert_eq!(link.display_addr(), addr.to_string());
+        #[cfg(unix)]
+        assert_eq!(link.path(), None, "a TCP listener has no path");
     }
 }

@@ -19,8 +19,10 @@ use tear_protocol::{
 /// - Started by tear: TEAR_CHANNEL_FDS names two descriptors (3,4): requests come in on the
 ///   first and frames go out on the second. stdin, stdout and stderr stay the app's, so nothing
 ///   it prints, before or after serve_tests, can reach the channel.
-/// - Started elsewhere, with TEAR_SOCKET set: the host dials tear's socket and says hello
-///   (dial, named TEAR_HOST or main).
+/// - Started elsewhere, with TEAR_SOCKET set: the host dials tear and says hello (dial, named
+///   TEAR_HOST or main). TEAR_SOCKET is a Unix socket path where the platform has one, or a
+///   loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost:PORT`, each with an
+///   optional `tcp://` prefix), which is what `tear test --listen 127.0.0.1:0` prints.
 /// - Neither: stdin and stdout, for driving a host by hand.
 pub fn serve_tests(tests: Vec<Box<dyn ErasedTest>>) -> io::Result<()> {
     #[cfg(unix)]
@@ -42,29 +44,112 @@ pub fn serve_tests(tests: Vec<Box<dyn ErasedTest>>) -> io::Result<()> {
         let input = io::BufReader::new(stream.try_clone()?);
         return serve_on_inner(tests, input, stream, true);
     }
-    #[cfg(unix)]
-    if let Some(path) = std::env::var_os("TEAR_SOCKET") {
+    if let Some(target) = std::env::var_os("TEAR_SOCKET") {
         let name = std::env::var("TEAR_HOST").unwrap_or_else(|_| "main".to_owned());
-        return dial(tests, path, &name);
+        return dial(tests, std::path::Path::new(&target), &name);
     }
     let stdin = io::stdin();
     serve_tests_on_chunked(tests, stdin.lock(), io::stdout())
 }
 
-/// Dials tear's socket at path, says hello as host name, and serves the tests on that
-/// connection until tear hangs up: for a host started outside tear that tear is listening for.
-#[cfg(unix)]
+/// Dials tear at `target`, says hello as host name, and serves the tests on that connection
+/// until tear hangs up: for a host started outside tear that tear is listening for.
+///
+/// `target` is a Unix socket path where the platform has one, or a loopback TCP address:
+/// `127.0.0.1:PORT`, `[::1]:PORT` or `localhost:PORT`, each with an optional `tcp://` prefix.
 pub fn dial(
     tests: Vec<Box<dyn ErasedTest>>,
-    path: impl AsRef<std::path::Path>,
+    target: impl AsRef<std::path::Path>,
     name: &str,
 ) -> io::Result<()> {
-    let mut stream = std::os::unix::net::UnixStream::connect(path)?;
-    stream.write_all(&tear_protocol::encode_hello(&tear_protocol::Hello::host(
-        name,
-    )))?;
-    let input = io::BufReader::new(stream.try_clone()?);
-    serve_on_inner(tests, input, stream, true)
+    let target = target.as_ref();
+    let hello = tear_protocol::encode_hello(&tear_protocol::Hello::host(name));
+    // A value that names a port is a TCP address; anything else is a Unix socket path (and a path
+    // that isn't UTF-8 is never an address).
+    let tcp = match target.to_str() {
+        Some(text) => tcp_dial_addr(text)?,
+        None => None,
+    };
+    if let Some(addr) = tcp {
+        let mut stream = std::net::TcpStream::connect(addr)?;
+        // Nagle would batch a frame behind a delayed ACK and stall the next step.
+        let _ = stream.set_nodelay(true);
+        stream.write_all(&hello)?;
+        let input = io::BufReader::new(stream.try_clone()?);
+        return serve_on_inner(tests, input, stream, true);
+    }
+    #[cfg(unix)]
+    {
+        let mut stream = std::os::unix::net::UnixStream::connect(target)?;
+        stream.write_all(&hello)?;
+        let input = io::BufReader::new(stream.try_clone()?);
+        serve_on_inner(tests, input, stream, true)
+    }
+    #[cfg(not(unix))]
+    {
+        Err(invalid(format!(
+            "TEAR_SOCKET {}: this platform has no Unix sockets; give a loopback TCP address like \
+             127.0.0.1:54321 (or tcp://127.0.0.1:PORT)",
+            target.display()
+        )))
+    }
+}
+
+/// The loopback TCP address a dial target names, if it names one: `tcp://HOST:PORT`, or a
+/// `HOST:PORT` with a numeric port. `None` when the value is a Unix socket path.
+fn tcp_dial_addr(raw: &str) -> io::Result<Option<std::net::SocketAddr>> {
+    let text = raw.trim();
+    let prefixed = text.starts_with("tcp://");
+    let rest = text.strip_prefix("tcp://").unwrap_or(text);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if !prefixed && !names_a_port(rest) {
+        return Ok(None);
+    }
+    let addr = parse_dial_addr(raw, rest)?;
+    if !addr.ip().is_loopback() {
+        return Err(invalid(format!(
+            "TEAR_SOCKET {raw}: a host dials a loopback address only (127.0.0.1:PORT, [::1]:PORT \
+             or localhost:PORT); reach another machine with adb reverse or a tunnel"
+        )));
+    }
+    Ok(Some(addr))
+}
+
+/// Whether the value looks like `HOST:PORT` with a numeric port (so a TCP address, not a path).
+fn names_a_port(text: &str) -> bool {
+    match text.rsplit_once(':') {
+        Some((host, port)) => {
+            !host.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Parses `HOST:PORT` (an IPv4 address, a bracketed IPv6 one, or `localhost`).
+fn parse_dial_addr(raw: &str, text: &str) -> io::Result<std::net::SocketAddr> {
+    use std::net::{IpAddr, SocketAddr};
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let (host, port) = text.rsplit_once(':').ok_or_else(|| {
+        invalid(format!(
+            "TEAR_SOCKET {raw}: expected HOST:PORT (127.0.0.1:54321) or a Unix socket path"
+        ))
+    })?;
+    let port: u16 = port.parse().map_err(|_| {
+        invalid(format!(
+            "TEAR_SOCKET {raw}: {port:?} is not a TCP port (0-65535)"
+        ))
+    })?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) => Ok(SocketAddr::new(ip, port)),
+        Err(_) => Err(invalid(format!(
+            "TEAR_SOCKET {raw}: a TCP dial target is 127.0.0.1:PORT, [::1]:PORT or localhost:PORT"
+        ))),
+    }
 }
 
 /// The serve loop over any reader and writer (used by serve_tests and by tests). A reply over

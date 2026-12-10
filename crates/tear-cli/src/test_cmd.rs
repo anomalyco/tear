@@ -60,7 +60,9 @@ struct Opts {
     no_build: bool,
     record: Option<PathBuf>,
     jobs: Option<usize>,
-    listen: Option<PathBuf>,
+    /// `--listen`: a Unix socket path or a loopback TCP address a host dials in on, as typed
+    /// (validated by `Opts::parse`, bound by `listen`).
+    listen: Option<String>,
     conditions: Vec<String>,
     host: Option<String>,
     /// `--time`: stop starting new trials once this much time has passed.
@@ -129,6 +131,11 @@ enum PlanKind {
         test: TestInfo,
     },
     System(Box<SystemFile>),
+    /// A host that dials in on `--listen` with no target: tear starts nothing, so the only
+    /// process count is the host's own (it is already running).
+    Listen {
+        test: TestInfo,
+    },
 }
 
 impl Plan {
@@ -140,6 +147,7 @@ impl Plan {
             PlanKind::Ts { test, .. }
             | PlanKind::Crate { test, .. }
             | PlanKind::Host { test, .. } => test.process_count(),
+            PlanKind::Listen { .. } => 0,
         }
     }
 }
@@ -157,6 +165,16 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     if let Some(host) = &opts.host {
         targets.push(Target::HostCommand(host.clone()));
     }
+    if opts.listen.is_some() && opts.host.is_some() {
+        return Err(CliError::new(
+            "--listen waits for a host started elsewhere; --host starts one",
+        ));
+    }
+    // `tear test --listen <ADDR>` with nothing else: the host dials in, so there is no target to
+    // find and nothing to discover.
+    if targets.is_empty() && opts.listen.is_some() {
+        return run_dialed_in(&selection.tests, &opts, &budget);
+    }
     if targets.is_empty() {
         targets = test_targets::discover()?;
     }
@@ -168,11 +186,6 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     if opts.listen.is_some() && targets.iter().any(Target::is_system) {
         return Err(CliError::new(
             "--listen takes one host; a system's hosts are started by tear",
-        ));
-    }
-    if opts.listen.is_some() && opts.host.is_some() {
-        return Err(CliError::new(
-            "--listen waits for a host started elsewhere; --host starts one",
         ));
     }
     let plans = plans_for(&targets, &selection.tests, &opts)?;
@@ -338,7 +351,10 @@ impl Opts {
                         Some(number(&value(args, &mut i, &flag, inline)?, &flag)?.max(1) as usize);
                 }
                 "--listen" => {
-                    o.listen = Some(PathBuf::from(value(args, &mut i, &flag, inline)?));
+                    // Parsed here so a bad address fails before any host is built or started.
+                    let raw = value(args, &mut i, &flag, inline)?;
+                    tear_run::parse_listen_target(&raw).map_err(CliError::new)?;
+                    o.listen = Some(raw);
                 }
                 "--conditions" => {
                     let raw = value(args, &mut i, &flag, inline)?;
@@ -745,12 +761,13 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
     } else {
         budget.labelled(plan.id.clone())
     };
-    if let Some(path) = &opts.listen {
-        let single = listen(path)?;
+    if let Some(raw) = &opts.listen {
+        let single = listen(raw)?;
         let test = match &plan.kind {
             PlanKind::Ts { test, .. }
             | PlanKind::Crate { test, .. }
-            | PlanKind::Host { test, .. } => test,
+            | PlanKind::Host { test, .. }
+            | PlanKind::Listen { test } => test,
             PlanKind::System(_) => {
                 return Err(CliError::new(
                     "--listen takes one host; a system's hosts are started by tear",
@@ -791,20 +808,69 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
             run_linked(single, plan, test, opts, &budget)
         }
         PlanKind::System(sys) => run_system(sys, opts, one, &budget),
+        // run_dialed_in binds the listener before it can describe the host, so it holds the warm
+        // SingleTest and calls run_linked itself; nothing else builds this kind.
+        PlanKind::Listen { .. } => Err(CliError::new(
+            "internal: a dial-in plan is run by --listen alone",
+        )),
     }
 }
 
-#[cfg(unix)]
-fn listen(path: &std::path::Path) -> CliResult<SingleTest<tear_run::SocketLink>> {
-    SingleTest::listen(path).map_err(|e| CliError::new(format!("--listen {}: {e}", path.display())))
+/// Binds what `--listen` names (a Unix socket path or a loopback TCP address) and says where on
+/// stderr, so `--listen 127.0.0.1:0` prints the port that was picked and `--json` stdout stays
+/// clean.
+fn listen(raw: &str) -> CliResult<SingleTest<tear_run::SocketLink>> {
+    let single = SingleTest::listen_on(raw).map_err(|e| {
+        // parse_listen_target's errors already name the flag and the value.
+        if e.contains("--listen") {
+            CliError::new(e)
+        } else {
+            CliError::new(format!("--listen {raw}: {e}"))
+        }
+    })?;
+    eprintln!("tear: listening on {}", single.host().link().display_addr());
+    Ok(single)
 }
 
-#[cfg(not(unix))]
-fn listen(path: &std::path::Path) -> CliResult<SingleTest<tear_run::ProcessLink>> {
-    Err(CliError::new(format!(
-        "--listen {}: a host that dials in needs a Unix socket",
-        path.display()
-    )))
+/// `tear test --listen <ADDR>` with no target: wait for the host that dials in, list the tests it
+/// serves, pick the one the ids name, and run it on that same warm connection.
+fn run_dialed_in(filters: &[String], opts: &Opts, budget: &Budget) -> CliResult<Outcome> {
+    let raw = opts.listen.clone().unwrap_or_default();
+    let mut single = listen(&raw)?;
+    let described = test_targets::describe(single.host_mut()).map_err(CliError::new)?;
+    let chosen = select(&described, filters);
+    let test = match chosen.as_slice() {
+        [one] => one.clone(),
+        [] => {
+            let ids: Vec<&str> = described.iter().map(|t| t.id.as_str()).collect();
+            return Err(CliError::new(if ids.is_empty() {
+                "--listen: the host that dialed in serves no tests".to_owned()
+            } else {
+                format!(
+                    "--listen: no test matched {}; the host serves {}: name one with --test",
+                    filters.join(", "),
+                    ids.join(", ")
+                )
+            }));
+        }
+        many => {
+            let ids: Vec<&str> = many.iter().map(|t| t.id.as_str()).collect();
+            return Err(CliError::new(format!(
+                "--listen takes one test, but {} matched ({}): name one with --test",
+                many.len(),
+                ids.join(", ")
+            )));
+        }
+    };
+    let plan = Plan {
+        id: test.id.clone(),
+        target: format!("--listen {raw}"),
+        kind: PlanKind::Listen { test: test.clone() },
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_linked(single, &plan, &test, opts, budget)
+    }))
+    .map_err(|p| CliError::new(panic_message(&*p)))?
 }
 
 fn run_system(sys: &SystemFile, opts: &Opts, one: bool, budget: &Budget) -> CliResult<Outcome> {

@@ -28,13 +28,62 @@ export interface Dialed {
   close(): void;
 }
 
-/** Dials tear's socket (`TEAR_SOCKET`) and says hello as host `name`. */
-export async function dial(path: string, name: string): Promise<Dialed> {
-  const socket = createConnection(path);
+/**
+ * The loopback TCP address `target` names, or undefined when it names an IPC socket path.
+ * `tcp://HOST:PORT` or `HOST:PORT` with a numeric port, where HOST is 127.0.0.1, [::1] or
+ * localhost; tear only ever listens on this machine, so anything else throws.
+ */
+function tcpTarget(target: string): { host: string; port: number } | undefined {
+  const text = target.trim();
+  const prefixed = text.startsWith("tcp://");
+  let rest = prefixed ? text.slice("tcp://".length) : text;
+  if (rest.endsWith("/")) rest = rest.slice(0, -1);
+  let host: string | undefined;
+  let port: string | undefined;
+  const bracketed = /^\[(.+)\]:(\d+)$/.exec(rest);
+  if (bracketed) {
+    host = bracketed[1];
+    port = bracketed[2];
+  } else {
+    const idx = rest.lastIndexOf(":");
+    if (idx > 0 && /^\d+$/.test(rest.slice(idx + 1))) {
+      host = rest.slice(0, idx);
+      port = rest.slice(idx + 1);
+    }
+  }
+  if (host === undefined || port === undefined) {
+    if (prefixed) throw new Error(`TEAR_SOCKET ${target}: tcp:// needs an address like 127.0.0.1:54321`);
+    return undefined;
+  }
+  const n = Number(port);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    throw new Error(`TEAR_SOCKET ${target}: ${port} is not a TCP port (0-65535)`);
+  }
+  const loopback = host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  if (!loopback) {
+    throw new Error(
+      `TEAR_SOCKET ${target}: a host dials a loopback address only (127.0.0.1:PORT, [::1]:PORT or localhost:PORT); reach another machine with adb reverse or a tunnel`,
+    );
+  }
+  return { host: host === "localhost" ? "127.0.0.1" : host, port: n };
+}
+
+/**
+ * Dials tear (`TEAR_SOCKET`) and says hello as host `name`: an IPC socket path, or a loopback
+ * TCP address (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost:PORT`, each with an optional
+ * `tcp://` prefix), which is what `tear test --listen 127.0.0.1:0` prints.
+ */
+export async function dial(target: string, name: string): Promise<Dialed> {
+  const tcp = tcpTarget(target);
+  const socket = tcp
+    ? createConnection({ host: tcp.host, port: tcp.port, allowHalfOpen: true })
+    : createConnection(target);
   await new Promise<void>((resolve, reject) => {
     socket.once("connect", resolve);
     socket.once("error", reject);
   });
+  // Nagle would batch a frame behind a delayed ACK and stall the next step.
+  if (tcp) socket.setNoDelay(true);
   socket.write(JSON.stringify({ v: SYSTEM_PROTOCOL_VERSION, hello: "host", name }) + "\n");
   const rl = createInterface({ input: socket, crlfDelay: Infinity });
   return {

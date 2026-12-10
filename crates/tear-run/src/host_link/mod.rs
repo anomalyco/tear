@@ -12,12 +12,10 @@
 #![allow(clippy::result_large_err)]
 
 mod process;
-#[cfg(unix)]
 mod socket;
 
 pub use process::{HostCommand, ProcessLink};
-#[cfg(unix)]
-pub use socket::SocketLink;
+pub use socket::{parse_listen_target, ListenTarget, SocketLink};
 
 use crate::schedule_channel::HostScheduleChannel;
 use crate::services::NativeServices;
@@ -1240,11 +1238,21 @@ impl LinkHost<ProcessLink> {
     }
 }
 
-#[cfg(unix)]
 impl LinkHost<SocketLink> {
     /// Listens at path (replacing a stale socket file) for a host to dial in.
+    #[cfg(unix)]
     pub fn listen(path: impl AsRef<Path>) -> std::io::Result<Self> {
         Ok(Self::new(SocketLink::listen(path)?))
+    }
+
+    /// Listens on a loopback TCP address for a host to dial in (port 0 for an ephemeral one).
+    pub fn listen_addr(addr: std::net::SocketAddr) -> std::io::Result<Self> {
+        Ok(Self::new(SocketLink::listen_addr(addr)?))
+    }
+
+    /// Listens on what a `--listen` value names: a loopback TCP address or a Unix socket path.
+    pub fn listen_on(target: &str) -> Result<Self, String> {
+        Ok(Self::new(SocketLink::listen_on(target)?))
     }
 }
 
