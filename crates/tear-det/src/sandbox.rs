@@ -1,0 +1,183 @@
+//! Ring-0 OS sandbox helpers (Linux `unshare`, `lo` `IFF_UP`, `ADDR_NO_RANDOMIZE`).
+
+use std::process::Command;
+
+/// Ring-0 pre-exec isolation settings.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SandboxConfig {
+    /// Disable ASLR via `personality(ADDR_NO_RANDOMIZE)` on Linux.
+    pub disable_aslr: bool,
+    /// Unshare `CLONE_NEWUSER | CLONE_NEWNET` on Linux (fails loudly if restricted).
+    pub isolate_network: bool,
+    /// Bring `lo` `IFF_UP | IFF_RUNNING` inside `CLONE_NEWNET`.
+    pub bring_up_loopback: bool,
+    /// Unshare `CLONE_NEWUTS` and set hostname to `hostname`.
+    pub isolate_uts: bool,
+    /// Canonical hostname set when `isolate_uts` is active.
+    pub hostname: String,
+}
+
+/// Applies async-signal-safe Ring-0 isolation directly to the current process on Linux.
+/// Fails loudly (returns an error) if namespace isolation was requested (`isolate_network` or
+/// `isolate_uts`) and `unshare` failed.
+#[cfg(target_os = "linux")]
+pub fn try_apply_in_current_process(cfg: &SandboxConfig) -> std::io::Result<()> {
+    // SAFETY: Only raw syscalls / async-signal-safe operations are executed.
+    unsafe {
+        if cfg.disable_aslr {
+            let pers = libc::personality(0xffff_ffff);
+            if pers >= 0 {
+                libc::personality(
+                    (pers as libc::c_ulong) | (libc::ADDR_NO_RANDOMIZE as libc::c_ulong),
+                );
+            }
+        }
+
+        if cfg.isolate_network || cfg.isolate_uts {
+            let uid = libc::getuid();
+            let gid = libc::getgid();
+            let mut flags = libc::CLONE_NEWUSER;
+            if cfg.isolate_network {
+                flags |= libc::CLONE_NEWNET;
+            }
+            if cfg.isolate_uts {
+                flags |= libc::CLONE_NEWUTS;
+            }
+            let mut rc = libc::unshare(flags);
+            let mut used_userns = true;
+            let mut first_err = None;
+            if rc != 0 {
+                first_err = Some(std::io::Error::last_os_error());
+                let fallback_flags = flags & !libc::CLONE_NEWUSER;
+                if libc::unshare(fallback_flags) == 0 {
+                    used_userns = false;
+                    rc = 0;
+                }
+            }
+            if rc != 0 {
+                let err = first_err.unwrap_or_else(std::io::Error::last_os_error);
+                let msg = b"tear-det: unshare() failed to isolate namespaces; pass --no-namespaces to disable namespace isolation\n";
+                let _ = libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len());
+                return Err(err);
+            }
+            if used_userns {
+                write_proc_raw(b"/proc/self/setgroups\0", b"deny");
+                let mut buf = [0u8; 48];
+                let len = fmt_id_map(uid, &mut buf);
+                write_proc_raw(b"/proc/self/uid_map\0", &buf[..len]);
+                let len = fmt_id_map(gid, &mut buf);
+                write_proc_raw(b"/proc/self/gid_map\0", &buf[..len]);
+            }
+            if cfg.isolate_uts && !cfg.hostname.is_empty() {
+                let _ = libc::sethostname(
+                    cfg.hostname.as_ptr().cast::<libc::c_char>(),
+                    cfg.hostname.len(),
+                );
+            }
+            if cfg.isolate_network && cfg.bring_up_loopback {
+                bring_up_loopback_raw();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies async-signal-safe Ring-0 isolation directly to the current process on Linux.
+/// Exits with code 126 and a diagnostic on stderr if requested namespace isolation fails.
+#[cfg(target_os = "linux")]
+pub fn apply_in_current_process(cfg: &SandboxConfig) {
+    if try_apply_in_current_process(cfg).is_err() {
+        // SAFETY: Async-signal-safe termination after writing the diagnostic to stderr.
+        unsafe { libc::_exit(126) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn try_apply_in_current_process(_cfg: &SandboxConfig) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_in_current_process(_cfg: &SandboxConfig) {}
+
+/// Applies async-signal-safe Ring-0 isolation hooks to `cmd` via `pre_exec` on Linux.
+#[cfg(target_os = "linux")]
+pub fn apply_to_command(cmd: &mut Command, cfg: &SandboxConfig) {
+    use std::os::unix::process::CommandExt;
+
+    if !cfg.disable_aslr && !cfg.isolate_network && !cfg.isolate_uts {
+        return;
+    }
+
+    let cfg = cfg.clone();
+
+    // SAFETY: `try_apply_in_current_process` only uses async-signal-safe raw syscalls.
+    unsafe {
+        cmd.pre_exec(move || try_apply_in_current_process(&cfg));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_to_command(_cmd: &mut Command, _cfg: &SandboxConfig) {}
+
+#[cfg(target_os = "linux")]
+unsafe fn write_proc_raw(path_nul: &[u8], data: &[u8]) {
+    let fd = libc::open(
+        path_nul.as_ptr().cast::<libc::c_char>(),
+        libc::O_WRONLY | libc::O_CLOEXEC,
+    );
+    if fd >= 0 {
+        let _ = libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len());
+        libc::close(fd);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fmt_id_map(id: u32, out: &mut [u8; 48]) -> usize {
+    // Format "<id> <id> 1\n" (preserves caller's non-root UID inside the user namespace).
+    let mut digits = [0u8; 10];
+    let mut n = id;
+    let mut dlen = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+    }
+    let mut pos = 0usize;
+    for i in (0..dlen).rev() {
+        out[pos] = digits[i];
+        pos += 1;
+    }
+    out[pos] = b' ';
+    pos += 1;
+    for i in (0..dlen).rev() {
+        out[pos] = digits[i];
+        pos += 1;
+    }
+    for &b in b" 1\n" {
+        out[pos] = b;
+        pos += 1;
+    }
+    pos
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn bring_up_loopback_raw() {
+    let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+    if s < 0 {
+        return;
+    }
+    let mut ifr: libc::ifreq = std::mem::zeroed();
+    ifr.ifr_name[0] = b'l' as libc::c_char;
+    ifr.ifr_name[1] = b'o' as libc::c_char;
+    if libc::ioctl(s, libc::SIOCGIFFLAGS, &mut ifr) == 0 {
+        ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        let _ = libc::ioctl(s, libc::SIOCSIFFLAGS, &ifr);
+    }
+    libc::close(s);
+}

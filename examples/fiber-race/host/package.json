@@ -1,0 +1,19 @@
+{
+  "name": "tear-example-fiber-race-host",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "test:tear": "tear test wallet.tear.ts --fixed --schedule random --runs 200",
+    "test:tear:bugs": "sh -c 'for bug in lost-update double-hold; do tear test wallet.tear.ts --bug-name \"$bug\" --schedule random --runs 100; test $? -eq 1 || exit 1; done'"
+  },
+  "dependencies": {
+    "@anomaly/tear": "workspace:*",
+    "effect": "4.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3"
+  }
+}

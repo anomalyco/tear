@@ -1,0 +1,12 @@
+[package]
+name = "tear-mbt-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The engine for tests that drive real apps: seeded choice tapes, concurrent rounds, systems, shrinking and replay"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+tear-pbt-core = { path = "../tear-pbt-core", version = "0.1.0" }
+tear-protocol = { path = "../tear-protocol", version = "0.1.0" }

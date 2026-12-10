@@ -1,0 +1,445 @@
+name: Release
+# Dispatch on dev to publish to npm and create the GitHub Release.
+
+# Publishes all 9 @anomaly/tear* packages to npm via OIDC Trusted Publishing
+# and creates the GitHub Release with 6-platform native CLI archives.
+#
+# Trusted Publishing binding (npmjs.com):
+#   - Repo:        anomalyco/tear
+#   - Workflow:    release.yml
+#   - Environment: release (restricted to branch dev)
+#   - Runner:      ubuntu-24.04 (GitHub-hosted Ubuntu required for OIDC)
+#
+# Security & trigger model:
+# - pull_request (targeting dev on release paths) runs checks, 6-OS native
+#   builds, and full npm staging/install validation without publishing.
+# - workflow_dispatch on dev runs the full pipeline; publish runs in the
+#   release environment with ZERO repo checkout and ZERO repo scripts, publishes
+#   all 9 pre-packed tarballs via OIDC (6 CLI binary packages first, then
+#   @anomaly/tear, @anomaly/tear-browser, @anomaly/tear-cloudflare), attests
+#   dist/SHA256SUMS, tags v<VERSION> at the built SHA, and creates the GitHub
+#   Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run full build, staging, and npm publish --dry-run without publishing, tagging, or creating a release
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    branches:
+      - dev
+    paths:
+      - .github/workflows/release.yml
+      - crates/tear-cli/**
+      - crates/tear-det/**
+      - npm/**
+      - hosts/browser/package.json
+      - hosts/cloudflare/package.json
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Checks and version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Require dev for workflow_dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" != refs/heads/dev ]]; then
+            echo "::error::Dispatch the release from dev, not $REF."
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          rustup default stable
+      - id: version
+        name: Validate versions
+        run: |
+          bun npm/scripts/stage-release.ts --check
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tear-cli") | .version')"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid tear-cli version '$version'."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "Preparing @anomaly/tear@$version from $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+      - run: cargo clippy -p tear-cli -- -D warnings
+
+  build:
+    name: Build Unix (${{ matrix.target }})
+    needs: checks
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: blacksmith-6vcpu-macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.checks.outputs.sha }}
+          persist-credentials: false
+      - name: Install Rust target
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          rustup default stable
+      - name: Build
+        run: cargo build --locked --release --target "${{ matrix.target }}" -p tear-cli --bin tear
+      - name: Smoke test
+        run: |
+          binary="target/${{ matrix.target }}/release/tear"
+          output="$("$binary" --version)"
+          test "$output" = "tear $VERSION"
+          smoke_out="$("$binary" det exec --no-namespaces -- /bin/sh -c "echo smoke-ok")"
+          grep -q 'smoke-ok' <<<"$smoke_out"
+      - name: Package
+        run: |
+          name="tear-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/tear" "dist/$name/"
+          cp README.md "dist/$name/"
+          shopt -s nullglob
+          for license in LICENSE*; do
+            cp "$license" "dist/$name/"
+          done
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tear-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (${{ matrix.target }})
+    needs: checks
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            arch: x64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      # Static MSVC CRT matches crates/tear-det/build.rs (/MT for tear_det.dll & tear_launch.exe)
+      # and avoids any VCRUNTIME140.dll dependency on tear.exe.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.checks.outputs.sha }}
+          persist-credentials: false
+      - name: Enable long dependency paths
+        run: git config --global core.longpaths true
+      # crates/tear-det/build.rs invokes cl.exe and lib.exe directly to build Detours, tmath,
+      # tear_det.dll, and tear_launch.exe.
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Install Rust toolchain and target
+        run: |
+          rustup toolchain install stable --profile minimal --target $env:CARGO_BUILD_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build
+        run: |
+          cargo build --locked --release --target $env:CARGO_BUILD_TARGET -p tear-cli --bin tear
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test
+        run: |
+          $binary = "target/$env:CARGO_BUILD_TARGET/release/tear.exe"
+          $output = & $binary --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($output -ne "tear $env:VERSION") { throw "Unexpected version output: $output" }
+      - name: Package
+        run: |
+          $name = "tear-$env:VERSION-$env:CARGO_BUILD_TARGET"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item "target/$env:CARGO_BUILD_TARGET/release/tear.exe" "dist/$name/"
+          Copy-Item README.md "dist/$name/"
+          Get-ChildItem -Path . -Filter "LICENSE*" -File | Copy-Item -Destination "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" $name
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tear-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  pack:
+    name: Stage, validate, and pack npm packages
+    needs: [checks, build, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.checks.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: 24.16.0
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          pattern: tear-*
+          merge-multiple: true
+      - name: Create checksums and manifest
+        working-directory: dist
+        run: |
+          sha256sum tear-*.tar.gz > SHA256SUMS
+          artifacts='[]'
+          while read -r sha256 archive; do
+            target="${archive#tear-${VERSION}-}"
+            target="${target%.tar.gz}"
+            artifacts="$(jq --arg target "$target" --arg archive "$archive" --arg sha256 "$sha256" '. + [{target: $target, archive: $archive, sha256: $sha256}]' <<<"$artifacts")"
+          done < SHA256SUMS
+          jq -n \
+            --arg version "$VERSION" \
+            --argjson artifacts "$artifacts" \
+            '{schema: 1, version: $version, artifacts: $artifacts}' \
+            > release-manifest.json
+          sha256sum release-manifest.json >> SHA256SUMS
+      - name: Stage all 9 npm packages
+        run: |
+          bun install --frozen-lockfile
+          bun run build:npm
+
+          extract_dir="$RUNNER_TEMP/tear-extracted"
+          rm -rf "$extract_dir" dist/npm dist/tarballs
+          mkdir -p "$extract_dir" dist/tarballs
+
+          targets=(
+            "linux-x64:x86_64-unknown-linux-gnu:tear"
+            "linux-arm64:aarch64-unknown-linux-gnu:tear"
+            "darwin-arm64:aarch64-apple-darwin:tear"
+            "darwin-x64:x86_64-apple-darwin:tear"
+            "win32-x64:x86_64-pc-windows-msvc:tear.exe"
+            "win32-arm64:aarch64-pc-windows-msvc:tear.exe"
+          )
+
+          for entry in "${targets[@]}"; do
+            IFS=':' read -r npm_target rust_target bin_name <<<"$entry"
+            archive="dist/tear-${VERSION}-${rust_target}.tar.gz"
+            tar -C "$extract_dir" -xzf "$archive"
+            bun npm/scripts/stage-release.ts \
+              --version "$VERSION" \
+              --target "$npm_target" \
+              --binary "$extract_dir/tear-${VERSION}-${rust_target}/$bin_name" \
+              --out dist/npm
+          done
+
+          bun npm/scripts/stage-release.ts \
+            --version "$VERSION" \
+            --meta \
+            --adapters \
+            --out dist/npm
+      - name: Validate and pack all 9 npm packages
+        run: |
+          packages=(
+            dist/npm/@anomaly/tear-cli-linux-x64
+            dist/npm/@anomaly/tear-cli-linux-arm64
+            dist/npm/@anomaly/tear-cli-darwin-arm64
+            dist/npm/@anomaly/tear-cli-darwin-x64
+            dist/npm/@anomaly/tear-cli-win32-x64
+            dist/npm/@anomaly/tear-cli-win32-arm64
+            dist/npm/@anomaly/tear
+            dist/npm/@anomaly/tear-browser
+            dist/npm/@anomaly/tear-cloudflare
+          )
+          for package in "${packages[@]}"; do
+            npm pack --dry-run "$package" >/dev/null
+            npm pack "$package" --pack-destination dist/tarballs >/dev/null
+          done
+
+          temporary="$(mktemp -d)"
+          cp \
+            "dist/tarballs/anomaly-tear-cli-linux-x64-${VERSION}.tgz" \
+            "dist/tarballs/anomaly-tear-${VERSION}.tgz" \
+            "dist/tarballs/anomaly-tear-browser-${VERSION}.tgz" \
+            "dist/tarballs/anomaly-tear-cloudflare-${VERSION}.tgz" \
+            "$temporary/"
+          npm install --prefix "$temporary" --ignore-scripts --no-package-lock --no-audit --no-fund "$temporary"/*.tgz
+          test "$("$temporary/node_modules/.bin/tear" --version)" = "tear $VERSION"
+          (cd "$temporary" && node --input-type=module -e 'import "@anomaly/tear/mbt"; import "@anomaly/tear/dst";')
+          rm -rf "$temporary" dist/npm
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [checks, pack]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.checks.outputs.version }}
+      SHA: ${{ needs.checks.outputs.sha }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      REPO_PRIVATE: ${{ github.event.repository.private }}
+    steps:
+      # ZERO repo checkout, ZERO bun, and ZERO repository scripts in this job.
+      # Node 24.16.0 bundles npm 11.13.0 (OIDC Trusted Publishing requires >=11.5.1).
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: 24.16.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: dist
+      - name: Verify checksums and package manifests
+        run: |
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+
+          expected=(
+            "@anomaly/tear-cli-linux-x64:anomaly-tear-cli-linux-x64-${VERSION}.tgz"
+            "@anomaly/tear-cli-linux-arm64:anomaly-tear-cli-linux-arm64-${VERSION}.tgz"
+            "@anomaly/tear-cli-darwin-arm64:anomaly-tear-cli-darwin-arm64-${VERSION}.tgz"
+            "@anomaly/tear-cli-darwin-x64:anomaly-tear-cli-darwin-x64-${VERSION}.tgz"
+            "@anomaly/tear-cli-win32-x64:anomaly-tear-cli-win32-x64-${VERSION}.tgz"
+            "@anomaly/tear-cli-win32-arm64:anomaly-tear-cli-win32-arm64-${VERSION}.tgz"
+            "@anomaly/tear:anomaly-tear-${VERSION}.tgz"
+            "@anomaly/tear-browser:anomaly-tear-browser-${VERSION}.tgz"
+            "@anomaly/tear-cloudflare:anomaly-tear-cloudflare-${VERSION}.tgz"
+          )
+
+          for entry in "${expected[@]}"; do
+            IFS=':' read -r expected_name filename <<<"$entry"
+            tarball="dist/tarballs/$filename"
+            test -f "$tarball"
+            IFS=$'\t' read -r name version install_scripts < <(
+              tar -xzOf "$tarball" package/package.json |
+              jq -r '[.name, .version, ((.scripts // {}) | (has("preinstall") or has("install") or has("postinstall")))] | @tsv'
+            )
+            [ "$name" = "$expected_name" ] || { echo "::error::$filename has name '$name', expected '$expected_name'."; exit 1; }
+            [ "$version" = "$VERSION" ] || { echo "::error::$name has version '$version', expected '$VERSION'."; exit 1; }
+            [ "$install_scripts" = false ] || { echo "::error::$name has an install script."; exit 1; }
+          done
+      - name: Publish npm packages via OIDC
+        run: |
+          # Clean user config so nothing can redirect the registry or supply a token:
+          # Trusted Publishing authenticates exclusively via the job's OIDC token.
+          printf 'registry=https://registry.npmjs.org/\n' > "$RUNNER_TEMP/npmrc"
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
+
+          flags=(--access public --tag latest)
+          if [ "$DRY_RUN" = 'true' ]; then
+            flags+=(--dry-run --provenance=false)
+          elif [ "$REPO_PRIVATE" = 'true' ]; then
+            # npm rejects sigstore provenance bundles from private GitHub repositories (E422);
+            # OIDC Trusted Publishing still authenticates cleanly with --provenance=false.
+            flags+=(--provenance=false)
+          else
+            flags+=(--provenance)
+          fi
+
+          # Publish order:
+          #   1. All 6 @anomaly/tear-cli-* platform binary packages first
+          #   2. @anomaly/tear (references the 6 CLI packages via optionalDependencies)
+          #   3. @anomaly/tear-browser and @anomaly/tear-cloudflare
+          order=(
+            "@anomaly/tear-cli-linux-x64:anomaly-tear-cli-linux-x64-${VERSION}.tgz"
+            "@anomaly/tear-cli-linux-arm64:anomaly-tear-cli-linux-arm64-${VERSION}.tgz"
+            "@anomaly/tear-cli-darwin-arm64:anomaly-tear-cli-darwin-arm64-${VERSION}.tgz"
+            "@anomaly/tear-cli-darwin-x64:anomaly-tear-cli-darwin-x64-${VERSION}.tgz"
+            "@anomaly/tear-cli-win32-x64:anomaly-tear-cli-win32-x64-${VERSION}.tgz"
+            "@anomaly/tear-cli-win32-arm64:anomaly-tear-cli-win32-arm64-${VERSION}.tgz"
+            "@anomaly/tear:anomaly-tear-${VERSION}.tgz"
+            "@anomaly/tear-browser:anomaly-tear-browser-${VERSION}.tgz"
+            "@anomaly/tear-cloudflare:anomaly-tear-cloudflare-${VERSION}.tgz"
+          )
+
+          for entry in "${order[@]}"; do
+            IFS=':' read -r name filename <<<"$entry"
+            if [ "$(npm view "$name@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
+              echo "Skipping $name@$VERSION (already published)."
+              continue
+            fi
+            npm publish "dist/tarballs/$filename" "${flags[@]}"
+          done
+      - uses: actions/attest@v4
+        if: inputs.dry_run == false && !github.event.repository.private
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Tag and create GitHub Release
+        if: inputs.dry_run == false
+        run: |
+          tag="v$VERSION"
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" >/dev/null
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS dist/release-manifest.json --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/release-manifest.json --verify-tag --title "$tag" --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi

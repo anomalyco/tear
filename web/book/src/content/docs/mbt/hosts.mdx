@@ -1,0 +1,390 @@
+---
+title: Hosts
+description: "A host starts and drives one real app: local hosts run in the test's process, process hosts in their own; both offer the virtual clock, task schedulers, concurrency, quiet waits, snapshots and files."
+sidebar:
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A **host** is where a real app runs for a test. Every test composes hosts by name: `hosts: { client: clientHost, edge: edgeHost }`. A **local host** (`host({...})`) runs its app in the test's own process. A **process host** (`js()`, `effectHost()`, `browser()`, `cloudflare()`) runs it in a process of its own, with tear carrying every message, clock reading and scheduling choice between nodes. You write the app and the host; the helper does the serving.
+
+<Aside type="tip" title="When to use this">
+Read this page when a test needs more than `open`, `choices`, `act`, `reply` and `check`:
+
+- the app's timers should run on virtual time, so a 5-minute timeout costs nothing (`clock: "virtual"`);
+- the app runs its own async tasks or fibers, and the order between them is where the bug lives (`scheduler`);
+- the app handles overlapping calls, and you want a race to be reproducible (`concurrency`, `--schedule`);
+- the app writes a file, spawns a child process or flushes a buffer before it's really quiet (`settle`);
+- several apps talk to each other, and their messages must cross through tear.
+
+**When not to:** one app with no timers, tasks or races needs none of this. Write the test on [Writing a test](/tear-docs/mbt/writing-tests/) and skip to [Guided runs](/tear-docs/mbt/guided-runs/).
+</Aside>
+
+## Local hosts
+
+A local host is one app in the test's process, declared with `host({...})`:
+
+```ts title="examples/rare-path-ts/rare-path.tear.ts (excerpt)"
+import { choice, expect, host, test } from "@anomaly/tear/mbt";
+import { UploadStore, type Status } from "./src/upload-store.ts";
+
+export const uploadHost = host<UploadStore, Act, Status, Status>({
+  open: (ctx) => new UploadStore(ctx.bug === BUG),
+  async act(store, action) {
+    await perform(store, action);
+    return store.status();
+  },
+  observe: (store) => store.status(),
+});
+
+export default test<Act, Ref, { store: typeof uploadHost }>({
+  id: "rare-path-ts",
+  bug: BUG,
+  hosts: { store: uploadHost },
+  // …
+});
+```
+
+| Hook | What it does |
+|---|---|
+| `open(ctx)` | Starts the app for one trial. May be async. |
+| `act(app, action, ctx)` | Performs one action on the app and returns its reply. May be async and may assert. |
+| `observe?(app, ctx)` | The app's snapshot at quiet; becomes `w.snapshots.<name>`. Read-only. May be async. |
+| `settle?(app, ctx)` | Waits for work tear can't see, after every step. |
+| `scheduler?(app)` | Returns the host's `HostScheduler`, or several (one per decision stream); the helper calls each at its own scheduling points. |
+| `close?(app, ctx)` | Ends the trial. |
+| `clock?: "virtual"` | Runs the app's timers and `Date.now()` on the trial's virtual clock. Not with a runtime scheduler. |
+| `round?(app, actions, ctx)` | Runs a concurrent step's actions and returns one reply per action. Default: call `act` for each, in order. |
+
+The app is live at `w.apps.<name>` for `choices` and `check` to read. The host's `ctx` carries `seed`, `bug`, `services` (base URLs), `dataDir`, `sharedDir`, `recordDir` and, for a virtual clock, `clock`.
+
+A local host's `open` is the only place its app is made. Every trial opens a fresh app; `close` runs at the end of each.
+
+## Process hosts
+
+A process host starts one process per host, imports the test file there and serves the host on tear's channel. The four kinds:
+
+| Host | For |
+|---|---|
+| `js({ main, start?, env?, act?, observe?, spawn?, … })` | Plain Bun or Node apps: `fetch` and `Bun.serve` through the switch, one node. |
+| `effectHost({ layer, act, observe, env?, … })` | Effect apps, on tear's runtime and scheduler. |
+| `browser({ build, act, observe, … })` | A page in headless Chromium, one node. |
+| `cloudflare({ wrangler, durableObjects?, … })` | A Worker and its Durable Objects from `wrangler.toml`. |
+
+Their options are in [Adapters](/tear-docs/mbt/adapters/), [Browser apps](/tear-docs/mbt/browser/) and [Cloudflare](/tear-docs/mbt/cloudflare/). In a test they are values in `hosts`:
+
+```ts title="examples/two-host-race/chat.system.ts (excerpt)"
+import { test } from "@anomaly/tear/mbt";
+import { clientHost } from "./hosts/client.ts";
+import { serverHost } from "./hosts/server.ts";
+
+export default test<Act, State>({
+  id: "two-host-chat",
+  hosts: { client: clientHost, server: serverHost },
+  services: ["llm"],
+  links: { client: ["server"], server: ["llm"] },
+  horizonMs: 250,
+  // …
+});
+```
+
+A process-host test's `act` records sends, service replies and environment changes; tear performs them in call order before it settles. Its `reply` gets each host's reply when it arrives, which may be a later step than the send. The test's state lives in the driver process, so `w.snapshots` is the only view of an app.
+
+All of a test's hosts are local or all are process hosts. Mixing them is refused with a clear error.
+
+## Capabilities at a glance
+
+| Capability | Hook or field | Local host | Process host |
+|---|---|---|---|
+| Virtual clock for the app's timers | `clock: "virtual"`, `env.advance` | yes | yes, through `horizonMs` and `env.advance` |
+| Scheduler for the app's own tasks | `scheduler(app)` | yes | yes, from the adapter |
+| Order of database statements | `scheduler(app)` with a MySQL proxy host (`mysqlServer`) | yes | no: the `db` stream is on the wire, its adapters don't gate yet |
+| A server the host owns, counted by `--jobs` | `declareExtraProcesses(n)` from `@anomaly/tear/host` | yes | yes |
+| Concurrent steps | `concurrency`, `round` | yes | yes |
+| Wait for work the helper can't see | `settle(app, ctx)` | yes | adapter-specific |
+| Snapshot for recordings and the viewer | `observe(app, ctx)` | yes | adapter `observe` |
+| Files, events and service addresses | `ctx` | yes | adapter `ctx` |
+| Messages between nodes, held links, cuts | `w.deliveries`, `w.env` | no | yes |
+
+## The virtual clock
+
+`clock: "virtual"` on a local host runs the app on tear's builtins runtime and puts its timers and `Date.now()` on a clock that moves only when the test moves it. A retry after two seconds and a garbage collector after five minutes take no wall time, and fire in due order.
+
+```ts title="examples/query-cache-ts/gc.tear.ts (excerpt)"
+export const cacheHost = host<QueryCache, Act, Obs, Obs>({
+  clock: "virtual",
+  open: (ctx) => new QueryCache(ctx.bug),
+  async act(app, a) {
+    switch (a.op) {
+      case "Wait":
+        await app.wait(a.ms);
+        return app.observe();
+      // …
+    }
+  },
+  observe: (app) => app.observe(),
+});
+
+export default test<Act, State, { cache: typeof cacheHost }>({
+  id: "query-gc-ts",
+  maxSteps: 8,
+  bug: "stale-gc",
+  hosts: { cache: cacheHost },
+  // …
+});
+```
+
+The test moves time from `act`, and sees it in `w.nowNs`:
+
+```ts
+act(w, action) {
+  if (action.op === "Wait") w.env.advance(action.ms);
+  else w.hosts.cache.send(action);
+}
+```
+
+A local host's `ctx.clock` is the trial's `VirtualHostClock`:
+
+| Method | What it does |
+|---|---|
+| `nowMs()` | Virtual now, in Unix-epoch milliseconds: what the app's `Date.now()` reads. |
+| `nowNs()` | The same, in nanoseconds, as a `bigint`. |
+| `advanceMs(ms)` | Moves the clock forward, firing every timer due on the way, in due order. |
+| `advanceToNextTimer()` | Moves to the earliest pending timer and fires it; returns how far it moved, or `null` when none is pending. |
+| `runAllTimers({ maxMs?, maxTimers? })` | Fires pending timers until none is left; returns how many fired. |
+| `pendingTimers()` | The node's pending timers, earliest first, with their due time in ms. |
+
+Prefer `w.env.advance(ms)` in the test: it is recorded with the step, so replay and shrinking reproduce it. A host may use `ctx.clock` from inside `act` when the app itself decides how long to wait.
+
+Nothing else moves the clock. If the app waits on a timer the test never advances, the step fails with `no-quiet` and says how far ahead the timer is:
+
+```text
+the app went quiet with the request still waiting: it waits on a timer 2000 ms ahead; with clock: "virtual", time moves only when the test calls clock.advanceMs, advanceToNextTimer or runAllTimers
+```
+
+Two rules:
+
+- **Don't combine it with a runtime scheduler.** `clock: "virtual"` runs the app on tear's builtins runtime; a runtime scheduler runs it on its own. `host()` rejects the pair. A database scheduler (`DbGates`) only orders statements and does not run the app's tasks, so it may share a virtual clock.
+- **Advance time from the test.** `w.env.advance` (or a host's own clock calls) are the only things that move it.
+
+A process host's time belongs to the system: `horizonMs` (default 250) is how far time moves by itself at quiet, and `0` holds time. `w.env.advance(ms)` moves it past the horizon, and every app reads the same `T`.
+
+## Schedulers
+
+A scheduler hands tear the order in which the app's own tasks run. Instead of running whatever the OS or the event loop picks, the app asks the scheduler at each point where two tasks could run, and the scheduler follows the step's schedule and records every decision. The decisions go into the replay token, so a race between the app's tasks replays exactly.
+
+A scheduler follows one **decision stream**: `runtime` (the default) for the app's tasks, `db` for its database statements. A host may return several schedulers, one per stream.
+
+### Hosts that schedule their own tasks
+
+A local host that runs its app's tasks itself returns a scheduler from `scheduler(app)`. The host library starts it on each step's schedule and settles it at quiet:
+
+- `beginStep()` (optional) once per step, before its act, for the state a step keeps across its requests; the db gates reset connection ids and wait edges here, because an act and its turn share them;
+- `begin(schedule, continuation)` for each request that drives the step (its act, then its turn), with that stream's schedule; `continuation` is `true` for the turn, which keeps the step's demotions and, under the same strategy, its change points and draws (`StepScheduler.begin` takes the same flag);
+- `pause()` / `resume()` (optional) around a request: the trial pauses every scheduler when a request's reply is written and resumes it before the next request, so a choice point is never taken in the gap where its log would be lost (a statement the app starts after an act's reply is chosen in the turn instead);
+- `log()` after each request, for the decisions to send;
+- `settle()` before the app counts as quiet;
+- `onStall(listener)` (optional) while an act is pending, for an outcome it can never settle out of (a statement past its I/O deadline, or every in-flight statement waiting with `onStuck: "fail"`), so the act fails as `no-quiet` naming it instead of waiting for the host call timeout; if the outcome clears before the grace period ends, the scheduler calls the listener again with `null` and the failure is dropped;
+- `flush()` (optional) before an act's reply is written, for observations that are due by then, so they are reported with the act that made them (the db gates report a lock wait this way, which the act then races against its `onStall` outcome);
+- `takeEvents()` (optional) for the trace events it emitted, which the step's reply carries;
+- `abort()` (optional) before any host's `close`: it ends the scheduler's pending work (the db gates fail queued statements and release the trial's connections, and a MySQL trial awaits the retirement of those sessions), so an app whose `close` ends a pool over a blocked statement can't hang until the host call timeout, and no session or lock outlives the trial. A step that fails as `no-quiet` triggers it too;
+- `teardown()` when the trial ends.
+
+Inside a test, you send actions and leave the rest to the helper.
+
+#### `TaskHostScheduler`
+
+`TaskHostScheduler` runs a plain promise-based app's tasks. The app registers a unit of work with `defer(label, fn)`; it runs only when the scheduler picks it, and its promise settles with the result. Tasks run in FIFO order when tear gives no schedule.
+
+```ts title="hosts/typescript/src/tasks.ts (shape)"
+export class TaskHostScheduler implements HostScheduler {
+  now(): number;
+  defer<T>(label: string, fn: () => T | Promise<T>): Promise<T>;
+  hold(prefix: string): void;
+  release(prefix: string): void;
+  sleep(ms: number): Promise<void>;
+  advance(ms: number): void;
+  run<T>(work: () => T | Promise<T>): Promise<T>;
+  settle(): Promise<SchedulerSettle>;
+  begin(schedule: Schedule | undefined): void;
+  log(): ScheduleLog;
+  teardown(): void;
+}
+```
+
+- **`defer`** queues a task under a label. Labels are what saved schedules address, so keep them stable across code changes.
+- **`run`** starts the app's work and drives the loop until its promise settles.
+- **`hold`/`release`** keep tasks whose label starts with a prefix unpickable, for a delayed link or a queue that is paused.
+- **`sleep`/`advance`** are the scheduler's own virtual timer and clock. A test with a scheduler can't also use `clock: "virtual"`, so read time through `now()` and wait through `sleep(ms)`.
+
+A scheduler can also be exercised on its own:
+
+{/* check: task-scheduler */}
+```ts
+import { TaskHostScheduler } from "@anomaly/tear/host";
+
+const sched = new TaskHostScheduler();
+const ran: string[] = [];
+
+void sched.defer("push", () => ran.push("push"));
+void sched.defer("fetch", () => ran.push("fetch"));
+const idle = await sched.settle();
+if (!idle.settled || ran.join(",") !== "push,fetch") {
+  throw new Error(`the scheduler ran ${ran.join(",")}: settled=${idle.settled}`);
+}
+
+// A held label stays pending; release it and settle again.
+sched.hold("push");
+const held: string[] = [];
+void sched.defer("push", () => held.push("push"));
+const waiting = await sched.settle();
+if (!waiting.pendingIo.includes("push")) throw new Error("the held task isn't reported");
+sched.release("push");
+await sched.settle();
+if (held.join(",") !== "push") throw new Error("the released task never ran");
+```
+
+A host returns it from `scheduler` and wraps each action's work in `run`:
+
+```ts title="examples/replica-push-ts/replica.tear.ts (excerpt)"
+export const storeHost = host<ReplicatedStore, Act, Reply, Entry>({
+  open: (ctx) => new ReplicatedStore({ bug: ctx.bug }),
+  act(app, a) {
+    return app.sched.run(() => app.apply(a));
+  },
+  scheduler: (app) => app.sched,
+  observe: (app) => app.read(),
+});
+```
+
+#### `EffectHostScheduler`
+
+An Effect app uses `EffectHostScheduler` from `@anomaly/tear/host/effect`. Wrap an action's effect in `sched.run(effect)`; fibers that are ready at a choice point go through the scheduler, and `labelTask` names the work a saved schedule addresses.
+
+```ts title="examples/fiber-race/host/wallet-host.ts (abridged)"
+import { EffectHostScheduler } from "@anomaly/tear/host/effect";
+
+class WalletApp {
+  readonly sched = new EffectHostScheduler();
+
+  act(action: WalletAction): Promise<WalletObs> {
+    return this.sched.run(this.wallet.run(action));
+  }
+}
+
+// In the host:
+scheduler: (app) => app.sched,
+```
+
+- **`sched.io(effect, key)`** and **`sched.ioPromise(run, key)`** tell the scheduler about work waiting on the outside world, so a step doesn't look stuck while a call is in flight.
+- **`sched.localIo(run, key)`** counts local work (`fs.promises`, SQLite, WebCrypto) as open until it settles, so a choice point never depends on disk speed.
+- **`autoAdvance`** moves the clock to the next sleep when nothing can run. In a process host tear owns the clock instead, and the scheduler only fires timers already due.
+
+For Effect, `labelTask("charge", effect)` and `Effect.withSpan` both name fibers. Keep labels stable: a saved schedule replays by label.
+
+#### Rust: `StepScheduler`
+
+A Rust `Host` that runs its own tasks returns a `Mutex<StepScheduler>` from `Host::scheduler`. At every point where two or more tasks can run, build a `Task` per runnable task and ask the scheduler which runs:
+
+```rust title="examples/fiber-race/src/lib.rs (abridged)"
+use tear_host::{StepScheduler, Task};
+
+let index = self
+    .sched
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .pick(&tasks);
+
+// tasks[index] is the task the schedule chose; run it until its next yield.
+```
+
+`Task::new(id)` takes an opaque id; `.labeled("charge")` gives it the stable name a saved schedule addresses. `StepScheduler` follows the same rule and the same seeded draws as the TypeScript schedulers.
+
+Swift hosts don't take a scheduler. An app that needs its own task order should run it on a deterministic executor of its own and report `nextTimerNs`.
+
+### Database gates
+
+`DbGates` from `@anomaly/tear/host/db` orders the app's database statements instead of its tasks: its stream is `db`. `mysqlServer()` is the host that puts one in front of an app: it starts an unmodified MySQL server tear owns, runs a wire proxy in the host process, and gives each trial a URL and fresh gates. Every gated statement at the head of a physical connection becomes a choice point, and a statement the server blocks on a lock is noticed through `performance_schema` rather than hanging the trial.
+
+```ts title="examples/mysql-host-ts/bank.tear.ts (excerpt)"
+import { mysqlServer } from "@anomaly/tear/host/db";
+
+const server = mysqlServer({ setup: (target) => migrate(target.url) });
+
+export const bankHost = host<Bank, Action, Reply, Snap>({
+  async open() {
+    const trial = await server.trial();
+    return new Bank(createPool(trial.url), trial);
+  },
+  // ...
+  scheduler: (app) => app.trial.gates,
+  async close(app) {
+    // Close the trial first: it drops the proxy's client connections, so pool.end() cannot hang
+    // behind a statement the server is still running.
+    await app.trial.close();
+    await app.pool.end().catch(() => {});
+  },
+});
+```
+
+It doesn't run the app's tasks, so it may be returned alone with `clock: "virtual"`, or beside a task scheduler: `scheduler: (app) => [app.tasks, app.trial.gates]`. For a server you do not own, `dbGates()` and `gateMysql2(pool, gates)` gate a mysql2 client in place instead. The [database races page](/tear-docs/mbt/databases/) covers the model, the labels, the owned server and the MySQL requirements.
+
+## Concurrency
+
+A test declares how many actions one step may draw with `concurrency`; a local host may also provide `round` to control how those actions overlap:
+
+```ts
+export const ledgerHost = host<Ledger, Action, Reply, Snap>({
+  // …
+  round(app, actions) {
+    return Promise.all(actions.map((a) => app.apply(a)));
+  },
+});
+
+export default test<Action, State>({
+  id: "ledger",
+  concurrency: 2,
+  hosts: { ledger: ledgerHost },
+  // …
+});
+```
+
+A step is drawn as one action or up to `concurrency` actions from one `choices` list. The host runs them through `round`; the default starts every `act` in the same tick. Service actions never join a round. On its own, the default finds races between calls in one tick; a custom `round` decides how the actions really overlap.
+
+`tear test --concurrency <N>` chooses the width for a run. Keep it at or below the test's `concurrency`: a wider round than the test declares is refused. The [concurrency page](/tear-docs/mbt/concurrency/) covers how rounds are drawn, how to write them and how to read a race.
+
+## Quiet, snapshots and the trial's files
+
+- **`settle(app, ctx)`** waits for what the helper can't see: a background thread, a child process, a database flush. It runs after each step and at boot, before `check`. It mustn't wait for a fake service's call, which only the test can answer.
+- **`observe(app, ctx)`** returns the app's bare snapshot for recordings and `tear view`. It runs read-only, in the same guard as `choices` and `check`. A database statement a read-only hook sends through the app's own gated pool is released at once in default order and is not a decision (see [Database races](/tear-docs/mbt/databases/#what-is-scheduled)).
+- **`w.emit(name, data?)`** records an event with the current step; the events are sent with the step's replies and recorded. `w.events` holds the current step's events.
+- **`ctx.dataDir`** is a directory the app may keep files in. A process host of a multi-host test also gets `ctx.sharedDir`, a directory they all share.
+- **`ctx.recordDir`** is where a host may write recorder files; it is undefined when tear isn't recording.
+
+## Limits and failure modes
+
+- **One frame is at most 1 MiB and 64 levels deep.** A bigger action, reply or snapshot is a protocol error, so keep snapshots summary-sized.
+- **A host call times out after 10 seconds.** Set `TEAR_CALL_TIMEOUT_MS` to change it (up to 24 hours). A host process's first `open` gets 120 seconds, its own startup included (set `TEAR_OPEN_TIMEOUT_MS`); its later opens get 30 seconds.
+- **`no-quiet`** means the app never went quiet: I/O is still open, a scheduler didn't settle, or virtual time is waiting for the test to move it. The message says which.
+- **`settle-did-work`** means `choices`, `check` or `observe` changed the app: scheduled a timer, ran a task or sent a message while it was only being read. Gated database statements are the exception: a read-only hook's statements are released in default order and never become decisions.
+- **A thrown `Error`** that isn't an assertion is reported as `error:{phase}`, with its message and the host's stack.
+- **Host output stays off the channel.** tear talks over file descriptors 3 and 4, so anything the app prints to stdout or stderr can't corrupt a frame. `--host-stderr` echoes it, each line prefixed with the host's name.
+
+## Scaffold a host
+
+```sh
+tear init my-ts-host --kind host --lang typescript
+tear init my-rust-host --kind host --lang rust
+tear init my-swift-host --kind host --lang swift
+```
+
+Each writes a small counter test and its run instructions. `tear test <dir>/Cargo.toml` runs the Rust one; the TypeScript and Swift ones run with `--host`.
+
+## Next
+
+- [Writing a test](/tear-docs/mbt/writing-tests/): the hooks these capabilities plug into.
+- [Concurrency](/tear-docs/mbt/concurrency/): concurrency, races and schedules.
+- [Deterministic tests](/tear-docs/mbt/systems/): several hosts on one clock.
+- [Host protocol](/tear-docs/reference/host-protocol/): every request and reply.
+- [Rust API](/tear-docs/reference/rust-api/): `tear_host::Host` and `Test`.

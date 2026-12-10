@@ -1,0 +1,443 @@
+---
+title: Test an app that streams from an LLM
+description: Declare the LLM as a fake service, answer the app's open call chunk by chunk, and catch cuts and wrong requests with a Rust tear test.
+sidebar:
+  order: 3
+---
+
+import { Aside, FileTree, LinkCard, CardGrid, Steps } from '@astrojs/starlight/components';
+
+Apps that call an LLM are hard to test well. Real model calls are slow, cost money and never answer the same way twice, and mocks only test the cases you thought of. tear takes a third path: the test declares the LLM API as a fake service, tear runs a stand-in for it, and the test answers the app's real request, chunk by chunk. That turns "the stream was cut after the first chunk" into an ordinary step tear can choose, shrink and replay.
+
+**You'll build:** nothing from scratch. You'll walk through `examples/llm-chat` in the tear repository: a streaming chat app, one Rust test that declares an `"llm"` service, and four planted bugs it finds.
+
+**You'll need:** Rust (stable), the `tear` CLI and a checkout of the tear repository ([Installation](/tear-docs/start/installation/)).
+
+<Aside type="tip" title="When to use this">
+Declare a service when your product's behavior depends on what an external API returns: an LLM provider, a payment processor, an OAuth server, a webhook target. You script every reply, including errors, slow streams and dropped connections, and the test checks every request your product sends.
+
+Don't describe the external service's internals. The test only says what your product should send and how it should react to each reply. If you only want to check that a prompt builder produces the right JSON, a [property test](/tear-docs/guides/property-tests-in-an-existing-project/) is enough.
+</Aside>
+
+<FileTree>
+- examples/llm-chat/
+  - Cargo.toml
+  - src/
+    - main.rs the chat app, its host and its test
+</FileTree>
+
+## The app
+
+The app has two caller actions:
+
+- **`Send { text }`** appends the user message, switches to `Streaming { partial: "" }`, and starts a background thread that posts `POST /v1/chat` with `{"prompt": text, "history": n}` (`n` is the number of messages before this one). It replies `Accepted` at once, without waiting for the LLM.
+- **`Read`** returns the transcript: the messages so far and the reply's status.
+
+The background thread reads Server-Sent Events. Each `data: {"delta": "..."}` grows `partial`. `data: [DONE]` followed by a clean end of stream turns `partial` into an assistant message and goes back to `Idle`. A non-200 response sets `Failed { reason: "server error <code>" }`. A stream that ends without `[DONE]` discards the partial text and sets `Failed { reason: "connection lost" }`.
+
+The app learns the LLM's address from the host's `ctx.services`, not from a config file. That one detail is what lets tear put its stand-in there. The host opens the app for one trial:
+
+```rust title="examples/llm-chat/src/main.rs (excerpt)"
+impl Host for ChatHost {
+    type App = Chat;
+    type Action = ChatAction;
+    type Reply = ChatReply;
+    type Snap = Value;
+
+    fn open(&self, ctx: &HostCtx) -> Result<Chat, Failure> {
+        let url = ctx
+            .services
+            .get("llm")
+            .ok_or_else(|| Failure::assert("services", "open gave no 'llm' service"))?;
+        let addr = parse_http_host_port(url)
+            .map_err(|e| Failure::assert("services", format!("the 'llm' service: {e}")))?;
+        Ok(Chat::new(addr, Bug::from_name(ctx.bug.as_deref())))
+    }
+
+    fn act(
+        &self,
+        app: &mut Chat,
+        action: ChatAction,
+        _ctx: &HostCtx,
+    ) -> Result<ChatReply, Failure> {
+        match action {
+            ChatAction::Send { text } => {
+                app.send(&text)?;
+                Ok(ChatReply::Accepted)
+            }
+            ChatAction::Read => Ok(ChatReply::Transcript(app.read())),
+            ChatAction::Llm { .. } => Err(Failure::assert(
+                "service-action",
+                "a service reply action reached the app host",
+            )),
+        }
+    }
+
+    fn settle(&self, app: &mut Chat, _ctx: &HostCtx) -> Result<(), String> {
+        app.quiet()
+    }
+}
+```
+
+In your own app, read the base URL from wherever you configure it (an environment variable, a constructor argument) and have `open` pass `ctx.services["llm"]` in. The rest of the file is a plain HTTP/1.1 client over `std::net::TcpStream` and the SSE parser.
+
+`settle` waits until the background thread has been quiet for 30 ms (capped at 2 s), so tear checks the transcript only once the app has caught up with what the stand-in sent.
+
+## The test
+
+<Steps>
+
+1. **Declare the service, the host and the reference transcript.**
+
+   The test composes the chat app under `chat`, declares the `llm` service, and keeps a reference transcript. `Send` adds a user message and starts a call; each reply part the test sends updates the expected transcript; `Read` compares the app with it.
+
+   ```rust title="examples/llm-chat/src/main.rs (excerpt)"
+   #[derive(Clone, Debug, PartialEq, Serialize)]
+   pub struct Transcript {
+       pub messages: Vec<Msg>,
+       pub status: ChatStatus,
+   }
+
+   /// What the test may do: act on the app, or answer the `llm` call it holds open.
+   #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+   pub enum ChatAction {
+       Send { text: String },
+       Read,
+       /// A reply part at the `llm` stand-in, addressed to one of the calls it holds open.
+       #[serde(rename = "llm")]
+       Llm { call: String, part: Value },
+   }
+
+   impl Test for ChatTest {
+       type State = Oracle;
+       type Action = ChatAction;
+
+       fn info(&self) -> TestInfo {
+           TestInfo {
+               id: "llm-chat".to_owned(),
+               description: Some(
+                   "streamed chat app calling a stand-in LLM service over SSE".to_owned(),
+               ),
+               max_steps: Some(16),
+               bug: Some(BUG.to_owned()),
+               services: Some(vec!["llm".to_owned()]),
+               hosts: vec!["chat".to_owned()],
+               concurrency: None,
+               allow_pending: None,
+               processes: None,
+           }
+       }
+
+       fn hosts(&self) -> Hosts {
+           Hosts::new().host("chat", ChatHost)
+       }
+
+       fn state(&self) -> Oracle {
+           Oracle::default()
+       }
+   ```
+
+   `services: ["llm"]` is the whole declaration: tear starts a stand-in, puts its base URL in `ctx.services["llm"]` at the host's `open`, and shows the test every request the app opens as an `OpenCall` in `w.calls`. `Oracle` is the reference state: the expected transcript, the phase of the current reply, and the calls the test expects.
+
+   **What just happened.** `ChatAction` mixes two kinds of action. `Send` and `Read` are what a user does; `act` sends them to the `chat` host. `Llm` is serialized under the service's name, so the engine routes it to the stand-in instead of a host: `w.reply_service("llm", call, part)` delivers `part` to the call named `call`.
+
+2. **Answer the calls the app opens.**
+
+   ```rust title="examples/llm-chat/src/main.rs (excerpt)"
+   fn choices(&self, w: &World<'_, Oracle>) -> Vec<Choice<ChatAction>> {
+       let app = w.app::<Chat>("chat");
+       let mut out = Vec::new();
+       if matches!(app.status(), ChatStatus::Streaming { .. }) {
+           for call in w.calls.iter().filter(|c| c.path == "/v1/chat") {
+               let id = call.id.clone();
+               if !app.head_seen() {
+                   out.push(
+                       Choice::exact(ChatAction::Llm {
+                           call: id.clone(),
+                           part: sse_head(),
+                       })
+                       .weight(2),
+                   );
+                   out.push(Choice::exact(ChatAction::Llm {
+                       call: id.clone(),
+                       part: error_response(500),
+                   }));
+                   out.push(Choice::exact(ChatAction::Llm {
+                       call: id,
+                       part: error_response(429),
+                   }));
+               } else if app.done_seen() {
+                   out.push(
+                       Choice::exact(ChatAction::Llm {
+                           call: id,
+                           part: end_part(),
+                       })
+                       .weight(2),
+                   );
+               } else {
+                   out.push(
+                       Choice::generated(
+                           "chunk",
+                           g::element([
+                               json!({ "llm": { "call": id, "part": sse_delta("Hel") } }),
+                               json!({ "llm": { "call": id, "part": sse_delta("lo") } }),
+                               json!({ "llm": { "call": id, "part": sse_delta(" world") } }),
+                           ]),
+                       )
+                       .weight(2),
+                   );
+                   out.push(Choice::exact(ChatAction::Llm {
+                       call: id.clone(),
+                       part: sse_done(),
+                   }));
+                   out.push(Choice::exact(ChatAction::Llm {
+                       call: id,
+                       part: cut_part(),
+                   }));
+               }
+           }
+       } else {
+           out.push(Choice::generated("send", send_gen()).weight(3));
+           out.push(Choice::exact(ChatAction::Send {
+               text: "hi".to_owned(),
+           }));
+           out.push(Choice::exact(ChatAction::Send {
+               text: "why?".to_owned(),
+           }));
+       }
+       out.push(Choice::exact(ChatAction::Read).weight(2));
+       out
+   }
+   ```
+
+   **What just happened.** The test answers the call the app actually opened, by the id the engine assigned (`llm#1`, `llm#2`, … in arrival order). Before the head, the LLM can start a stream or fail with 500 or 429. Mid-stream it can send another chunk, send `[DONE]`, or cut the connection; after `[DONE]`, only a clean end is left. `Read` is always available, so tear can look at the screen at any point. Weights make the happy path twice as likely so runs go deep without starving the error paths.
+
+   A part is the wire part the engine delivers: `{"kind":"send","bytes":[…]}` starts or continues a stream, `{"kind":"respond","bytes":[…]}` sends a whole response and closes, `{"kind":"end"}` ends a stream cleanly, and `{"kind":"cut"}` drops the connection. The example's helpers build the HTTP/1.1 and SSE bytes by hand; any HTTP codec does, and the TypeScript `reply.*` builders produce the same parts.
+
+3. **Act, and update the reference with each part.**
+
+   ```rust title="examples/llm-chat/src/main.rs (excerpt)"
+   fn act(&self, w: &mut World<'_, Oracle>, action: ChatAction) -> Result<(), Failure> {
+       match action {
+           ChatAction::Send { text } => {
+               let history = w.state.messages.len();
+               w.state.messages.push(Msg {
+                   role: "user".to_owned(),
+                   text: text.clone(),
+               });
+               w.state.partial.clear();
+               w.state.phase = Phase::Requested;
+               w.state.status = ChatStatus::Streaming {
+                   partial: String::new(),
+               };
+               w.state.calls.push(ExpectedCall {
+                   method: "POST",
+                   path: "/v1/chat",
+                   content_type: "application/json",
+                   body: json!({ "prompt": text.clone(), "history": history }),
+               });
+               w.send("chat", ChatAction::Send { text });
+           }
+           ChatAction::Read => {
+               w.send("chat", ChatAction::Read);
+           }
+           ChatAction::Llm { call, part } => {
+               record_part(w.state, &part);
+               w.reply_service("llm", &call, part);
+           }
+       }
+       Ok(())
+   }
+   ```
+
+   `Send` records the request the app must make and predicts the status the user will see. `Read` sends the read. `Llm` moves the reference transcript forward for the part the test is about to deliver; `record_part` is the same state update the old `after` hook did. Commands are performed after `act` returns, in call order.
+
+   ```rust title="examples/llm-chat/src/main.rs (excerpt)"
+   fn reply(&self, w: &mut World<'_, Oracle>, sent: &Sent, reply: Value) -> Result<(), Failure> {
+       let reply: ChatReply = serde_json::from_value(reply)
+           .map_err(|e| Failure::assert("reply", format!("invalid chat reply: {e}")))?;
+       match sent.decode::<ChatAction>()? {
+           ChatAction::Send { .. } => expect_eq!("accepted", reply, ChatReply::Accepted),
+           // The status check at quiet is what judges a read.
+           ChatAction::Read => {}
+           ChatAction::Llm { .. } => {}
+       }
+       Ok(())
+   }
+   ```
+
+   `reply` gets each host reply. A `Send` must be `Accepted`; a `Read`'s transcript is judged against the reference by the `check` at quiet, so the reply only decodes it here. A service action has no host reply.
+
+4. **Update the reference from each delivered part.**
+
+   ```rust title="examples/llm-chat/src/main.rs (excerpt)"
+   /// Moves the reference transcript forward for a part the test is about to deliver.
+   fn record_part(state: &mut Oracle, part: &Value) {
+       match part.get("kind").and_then(Value::as_str) {
+           Some("send") => {
+               if state.phase == Phase::Requested {
+                   state.phase = Phase::Streaming;
+               } else if part_text(part).contains("[DONE]") {
+                   state.phase = Phase::DoneSent;
+               } else if let Some(delta) = frame_delta(part) {
+                   state.partial.push_str(&delta);
+                   state.status = ChatStatus::Streaming {
+                       partial: state.partial.clone(),
+                   };
+               }
+           }
+           Some("respond") => {
+               let code = response_code(&part_text(part)).unwrap_or(0);
+               state.finished(ChatStatus::Failed {
+                   reason: format!("server error {code}"),
+               });
+           }
+           Some("end") => {
+               if state.phase == Phase::DoneSent {
+                   let text = std::mem::take(&mut state.partial);
+                   state.messages.push(Msg {
+                       role: "assistant".to_owned(),
+                       text,
+                   });
+                   state.finished(ChatStatus::Idle);
+               } else {
+                   state.finished(ChatStatus::Failed {
+                       reason: "connection lost".to_owned(),
+                   });
+               }
+           }
+           Some("cut") => state.finished(ChatStatus::Failed {
+               reason: "connection lost".to_owned(),
+           }),
+           _ => {}
+       }
+   }
+   ```
+
+   `part_text`, `frame_delta` and `response_code` decode the part's bytes; the example has them. A chunk appends, `[DONE]` marks the end, a cut or a clean end without `[DONE]` fails the reply. A service action never runs on the app, so the host's `act` rejects one.
+
+5. **Check the app and the calls at quiet.**
+
+   ```rust title="examples/llm-chat/src/main.rs (excerpt)"
+   fn check(&self, w: &World<'_, Oracle>) -> Result<(), Failure> {
+       check_chat(w.app::<Chat>("chat"), w.state, w.calls)
+   }
+
+   fn check_chat(app: &Chat, state: &Oracle, calls: &[OpenCall]) -> Result<(), Failure> {
+       expect_eq!("status-agrees", app.status(), state.status);
+       let observed: Vec<Value> = calls
+           .iter()
+           .filter(|call| call.service == "llm")
+           .map(call_json)
+           .collect();
+       let expected: Vec<Value> = state.calls.iter().map(ExpectedCall::json).collect();
+       expect_eq!("llm-calls", observed, expected);
+       Ok(())
+   }
+   ```
+
+   `check` runs at quiet after boot and every step. It compares the app's status with the reference and the open calls with the ones the test expected. `call_json` rebuilds a call as `{method, path, content-type, body}`: the method, the path, the body, and the headers the test cares about. Headers and body fields the test doesn't name are left out, so the check is as strict as the test says.
+
+</Steps>
+
+## Run it
+
+<Steps>
+
+6. **Run the healthy app.**
+
+   From `examples/llm-chat/`:
+
+   ```sh
+   tear test Cargo.toml --runs 50
+   ```
+
+   ```text
+   PASS test llm-chat (Cargo.toml) — 50/50 passed, 0 failed (800 steps)
+   ```
+
+   tear started a stand-in for `"llm"`, passed its URL in the host's `open`, answered the app's requests with the parts the test chose, and checked every request against the reference.
+
+7. **Plant the cut bug.**
+
+   ```sh
+   tear test Cargo.toml --plant-bug --runs 50
+   ```
+
+   ```text
+   FAIL test llm-chat (Cargo.toml) — 12/13 passed, 1 failed (198 steps)
+     failed: assert:status-agrees (assert)
+       check assertion status-agrees failed at step 4: "Idle" != {"Failed":{"reason":"connection lost"}}
+       expected: {"Failed":{"reason":"connection lost"}}
+       observed: "Idle"
+       at value: expected {"Failed":{"reason":"connection lost"}}, observed "Idle"
+       shrunk from 6 to 4 steps in 28 trials
+     steps:
+       1. Send({"text":"a"})
+          reply: "Accepted"
+       2. llm({"call":"llm#1","part":{"kind":"send","bytes":[…]}})
+       3. llm({"call":"llm#1","part":{"kind":"send","bytes":[…]}})
+       4. llm({"call":"llm#1","part":{"kind":"cut"}})
+          state: {"calls":[],"messages":[{"role":"user","text":"a"}],"partial":"","phase":"Idle","status":{"Failed":{"reason":"connection lost"}}}
+          failure: assert:status-agrees (status-agrees): "Idle" != {"Failed":{"reason":"connection lost"}}
+     replay: tear test Cargo.toml --test llm-chat --plant-bug --replay tpbt1_VFBCVAEB0uei1dHDZWMEAAAEAAMAAQAAXwAAAgADAAADAQADAgACAAAABAAAAAAAAAQAAQADAAIAAAEDAAEAAAIEAAAAAGlPwEs
+   ```
+
+   The shrunk run reads like a bug report: the user sends "a", the stream starts, one chunk arrives, the connection drops. The reference expects the half-written reply to be thrown away and the status to say "connection lost"; the app kept it and went back to `Idle`. The byte arrays are trimmed here; the full report shows each part.
+
+8. **Replay it.**
+
+   ```sh
+   tear test Cargo.toml --plant-bug --replay tpbt1_...
+   tear test Cargo.toml --fixed --replay tpbt1_...
+   ```
+
+   The token replays the same prompts, the same call ids and the same parts, so the cut lands in the same place. Fix the app and the replay passes even with `--plant-bug`.
+
+9. **Try the other bugs.**
+
+   The app has four planted bugs, chosen with `--plant-bug` or `--bug-name`:
+
+   | Name | Bug | Caught by |
+   |---|---|---|
+   | `cut` (the declared bug) | A dropped connection keeps a non-empty partial reply as a complete message. | `status-agrees` at the cut |
+   | `prompt` | Always sends `history: 0`. | `llm-calls` at `/0/body/history` |
+   | `extra` | Also posts `/v1/telemetry` with `{}` on every send. | `llm-calls` (an extra open call) |
+   | `unwired` | Ignores `ctx.services["llm"]` and connects to a dead address. | `status-agrees` (the reply fails instead of waiting) |
+
+   ```sh
+   tear test Cargo.toml --bug-name prompt --runs 50
+   ```
+
+   ```text
+   FAIL test llm-chat (Cargo.toml) — 0/1 passed, 1 failed (4 steps)
+     failed: assert:llm-calls@/0/body/history (assert)
+       check assertion llm-calls failed at step 3: [{"body":{"history":0,"prompt":"hi"},"content-type":"application/json","method":"POST","path":"/v1/chat"}] != [{"body":{"history":1,"prompt":"hi"},"content-type":"application/json","method":"POST","path":"/v1/chat"}]
+       at /0/body/history: expected 1, observed 0
+       shrunk from 4 to 3 steps in 17 trials
+     ...
+   ```
+
+   The failure is on the second `Send`: the first send correctly reports `history: 0`, the second should report the one message already in the transcript. The identity includes the call's index and the differing field, `assert:llm-calls@/0/body/history`, so the shrinker keeps that request mismatch as its target.
+
+</Steps>
+
+<Aside type="caution" title="Timing">
+tear only sees requests sent to the stand-in URLs it handed out. Delivered parts land after the app settles, and the order of events inside one step isn't forced. That's enough for the four bugs above, and a token replays the same steps and the same failure identity every time: the open calls in one step are reported in a fixed order, independent of arrival.
+</Aside>
+
+<Aside type="note" title="Other languages">
+The same shape works in TypeScript with `@anomaly/tear/mbt`: a `test()` declares `services: ["llm"]`, its choices read `w.calls`, `act` records `w.services.llm.reply(...)`, and `reply` receives each host reply. The `reply.*` builders (`reply.sseHead()`, `reply.sseJson(...)`, `reply.end()`, `reply.cut()`) build the parts. See [External services](/tear-docs/mbt/external-services/).
+</Aside>
+
+## Where to go next
+
+- Every services type and part: [External services](/tear-docs/mbt/external-services/).
+- A client and server together, with the LLM between them: [Deterministic systems](/tear-docs/mbt/systems/).
+- Keeping the cut bug as a regression test: [Pin regressions](/tear-docs/guides/regression-pins/).
+- Reading a failure: [Failures and identity](/tear-docs/mbt/failures/).
+
+<CardGrid>
+  <LinkCard title="The visualizer" href="/tear-docs/mbt/visualizer/" description="Step through a recording and watch the calls and the transcript." />
+  <LinkCard title="Rust API" href="/tear-docs/reference/rust-api/" description="tear-host's Host and Test traits, World, Choice and Failure." />
+</CardGrid>

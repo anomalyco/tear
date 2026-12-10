@@ -1,0 +1,75 @@
+//! What a property run needs from outside the library.
+//!
+//! tear-pbt-core does no I/O: no files, environment variables, clock, system randomness or
+//! printing. A run asks its [`RunEnv`] for those. [`NoEnv`] has none of them (embedded runs: no
+//! saved failures, no time limits, seed 0 unless one is given). The `tear-pbt` crate provides
+//! the environment for `cargo test`: `PBT_*` variables, failures saved in `.tear-failures/`, OS
+//! entropy, the clock and stdout.
+
+use crate::failure_db::FailureDbEntry;
+use crate::runner::profile::EnvOverrides;
+use std::panic::Location;
+
+/// Where a run's failures are kept between runs, by test id.
+pub trait FailureStore {
+    /// The entries saved for `test_id`, in the order they were saved.
+    fn load(&mut self, test_id: &str) -> Vec<FailureDbEntry>;
+    /// Replaces the entries saved for `test_id` (none: forgets it). Returns where they were
+    /// saved, for the failure report.
+    fn save(&mut self, test_id: &str, entries: &[FailureDbEntry]) -> Option<String>;
+}
+
+/// What a property run asks of the world it runs in. Every method has a default that does
+/// nothing, so an environment implements only what it has.
+pub trait RunEnv {
+    /// Settings from outside the code, such as `PBT_SEED` and `PBT_REPLAY`.
+    fn overrides(&mut self) -> Result<EnvOverrides, String> {
+        Ok(EnvOverrides::default())
+    }
+
+    /// The failure store for `location` (`Property::failure_dir` or `PBT_FAILURE_DIR`, if
+    /// set), or none.
+    fn store(&mut self, location: Option<&str>) -> Option<&mut dyn FailureStore> {
+        let _ = location;
+        None
+    }
+
+    /// A seed for a run that wasn't given one.
+    fn entropy(&mut self) -> u64 {
+        0
+    }
+
+    /// Milliseconds on a monotonic clock, for slow-trial health checks and shrink times.
+    /// Without a clock, nothing is slow.
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
+
+    /// The current time as UTC ISO-8601, recorded with saved failures.
+    fn timestamp(&mut self) -> String {
+        String::new()
+    }
+
+    /// Shows a statistics table.
+    fn print(&mut self, text: &str) {
+        let _ = text;
+    }
+
+    /// Shows a warning, such as a slow trial.
+    fn warn(&mut self, text: &str) {
+        let _ = text;
+    }
+
+    /// The test id and replay command for a property that wasn't given an id, made at `caller`.
+    /// `None`: `file:line`.
+    fn identity(&mut self, caller: &Location<'static>) -> Option<(String, String)> {
+        let _ = caller;
+        None
+    }
+}
+
+/// An environment with nothing in it: see the module comment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoEnv;
+
+impl RunEnv for NoEnv {}

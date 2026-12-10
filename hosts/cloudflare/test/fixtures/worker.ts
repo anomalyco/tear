@@ -1,0 +1,394 @@
+/**
+ * A test Worker: `/<binding>/<name>/<path>` goes to that object's `fetch`. `Counter` and
+ * `Probe` are plain classes (run under `effect({ patchBuiltins: true })`, so `fetch` is the
+ * node's switch `fetch`); `Efx` is wired as Effect by the tests (`efx.ts`).
+ */
+import type { D1Database } from "../../src/d1.ts";
+import type { KVNamespace } from "../../src/kv.ts";
+import type { MessageBatch, Queue } from "../../src/queues.ts";
+import type { DurableObjectNamespace, DurableObjectState, HibernatableWebSocket } from "../../src/state.ts";
+
+/** Module state: shared by every object of a class (one isolate per class), reset with its isolate. */
+let moduleCounter = 0;
+
+import { log } from "./log.ts";
+
+export { log };
+
+interface Env {
+  readonly COUNTER: DurableObjectNamespace;
+  readonly PROBE: DurableObjectNamespace;
+  readonly EFX: DurableObjectNamespace;
+  readonly GATED: DurableObjectNamespace;
+  readonly GREETING: string;
+  readonly PAYMENTS_URL: string;
+  readonly KV: KVNamespace;
+  readonly DB: D1Database;
+  readonly JOBS: Queue;
+  readonly DEAD: Queue;
+}
+
+interface Ctx {
+  waitUntil(p: Promise<unknown>): void;
+}
+
+/** Top-level routes: KV, D1, queues, background work. */
+async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Response | null> {
+  const q = url.searchParams;
+  switch (url.pathname) {
+    case "/module":
+      moduleCounter += 1;
+      return Response.json({ module: moduleCounter });
+    case "/kv/put":
+      await env.KV.put(q.get("key")!, q.get("value")!);
+      return new Response("ok");
+    case "/kv/get":
+      return Response.json({ value: await env.KV.get(q.get("key")!) });
+    case "/d1/now":
+      return Response.json(await env.DB.prepare("select CURRENT_TIMESTAMP as ts, unixepoch() as s, random() as r").first());
+    case "/q/send":
+      await env.JOBS.send({ job: q.get("job") });
+      return new Response("sent");
+    case "/q/batch":
+      await env.JOBS.sendBatch([{ body: { job: "a" } }, { body: { job: "b" } }, { body: { job: "c" } }]);
+      return new Response("sent");
+    case "/q/delay":
+      await env.JOBS.send({ job: q.get("job") }, { delaySeconds: 30 });
+      return new Response("sent");
+    case "/bg/fetch":
+      // Unawaited work, not passed to waitUntil: workerd may cut it once the response is sent.
+      void fetch(`${env.PAYMENTS_URL}/background`, { method: "POST", body: "bg" }).then(() => log.push("bg:done"), () => log.push("bg:cut"));
+      return new Response("returned");
+    case "/bg/wait-until":
+      ctx.waitUntil(fetch(`${env.PAYMENTS_URL}/background`, { method: "POST", body: "wu" }).then(() => log.push("wu:done")));
+      return new Response("returned");
+    case "/ws/gated": {
+      const ns = env.GATED;
+      return ns.get(ns.idFromName(q.get("name") ?? "g")).fetch("http://do.internal/ws", { headers: req.headers });
+    }
+    case "/ws/counter": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName(q.get("name") ?? "w")).fetch(`http://do.internal/ws?tag=${q.get("tag") ?? "t"}`, { headers: req.headers });
+    }
+  }
+  return null;
+}
+
+export default {
+  async fetch(req: Request, env: Env, ctx: Ctx): Promise<Response> {
+    const url = new URL(req.url);
+    const routed = await route(url, req, env, ctx);
+    if (routed !== null) return routed;
+    const [, binding, name, ...rest] = url.pathname.split("/");
+    if (binding === "hello") return new Response(env.GREETING);
+    if (binding === "unique") return Response.json({ a: env.COUNTER.newUniqueId().toString(), b: env.COUNTER.newUniqueId().toString() });
+    const ns = binding === "counter" ? env.COUNTER : binding === "probe" ? env.PROBE : binding === "efx" ? env.EFX : null;
+    if (ns === null || name === undefined) return new Response("no such binding", { status: 404 });
+    const stub = ns.get(ns.idFromName(name));
+    const body = req.method === "GET" ? undefined : await req.text();
+    return stub.fetch(`http://do.internal/${rest.join("/")}${url.search}`, { method: req.method, body });
+  },
+
+  async queue(batch: MessageBatch, env: Env): Promise<void> {
+    for (const m of batch.messages) {
+      const job = (m.body as { job: string }).job;
+      log.push(`${batch.queue}:${job}:${m.attempts}`);
+      if (job === "retry" && m.attempts === 1) m.retry();
+      else if (job === "fail") throw new Error("job failed");
+      else if (job === "kv") await env.KV.put("from-queue", m.id);
+    }
+  },
+};
+
+export class Counter {
+  readonly state: DurableObjectState;
+  readonly env: Env;
+
+  constructor(
+    state: DurableObjectState,
+    env: Env,
+  ) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(req: Request): Promise<Response> {
+    const path = new URL(req.url).pathname;
+    if (path === "/set-alarm") {
+      // Counter has no alarm() handler.
+      return this.state.storage.setAlarm(Date.now() + 1000).then(
+        () => Response.json({ ok: true }),
+        (err: Error) => Response.json({ error: err.message }),
+      );
+    }
+    if (path === "/delete-all") {
+      this.state.storage.sql.exec("create table if not exists t (k text primary key)");
+      try {
+        this.state.storage.sql.exec("insert into t values ('a'); insert into t values ('a')");
+      } catch (err) {
+        log.push((err as Error).message);
+      }
+      await this.state.storage.put("n", 5);
+      await this.state.storage.deleteAll();
+      let sql: string;
+      try {
+        sql = JSON.stringify(this.state.storage.sql.exec("select * from t").toArray());
+      } catch (err) {
+        sql = (err as Error).message;
+      }
+      return Response.json({ n: (await this.state.storage.get("n")) ?? null, sql });
+    }
+    const n = ((await this.state.storage.get<number>("n")) ?? 0) + 1;
+    await this.state.storage.put("n", n);
+    return Response.json({ n });
+  }
+}
+
+export class Probe {
+  /** In-memory only: an eviction or `abort` resets it. */
+  mem = 0;
+
+  readonly state: DurableObjectState;
+  readonly env: Env;
+
+  constructor(
+    state: DurableObjectState,
+    env: Env,
+  ) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    const tag = url.searchParams.get("tag") ?? "?";
+    const storage = this.state.storage;
+    const pay = () => fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST", body: tag });
+    switch (url.pathname) {
+      case "/enter":
+        log.push(`${tag}:enter`);
+        return new Response("ok");
+      case "/fetch":
+        log.push(`${tag}:enter`);
+        await pay();
+        log.push(`${tag}:fetched`);
+        return new Response("ok");
+      case "/bcw-fetch":
+        await this.state.blockConcurrencyWhile(async () => {
+          log.push(`${tag}:enter`);
+          await pay();
+          log.push(`${tag}:exit`);
+        });
+        return new Response("ok");
+      case "/storage": {
+        log.push(`${tag}:enter`);
+        const x = (await storage.get<number>("x")) ?? 0;
+        log.push(`${tag}:got`);
+        await storage.put("x", x + 1);
+        log.push(`${tag}:put`);
+        await pay();
+        log.push(`${tag}:done`);
+        return new Response("ok");
+      }
+      case "/sync-check": {
+        let settled = false;
+        const p = storage.get("x").then(() => (settled = true));
+        const syncSettled = settled;
+        await p;
+        return Response.json({ syncSettled, settled });
+      }
+      case "/alarm-set":
+        await storage.setAlarm(Number(url.searchParams.get("at")));
+        return new Response("ok");
+      case "/alarm-get":
+        return Response.json({ alarm: await storage.getAlarm() });
+      case "/alarm-twice":
+        await storage.setAlarm(Number(url.searchParams.get("a")));
+        await storage.setAlarm(Number(url.searchParams.get("b")));
+        return new Response("ok");
+      case "/txn": {
+        await storage.transaction(async (txn) => {
+          await txn.put("t", 1);
+          log.push(`txn-sees:${await txn.get("t")}`);
+        });
+        try {
+          await storage.transaction(async (txn) => {
+            await txn.put("t", 2);
+            await txn.put("u", 2);
+            throw new Error("boom");
+          });
+        } catch {
+          log.push("txn-threw");
+        }
+        return Response.json({ t: await storage.get("t"), u: (await storage.get("u")) ?? null });
+      }
+      case "/sql": {
+        storage.sql.exec("create table if not exists seats (seat text primary key, user text)");
+        storage.sql.exec("insert into seats values (?, ?)", tag, "alice");
+        return Response.json(storage.sql.exec("select * from seats").toArray());
+      }
+      case "/txn-fetch":
+        // A transaction that awaits an outbound fetch, then throws: everything it wrote rolls back.
+        try {
+          await storage.transaction(async (txn) => {
+            await txn.put("a", 1);
+            log.push(`${tag}:txn-open`);
+            await pay();
+            throw new Error("abort");
+          });
+        } catch (err) {
+          log.push(`${tag}:txn-${(err as Error).message}`);
+        }
+        return new Response("ok");
+      case "/fetch-then-put":
+        log.push(`${tag}:enter`);
+        await pay();
+        await storage.put("b", 2);
+        log.push(`${tag}:put`);
+        return new Response("ok");
+      case "/fetch-then-txn":
+        log.push(`${tag}:enter`);
+        await pay();
+        await storage.transaction(async (txn) => {
+          await txn.put("c", 3);
+        });
+        log.push(`${tag}:txn-done`);
+        return new Response("ok");
+      case "/abort": {
+        this.mem += 1;
+        await storage.put("persisted", ((await storage.get<number>("persisted")) ?? 0) + 1);
+        await storage.setAlarm(Number(url.searchParams.get("at")));
+        this.state.abort("probe eviction");
+        return new Response("not reached");
+      }
+      case "/module":
+        moduleCounter += 1;
+        return Response.json({ module: moduleCounter, mem: ++this.mem });
+      case "/put-then-txn":
+        // Not awaited: it completes before the transaction begins, so it survives the rollback.
+        void storage.put("pre", 1);
+        try {
+          await storage.transaction(async (txn) => {
+            await txn.put("in", 1);
+            throw new Error("rollback");
+          });
+        } catch {
+          log.push("txn-threw");
+        }
+        return Response.json({ pre: (await storage.get("pre")) ?? null, in: (await storage.get("in")) ?? null });
+      case "/put-notify-abort":
+        // A write not awaited, then a message that claims it, then the object crashes.
+        void storage.put("saved", true);
+        void fetch(`${this.env.PAYMENTS_URL}/notify`, { method: "POST", body: "saved" }).catch(() => {});
+        this.state.abort("crash");
+        return new Response("not reached");
+      case "/put-respond": {
+        void storage.put("x", 42);
+        return new Response("responded");
+      }
+      case "/sql-now":
+        return Response.json(
+          storage.sql.exec("create table if not exists t (a); insert into t values (1); select CURRENT_TIMESTAMP as ts, datetime('now') as dt, random() as r, hex(randomblob(4)) as b").one(),
+        );
+      case "/alarm-fail": {
+        await storage.put("failAlarm", Number(url.searchParams.get("times")));
+        await storage.setAlarm(Number(url.searchParams.get("at")));
+        return new Response("ok");
+      }
+      case "/d1": {
+        const r = await this.env.DB.prepare("select ? as v").bind(tag).first("v");
+        return Response.json({ v: r });
+      }
+      case "/kv-get":
+        return Response.json({ value: await this.env.KV.get(url.searchParams.get("key")!) });
+      case "/ws": {
+        const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, { serializeAttachment(v: unknown): void }] }).WebSocketPair();
+        this.state.acceptWebSocket(pair[1], [url.searchParams.get("tag") ?? "t"]);
+        pair[1].serializeAttachment({ n: 0 });
+        return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: pair[0] });
+      }
+      case "/sockets":
+        return Response.json({
+          all: this.state.getWebSockets().length,
+          tagged: this.state.getWebSockets(url.searchParams.get("tag") ?? "t").length,
+          mem: this.mem,
+          attachments: this.state.getWebSockets().map((w) => w.deserializeAttachment()),
+          closed: (await storage.get("closed")) ?? null,
+        });
+      case "/mem":
+        this.mem += 1;
+        return Response.json({ mem: this.mem, persisted: (await storage.get("persisted")) ?? null, alarm: await storage.getAlarm() });
+      default:
+        return new Response("no such path", { status: 404 });
+    }
+  }
+
+  async alarm(info?: { retryCount: number; isRetry: boolean }): Promise<void> {
+    log.push(`alarm:getAlarm=${await this.state.storage.getAlarm()}${info?.isRetry ? `:retry=${info.retryCount}` : ""}`);
+    const fail = (await this.state.storage.get<number>("failAlarm")) ?? 0;
+    if (fail > 0) {
+      await this.state.storage.put("failAlarm", fail - 1);
+      throw new Error("alarm failed");
+    }
+  }
+
+  async webSocketMessage(ws: HibernatableWebSocket, msg: string | ArrayBuffer): Promise<void> {
+    this.mem += 1;
+    const a = ws.deserializeAttachment() as { n: number };
+    ws.serializeAttachment({ n: a.n + 1 });
+    if (msg === "close") ws.close(4000, "bye");
+    else ws.send(JSON.stringify({ echo: msg, n: a.n + 1, mem: this.mem, tags: this.state.getTags(ws) }));
+  }
+
+  async webSocketClose(_ws: HibernatableWebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
+    log.push(`ws-close:${code}:${reason}:${wasClean}`);
+    await this.state.storage.put("closed", { code, reason, wasClean });
+  }
+}
+
+/** Run as Effect when wired; a plain class otherwise (unused). */
+export class Efx {
+  readonly state: DurableObjectState;
+  readonly env: Env;
+
+  constructor(
+    state: DurableObjectState,
+    env: Env,
+  ) {
+    this.state = state;
+    this.env = env;
+  }
+}
+
+/**
+ * Loads its state in its constructor, inside blockConcurrencyWhile across an outbound fetch: no
+ * event (a request, a hibernated WebSocket's frame) may run before it's loaded.
+ */
+export class Gated {
+  loaded: number | null = null;
+
+  readonly state: DurableObjectState;
+  readonly env: Env;
+
+  constructor(
+    state: DurableObjectState,
+    env: Env,
+  ) {
+    this.state = state;
+    this.env = env;
+    void state.blockConcurrencyWhile(async () => {
+      const res = await fetch(`${env.PAYMENTS_URL}/load`, { method: "POST" });
+      this.loaded = ((await res.json()) as { n: number }).n;
+    });
+  }
+
+  async fetch(_req: Request): Promise<Response> {
+    const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, unknown] }).WebSocketPair();
+    this.state.acceptWebSocket(pair[1]);
+    return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: pair[0] });
+  }
+
+  async webSocketMessage(ws: HibernatableWebSocket, msg: string | ArrayBuffer): Promise<void> {
+    ws.send(JSON.stringify({ echo: msg, loaded: this.loaded }));
+  }
+}

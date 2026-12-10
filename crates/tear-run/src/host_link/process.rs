@@ -1,0 +1,1013 @@
+//! A host as a child process speaking the host protocol on its own channel (`TEAR_CHANNEL_FDS`),
+//! with its stdout and stderr kept as the trial's log.
+
+use super::{format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins};
+use crate::channel::ChannelWriter;
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tear_mbt_core::test::ReplyPart;
+use tear_protocol::{Limits, OpenCall, ProtocolError};
+
+const STDERR_CAP_BYTES: usize = 64 * 1024;
+
+/// How to start a host process.
+#[derive(Clone, Debug)]
+pub struct HostCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    /// Optional Ring 0-2 native determinism configuration (`libtear_det` + `TEAR_SHM` + sandbox).
+    /// When `None`, Ring-2 baseline flags (`TZ=UTC`, `LC_ALL=C`, `OPENSSL_*`, Bun/Node/Swift
+    /// engine flags) are still applied automatically.
+    pub det: Option<tear_det::DetConfig>,
+}
+
+impl HostCommand {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            det: None,
+        }
+    }
+
+    /// Enables Ring 0-2 native determinism for this process.
+    pub fn with_det(mut self, det: tear_det::DetConfig) -> Self {
+        self.det = Some(det);
+        self
+    }
+
+    /// Forces Ring-2-only determinism (engine flags + TZ/LC_ALL/OPENSSL, without Ring-1 preload),
+    /// even when `TEAR_DET=1` is set in the environment.
+    pub fn ring2_only(mut self) -> Self {
+        let engine = tear_det::detect_engine(&self.program);
+        self.det = Some(tear_det::DetConfig::ring2_only(
+            engine,
+            tear_det::TEAR_DEFAULT_SEED,
+        ));
+        self
+    }
+
+    pub fn arg(mut self, a: impl Into<String>) -> Self {
+        self.args.push(a.into());
+        self
+    }
+
+    pub fn env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.env.push((k.into(), v.into()));
+        self
+    }
+
+    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+}
+
+impl From<HostCommand> for ProcessLink {
+    fn from(cmd: HostCommand) -> Self {
+        Self::new(cmd)
+    }
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const DATA_ROOT_REPLACEMENT: &[u8] = b"<dataRoot>";
+
+fn fnv1a_fold(hash: &mut u64, bytes: &mut u64, slice: &[u8]) {
+    for &b in slice {
+        *hash = (*hash ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+    }
+    *bytes = bytes.saturating_add(slice.len() as u64);
+}
+
+fn unhex(hi: u8, lo: u8) -> Option<u8> {
+    let digit = |d: u8| char::from(d).to_digit(16);
+    Some(u8::try_from(digit(hi)? * 16 + digit(lo)?).unwrap_or(0))
+}
+
+/// Matches `root` at `bytes[at..]` with the same literal / URL / JSON encodings as
+/// `system::transcript::write_data_root`.
+fn root_at(bytes: &[u8], mut at: usize, root: &[u8]) -> Option<usize> {
+    for &b in root {
+        at += match bytes.get(at..)? {
+            [c, ..] if *c == b => 1,
+            [b'%', hi, lo, ..] if unhex(*hi, *lo) == Some(b) => 3,
+            [b'+', ..] if b == b' ' => 1,
+            [b'\\', b'/', ..] if b == b'/' => 2,
+            _ => return None,
+        };
+    }
+    Some(at)
+}
+
+/// Streaming 64-bit FNV-1a hash + normalized byte count over ALL stderr bytes with bounded
+/// lookahead memory (at most `3 * data_root.len()` bytes), independent of `STDERR_CAP_BYTES`.
+struct StderrHasher {
+    data_root: Vec<u8>,
+    pending: Vec<u8>,
+    hash: u64,
+    bytes: u64,
+}
+
+impl StderrHasher {
+    fn new(data_root: Vec<u8>) -> Self {
+        Self {
+            data_root,
+            pending: Vec::new(),
+            hash: FNV_OFFSET_BASIS,
+            bytes: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.hash = FNV_OFFSET_BASIS;
+        self.bytes = 0;
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        if self.data_root.is_empty() {
+            fnv1a_fold(&mut self.hash, &mut self.bytes, chunk);
+            return;
+        }
+        self.pending.extend_from_slice(chunk);
+        let max_match = self.data_root.len().saturating_mul(3);
+        let mut i = 0;
+        while i + max_match <= self.pending.len() {
+            if let Some(end) = root_at(&self.pending, i, &self.data_root) {
+                fnv1a_fold(&mut self.hash, &mut self.bytes, DATA_ROOT_REPLACEMENT);
+                i = end;
+            } else {
+                fnv1a_fold(&mut self.hash, &mut self.bytes, &[self.pending[i]]);
+                i += 1;
+            }
+        }
+        if i > 0 {
+            self.pending.drain(..i);
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        let mut hash = self.hash;
+        let mut bytes = self.bytes;
+        if !self.pending.is_empty() {
+            let mut i = 0;
+            while i < self.pending.len() {
+                if let Some(end) = root_at(&self.pending, i, &self.data_root) {
+                    fnv1a_fold(&mut hash, &mut bytes, DATA_ROOT_REPLACEMENT);
+                    i = end;
+                } else {
+                    fnv1a_fold(&mut hash, &mut bytes, &[self.pending[i]]);
+                    i += 1;
+                }
+            }
+        }
+        (hash, bytes)
+    }
+}
+
+struct StderrDrainState {
+    processing: bool,
+    eof: bool,
+    raw_fd: i32,
+    hasher: StderrHasher,
+}
+
+/// Causal synchronization between a host's `stderr_thread` and callers inspecting captured
+/// log bytes or their full-stream digest (e.g. `--twice` at `Close`).
+struct StderrDrain {
+    /// - `processing` is set before `read()` (after `poll()` sees readability on Unix) and
+    ///   cleared after `buf.extend_from_slice()` and `hasher.feed()`.
+    /// - `eof` is set and `raw_fd` reset to `-1` under this lock before the reader drops the pipe.
+    state: Mutex<StderrDrainState>,
+    condvar: Condvar,
+}
+
+impl StderrDrain {
+    fn new(raw_fd: i32, data_root: Vec<u8>) -> Self {
+        Self {
+            state: Mutex::new(StderrDrainState {
+                processing: false,
+                eof: raw_fd < 0,
+                raw_fd,
+                hasher: StderrHasher::new(data_root),
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn digest(&self) -> (u64, u64) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.hasher.snapshot()
+    }
+
+    fn reset_digest(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.hasher.reset();
+    }
+
+    fn wait_drained(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.eof {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            if st.processing {
+                let (next, _) = self
+                    .condvar
+                    .wait_timeout(st, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                let fd = st.raw_fd;
+                if fd < 0 {
+                    return;
+                }
+                let mut avail: libc::c_int = 0;
+                // SAFETY: `fd` is owned by the stderr reader thread and remains open until it
+                // acquires `self.state` to set `st.eof = true` and `st.raw_fd = -1` before dropping.
+                let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) };
+                if rc != 0 || avail <= 0 {
+                    return;
+                }
+                let wait = (deadline - now).min(Duration::from_millis(1));
+                let (next, _) = self
+                    .condvar
+                    .wait_timeout(st, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+            }
+            #[cfg(not(unix))]
+            {
+                return;
+            }
+        }
+    }
+}
+
+struct RunningChild {
+    child: Child,
+    /// The channel's request end (the host's fd 3 on Unix, or TCP channel on Windows).
+    to_host: Option<ChannelWriter>,
+    rx: Receiver<ReaderMsg>,
+    in_flight: Arc<AtomicUsize>,
+    stderr_drain: Arc<StderrDrain>,
+    stdout_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+}
+
+impl RunningChild {
+    /// Kills everything the host started: it runs in a process group of its own.
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                // SAFETY: signals the group tear made for this host (its pgid is its pid).
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+        }
+        let _ = self.child.kill();
+    }
+
+    /// Waits for the stderr reader thread to see EOF and joins it, so all host error output
+    /// written before exit is deterministically drained (bounded so a detached descendant that
+    /// escaped the process group cannot hang tear).
+    fn join_stderr(&mut self) {
+        if let Some(handle) = self.stderr_thread.take() {
+            join_bounded(handle, Duration::from_secs(2));
+        }
+    }
+
+    /// Waits for the readers to see end of file, for a short while: a process that left the
+    /// host's group could hold its output open, and tear mustn't hang on it.
+    fn join_readers(&mut self) {
+        // Drain stderr first so a slow/stuck channel fd can never starve stderr EOF collection.
+        self.join_stderr();
+        if let Some(handle) = self.stdout_thread.take() {
+            join_bounded(handle, Duration::from_secs(1));
+        }
+    }
+}
+
+/// A [`HostLink`] to a child process, with native stand-in services.
+///
+/// The process stays up across trials (each starts with `open` on the same pipes) and is
+/// restarted only if it exited or the planted bug's environment variable must change.
+pub struct ProcessLink {
+    cmd: HostCommand,
+    pub(crate) bug_env_var: Option<String>,
+    child: Option<RunningChild>,
+    /// The bug the running process was started with, if `bug_env_var` passes it.
+    spawned_bug: Option<String>,
+    /// The virtual PID the running process was started with (Bun caches `process.pid` at boot).
+    spawned_vpid: Option<u32>,
+    /// Processes started so far (the first, and any restart).
+    spawns: usize,
+    /// Whether the running process served an earlier trial.
+    reused: bool,
+    /// Whether the running process has answered an open since it started.
+    opened: bool,
+    standins: Standins,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_drain: Arc<StderrDrain>,
+    /// Data root normalized to `<dataRoot>` in the streaming stderr digest.
+    stderr_data_root: Vec<u8>,
+    /// Echo the host's output to tear's stderr, each line with this prefix.
+    echo: Option<String>,
+    /// Shared memory page for Ring-1 native determinism when enabled.
+    shm: Option<tear_det::TearShm>,
+    /// Optional per-host virtual PID applied when Ring-1 is enabled.
+    vpid: Option<u32>,
+    /// Optional initial virtual epoch (ns) applied when creating a fresh `TEAR_SHM`.
+    initial_epoch_ns: Option<u64>,
+    /// Optional canonical backing path for `TEAR_SHM` (e.g. inside the trial data root).
+    shm_path: Option<PathBuf>,
+    /// Optional isolated per-host home directory inside the trial data root.
+    home_dir: Option<PathBuf>,
+    /// Extra loopback ports allowed by `LinkHost::with_services`.
+    extra_loopback_ports: Vec<u16>,
+    /// Whether Ring 1 (`libtear_det`) is enabled by default on Linux when `cmd.det` is `None`
+    /// and `TEAR_DET` is not `"0"` (enabled for `SystemHosts`, which drives `TEAR_SHM`'s clock).
+    default_ring1: bool,
+    limits: Limits,
+}
+
+impl ProcessLink {
+    pub fn new(cmd: HostCommand) -> Self {
+        Self {
+            cmd,
+            bug_env_var: None,
+            child: None,
+            spawned_bug: None,
+            spawned_vpid: None,
+            spawns: 0,
+            reused: false,
+            opened: false,
+            standins: Standins::default(),
+            stderr: Arc::new(Mutex::new(Vec::new())),
+            stderr_drain: Arc::new(StderrDrain::new(-1, Vec::new())),
+            stderr_data_root: Vec::new(),
+            echo: None,
+            shm: None,
+            vpid: None,
+            initial_epoch_ns: None,
+            shm_path: None,
+            home_dir: None,
+            extra_loopback_ports: Vec::new(),
+            default_ring1: false,
+            limits: Limits::default(),
+        }
+    }
+
+    /// Configures Ring 0-2 native determinism for processes spawned by this link.
+    pub fn set_det(&mut self, det: Option<tear_det::DetConfig>) {
+        self.cmd.det = det;
+    }
+
+    /// Sets a deterministic per-host virtual PID for Ring-1 processes spawned by this link.
+    pub fn set_vpid(&mut self, vpid: Option<u32>) {
+        self.vpid = vpid;
+    }
+
+    /// Sets the initial virtual epoch (in Unix ns) used when creating a fresh `TEAR_SHM`.
+    pub fn set_initial_epoch_ns(&mut self, epoch_ns: u64) {
+        self.initial_epoch_ns = Some(epoch_ns);
+    }
+
+    /// Sets a canonical backing path for `TEAR_SHM` instead of a random temp filename.
+    pub fn set_shm_path(&mut self, path: PathBuf) {
+        self.shm_path = Some(path);
+    }
+
+    /// Sets an isolated per-host home directory inside the trial data root.
+    pub fn set_home_dir(&mut self, path: PathBuf) {
+        self.home_dir = Some(path);
+    }
+
+    /// Enables Ring 1 (`libtear_det`) by default on Linux unless `cmd.det` overrides it or
+    /// `TEAR_DET=0` is set.
+    pub fn set_default_ring1(&mut self, enabled: bool) {
+        self.default_ring1 = enabled;
+    }
+
+    /// Whether the most recent `start` reused an already-running warm host process.
+    pub const fn is_reused(&self) -> bool {
+        self.reused
+    }
+
+    /// The active `TEAR_SHM` shared-memory page, if Ring-1 preload is enabled and started.
+    pub fn shm(&self) -> Option<&tear_det::TearShm> {
+        self.shm.as_ref()
+    }
+
+    /// Configures the `data_root` normalized to `<dataRoot>` in the streaming stderr digest.
+    pub(crate) fn set_stderr_data_root(&mut self, root: impl Into<Vec<u8>>) {
+        self.stderr_data_root = root.into();
+    }
+
+    /// Causally drains any already-buffered bytes from the host's stdout/stderr pipe, then
+    /// returns the streaming `(fnv1a_hash, normalized_byte_count)` over ALL bytes written in
+    /// the current trial (not limited to the 64 KiB tail ring buffer).
+    pub(crate) fn drain_stderr_digest(&self) -> (u64, u64) {
+        if let Some(running) = &self.child {
+            running.stderr_drain.wait_drained(Duration::from_millis(50));
+        }
+        self.stderr_drain.digest()
+    }
+
+    /// Echoes the host's output (its stdout and stderr) to tear's stderr as it's written, each
+    /// line prefixed with `prefix`, from the next process started on.
+    pub fn echo_output(&mut self, prefix: Option<String>) {
+        self.echo = prefix;
+    }
+
+    /// Stops the running process, if any, after the trial it served closed: the channel's end
+    /// tells it to exit, and it's killed if it hasn't within half a second. The next `start`
+    /// starts a fresh one.
+    pub fn retire(&mut self) {
+        let _ = self.stop(Duration::from_millis(500));
+    }
+
+    /// How many host processes this link has started: one for a warm run, more if the host
+    /// exited or a different planted bug needed a restart.
+    pub const fn spawns(&self) -> usize {
+        self.spawns
+    }
+
+    /// Stops the running process, if any, and starts a new one: a system's `env.restart`, where
+    /// only a new process starts module-level state over.
+    pub fn respawn(&mut self, seed: u64, bug: Option<&str>) -> Result<(), String> {
+        let _ = self.stop(Duration::from_millis(1000));
+        self.start(seed, bug)
+    }
+
+    /// Like [`respawn`](Self::respawn), but returns the pre-restart process's full-stream
+    /// normalized stdout/stderr digest `(fnv1a_hash, normalized_byte_count)` (drained to EOF
+    /// during `stop`) before `start` replaces the reader.
+    pub(crate) fn respawn_collecting_stderr_digest(
+        &mut self,
+        seed: u64,
+        bug: Option<&str>,
+    ) -> Result<(u64, u64), String> {
+        let _ = self.stop(Duration::from_millis(1000));
+        let prev = self.stderr_drain.digest();
+        self.start(seed, bug)?;
+        Ok(prev)
+    }
+
+    /// The running process's id.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|r| r.child.id())
+    }
+
+    fn wait_briefly_for_stderr(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(25);
+        loop {
+            if let Some(running) = self.child.as_mut() {
+                if let Ok(Some(_)) = running.child.try_wait() {
+                    running.join_stderr();
+                    return;
+                }
+            }
+            let has_stderr = !self
+                .stderr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if has_stderr || Instant::now() >= deadline {
+                // One more brief yield to let a multi-chunk line finish reading.
+                thread::sleep(Duration::from_millis(2));
+                if let Some(running) = self.child.as_mut() {
+                    if let Ok(Some(_)) = running.child.try_wait() {
+                        running.join_stderr();
+                    }
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Closes the channel and waits up to `grace` for the host to exit, then kills it, and kills
+    /// anything still running in its process group either way.
+    fn stop(&mut self, grace: Duration) -> Option<Option<ExitStatus>> {
+        // A process that is gone has opened nothing: the next one to start pays its startup.
+        self.opened = false;
+        let Some(mut running) = self.child.take() else {
+            self.shm = None;
+            return None;
+        };
+        drop(running.to_host.take());
+        let deadline = Instant::now() + grace;
+        let status = loop {
+            match running.child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    running.kill_group();
+                    break running.child.wait().ok();
+                }
+            }
+        };
+        running.kill_group();
+        running.join_readers();
+        self.shm = None;
+        Some(status)
+    }
+
+    fn exited_before_reply(&mut self, grace: Duration) -> String {
+        match self.stop(grace) {
+            Some(Some(st)) => format!("host exited with {st} before replying"),
+            _ => "host exited before replying".to_owned(),
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|r| matches!(r.child.try_wait(), Ok(None)))
+    }
+}
+
+impl Drop for ProcessLink {
+    fn drop(&mut self) {
+        // End of input tells the host to exit; give it a moment before killing it.
+        let _ = self.stop(Duration::from_millis(500));
+        self.standins.stop();
+    }
+}
+
+impl HostLink for ProcessLink {
+    fn start(&mut self, seed: u64, bug: Option<&str>) -> Result<(), String> {
+        let bug = self.bug_env_var.as_ref().and(bug.map(str::to_owned));
+        let vpid_matches = self.shm.is_none() || self.spawned_vpid == self.vpid;
+        if self.alive() && self.spawned_bug == bug && vpid_matches {
+            // A trial's errors show that trial's output only.
+            self.stderr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.stderr_drain.reset_digest();
+            self.reused = true;
+            return Ok(());
+        }
+        self.reused = false;
+        let _ = self.stop(Duration::ZERO);
+        self.opened = false;
+        self.spawned_bug.clone_from(&bug);
+        self.spawned_vpid = self.vpid;
+        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+        self.stderr = Arc::clone(&stderr_buf);
+
+        let detected_engine = tear_det::detect_engine(&self.cmd.program);
+        let mut effective_det = if let Some(mut cfg) = self.cmd.det.clone() {
+            if cfg.engine == tear_det::EngineKind::Generic {
+                cfg.engine = detected_engine;
+            }
+            cfg.seed = seed;
+            cfg
+        } else if (self.default_ring1
+            && cfg!(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            ))
+            && !std::env::var("TEAR_DET").is_ok_and(|v| v == "0"))
+            || std::env::var("TEAR_DET").is_ok_and(|v| v == "1")
+        {
+            tear_det::DetConfig::for_engine(detected_engine, seed)
+        } else {
+            tear_det::DetConfig::ring2_only(detected_engine, seed)
+        };
+        if effective_det.vpid.is_none() {
+            effective_det.vpid = self.vpid;
+        }
+        if effective_det.home_dir.is_none() {
+            effective_det.home_dir.clone_from(&self.home_dir);
+        }
+        if let Some(home) = &effective_det.home_dir {
+            let _ = std::fs::create_dir_all(home);
+        }
+        if let Some(ep) = self.initial_epoch_ns {
+            effective_det.initial_epoch_ns = ep;
+        }
+        let mut allowed_ports = self.standins.ports();
+        allowed_ports.extend_from_slice(&self.extra_loopback_ports);
+        allowed_ports.sort_unstable();
+        allowed_ports.dedup();
+        if !allowed_ports.is_empty() {
+            // Single-node hosts with parent-side HTTP stand-in/service servers must share the
+            // parent's loopback namespace so they can reach 127.0.0.1:<port>.
+            effective_det.enable_namespaces = false;
+        }
+
+        self.shm = if effective_det.enable_preload {
+            let shm = match &self.shm_path {
+                Some(p) => tear_det::TearShm::create_ephemeral(
+                    p,
+                    effective_det.seed,
+                    effective_det.initial_epoch_ns,
+                    effective_det.mode,
+                    effective_det.timer_mode,
+                ),
+                None => tear_det::TearShm::create_temp(
+                    effective_det.seed,
+                    effective_det.initial_epoch_ns,
+                    effective_det.mode,
+                    effective_det.timer_mode,
+                ),
+            }
+            .map_err(|e| format!("failed to create TEAR_SHM: {e}"))?;
+            if let Some(vpid) = effective_det.vpid {
+                shm.set_vpid(vpid);
+            }
+            Some(shm)
+        } else {
+            None
+        };
+        let det_env = tear_det::DetEnv::build(
+            &effective_det,
+            self.shm.as_ref().map(tear_det::TearShm::path),
+        );
+
+        let mut command = det_env.build_command(&self.cmd.program, &self.cmd.args);
+        // A group of its own, so stopping the host stops what it started.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        if !allowed_ports.is_empty() {
+            let list = allowed_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            command.env("TEAR_ALLOW_LOOPBACK_PORTS", list);
+        }
+        let (channel, child_ends) = crate::channel::attach(&mut command)
+            .map_err(|e| format!("failed to set up the host's channel: {e}"))?;
+        // The app's stdout and stderr, together, in the order written: the trial's log.
+        let (log_read, log_write) =
+            io::pipe().map_err(|e| format!("failed to set up the host's log: {e}"))?;
+        let log_write_too = log_write
+            .try_clone()
+            .map_err(|e| format!("failed to set up the host's log: {e}"))?;
+        command
+            .stdout(Stdio::from(log_write_too))
+            .stderr(Stdio::from(log_write));
+        if let Some(dir) = &self.cmd.cwd {
+            command.current_dir(dir);
+        }
+        for (k, v) in &self.cmd.env {
+            command.env(k, v);
+        }
+        if let Some(var) = &self.bug_env_var {
+            match &bug {
+                Some(bug) => {
+                    command.env(var, bug);
+                }
+                None if !self.cmd.env.iter().any(|(k, _)| k == var) => {
+                    command.env_remove(var);
+                }
+                None => {}
+            }
+        }
+        let child = command
+            .spawn()
+            .map_err(|e| format!("failed to spawn {:?}: {e}", self.cmd.program))?;
+        child_ends.watch_child(&child);
+        // The child's ends (and the log pipe's write end, held by `command`) must close here, so
+        // the readers see end of file when the host exits.
+        drop(child_ends);
+        drop(command);
+        self.spawns += 1;
+        let (tx, rx) = mpsc::channel();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        #[cfg(unix)]
+        let log_raw_fd = {
+            use std::os::fd::AsRawFd;
+            log_read.as_raw_fd()
+        };
+        #[cfg(not(unix))]
+        let log_raw_fd = -1;
+        let stderr_drain = Arc::new(StderrDrain::new(log_raw_fd, self.stderr_data_root.clone()));
+        self.stderr_drain = Arc::clone(&stderr_drain);
+        self.child = Some(RunningChild {
+            child,
+            to_host: Some(channel.to_child),
+            rx,
+            in_flight: Arc::clone(&in_flight),
+            stderr_drain: Arc::clone(&stderr_drain),
+            stdout_thread: Some(spawn_frame_reader(
+                channel.from_child,
+                self.limits,
+                tx,
+                in_flight,
+            )),
+            stderr_thread: Some(spawn_stderr_reader(
+                log_read,
+                stderr_buf,
+                stderr_drain,
+                self.echo.clone(),
+            )),
+        });
+        Ok(())
+    }
+
+    fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+        let running = self.child.as_mut().ok_or("host process is not running")?;
+        let to_host = running
+            .to_host
+            .as_mut()
+            .ok_or("the host's channel is closed")?;
+        if let Err(err) = to_host.write_all(frame).and_then(|()| to_host.flush()) {
+            return Err(match self.stop(Duration::from_millis(200)) {
+                Some(Some(st)) => format!("host exited with {st} before replying"),
+                _ => format!("failed to write request: {err}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// A round's frames in one write, so they reach the host together.
+    fn send_round(&mut self, frames: Vec<Vec<u8>>) -> Result<(), String> {
+        self.send(&frames.concat())
+    }
+
+    fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let running = self.child.as_ref().ok_or("host process is not running")?;
+        match running.rx.recv_timeout(timeout) {
+            Ok(ReaderMsg::Frame(line)) => Ok(line),
+            Ok(ReaderMsg::TooLarge(bytes)) => {
+                let _ = self.stop(Duration::from_millis(50));
+                Err(ProtocolError::FrameTooLarge {
+                    bytes,
+                    limit: self.limits.max_frame_bytes,
+                }
+                .to_string())
+            }
+            Ok(ReaderMsg::ProtocolError(err)) => {
+                let _ = self.stop(Duration::from_millis(50));
+                Err(err)
+            }
+            Ok(ReaderMsg::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                Err(self.exited_before_reply(Duration::from_millis(500)))
+            }
+            Ok(ReaderMsg::IoError(err)) => {
+                let _ = self.stop(Duration::ZERO);
+                Err(format!("host channel io error: {err}"))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = self.stop(Duration::ZERO);
+                Err(format_timeout(timeout))
+            }
+        }
+    }
+
+    fn restart(&mut self, seed: u64, bug: Option<&str>) -> Result<bool, String> {
+        if !self.reused || self.alive() {
+            return Ok(false);
+        }
+        let _ = self.stop(Duration::ZERO);
+        self.start(seed, bug)?;
+        Ok(true)
+    }
+
+    fn fault(&mut self, fatal: bool) {
+        if fatal {
+            let _ = self.stop(Duration::from_millis(50));
+        } else {
+            self.wait_briefly_for_stderr();
+        }
+    }
+
+    fn pending(&mut self) -> bool {
+        self.child.as_ref().is_some_and(|r| {
+            r.in_flight.load(Ordering::Acquire) > 0
+                || matches!(
+                    r.rx.try_recv(),
+                    Ok(ReaderMsg::Frame(_) | ReaderMsg::TooLarge(_) | ReaderMsg::ProtocolError(_))
+                )
+        })
+    }
+
+    fn stderr_tail(&self) -> String {
+        let guard = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+
+    fn running(&self) -> bool {
+        self.child.is_some()
+    }
+
+    fn opened(&mut self, _call_timeout: Duration) -> Result<(), String> {
+        self.opened = true;
+        Ok(())
+    }
+
+    fn is_fresh_spawn(&self) -> bool {
+        !self.opened
+    }
+
+    fn prepare_services(
+        &mut self,
+        services: &[String],
+    ) -> Result<BTreeMap<String, String>, String> {
+        self.standins.prepare(services)
+    }
+
+    fn service_calls(&mut self) -> Result<Vec<OpenCall>, String> {
+        self.standins.calls()
+    }
+
+    fn service_step(&mut self, call: &str, part: &ReplyPart) -> Result<(), String> {
+        self.standins.deliver(call, part)
+    }
+
+    fn allow_loopback_ports(&mut self, ports: &[u16]) {
+        self.extra_loopback_ports.extend_from_slice(ports);
+    }
+
+    fn sync_trial(&mut self, seed: u64, epoch_ns: u64) {
+        // Only reset TEAR_SHM from the parent when reusing an idle warm host. On a fresh spawn,
+        // TEAR_SHM was already initialized with (seed, epoch_ns) before exec, and resetting
+        // rng_counter here would race with the child's startup draws.
+        if self.reused {
+            if let Some(shm) = &self.shm {
+                shm.sync_trial(seed, epoch_ns);
+            }
+        }
+    }
+
+    fn sync_clock(&mut self, now_ns: u64) {
+        if let Some(shm) = &self.shm {
+            shm.set_realtime_ns(now_ns);
+        }
+    }
+
+    fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+}
+
+fn join_bounded(handle: JoinHandle<()>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
+/// Keeps the last 64 KiB of the host's output (its stdout and stderr) in `buf`, and with `echo`
+/// writes each line of it to tear's stderr behind that prefix.
+fn spawn_stderr_reader(
+    mut stderr: io::PipeReader,
+    buf: Arc<Mutex<Vec<u8>>>,
+    drain: Arc<StderrDrain>,
+    echo: Option<String>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        let mut line = Vec::new();
+        let print = |line: &[u8], prefix: &str| {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(prefix.as_bytes());
+            let _ = err.write_all(line);
+            let _ = err.write_all(b"\n");
+        };
+        loop {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let mut pfd = libc::pollfd {
+                    fd: stderr.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                loop {
+                    // SAFETY: `pfd` points to a single valid `pollfd` for the open pipe reader.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                    if rc < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    break;
+                }
+            }
+            {
+                let mut st = drain.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.processing = true;
+            }
+            let n = match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            if let Some(prefix) = &echo {
+                line.extend_from_slice(&chunk[..n]);
+                while let Some(end) = line.iter().position(|&b| b == b'\n') {
+                    print(&line[..end], prefix);
+                    line.drain(..=end);
+                }
+            }
+            {
+                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                guard.extend_from_slice(&chunk[..n]);
+                if guard.len() > STDERR_CAP_BYTES {
+                    let excess = guard.len() - STDERR_CAP_BYTES;
+                    guard.drain(..excess);
+                }
+            }
+            {
+                let mut st = drain.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.hasher.feed(&chunk[..n]);
+                st.processing = false;
+                drain.condvar.notify_all();
+            }
+        }
+        if let (Some(prefix), false) = (&echo, line.is_empty()) {
+            print(&line, prefix);
+        }
+        {
+            let mut st = drain.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.processing = false;
+            st.eof = true;
+            st.raw_fd = -1;
+            drain.condvar.notify_all();
+        }
+        drop(stderr);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_hasher_matches_oneshot_across_chunk_boundaries_and_exceeds_64k() {
+        let root = b"/tmp/run-42/dir";
+        let sample = concat!(
+            "EARLY-A ",
+            "/tmp/run-42/dir/a ",
+            "%2Ftmp%2Frun-42%2Fdir/b ",
+            r"\/tmp\/run-42\/dir/c ",
+            "tail"
+        )
+        .as_bytes();
+        let expected_norm = concat!(
+            "EARLY-A ",
+            "<dataRoot>/a ",
+            "<dataRoot>/b ",
+            "<dataRoot>/c ",
+            "tail"
+        )
+        .as_bytes();
+        let mut expected_hash = FNV_OFFSET_BASIS;
+        let mut expected_bytes = 0;
+        fnv1a_fold(&mut expected_hash, &mut expected_bytes, expected_norm);
+
+        // Split at every possible chunk size (1..=sample.len()) to verify lookahead boundaries.
+        for step in 1..=sample.len() {
+            let mut hasher = StderrHasher::new(root.to_vec());
+            for chunk in sample.chunks(step) {
+                hasher.feed(chunk);
+            }
+            assert_eq!(
+                hasher.snapshot(),
+                (expected_hash, expected_bytes),
+                "chunk step {step}"
+            );
+        }
+
+        // >64 KiB stream with 1-byte difference at byte 0 must produce distinct digests (R5-08).
+        let filler = vec![b'x'; STDERR_CAP_BYTES + 20_000];
+        let mut h1 = StderrHasher::new(root.to_vec());
+        h1.feed(b"EARLY-1\n");
+        h1.feed(&filler);
+        let mut h2 = StderrHasher::new(root.to_vec());
+        h2.feed(b"EARLY-2\n");
+        h2.feed(&filler);
+        assert_ne!(h1.snapshot(), h2.snapshot());
+        assert_eq!(h1.snapshot().1, (8 + filler.len()) as u64);
+    }
+}

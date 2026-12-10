@@ -1,0 +1,576 @@
+//! Configuration and environment builder for Rings 0-2.
+
+use crate::sandbox::SandboxConfig;
+use crate::shm::{TEAR_DEFAULT_EPOCH_NS, TEAR_DEFAULT_SEED};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Native shim operating mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DetMode {
+    /// Pass calls through without patching.
+    Passthrough,
+    /// Patch ambient physics from `TEAR_SHM`.
+    #[default]
+    Patch,
+    /// Patch ambient physics and track main-thread watch-mode escape counters.
+    Watch,
+}
+
+impl DetMode {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Passthrough => 0,
+            Self::Patch => 1,
+            Self::Watch => 2,
+        }
+    }
+
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Passthrough,
+            2 => Self::Watch,
+            _ => Self::Patch,
+        }
+    }
+}
+
+/// How Ring 1 handles native OS timers (`nanosleep`, `timerfd`, `epoll`, Swift hooks).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TimerMode {
+    /// Do not virtualize timers in Ring 1 (used by Node/Bun/CF hosts that own their JS timer queue).
+    /// Note: `FUTEX_WAIT_BITSET` virtual `abstime` conversion is ALWAYS active so background
+    /// runtime threads never spin on frozen clocks.
+    #[default]
+    Off,
+    /// Publish earliest pending deadline to `TEAR_SHM->next_timer_ns` and wait for external advances.
+    External,
+    /// Auto-advance `TEAR_SHM->realtime_ns` when idle.
+    Auto,
+}
+
+impl TimerMode {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::External => 1,
+            Self::Auto => 2,
+        }
+    }
+
+    pub const fn as_env_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::External => "external",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Network isolation / redirection policy for Rings 0-1.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NetPolicy {
+    /// Inherit host network (no `CLONE_NEWNET`, no `TEAR_NET_STRICT`).
+    #[default]
+    Inherit,
+    /// Block non-loopback egress and arbitrary loopback ports (`TEAR_NET_STRICT=1` + `CLONE_NEWNET`
+    /// with `lo` UP when namespaces are enabled).
+    LoopbackOnly,
+    /// Block non-loopback network egress (`TEAR_NET_STRICT=1` + optional `CLONE_NEWNET` w/ `lo` UP).
+    Strict,
+    /// Redirect TCP connections to a local Ring-1 switch on `127.0.0.1:<port>`.
+    Switch {
+        port: u16,
+        strict: bool,
+        udp_port: Option<u16>,
+    },
+}
+
+/// Target runtime engine (selects Ring-2 stock engine flags).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EngineKind {
+    Bun,
+    Node,
+    Rust,
+    Swift,
+    #[default]
+    Generic,
+}
+
+/// Infers [`EngineKind`] from an executable path/name.
+pub fn detect_engine(program: &Path) -> EngineKind {
+    let name = program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    match stem {
+        "bun" => EngineKind::Bun,
+        "node" | "nodejs" => EngineKind::Node,
+        "swift" => EngineKind::Swift,
+        _ => EngineKind::Generic,
+    }
+}
+
+/// Deterministically derives a virtual PID in `10000..=59999` from `name` (FNV-1a 32-bit,
+/// matching `virtualPid()` in `@tear/host/system`).
+pub fn virtual_pid(name: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for unit in name.encode_utf16() {
+        h ^= u32::from(unit);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    10_000 + (h % 50_000)
+}
+
+/// Full Ring 0-2 determinism configuration for spawning a child process.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DetConfig {
+    pub seed: u64,
+    pub initial_epoch_ns: u64,
+    pub mode: DetMode,
+    pub timer_mode: TimerMode,
+    pub net_policy: NetPolicy,
+    pub engine: EngineKind,
+    /// Optional per-host virtual PID (when `None`, `TearShm` defaults to 4242).
+    pub vpid: Option<u32>,
+    /// Optional isolated home directory inside the trial data root (avoids writing to real `/`).
+    pub home_dir: Option<PathBuf>,
+    /// Load Ring-1 native shim (`libtear_det.so` / `libtear_det.dylib`).
+    pub enable_preload: bool,
+    /// Disable ASLR (`personality(ADDR_NO_RANDOMIZE)` on Linux).
+    pub disable_aslr: bool,
+    /// Enter Linux `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWUTS` when network isolation is requested
+    /// (fails loudly if restricted by AppArmor/container policy; pass `--no-namespaces` to disable).
+    pub enable_namespaces: bool,
+}
+
+impl Default for DetConfig {
+    fn default() -> Self {
+        Self {
+            seed: TEAR_DEFAULT_SEED,
+            initial_epoch_ns: TEAR_DEFAULT_EPOCH_NS,
+            mode: DetMode::Patch,
+            timer_mode: TimerMode::Off,
+            net_policy: NetPolicy::LoopbackOnly,
+            engine: EngineKind::Generic,
+            vpid: None,
+            home_dir: None,
+            enable_preload: true,
+            disable_aslr: true,
+            enable_namespaces: true,
+        }
+    }
+}
+
+impl DetConfig {
+    /// Creates a config for `engine` with `seed`.
+    pub fn for_engine(engine: EngineKind, seed: u64) -> Self {
+        let timer_mode = match engine {
+            EngineKind::Rust | EngineKind::Swift => TimerMode::External,
+            EngineKind::Bun | EngineKind::Node | EngineKind::Generic => TimerMode::Off,
+        };
+        Self {
+            seed,
+            engine,
+            timer_mode,
+            ..Self::default()
+        }
+    }
+
+    /// Sets a deterministic per-host virtual PID (e.g. from [`virtual_pid`]).
+    #[must_use]
+    pub const fn with_vpid(mut self, vpid: u32) -> Self {
+        self.vpid = Some(vpid);
+        self
+    }
+
+    /// Sets an isolated per-host home directory (and cache dirs) inside the trial data root.
+    #[must_use]
+    pub fn with_home_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.home_dir = Some(dir.into());
+        self
+    }
+
+    /// Ring-2-only configuration (engine flags + TZ/LC_ALL/OPENSSL, without Ring-1 preload).
+    pub fn ring2_only(engine: EngineKind, seed: u64) -> Self {
+        Self {
+            seed,
+            engine,
+            net_policy: NetPolicy::Inherit,
+            enable_preload: false,
+            disable_aslr: false,
+            enable_namespaces: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Concrete environment variables, prepended runtime args, and Ring-0 sandbox config to apply to a
+/// spawned [`Command`].
+#[derive(Clone, Debug, Default)]
+pub struct DetEnv {
+    pub env: Vec<(String, String)>,
+    /// CLI flags to prepend before the script/user arguments (used for Node's V8 flags).
+    pub prepend_args: Vec<String>,
+    pub sandbox: SandboxConfig,
+    /// Optional Windows launcher trampoline (`tear_launch.exe`, `tear_det.dll`, optional `shm_path`).
+    pub win_launcher: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
+}
+
+impl DetEnv {
+    /// Builds [`DetEnv`] from `cfg` and an optional backing `shm_path`.
+    pub fn build(cfg: &DetConfig, shm_path: Option<&Path>) -> Self {
+        let mut env: Vec<(String, String)> = Vec::new();
+        let mut prepend_args: Vec<String> = Vec::new();
+
+        // Ring 0/2 common baseline (all engines, all OSes)
+        env.push(("TZ".into(), "UTC".into()));
+        // Neutralize hostile TZDIR even when callers apply `DetEnv::env` directly (e.g. exec_in_place);
+        // `DetEnv::apply_to_command` unsets TZDIR completely via `env_remove`.
+        env.push(("TZDIR".into(), String::new()));
+        env.push(("LC_ALL".into(), "C".into()));
+        env.push(("LANG".into(), "C".into()));
+        env.push(("OPENSSL_ia32cap".into(), "0:0".into()));
+        env.push(("OPENSSL_armcap".into(), "0".into()));
+
+        // V8 / JSC require non-zero 32-bit seeds (0 means random in V8).
+        let seed32 = {
+            let s = (cfg.seed & 0x7fff_ffff) as u32;
+            if s == 0 {
+                1
+            } else {
+                s
+            }
+        };
+
+        // Ring 2 engine-specific flags
+        match cfg.engine {
+            EngineKind::Bun => {
+                // All 8 deterministic JSC env vars (per arch-review-report.md §1.2)
+                env.push(("BUN_JSC_forceWeakRandomSeed".into(), "1".into()));
+                env.push(("BUN_JSC_forcedWeakRandomSeed".into(), seed32.to_string()));
+                env.push(("BUN_JSC_enableConcurrentJIT".into(), "0".into()));
+                env.push(("BUN_JSC_numberOfDFGCompilerThreads".into(), "0".into()));
+                env.push(("BUN_JSC_numberOfFTLCompilerThreads".into(), "0".into()));
+                env.push(("BUN_JSC_numberOfBaselineCompilerThreads".into(), "0".into()));
+                env.push(("BUN_JSC_numberOfGCMarkers".into(), "1".into()));
+                env.push(("BUN_GC_TIMER_DISABLE".into(), "1".into()));
+                env.push(("DO_NOT_TRACK".into(), "1".into()));
+                #[cfg(target_os = "macos")]
+                if cfg.enable_preload {
+                    env.push(("TEAR_SINGLE_WORKER".into(), "1".into()));
+                }
+            }
+            EngineKind::Node => {
+                prepend_args.push("--predictable".into());
+                prepend_args.push("--predictable-gc-schedule".into());
+                prepend_args.push(format!("--random-seed={seed32}"));
+                prepend_args.push(format!("--hash-seed={seed32}"));
+                env.push(("UV_THREADPOOL_SIZE".into(), "1".into()));
+                #[cfg(target_os = "macos")]
+                {
+                    env.push(("TEAR_NO_MACH_SPIN_GUARD".into(), "1".into()));
+                }
+                if cfg.enable_preload {
+                    env.push(("TEAR_OSSL_MODE".into(), "both".into()));
+                }
+            }
+            EngineKind::Swift => {
+                env.push(("SWIFT_DETERMINISTIC_HASHING".into(), "1".into()));
+            }
+            EngineKind::Rust | EngineKind::Generic => {}
+        }
+
+        // Ring 1 native shim
+        if cfg.enable_preload {
+            if let Some(lib_path) = crate::libtear_det_path() {
+                let lib_str = lib_path.to_string_lossy().into_owned();
+                #[cfg(target_os = "linux")]
+                {
+                    let combined = match std::env::var("LD_PRELOAD") {
+                        Ok(existing)
+                            if !existing.is_empty()
+                                && !existing.split(':').any(|e| e == lib_str) =>
+                        {
+                            format!("{lib_str}:{existing}")
+                        }
+                        _ => lib_str.clone(),
+                    };
+                    env.push(("LD_PRELOAD".into(), combined));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let combined = match std::env::var("DYLD_INSERT_LIBRARIES") {
+                        Ok(existing)
+                            if !existing.is_empty()
+                                && !existing.split(':').any(|e| e == lib_str) =>
+                        {
+                            format!("{lib_str}:{existing}")
+                        }
+                        _ => lib_str.clone(),
+                    };
+                    env.push(("DYLD_INSERT_LIBRARIES".into(), combined));
+                }
+                env.push(("TEAR_DET_LIB".into(), lib_str));
+            }
+            if let Some(shm) = shm_path {
+                env.push(("TEAR_SHM_PATH".into(), shm.to_string_lossy().into_owned()));
+            }
+            env.push(("USER".into(), "tear".into()));
+            env.push(("LOGNAME".into(), "tear".into()));
+            env.push(("SHELL".into(), "/bin/sh".into()));
+            if let Some(home) = &cfg.home_dir {
+                let home_str = home.to_string_lossy().into_owned();
+                env.push(("HOME".into(), home_str.clone()));
+                #[cfg(target_os = "windows")]
+                env.push(("USERPROFILE".into(), home_str.clone()));
+                env.push((
+                    "XDG_CACHE_HOME".into(),
+                    home.join(".cache").to_string_lossy().into_owned(),
+                ));
+                env.push((
+                    "BUN_INSTALL_CACHE_DIR".into(),
+                    home.join(".bun-cache").to_string_lossy().into_owned(),
+                ));
+            }
+            if shm_path.is_none() {
+                env.push(("TEAR_SEED".into(), cfg.seed.to_string()));
+            }
+            env.push((
+                "TEAR_TIMER_MODE".into(),
+                cfg.timer_mode.as_env_str().to_owned(),
+            ));
+        }
+
+        // Network policy:
+        // TEAR_NET_STRICT=1 blocks non-loopback egress while allowing loopback inside the netns.
+        // TEAR_NET_STRICT=2 additionally port-locks loopback to switch/link/allow-listed ports.
+        let mut isolate_network = false;
+        match cfg.net_policy {
+            NetPolicy::Inherit => {}
+            NetPolicy::Strict => {
+                env.push(("TEAR_NET_STRICT".into(), "1".into()));
+                isolate_network = cfg.enable_namespaces;
+            }
+            NetPolicy::LoopbackOnly => {
+                env.push(("TEAR_NET_STRICT".into(), "2".into()));
+                isolate_network = cfg.enable_namespaces;
+            }
+            NetPolicy::Switch {
+                port,
+                strict,
+                udp_port,
+            } => {
+                env.push(("TEAR_SWITCH_PORT".into(), port.to_string()));
+                if strict {
+                    env.push(("TEAR_NET_STRICT".into(), "2".into()));
+                }
+                if let Some(up) = udp_port {
+                    env.push(("TEAR_UDP_SWITCH_PORT".into(), up.to_string()));
+                }
+                isolate_network = cfg.enable_namespaces;
+            }
+        }
+
+        let sandbox = SandboxConfig {
+            disable_aslr: cfg.disable_aslr,
+            isolate_network,
+            bring_up_loopback: isolate_network,
+            isolate_uts: cfg.enable_namespaces,
+            hostname: "tear-node".into(),
+        };
+
+        let win_launcher = if cfg.enable_preload && cfg!(target_os = "windows") {
+            match (crate::tear_launch_path(), crate::libtear_det_path()) {
+                (Some(launcher), Some(dll)) => {
+                    Some((launcher, dll, shm_path.map(Path::to_path_buf)))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        Self {
+            env,
+            prepend_args,
+            sandbox,
+            win_launcher,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn uses_tear_spawn(&self) -> bool {
+        (self.sandbox.isolate_network || self.sandbox.disable_aslr)
+            && crate::tear_spawn_path().is_some()
+    }
+
+    /// Applies environment variables and Ring-0 `pre_exec` hooks to `cmd`.
+    pub fn apply_to_command(&self, cmd: &mut Command) {
+        #[cfg(target_os = "macos")]
+        let defer_dyld_to_tear_spawn = self.uses_tear_spawn();
+        #[cfg(not(target_os = "macos"))]
+        let defer_dyld_to_tear_spawn = false;
+
+        if defer_dyld_to_tear_spawn {
+            cmd.env_remove("DYLD_INSERT_LIBRARIES");
+        }
+        cmd.env_remove("TZDIR");
+        for (k, v) in &self.env {
+            if defer_dyld_to_tear_spawn && k == "DYLD_INSERT_LIBRARIES" {
+                continue;
+            }
+            if k == "TZDIR" {
+                continue;
+            }
+            cmd.env(k, v);
+        }
+        crate::sandbox::apply_to_command(cmd, &self.sandbox);
+    }
+
+    /// Creates a [`Command`] for `program` with `prepend_args` placed before `args`.
+    /// On macOS when Seatbelt isolation or ASLR-disable is requested and `tear_spawn` is available,
+    /// launches via `tear_spawn --exec` so `sandbox_init()` runs in-process before `posix_spawnp`
+    /// and `DYLD_INSERT_LIBRARIES` is injected into the target process (not `tear_spawn` itself).
+    /// On Windows when Ring-1 preload or ASLR-disable is requested and `tear_launch.exe` is
+    /// available, wraps the target via `tear_launch.exe [--dll <tear_det.dll>] [--shm <shm>] [--no-aslr] --`.
+    pub fn new_command(&self, program: impl AsRef<Path>, args: &[String]) -> Command {
+        self.new_command_iter(program, args)
+    }
+
+    /// Same as [`Self::new_command`], accepting raw OS arguments (preserving non-UTF-8 bytes).
+    pub fn new_command_os(
+        &self,
+        program: impl AsRef<Path>,
+        args: &[std::ffi::OsString],
+    ) -> Command {
+        self.new_command_iter(program, args)
+    }
+
+    fn new_command_iter<I, S>(&self, program: impl AsRef<Path>, args: I) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        #[cfg(target_os = "macos")]
+        {
+            if self.sandbox.isolate_network || self.sandbox.disable_aslr {
+                if let Some(spawn_bin) = crate::tear_spawn_path() {
+                    let mut cmd = Command::new(spawn_bin);
+                    cmd.arg("--exec");
+                    if let Some((_, dyld)) =
+                        self.env.iter().find(|(k, _)| k == "DYLD_INSERT_LIBRARIES")
+                    {
+                        cmd.arg("--lib").arg(dyld);
+                    }
+                    if self.sandbox.isolate_network {
+                        if let Some(profile) = crate::tear_seatbelt_profile_path() {
+                            cmd.arg("--sandbox").arg(profile);
+                        }
+                    }
+                    if self.sandbox.disable_aslr {
+                        cmd.arg("--no-aslr");
+                    }
+                    cmd.arg("--");
+                    cmd.arg(program.as_ref());
+                    cmd.args(&self.prepend_args);
+                    cmd.args(args);
+                    return cmd;
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some((launcher, dll, shm)) = &self.win_launcher {
+                let mut cmd = Command::new(launcher);
+                cmd.arg("--dll").arg(dll);
+                if let Some(shm_p) = shm {
+                    cmd.arg("--shm").arg(shm_p);
+                }
+                cmd.arg("--").arg(program.as_ref());
+                cmd.args(&self.prepend_args);
+                cmd.args(args);
+                return cmd;
+            }
+            let det_dll = self
+                .env
+                .iter()
+                .find(|(k, _)| k == "TEAR_DET_LIB")
+                .map(|(_, v)| v.as_str());
+            if let Some(dll) = det_dll {
+                if let Some(launch_bin) = crate::tear_launch_path() {
+                    let mut cmd = Command::new(launch_bin);
+                    cmd.arg("--dll").arg(dll);
+                    cmd.arg("--");
+                    cmd.arg(program.as_ref());
+                    cmd.args(&self.prepend_args);
+                    cmd.args(args);
+                    return cmd;
+                }
+            }
+        }
+        let mut cmd = Command::new(program.as_ref());
+        cmd.args(&self.prepend_args);
+        cmd.args(args);
+        cmd
+    }
+
+    /// Builds a [`Command`] for `program` with `prepend_args` placed before `args`,
+    /// plus all environment variables and Ring-0 hooks applied.
+    pub fn build_command(&self, program: impl AsRef<Path>, args: &[String]) -> Command {
+        let mut cmd = self.new_command(program, args);
+        self.apply_to_command(&mut cmd);
+        cmd
+    }
+
+    /// Same as [`Self::build_command`], accepting raw OS arguments (preserving non-UTF-8 bytes).
+    pub fn build_command_os(
+        &self,
+        program: impl AsRef<Path>,
+        args: &[std::ffi::OsString],
+    ) -> Command {
+        let mut cmd = self.new_command_os(program, args);
+        self.apply_to_command(&mut cmd);
+        cmd
+    }
+
+    /// Path to the native shim library (also exports `sqlite3_tearsqlite_init`).
+    pub fn sqlite_extension_path() -> Option<PathBuf> {
+        crate::libtear_det_path()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn det_env_scrubs_tzdir_in_env_and_command() {
+        let cfg = DetConfig::ring2_only(EngineKind::Generic, 42);
+        let det_env = DetEnv::build(&cfg, None);
+        assert!(
+            det_env.env.iter().any(|(k, v)| k == "TZ" && v == "UTC"),
+            "TZ=UTC must be set"
+        );
+        assert!(
+            det_env
+                .env
+                .iter()
+                .any(|(k, v)| k == "TZDIR" && v.is_empty()),
+            "TZDIR must be neutralized in DetEnv::env"
+        );
+        #[cfg(unix)]
+        {
+            let mut cmd = det_env.new_command(
+                "/bin/sh",
+                &["-c".into(), "printf %s \"${TZDIR-UNSET}\"".into()],
+            );
+            cmd.env("TZDIR", "/tmp/fakezone");
+            det_env.apply_to_command(&mut cmd);
+            let out = cmd.output().expect("run sh");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "UNSET");
+        }
+    }
+}

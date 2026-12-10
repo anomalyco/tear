@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "runners": [
+    {
+      "id": "python-reference",
+      "language": "python",
+      "description": "Normative fixture-generating Python 3 stdlib reference",
+      "entryExistsPath": "pbt/spec/reference/cli.py",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "pbt.spec.reference.cli"
+      ],
+      "cwd": "."
+    },
+    {
+      "id": "typescript",
+      "language": "typescript",
+      "description": "@anomaly/tear/pbt native TypeScript implementation",
+      "entryExistsPath": "pbt/typescript/src/conformance-runner.ts",
+      "command": [
+        "bun",
+        "pbt/typescript/src/conformance-runner.ts"
+      ],
+      "cwd": "."
+    },
+    {
+      "id": "rust",
+      "language": "rust",
+      "description": "tear-pbt native Rust implementation",
+      "entryExistsPath": "crates/tear-pbt-conformance/Cargo.toml",
+      "command": [
+        "cargo",
+        "run",
+        "--quiet",
+        "-p",
+        "tear-pbt-conformance"
+      ],
+      "cwd": "."
+    },
+    {
+      "id": "swift",
+      "language": "swift",
+      "description": "TearPBT native Swift implementation",
+      "entryExistsPath": "pbt/swift/Package.swift",
+      "command": [
+        "swift",
+        "run",
+        "--package-path",
+        "pbt/swift",
+        "TearPBTConformance"
+      ],
+      "cwd": "."
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+/**
+ * A plain Node.js app (no tear imports): each probe uses one of Node's APIs the way an app would,
+ * statically imported as ESM or through `require`.
+ */
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { createConnection } from "node:net";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import WebSocketDefault, { WebSocket as WsWebSocket, WebSocketServer } from "ws";
+
+const require = createRequire(import.meta.url);
+
+export interface Probes {
+  readonly log: unknown[];
+  run(probe: string): unknown;
+}
+
+export function create(ctx: { dataDir: string; urls: Readonly<Record<string, string>> }): Probes {
+  const log: unknown[] = [];
+  const file = join(ctx.dataDir, "note.txt");
+  createServer((req, res) => {
+    res.setHeader("set-cookie", ["a=1; Path=/", "b=2; Path=/"]);
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end(`hello ${req.url}`);
+  }).listen(8080);
+  const probes: Record<string, () => unknown> = {
+    engine: () => ({ node: process.versions.node, bun: typeof Bun, release: process.release.name, pid: process.pid }),
+    uuid: () => [randomUUID(), randomUUID()],
+    fs: async () => {
+      await writeFile(file, "kept");
+      const viaPromises = await readFile(file, "utf8");
+      const viaCallback = await new Promise<string>((resolve, reject) => fs.readFile(file, "utf8", (err, text) => (err ? reject(err) : resolve(text))));
+      const fd = fs.openSync(file, "r");
+      const { bytesRead } = await promisify(fs.read)(fd, Buffer.alloc(4), 0, 4, 0);
+      fs.closeSync(fd);
+      return { viaPromises, viaCallback, bytesRead, exists: fs.existsSync(file) };
+    },
+    "fetch stream": () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode("streamed "));
+          c.enqueue(new TextEncoder().encode("body"));
+          c.close();
+        },
+      });
+      void fetch(`${ctx.urls["server"]}/upload`, { method: "POST", body, duplex: "half" } as RequestInit).then(
+        async (r) => log.push(["fetched", r.status, await r.text()]),
+        (err: unknown) => log.push(["fetch failed", String(err)]),
+      );
+      return "sent";
+    },
+    ws: () => {
+      const required = require("ws") as typeof WebSocketDefault & { WebSocketServer: unknown };
+      const socket = new WsWebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/live`);
+      socket.on("open", () => log.push(["ws open"]));
+      return {
+        esmNamed: typeof WsWebSocket,
+        esmDefault: WebSocketDefault === WsWebSocket,
+        cjs: required === WebSocketDefault,
+        cjsServer: required.WebSocketServer === WebSocketServer,
+      };
+    },
+    spawn: () => {
+      const child = spawn("echo", ["hi"]);
+      child.stdout.on("data", (d: Buffer) => log.push(["stdout", d.toString()]));
+      child.on("close", (code) => log.push(["close", code]));
+      return child.pid;
+    },
+    net: () => {
+      try {
+        createConnection({ host: "127.0.0.1", port: 1 }).on("error", () => {});
+        return "escaped";
+      } catch (err) {
+        return `caught ${(err as Error).name}`;
+      }
+    },
+  };
+  return {
+    log,
+    run: (probe) => probes[probe]!(),
+  };
+}

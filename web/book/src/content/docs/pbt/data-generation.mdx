@@ -1,0 +1,193 @@
+---
+title: Generating data and scripts
+description: Use tear's generators outside a test runner - draw values with replay tokens, run a property from a plain script, read its report, label choices, require coverage and switch edge cases per generator.
+sidebar:
+  order: 5
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+tear's generators aren't only for tests. They build structured data that shrinks and replays, which makes them good at producing **corpora**: sample sessions for a UI, fixtures for a migration, inputs for a fuzzing harness. This page shows how to use them from a plain script, with no test runner: drawing values with `sample`, running a property with `check` and reading its report, labelling choices, requiring coverage, and turning edge cases on or off per generator. Everything here works the same in TypeScript, Rust and Swift, and the same seed draws the same values in all three.
+
+<Aside type="tip" title="When to use this">
+Use `sample` when you want values (a corpus, demo data), and a property's report when you also want to check them (every value decodes, every shape appears). Use `cover` when "this kind of input was generated" is part of what the test promises.
+
+**When not to:** to test behaviour step by step at a public surface, write a [model](/tear-docs/mbt/overview/); its own sampler explores actions, not values.
+</Aside>
+
+## Drawing values with `sample`
+
+`sample(g, { seed, count })` draws `count` values and gives each its **replay token** and its **labels**. `regenerate(g, token)` gives the value back. No property, no shrinking, no `.tear-failures/`.
+
+<Tabs syncKey="lang">
+<TabItem label="TypeScript">
+```ts title="corpus.ts"
+import { gen, regenerate, sample } from "@anomaly/tear/pbt";
+
+const tool = gen.oneOf(
+  gen.record({ tool: gen.constant("read"), lines: gen.int(0, 3) }).label("tool:read"),
+  gen.record({ tool: gen.constant("shell"), exit: gen.int(0, 130) }).label("tool:shell"),
+);
+
+const drawn = sample(tool, { seed: 20261120, count: 600 });
+for (const { value, token, labels } of drawn) {
+  // value: { tool: "read"; lines: number } | { tool: "shell"; exit: number }
+  // token: "tpbt1_…", labels: ["tool:read"] or ["tool:shell"]
+}
+const again = regenerate(tool, drawn[0]!.token); // equal to drawn[0].value
+```
+</TabItem>
+<TabItem label="Rust">
+```rust
+use tear_pbt::{gen, regenerate, sample};
+
+let tool = gen::one_of(vec![
+    gen::i64_range(0..=3).map(|n| format!("read {n}")).label("tool:read"),
+    gen::i64_range(0..=130).map(|n| format!("shell {n}")).label("tool:shell"),
+]);
+let drawn = sample(&tool, 20261120, 600)?; // Vec<Sample<String>>: value, token, labels
+let again = regenerate(&tool, &drawn[0].token)?;
+```
+</TabItem>
+<TabItem label="Swift">
+```swift
+import TearPBT
+
+let tool = Gen.oneOf([
+    Gen.int(in: 0...3).map { "read \($0)" }.label("tool:read"),
+    Gen.int(in: 0...130).map { "shell \($0)" }.label("tool:shell"),
+])
+let drawn = try tool.sample(seed: 20261120, count: 600) // [Sample<String>]: value, token, labels
+let again = try tool.regenerate(drawn[0].token)
+```
+</TabItem>
+</Tabs>
+
+- **Same seed, same values, every language.** Value `i` is exactly what the `i`-th case of `property(g, …)` sees with the same seed, so a corpus and the property that checks it agree. Values a `.filter` rejects are skipped.
+- **Tokens** are ordinary `tpbt1_` tokens. Save one next to each generated file; `regenerate` rebuilds the value, and `PBT_REPLAY=<token>` replays it through a one-argument property. `regenerate` refuses a token from a different (or changed) generator instead of returning some other value.
+- **Seeds** are any 64-bit unsigned number. In TypeScript pass a `number` (a non-negative safe integer) or a `bigint`.
+
+## Running a property from a script
+
+A property doesn't need a test runner: `check()` runs all five phases and **returns a report**. Failures still throw (or panic) with the usual printed report, and the report rides on the error.
+
+<Tabs syncKey="lang">
+<TabItem label="TypeScript">
+```ts title="check-corpus.ts"
+import { gen, property, type PropertyReport } from "@anomaly/tear/pbt";
+
+const report: PropertyReport = property(tool, (spec) => {
+  build(spec); // throws if the real schema rejects it
+})
+  .cover("tool:shell", 20)
+  .check({ seed: 20261120, maxRuns: 600, failureDir: "none" });
+
+console.log(report.runs, report.statistics, report.coverage, report.neverHit);
+```
+
+Run it with `bun check-corpus.ts`. On failure, `check` throws a `PropertyFailureError` (or `HealthCheckError`) whose `message` is the printed report and whose `propertyReport.failure` has `verdict`, `message`, `counterexample`, `args` and `token`. An async callback makes `check` return a `Promise<PropertyReport>`; `run()` always does.
+</TabItem>
+<TabItem label="Rust">
+```rust
+let report = property(tool, |_cx, spec| build(&spec))
+    .cover("tool:shell", 20.0)
+    .seed(20261120)
+    .runs(600)
+    .failure_dir("none")
+    .check(); // panics with the printed report on failure
+
+match property(tool2, body).run() {
+    Ok(report) => println!("{} runs", report.runs),
+    Err(failure) => eprintln!("{failure}\n{:?}", failure.property_report),
+}
+```
+</TabItem>
+<TabItem label="Swift">
+```swift
+var config = PropertyConfig(seed: 20261120, failureDir: "none")
+config.profile = Profile(name: "corpus", maxRuns: 600)
+let report = try checkProperty(tool, config: config.cover("tool:shell", 20)) { _, spec in
+    try build(spec)
+}
+print(report.runs, report.statistics, report.coverage, report.neverHit)
+// On failure: catch PropertyFailureError and read error.propertyReport.
+```
+</TabItem>
+</Tabs>
+
+**What you need to pass.** Nothing is required: `property(g, fn).check()` works with no options. For a script you usually want:
+
+| Option (TypeScript) | Why |
+|---|---|
+| `seed` | The same values every run. A `number` or a `bigint`; without it each run picks a random seed (printed on failure). |
+| `maxRuns` | How many values to check (default 100). |
+| `failureDir: "none"` | Don't write `.tear-failures/` into the current directory. Without it a failure is saved and replayed first next time. |
+| `name` | Only names the report; optional. |
+
+Rust has the same as `.seed(…)`, `.runs(…)` and `.failure_dir("none")`; Swift has `PropertyConfig.seed`, `profile` and `failureDir: "none"`.
+
+In TypeScript, `checkProperty(opts, gen, fn)` is the one-call form of `property(gen, fn).check(opts)`: pass `{ seed, maxRuns, failureDir: "none" }` as its first argument.
+
+<Aside type="note" title="Integer ranges are inclusive">
+`gen.int(0, 3)` (TypeScript), `gen::i64_range(0..=3)` (Rust) and `Gen.int(in: 0...3)` (Swift) can all return `0`, `1`, `2` or `3`.
+</Aside>
+
+### The report
+
+| Field | What it holds |
+|---|---|
+| `status` | `passed` or `failed` |
+| `seed` | The master seed used |
+| `runs`, `rejected` | Valid cases, and cases discarded by `assume` or filters |
+| `statistics` | Every `collect` and `label` tag: `{ category, tag, runs, hits }` |
+| `targets` | The best `target()` score per label |
+| `coverage`, `neverHit` | Each `cover` requirement with its observed percentage and status, and the declared labels no case hit |
+| `failure` | On failure: `verdict`, `message`, the printed `counterexample` and its `token` |
+
+Names are the same in all three languages (Rust uses `never_hit`).
+
+## Labels next to the choice
+
+`gen.label(name, g)` (or `g.label(name)`) counts `name` every time `g` is drawn, exactly like calling `collect(name)` in the property. The label sits on the branch that produced it, so you don't re-derive tags by walking the finished value. Labels show up in the report's `statistics`, in `PBT_STATS=1` tables, and in each sample's `labels`. A value rejected by `.filter` takes its labels with it.
+
+## Requiring coverage
+
+`.cover(label, minPercent)` says a label must appear in at least that share of cases; `0` means "at least once". If a requirement isn't met the property fails with `InsufficientCoverage`, naming each short label and marking those never hit.
+
+tear doesn't fail on noise. It uses QuickCheck's `checkCoverage` rule: after the normal run count it checks each requirement with a Wilson score interval at a 10⁻⁹ error rate. A requirement passes once the lower bound reaches 90% of the target and fails once the upper bound is below it. While any requirement is still uncertain, tear runs 100 more cases and checks again, up to 100 times the run count. A requirement still uncertain at that cap fails: unmet coverage never passes silently. As a guide, a label never hit fails a 5% requirement after 710 cases and a 1% one after 3,696. The exact rule is in [spec §8.4](https://github.com/anomalyco/tear/blob/dev/pbt/spec/spec/08-failure-db-health-stats.md).
+
+## Edge cases per generator
+
+About one draw in eight is biased toward edge cases: `0`, `1`, the bounds, `-1`, special floats, unusual Unicode, empty and one-element collections. That's on by default for every generator. Turn it off (or back on) for one generator and everything inside it:
+
+```ts
+const count = gen.int(0, 12).edges(false);            // plain uniform counts
+const text = gen.string({ charset: "unicode" });      // still finds tofu and bidi bugs
+const step = gen.record({ calls: count, text }).edges(false); // nothing inside is biased…
+const mixed = gen.tuple(text.edges(true), count).edges(false); // …unless re-enabled inside
+```
+
+Rust and Swift spell it `g.edges(false)` too (also `gen::edges(g, false)` and `Gen.edges(g, false)`). It changes which values are drawn, not how they shrink or replay.
+
+## TypeScript types
+
+`gen.constant` keeps literal types and `gen.oneOf` / `gen.frequency` infer the union of their branches, so discriminated unions need no casts:
+
+```ts
+type Tool = { tool: "read"; lines: number } | { tool: "shell"; exit: number };
+const tool: Gen<Tool> = gen.frequency([
+  [3, gen.record({ tool: gen.constant("read"), lines: gen.int(0, 3) })],
+  [1, gen.record({ tool: gen.constant("shell"), exit: gen.int(0, 130) })],
+]);
+const size = gen.frequency([[6, gen.constant("small")], [1, gen.constant("huge")]]); // Gen<"small" | "huge">
+```
+
+## Installing the libraries
+
+| Language | Dependency |
+|---|---|
+| TypeScript | `npm install --save-dev @anomaly/tear` (or `bun add -d @anomaly/tear`), then import from `@anomaly/tear/pbt` and `@anomaly/tear/pbt/{bun,vitest,jest,node}`. The package ships compiled ESM with type declarations, so no TypeScript transform is needed for it. |
+| Rust | `tear-pbt = { path = "/path/to/tear/crates/tear-pbt" }`, or `{ git = "https://github.com/anomalyco/tear", branch = "dev" }` |
+| Swift | `.package(url: "https://github.com/anomalyco/tear", from: "0.3.1")` (the release is tagged `v<version>`; SwiftPM reads the leading `v`), with products named `package: "tear"`. In a checkout, `.package(name: "TearPBT", path: "/path/to/tear")` keeps the local name. |
+
+The [TypeScript](/tear-docs/pbt/typescript/#install), [Rust](/tear-docs/pbt/rust/#install) and [Swift](/tear-docs/pbt/swift/#install) pages show full manifests.

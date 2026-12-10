@@ -1,0 +1,158 @@
+---
+title: Failure identities
+description: Every failure tear reports, the identity it gives it, and how shrinking and --keep-going use identities.
+sidebar:
+  order: 5
+---
+
+Every failure has an **identity**: a short string that says *what* went wrong, not just that something did. Two different symptoms get two different identities, even when they show up on the same action. This page lists every failure kind, the identity format for each, and how identities drive shrinking and reporting.
+
+## What an identity is
+
+An identity is a `FailureOrigin` with three parts:
+
+| Part | Meaning |
+|---|---|
+| `property` | The test id. |
+| `operator` | What failed. This is what the `failed:` line of the human report shows. |
+| `verdict` | The failure kind, in camelCase: `assert`, `knownBug`, `error`, `unhookedTraffic`, and so on. |
+
+In human output:
+
+```text
+FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 299/300 passed, 1 failed (4231 steps)
+  failed: assert:reply@/committed (assert)
+    act assertion reply failed at step 6: expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
+    expected: {"committed":1,"chunks":0}
+    observed: {"committed":0,"chunks":0}
+    at /committed: expected 1, observed 0
+  steps:
+    1. {"op":"Begin"}
+       reply: {"committed":0,"chunks":0}
+       state: {"committed":0,"chunks":0}
+    ...
+  replay: tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --replay tpbt1_...
+```
+
+In JSON, a failure's `origin` field:
+
+```json
+"origin": { "property": "rare-path-ts", "operator": "assert:reply@/committed", "verdict": "assert" }
+```
+
+## How identities are used
+
+- **Distinct failures.** With `--keep-going`, a failure counts as new only if its primary identity hasn't been seen. `failures` holds one failure per primary identity; every failing run, repeats included, is also in `occurrences`.
+- **Shrinking stays on target.** A failure can have several identities (one per differing field, per assertion). The first is its **primary** identity. While shrinking, a smaller case is accepted only if *any* of its identities equals the target's primary identity, so shrinking can't slide from one bug to another, and doesn't stall when an unrelated extra violation disappears.
+- **Secondary failures.** A smaller case that fails with a different identity is kept as a separate finding, shrunk towards its own identity, and reported under `also found:` with its own token.
+- **Comparing runs.** Identities are stable across runs and seeds, so you can compare them between revisions. The identity names a symptom, not a root cause: two failures may share one identity for different reasons, or one root cause may show two identities.
+
+## The assertion identity
+
+An assertion's operator is built from its **name**, the failing **path** and, for a changed enum variant, the observed **variant**:
+
+```text
+assert:{name}
+assert:{name}@{path}
+assert:{name}@{path}:variant:{observed}
+```
+
+The name comes from the assertion itself: `expect(value, "reply")`, `assert(cond, "balance-agrees")` and `fail("checkout-stuck")` all name it. Every assertion requires a name.
+
+The path is an RFC 6901 JSON Pointer to the differing value. With no path (the whole value differs, often a scalar), the operator has no `@`: `assert:reply`. The diff engine compares objects key by key and arrays element by element (when their lengths match; a length change is one diff at the array), and reports each differing leaf:
+
+| Situation | Operator |
+|---|---|
+| No structural difference (equal, or values that serialize the same) | `assert:{name}` |
+| A field differs at `/balance` | `assert:{name}@/balance` |
+| The whole reply differs | `assert:{name}` |
+| An enum-like variant changed at `/status` | `assert:{name}@/status:variant:{observed}` |
+| An enum-like variant changed at the root | `assert:{name}:variant:{observed}` |
+| Several fields differ | one identity per field, in path order; the first is primary |
+| `.toMatch(pattern)` differs | one identity per pattern field that differs; fields the pattern doesn't list never count |
+| The same path differs twice | one identity |
+
+Variant names are read from a string value or from a `kind`, `type` or `op` field; an externally tagged object's single key is its variant. A variant change is appended only when both sides are tagged variants with different names, so a plain string change at the same path is an ordinary `@{path}` diff. Fields that are still equal are not differences: an `Ok { balance: 3 }` that becomes `Insufficient { balance: 3 }` reports the tag change alone.
+
+## The other failure kinds
+
+| Kind (`kind.kind` in JSON) | Operator | Verdict | Meaning |
+|---|---|---|---|
+| [`assert`](#the-assertion-identity) | `assert:{name}`, `assert:{name}@{path}`, `assert:{name}@{path}:variant:{v}` | `assert` | An `expect`, `assert` or `fail` failed in `open`, `choices`, `act`, `reply`, `check`, `observe`, `settle` or `close`. |
+| `knownBug` | `known-bug:{name}` | `knownBug` | A `knownBug(name)` ran under `--masks run` and failed the trial. |
+| `noQuiet` | `no-quiet` | `noQuiet` | A host never went quiet during an `act`, `turn` or `settle`. The stuck step is kept, with the decisions that led to it, so its token replays the step. The message names what stayed busy. |
+| `error` | `error:{phase}` | `error` | Something outside the test's assertions: a host link broke, a reply was malformed, an action didn't decode, the driver died. |
+
+`knownBug` under the default `--masks skip` (or `--masks stop`) does not fail the trial: the trial ends cleanly, the verdict says `PASS (masked)`, and the bug is counted under `masked`. Only `--masks run` turns it into a failure with the identity above, which then shrinks like any other.
+
+`error:{phase}` names where it happened: `open`, `choices`, `act`, `reply`, `check`, `observe`, `settle` or `close`. A host link may also report `describe`, `turn` and `evict`. An error is not an assertion and has no expected or observed values.
+
+A database step stuck behind locks uses `no-quiet` too. With `onStuck: "fail"`, or when a statement is neither answered nor waiting within the liveness bound, the message names each blocked statement and, where known, its holder: `c2: SELECT accounts FOR UPDATE waits on a lock held by c1`. The step's `db` decisions are kept on the tape, so the printed token replays the stuck step. See [Database races](/tear-docs/mbt/databases/#stuck-steps).
+
+```text
+  failed: error:act (error)
+    act error at step 4: the host exited with status 1
+```
+
+## System failures
+
+A deterministic system also reports failures the fabric itself detects. These have fixed operators:
+
+| Kind (`kind.kind` in JSON) | Operator | Verdict | Meaning |
+|---|---|---|---|
+| `unhookedTraffic` | `unhooked-traffic:{from}>{to}` | `unhookedTraffic` | One node tried to reach another that `links` doesn't allow, or reached around the switch. |
+| `noQuiet` | `no-quiet` | `noQuiet` | A system step needed more turns than the limit; the step never reached global quiet. The JSON kind carries `turns` and the last steps. |
+| `timerStorm` | `timer-storm` | `timerStorm` | An `env.advance` jump fired more catch-up timers than its budget. Carries `firings`, `limit` and `targetNs`. |
+| `unhookedTime` | `unhooked-time:{node}` | `unhookedTime` | A node read a clock or set a timer around tear's virtual clock. |
+| `nodeFailed` | `node:{node}` | `nodeFailed` | A host failed a request or its link broke. |
+| `pendingAct` | `pending-act:{host}:{tag}` | `pendingAct` | A send never got its reply, and nothing left in the trial could produce it. |
+| `settleDidWork` | `settle-did-work:{node}` | `settleDidWork` | A node did work while it was only being observed (in `choices`, `check` or `observe`). |
+| `unknownRoute` | `unknown-route` | `unknownRoute` | An action's route is no node, no fake service and no `env` action. |
+
+Process-host assertions use the same `assert:{name}` form as local-host tests. A failing reply's message names the send and its step (`reply to client/pay (sent in step 2)`), and the action's route gives a weight key such as `client/pay`.
+
+```text
+  failed: assert:busy-agrees (assert)
+    check assertion busy-agrees failed at step 1: expected true, observed false
+    expected: true
+    observed: false
+    at value: expected true, observed false
+```
+
+## The JSON shape
+
+A failure in a report is:
+
+```json
+{
+  "seed": 517464547652885754,
+  "kind": {
+    "kind": "assert",
+    "step": 5,
+    "phase": "act",
+    "name": "reply",
+    "message": "expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }",
+    "expected": { "committed": 1, "chunks": 0 },
+    "observed": { "committed": 0, "chunks": 0 },
+    "diffs": [
+      { "path": "/committed", "expected": 1, "observed": 0 }
+    ]
+  },
+  "origin": { "property": "rare-path-ts", "operator": "assert:reply@/committed", "verdict": "assert" },
+  "steps": [ { "index": 0, "step": { "op": "Begin" }, "reply": { "committed": 0, "chunks": 0 }, "state": { "committed": 0, "chunks": 0 } } ],
+  "replayToken": "tpbt1_...",
+  "unshrunkSteps": 22,
+  "shrinkTrials": 52,
+  "runIndex": 5,
+  "step": 21,
+  "elapsedMs": 0
+}
+```
+
+The `kind` object is tagged by `kind` (`assert`, `knownBug` or `error`) and keeps the engine's Rust field names in camelCase. A `knownBug` kind carries `step` and `name`; an `error` kind carries `step`, `phase` and `message`; a variant diff carries `"variant": ["Expected", "Observed"]`. A step's `failures` list names each failure that fired during that step with its `name`, `operator` and `message`.
+
+## Next
+
+- [Reading a run](/tear-docs/mbt/guided-runs/): how a failure is found, shrunk and replayed.
+- [Runs and failures](/tear-docs/mbt/failures/): using identities and `--keep-going`.
+- [Host protocol](/tear-docs/reference/host-protocol/): the `FailureWire` a host sends.

@@ -1,0 +1,18 @@
+{
+  "name": "tear-example-node-http-race",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "test:tear": "tear test orders.system.ts --schedule pct --runs 50 --twice",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anomaly/tear": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3"
+  }
+}

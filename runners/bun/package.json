@@ -1,0 +1,32 @@
+{
+  "name": "@tear/bun-runner",
+  "version": "0.1.0",
+  "description": "Transparent bun test DST runner (Rings 0-3) powered by tear",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./preload": {
+      "types": "./src/preload.ts",
+      "default": "./src/preload.ts"
+    },
+    "./worker-preload": {
+      "types": "./src/worker-preload.ts",
+      "default": "./src/worker-preload.ts"
+    }
+  },
+  "dependencies": {
+    "@tear/host": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun scripts/verify.ts"
+  }
+}

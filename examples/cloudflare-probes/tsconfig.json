@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2023"],
+    "types": ["bun"],
+    "strict": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "verbatimModuleSyntax": true,
+    "baseUrl": ".",
+    "paths": {
+      "effect": ["../../hosts/typescript/node_modules/effect/dist/index"],
+      "effect/*": ["../../hosts/typescript/node_modules/effect/dist/*"],
+      "@anomaly/tear/host/effect": ["../../hosts/typescript/src/effect/index.ts"],
+      "@anomaly/tear/host/system": ["../../hosts/typescript/src/system/index.ts"],
+      "@anomaly/tear/host/schedule": ["../../hosts/typescript/src/schedule.ts"],
+      "@anomaly/tear-cloudflare": ["../../hosts/cloudflare/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

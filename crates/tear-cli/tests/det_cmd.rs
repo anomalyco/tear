@@ -1,0 +1,524 @@
+//! Integration tests for `tear det env` and `tear det exec`.
+
+use serde_json::Value;
+use std::process::Command;
+
+fn tear_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_tear")
+}
+
+#[cfg(target_os = "linux")]
+fn node_bin() -> Option<String> {
+    let out = Command::new("which").arg("node").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[test]
+fn tear_det_env_json_node_and_net_policies() {
+    let out = Command::new(tear_bin())
+        .args([
+            "det", "env", "--engine", "node", "--seed", "7", "--net", "loopback", "--json",
+        ])
+        .output()
+        .expect("run tear det env");
+    assert!(
+        out.status.success(),
+        "tear det env failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(v["platform"], std::env::consts::OS);
+    assert!(v["tearBin"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(v["detLib"].as_str().is_some_and(|s| !s.is_empty()));
+    #[cfg(target_os = "linux")]
+    assert!(v["auditLib"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let env = v["env"].as_object().expect("env object");
+    assert_eq!(env.get("TZ").and_then(Value::as_str), Some("UTC"));
+    assert_eq!(env.get("LC_ALL").and_then(Value::as_str), Some("C"));
+    assert_eq!(env.get("LANG").and_then(Value::as_str), Some("C"));
+    assert_eq!(
+        env.get("UV_THREADPOOL_SIZE").and_then(Value::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        env.get("TEAR_NET_STRICT").and_then(Value::as_str),
+        Some("1")
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(
+        env.get("TEAR_OSSL_MODE").and_then(Value::as_str),
+        Some("both")
+    );
+
+    let prepend: Vec<&str> = v["prependArgs"]
+        .as_array()
+        .expect("prependArgs")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(prepend.contains(&"--predictable"));
+    assert!(prepend.contains(&"--predictable-gc-schedule"));
+    assert!(prepend.contains(&"--random-seed=7"));
+    assert!(prepend.contains(&"--hash-seed=7"));
+
+    // --net strict -> TEAR_NET_STRICT=2
+    let out_strict = Command::new(tear_bin())
+        .args(["det", "env", "--net", "strict", "--json"])
+        .output()
+        .expect("run tear det env --net strict");
+    assert!(out_strict.status.success());
+    let vs: Value = serde_json::from_slice(&out_strict.stdout).expect("parse json");
+    assert_eq!(vs["env"]["TEAR_NET_STRICT"], "2");
+
+    // --net inherit -> TEAR_NET_STRICT absent
+    let out_inherit = Command::new(tear_bin())
+        .args(["det", "env", "--net", "inherit", "--json"])
+        .output()
+        .expect("run tear det env --net inherit");
+    assert!(out_inherit.status.success());
+    let vi: Value = serde_json::from_slice(&out_inherit.stdout).expect("parse json");
+    assert!(vi["env"].get("TEAR_NET_STRICT").is_none());
+
+    // --timer-mode auto -> TEAR_TIMER_MODE=auto
+    let out_tm = Command::new(tear_bin())
+        .args(["det", "env", "--timer-mode", "auto", "--json"])
+        .output()
+        .expect("run tear det env --timer-mode auto");
+    assert!(out_tm.status.success());
+    let vt: Value = serde_json::from_slice(&out_tm.stdout).expect("parse json");
+    assert_eq!(vt["env"]["TEAR_TIMER_MODE"], "auto");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tear_det_exec_preserves_node_fork_ipc_blocks_external_and_survives_child_exec() {
+    let Some(node) = node_bin() else {
+        eprintln!("skipping: node not found in PATH");
+        return;
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shm_path = dir.path().join("det.shm");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let worker_js = dir.path().join("worker.js");
+    std::fs::write(
+        &worker_js,
+        r#"
+const cp = require("child_process");
+const net = require("net");
+
+process.on("message", (msg) => {
+  if (msg && msg.type === "ping") {
+    // 1. Spawn a nested child process (must NOT die with SIGSYS!)
+    const childNow = cp
+      .execFileSync(process.execPath, ["-e", "process.stdout.write(String(Date.now()))"], {
+        encoding: "utf8",
+      })
+      .trim();
+
+    // 2. Attempt external TCP connection to 1.1.1.1:80 (must be blocked!)
+    const sock = net.connect({ host: "1.1.1.1", port: 80 });
+    let settled = false;
+    const finish = (extBlocked, extErr) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      process.send({
+        type: "pong",
+        echo: msg.payload,
+        now: Date.now(),
+        pid: process.pid,
+        childNow: Number(childNow),
+        extBlocked,
+        extErr,
+      });
+      process.exit(0);
+    };
+    sock.setTimeout(1500, () => finish(true, "TIMEOUT"));
+    sock.on("connect", () => finish(false, "CONNECTED"));
+    sock.on("error", (err) => finish(true, err.code || err.message));
+  }
+});
+"#,
+    )
+    .expect("write worker.js");
+
+    let parent_js = dir.path().join("parent.js");
+    std::fs::write(
+        &parent_js,
+        r#"
+const cp = require("child_process");
+const [tearBin, shmPath, dataDir, workerJs] = process.argv.slice(2);
+
+const child = cp.fork(workerJs, [], {
+  execPath: tearBin,
+  execArgv: [
+    "det",
+    "exec",
+    "--shm",
+    shmPath,
+    "--data-dir",
+    dataDir,
+    "--net",
+    "loopback",
+    "--engine",
+    "node",
+    "--seed",
+    "7",
+    "--vpid",
+    "12345",
+    "--",
+    process.execPath,
+  ],
+  stdio: ["inherit", "inherit", "inherit", "ipc"],
+});
+
+child.on("message", (msg) => {
+  console.log(JSON.stringify(msg));
+});
+
+child.on("exit", (code, sig) => {
+  if (code !== 0 || sig) {
+    console.error("worker failed:", { code, sig });
+    process.exit(1);
+  }
+});
+
+child.send({ type: "ping", payload: "hello-ipc" });
+"#,
+    )
+    .expect("write parent.js");
+
+    let out = Command::new(&node)
+        .arg(&parent_js)
+        .arg(tear_bin())
+        .arg(&shm_path)
+        .arg(&data_dir)
+        .arg(&worker_js)
+        .output()
+        .expect("run parent.js");
+
+    assert!(
+        out.status.success(),
+        "parent.js failed (status={:?})
+stdout: {}
+stderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let reply: Value = serde_json::from_slice(&out.stdout).expect("parse worker reply json");
+    assert_eq!(reply["type"], "pong");
+    assert_eq!(reply["echo"], "hello-ipc");
+    assert_eq!(reply["pid"], 12345);
+    assert_eq!(
+        reply["now"], 1_767_225_600_000i64,
+        "worker Date.now() must match TEAR_DEFAULT_EPOCH_NS"
+    );
+    assert_eq!(
+        reply["childNow"], 1_767_225_600_000i64,
+        "nested child execFileSync must inherit virtual clock without SIGSYS"
+    );
+    assert_eq!(
+        reply["extBlocked"], true,
+        "external IP 1.1.1.1:80 must be blocked"
+    );
+    let ext_err = reply["extErr"].as_str().unwrap_or("");
+    assert_ne!(
+        ext_err, "TIMEOUT",
+        "external IP must fail fast at connect(), not time out"
+    );
+    assert!(
+        matches!(ext_err, "ENETUNREACH" | "EACCES" | "EPERM"),
+        "expected ENETUNREACH/EACCES/EPERM, got {ext_err:?}"
+    );
+}
+
+#[test]
+fn tear_det_exec_validates_vpid_and_initializes_placeholder_shm_and_tmp() {
+    // --vpid without --shm must error
+    let out = Command::new(tear_bin())
+        .args(["det", "exec", "--vpid", "4242", "--", "true"])
+        .output()
+        .expect("run tear det exec");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--vpid requires --shm"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // --vpid < 2 must error
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shm_path = dir.path().join("placeholder.shm");
+    let out_low = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_path.to_str().unwrap(),
+            "--vpid",
+            "1",
+            "--",
+            "true",
+        ])
+        .output()
+        .expect("run tear det exec --vpid 1");
+    assert!(!out_low.status.success());
+
+    // Zeroed 4 KiB placeholder SHM file must be initialized (not rejected) and --tmp sets TMPDIR/TEMP/TMP
+    std::fs::write(&shm_path, vec![0u8; 4096]).expect("write zeroed placeholder shm");
+    let tmp_dir = dir.path().join("custom-tmp");
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir custom-tmp");
+    #[cfg(unix)]
+    {
+        let out_ok = Command::new(tear_bin())
+            .args([
+                "det",
+                "exec",
+                "--shm",
+                shm_path.to_str().unwrap(),
+                "--tmp",
+                tmp_dir.to_str().unwrap(),
+                "--vpid",
+                "5555",
+                "--no-namespaces",
+                "--",
+                "/bin/sh",
+                "-c",
+                r#"printf '%s|%s|%s' "$TMPDIR" "$TEMP" "$TMP""#,
+            ])
+            .output()
+            .expect("run tear det exec with placeholder shm");
+        assert!(
+            out_ok.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+        let expected = format!("{0}|{0}|{0}", tmp_dir.to_str().unwrap());
+        assert_eq!(String::from_utf8_lossy(&out_ok.stdout), expected);
+    }
+}
+
+#[test]
+fn tear_det_exec_scrubs_inherited_seed_and_syncs_explicit_seed_with_shm() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shm_path = dir.path().join("seed_hygiene.shm");
+    #[cfg(windows)]
+    let ok_cmd: &[&str] = &["cmd", "/C", "exit", "0"];
+    #[cfg(not(windows))]
+    let ok_cmd: &[&str] = &["true"];
+
+    // 1. Create SHM with seed 42
+    let st1 = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_path.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--no-namespaces",
+            "--",
+        ])
+        .args(ok_cmd)
+        .status()
+        .expect("create shm");
+    assert!(st1.success());
+    assert_eq!(tear_det::TearShm::open(&shm_path).unwrap().seed(), 42);
+
+    // 2. T01-02: Inherited TEAR_SEED=777 must NOT overwrite pre-initialized SHM seed 42
+    let st2 = Command::new(tear_bin())
+        .env("TEAR_SEED", "777")
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_path.to_str().unwrap(),
+            "--no-namespaces",
+            "--",
+        ])
+        .args(ok_cmd)
+        .status()
+        .expect("run with inherited TEAR_SEED");
+    assert!(st2.success());
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path).unwrap().seed(),
+        42,
+        "inherited TEAR_SEED must not overwrite existing SHM seed"
+    );
+
+    // 3. T01-03: Explicit --seed 999 alongside existing --shm updates SHM seed to 999
+    let st3 = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_path.to_str().unwrap(),
+            "--seed",
+            "999",
+            "--no-namespaces",
+            "--",
+        ])
+        .args(ok_cmd)
+        .status()
+        .expect("run with explicit --seed 999");
+    assert!(st3.success());
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path).unwrap().seed(),
+        999,
+        "explicit --seed must update existing SHM seed"
+    );
+}
+
+#[test]
+fn tear_det_help_lists_rust_and_swift_engines() {
+    for args in [&["det", "--help"][..], &["det", "env", "--help"][..]] {
+        let out = Command::new(tear_bin())
+            .args(args)
+            .output()
+            .expect("run help");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("node|bun|native|rust|swift"),
+            "help for {args:?} should list rust|swift in USAGE:
+{stdout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tear_det_exec_handles_non_utf8_argv_and_preloaded_det_lib() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    // T01-06a: Non-UTF-8 arg after `--` passes through cleanly without panicking
+    let bad_arg = OsString::from_vec(b"bad\xffbyte".to_vec());
+    let out = Command::new(tear_bin())
+        .args(["det", "exec", "--no-namespaces", "--", "/bin/echo"])
+        .arg(&bad_arg)
+        .output()
+        .expect("run det exec with non-utf8 arg");
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}, stderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"bad\xffbyte\n");
+
+    // T01-06b: Non-UTF-8 flag name before `--` exits 3 cleanly (no Rust panic 101)
+    let bad_flag = OsString::from_vec(b"--bad\xffflag".to_vec());
+    let out_flag = Command::new(tear_bin())
+        .args(["det", "exec"])
+        .arg(&bad_flag)
+        .args(["--", "/bin/echo", "ok"])
+        .output()
+        .expect("run det exec with non-utf8 flag");
+    assert_eq!(
+        out_flag.status.code(),
+        Some(3),
+        "expected exit 3, got {:?}",
+        out_flag.status
+    );
+
+    // T01-05: Preloading libtear_det.so into tear det exec must not SIGSEGV
+    #[cfg(target_os = "linux")]
+    if let Some(det_lib) = tear_det::libtear_det_path() {
+        let out_pre = Command::new(tear_bin())
+            .env("LD_PRELOAD", det_lib)
+            .args(["det", "exec", "--no-namespaces", "--", "/bin/echo", "hi"])
+            .output()
+            .expect("run preloaded tear det exec");
+        assert!(
+            out_pre.status.success(),
+            "LD_PRELOAD=libtear_det.so tear det exec failed: {:?}",
+            out_pre.status
+        );
+        assert_eq!(String::from_utf8_lossy(&out_pre.stdout).trim(), "hi");
+    }
+}
+
+#[test]
+fn det_exec_supports_timer_mode_flag_and_standalone_timers() {
+    // --help documents --timer-mode
+    let help = Command::new(tear_bin())
+        .args(["det", "exec", "--help"])
+        .output()
+        .expect("run tear det exec --help");
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--timer-mode"), "{help_text}");
+
+    // Invalid --timer-mode exits 3
+    let bad = Command::new(tear_bin())
+        .args(["det", "exec", "--timer-mode", "bogus", "--", "/bin/true"])
+        .output()
+        .expect("run det exec invalid --timer-mode");
+    assert_eq!(bad.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid --timer-mode"));
+
+    // Explicit --timer-mode values propagate TEAR_TIMER_MODE
+    #[cfg(unix)]
+    for mode in ["auto", "off", "external"] {
+        let out = Command::new(tear_bin())
+            .args([
+                "det",
+                "exec",
+                "--no-namespaces",
+                "--timer-mode",
+                mode,
+                "--",
+                "/bin/sh",
+                "-c",
+                r#"printf %s "$TEAR_TIMER_MODE""#,
+            ])
+            .output()
+            .expect("run det exec --timer-mode");
+        assert!(
+            out.status.success(),
+            "mode={mode} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), mode);
+    }
+
+    // Standalone det exec without --shm defaults to TimerMode::Auto so Bun setTimeout finishes
+    #[cfg(target_os = "linux")]
+    {
+        let bun = std::env::var("TEAR_BUN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bun".to_owned());
+        let out = Command::new(tear_bin())
+            .args([
+                "det",
+                "exec",
+                "--no-namespaces",
+                "--engine",
+                "bun",
+                "--",
+                &bun,
+                "-e",
+                "setTimeout(() => console.log('TIMER_FIRED'), 10)",
+            ])
+            .output()
+            .expect("run standalone det exec bun setTimeout");
+        assert!(
+            out.status.success(),
+            "standalone det exec bun setTimeout failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "TIMER_FIRED");
+    }
+}

@@ -1,0 +1,1634 @@
+{
+  "family": "tokens",
+  "version": 1,
+  "cases": [
+    {
+      "id": "token_plain_valid_000",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAAAACGI0J8",
+      "decoded": {
+        "version": 1,
+        "seed": "0",
+        "tape": {
+          "kind": "plain",
+          "atoms": [],
+          "spans": []
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_001",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAACoDAAEAAQIA____________AQCAgICAgICAgIABAgAAAwQBAouH8DU",
+      "decoded": {
+        "version": 1,
+        "seed": "42",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "0",
+              "width": "1",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "1",
+              "width": "2",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "18446744073709551615",
+              "width": "0",
+              "shrinkToward": "9223372036854775808"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 3
+            },
+            {
+              "kind": "custom",
+              "start": 1,
+              "end": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_002",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEA__________8FAQIAET4AAQIAAD4AAAIABAAABQEABQIAAgICApgP-50",
+      "decoded": {
+        "version": 1,
+        "seed": "18446744073709551615",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "1",
+              "width": "2",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "17",
+              "width": "62",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "1",
+              "width": "2",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "0",
+              "width": "62",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "0",
+              "width": "2",
+              "shrinkToward": "0"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 5
+            },
+            {
+              "kind": "collection",
+              "start": 0,
+              "end": 5
+            },
+            {
+              "kind": "elem",
+              "start": 0,
+              "end": 2
+            },
+            {
+              "kind": "elem",
+              "start": 2,
+              "end": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_003",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAE_O_n3DEupgAAC6GXlQ",
+      "decoded": {
+        "version": 1,
+        "seed": "1437703397573966488",
+        "tape": {
+          "kind": "plain",
+          "atoms": [],
+          "spans": []
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_004",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEACMYAkpSlHokBtgT_BdsCAQAAAQ5Ii2Y",
+      "decoded": {
+        "version": 1,
+        "seed": "632193427251207817",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "566",
+              "width": "767",
+              "shrinkToward": "347"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_005",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAQ_SIc0_mGVICKKIBXC7JA8UDAQAAArokz9Q",
+      "decoded": {
+        "version": 1,
+        "seed": "4896688723701668178",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "40",
+              "width": "162",
+              "shrinkToward": "92"
+            },
+            {
+              "value": "46",
+              "width": "457",
+              "shrinkToward": "453"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_006",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAYb5NfXXNRKwD5wKSBMgB0wLXBsQDmwO-BoEBAQAAAxV30c8",
+      "decoded": {
+        "version": 1,
+        "seed": "7043152068496671916",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "359",
+              "width": "530",
+              "shrinkToward": "200"
+            },
+            {
+              "value": "339",
+              "width": "855",
+              "shrinkToward": "452"
+            },
+            {
+              "value": "411",
+              "width": "830",
+              "shrinkToward": "129"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_007",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAB5_V6q9Hmx0ExAPyA94DwgLKAsYBXecCnQG2Aa0FBgEAAATc3NMY",
+      "decoded": {
+        "version": 1,
+        "seed": "549392883502258973",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "452",
+              "width": "498",
+              "shrinkToward": "478"
+            },
+            {
+              "value": "322",
+              "width": "330",
+              "shrinkToward": "198"
+            },
+            {
+              "value": "93",
+              "width": "359",
+              "shrinkToward": "157"
+            },
+            {
+              "value": "182",
+              "width": "685",
+              "shrinkToward": "6"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_008",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAQ_xzyd38Mq8FwAHwAQmtBO8ElgMosQFYK60ChAI2UDQBAAAFRRZ44w",
+      "decoded": {
+        "version": 1,
+        "seed": "4898917805522170543",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "192",
+              "width": "240",
+              "shrinkToward": "9"
+            },
+            {
+              "value": "557",
+              "width": "623",
+              "shrinkToward": "406"
+            },
+            {
+              "value": "40",
+              "width": "177",
+              "shrinkToward": "88"
+            },
+            {
+              "value": "43",
+              "width": "301",
+              "shrinkToward": "260"
+            },
+            {
+              "value": "54",
+              "width": "80",
+              "shrinkToward": "52"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_009",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAu1o8_V-3aOsGM1YDZNYCtAE0mQFbpgLjAqEBBfUBrAHvAaoD9AIBAAAGUo620g",
+      "decoded": {
+        "version": 1,
+        "seed": "13500169891926730987",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "51",
+              "width": "86",
+              "shrinkToward": "3"
+            },
+            {
+              "value": "100",
+              "width": "342",
+              "shrinkToward": "180"
+            },
+            {
+              "value": "52",
+              "width": "153",
+              "shrinkToward": "91"
+            },
+            {
+              "value": "294",
+              "width": "355",
+              "shrinkToward": "161"
+            },
+            {
+              "value": "5",
+              "width": "245",
+              "shrinkToward": "172"
+            },
+            {
+              "value": "239",
+              "width": "426",
+              "shrinkToward": "372"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 6
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_010",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAei1NPRUcudYHByMZtgSnB9cE1QHMAokBVIABZeEBngJfM_gFGNcB9AGQAQEAAAeuMFbs",
+      "decoded": {
+        "version": 1,
+        "seed": "8803777771321735638",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "7",
+              "width": "35",
+              "shrinkToward": "25"
+            },
+            {
+              "value": "566",
+              "width": "935",
+              "shrinkToward": "599"
+            },
+            {
+              "value": "213",
+              "width": "332",
+              "shrinkToward": "137"
+            },
+            {
+              "value": "84",
+              "width": "128",
+              "shrinkToward": "101"
+            },
+            {
+              "value": "225",
+              "width": "286",
+              "shrinkToward": "95"
+            },
+            {
+              "value": "51",
+              "width": "760",
+              "shrinkToward": "24"
+            },
+            {
+              "value": "215",
+              "width": "244",
+              "shrinkToward": "144"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_011",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAKY-ajwya4w8IsQLaA8oBhQLNAooCuAH8AaUBSpABc9QC8QKYAfcGzgfSBnrTA0iUAZgBegEAAAja3KHx",
+      "decoded": {
+        "version": 1,
+        "seed": "2994782216407147279",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "305",
+              "width": "474",
+              "shrinkToward": "202"
+            },
+            {
+              "value": "261",
+              "width": "333",
+              "shrinkToward": "266"
+            },
+            {
+              "value": "184",
+              "width": "252",
+              "shrinkToward": "165"
+            },
+            {
+              "value": "74",
+              "width": "144",
+              "shrinkToward": "115"
+            },
+            {
+              "value": "340",
+              "width": "369",
+              "shrinkToward": "152"
+            },
+            {
+              "value": "887",
+              "width": "974",
+              "shrinkToward": "850"
+            },
+            {
+              "value": "122",
+              "width": "467",
+              "shrinkToward": "72"
+            },
+            {
+              "value": "148",
+              "width": "152",
+              "shrinkToward": "122"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_012",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEABRncs5HTSPUJiALLB8UHmAOnA_QBqwPXBq8Db70CLhAtA-oCsAbOA_YBsALuAa4EtwSFBLQBggKQAQEAAAl7299D",
+      "decoded": {
+        "version": 1,
+        "seed": "367567508411205877",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "264",
+              "width": "971",
+              "shrinkToward": "965"
+            },
+            {
+              "value": "408",
+              "width": "423",
+              "shrinkToward": "244"
+            },
+            {
+              "value": "427",
+              "width": "855",
+              "shrinkToward": "431"
+            },
+            {
+              "value": "111",
+              "width": "317",
+              "shrinkToward": "46"
+            },
+            {
+              "value": "16",
+              "width": "45",
+              "shrinkToward": "3"
+            },
+            {
+              "value": "362",
+              "width": "816",
+              "shrinkToward": "462"
+            },
+            {
+              "value": "246",
+              "width": "304",
+              "shrinkToward": "238"
+            },
+            {
+              "value": "558",
+              "width": "567",
+              "shrinkToward": "517"
+            },
+            {
+              "value": "180",
+              "width": "258",
+              "shrinkToward": "144"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_013",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAGbr7Vkh0gDcAAHoPtKc",
+      "decoded": {
+        "version": 1,
+        "seed": "1854070544617734199",
+        "tape": {
+          "kind": "plain",
+          "atoms": [],
+          "spans": []
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_014",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAR93XLjNGEW4BPa4DUgEAAAFzZDgA",
+      "decoded": {
+        "version": 1,
+        "seed": "5178531739974635886",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "61",
+              "width": "430",
+              "shrinkToward": "82"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_015",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAZFc9pSn-mssC6wHvAbEB8gLsBo4CAQAAAggWyWM",
+      "decoded": {
+        "version": 1,
+        "seed": "7230315506350070475",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "235",
+              "width": "239",
+              "shrinkToward": "177"
+            },
+            {
+              "value": "370",
+              "width": "876",
+              "shrinkToward": "270"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_016",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAX-PBc9mRHTIDxwGPBPcCVcgBaOoCogf-BAEAAAPSvwTB",
+      "decoded": {
+        "version": 1,
+        "seed": "6909578956632038706",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "199",
+              "width": "527",
+              "shrinkToward": "375"
+            },
+            {
+              "value": "85",
+              "width": "200",
+              "shrinkToward": "104"
+            },
+            {
+              "value": "362",
+              "width": "930",
+              "shrinkToward": "638"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_017",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAkVGbZuC1PVwEk8izy9uB7trJAQCq1ui3j6WmmhiPBJEFhwEKiwaNBKcB8gE2AQAABNvB_GE",
+      "decoded": {
+        "version": 1,
+        "seed": "10471321474772057436",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "14534725741493150739",
+              "width": "0",
+              "shrinkToward": "1744187356920556330"
+            },
+            {
+              "value": "527",
+              "width": "657",
+              "shrinkToward": "135"
+            },
+            {
+              "value": "10",
+              "width": "779",
+              "shrinkToward": "525"
+            },
+            {
+              "value": "167",
+              "width": "242",
+              "shrinkToward": "54"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 4
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_018",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEA54TONBKhB4kF2wHVAoQCmwKTAxIaUBQ8SSW-AogDyAIBAAAFyNTf3w",
+      "decoded": {
+        "version": 1,
+        "seed": "16682685642733324169",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "219",
+              "width": "341",
+              "shrinkToward": "260"
+            },
+            {
+              "value": "283",
+              "width": "403",
+              "shrinkToward": "18"
+            },
+            {
+              "value": "26",
+              "width": "80",
+              "shrinkToward": "20"
+            },
+            {
+              "value": "60",
+              "width": "73",
+              "shrinkToward": "37"
+            },
+            {
+              "value": "318",
+              "width": "392",
+              "shrinkToward": "328"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_019",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAseWr5_zRaR4GwwWyB9sBkwK3AiDiBcQHrwbnAoQEZAsYDsoBggPXAQEAAAY13e8x",
+      "decoded": {
+        "version": 1,
+        "seed": "12818840927247362334",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "707",
+              "width": "946",
+              "shrinkToward": "219"
+            },
+            {
+              "value": "275",
+              "width": "311",
+              "shrinkToward": "32"
+            },
+            {
+              "value": "738",
+              "width": "964",
+              "shrinkToward": "815"
+            },
+            {
+              "value": "359",
+              "width": "516",
+              "shrinkToward": "100"
+            },
+            {
+              "value": "11",
+              "width": "24",
+              "shrinkToward": "14"
+            },
+            {
+              "value": "202",
+              "width": "386",
+              "shrinkToward": "215"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 6
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_020",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAMlnLZVdL_X8HvQbSB4gEP08mCrsBKZoD4ARYkwLsBb0CcbYCG7sFpwfKAgEAAAc5JOH2",
+      "decoded": {
+        "version": 1,
+        "seed": "3628154610940378495",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "829",
+              "width": "978",
+              "shrinkToward": "520"
+            },
+            {
+              "value": "63",
+              "width": "79",
+              "shrinkToward": "38"
+            },
+            {
+              "value": "10",
+              "width": "187",
+              "shrinkToward": "41"
+            },
+            {
+              "value": "410",
+              "width": "608",
+              "shrinkToward": "88"
+            },
+            {
+              "value": "275",
+              "width": "748",
+              "shrinkToward": "317"
+            },
+            {
+              "value": "113",
+              "width": "310",
+              "shrinkToward": "27"
+            },
+            {
+              "value": "699",
+              "width": "935",
+              "shrinkToward": "330"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 7
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_021",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEARVPqHObBJLYIqgHdAaQBlAHPAXdogwLTAVZXVABLRWWtAZEB2QKWAzaTBKYGQQEAAAg1TtuH",
+      "decoded": {
+        "version": 1,
+        "seed": "4995593821535413430",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "170",
+              "width": "221",
+              "shrinkToward": "164"
+            },
+            {
+              "value": "148",
+              "width": "207",
+              "shrinkToward": "119"
+            },
+            {
+              "value": "104",
+              "width": "259",
+              "shrinkToward": "211"
+            },
+            {
+              "value": "86",
+              "width": "87",
+              "shrinkToward": "84"
+            },
+            {
+              "value": "0",
+              "width": "75",
+              "shrinkToward": "69"
+            },
+            {
+              "value": "101",
+              "width": "173",
+              "shrinkToward": "145"
+            },
+            {
+              "value": "345",
+              "width": "406",
+              "shrinkToward": "54"
+            },
+            {
+              "value": "531",
+              "width": "806",
+              "shrinkToward": "65"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_022",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEA_XWVewidUgsJrATIBB2KAsYCmAFDpgEShQbzBgDDBOsGpwEozgMVaG5BxQWyBuMEmQHoA9gBAQAACUpJIUQ",
+      "decoded": {
+        "version": 1,
+        "seed": "18263668219528958475",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "556",
+              "width": "584",
+              "shrinkToward": "29"
+            },
+            {
+              "value": "266",
+              "width": "326",
+              "shrinkToward": "152"
+            },
+            {
+              "value": "67",
+              "width": "166",
+              "shrinkToward": "18"
+            },
+            {
+              "value": "773",
+              "width": "883",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "579",
+              "width": "875",
+              "shrinkToward": "167"
+            },
+            {
+              "value": "40",
+              "width": "462",
+              "shrinkToward": "21"
+            },
+            {
+              "value": "104",
+              "width": "110",
+              "shrinkToward": "65"
+            },
+            {
+              "value": "709",
+              "width": "818",
+              "shrinkToward": "611"
+            },
+            {
+              "value": "153",
+              "width": "488",
+              "shrinkToward": "216"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_023",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEADd6DttthkDMAAJp2CxA",
+      "decoded": {
+        "version": 1,
+        "seed": "999380988710719539",
+        "tape": {
+          "kind": "plain",
+          "atoms": [],
+          "spans": []
+        }
+      }
+    },
+    {
+      "id": "token_plain_valid_024",
+      "valid": true,
+      "token": "tpbt1_VFBCVAEA4CiJ4ioX1tUBwAL7BekFAQAAATeXDSA",
+      "decoded": {
+        "version": 1,
+        "seed": "16152311668026103509",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "320",
+              "width": "763",
+              "shrinkToward": "745"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_model_rejected_stateful_empty",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEBASNFZ4mrze8AZFOSFA",
+      "reason": "stateful tape flag: replay it with model-based testing"
+    },
+    {
+      "id": "token_model_rejected_stateful_drained",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEDASNFZ4mrze8A9xMTrw",
+      "reason": "stateful tape with the drained flag: replay it with model-based testing"
+    },
+    {
+      "id": "token_model_rejected_stateful_fault_budget",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEFASNFZ4mrze8CAPSHUrs",
+      "reason": "stateful tape with a fault budget: replay it with model-based testing"
+    },
+    {
+      "id": "token_model_rejected_stateful_custom_swarm",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEJASNFZ4mrze8PDw8PDw8PDwCGS14c",
+      "reason": "stateful tape with a custom swarm mask: replay it with model-based testing"
+    },
+    {
+      "id": "token_malformed_missing_prefix",
+      "valid": false,
+      "token": "tpbt2_VFBCVAEAAAAAAAAAAAcBAQMAAQAAAaacf9Y",
+      "reason": "wrong token prefix"
+    },
+    {
+      "id": "token_malformed_empty_body",
+      "valid": false,
+      "token": "tpbt1_",
+      "reason": "empty base64url payload"
+    },
+    {
+      "id": "token_malformed_padded_equals",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAcBAQMAAQAAAaacf9Y=",
+      "reason": "padding character '=' forbidden"
+    },
+    {
+      "id": "token_malformed_std_base64_chars",
+      "valid": false,
+      "token": "tpbt1_TPBT+Q/A1234567890123456",
+      "reason": "non-base64url '+' and '/'"
+    },
+    {
+      "id": "token_malformed_mod4_eq_1",
+      "valid": false,
+      "token": "tpbt1_AAAAA",
+      "reason": "base64url length mod 4 == 1"
+    },
+    {
+      "id": "token_malformed_noncanonical_tail_bits",
+      "valid": false,
+      "token": "tpbt1_AAAAAAAAAAAAAAAAAAAAAAAAAB",
+      "reason": "non-zero trailing unused base64 bits"
+    },
+    {
+      "id": "token_malformed_too_short_payload",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAc2hvcnQ",
+      "reason": "shorter than 18 bytes"
+    },
+    {
+      "id": "token_malformed_bad_crc32c",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAcBAQMAAQAAAaacf9A",
+      "reason": "CRC-32C mismatch"
+    },
+    {
+      "id": "token_malformed_bad_magic",
+      "valid": false,
+      "token": "tpbt1_Tk9QRQEAAAAAAAAAAAAAAPPd3C4",
+      "reason": "magic != TPBT"
+    },
+    {
+      "id": "token_malformed_unsupported_version_2",
+      "valid": false,
+      "token": "tpbt1_VFBCVAIAAAAAAAAAAAAAAHIarM8",
+      "reason": "version != 1"
+    },
+    {
+      "id": "token_malformed_reserved_flag_bit",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEQAAAAAAAAAAAAAHwYbfY",
+      "reason": "reserved flag bit set"
+    },
+    {
+      "id": "token_malformed_model_flag_without_stateful",
+      "valid": false,
+      "token": "tpbt1_VFBCVAECAAAAAAAAAAAAAAqHSew",
+      "reason": "model-based testing flag bit 0x02 set"
+    },
+    {
+      "id": "token_malformed_overlong_uleb128",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAACAAAAVwGzx",
+      "reason": "non-minimal uleb128 0x80 0x00"
+    },
+    {
+      "id": "token_malformed_u64_overflow_uleb128",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAAB____________AgIAAAtmmFM",
+      "reason": "uleb128 > u64::MAX"
+    },
+    {
+      "id": "token_malformed_value_ge_width",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAABBQUAAEGXn3Y",
+      "reason": "ChoiceAtom value 5 >= width 5"
+    },
+    {
+      "id": "token_malformed_invalid_span_kind",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAABAAIAAQkAAXvfWqY",
+      "reason": "SpanKind 9 > 4"
+    },
+    {
+      "id": "token_malformed_span_out_of_bounds",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAABAAIAAQAAAvWfBek",
+      "reason": "Span end 2 > atom_count 1"
+    },
+    {
+      "id": "token_malformed_overlapping_spans",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAADAAIAAAIAAAIAAgAAAgABAjwpZnY",
+      "reason": "spans [0..2] and [1..3] overlap without nesting"
+    },
+    {
+      "id": "token_malformed_trailing_bytes",
+      "valid": false,
+      "token": "tpbt1_VFBCVAEAAAAAAAAAAAAAAJl0_Txp",
+      "reason": "unconsumed trailing byte 0x99"
+    },
+    {
+      "id": "token_campaign_phase3_attempt0",
+      "mode": "campaign",
+      "campaign": {
+        "seed": "42",
+        "maxRuns": 10,
+        "generator": {
+          "kind": "int",
+          "min": 0,
+          "max": 50
+        },
+        "failurePredicate": {
+          "op": "intGe",
+          "threshold": 0
+        }
+      },
+      "valid": true,
+      "expectedToken": "tpbt1_VFBCVAEAKF0RD4F5daIBADMAAQAAAXIu_PU",
+      "decoded": {
+        "version": 1,
+        "seed": "2908499692645610914",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "0",
+              "width": "51",
+              "shrinkToward": "0"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_campaign_phase3_later_attempt",
+      "mode": "campaign",
+      "campaign": {
+        "seed": "77",
+        "maxRuns": 50,
+        "generator": {
+          "kind": "int",
+          "min": 0,
+          "max": 100
+        },
+        "failurePredicate": {
+          "op": "intGe",
+          "threshold": 90
+        }
+      },
+      "valid": true,
+      "expectedToken": "tpbt1_VFBCVAEAW9tCh1jLCLsBWmUAAQAAAcJaMmU",
+      "decoded": {
+        "version": 1,
+        "seed": "6618957226428795067",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "90",
+              "width": "101",
+              "shrinkToward": "0"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_campaign_phase4_target_mut_seed",
+      "mode": "campaign",
+      "campaign": {
+        "seed": "12",
+        "maxRuns": 20,
+        "targetSteps": 40,
+        "generator": {
+          "kind": "int",
+          "min": 0,
+          "max": 1000
+        },
+        "targets": [
+          {
+            "label": "near-333",
+            "fn": {
+              "op": "negAbsDiff",
+              "target": 333
+            }
+          }
+        ],
+        "failurePredicate": {
+          "op": "intEq",
+          "value": 333
+        }
+      },
+      "valid": true,
+      "expectedToken": "tpbt1_VFBCVAEAYA_53L_z9gwBzQLpBwABAAABNtz-ag",
+      "decoded": {
+        "version": 1,
+        "seed": "6922025878800299532",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "333",
+              "width": "1001",
+              "shrinkToward": "0"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_sample_int_first",
+      "mode": "sample",
+      "sample": {
+        "seed": "42",
+        "count": 4,
+        "index": 0,
+        "generator": {
+          "kind": "int",
+          "min": -50,
+          "max": 50
+        }
+      },
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAKF0RD4F5daIBU2UyAQAAAW8eg8w",
+      "decoded": {
+        "version": 1,
+        "seed": "2908499692645610914",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "83",
+              "width": "101",
+              "shrinkToward": "50"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_sample_int_last",
+      "mode": "sample",
+      "sample": {
+        "seed": "42",
+        "count": 4,
+        "index": 3,
+        "generator": {
+          "kind": "int",
+          "min": -50,
+          "max": 50
+        }
+      },
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAfm-GeODiGm4BP2UyAQAAAfDE7lM",
+      "decoded": {
+        "version": 1,
+        "seed": "9110648424920914542",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "63",
+              "width": "101",
+              "shrinkToward": "50"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_sample_record",
+      "mode": "sample",
+      "sample": {
+        "seed": "7",
+        "count": 3,
+        "index": 2,
+        "generator": {
+          "kind": "record",
+          "fields": [
+            {
+              "name": "tool",
+              "gen": {
+                "kind": "constantFrom",
+                "values": [
+                  "read",
+                  "grep",
+                  "shell"
+                ]
+              }
+            },
+            {
+              "name": "path",
+              "gen": {
+                "kind": "string",
+                "minLen": 0,
+                "maxLen": 8,
+                "charset": "alphanumeric"
+              }
+            }
+          ]
+        }
+      },
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAOVopDAq4WqQGAQMAAQIACj4AAQIALT4AAAIABgAABgQABgMAAQEBBQIBAgIDAh-GEN8",
+      "decoded": {
+        "version": 1,
+        "seed": "4132660739762051748",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "1",
+              "width": "3",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "1",
+              "width": "2",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "10",
+              "width": "62",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "1",
+              "width": "2",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "45",
+              "width": "62",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "0",
+              "width": "2",
+              "shrinkToward": "0"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 6
+            },
+            {
+              "kind": "custom",
+              "start": 0,
+              "end": 6
+            },
+            {
+              "kind": "alt",
+              "start": 0,
+              "end": 1
+            },
+            {
+              "kind": "collection",
+              "start": 1,
+              "end": 6
+            },
+            {
+              "kind": "elem",
+              "start": 1,
+              "end": 3
+            },
+            {
+              "kind": "elem",
+              "start": 3,
+              "end": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_sample_filter_skips_rejected",
+      "mode": "sample",
+      "sample": {
+        "seed": "3",
+        "count": 3,
+        "index": 2,
+        "generator": {
+          "kind": "filter",
+          "gen": {
+            "kind": "int",
+            "min": 0,
+            "max": 20
+          },
+          "pred": {
+            "op": "modEq",
+            "mod": 5,
+            "rem": 0
+          },
+          "maxTries": 1
+        }
+      },
+      "valid": true,
+      "token": "tpbt1_VFBCVAEA3Df_QGJnSssBDxUAAgAAAQMAAfJIaGc",
+      "decoded": {
+        "version": 1,
+        "seed": "15868432464057158347",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "15",
+              "width": "21",
+              "shrinkToward": "0"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            },
+            {
+              "kind": "alt",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_sample_edges_off",
+      "mode": "sample",
+      "sample": {
+        "seed": "99",
+        "count": 6,
+        "index": 5,
+        "generator": {
+          "kind": "edges",
+          "enabled": false,
+          "gen": {
+            "kind": "array",
+            "elem": {
+              "kind": "int",
+              "min": 0,
+              "max": 1000
+            },
+            "minLen": 0,
+            "maxLen": 6
+          }
+        }
+      },
+      "valid": true,
+      "token": "tpbt1_VFBCVAEAGcYmrSSO_BkBAAIAAgAAAQEAAZfV6Rc",
+      "decoded": {
+        "version": 1,
+        "seed": "1857214421421456409",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "0",
+              "width": "2",
+              "shrinkToward": "0"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 1
+            },
+            {
+              "kind": "collection",
+              "start": 0,
+              "end": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "token_sample_label",
+      "mode": "sample",
+      "sample": {
+        "seed": "1337",
+        "count": 5,
+        "index": 1,
+        "generator": {
+          "kind": "oneOf",
+          "options": [
+            {
+              "kind": "label",
+              "name": "small",
+              "gen": {
+                "kind": "int",
+                "min": 0,
+                "max": 9
+              }
+            },
+            {
+              "kind": "label",
+              "name": "big",
+              "gen": {
+                "kind": "int",
+                "min": 1000,
+                "max": 2000
+              }
+            }
+          ]
+        }
+      },
+      "valid": true,
+      "token": "tpbt1_VFBCVAEA36YlmCskJ2ECAAIABgoAAgAAAgMAAiiuFvA",
+      "decoded": {
+        "version": 1,
+        "seed": "16115609652080944993",
+        "tape": {
+          "kind": "plain",
+          "atoms": [
+            {
+              "value": "0",
+              "width": "2",
+              "shrinkToward": "0"
+            },
+            {
+              "value": "6",
+              "width": "10",
+              "shrinkToward": "0"
+            }
+          ],
+          "spans": [
+            {
+              "kind": "arg",
+              "start": 0,
+              "end": 2
+            },
+            {
+              "kind": "alt",
+              "start": 0,
+              "end": 2
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

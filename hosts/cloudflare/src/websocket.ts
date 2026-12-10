@@ -1,0 +1,321 @@
+/**
+ * WebSockets & platform globals on the Cloudflare platform: `WebSocketPair`,
+ * `WebSocketRequestResponsePair`, `new Response(null, { status: 101, webSocket })`, `caches`,
+ * and the socket objects a Durable Object accepts with the hibernation API (`ctx.acceptWebSocket`).
+ */
+import type { Body } from "@tear/host/system";
+import { bytesOf } from "./wire.ts";
+
+export const READY_CONNECTING = 0;
+export const READY_OPEN = 1;
+export const READY_CLOSING = 2;
+export const READY_CLOSED = 3;
+
+/** Where a bound socket's frames go. */
+export interface SocketSink {
+  send(body: Body): void;
+  close(code: number, reason: string): void;
+  /** The socket's attachment, kept by the platform (in the object's file for a hibernatable one). */
+  attachment?: { get(): unknown; set(value: unknown): void };
+}
+
+function frame(data: string | ArrayBuffer | ArrayBufferView): Body {
+  if (typeof data === "string") return { text: data };
+  const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return { bytes: Buffer.from(bytes).toString("base64") };
+}
+
+/** An incoming frame as the app sees it: text, or an `ArrayBuffer`. */
+export function frameData(body: Body): string | ArrayBuffer {
+  if ("text" in body) return body.text;
+  return bytesOf(body).slice().buffer;
+}
+
+function validateCloseCode(code: number): void {
+  if (!Number.isInteger(code) || (code !== 1000 && (code < 3000 || code > 4999))) {
+    throw new RangeError(`Invalid WebSocket close code: ${code} (must be 1000 or 3000-4999)`);
+  }
+}
+
+/** `new WebSocketRequestResponsePair(request, response)` for Durable Object auto-response (T74). */
+export class WebSocketRequestResponsePair {
+  readonly request: string;
+  readonly response: string;
+
+  constructor(request: string, response: string) {
+    if (typeof request !== "string" || typeof response !== "string") {
+      throw new TypeError("WebSocketRequestResponsePair requires string request and response");
+    }
+    if (request.length > 2048 || response.length > 2048) {
+      throw new RangeError("WebSocketRequestResponsePair request and response must be at most 2048 characters");
+    }
+    this.request = request;
+    this.response = response;
+  }
+}
+
+/** One end of a WebSocket. */
+export class TearWebSocket extends EventTarget {
+  readyState = READY_CONNECTING;
+  url: string | null = null;
+  protocol: string | null = null;
+  /** The other end of its `WebSocketPair`, if it came from one. */
+  partner: TearWebSocket | null = null;
+  /** Set by `ctx.acceptWebSocket`: the tags, and that the platform owns it (hibernation). */
+  hibernatable: { readonly tags: readonly string[]; readonly owner: unknown } | null = null;
+  /** The connection the platform bound it to. */
+  conn: string | null = null;
+  private sink: SocketSink | null = null;
+  private readonly pending: (Body | { close: [number, string] })[] = [];
+  private localAttachment: unknown = null;
+  /** For the end a Worker holds: `accept()` was called, so incoming frames go to its listeners. */
+  accepted = false;
+
+  static readonly CONNECTING = READY_CONNECTING;
+  static readonly OPEN = READY_OPEN;
+  static readonly CLOSING = READY_CLOSING;
+  static readonly CLOSED = READY_CLOSED;
+
+  readonly role: "pair" | "proxy" | "hibernated";
+
+  constructor(role: "pair" | "proxy" | "hibernated") {
+    super();
+    this.role = role;
+  }
+
+  get tags(): string[] {
+    return this.hibernatable !== null ? [...this.hibernatable.tags] : [];
+  }
+
+  /** Binds the socket to its connection; frames sent before are sent now, in order. */
+  bind(conn: string, sink: SocketSink): void {
+    this.conn = conn;
+    this.sink = sink;
+    this.readyState = READY_OPEN;
+    for (const p of this.pending.splice(0)) {
+      if ("close" in p) sink.close(...p.close);
+      else sink.send(p);
+    }
+  }
+
+  get bound(): boolean {
+    return this.sink !== null;
+  }
+
+  /** A non-hibernating `accept()`: only the end a Worker gets from a stub (it reads frames with listeners). */
+  accept(): void {
+    if (this.role !== "proxy") {
+      throw new Error("@tear/cloudflare supports a Durable Object's WebSockets through the hibernation API (ctx.acceptWebSocket), not ws.accept()");
+    }
+    this.accepted = true;
+  }
+
+  send(data: string | ArrayBuffer | ArrayBufferView): void {
+    if (this.readyState === READY_CLOSING || this.readyState === READY_CLOSED) throw new TypeError("Can't call WebSocket send() after close().");
+    const body = frame(data);
+    if (this.sink === null) this.pending.push(body);
+    else this.sink.send(body);
+  }
+
+  close(code = 1000, reason = ""): void {
+    validateCloseCode(code);
+    if (this.readyState === READY_CLOSED || this.readyState === READY_CLOSING) return;
+    this.readyState = READY_CLOSING;
+    if (this.sink === null) this.pending.push({ close: [code, reason] });
+    else this.sink.close(code, reason);
+  }
+
+  serializeAttachment(value: unknown): void {
+    const text = JSON.stringify(value ?? null);
+    if (text.length > 2048) throw new Error(`A WebSocket 'attachment' cannot be larger than 2048 bytes. 'attachment' was ${text.length} bytes.`);
+    if (this.sink?.attachment !== undefined) this.sink.attachment.set(JSON.parse(text));
+    else this.localAttachment = JSON.parse(text);
+  }
+
+  deserializeAttachment(): unknown {
+    return this.sink?.attachment !== undefined ? this.sink.attachment.get() : this.localAttachment;
+  }
+
+  /** An incoming frame for a Worker-held end: its `message` listeners run. */
+  receive(body: Body): void {
+    const ev = new MessageEvent("message", { data: frameData(body) });
+    this.dispatchEvent(ev);
+  }
+
+  /** The peer closed: `close` listeners run. */
+  closed(code: number, reason: string, wasClean: boolean): void {
+    this.readyState = READY_CLOSED;
+    const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };
+    Object.assign(ev, { code, reason, wasClean });
+    this.dispatchEvent(ev);
+  }
+}
+
+/** `new WebSocketPair()`: `[client, server]`, as workerd's. */
+export class WebSocketPair {
+  readonly 0: TearWebSocket;
+  readonly 1: TearWebSocket;
+  constructor() {
+    const client = new TearWebSocket("pair");
+    const server = new TearWebSocket("pair");
+    client.partner = server;
+    server.partner = client;
+    this[0] = client;
+    this[1] = server;
+  }
+  *[Symbol.iterator](): IterableIterator<TearWebSocket> {
+    yield this[0];
+    yield this[1];
+  }
+}
+
+const BaseResponse = globalThis.Response;
+
+/** workerd's `Response`: keeps `webSocket` from its init. */
+export class PlatformResponse extends BaseResponse {
+  readonly webSocket: TearWebSocket | null;
+  constructor(body?: ConstructorParameters<typeof Response>[0], init?: ResponseInit & { webSocket?: unknown }) {
+    super(body, init);
+    this.webSocket = init?.webSocket instanceof TearWebSocket ? init.webSocket : null;
+  }
+  static override [Symbol.hasInstance](v: unknown): boolean {
+    return v instanceof BaseResponse;
+  }
+}
+
+/** The WebSocket a response carries (`webSocket` in its init), if any. */
+export function webSocketOf(res: Response): TearWebSocket | null {
+  const ws = (res as { webSocket?: unknown }).webSocket;
+  return ws instanceof TearWebSocket ? ws : null;
+}
+
+/** Deterministic in-memory Cloudflare Cache API (`caches.default` / `caches.open(name)`, T72). */
+interface CacheEntry {
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: [string, string][];
+  readonly body: Uint8Array;
+  readonly expiresNs: bigint | null;
+}
+
+export class TearCache {
+  private readonly entries = new Map<string, CacheEntry>();
+  private readonly nowNs: () => bigint;
+
+  constructor(nowNs: () => bigint) {
+    this.nowNs = nowNs;
+  }
+
+  private keyOf(req: Request | string | URL, ignoreMethod = false): string | null {
+    const method = req instanceof Request ? req.method.toUpperCase() : "GET";
+    if (!ignoreMethod && method !== "GET") return null;
+    if (req instanceof Request) return req.url;
+    if (req instanceof URL) return req.href;
+    try {
+      return new URL(String(req)).href;
+    } catch {
+      return String(req);
+    }
+  }
+
+  async match(request: Request | string | URL, options?: { ignoreMethod?: boolean }): Promise<Response | undefined> {
+    const key = this.keyOf(request, options?.ignoreMethod === true);
+    if (key === null) return undefined;
+    const entry = this.entries.get(key);
+    if (entry === undefined) return undefined;
+    if (entry.expiresNs !== null && this.nowNs() >= entry.expiresNs) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return new PlatformResponse(entry.body.slice(), { status: entry.status, statusText: entry.statusText, headers: entry.headers });
+  }
+
+  async put(request: Request | string | URL, response: Response): Promise<void> {
+    const key = this.keyOf(request, false);
+    if (key === null) throw new TypeError("Cache.put() only supports GET requests.");
+    const cc = response.headers.get("cache-control") ?? "";
+    if (/\bno-store\b/i.test(cc)) return;
+    let expiresNs: bigint | null = null;
+    const m = /\b(?:s-maxage|max-age)=(\d+)\b/i.exec(cc);
+    if (m !== null) {
+      expiresNs = this.nowNs() + BigInt(m[1]!) * 1_000_000_000n;
+    } else {
+      const exp = response.headers.get("expires");
+      if (exp !== null) {
+        const ms = Date.parse(exp);
+        if (Number.isFinite(ms)) expiresNs = BigInt(ms) * 1_000_000n;
+      }
+    }
+    const body = new Uint8Array(await response.clone().arrayBuffer());
+    const headers: [string, string][] = [];
+    response.headers.forEach((v, k) => headers.push([k, v]));
+    this.entries.set(key, { status: response.status, statusText: response.statusText, headers, body, expiresNs });
+  }
+
+  async delete(request: Request | string | URL, options?: { ignoreMethod?: boolean }): Promise<boolean> {
+    const key = this.keyOf(request, options?.ignoreMethod === true);
+    if (key === null) return false;
+    return this.entries.delete(key);
+  }
+}
+
+export class TearCacheStorage {
+  readonly default: TearCache;
+  private readonly named = new Map<string, TearCache>();
+  private readonly nowNs: () => bigint;
+
+  constructor(nowNs: () => bigint) {
+    this.nowNs = nowNs;
+    this.default = new TearCache(nowNs);
+  }
+
+  async open(name: string): Promise<TearCache> {
+    let c = this.named.get(name);
+    if (c === undefined) {
+      c = new TearCache(this.nowNs);
+      this.named.set(name, c);
+    }
+    return c;
+  }
+}
+
+let installed = 0;
+let saved: {
+  Response: typeof Response;
+  WebSocketPair: unknown;
+  WebSocketRequestResponsePair: unknown;
+  caches: unknown;
+} | null = null;
+
+/** Installs `WebSocketPair`, `WebSocketRequestResponsePair`, `caches`, and the platform's `Response`. */
+export function installPlatformGlobals(nowNs: () => bigint = () => 0n): void {
+  const g = globalThis as unknown as Record<string, unknown>;
+  if (installed++ === 0) {
+    saved = {
+      Response: globalThis.Response,
+      WebSocketPair: g["WebSocketPair"],
+      WebSocketRequestResponsePair: g["WebSocketRequestResponsePair"],
+      caches: g["caches"],
+    };
+    g["Response"] = PlatformResponse;
+    g["WebSocketPair"] = WebSocketPair;
+    g["WebSocketRequestResponsePair"] = WebSocketRequestResponsePair;
+  }
+  // Each trial gets a fresh per-trial CacheStorage bound to its virtual clock.
+  g["caches"] = new TearCacheStorage(nowNs);
+}
+
+export function uninstallPlatformGlobals(): void {
+  if (installed === 0 || --installed > 0) return;
+  const g = globalThis as unknown as Record<string, unknown>;
+  g["Response"] = saved!.Response;
+  for (const [k, v] of [
+    ["WebSocketPair", saved!.WebSocketPair],
+    ["WebSocketRequestResponsePair", saved!.WebSocketRequestResponsePair],
+    ["caches", saved!.caches],
+  ] as const) {
+    if (v === undefined) delete g[k];
+    else g[k] = v;
+  }
+  saved = null;
+}

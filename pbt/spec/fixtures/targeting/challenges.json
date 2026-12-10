@@ -1,0 +1,1810 @@
+{
+  "family": "targeting",
+  "version": 1,
+  "cases": [
+    {
+      "id": "target_01_unimodal_climb",
+      "description": "Single-label negAbsDiff(777) hill-climbs int(0..1000) deterministically",
+      "seed": "25",
+      "maxRuns": 15,
+      "targetSteps": 20,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "targets": [
+        {
+          "label": "near-777",
+          "fn": {
+            "op": "negAbsDiff",
+            "target": 777
+          }
+        }
+      ],
+      "expectedStatus": "ok",
+      "expectedPhase4Steps": [
+        {
+          "step": 0,
+          "label": "near-777",
+          "status": "ok",
+          "value": 811,
+          "scores": {
+            "near-777": -34.0
+          }
+        },
+        {
+          "step": 1,
+          "label": "near-777",
+          "status": "ok",
+          "value": 801,
+          "scores": {
+            "near-777": -24.0
+          }
+        },
+        {
+          "step": 2,
+          "label": "near-777",
+          "status": "ok",
+          "value": 793,
+          "scores": {
+            "near-777": -16.0
+          }
+        },
+        {
+          "step": 3,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 4,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 5,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 6,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 7,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 8,
+          "label": "near-777",
+          "status": "ok",
+          "value": 792,
+          "scores": {
+            "near-777": -15.0
+          }
+        },
+        {
+          "step": 9,
+          "label": "near-777",
+          "status": "ok",
+          "value": 800,
+          "scores": {
+            "near-777": -23.0
+          }
+        },
+        {
+          "step": 10,
+          "label": "near-777",
+          "status": "ok",
+          "value": 793,
+          "scores": {
+            "near-777": -16.0
+          }
+        },
+        {
+          "step": 11,
+          "label": "near-777",
+          "status": "ok",
+          "value": 793,
+          "scores": {
+            "near-777": -16.0
+          }
+        },
+        {
+          "step": 12,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 13,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 14,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 15,
+          "label": "near-777",
+          "status": "ok",
+          "value": 794,
+          "scores": {
+            "near-777": -17.0
+          }
+        },
+        {
+          "step": 16,
+          "label": "near-777",
+          "status": "ok",
+          "value": 793,
+          "scores": {
+            "near-777": -16.0
+          }
+        },
+        {
+          "step": 17,
+          "label": "near-777",
+          "status": "ok",
+          "value": 385,
+          "scores": {
+            "near-777": -392.0
+          }
+        },
+        {
+          "step": 18,
+          "label": "near-777",
+          "status": "ok",
+          "value": 800,
+          "scores": {
+            "near-777": -23.0
+          }
+        },
+        {
+          "step": 19,
+          "label": "near-777",
+          "status": "ok",
+          "value": 791,
+          "scores": {
+            "near-777": -14.0
+          }
+        }
+      ],
+      "expectedBestByLabel": {
+        "near-777": {
+          "score": -14.0,
+          "value": 791,
+          "tape": {
+            "kind": "plain",
+            "atoms": [
+              {
+                "value": "791",
+                "width": "1001",
+                "shrinkToward": "0"
+              }
+            ],
+            "spans": [
+              {
+                "kind": "arg",
+                "start": 0,
+                "end": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "target_02_boundary_clamping",
+      "description": "Perturbation deltas [+1,-1,+2,-2,+8,-8] clamp to [0, max_val] without wrapping",
+      "seed": "3",
+      "maxRuns": 6,
+      "targetSteps": 16,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 10
+      },
+      "targets": [
+        {
+          "label": "max-int",
+          "fn": {
+            "op": "intVal"
+          }
+        }
+      ],
+      "expectedStatus": "ok",
+      "expectedPhase4Steps": [
+        {
+          "step": 0,
+          "label": "max-int",
+          "status": "ok",
+          "value": 7,
+          "scores": {
+            "max-int": 7.0
+          }
+        },
+        {
+          "step": 1,
+          "label": "max-int",
+          "status": "ok",
+          "value": 10,
+          "scores": {
+            "max-int": 10.0
+          }
+        },
+        {
+          "step": 2,
+          "label": "max-int",
+          "status": "ok",
+          "value": 10,
+          "scores": {
+            "max-int": 10.0
+          }
+        },
+        {
+          "step": 3,
+          "label": "max-int",
+          "status": "ok",
+          "value": 9,
+          "scores": {
+            "max-int": 9.0
+          }
+        },
+        {
+          "step": 4,
+          "label": "max-int",
+          "status": "ok",
+          "value": 6,
+          "scores": {
+            "max-int": 6.0
+          }
+        },
+        {
+          "step": 5,
+          "label": "max-int",
+          "status": "ok",
+          "value": 10,
+          "scores": {
+            "max-int": 10.0
+          }
+        },
+        {
+          "step": 6,
+          "label": "max-int",
+          "status": "ok",
+          "value": 10,
+          "scores": {
+            "max-int": 10.0
+          }
+        },
+        {
+          "step": 7,
+          "label": "max-int",
+          "status": "ok",
+          "value": 2,
+          "scores": {
+            "max-int": 2.0
+          }
+        },
+        {
+          "step": 8,
+          "label": "max-int",
+          "status": "ok",
+          "value": 10,
+          "scores": {
+            "max-int": 10.0
+          }
+        },
+        {
+          "step": 9,
+          "label": "max-int",
+          "status": "ok",
+          "value": 10,
+          "scores": {
+            "max-int": 10.0
+          }
+        },
+        {
+          "step": 10,
+          "label": "max-int",
+          "status": "ok",
+          "value": 8,
+          "scores": {
+            "max-int": 8.0
+          }
+        },
+        {
+          "step": 11,
+          "label": "max-int",
+          "status": "ok",
+          "value": 2,
+          "scores": {
+            "max-int": 2.0
+          }
+        },
+        {
+          "step": 12,
+          "label": "max-int",
+          "status": "ok",
+          "value": 2,
+          "scores": {
+            "max-int": 2.0
+          }
+        },
+        {
+          "step": 13,
+          "label": "max-int",
+          "status": "ok",
+          "value": 9,
+          "scores": {
+            "max-int": 9.0
+          }
+        },
+        {
+          "step": 14,
+          "label": "max-int",
+          "status": "ok",
+          "value": 8,
+          "scores": {
+            "max-int": 8.0
+          }
+        },
+        {
+          "step": 15,
+          "label": "max-int",
+          "status": "ok",
+          "value": 10,
+          "scores": {
+            "max-int": 10.0
+          }
+        }
+      ],
+      "expectedBestByLabel": {
+        "max-int": {
+          "score": 10.0,
+          "value": 10,
+          "tape": {
+            "kind": "plain",
+            "atoms": [
+              {
+                "value": "10",
+                "width": "11",
+                "shrinkToward": "0"
+              }
+            ],
+            "spans": [
+              {
+                "kind": "arg",
+                "start": 0,
+                "end": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "target_03_multi_label_lex_order",
+      "description": "Multiple labels registered as ['zeta', 'alpha'] round-robin in UTF-8 lexicographic order",
+      "seed": "19",
+      "maxRuns": 10,
+      "targetSteps": 12,
+      "generator": {
+        "kind": "tuple",
+        "items": [
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 200
+          },
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 200
+          }
+        ]
+      },
+      "targets": [
+        {
+          "label": "zeta",
+          "fn": {
+            "op": "tupleElem",
+            "index": 0
+          }
+        },
+        {
+          "label": "alpha",
+          "fn": {
+            "op": "tupleElem",
+            "index": 1
+          }
+        }
+      ],
+      "expectedStatus": "ok",
+      "expectedPhase4Steps": [
+        {
+          "step": 0,
+          "label": "alpha",
+          "status": "ok",
+          "value": [
+            21,
+            200
+          ],
+          "scores": {
+            "zeta": 21.0,
+            "alpha": 200.0
+          }
+        },
+        {
+          "step": 1,
+          "label": "zeta",
+          "status": "ok",
+          "value": [
+            197,
+            168
+          ],
+          "scores": {
+            "zeta": 197.0,
+            "alpha": 168.0
+          }
+        },
+        {
+          "step": 2,
+          "label": "alpha",
+          "status": "ok",
+          "value": [
+            21,
+            198
+          ],
+          "scores": {
+            "zeta": 21.0,
+            "alpha": 198.0
+          }
+        },
+        {
+          "step": 3,
+          "label": "zeta",
+          "status": "ok",
+          "value": [
+            197,
+            166
+          ],
+          "scores": {
+            "zeta": 197.0,
+            "alpha": 166.0
+          }
+        },
+        {
+          "step": 4,
+          "label": "alpha",
+          "status": "ok",
+          "value": [
+            13,
+            200
+          ],
+          "scores": {
+            "zeta": 13.0,
+            "alpha": 200.0
+          }
+        },
+        {
+          "step": 5,
+          "label": "zeta",
+          "status": "ok",
+          "value": [
+            197,
+            174
+          ],
+          "scores": {
+            "zeta": 197.0,
+            "alpha": 174.0
+          }
+        },
+        {
+          "step": 6,
+          "label": "alpha",
+          "status": "ok",
+          "value": [
+            14,
+            200
+          ],
+          "scores": {
+            "zeta": 14.0,
+            "alpha": 200.0
+          }
+        },
+        {
+          "step": 7,
+          "label": "zeta",
+          "status": "ok",
+          "value": [
+            198,
+            166
+          ],
+          "scores": {
+            "zeta": 198.0,
+            "alpha": 166.0
+          }
+        },
+        {
+          "step": 8,
+          "label": "alpha",
+          "status": "ok",
+          "value": [
+            5,
+            200
+          ],
+          "scores": {
+            "zeta": 5.0,
+            "alpha": 200.0
+          }
+        },
+        {
+          "step": 9,
+          "label": "zeta",
+          "status": "ok",
+          "value": [
+            198,
+            165
+          ],
+          "scores": {
+            "zeta": 198.0,
+            "alpha": 165.0
+          }
+        },
+        {
+          "step": 10,
+          "label": "alpha",
+          "status": "ok",
+          "value": [
+            13,
+            200
+          ],
+          "scores": {
+            "zeta": 13.0,
+            "alpha": 200.0
+          }
+        },
+        {
+          "step": 11,
+          "label": "zeta",
+          "status": "ok",
+          "value": [
+            198,
+            163
+          ],
+          "scores": {
+            "zeta": 198.0,
+            "alpha": 163.0
+          }
+        }
+      ],
+      "expectedBestByLabel": {
+        "alpha": {
+          "score": 200.0,
+          "value": [
+            5,
+            200
+          ],
+          "tape": {
+            "kind": "plain",
+            "atoms": [
+              {
+                "value": "5",
+                "width": "201",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "200",
+                "width": "201",
+                "shrinkToward": "0"
+              }
+            ],
+            "spans": [
+              {
+                "kind": "arg",
+                "start": 0,
+                "end": 2
+              },
+              {
+                "kind": "custom",
+                "start": 0,
+                "end": 2
+              }
+            ]
+          }
+        },
+        "zeta": {
+          "score": 198.0,
+          "value": [
+            198,
+            163
+          ],
+          "tape": {
+            "kind": "plain",
+            "atoms": [
+              {
+                "value": "198",
+                "width": "201",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "163",
+                "width": "201",
+                "shrinkToward": "0"
+              }
+            ],
+            "spans": [
+              {
+                "kind": "arg",
+                "start": 0,
+                "end": 2
+              },
+              {
+                "kind": "custom",
+                "start": 0,
+                "end": 2
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "target_04_same_label_trial_max",
+      "description": "Multiple target() calls for the same label in one trial retain the trial maximum",
+      "seed": "33",
+      "maxRuns": 10,
+      "targetSteps": 12,
+      "generator": {
+        "kind": "tuple",
+        "items": [
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 100
+          },
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 100
+          }
+        ]
+      },
+      "targets": [
+        {
+          "label": "peak",
+          "fn": {
+            "op": "tupleElem",
+            "index": 0
+          }
+        },
+        {
+          "label": "peak",
+          "fn": {
+            "op": "tupleElem",
+            "index": 1
+          }
+        }
+      ],
+      "expectedStatus": "ok",
+      "expectedPhase4Steps": [
+        {
+          "step": 0,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            1,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        },
+        {
+          "step": 1,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            1,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        },
+        {
+          "step": 2,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            41,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        },
+        {
+          "step": 3,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            1,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        },
+        {
+          "step": 4,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            3,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        },
+        {
+          "step": 5,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            1,
+            99
+          ],
+          "scores": {
+            "peak": 99.0
+          }
+        },
+        {
+          "step": 6,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            0,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        },
+        {
+          "step": 7,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            0,
+            83
+          ],
+          "scores": {
+            "peak": 83.0
+          }
+        },
+        {
+          "step": 8,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            0,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        },
+        {
+          "step": 9,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            0,
+            84
+          ],
+          "scores": {
+            "peak": 84.0
+          }
+        },
+        {
+          "step": 10,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            0,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        },
+        {
+          "step": 11,
+          "label": "peak",
+          "status": "ok",
+          "value": [
+            0,
+            100
+          ],
+          "scores": {
+            "peak": 100.0
+          }
+        }
+      ],
+      "expectedBestByLabel": {
+        "peak": {
+          "score": 100.0,
+          "value": [
+            0,
+            100
+          ],
+          "tape": {
+            "kind": "plain",
+            "atoms": [
+              {
+                "value": "0",
+                "width": "101",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "100",
+                "width": "101",
+                "shrinkToward": "0"
+              }
+            ],
+            "spans": [
+              {
+                "kind": "arg",
+                "start": 0,
+                "end": 2
+              },
+              {
+                "kind": "custom",
+                "start": 0,
+                "end": 2
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "target_05_tie_break_shortlex",
+      "description": "Equal target scores tie-break in favor of the shortlex-simpler effective PlainTape",
+      "seed": "41",
+      "maxRuns": 10,
+      "targetSteps": 12,
+      "generator": {
+        "kind": "array",
+        "elem": {
+          "kind": "int",
+          "min": 0,
+          "max": 20
+        },
+        "minLen": 0,
+        "maxLen": 6
+      },
+      "targets": [
+        {
+          "label": "flat",
+          "fn": {
+            "op": "constantScore",
+            "value": 1.0
+          }
+        }
+      ],
+      "expectedStatus": "ok",
+      "expectedPhase4Steps": [
+        {
+          "step": 0,
+          "label": "flat",
+          "status": "ok",
+          "value": [],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 1,
+          "label": "flat",
+          "status": "ok",
+          "value": [
+            16
+          ],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 2,
+          "label": "flat",
+          "status": "ok",
+          "value": [
+            7,
+            17
+          ],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 3,
+          "label": "flat",
+          "status": "ok",
+          "value": [],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 4,
+          "label": "flat",
+          "status": "ok",
+          "value": [
+            16,
+            17,
+            6,
+            0
+          ],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 5,
+          "label": "flat",
+          "status": "ok",
+          "value": [],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 6,
+          "label": "flat",
+          "status": "ok",
+          "value": [
+            5
+          ],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 7,
+          "label": "flat",
+          "status": "ok",
+          "value": [],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 8,
+          "label": "flat",
+          "status": "ok",
+          "value": [
+            11
+          ],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 9,
+          "label": "flat",
+          "status": "ok",
+          "value": [],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 10,
+          "label": "flat",
+          "status": "ok",
+          "value": [
+            14
+          ],
+          "scores": {
+            "flat": 1.0
+          }
+        },
+        {
+          "step": 11,
+          "label": "flat",
+          "status": "ok",
+          "value": [],
+          "scores": {
+            "flat": 1.0
+          }
+        }
+      ],
+      "expectedBestByLabel": {
+        "flat": {
+          "score": 1.0,
+          "value": [],
+          "tape": {
+            "kind": "plain",
+            "atoms": [
+              {
+                "value": "0",
+                "width": "2",
+                "shrinkToward": "0"
+              }
+            ],
+            "spans": [
+              {
+                "kind": "arg",
+                "start": 0,
+                "end": 1
+              },
+              {
+                "kind": "collection",
+                "start": 0,
+                "end": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "target_06_string_overrun_fallback",
+      "description": "Flipping string continuation coin 0 -> 1 draws over-run atoms from fallback_rng = mut_rng",
+      "seed": "8",
+      "maxRuns": 8,
+      "targetSteps": 16,
+      "generator": {
+        "kind": "string",
+        "minLen": 0,
+        "maxLen": 16,
+        "charset": "alphanumeric"
+      },
+      "targets": [
+        {
+          "label": "len",
+          "fn": {
+            "op": "stringScalarLen"
+          }
+        }
+      ],
+      "expectedStatus": "ok",
+      "expectedPhase4Steps": [
+        {
+          "step": 0,
+          "label": "len",
+          "status": "ok",
+          "value": "dG7hCoH77h7rlwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 1,
+          "label": "len",
+          "status": "ok",
+          "value": "dG7hCoH77h7rdwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 2,
+          "label": "len",
+          "status": "ok",
+          "value": "dG7hCoH77h72dwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 3,
+          "label": "len",
+          "status": "ok",
+          "value": "dG7pCoH77h7rdwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 4,
+          "label": "len",
+          "status": "ok",
+          "value": "dG7hCoH77h7rdwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 5,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoH77h7rdwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 6,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoz77h7rdwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 7,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1h",
+          "scores": {
+            "len": 4.0
+          }
+        },
+        {
+          "step": 8,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoz77f7rdwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 9,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoz7",
+          "scores": {
+            "len": 8.0
+          }
+        },
+        {
+          "step": 10,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoz77f7rdwxN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 11,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoz77f7rdwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 12,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoz76f7rdwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 13,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoz76f7odwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 14,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1hCoz76f9odwvN",
+          "scores": {
+            "len": 16.0
+          }
+        },
+        {
+          "step": 15,
+          "label": "len",
+          "status": "ok",
+          "value": "dG1gCoz76f7odwvN",
+          "scores": {
+            "len": 16.0
+          }
+        }
+      ],
+      "expectedBestByLabel": {
+        "len": {
+          "score": 16.0,
+          "value": "dG1gCoz76f7odwvN",
+          "tape": {
+            "kind": "plain",
+            "atoms": [
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "3",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "32",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "53",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "6",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "28",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "14",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "25",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "59",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "58",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "5",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "59",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "14",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "3",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "22",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "21",
+                "width": "62",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "1",
+                "width": "2",
+                "shrinkToward": "0"
+              },
+              {
+                "value": "39",
+                "width": "62",
+                "shrinkToward": "0"
+              }
+            ],
+            "spans": [
+              {
+                "kind": "arg",
+                "start": 0,
+                "end": 32
+              },
+              {
+                "kind": "collection",
+                "start": 0,
+                "end": 32
+              },
+              {
+                "kind": "elem",
+                "start": 0,
+                "end": 2
+              },
+              {
+                "kind": "elem",
+                "start": 2,
+                "end": 4
+              },
+              {
+                "kind": "elem",
+                "start": 4,
+                "end": 6
+              },
+              {
+                "kind": "elem",
+                "start": 6,
+                "end": 8
+              },
+              {
+                "kind": "elem",
+                "start": 8,
+                "end": 10
+              },
+              {
+                "kind": "elem",
+                "start": 10,
+                "end": 12
+              },
+              {
+                "kind": "elem",
+                "start": 12,
+                "end": 14
+              },
+              {
+                "kind": "elem",
+                "start": 14,
+                "end": 16
+              },
+              {
+                "kind": "elem",
+                "start": 16,
+                "end": 18
+              },
+              {
+                "kind": "elem",
+                "start": 18,
+                "end": 20
+              },
+              {
+                "kind": "elem",
+                "start": 20,
+                "end": 22
+              },
+              {
+                "kind": "elem",
+                "start": 22,
+                "end": 24
+              },
+              {
+                "kind": "elem",
+                "start": 24,
+                "end": 26
+              },
+              {
+                "kind": "elem",
+                "start": 26,
+                "end": 28
+              },
+              {
+                "kind": "elem",
+                "start": 28,
+                "end": 30
+              },
+              {
+                "kind": "elem",
+                "start": 30,
+                "end": 32
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "target_07_unmutable_singleton_skipped",
+      "description": "Base tape with zero width != 1 atoms skips Phase 4 mutation step cleanly",
+      "seed": "5",
+      "maxRuns": 4,
+      "targetSteps": 4,
+      "generator": {
+        "kind": "int",
+        "min": 7,
+        "max": 7
+      },
+      "targets": [
+        {
+          "label": "singleton",
+          "fn": {
+            "op": "intVal"
+          }
+        }
+      ],
+      "expectedStatus": "ok",
+      "expectedPhase4Steps": [
+        {
+          "step": 0,
+          "label": "singleton",
+          "status": "skipped"
+        },
+        {
+          "step": 1,
+          "label": "singleton",
+          "status": "skipped"
+        },
+        {
+          "step": 2,
+          "label": "singleton",
+          "status": "skipped"
+        },
+        {
+          "step": 3,
+          "label": "singleton",
+          "status": "skipped"
+        }
+      ],
+      "expectedBestByLabel": {
+        "singleton": {
+          "score": 7.0,
+          "value": 7,
+          "tape": {
+            "kind": "plain",
+            "atoms": [
+              {
+                "value": "0",
+                "width": "1",
+                "shrinkToward": "0"
+              }
+            ],
+            "spans": [
+              {
+                "kind": "arg",
+                "start": 0,
+                "end": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "target_08_phase4_needle_failure_and_shrink",
+      "description": "Phase 4 hill-climbs onto needle x == 333, shrinks in Phase 5, and stores mut_seed in tpbt1_",
+      "seed": "12",
+      "maxRuns": 20,
+      "targetSteps": 40,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "targets": [
+        {
+          "label": "near-333",
+          "fn": {
+            "op": "negAbsDiff",
+            "target": 333
+          }
+        }
+      ],
+      "failurePredicate": {
+        "op": "intEq",
+        "value": 333
+      },
+      "expectedStatus": "failed",
+      "expectedFailedPhase": "phase4",
+      "expectedFailedStep": 11,
+      "expectedPhase4Steps": [
+        {
+          "step": 0,
+          "label": "near-333",
+          "status": "ok",
+          "value": 316,
+          "scores": {
+            "near-333": -17.0
+          }
+        },
+        {
+          "step": 1,
+          "label": "near-333",
+          "status": "ok",
+          "value": 326,
+          "scores": {
+            "near-333": -7.0
+          }
+        },
+        {
+          "step": 2,
+          "label": "near-333",
+          "status": "ok",
+          "value": 328,
+          "scores": {
+            "near-333": -5.0
+          }
+        },
+        {
+          "step": 3,
+          "label": "near-333",
+          "status": "ok",
+          "value": 330,
+          "scores": {
+            "near-333": -3.0
+          }
+        },
+        {
+          "step": 4,
+          "label": "near-333",
+          "status": "ok",
+          "value": 328,
+          "scores": {
+            "near-333": -5.0
+          }
+        },
+        {
+          "step": 5,
+          "label": "near-333",
+          "status": "ok",
+          "value": 338,
+          "scores": {
+            "near-333": -5.0
+          }
+        },
+        {
+          "step": 6,
+          "label": "near-333",
+          "status": "ok",
+          "value": 329,
+          "scores": {
+            "near-333": -4.0
+          }
+        },
+        {
+          "step": 7,
+          "label": "near-333",
+          "status": "ok",
+          "value": 328,
+          "scores": {
+            "near-333": -5.0
+          }
+        },
+        {
+          "step": 8,
+          "label": "near-333",
+          "status": "ok",
+          "value": 329,
+          "scores": {
+            "near-333": -4.0
+          }
+        },
+        {
+          "step": 9,
+          "label": "near-333",
+          "status": "ok",
+          "value": 331,
+          "scores": {
+            "near-333": -2.0
+          }
+        },
+        {
+          "step": 10,
+          "label": "near-333",
+          "status": "ok",
+          "value": 329,
+          "scores": {
+            "near-333": -4.0
+          }
+        }
+      ],
+      "expectedMinimalValue": 333,
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "333",
+            "width": "1001",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 1
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAYA_53L_z9gwBzQLpBwABAAABNtz-ag"
+    },
+    {
+      "id": "target_09_usage_error_nan",
+      "description": "target(NaN) raises an immediate usage error",
+      "seed": "1",
+      "maxRuns": 5,
+      "targetSteps": 5,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 10
+      },
+      "targets": [
+        {
+          "label": "bad",
+          "fn": {
+            "op": "constantScore",
+            "value": {
+              "$float": "NaN"
+            }
+          }
+        }
+      ],
+      "expectedStatus": "usageError"
+    },
+    {
+      "id": "target_10_usage_error_pos_inf",
+      "description": "target(+Inf) raises an immediate usage error per isFinite(score)",
+      "seed": "1",
+      "maxRuns": 5,
+      "targetSteps": 5,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 10
+      },
+      "targets": [
+        {
+          "label": "bad",
+          "fn": {
+            "op": "constantScore",
+            "value": {
+              "$float": "+Inf"
+            }
+          }
+        }
+      ],
+      "expectedStatus": "usageError"
+    },
+    {
+      "id": "target_11_usage_error_neg_inf",
+      "description": "target(-Inf) raises an immediate usage error per isFinite(score)",
+      "seed": "1",
+      "maxRuns": 5,
+      "targetSteps": 5,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 10
+      },
+      "targets": [
+        {
+          "label": "bad",
+          "fn": {
+            "op": "constantScore",
+            "value": {
+              "$float": "-Inf"
+            }
+          }
+        }
+      ],
+      "expectedStatus": "usageError"
+    }
+  ]
+}

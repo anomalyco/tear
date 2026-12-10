@@ -1,0 +1,89 @@
+---
+title: Find the bugs your unit tests can't reach.
+description: tear opens your real app, tries the actions it could take next, and checks what it did. Model-based testing, deterministic systems and property-based testing, with every bug shrunk and replayable.
+template: splash
+pagefind: true
+editUrl: false
+tableOfContents: false
+hero:
+  tagline: tear runs your real app through generated sequences of actions, checks what it actually did, and hands back the shortest run that breaks it, with a token that replays it exactly. TypeScript, Rust, Swift, HTTP services and apps that call LLMs.
+  image:
+    html: |
+      <figure class="tear-run" aria-label="Output of a test run that found a planted bug">
+        <div class="tear-run__bar"><span class="tear-run__dots"><i></i><i></i><i></i></span><span class="tear-run__title">a found bug</span><span class="tear-run__tag">shrunk 12 → 3 steps</span></div>
+        <pre class="tear-run__body"><span class="p">$</span> tear test examples/counter --plant-bug
+      <span class="bad">FAIL</span> test counter (examples/counter/Cargo.toml) — 0/1 passed, 1 failed (12 steps)
+        <span class="k">failed:</span> <span class="id">assert:reply</span> (assert)
+          act assertion <span class="id">reply</span> failed at step 3: <span class="bad">2</span> != <span class="ok">0</span>
+          expected: <span class="ok">0</span>
+          observed: <span class="bad">2</span>
+          shrunk from <span class="ok">12</span> to <span class="ok">3</span> steps in 16 trials
+        <span class="k">replay:</span> tear test examples/counter/Cargo.toml --test counter --plant-bug --replay <span class="tok">tpbt1_VFBCVAEBsxiADk5zZUMDAAACAAAAAAAAAwAAAAAAAQMAAAAArQxPXg</span></pre>
+      </figure>
+  actions:
+    - text: Start here
+      link: /tear-docs/start/introduction/
+      icon: right-arrow
+    - text: Choose a layer
+      link: /tear-docs/start/choosing-a-layer/
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from "@astrojs/starlight/components";
+
+<p class="tear-eyebrow">Three layers, one job each</p>
+
+## Pick the lightest layer that reaches the bug
+
+tear splits testing into three kinds of test. Each has a narrow job. Use the cheapest one that exercises the behaviour at risk, and move up only when it can't.
+
+<CardGrid>
+  <Card title="Model-based testing" icon="random">
+    **Job:** open the real app, list the actions it can take next, perform one, and check what it did. One test object drives a single app, a host process, or a whole system of apps, with an optional oracle for what should have happened.
+
+    **Use it when** the bug lives in a sequence against something stateful: sign up, edit, retry, cancel, race two clients, a queue or a cache under concurrent calls. [Model-based testing →](/tear-docs/mbt/overview/)
+  </Card>
+  <Card title="Property-based testing" icon="list-format">
+    **Job:** generate inputs, check a property across them and shrink any failure, in your own language and test runner: TypeScript, Rust or Swift.
+
+    **Use it when** you're testing a parser, an encoder, a data structure or a pure function, and can state a rule that holds for every input, with no shadow model. [Property-based testing →](/tear-docs/pbt/overview/)
+  </Card>
+  <Card title="Unit tests" icon="approve-check">
+    **Job:** pin down one sequential behaviour with one example. tear adds nothing here, on purpose.
+
+    **Use them when** the logic is sequential CRUD, validation, or a regression you want to keep forever. [When not to reach for tear →](/tear-docs/start/choosing-a-layer/)
+  </Card>
+</CardGrid>
+
+<p class="tear-eyebrow">What you get back</p>
+
+## A found bug is short, named and replayable
+
+The run at the top of this page drove a real counter until a reset returned the old count. Then tear shrank the run and printed everything you need to fix it.
+
+<ol class="tear-anatomy">
+  <li><code>shrunk from 12 to 3</code><span>The failing run took 12 steps. tear cut it to the 3 that matter: Increment, Increment, Reset.</span></li>
+  <li><code>assert:reply</code><span>The failure's identity: the assertion named <code>reply</code>, in <code>act</code>. Shrinking stays on this identity, and other failures it meets are reported separately.</span></li>
+  <li><code>2 != 0</code><span>What the app returned, next to what the test requires. For structured replies, the report names each differing field by its JSON Pointer.</span></li>
+  <li><code>tpbt1_…</code><span>A replay token. It reproduces the exact run.</span></li>
+</ol>
+
+<p class="tear-eyebrow">The book</p>
+
+## Find your way
+
+<CardGrid>
+  <LinkCard title="Start here" href="/tear-docs/start/introduction/" description="What tear is, installing it, a 10-minute quickstart and the vocabulary." />
+  <LinkCard title="Model-based testing" href="/tear-docs/mbt/overview/" description="Write one test, open the real app, read failures." />
+  <LinkCard title="Property-based testing" href="/tear-docs/pbt/overview/" description="Generators, properties, shrinking and replay in TypeScript, Rust and Swift." />
+  <LinkCard title="Guides" href="/tear-docs/guides/http-service/" description="End-to-end tutorials: an HTTP service, a TypeScript app, an LLM app, a flaky race." />
+  <LinkCard title="Reference" href="/tear-docs/reference/cli/" description="Every CLI command and flag, the host protocol, failure identities and the Rust API." />
+</CardGrid>
+
+<div class="tear-principles">
+  <div><b>Real code over mocks</b><span>Stand in only for what sits outside your system: an LLM API, OAuth, payments.</span></div>
+  <div><b>Nothing app-specific</b><span>Generic transports and codecs. Your product's formats stay in your code.</span></div>
+  <div><b>Every check seen to fail</b><span>A check that has never caught a planted bug isn't trusted yet.</span></div>
+</div>
+
+<p class="tear-more">Read the <a href="/tear-docs/project/principles/">principles</a> behind these rules.</p>

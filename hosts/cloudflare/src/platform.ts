@@ -1,0 +1,2225 @@
+/**
+ * `cloudflare()` (plan §14.5): a Worker and its Durable Objects emulated in Bun, from
+ * `wrangler.toml`, with KV, D1, Queues and hibernating WebSockets.
+ *
+ * - **Nodes.** The Worker is the static node `worker`. A Durable Object is the dynamic node
+ *   `do:<Class>/<name>`, created the first time a namespace's `get(id)` makes its stub (reported
+ *   in the reply's `nodes`; a restarted host finds its objects again from their files), and
+ *   instantiated lazily, when its first event is delivered.
+ * - **Traffic.** `stub.fetch()` and outbound `fetch` are messages through tear's switch; a request
+ *   to an address outside `open.urls` fails the request as `unhooked-traffic`. A stub `fetch`
+ *   with `Upgrade: websocket` is a `ws-open`, and a Worker returning the stub's `101` proxies the
+ *   socket's frames between its caller and the object.
+ * - **The input gate.** Requests, alarms and WebSocket frames queue at each object's gate and are
+ *   delivered only while it's open (`state.ts`). When the gate is open and two or more queued
+ *   items could go next (events, and binding I/O completing), the object's platform stream picks
+ *   one: a `platform:<node>` choice point, recorded and replayed like any other. Whether a request
+ *   or the object's due alarm *arrives* first is the switch's choice (`timers@<node>` against the
+ *   message); the platform only orders what already waits at the gate. Responses to the object's
+ *   own outbound requests are never gated.
+ * - **Storage operations** complete on a later settle round. While nothing waits at the gate, the
+ *   operations already issued complete together without a round of their own (`coalesce`), so a
+ *   chain of `await get(); await put()` costs no extra rounds; with an event waiting they
+ *   complete one per round, so the gate's openings stay exact.
+ * - **The output gate.** A message an object sends while one of its storage writes is unconfirmed
+ *   is held until the write completes, and dropped if the object is reset first. A built-in check
+ *   fails the request (`defect`, `output-gate violation`) if a message ever left ahead of a
+ *   write that was then lost.
+ * - **Alarms** live in the object's SQLite file, so they survive eviction and restarts; the
+ *   earliest pending one is the node's platform timer (`nextTimerNs`), and a `timers` turn at its
+ *   time queues it at the gate. A throwing `alarm()` is retried with workerd's backoff.
+ * - **Eviction** drops the object's instance, its built Effect context and its fibers and sleeps
+ *   (`runtime.purge`), with no `Scope` finalizer run; its file, alarm and hibernated WebSockets
+ *   stay. `ctx.abort()` does the same and also closes its WebSockets. `observe` reads files
+ *   read-only and never wakes anything.
+ * - **Isolates.** The Worker and each Durable Object class run in an isolate of their own: one
+ *   copy of the Worker's module per isolate per trial, so module globals are shared by every
+ *   object of a class (as in workerd) and reset by `resetIsolate`, never by eviction.
+ * - **`ctx.waitUntil`.** Work passed to it runs to completion after the Worker responded. Other
+ *   work still running once every invocation of the Worker is done (an unawaited fetch, a forked
+ *   fiber, a timer) may be cut: a `platform:worker` choice point, `keep` by default.
+ * - **Effect.** Under the `effect()` runtime, a class wired in `durableObjects` runs as Effect:
+ *   the app's layer, built from `state` and `env` as in production, composed with tear's
+ *   `runtime` and `httpClient` layers, and its handlers run on the node's scheduler. Other classes
+ *   are instantiated from the Worker's module and called as is.
+ */
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import * as Effect from "effect/Effect";
+import * as Context from "effect/Context";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import { currentTimeHandler } from "@tear/host";
+import { builtins } from "@tear/host/builtins";
+import { EffectRuntimeAdapter, SplitMix64, StepScheduler, deriveSubseed, tearHttpClientLayer } from "@tear/host/effect";
+import {
+  type ActOutcome,
+  type Message,
+  type NodeInfo,
+  type PlatformAdapter,
+  type Ran,
+  type RuntimeAdapter,
+  type Schedule,
+  type ScheduleLog,
+  SystemFailure,
+  type SystemEvent,
+  type SystemOpenRequest,
+  type TearHttpClientLayer,
+  type TearRuntimeLayer,
+  type VirtualClock,
+  type WireMessage,
+  emptyLog,
+  raw,
+  serveSystem,
+  webHeaders,
+} from "@tear/host/system";
+import { deserializeStructured, serializeStructured } from "./codec.ts";
+import { D1Store } from "./d1.ts";
+import { type BindingContext, KvStore } from "./kv.ts";
+import { type Envelope, makeBatch, producer } from "./queues.ts";
+import { encodeStructured } from "./codec.ts";
+import { ShmSlots } from "./shm.ts";
+import type { SqlEnv } from "./sql.ts";
+import {
+  type DurableObjectId,
+  type DurableObjectNamespace,
+  type DurableObjectState,
+  type DurableObjectStub,
+  type HibernatableWebSocket,
+  type InputGate,
+  type WriteLog,
+  gateOpen,
+  makeState,
+} from "./state.ts";
+import { DoStore, StorageFile, storagePath } from "./storage.ts";
+import { TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
+import { Wire, bytesOf } from "./wire.ts";
+import { type WranglerConfig, loadWrangler } from "./wrangler.ts";
+
+/** tear's layers for one Durable Object node. */
+export interface CloudflareEffectLayers {
+  /** `tear.runtime`: the node's scheduler, clock, randomness and tracer. Provide with `Layer.provideMerge`. */
+  readonly runtime: TearRuntimeLayer;
+  /** `tear.httpClient`: an `HttpClient` whose requests are switch messages from this node. */
+  readonly httpClient: TearHttpClientLayer;
+  readonly node: string;
+  readonly dataDir: string;
+  /** The directory every host of the system trial shares (see `CloudflareContext.sharedDir`). */
+  readonly sharedDir: string;
+  /** Where the host may write a recording of the trial (see `CloudflareContext.recordDir`). */
+  readonly recordDir?: string;
+  readonly urls: Readonly<Record<string, string>>;
+}
+
+/**
+ * A Durable Object class run as Effect: the app's layer built from the object's `state` and `env`
+ * (as its production class builds it) with tear's layers, and the effects its handlers run.
+ */
+export interface EffectDurableObject<ROut = any, E = unknown, Env = any> {
+  readonly layer: (tear: CloudflareEffectLayers, state: DurableObjectState, env: Env) => Layer.Layer<ROut, E, never>;
+  readonly fetch: (request: Request) => Effect.Effect<Response, unknown, ROut>;
+  readonly alarm?: (info: AlarmInfo) => Effect.Effect<void, unknown, ROut>;
+  readonly webSocketMessage?: (ws: HibernatableWebSocket, message: string | ArrayBuffer) => Effect.Effect<void, unknown, ROut>;
+  readonly webSocketClose?: (ws: HibernatableWebSocket, code: number, reason: string, wasClean: boolean) => Effect.Effect<void, unknown, ROut>;
+  readonly webSocketError?: (ws: HibernatableWebSocket, error: unknown) => Effect.Effect<void, unknown, ROut>;
+}
+
+/** What `alarm()` gets: whether this run retries one that threw, and how many did. */
+export interface AlarmInfo {
+  readonly retryCount: number;
+  readonly isRetry: boolean;
+}
+
+/** What `observe` gets: storage files, read-only, and the clock. */
+export interface CloudflareObserver {
+  /** The node's SQLite file, read-only: reading it never instantiates or wakes the object. */
+  storageFile(node: string): StorageFile;
+  /** A KV namespace's live keys and text values. */
+  kv(binding: string): Record<string, string>;
+  /** Rows of a query on a D1 database. */
+  d1<Row = Record<string, unknown>>(binding: string, sql: string, ...params: (string | number | null)[]): Row[];
+  nowNs(): bigint;
+  nowMs(): number;
+  /** Whether the object currently has no instance (never woken, or evicted). */
+  asleep(node: string): boolean;
+}
+
+export interface CloudflareContext {
+  readonly seed: bigint;
+  readonly urls: Readonly<Record<string, string>>;
+  readonly dataDir: string;
+  /**
+   * The directory every host of the system trial shares (`<trial>/shared`): empty when the trial
+   * starts, kept across `env.restart`. Opened without one (outside a system), it's `dataDir`.
+   */
+  readonly sharedDir: string;
+  /**
+   * Where the host may write a recording of the trial (`tear test --record <DIR>`: `<DIR>/<host>`),
+   * kept across `env.restart`; `undefined` when tear isn't recording.
+   */
+  readonly recordDir?: string;
+  readonly bug: string | null;
+}
+
+/** An `act` on the Worker: one request through its `fetch`; the result is `{ status, body }`. */
+export interface WorkerRequestAction {
+  readonly method?: string;
+  readonly path: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: unknown;
+}
+
+/**
+ * An `act` on the Worker: a request through its `fetch`; the redelivery of a queue's last
+ * acknowledged batch (at-least-once delivery; the result is `{ redelivered: n }`); or an isolate
+ * reset (`"worker"` or a Durable Object class).
+ */
+export type WorkerAction =
+  | WorkerRequestAction
+  | { readonly kind: "redeliver"; readonly queue: string }
+  | { readonly kind: "reset-isolate"; readonly isolate: string }
+  | { readonly kind: "scheduled"; readonly cron?: string; readonly scheduledTime?: number };
+
+export interface CloudflareOptions {
+  /** `wrangler.toml`: `main`, bindings and `vars`. Relative to the working directory. */
+  readonly wrangler?: string | URL;
+  /** The Worker's module, instead of (or overriding) `wrangler`'s `main`. */
+  readonly main?: string | URL;
+  /** Durable Object bindings, instead of (or added to) `wrangler`'s. */
+  readonly bindings?: readonly { readonly name: string; readonly className: string }[];
+  /** The runtime adapter (default `builtins()`). */
+  readonly runtime?: RuntimeAdapter;
+  /** Classes run as Effect, by class name (needs the `effect()` runtime). */
+  readonly durableObjects?: Readonly<Record<string, EffectDurableObject>>;
+  /** More `env` entries (fake services' URLs, …), for the Worker and every object. */
+  readonly env?: (ctx: CloudflareContext) => Record<string, unknown>;
+  /** A node's snapshot; default: an object's key-value pairs and alarm, `{}` for the Worker. */
+  readonly observe?: (node: string, cf: CloudflareObserver) => unknown;
+  /** The Worker's node name (default `worker`). */
+  readonly worker?: string;
+  /** Settle rounds before a turn fails as `no-quiet` (default 1000). */
+  readonly maxRounds?: number;
+  /**
+   * Complete an object's issued storage operations together while nothing waits at its gate
+   * (default true). Off: one settle round per operation, always.
+   */
+  readonly coalesce?: boolean;
+  /**
+   * Hold an object's messages until its storage writes are confirmed (default true). Off only to
+   * show the built-in output-gate check failing.
+   */
+  readonly outputGate?: boolean;
+  /**
+   * fsync every storage write (SQLite `synchronous = full`). Off by default: a write still
+   * survives a host restart, and an fsync per write would cost more than the rest of a step.
+   */
+  readonly fsync?: boolean;
+}
+
+type GateEvent =
+  | { readonly id: number; readonly kind: "request"; readonly msg: Extract<WireMessage, { kind: "request" | "ws-open" }>; readonly label: string }
+  | { readonly id: number; readonly kind: "alarm"; readonly label: string }
+  | { readonly id: number; readonly kind: "ws-message"; readonly conn: string; readonly data: string | ArrayBuffer; readonly label: string }
+  | { readonly id: number; readonly kind: "ws-close"; readonly conn: string; readonly code: number; readonly reason: string; readonly wasClean: boolean; readonly label: string };
+
+/** Binding I/O waiting to complete: it never closes the gate. */
+interface IoItem {
+  readonly id: number;
+  readonly label: string;
+  readonly run: () => void;
+}
+
+interface PlainObject {
+  fetch?: (r: Request) => unknown;
+  alarm?: (info: AlarmInfo) => unknown;
+  webSocketMessage?: (ws: HibernatableWebSocket, msg: string | ArrayBuffer) => unknown;
+  webSocketClose?: (ws: HibernatableWebSocket, code: number, reason: string, wasClean: boolean) => unknown;
+  webSocketError?: (ws: HibernatableWebSocket, error: unknown) => unknown;
+  [method: string]: unknown;
+}
+
+type DoInstance =
+  | { readonly kind: "plain"; readonly object: PlainObject }
+  | { readonly kind: "effect"; readonly wiring: EffectDurableObject; readonly context: Context.Context<unknown>; readonly scope: Scope.Closeable };
+
+interface SocketState {
+  readonly conn: string;
+  readonly peer: string;
+  readonly tags: readonly string[];
+  readonly url: string | null;
+  readonly protocol: string | null;
+  /** The object closed it and waits for the peer's close (then `webSocketClose` runs). */
+  closing?: boolean;
+  /**
+   * The peer closed it first and `webSocketClose` is running: the object answers with this close
+   * (unless the handler closed it itself) once the handler is done, then the socket goes.
+   */
+  answering?: { readonly code: number; readonly reason: string };
+}
+
+interface DoNode {
+  readonly name: string;
+  readonly className: string;
+  readonly objectName: string;
+  readonly id: DurableObjectId;
+  readonly store: DoStore;
+  readonly gate: InputGate;
+  ops: Array<() => void>;
+  io: IoItem[];
+  tx: { owner: object | null; waiters: Array<() => void> };
+  readonly writes: WriteLog;
+  /** Write ids dropped unconfirmed by a reset (for the output-gate check). */
+  readonly lost: Array<readonly [number, number]>;
+  /** Messages the output gate holds: each waits for write `w`. */
+  held: { readonly m: Message; readonly w: number }[];
+  kick: () => void;
+  unqueueAlarm: () => void;
+  hasAlarm: () => boolean;
+  kickScheduled: boolean;
+  generation: number;
+  /** `ctx.abort` reset the object during a run: its fibers are purged once the run is over. */
+  purge: boolean;
+  wire: Wire;
+  instance: DoInstance | null;
+  inbox: GateEvent[];
+  nextEvent: number;
+  readonly scheduler: StepScheduler;
+  /** Hibernatable WebSockets, by connection: they outlive the instance. */
+  readonly sockets: Map<string, SocketState>;
+  /** The socket objects the current instance holds, by connection. */
+  wrappers: Map<string, TearWebSocket>;
+  /** URL of inbound ws-open connections before they are accepted. */
+  readonly pendingWsUrls: Map<string, string>;
+  /** In-flight secondary handler calls (e.g. webSocketError) that must settle before quiet (#4). */
+  readonly pendingCalls: Set<Promise<unknown>>;
+  /** Times the object was instantiated (for tests and messages). */
+  starts: number;
+}
+
+interface Trial {
+  readonly req: SystemOpenRequest;
+  readonly clock: VirtualClock;
+  readonly runtime: RuntimeAdapter;
+  /** Optional Ring-1 `TEAR_SHM` per-node RNG slot manager. */
+  readonly shm: ShmSlots | null;
+  /** Each node's current wire, for a runtime other than `effect()` (`routeToWires`). */
+  readonly wires: Map<string, Wire>;
+  extraEnv: Record<string, unknown>;
+  readonly no: number;
+  /** One copy of the Worker's module per isolate (`worker`, or a Durable Object class). */
+  readonly isolates: Map<string, Record<string, unknown>>;
+  readonly isolateGen: Map<string, number>;
+  worker: Wire;
+  workerEnv: Record<string, unknown>;
+  readonly workerScheduler: StepScheduler;
+  workerIo: IoItem[];
+  workerKick: boolean;
+  workerNextId: number;
+  /** Invocations of the Worker in flight (requests, actions, queue batches). */
+  inflight: number;
+  readonly waitUntil: Set<Promise<unknown>>;
+  /** The platform already chose whether to cut the Worker's background work since its last invocation. */
+  cutAsked: boolean;
+  /** Monotonic restart counter persisted in `dataDir/do/_restart_epoch` so post-restart SQLite RNG never replays (#3). */
+  readonly restartEpoch: number;
+  readonly dos: Map<string, DoNode>;
+  /** Maps `${className}:${hexId}` -> canonical node name so `idFromString(idFromName(n))` addresses the same DO (T71). */
+  readonly hexToNode: Map<string, string>;
+  /** Maps `hexId` -> `className` (including unique IDs) so cross-class `idFromString` is rejected (#5). */
+  readonly hexToClass: Map<string, string>;
+  readonly kv: Map<string, KvStore>;
+  readonly d1: Map<string, D1Store>;
+  /** Delayed queue sends (and retries): due time, queue, sender and messages. */
+  delayed: { readonly dueNs: bigint; readonly queue: string; readonly from: string; readonly envelopes: Envelope[] }[];
+  /** Buffered partial queue batches waiting for `max_batch_timeout` or `max_batch_size` (T69). */
+  readonly pendingBatches: Map<string, { dueNs: bigint; from: string; envelopes: Envelope[] }>;
+  readonly lastAcked: Map<string, Envelope[]>;
+  /** A Worker's proxied WebSockets: each connection and the one its frames go on to. */
+  readonly wsLinks: Map<string, { readonly conn: string; readonly peer: string; closed?: boolean }>;
+  /** Messages sent past the output gate, and the write each waited for (only with `outputGate: false`). */
+  readonly ungated: Map<Message, { readonly node: string; readonly w: number }>;
+  out: Message[];
+  events: SystemEvent[];
+  created: NodeInfo[];
+  readonly unique: SplitMix64;
+  uniqueDraws: number;
+  acts: number;
+  qConn: number;
+}
+
+/** A URL's path with id-like segments as `*` (version segments such as `v1` kept). */
+function pathPattern(url: string): string {
+  try {
+    return new URL(url)
+      .pathname.split("/")
+      .map((seg) => (/\d/.test(seg) && !/^v\d+$/.test(seg) ? "*" : seg))
+      .join("/");
+  } catch {
+    return url;
+  }
+}
+
+function hex(n: bigint): string {
+  return n.toString(16).padStart(16, "0");
+}
+
+function fnv(s: string, basis = 0xcbf29ce484222325n): bigint {
+  let h = basis;
+  for (const ch of new TextEncoder().encode(s)) h = ((h ^ BigInt(ch)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return h;
+}
+
+/** Deterministic IncomingRequestCfProperties attached to Worker requests (T72). */
+const DEFAULT_CF: Readonly<Record<string, unknown>> = Object.freeze({
+  colo: "SJC",
+  country: "US",
+  httpProtocol: "HTTP/1.1",
+  tlsVersion: "TLSv1.3",
+  asn: 13335,
+  asOrganization: "Cloudflare, Inc.",
+  timezone: "UTC",
+});
+
+function attachCf(req: Request): Request {
+  Object.defineProperty(req, "cf", { value: { ...DEFAULT_CF }, enumerable: true, configurable: true });
+  return req;
+}
+
+/** An object's id: `name` when made by `idFromName`, else a seeded 256-bit hex string. */
+class DoId implements DurableObjectId {
+  readonly className: string;
+  readonly hexId: string;
+  readonly name?: string;
+  readonly jurisdiction?: string;
+
+  constructor(
+    className: string,
+    hexId: string,
+    name?: string,
+    jurisdiction?: string,
+  ) {
+    this.className = className;
+    this.hexId = hexId;
+    this.name = name;
+    this.jurisdiction = jurisdiction;
+  }
+  toString(): string {
+    return this.hexId;
+  }
+  equals(other: DurableObjectId): boolean {
+    return other.toString() === this.hexId;
+  }
+}
+
+function idHexFromName(className: string, name: string): string {
+  return hex(fnv(name)) + hex(fnv(name, fnv(className))) + hex(fnv(className + name)) + hex(fnv(name + "/"));
+}
+
+function toRequest(msg: Extract<WireMessage, { kind: "request" | "ws-open" }>, signal?: AbortSignal, withCf = false): Request {
+  if (msg.kind === "ws-open") {
+    const headers: Record<string, string> = { upgrade: "websocket", connection: "Upgrade" };
+    if (msg.protocols.length > 0) headers["sec-websocket-protocol"] = msg.protocols.join(", ");
+    const req = new Request(msg.url, { method: "GET", headers, signal });
+    return withCf ? attachCf(req) : req;
+  }
+  const hasBody = msg.body !== null && msg.method !== "GET" && msg.method !== "HEAD";
+  const req = new Request(msg.url, { method: msg.method, headers: webHeaders(msg.headers), body: hasBody && msg.body !== null ? bytesOf(msg.body) : undefined, signal });
+  return withCf ? attachCf(req) : req;
+}
+
+const TAG_UNIQUE = 0x554e4951n; // "UNIQ"
+const TAG_SQL = 0x53514cn; // "SQL"
+const RESERVED_RPC_METHODS = new Set(["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"]);
+let trials = 0;
+
+/** The `cloudflare()` platform adapter. */
+export class CloudflarePlatform implements PlatformAdapter {
+  private trial: Trial | null = null;
+  private config: WranglerConfig | null = null;
+  readonly workerNode: string;
+
+  readonly opts: CloudflareOptions;
+
+  constructor(opts: CloudflareOptions) {
+    this.opts = opts;
+    this.workerNode = opts.worker ?? "worker";
+  }
+
+  nodes(): NodeInfo[] {
+    return [{ name: this.workerNode }];
+  }
+
+  /** The Worker's `main` and bindings, from `wrangler.toml` and the options. */
+  get wrangler(): WranglerConfig {
+    if (this.config !== null) return this.config;
+    const path = (p: string | URL) => (p instanceof URL ? fileURLToPath(p) : resolve(p));
+    const fromFile = this.opts.wrangler === undefined ? null : loadWrangler(path(this.opts.wrangler));
+    const main = this.opts.main !== undefined ? path(this.opts.main) : fromFile?.main;
+    if (main === undefined) throw new SystemFailure("defect", "cloudflare() needs wrangler (a wrangler.toml) or main");
+    this.config = {
+      name: fromFile?.name ?? null,
+      main,
+      durableObjects: [...(fromFile?.durableObjects ?? []), ...(this.opts.bindings ?? [])],
+      vars: fromFile?.vars ?? {},
+      kvNamespaces: fromFile?.kvNamespaces ?? [],
+      d1Databases: fromFile?.d1Databases ?? [],
+      queueProducers: fromFile?.queueProducers ?? [],
+      queueConsumers: fromFile?.queueConsumers ?? [],
+      services: fromFile?.services ?? [],
+      compatibilityDate: fromFile?.compatibilityDate ?? null,
+      compatibilityFlags: fromFile?.compatibilityFlags ?? [],
+    };
+    return this.config;
+  }
+
+  async open(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void> {
+    const cfg = this.wrangler;
+    for (const cls of Object.keys(this.opts.durableObjects ?? {})) {
+      if (!(runtime instanceof EffectRuntimeAdapter)) throw new SystemFailure("defect", `class ${cls} is wired as Effect, which needs the effect() runtime`);
+      if (!cfg.durableObjects.some((b) => b.className === cls)) throw new SystemFailure("defect", `class ${cls} is wired as Effect but has no binding`);
+    }
+    // A fresh trial starts with no storage; a restart keeps it.
+    if (!req.restart) for (const dir of ["do", "kv", "d1", "queues"]) rmSync(join(req.dataDir, dir), { recursive: true, force: true });
+    // #3: Track restart epoch on disk so post-restart SQLite RNG slots never collide with pre-restart draws.
+    const epochPath = join(req.dataDir, "do", "_restart_epoch");
+    let restartEpoch = 0;
+    if (req.restart && existsSync(epochPath)) {
+      const prev = Number.parseInt(readFileSync(epochPath, "utf8").trim(), 10);
+      if (Number.isFinite(prev) && prev >= 0) restartEpoch = prev + 1;
+    } else if (req.restart) {
+      restartEpoch = 1;
+    }
+    try {
+      mkdirSync(join(req.dataDir, "do"), { recursive: true });
+      writeFileSync(epochPath, String(restartEpoch), "utf8");
+    } catch {
+      // ignore if dataDir is read-only
+    }
+    const ctx: CloudflareContext = { seed: req.seed, urls: req.urls, dataDir: req.dataDir, sharedDir: req.sharedDir ?? req.dataDir, recordDir: req.recordDir, bug: req.bug };
+    const wires = new Map<string, Wire>();
+    const shm = ShmSlots.open();
+    const slotOf = (node: string) => {
+      const key = `${node}@${restartEpoch}`;
+      return { key, seed: deriveSubseed(req.seed, fnv(key), TAG_SQL) };
+    };
+    const t: Trial = {
+      req,
+      clock,
+      runtime: runtime instanceof EffectRuntimeAdapter ? wrapEffectShm(runtime, shm, slotOf, () => clock.nowNs()) : routeToWires(runtime, wires, shm, slotOf, () => clock.nowNs()),
+      shm,
+      wires,
+      extraEnv: {},
+      no: ++trials,
+      isolates: new Map(),
+      isolateGen: new Map(),
+      worker: null as unknown as Wire,
+      workerEnv: {},
+      workerScheduler: new StepScheduler(),
+      workerIo: [],
+      workerKick: false,
+      workerNextId: 1,
+      inflight: 0,
+      waitUntil: new Set(),
+      cutAsked: false,
+      restartEpoch,
+      dos: new Map(),
+      hexToNode: new Map(),
+      hexToClass: new Map(),
+      kv: new Map(),
+      d1: new Map(),
+      delayed: [],
+      pendingBatches: new Map(),
+      lastAcked: new Map(),
+      wsLinks: new Map(),
+      ungated: new Map(),
+      out: [],
+      events: [],
+      created: [],
+      unique: new SplitMix64(deriveSubseed(req.seed, 0n, TAG_UNIQUE)),
+      uniqueDraws: 0,
+      acts: 0,
+      qConn: 0,
+    };
+    this.trial = t;
+    installPlatformGlobals(() => t.clock.nowNs());
+    try {
+      t.worker = this.newWire(t, this.workerNode);
+      if (runtime instanceof EffectRuntimeAdapter) runtime.attach(this.workerNode);
+      // T73 & #13: Enter the worker node context BEFORE evaluating opts.env(ctx) so Date/Math.random/crypto
+      // inside env() read the trial's virtual clock and seed instead of real OS time/entropy.
+      if (this.opts.env !== undefined) {
+        if (runtime instanceof EffectRuntimeAdapter) {
+          t.extraEnv = await runtime.within(this.workerNode, async () => this.opts.env!(ctx));
+        } else {
+          const envRan = await t.runtime.run(this.workerNode, () => this.opts.env!(ctx), t.clock.nowNs());
+          t.extraEnv = envRan.done ? envRan.value : await envRan.result;
+        }
+      }
+      const mod = await this.isolate(t, "worker");
+      // Traffic the module's top level started (refused: workerd allows no I/O in global scope).
+      this.raiseFailures(t);
+      for (const b of cfg.durableObjects) {
+        if (typeof mod[b.className] !== "function") throw new SystemFailure("defect", `binding ${b.name}: ${cfg.main} exports no class ${b.className}`);
+      }
+      for (const b of cfg.kvNamespaces) t.kv.set(b.binding, new KvStore(b.binding, join(req.dataDir, "kv", `${encodeURIComponent(b.binding)}.sqlite`), this.opts.fsync === true));
+      for (const b of cfg.d1Databases) {
+        const path = join(req.dataDir, "d1", `${encodeURIComponent(b.binding)}.sqlite`);
+        t.d1.set(b.binding, new D1Store(b.binding, path, this.sqlEnv(t, `d1:${b.binding}`), this.opts.fsync === true));
+      }
+      t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
+      if (req.restart) {
+        this.restoreUniqueCounter(t);
+        this.loadDelayed(t);
+        this.rescan(t);
+      }
+    } catch (err) {
+      await this.close();
+      throw err;
+    }
+  }
+
+  /** A restarted host: every object with a file under `dataDir/do/` is a node again (its alarm pending). */
+  private rescan(t: Trial): void {
+    const root = join(t.req.dataDir, "do");
+    if (!existsSync(root)) return;
+    for (const b of this.wrangler.durableObjects) {
+      const dir = join(root, b.className);
+      if (!existsSync(dir)) continue;
+      for (const file of readdirSync(dir).sort()) {
+        if (!file.endsWith(".sqlite")) continue;
+        const objectName = decodeURIComponent(file.slice(0, -".sqlite".length));
+        const node = `do:${b.className}/${objectName}`;
+        if (t.dos.has(node)) continue;
+        const d = this.createDo(t, b.className, objectName, node, null);
+        // Its connections died with the host.
+        d.store.clearSockets();
+        d.sockets.clear();
+      }
+    }
+  }
+
+  async act(node: string, action: unknown, schedule: Schedule | undefined): Promise<ActOutcome> {
+    const t = this.live();
+    if (node !== this.workerNode) throw new SystemFailure("defect", `only the Worker takes actions; ${node} gets requests through the switch`);
+    t.workerScheduler.begin(schedule);
+    const a = action as WorkerAction;
+    if (typeof a === "object" && a !== null && "kind" in a) {
+      if (a.kind === "redeliver") {
+        const n = this.redeliver(t, a.queue);
+        await this.settleNode(t, node);
+        this.raiseFailures(t);
+        return { kind: "done", result: { redelivered: n } };
+      }
+      if (a.kind === "reset-isolate") {
+        this.resetIsolate(a.isolate);
+        return { kind: "done", result: { reset: a.isolate } };
+      }
+      if (a.kind === "scheduled") {
+        await this.isolate(t, "worker");
+        const handler = this.handlers(t);
+        if (typeof handler.scheduled !== "function") {
+          throw new SystemFailure("defect", `${this.wrangler.main} has no default export with scheduled()`);
+        }
+        const event = {
+          cron: a.cron ?? "* * * * *",
+          scheduledTime: a.scheduledTime ?? Number(t.clock.nowNs() / 1_000_000n),
+          noRetry() {},
+        };
+        this.begin(t);
+        let ran: Ran<unknown>;
+        try {
+          ran = await t.runtime.run(this.workerNode, () => handler.scheduled!(event, t.workerEnv, this.executionContext(t)), t.clock.nowNs());
+        } catch (err) {
+          this.end(t);
+          throw err;
+        }
+        let done = false;
+        const settled = (ran.done ? Promise.resolve(ran.value) : ran.result)
+          .then(() => ({ scheduled: event.cron, scheduledTime: event.scheduledTime }))
+          .finally(() => this.end(t));
+        settled.then(
+          () => (done = true),
+          () => {},
+        );
+        await this.settleNode(t, this.workerNode);
+        this.raiseFailures(t);
+        if (done) return { kind: "done", result: { scheduled: event.cron, scheduledTime: event.scheduledTime } };
+        t.acts += 1;
+        return { kind: "pending", id: `${node}/act-${t.acts}`, settled };
+      }
+    }
+    const r = a as WorkerRequestAction;
+    if (typeof r?.path !== "string") throw new SystemFailure("defect", "a Worker action is { method?, path, headers?, body? }, { kind: \"redeliver\", queue }, { kind: \"reset-isolate\", isolate } or { kind: \"scheduled\", cron? }");
+    const base = t.req.urls[this.workerNode] ?? `http://${this.workerNode}.tear.test`;
+    const body = r.body === undefined ? undefined : typeof r.body === "string" ? r.body : JSON.stringify(r.body);
+    const request = attachCf(new Request(new URL(r.path, base).href, { method: r.method ?? (body === undefined ? "GET" : "POST"), headers: r.headers, body }));
+    let finished: { value: unknown } | null = null;
+    await this.isolate(t, "worker");
+    this.begin(t);
+    let ran: Ran<Response>;
+    try {
+      ran = await t.runtime.run(this.workerNode, () => this.workerFetch(t, request), t.clock.nowNs());
+    } catch (err) {
+      this.end(t);
+      throw err;
+    }
+    const settled = (ran.done ? Promise.resolve(ran.value) : ran.result)
+      .then(async (res) => {
+        const text = await res.text();
+        let parsed: unknown = text;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          // Plain text stays text.
+        }
+        return { status: res.status, body: parsed };
+      })
+      .finally(() => this.end(t));
+    settled.then(
+      (value) => (finished = { value }),
+      () => {},
+    );
+    await this.settleNode(t, this.workerNode);
+    this.raiseFailures(t);
+    if (finished !== null) return { kind: "done", result: (finished as { value: unknown }).value };
+    t.acts += 1;
+    return { kind: "pending", id: `${node}/act-${t.acts}`, settled };
+  }
+
+  async deliver(node: string, item: WireMessage | "timers", schedule: Schedule | undefined): Promise<void> {
+    const t = this.live();
+    if (node === this.workerNode) {
+      t.workerScheduler.begin(schedule);
+      if (item === "timers") this.sendDelayed(t);
+      else if (t.wsLinks.has(item.conn) && item.kind !== "request" && item.kind !== "ws-open") this.forward(t, item);
+      else if (item.kind === "request" || item.kind === "ws-open") await this.workerRequest(t, item);
+      else if (item.kind === "enqueue") await this.consume(t, item);
+      else await t.runtime.run(node, () => t.worker.deliver(item), t.clock.nowNs());
+      await this.settleNode(t, node);
+    } else {
+      const d = this.doNode(t, node);
+      d.scheduler.begin(schedule);
+      if (item === "timers") {
+        if (this.alarmDue(t, d)) {
+          await this.wake(t, d);
+          // The constructor may have deleted or moved it.
+          if (this.alarmDue(t, d)) this.queueAlarm(d);
+        }
+      } else if (item.kind === "request" || item.kind === "ws-open") {
+        await this.wake(t, d);
+        const method = item.kind === "ws-open" ? "WS" : item.method;
+        d.inbox.push({ id: d.nextEvent++, kind: "request", msg: item, label: `gate do:${d.className}/*: ${method} ${pathPattern(item.url)}` });
+      } else if (d.sockets.has(item.conn)) {
+        // T74: Check WebSocket auto-response BEFORE waking a hibernated Durable Object!
+        if (item.kind === "ws-message" && "text" in item.body) {
+          const auto = this.getAutoResponse(d);
+          if (auto !== null && item.body.text === auto.request) {
+            const s = d.sockets.get(item.conn)!;
+            this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body: { text: auto.response } });
+            await this.settleNode(t, node);
+            this.raiseFailures(t);
+            return;
+          }
+        }
+        // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
+        // the gate before the frame can go through it, as workerd does.
+        await this.wake(t, d);
+        this.socketEvent(d, item);
+      } else {
+        // A response (or frame) on the object's own outbound connection: never gated.
+        await t.runtime.run(node, () => d.wire.deliver(item), t.clock.nowNs());
+      }
+      await this.settleNode(t, node);
+    }
+    this.raiseFailures(t);
+  }
+
+  async observe(node: string): Promise<unknown> {
+    const t = this.live();
+    if (node !== this.workerNode) this.doNode(t, node);
+    const cf: CloudflareObserver = {
+      storageFile: (n) => this.storageFile(n),
+      kv: (binding) => {
+        const store = t.kv.get(binding);
+        if (store === undefined) throw new SystemFailure("defect", `no KV namespace ${binding}`);
+        return store.entries(t.clock.nowNs());
+      },
+      d1: (binding, sql, ...params) => {
+        const store = t.d1.get(binding);
+        if (store === undefined) throw new SystemFailure("defect", `no D1 database ${binding}`);
+        return store.query(sql, ...params);
+      },
+      nowNs: () => t.clock.nowNs(),
+      nowMs: () => Number(t.clock.nowNs() / 1_000_000n),
+      asleep: (n) => t.dos.get(n)?.instance == null,
+    };
+    if (this.opts.observe !== undefined) return await this.opts.observe(node, cf);
+    if (node === this.workerNode) return {};
+    const file = cf.storageFile(node);
+    const alarm = file.alarm();
+    const kv: Record<string, unknown> = {};
+    for (const [k, v] of file.list()) {
+      const safeKey = k === "__proto__" || k.startsWith("\0") ? `\0${k}` : k;
+      kv[safeKey] = encodeStructured(v);
+    }
+    return { kv, alarmNs: alarm === null ? null : alarm.alarmNs.toString() };
+  }
+
+  quiet(node: string): boolean {
+    const t = this.trial;
+    if (t === null) return true;
+    if (node === this.workerNode) return !t.worker.busy && t.workerIo.length === 0;
+    const d = t.dos.get(node);
+    return d === undefined || this.doQuiet(d);
+  }
+
+  nextTimerNs(node: string): bigint | null {
+    const t = this.trial;
+    if (t === null) return null;
+    if (node === this.workerNode) {
+      let next: bigint | null = null;
+      const take = (at: bigint | null) => {
+        if (at !== null && (next === null || at < next)) next = at;
+      };
+      for (const x of t.delayed) take(x.dueNs);
+      for (const b of t.pendingBatches.values()) take(b.dueNs);
+      const now = t.clock.nowNs();
+      for (const kv of t.kv.values()) take(kv.nextExpirationNs(now));
+      return next;
+    }
+    const d = t.dos.get(node);
+    return d === undefined ? null : d.store.pendingAlarmNs();
+  }
+
+  evict(node: string): void {
+    const t = this.live();
+    if (node === this.workerNode) {
+      t.worker.close(true);
+      t.worker = this.newWire(t, node);
+      t.workerEnv = this.makeEnv(t, node, () => t.worker);
+      return;
+    }
+    this.reset(t, this.doNode(t, node), "evicted");
+  }
+
+  /**
+   * Resets an isolate (`"worker"` or a Durable Object class): its module globals start over with
+   * a fresh copy of the module, and every object of the class is evicted (storage kept).
+   */
+  resetIsolate(isolate: string): void {
+    const t = this.live();
+    if (isolate !== "worker" && !this.wrangler.durableObjects.some((b) => b.className === isolate)) {
+      throw new SystemFailure("defect", `no isolate ${isolate}: it's "worker" or a Durable Object class`);
+    }
+    t.isolates.delete(isolate);
+    t.isolateGen.set(isolate, (t.isolateGen.get(isolate) ?? 0) + 1);
+    if (isolate !== "worker") {
+      for (const d of t.dos.values()) {
+        if (d.className !== isolate || d.instance === null) continue;
+        this.reset(t, d, "evicted");
+        // Its timers and fibers go with the old copy of the module, as an eviction's do.
+        t.runtime.purge?.(d.name);
+      }
+    } else {
+      // The Worker's live work goes with its isolate: open connections are reset, fibers and
+      // timers purged, waitUntil work dropped. The next invocation loads a fresh copy of the module.
+      t.worker.close(true, "isolate reset");
+      t.worker = this.newWire(t, this.workerNode);
+      t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
+      t.workerIo = [];
+      t.waitUntil.clear();
+      t.inflight = 0;
+      t.cutAsked = false;
+      t.runtime.purge?.(this.workerNode);
+    }
+    t.events.push({ node: this.workerNode, name: "isolate.reset", tNs: t.clock.nowNs(), data: isolate });
+  }
+
+  /**
+   * Drops an object's memory and keeps its storage (eviction, `ctx.abort`): queued and open
+   * requests are reset with `reason` (their callers' error), output the gate held is dropped
+   * with its unconfirmed writes, a fired alarm whose handler didn't finish fires again, and the
+   * instance and its built context go; its Scope is dropped, not closed, so no finalizer runs. Its
+   * fibers and sleeps are purged by the runtime. Hibernated WebSockets stay (`ctx.abort` closes them).
+   */
+  private reset(t: Trial, d: DoNode, reason: string): void {
+    d.generation += 1;
+    if (d.writes.issued > d.writes.confirmed) d.lost.push([d.writes.confirmed + 1, d.writes.issued]);
+    d.writes.confirmed = d.writes.issued;
+    // Held output is dropped with the writes it waited for; connections it would have opened never existed.
+    d.wire.forget(d.held.filter((h) => h.m.kind === "request" || h.m.kind === "ws-open").map((h) => h.m.conn));
+    // A close the object sent that never left: the socket isn't closing after all.
+    for (const h of d.held) {
+      const s = h.m.kind === "ws-close" ? d.sockets.get(h.m.conn) : undefined;
+      if (s !== undefined) s.closing = undefined;
+    }
+    d.held = [];
+    // A close the peer began while webSocketClose ran still gets its answer: the handler is gone.
+    for (const s of [...d.sockets.values()]) if (s.answering !== undefined) this.answerClose(t, d, s, null);
+    for (const ev of d.inbox) {
+      if (ev.kind === "request") t.out.push({ conn: ev.msg.conn, from: d.name, to: ev.msg.from, kind: "reset", reason });
+    }
+    // Queued frames go with the memory (as a handler suspended mid-frame would); a queued close
+    // still closes its socket, and a peer's clean close gets its answer (on ctx.abort, workerd's
+    // disconnect).
+    for (const ev of d.inbox) {
+      if (ev.kind === "ws-close") {
+        const s = d.sockets.get(ev.conn);
+        if (s !== undefined && s.closing !== true && ev.wasClean) {
+          const [code, why] = reason === "evicted" ? [ev.code, ev.reason] : [1006, "Connection ended"];
+          t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code, reason: why });
+        }
+        d.sockets.delete(ev.conn);
+        d.store.removeSocket(ev.conn);
+      }
+    }
+    d.inbox = [];
+    d.ops = [];
+    d.io = [];
+    d.tx = { owner: null, waiters: [] };
+    d.wire.close(true, reason);
+    d.wire = this.newWire(t, d.name);
+    if (d.store.db.inTransaction) d.store.db.run("rollback");
+    d.gate.storage = 0;
+    d.gate.blocks = 0;
+    d.gate.transactions = 0;
+    d.store.retryAlarm();
+    d.instance = null;
+    d.wrappers = new Map();
+    if (reason !== "evicted") {
+      // ctx.abort: the object's WebSockets are disconnected, as workerd does.
+      for (const s of d.sockets.values()) {
+        d.wire.markClosed(s.conn);
+        t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
+      }
+      d.inbox = [];
+      d.sockets.clear();
+      d.store.clearSockets();
+    }
+    t.events.push({ node: d.name, name: reason === "evicted" ? "evicted" : "aborted", tNs: t.clock.nowNs(), ...(reason === "evicted" ? {} : { data: reason }) });
+  }
+
+  async close(): Promise<void> {
+    const t = this.trial;
+    this.trial = null;
+    if (t === null) return;
+    t.worker?.close(false);
+    for (const d of t.dos.values()) {
+      d.generation += 1;
+      d.wire.close(false);
+      d.store.close();
+    }
+    for (const k of t.kv.values()) k.close();
+    for (const db of t.d1.values()) db.close();
+    t.shm?.close();
+    uninstallPlatformGlobals();
+    (t.runtime as { uninstall?: () => void }).uninstall?.();
+  }
+
+  drainOut(): Message[] {
+    const t = this.trial;
+    if (t === null) return [];
+    const out = t.out;
+    t.out = [];
+    return out;
+  }
+
+  drainEvents(): SystemEvent[] {
+    const t = this.trial;
+    if (t === null) return [];
+    const out = t.events;
+    t.events = [];
+    return out;
+  }
+
+  drainNodes(): NodeInfo[] {
+    const t = this.trial;
+    if (t === null) return [];
+    const out = t.created;
+    t.created = [];
+    return out;
+  }
+
+  drainDecisions(node: string): ScheduleLog {
+    const t = this.trial;
+    if (t === null) return emptyLog();
+    const scheduler = node === this.workerNode ? t.workerScheduler : t.dos.get(node)?.scheduler;
+    if (scheduler === undefined) return emptyLog();
+    const log = scheduler.log();
+    scheduler.begin(undefined);
+    return log;
+  }
+
+  /** An object's SQLite file, read-only (never wakes it). */
+  storageFile(node: string): StorageFile {
+    const t = this.live();
+    const d = t.dos.get(node);
+    if (d !== undefined) return new StorageFile(d.store.path);
+    const m = /^do:([^/]+)\/(.+)$/.exec(node);
+    if (m === null) throw new SystemFailure("unknown-node", `${node} isn't a Durable Object node`);
+    return new StorageFile(storagePath(t.req.dataDir, m[1]!, m[2]!));
+  }
+
+  /** Introspection for tests: an object's instance, gate, queue and sockets. */
+  inspect(node: string): {
+    instantiated: boolean;
+    starts: number;
+    gate: InputGate;
+    queued: string[];
+    connections: { inbound: string[]; outbound: string[] };
+    sockets: string[];
+  } | null {
+    const d = this.trial?.dos.get(node);
+    if (d === undefined) return null;
+    return {
+      instantiated: d.instance !== null,
+      starts: d.starts,
+      gate: { ...d.gate },
+      queued: d.inbox.map((e) => e.label),
+      connections: d.wire.openConnections(),
+      sockets: [...d.sockets.keys()],
+    };
+  }
+
+  // -------------------------------------------------------------------------------------------
+
+  private live(): Trial {
+    if (this.trial === null) throw new SystemFailure("not-open", "the cloudflare() platform has no open trial");
+    return this.trial;
+  }
+
+  private doNode(t: Trial, node: string): DoNode {
+    const d = t.dos.get(node);
+    if (d === undefined) throw new SystemFailure("unknown-node", `no node '${node}' on this host`);
+    return d;
+  }
+
+  /**
+   * The isolate's copy of the Worker's module (imported once per isolate per trial), loaded as
+   * `node`'s own code (the Worker, or the object being instantiated): under a runtime other than
+   * `effect()` the node is entered first, so its top level reads the node's clock and seed, and
+   * traffic it starts goes to the node's wire (failing the request), never to the OS.
+   */
+  private async isolate(t: Trial, key: string, node = this.workerNode): Promise<Record<string, unknown>> {
+    const have = t.isolates.get(key);
+    if (have !== undefined) return have;
+    const spec = `${this.wrangler.main}?tear-isolate=${t.no}.${encodeURIComponent(key)}.${t.isolateGen.get(key) ?? 0}`;
+    let mod: Record<string, unknown>;
+    if (t.runtime instanceof EffectRuntimeAdapter) {
+      t.runtime.attach(node);
+      mod = await t.runtime.within(node, () => import(spec) as Promise<Record<string, unknown>>);
+    } else {
+      (t.runtime as Partial<WireRouting>).enterNode?.(node);
+      mod = (await import(spec)) as Record<string, unknown>;
+    }
+    t.isolates.set(key, mod);
+    return mod;
+  }
+
+  private sqlEnv(t: Trial, key: string): SqlEnv {
+    const shm = t.shm;
+    if (shm === null) return {};
+    const slotKey = `${key}@${t.restartEpoch}`;
+    const seed = deriveSubseed(t.req.seed, fnv(slotKey), TAG_SQL);
+    return { withSlot: (fn) => shm.withNode(slotKey, seed, t.clock.nowNs(), fn) };
+  }
+
+  private newWire(t: Trial, node: string): Wire {
+    const d = () => t.dos.get(node);
+    const wire = new Wire({
+      node,
+      urls: t.req.urls,
+      send: (m) => {
+        const obj = d();
+        if (obj === undefined) t.out.push(m);
+        else this.doSend(t, obj, m);
+      },
+      upgrade: (conn, to, res) => (node === this.workerNode ? this.proxyUpgrade(t, conn, to, res) : this.acceptUpgrade(t, d()!, conn, to, res)),
+      accepted: (conn, _to, protocol) => {
+        const end = new TearWebSocket("proxy");
+        end.protocol = protocol;
+        end.bind(conn, {
+          send: (body) => (node === this.workerNode ? t.worker : d()!.wire).sendFrame(conn, body),
+          close: (code, reason) => (node === this.workerNode ? t.worker : d()!.wire).closeSocket(conn, code, reason),
+        });
+        return end;
+      },
+    });
+    if (t.runtime instanceof EffectRuntimeAdapter) t.runtime.bindFetch(node, wire.fetch);
+    else t.wires.set(node, wire);
+    return wire;
+  }
+
+  /** An object's outgoing message, through its output gate. */
+  private doSend(t: Trial, d: DoNode, m: Message): void {
+    const pending = d.writes.issued > d.writes.confirmed ? d.writes.issued : 0;
+    if (pending > 0 && this.opts.outputGate !== false) {
+      d.held.push({ m, w: pending });
+      return;
+    }
+    if (pending > 0) t.ungated.set(m, { node: d.name, w: pending });
+    t.out.push(m);
+  }
+
+  /** Releases held messages whose writes are confirmed, in order. */
+  private releaseHeld(t: Trial, d: DoNode): void {
+    while (d.held.length > 0 && d.held[0]!.w <= d.writes.confirmed) t.out.push(d.held.shift()!.m);
+  }
+
+  /** The env a Worker or object sees: namespaces, KV, D1, queues, vars, extras. */
+  private makeEnv(t: Trial, node: string, wire: () => Wire): Record<string, unknown> {
+    const cfg = this.wrangler;
+    const env: Record<string, unknown> = { ...cfg.vars, ...t.extraEnv };
+    for (const b of cfg.durableObjects) env[b.name] = this.namespace(t, b.className, wire);
+    const ctx = this.bindingContext(t, node);
+    for (const [binding, store] of t.kv) env[binding] = store.namespace(ctx);
+    for (const [binding, store] of t.d1) env[binding] = store.database(ctx);
+    for (const p of cfg.queueProducers) {
+      env[p.binding] = producer(p.queue, {
+        ...ctx,
+        newId: () => hex(this.nextUnique(t)) + hex(this.nextUnique(t)),
+        enqueue: (queue, envelopes, delaySeconds) => this.enqueue(t, node, queue, envelopes, delaySeconds),
+      });
+    }
+    for (const s of cfg.services) {
+      env[s.binding] = {
+        fetch: (input: string | URL | Request, init?: RequestInit) => wire().request(s.service, input, init),
+      };
+    }
+    return env;
+  }
+
+  /** What KV, D1 and Queues need from the platform for `node`. */
+  private bindingContext(t: Trial, node: string): BindingContext {
+    const self = this;
+    return {
+      node,
+      nowNs: () => t.clock.nowNs(),
+      io<T>(label: string, fn: () => T | Promise<T>): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+          const run = () => {
+            try {
+              Promise.resolve(fn()).then(resolve, reject);
+            } catch (err) {
+              reject(err);
+            }
+          };
+          const d = t.dos.get(node);
+          if (d === undefined) {
+            t.workerIo.push({ id: t.workerNextId++, label, run });
+            self.kickWorker(t);
+          } else {
+            const gen = d.generation;
+            d.io.push({ id: d.nextEvent++, label: `io do:${d.className}/*: ${label}`, run: () => (gen === d.generation ? run() : undefined) });
+            d.kick();
+          }
+        });
+      },
+      choose(labels: readonly string[]): number {
+        const d = t.dos.get(node);
+        const scheduler = d?.scheduler ?? t.workerScheduler;
+        const ids = labels.map(() => String(d !== undefined ? d.nextEvent++ : t.workerNextId++));
+        const chosen = scheduler.pick(labels.map((label, i) => ({ id: ids[i]!, label })));
+        return ids.indexOf(chosen.id);
+      },
+    };
+  }
+
+  /** The Worker's binding I/O completes on the next microtask, in order. */
+  private kickWorker(t: Trial): void {
+    if (t.workerKick) return;
+    t.workerKick = true;
+    raw.queueMicrotask(() => {
+      t.workerKick = false;
+      while (t.workerIo.length > 0) t.workerIo.shift()!.run();
+    });
+  }
+
+  private uniquePath(t: Trial): string {
+    return join(t.req.dataDir, "do", "_unique_draws");
+  }
+
+  private nextUnique(t: Trial): bigint {
+    const val = t.unique.nextU64();
+    t.uniqueDraws += 1;
+    try {
+      const p = this.uniquePath(t);
+      mkdirSync(join(t.req.dataDir, "do"), { recursive: true });
+      writeFileSync(p, String(t.uniqueDraws), "utf8");
+    } catch {
+      // ignore if dataDir is read-only
+    }
+    return val;
+  }
+
+  private restoreUniqueCounter(t: Trial): void {
+    const p = this.uniquePath(t);
+    if (!existsSync(p)) return;
+    const n = Number.parseInt(readFileSync(p, "utf8").trim(), 10);
+    if (!Number.isFinite(n) || n <= 0) return;
+    for (let i = 0; i < n; i++) t.unique.nextU64();
+    t.uniqueDraws = n;
+  }
+
+  private namespace(t: Trial, className: string, wire: () => Wire, scopedJurisdiction?: string): DurableObjectNamespace {
+    const idFromName = (name: string) => {
+      const id = new DoId(className, idHexFromName(className, name), name, scopedJurisdiction);
+      const node = `do:${className}/${name}`;
+      t.hexToNode.set(`${className}:${id.hexId}`, node);
+      t.hexToClass.set(id.hexId, className);
+      return id;
+    };
+    const idFromString = (s: string) => {
+      if (typeof s !== "string" || !/^[0-9a-fA-F]{64}$/.test(s)) {
+        throw new Error(`Invalid Durable Object ID: "${String(s)}" (must be 64 hex characters)`);
+      }
+      const canonical = s.toLowerCase();
+      const ownerClass = t.hexToClass.get(canonical);
+      if (ownerClass !== undefined && ownerClass !== className) {
+        throw new Error(`Durable Object ID ${canonical} belongs to a different class (${ownerClass})`);
+      }
+      return new DoId(className, canonical, undefined, scopedJurisdiction);
+    };
+    const get = (id: DurableObjectId): DurableObjectStub => {
+      if (!(id instanceof DoId) || id.className !== className) {
+        throw new TypeError(`DurableObjectNamespace(${className}).get() requires an ID created for class ${className}`);
+      }
+      if (scopedJurisdiction !== undefined && id.jurisdiction !== scopedJurisdiction) {
+        throw new TypeError(`DurableObjectNamespace(${className}) jurisdiction "${scopedJurisdiction}" does not match ID jurisdiction "${id.jurisdiction ?? "none"}"`);
+      }
+      const mapped = t.hexToNode.get(`${className}:${id.toString()}`);
+      const objectName = mapped !== undefined ? mapped.slice(`do:${className}/`.length) : (id.name ?? id.toString());
+      const node = mapped ?? `do:${className}/${objectName}`;
+      if (!t.dos.has(node)) this.createDo(t, className, objectName, node, id);
+      const base: DurableObjectStub = {
+        id,
+        ...(id.name === undefined ? {} : { name: id.name }),
+        fetch: (input, init) => wire().request(node, input, init),
+      };
+      // T71: Workers RPC — calling any custom method on the stub dispatches an RPC request through the switch & DO gate.
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (typeof prop !== "string" || prop in target || prop === "name" || prop === "then" || prop === "catch" || prop === "finally" || prop === "toJSON") {
+            return Reflect.get(target, prop, receiver);
+          }
+          return async (...args: unknown[]) => {
+            const res = await wire().request(node, `http://do.internal/__tear_rpc/${encodeURIComponent(prop)}`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: serializeStructured(args),
+            });
+            const text = await res.text();
+            if (!res.ok) throw new Error(text || `RPC ${prop} failed with status ${res.status}`);
+            return deserializeStructured(text);
+          };
+        },
+      });
+    };
+    return {
+      idFromName,
+      idFromString,
+      newUniqueId: (options) => {
+        const hexId = [0, 1, 2, 3].map(() => hex(this.nextUnique(t))).join("");
+        t.hexToClass.set(hexId, className);
+        return new DoId(className, hexId, undefined, options?.jurisdiction ?? scopedJurisdiction);
+      },
+      jurisdiction: (j) => this.namespace(t, className, wire, j),
+      get,
+      getByName: (name) => get(idFromName(name)),
+    };
+  }
+
+  private createDo(t: Trial, className: string, objectName: string, node: string, id: DurableObjectId | null): DoNode {
+    const store = new DoStore(storagePath(t.req.dataDir, className, objectName), this.sqlEnv(t, node), this.opts.fsync === true);
+    const known =
+      id ??
+      new DoId(
+        className,
+        store.meta("id") ?? idHexFromName(className, objectName),
+        store.meta("name") ?? undefined,
+        store.meta("jurisdiction") ?? undefined,
+      );
+    if (store.meta("id") === null) {
+      store.setMeta("id", known.toString());
+      if (known.name !== undefined) store.setMeta("name", known.name);
+      if (known.jurisdiction !== undefined) store.setMeta("jurisdiction", known.jurisdiction);
+    }
+    t.hexToNode.set(`${className}:${known.toString()}`, node);
+    t.hexToClass.set(known.toString(), className);
+    const d: DoNode = {
+      name: node,
+      className,
+      objectName,
+      id: known,
+      store,
+      gate: { storage: 0, blocks: 0, transactions: 0 },
+      ops: [],
+      io: [],
+      tx: { owner: null, waiters: [] },
+      writes: { issued: 0, confirmed: 0 },
+      lost: [],
+      held: [],
+      kick: () => {},
+      unqueueAlarm: () => {},
+      hasAlarm: () => true,
+      kickScheduled: false,
+      generation: 0,
+      purge: false,
+      wire: null as unknown as Wire,
+      instance: null,
+      inbox: [],
+      nextEvent: 1,
+      scheduler: new StepScheduler(),
+      sockets: new Map(store.sockets().map((r) => [r.conn, { conn: r.conn, peer: r.peer, tags: r.tags, url: r.url, protocol: r.protocol }])),
+      wrappers: new Map(),
+      pendingWsUrls: new Map(),
+      pendingCalls: new Set(),
+      starts: 0,
+    };
+    d.kick = () => this.kick(t, d);
+    d.unqueueAlarm = () => {
+      d.inbox = d.inbox.filter((e) => e.kind !== "alarm");
+    };
+    d.hasAlarm = () => {
+      const wiring = this.opts.durableObjects?.[className];
+      if (wiring !== undefined) return wiring.alarm !== undefined;
+      const Cls = t.isolates.get(className)?.[className] as { prototype?: { alarm?: unknown } } | undefined;
+      return typeof Cls?.prototype?.alarm === "function";
+    };
+    t.dos.set(node, d);
+    d.wire = this.newWire(t, node);
+    t.created.push({ name: node });
+    return d;
+  }
+
+  /**
+   * Storage-operation coalescing: while nothing waits at the object's gate, the operations and
+   * binding I/O already issued complete on the next microtask, together, instead of one settle
+   * round each (nothing could get in between them anyway). Held output is released as writes
+   * are confirmed.
+   */
+  private kick(t: Trial, d: DoNode): void {
+    this.releaseHeld(t, d);
+    if (this.opts.coalesce === false || d.kickScheduled || d.inbox.length > 0) return;
+    d.kickScheduled = true;
+    raw.queueMicrotask(() => {
+      d.kickScheduled = false;
+      while (d.inbox.length === 0 && (d.ops.length > 0 || d.io.length > 0)) {
+        if (d.ops.length > 0) this.runOp(t, d);
+        else d.io.shift()!.run();
+      }
+    });
+  }
+
+  private runOp(t: Trial, d: DoNode): void {
+    d.ops.shift()!();
+    this.releaseHeld(t, d);
+  }
+
+  private alarmDue(t: Trial, d: DoNode): boolean {
+    const at = d.store.pendingAlarmNs();
+    return at !== null && at <= t.clock.nowNs();
+  }
+
+  /** The alarm fired: it's no longer pending (`getAlarm()` is null) and waits at the gate, once. */
+  private queueAlarm(d: DoNode): void {
+    if (d.inbox.some((e) => e.kind === "alarm")) return;
+    d.store.markRunning();
+    d.inbox.push({ id: d.nextEvent++, kind: "alarm", label: `alarm do:${d.className}/*` });
+  }
+
+  private doQuiet(d: DoNode): boolean {
+    return !d.wire.busy && d.ops.length === 0 && d.io.length === 0 && d.pendingCalls.size === 0 && (d.inbox.length === 0 || !gateOpen(d.gate));
+  }
+
+  /** Instantiates the object if it has no instance (first event, or after eviction). */
+  private async wake(t: Trial, d: DoNode): Promise<void> {
+    if (d.instance !== null) return;
+    const env = this.makeEnv(t, d.name, () => d.wire);
+    const state = makeState(d, d.id, {
+      waitUntil: (p) => void p.catch(() => {}),
+      abort: (reason) => {
+        // Inside the object's own run: reset now (callers see the reason), purge its fibers after the run.
+        this.reset(t, d, reason);
+        d.purge = true;
+      },
+      acceptWebSocket: (ws, tags) => {
+        if (!(ws instanceof TearWebSocket) || ws.role !== "pair") throw new TypeError("acceptWebSocket() takes the server end of a WebSocketPair");
+        if (ws.hibernatable !== null || ws.bound) throw new TypeError("this WebSocket was already accepted");
+        if (tags.length > 10) throw new Error("A WebSocket can have at most 10 tags.");
+        ws.hibernatable = { tags: [...tags], owner: d };
+      },
+      getWebSockets: (tag) =>
+        [...d.sockets.values()].filter((s) => s.closing !== true && (tag === undefined || s.tags.includes(tag))).map((s) => this.socketFor(t, d, s)),
+      getTags: (ws) => {
+        if (!(ws instanceof TearWebSocket)) throw new TypeError("getTags() takes a WebSocket");
+        if (ws.hibernatable !== null) return [...ws.hibernatable.tags];
+        const s = ws.conn === null ? undefined : d.sockets.get(ws.conn);
+        if (s === undefined) throw new TypeError("getTags() takes a WebSocket this object accepted");
+        return [...s.tags];
+      },
+      setWebSocketAutoResponse: (pair) => {
+        if (pair === undefined || pair === null) d.store.deleteMeta("ws_auto_response");
+        else d.store.setMeta("ws_auto_response", JSON.stringify({ request: pair.request, response: pair.response }));
+      },
+      getWebSocketAutoResponse: () => this.getAutoResponse(d),
+    });
+    const wiring = this.opts.durableObjects?.[d.className];
+    d.starts += 1;
+    t.events.push({ node: d.name, name: "instantiated", tNs: t.clock.nowNs() });
+    if (wiring !== undefined) {
+      const rt = t.runtime as EffectRuntimeAdapter;
+      rt.attach(d.name);
+      const layers: CloudflareEffectLayers = {
+        runtime: rt.runtimeLayer(d.name),
+        httpClient: tearHttpClientLayer(d.wire.fetch),
+        node: d.name,
+        dataDir: t.req.dataDir,
+        sharedDir: t.req.sharedDir ?? t.req.dataDir,
+        recordDir: t.req.recordDir,
+        urls: t.req.urls,
+      };
+      const scope = Scope.makeUnsafe();
+      const build = Layer.buildWithScope(wiring.layer(layers, state, env), scope);
+      const ran = await rt.runEffect(d.name, build, t.clock.nowNs());
+      // Building may read storage: its operations complete as the object settles.
+      const context = ran.done ? ran.value : await this.until(t, d, ran.result);
+      d.instance = { kind: "effect", wiring, context: context as Context.Context<unknown>, scope };
+      return;
+    }
+    const mod = await this.isolate(t, d.className, d.name);
+    const Cls = mod[d.className] as new (state: DurableObjectState, env: unknown) => object;
+    let object: object | null = null;
+    await t.runtime.run(d.name, () => void (object = new Cls(state, env)), t.clock.nowNs());
+    d.instance = { kind: "plain", object: object! as PlainObject };
+  }
+
+  private getAutoResponse(d: DoNode): WebSocketRequestResponsePair | null {
+    const rawPair = d.store.meta("ws_auto_response");
+    if (rawPair === null) return null;
+    const parsed = JSON.parse(rawPair) as { request: string; response: string };
+    return new WebSocketRequestResponsePair(parsed.request, parsed.response);
+  }
+
+  /** The socket object the object's current instance holds for `s` (made once per instance). */
+  private socketFor(t: Trial, d: DoNode, s: SocketState): TearWebSocket {
+    const have = d.wrappers.get(s.conn);
+    if (have !== undefined) return have;
+    const ws = new TearWebSocket("hibernated");
+    ws.hibernatable = { tags: [...s.tags], owner: d };
+    ws.url = s.url;
+    ws.protocol = s.protocol;
+    this.bindSocket(t, d, ws, s);
+    d.wrappers.set(s.conn, ws);
+    return ws;
+  }
+
+  private bindSocket(t: Trial, d: DoNode, ws: TearWebSocket, s: SocketState): void {
+    ws.bind(s.conn, {
+      send: (body) => {
+        if (d.sockets.has(s.conn)) this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body });
+      },
+      close: (code, reason) => {
+        // The close handshake: the socket stays until the peer's close comes back (webSocketClose).
+        const live = d.sockets.get(s.conn);
+        if (live === undefined || live.closing === true) return;
+        live.closing = true;
+        this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code, reason });
+      },
+      attachment: {
+        get: () => {
+          const row = d.store.sockets().find((r) => r.conn === s.conn);
+          return row?.attachment == null ? null : (JSON.parse(row.attachment) as unknown);
+        },
+        set: (value) => d.store.setAttachment(s.conn, JSON.stringify(value)),
+      },
+    });
+  }
+
+  /** An object answered a `ws-open` with `101` and a WebSocket it accepted: the socket is its now. */
+  private acceptUpgrade(t: Trial, d: DoNode, conn: string, to: string, res: Response): boolean {
+    const server = webSocketOf(res)?.partner;
+    if (server === undefined || server === null || server.hibernatable === null) return false;
+    const url = d.pendingWsUrls.get(conn) ?? null;
+    const protocol = res.headers.get("sec-websocket-protocol");
+    d.pendingWsUrls.delete(conn);
+    const s: SocketState = { conn, peer: to, tags: server.hibernatable.tags, url, protocol };
+    server.url = url;
+    server.protocol = protocol;
+    d.sockets.set(conn, s);
+    d.store.addSocket(conn, to, s.tags, url, protocol);
+    const pending = server.deserializeAttachment();
+    this.doSend(t, d, { conn, from: d.name, to, kind: "ws-accept", protocol });
+    this.bindSocket(t, d, server, s);
+    if (pending !== null) server.serializeAttachment(pending);
+    d.wrappers.set(conn, server);
+    return true;
+  }
+
+  /** The Worker answered its caller's `ws-open` with a stub's `101`: it proxies the socket's frames. */
+  private proxyUpgrade(t: Trial, conn: string, to: string, res: Response): boolean {
+    const end = webSocketOf(res);
+    if (end === null || end.role !== "proxy" || end.conn === null) return false;
+    const inner = t.worker.release(end.conn);
+    if (inner === null) return false;
+    t.wsLinks.set(conn, { conn: end.conn, peer: inner.to });
+    t.wsLinks.set(end.conn, { conn, peer: to });
+    t.out.push({ conn, from: this.workerNode, to, kind: "ws-accept", protocol: res.headers.get("sec-websocket-protocol") });
+    return true;
+  }
+
+  /** A frame on a socket the Worker proxies: on to the other side. */
+  private forward(t: Trial, item: WireMessage): void {
+    const link = t.wsLinks.get(item.conn)!;
+    const base = { conn: link.conn, from: this.workerNode, to: link.peer };
+    if (item.kind === "ws-message") t.out.push({ ...base, kind: "ws-message", body: item.body });
+    else if (item.kind === "ws-close" || item.kind === "reset") {
+      // A close goes on and the other side answers it: the link ends once both sides closed.
+      link.closed = true;
+      if (item.kind === "reset" || t.wsLinks.get(link.conn)?.closed === true) {
+        t.worker.markClosed(link.conn);
+        t.worker.markClosed(item.conn);
+        t.wsLinks.delete(item.conn);
+        t.wsLinks.delete(link.conn);
+      }
+      t.out.push(item.kind === "ws-close" ? { ...base, kind: "ws-close", code: item.code, reason: item.reason } : { ...base, kind: "ws-close", code: 1006, reason: item.reason });
+    }
+  }
+
+  /** A frame or close on one of the object's hibernated sockets: an event at its gate. */
+  private socketEvent(d: DoNode, item: WireMessage): void {
+    // The peer already closed it and webSocketClose is running: nothing more comes from the peer.
+    if (d.sockets.get(item.conn)?.answering !== undefined) return;
+    const label = (what: string) => `ws do:${d.className}/*: ${what}`;
+    if (item.kind === "ws-message") d.inbox.push({ id: d.nextEvent++, kind: "ws-message", conn: item.conn, data: frameData(item.body), label: label("message") });
+    else if (item.kind === "ws-close") d.inbox.push({ id: d.nextEvent++, kind: "ws-close", conn: item.conn, code: item.code, reason: item.reason, wasClean: true, label: label("close") });
+    else if (item.kind === "reset") d.inbox.push({ id: d.nextEvent++, kind: "ws-close", conn: item.conn, code: 1006, reason: "", wasClean: false, label: label("close") });
+  }
+
+  /** Runs the node until it's quiet, delivering queued events through the gate as it opens. */
+  private async settleNode(t: Trial, node: string): Promise<void> {
+    const d = node === this.workerNode ? null : this.doNode(t, node);
+    const max = this.opts.maxRounds ?? 1000;
+    for (let round = 0; ; round++) {
+      await t.runtime.run(node, () => undefined, t.clock.nowNs());
+      if (d !== null && d.purge) {
+        d.purge = false;
+        t.runtime.purge?.(d.name);
+      }
+      const wire = d === null ? t.worker : d.wire;
+      await wire.settleLocal();
+      if (d !== null && d.pendingCalls.size > 0) {
+        await Promise.allSettled([...d.pendingCalls]);
+        continue;
+      }
+      if (d !== null) {
+        // The gate, not this order, keeps queued events out while a storage operation is in flight.
+        if (gateOpen(d.gate) && d.inbox.length > 0) {
+          const next = this.nextItem(d);
+          if ("run" in next) next.run();
+          else await this.dispatch(t, d, next);
+          continue;
+        }
+        if (d.ops.length > 0) {
+          this.runOp(t, d);
+          continue;
+        }
+        if (d.io.length > 0) {
+          d.io.shift()!.run();
+          continue;
+        }
+      } else if (t.workerIo.length > 0) {
+        t.workerIo.shift()!.run();
+        continue;
+      }
+      if (!wire.busy && t.runtime.quiet(node).idle && (d === null || this.doQuiet(d))) {
+        if (d === null && this.maybeCut(t)) continue;
+        return;
+      }
+      if (round >= max) throw new SystemFailure("no-quiet", `${node} didn't go quiet within ${max} rounds`);
+    }
+  }
+
+  /** Settles the object (completing its storage operations) until `p` settles. */
+  private async until<A>(t: Trial, d: DoNode, p: Promise<A>): Promise<A> {
+    let out: { ok: true; value: A } | { ok: false; err: unknown } | null = null;
+    p.then(
+      (value) => (out = { ok: true, value }),
+      (err: unknown) => (out = { ok: false, err }),
+    );
+    const max = this.opts.maxRounds ?? 1000;
+    for (let round = 0; ; round++) {
+      if (d.ops.length > 0) this.runOp(t, d);
+      else if (d.io.length > 0) d.io.shift()!.run();
+      await t.runtime.run(d.name, () => undefined, t.clock.nowNs());
+      await d.wire.settleLocal();
+      if (out !== null) break;
+      const stuck = d.ops.length === 0 && d.io.length === 0 && !d.wire.busy && t.runtime.quiet(d.name).idle;
+      if (stuck || round >= max) {
+        throw new SystemFailure("no-quiet", `${d.name}'s constructor didn't finish at quiet: it waits on a timer or a peer`);
+      }
+    }
+    const r = out as unknown as { ok: true; value: A } | { ok: false; err: unknown };
+    if (!r.ok) throw r.err;
+    return r.value;
+  }
+
+  /**
+   * What goes next through the open gate: a queued event, or binding I/O completing. The platform
+   * stream decides when two or more could (oldest first by default).
+   */
+  private nextItem(d: DoNode): GateEvent | IoItem {
+    const items: (GateEvent | IoItem)[] = [...d.inbox, ...d.io].sort((a, b) => a.id - b.id);
+    const chosen = this.pickOf(d, items);
+    if ("run" in chosen) d.io.splice(d.io.indexOf(chosen), 1);
+    else d.inbox.splice(d.inbox.indexOf(chosen), 1);
+    return chosen;
+  }
+
+  private pickOf(d: DoNode, items: (GateEvent | IoItem)[]): GateEvent | IoItem {
+    const chosen = d.scheduler.pick(items.map((e) => ({ id: String(e.id), label: e.label })));
+    return items.find((e) => String(e.id) === chosen.id)!;
+  }
+
+  private async dispatch(t: Trial, d: DoNode, ev: GateEvent): Promise<void> {
+    if (ev.kind === "ws-message" || ev.kind === "ws-close") {
+      const s = d.sockets.get(ev.conn);
+      if (s === undefined) return;
+      await this.wake(t, d);
+      const ws = this.socketFor(t, d, s);
+      let after: (() => void) | undefined;
+      if (ev.kind === "ws-close") {
+        if (s.closing !== true && ev.wasClean) {
+          // The peer closed first: the socket stays the object's while webSocketClose runs (its
+          // ws.close answers), and the object answers for it if it doesn't, so the handshake ends.
+          s.answering = { code: ev.code, reason: ev.reason };
+          after = () => this.answerClose(t, d, s, ws);
+        } else {
+          d.sockets.delete(ev.conn);
+          d.store.removeSocket(ev.conn);
+          ws.readyState = 3;
+        }
+      }
+      await this.call(
+        t,
+        d,
+        ev.kind === "ws-message" ? "webSocketMessage" : "webSocketClose",
+        (inst) =>
+          ev.kind === "ws-message"
+            ? inst.kind === "effect"
+              ? inst.wiring.webSocketMessage?.(ws, ev.data)
+              : inst.object.webSocketMessage?.(ws, ev.data)
+            : inst.kind === "effect"
+              ? inst.wiring.webSocketClose?.(ws, ev.code, ev.reason, ev.wasClean)
+              : inst.object.webSocketClose?.(ws, ev.code, ev.reason, ev.wasClean),
+        after,
+        ev.kind === "ws-message" ? ws : undefined,
+      );
+      return;
+    }
+    await this.wake(t, d);
+    const inst = d.instance!;
+    const gen = d.generation;
+    const now = t.clock.nowNs();
+    if (ev.kind === "request") {
+      const conn = ev.msg.conn;
+      const signal = d.wire.accept(conn, ev.msg.from);
+      if (ev.msg.kind === "ws-open") d.pendingWsUrls.set(conn, ev.msg.url);
+      const request = toRequest(ev.msg, signal, false);
+      // T71: Workers RPC dispatch when called via stub.<method>(...args).
+      const rpcMatch = ev.msg.kind === "request" ? /^http:\/\/do\.internal\/__tear_rpc\/(.+)$/.exec(ev.msg.url) : null;
+      const ran = await this.invoke<Response>(() => {
+        if (rpcMatch !== null) {
+          const method = decodeURIComponent(rpcMatch[1]!);
+          if (inst.kind === "effect") {
+            return Promise.resolve({ done: false, result: Promise.reject(new TypeError(`Workers RPC is not supported on Effect-wired Durable Object '${d.className}'`)) });
+          }
+          if (RESERVED_RPC_METHODS.has(method)) {
+            return Promise.resolve({ done: false, result: Promise.reject(new TypeError(`Cannot invoke reserved lifecycle method '${method}' via RPC on ${d.className}`)) });
+          }
+          return t.runtime.run(
+            d.name,
+            async () => {
+              const fn = inst.object[method];
+              if (typeof fn !== "function") throw new TypeError(`${d.className} has no RPC method '${method}'`);
+              const rawArgs = await request.text();
+              const args = deserializeStructured(rawArgs) as unknown[];
+              const value = await (fn as (...a: unknown[]) => unknown).apply(inst.object, args);
+              return new Response(serializeStructured(value), { status: 200, headers: { "content-type": "application/json" } });
+            },
+            now,
+          );
+        }
+        return inst.kind === "effect"
+          ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, inst.wiring.fetch(request).pipe(Effect.provideContext(inst.context)), now)
+          : t.runtime.run(d.name, () => {
+              if (typeof inst.object.fetch !== "function") throw new Error(`${d.className} has no fetch handler`);
+              return inst.object.fetch(request) as Response | Promise<Response>;
+            }, now);
+      });
+      follow(
+        ran,
+        (res) => gen === d.generation && d.wire.respond(conn, res),
+        (err) => gen === d.generation && d.wire.respondError(conn, err),
+      );
+      return;
+    }
+    const row = d.store.alarm();
+    // Queued at a closed gate, it may have been deleted or moved since: only the stored alarm, due, fires.
+    if (row === null || row.alarmNs > now) return;
+    if (!row.running) d.store.markRunning();
+    const info: AlarmInfo = { retryCount: row.retries, isRetry: row.retries > 0 };
+    t.events.push({ node: d.name, name: "alarm", tNs: now, ...(info.isRetry ? { data: info } : {}) });
+    const ran = await this.invoke<void>(() =>
+      inst.kind === "effect"
+        ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, (inst.wiring.alarm?.(info) ?? Effect.void).pipe(Effect.provideContext(inst.context)), now)
+        : t.runtime.run(d.name, () => inst.object.alarm?.(info) as void | Promise<void>, now),
+    );
+    follow(
+      ran,
+      () => {
+        if (gen === d.generation) d.store.finishAlarm();
+      },
+      (err) => {
+        if (gen !== d.generation) return;
+        const retry = d.store.failAlarm(t.clock.nowNs());
+        t.events.push({ node: d.name, name: "alarm.failed", tNs: t.clock.nowNs(), data: { error: String(err), retryAtNs: retry === null ? null : retry.toString() } });
+      },
+    );
+  }
+
+  /**
+   * Runs one of the object's other handlers (WebSocket events); a throw is recorded, not fatal.
+   * `after` runs once the handler is done, whether it returned or threw.
+   */
+  private async call(t: Trial, d: DoNode, name: string, run: (inst: DoInstance) => unknown, after?: () => void, wsForError?: TearWebSocket): Promise<void> {
+    const inst = d.instance!;
+    const now = t.clock.nowNs();
+    const ran = await this.invoke<unknown>(() =>
+      inst.kind === "effect"
+        ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, ((run(inst) as Effect.Effect<unknown, unknown, unknown> | undefined) ?? Effect.void).pipe(Effect.provideContext(inst.context)), now)
+        : t.runtime.run(d.name, () => run(inst) as Promise<unknown>, now),
+    );
+    follow(
+      ran,
+      () => after?.(),
+      (err) => {
+        t.events.push({ node: d.name, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) });
+        if (wsForError !== undefined && d.instance !== null) {
+          const cur = d.instance;
+          const hasErr = cur.kind === "effect" ? cur.wiring.webSocketError !== undefined : typeof cur.object.webSocketError === "function";
+          if (hasErr) {
+            const p = this.call(t, d, "webSocketError", (i) =>
+              i.kind === "effect" ? i.wiring.webSocketError?.(wsForError, err) : i.object.webSocketError?.(wsForError, err),
+            );
+            d.pendingCalls.add(p);
+            void p.finally(() => d.pendingCalls.delete(p));
+          } else if (wsForError.conn !== null) {
+            const s = d.sockets.get(wsForError.conn);
+            if (s !== undefined && s.closing !== true) {
+              s.closing = true;
+              wsForError.readyState = 2;
+              this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1011, reason: "Internal Error" });
+            }
+          }
+        }
+        after?.();
+      },
+    );
+  }
+
+  /**
+   * Ends a socket the peer closed first, once `webSocketClose` is done (or the object was reset
+   * while it ran): the object's answering close goes out, unless its handler sent one, then the
+   * socket is gone.
+   */
+  private answerClose(t: Trial, d: DoNode, s: SocketState, ws: TearWebSocket | null): void {
+    if (d.sockets.get(s.conn) !== s || s.answering === undefined) return;
+    if (s.closing !== true) {
+      s.closing = true;
+      this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: s.answering.code, reason: s.answering.reason });
+    }
+    s.answering = undefined;
+    d.sockets.delete(s.conn);
+    d.store.removeSocket(s.conn);
+    if (ws !== null) ws.readyState = 3;
+  }
+
+  /** Runs a handler; a failure that isn't tear's (the app threw) settles it as a rejection. */
+  private async invoke<A>(run: () => Promise<Ran<A>>): Promise<Ran<A>> {
+    try {
+      return await run();
+    } catch (err) {
+      if (err instanceof SystemFailure) throw err;
+      return { done: false, result: Promise.reject(err) };
+    }
+  }
+
+  /** An invocation of the Worker starts (it may make background work cuttable again once it ends). */
+  private begin(t: Trial): void {
+    t.inflight += 1;
+    t.cutAsked = false;
+  }
+
+  private end(t: Trial): void {
+    t.inflight -= 1;
+  }
+
+  private async workerRequest(t: Trial, msg: Extract<WireMessage, { kind: "request" | "ws-open" }>): Promise<void> {
+    await this.isolate(t, "worker");
+    const signal = t.worker.accept(msg.conn, msg.from);
+    const request = toRequest(msg, signal, true);
+    this.begin(t);
+    let ran: Ran<Response>;
+    try {
+      ran = await t.runtime.run(this.workerNode, () => this.workerFetch(t, request), t.clock.nowNs());
+    } catch (err) {
+      this.end(t);
+      if (err instanceof SystemFailure) throw err;
+      t.worker.respondError(msg.conn, err);
+      return;
+    }
+    const wire = t.worker;
+    follow(
+      ran,
+      (res) => {
+        this.end(t);
+        wire.respond(msg.conn, res);
+      },
+      (err) => {
+        this.end(t);
+        wire.respondError(msg.conn, err);
+      },
+    );
+  }
+
+  private handlers(t: Trial): {
+    fetch?: (r: Request, env: unknown, ctx: unknown) => Promise<Response> | Response;
+    queue?: (batch: unknown, env: unknown, ctx: unknown) => unknown;
+    scheduled?: (event: { cron: string; scheduledTime: number; noRetry(): void }, env: unknown, ctx: unknown) => unknown;
+  } {
+    const mod = t.isolates.get("worker");
+    if (mod === undefined) throw new SystemFailure("defect", "the Worker's isolate isn't loaded");
+    const handler = mod["default"] as ReturnType<CloudflarePlatform["handlers"]> | undefined;
+    return handler ?? {};
+  }
+
+  private executionContext(
+    t: Trial,
+    onPassThrough?: () => void,
+  ): { waitUntil(p: Promise<unknown>): void; passThroughOnException(): void; props: Record<string, never> } {
+    return {
+      waitUntil: (p) => {
+        const tracked = Promise.resolve(p).then(
+          () => undefined,
+          () => undefined,
+        );
+        t.waitUntil.add(tracked);
+        void tracked.then(() => t.waitUntil.delete(tracked));
+      },
+      passThroughOnException: () => {
+        onPassThrough?.();
+      },
+      props: {},
+    };
+  }
+
+  private workerFetch(t: Trial, request: Request): Promise<Response> | Response {
+    const handler = this.handlers(t);
+    if (typeof handler.fetch !== "function") throw new SystemFailure("defect", `${this.wrangler.main} has no default export with fetch`);
+    let passThrough = false;
+    const ctx = this.executionContext(t, () => {
+      passThrough = true;
+    });
+    const fallback = () => new Response("passThroughOnException: origin unavailable", { status: 502, headers: { "x-tear-passthrough": "1" } });
+    try {
+      const out = handler.fetch(request, t.workerEnv, ctx);
+      if (out instanceof Promise) {
+        return out.catch((err) => {
+          if (err instanceof SystemFailure) throw err;
+          if (passThrough) return fallback();
+          throw err;
+        });
+      }
+      return out;
+    } catch (err) {
+      if (err instanceof SystemFailure) throw err;
+      if (passThrough) return fallback();
+      throw err;
+    }
+  }
+
+  /**
+   * Once every invocation of the Worker is done (responses sent, `waitUntil` work finished),
+   * work still running is background work workerd may cut: the platform picks `keep` (the
+   * default) or `cut` (its connections reset, its fibers and timers dropped). Returns whether it cut.
+   */
+  private maybeCut(t: Trial): boolean {
+    if (t.cutAsked || t.inflight > 0 || t.waitUntil.size > 0 || t.worker.serving > 0) return false;
+    const background = t.worker.waiting > 0 || t.runtime.quiet(this.workerNode).nextTimerNs !== null;
+    if (!background) return false;
+    t.cutAsked = true;
+    const keep = String(t.workerNextId++);
+    const cut = String(t.workerNextId++);
+    const chosen = t.workerScheduler.pick([
+      { id: keep, label: `keep ${this.workerNode}: background work` },
+      { id: cut, label: `cut ${this.workerNode}: background work` },
+    ]);
+    if (chosen.id !== cut) return false;
+    t.worker.close(true, "cut");
+    t.worker = this.newWire(t, this.workerNode);
+    t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
+    t.runtime.purge?.(this.workerNode);
+    t.events.push({ node: this.workerNode, name: "background.cut", tNs: t.clock.nowNs() });
+    return true;
+  }
+
+  // ---- Queues --------------------------------------------------------------------------------
+
+  private consumer(queue: string) {
+    return this.wrangler.queueConsumers.find((c) => c.queue === queue) ?? null;
+  }
+
+  private delayedPath(t: Trial): string {
+    return join(t.req.dataDir, "queues", "delayed.json");
+  }
+
+  private saveDelayed(t: Trial): void {
+    try {
+      const dir = join(t.req.dataDir, "queues");
+      mkdirSync(dir, { recursive: true });
+      const delayed = t.delayed.map((x) => ({ dueNs: x.dueNs.toString(), queue: x.queue, from: x.from, envelopes: x.envelopes }));
+      const pendingBatches = [...t.pendingBatches.entries()].map(([queue, b]) => ({
+        queue,
+        dueNs: b.dueNs.toString(),
+        from: b.from,
+        envelopes: b.envelopes,
+      }));
+      writeFileSync(this.delayedPath(t), JSON.stringify({ delayed, pendingBatches }), "utf8");
+    } catch {
+      // ignore if dataDir is read-only
+    }
+  }
+
+  private loadDelayed(t: Trial): void {
+    const p = this.delayedPath(t);
+    if (!existsSync(p)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(p, "utf8")) as
+        | { dueNs: string; queue: string; from: string; envelopes: Envelope[] }[]
+        | {
+            delayed?: { dueNs: string; queue: string; from: string; envelopes: Envelope[] }[];
+            pendingBatches?: { queue: string; dueNs: string; from: string; envelopes: Envelope[] }[];
+          };
+      const delayed = Array.isArray(parsed) ? parsed : (parsed.delayed ?? []);
+      t.delayed = delayed.map((x) => ({ dueNs: BigInt(x.dueNs), queue: x.queue, from: x.from, envelopes: x.envelopes }));
+      t.pendingBatches.clear();
+      if (!Array.isArray(parsed) && Array.isArray(parsed.pendingBatches)) {
+        for (const b of parsed.pendingBatches) {
+          t.pendingBatches.set(b.queue, { dueNs: BigInt(b.dueNs), from: b.from, envelopes: b.envelopes });
+        }
+      }
+    } catch {
+      t.delayed = [];
+      t.pendingBatches.clear();
+    }
+  }
+
+  private emitBatches(t: Trial, from: string, queue: string, envelopes: readonly Envelope[], maxBatchSize: number): void {
+    for (let i = 0; i < envelopes.length; i += maxBatchSize) {
+      const batch = envelopes.slice(i, i + maxBatchSize);
+      t.out.push({ conn: `${from}/q${++t.qConn}`, from, to: this.workerNode, kind: "enqueue", queue, body: { text: JSON.stringify({ messages: batch }) } });
+    }
+  }
+
+  /** Sends envelopes to the queue's consumer (the Worker), now or after a delay. */
+  private enqueue(t: Trial, from: string, queue: string, envelopes: readonly Envelope[], delaySeconds: number): void {
+    if (envelopes.length === 0) return;
+    t.events.push({ node: from, name: "queue.sent", tNs: t.clock.nowNs(), data: { queue, ids: envelopes.map((e) => e.id) } });
+    const c = this.consumer(queue);
+    if (c === null) return; // No consumer on this host: the queue keeps them, nobody reads them.
+    if (delaySeconds > 0) {
+      t.delayed.push({ dueNs: t.clock.nowNs() + BigInt(Math.round(delaySeconds * 1000)) * 1_000_000n, queue, from, envelopes: [...envelopes] });
+      this.saveDelayed(t);
+      return;
+    }
+    if (c.maxBatchTimeout > 0) {
+      let buf = t.pendingBatches.get(queue);
+      if (buf === undefined) {
+        buf = { dueNs: t.clock.nowNs() + BigInt(Math.round(c.maxBatchTimeout * 1000)) * 1_000_000n, from, envelopes: [] };
+        t.pendingBatches.set(queue, buf);
+      }
+      buf.envelopes.push(...envelopes);
+      while (buf.envelopes.length >= c.maxBatchSize) {
+        const ready = buf.envelopes.splice(0, c.maxBatchSize);
+        this.emitBatches(t, buf.from, queue, ready, c.maxBatchSize);
+      }
+      if (buf.envelopes.length === 0) t.pendingBatches.delete(queue);
+      this.saveDelayed(t);
+      return;
+    }
+    this.emitBatches(t, from, queue, envelopes, c.maxBatchSize);
+  }
+
+  private sendDelayed(t: Trial): void {
+    const now = t.clock.nowNs();
+    const due = t.delayed.filter((x) => x.dueNs <= now);
+    if (due.length > 0) {
+      t.delayed = t.delayed.filter((x) => x.dueNs > now);
+      this.saveDelayed(t);
+      for (const x of due) this.enqueue(t, x.from, x.queue, x.envelopes, 0);
+    }
+    let flushedBatch = false;
+    for (const [queue, buf] of [...t.pendingBatches.entries()]) {
+      if (buf.dueNs <= now) {
+        t.pendingBatches.delete(queue);
+        flushedBatch = true;
+        const c = this.consumer(queue);
+        if (c !== null && buf.envelopes.length > 0) this.emitBatches(t, buf.from, queue, buf.envelopes, c.maxBatchSize);
+      }
+    }
+    if (flushedBatch) this.saveDelayed(t);
+  }
+
+  /** The model redelivers a queue's last acknowledged batch (at-least-once delivery). */
+  private redeliver(t: Trial, queue: string): number {
+    const acked = t.lastAcked.get(queue) ?? [];
+    if (acked.length > 0) this.enqueue(t, this.workerNode, queue, acked.map((e) => ({ ...e, attempts: e.attempts + 1 })), 0);
+    return acked.length;
+  }
+
+  /** A batch reaches the Worker's `queue()` handler; its outcome acknowledges or retries each message. */
+  private async consume(t: Trial, msg: Extract<WireMessage, { kind: "enqueue" }>): Promise<void> {
+    const c = this.consumer(msg.queue);
+    if (c === null) throw new SystemFailure("defect", `${this.workerNode} got a batch of queue ${msg.queue}, which it doesn't consume`);
+    await this.isolate(t, "worker");
+    const handler = this.handlers(t);
+    if (typeof handler.queue !== "function") throw new SystemFailure("defect", `${this.wrangler.main} consumes ${msg.queue} but its default export has no queue()`);
+    const { messages } = JSON.parse("text" in msg.body ? msg.body.text : "") as { messages: Envelope[] };
+    const { batch, outcome } = makeBatch(msg.queue, messages, c.retryDelay);
+    t.events.push({ node: this.workerNode, name: "queue.delivered", tNs: t.clock.nowNs(), data: { queue: msg.queue, ids: messages.map((m) => m.id), attempts: messages.map((m) => m.attempts) } });
+    this.begin(t);
+    const done = (threw: boolean) => {
+      this.end(t);
+      const o = outcome(threw);
+      if (o.acked.length > 0) {
+        t.lastAcked.set(msg.queue, o.acked);
+        t.events.push({ node: this.workerNode, name: "queue.acked", tNs: t.clock.nowNs(), data: { queue: msg.queue, ids: o.acked.map((e) => e.id) } });
+      }
+      for (const r of o.retried) {
+        const next = { ...r.envelope, attempts: r.envelope.attempts + 1 };
+        if (r.envelope.attempts > c.maxRetries) {
+          t.events.push({ node: this.workerNode, name: "queue.dead", tNs: t.clock.nowNs(), data: { queue: msg.queue, id: r.envelope.id } });
+          if (c.deadLetterQueue !== null) this.enqueue(t, this.workerNode, c.deadLetterQueue, [{ ...r.envelope, attempts: 1 }], 0);
+          continue;
+        }
+        t.events.push({ node: this.workerNode, name: "queue.retried", tNs: t.clock.nowNs(), data: { queue: msg.queue, id: r.envelope.id } });
+        this.enqueue(t, this.workerNode, msg.queue, [next], r.delaySeconds);
+      }
+    };
+    let ran: Ran<unknown>;
+    try {
+      ran = await t.runtime.run(this.workerNode, () => handler.queue!(batch, t.workerEnv, this.executionContext(t)), t.clock.nowNs());
+    } catch (err) {
+      if (err instanceof SystemFailure) {
+        this.end(t);
+        throw err;
+      }
+      done(true);
+      return;
+    }
+    follow(
+      ran,
+      () => done(false),
+      () => done(true),
+    );
+  }
+
+  /**
+   * Traffic outside the system fails the request, whatever the app made of the rejected fetch;
+   * and the output-gate check: a message that left ahead of a write that was then lost.
+   */
+  private raiseFailures(t: Trial): void {
+    for (const wire of [t.worker, ...[...t.dos.values()].map((d) => d.wire)]) {
+      const first = wire.failures.shift();
+      if (first !== undefined) {
+        wire.failures.length = 0;
+        throw first;
+      }
+    }
+    // A message stays tracked until its write is confirmed or lost: a transaction may roll back
+    // turns after the message left.
+    for (const [m, tag] of t.ungated) {
+      const d = t.dos.get(tag.node);
+      if (d !== undefined && d.lost.some(([a, b]) => tag.w >= a && tag.w <= b)) {
+        t.ungated.delete(m);
+        throw new SystemFailure(
+          "defect",
+          `output-gate violation: ${tag.node} sent a ${m.kind} on ${m.conn} to ${m.to} before its storage write was confirmed, and the write was lost`,
+        );
+      }
+      if (d === undefined || tag.w <= d.writes.confirmed) t.ungated.delete(m);
+    }
+  }
+}
+
+/** Wraps `EffectRuntimeAdapter` so `run` and `runEffect` swap `TEAR_SHM`'s active node slot and sync the clock (#3). */
+function wrapEffectShm(
+  runtime: EffectRuntimeAdapter,
+  shm: ShmSlots | null,
+  slotOf: (node: string) => { key: string; seed: bigint },
+  nowNsFn: () => bigint,
+): EffectRuntimeAdapter {
+  if (shm === null) return runtime;
+  return new Proxy(runtime, {
+    get(target, key) {
+      if (key === "run") {
+        return async <A>(node: string, invoke: () => A | Promise<A>, nowNs: bigint) => {
+          const slot = slotOf(node);
+          shm.enter(slot.key, slot.seed, nowNs);
+          try {
+            return await target.run(node, invoke, nowNs);
+          } finally {
+            shm.syncClock(nowNsFn());
+            shm.leave();
+          }
+        };
+      }
+      if (key === "runEffect") {
+        return async (...args: Parameters<EffectRuntimeAdapter["runEffect"]>) => {
+          const [node, , nowNs] = args;
+          const slot = slotOf(node);
+          shm.enter(slot.key, slot.seed, nowNs);
+          try {
+            return await target.runEffect(...args);
+          } finally {
+            shm.syncClock(nowNsFn());
+            shm.leave();
+          }
+        };
+      }
+      const v = Reflect.get(target, key, target) as unknown;
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
+interface WireRouting {
+  /** Makes `node` the one the patched globals serve, bound to its wire, outside any run (loading its module). */
+  enterNode(node: string): void;
+}
+
+/**
+ * `runtime` (`builtins()`, any runtime but `effect()`) with each node's patched globals going to
+ * the node's current wire, as `effect()`'s `bindFetch` does: `fetch` to a node or fake service of
+ * the system is a message, anywhere else it fails the request as `unhooked-traffic`, never
+ * reaching the OS; and a refused way out (a socket, a process) fails the request too, even when
+ * the app catches the error. The node's handler is bound as the node is entered, before the run
+ * fires its due timers, and looks the wire up on every call, so it follows an eviction's new one.
+ */
+function routeToWires(
+  runtime: RuntimeAdapter,
+  wires: ReadonlyMap<string, Wire>,
+  shm: ShmSlots | null,
+  slotOf: (node: string) => { key: string; seed: bigint },
+  nowNsFn: () => bigint,
+): RuntimeAdapter & WireRouting {
+  type Handler = NonNullable<ReturnType<typeof currentTimeHandler>> & { fetch?: typeof globalThis.fetch };
+  const bound = new WeakSet<object>();
+  const bind = (node: string) => {
+    const h = currentTimeHandler() as Handler | null;
+    if (h === null || h.mode !== "patch" || h.node !== node || bound.has(h)) return;
+    bound.add(h);
+    h.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+      const wire = wires.get(node);
+      return wire === undefined ? Promise.reject(new SystemFailure("unhooked-traffic", `${node} has no connections to send on`)) : wire.fetch(input, init);
+    }) as typeof globalThis.fetch;
+    h.escape = (e) => {
+      wires.get(node)?.failures.push(new SystemFailure(e.kind, `${node}: ${e.api} ${e.site}: it escapes tear's network (only fetch reaches the system's nodes and fake services)`));
+    };
+  };
+  const enter = (target: RuntimeAdapter, node: string) => {
+    (target as { enter?: (node: string) => void }).enter?.(node);
+    bind(node);
+  };
+  return new Proxy(runtime as RuntimeAdapter & WireRouting, {
+    get(target, key) {
+      if (key === "enterNode") return (node: string) => enter(target, node);
+      if (key === "run") {
+        return async <A>(node: string, invoke: () => A | Promise<A>, nowNs: bigint) => {
+          enter(target, node);
+          if (shm !== null) {
+            const slot = slotOf(node);
+            shm.enter(slot.key, slot.seed, nowNs);
+          }
+          try {
+            return await target.run(
+              node,
+              () => {
+                bind(node);
+                return invoke();
+              },
+              nowNs,
+            );
+          } finally {
+            shm?.syncClock(nowNsFn());
+            shm?.leave();
+          }
+        };
+      }
+      const v = Reflect.get(target, key, target) as unknown;
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
+function follow<A>(ran: Ran<A>, ok: (a: A) => unknown, bad: (err: unknown) => unknown): void {
+  if (ran.done) ok(ran.value);
+  else ran.result.then(ok, bad);
+}
+
+/** A `cloudflare()` host: its platform, its runtime, its static node, and how to serve them. */
+export interface CloudflareHost {
+  readonly kind: "tear-cloudflare";
+  readonly platform: () => CloudflarePlatform;
+  /** The platform adapter itself (tests and in-process harnesses). */
+  readonly adapter: CloudflarePlatform;
+  readonly runtime: RuntimeAdapter;
+  /** The static node (`worker`); Durable Object nodes are created on demand. */
+  readonly nodes: readonly string[];
+  /** Patterns of the Durable Object nodes it creates on demand: `do:<Class>/*` per bound class. */
+  readonly dynamic: readonly string[];
+  readonly preload?: readonly string[];
+  serve(): Promise<void>;
+}
+
+/**
+ * A Cloudflare Worker and its Durable Objects as one host (plan §14.5, §14.6).
+ *
+ * ```ts
+ * export const edge = cloudflare({
+ *   wrangler: "./wrangler.toml",
+ *   runtime: effect(),
+ *   durableObjects: { Inventory: { layer: (tear, state, env) => …, fetch: handle, alarm: expire } },
+ *   observe: (node, cf) => node.startsWith("do:") ? { seats: cf.storageFile(node).sql\\`select * from seats\\` } : {},
+ * })
+ * ```
+ */
+export function cloudflare(opts: CloudflareOptions): CloudflareHost {
+  const runtime = opts.runtime ?? builtins();
+  const platform = new CloudflarePlatform(opts);
+  return {
+    kind: "tear-cloudflare",
+    platform: () => platform,
+    adapter: platform,
+    runtime,
+    nodes: [platform.workerNode],
+    dynamic: [...new Set(platform.wrangler.durableObjects.map((b) => `do:${b.className}/*`))],
+    // On every runtime: the Worker's static `import { randomUUID } from "node:crypto"` (or
+    // `node:net`, `node:child_process`) binds the built-ins for good on first import, so they're
+    // wrapped before anything loads: seeded on a patching runtime, watched on a pure one.
+    preload: ["@tear/host/preload", "@tear/host/preload-builtins"],
+    serve: () => serveSystem(platform, runtime),
+  };
+}

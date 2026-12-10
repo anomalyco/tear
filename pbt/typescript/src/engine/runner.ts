@@ -1,0 +1,323 @@
+import { SpanKind } from "./atom.ts";
+import {
+  AMBIENT_CONTEXT,
+  type PropContext,
+  TrialContextImpl,
+  UsageError,
+  errorMessageOf,
+  extractFailureOrigin,
+} from "./context.ts";
+import { type CoverageResult, validateCoverage } from "./coverage.ts";
+import { FailureFile, resolveFailureDir } from "./failure-db.ts";
+import { type PropertyOptions, type ResolvedRunConfig, resolveRunConfig } from "./profile.ts";
+import { type HealthCheckCode, HealthCheckError, PropertyFailureError } from "./report.ts";
+import { type PropertyReport, failureSummary } from "./run-report.ts";
+import { ChoiceSource, FilterRejectedError, OverrunAbortError } from "./source.ts";
+import { ChoiceRng } from "../core/prng.ts";
+import { TokenDecodeError } from "../core/token.ts";
+import { type CoreFailure, type CoreResult, CoreRun, type Need, type TrialCase, type TrialOutcome } from "../core/run.ts";
+import { type Gen } from "../gen/gen-core.ts";
+
+export interface PinnedExample<Args extends unknown[]> {
+  readonly args: Args;
+  readonly xfail: boolean;
+}
+
+export interface PlainPropertySpec<Args extends unknown[]> {
+  readonly gens: readonly Gen<unknown>[];
+  readonly fn: (...all: [...Args, PropContext]) => unknown;
+  readonly examples: readonly PinnedExample<Args>[];
+  readonly baseOptions: PropertyOptions;
+}
+
+type CallResult =
+  | { readonly status: "pass" }
+  | { readonly status: "rejected" }
+  | { readonly status: "failed"; readonly error: unknown };
+
+export function drawAllArgs<Args extends unknown[]>(gens: readonly Gen<unknown>[], src: ChoiceSource): Args {
+  const args: unknown[] = [];
+  for (const g of gens) {
+    const sp = src.beginSpan(SpanKind.Arg);
+    try {
+      args.push(g.draw(src));
+    } finally {
+      src.endSpan(sp);
+    }
+  }
+  return args as Args;
+}
+
+function callProperty<Args extends unknown[]>(
+  fn: (...all: [...Args, PropContext]) => unknown,
+  args: Args,
+  cx: TrialContextImpl,
+): CallResult | Promise<CallResult> {
+  return AMBIENT_CONTEXT.run(cx, () => {
+    try {
+      const ret = fn(...args, cx);
+      if (ret && typeof (ret as PromiseLike<unknown>).then === "function") {
+        return (ret as Promise<unknown>).then(
+          (): CallResult => ({ status: "pass" }),
+          (error: unknown): CallResult =>
+            error instanceof FilterRejectedError ? { status: "rejected" } : { status: "failed", error },
+        );
+      }
+      return { status: "pass" };
+    } catch (error) {
+      return error instanceof FilterRejectedError ? { status: "rejected" } : { status: "failed", error };
+    }
+  });
+}
+
+const NO_WORDS = new BigUint64Array(0);
+
+/**
+ * Drives one property run in the core: draws and runs each trial it asks for, keeps the failing
+ * trials' arguments and errors, reads and writes the failure file, and turns the result into the
+ * report or the error `check()` throws.
+ */
+class PropertyDriver<Args extends unknown[]> {
+  private readonly run: CoreRun;
+  private readonly file: FailureFile;
+  /** Failing trials' arguments and errors; the core refers to them by index. */
+  private readonly kept: { readonly args: Args; readonly error: unknown }[] = [];
+  private usageError: unknown = undefined;
+  private readonly t0 = performance.now();
+  private readonly spec: PlainPropertySpec<Args>;
+  private readonly cfg: ResolvedRunConfig;
+
+  constructor(spec: PlainPropertySpec<Args>, cfg: ResolvedRunConfig, coverage: [string, number][]) {
+    this.spec = spec;
+    this.cfg = cfg;
+    this.file = new FailureFile(cfg.testId, resolveFailureDir(cfg.failureDir, cfg.envFailureDir));
+    this.run = new CoreRun({
+      testId: cfg.testId,
+      profile: {
+        name: cfg.profileName,
+        maxRuns: cfg.maxRuns,
+        targetSteps: cfg.targetSteps,
+        maxShrinkTrials: cfg.maxShrinkTrials,
+        maxShrinkStalls: cfg.maxShrinkStalls,
+        slowCaseMs: cfg.slowCaseMs,
+        totalGenerationTimeoutMs: cfg.totalGenerationTimeoutMs,
+      },
+      seed: cfg.seed,
+      replay: cfg.replayToken,
+      examples: spec.examples.map((ex) => ex.xfail),
+      coverage,
+      suppressed: cfg.suppressedChecks,
+      showStats: cfg.showStats,
+    });
+  }
+
+  /** Runs synchronously until a property returns a Promise, then continues asynchronously. */
+  start(): PropertyReport | Promise<PropertyReport> {
+    let async = false;
+    try {
+      for (;;) {
+        const need = this.run.next();
+        if (need.tag === "done") return this.finish(need.result);
+        const pending = this.answer(need);
+        if (pending !== undefined) {
+          async = true;
+          return pending.then(
+            () => this.continueAsync(),
+            (err: unknown) => {
+              this.run.free();
+              throw err;
+            },
+          );
+        }
+      }
+    } finally {
+      if (!async) this.run.free();
+    }
+  }
+
+  private async continueAsync(): Promise<PropertyReport> {
+    try {
+      for (;;) {
+        const need = this.run.next();
+        if (need.tag === "done") return this.finish(need.result);
+        await this.answer(need);
+      }
+    } finally {
+      this.run.free();
+    }
+  }
+
+  private answer(need: Exclude<Need, { tag: "done" }>): void | Promise<void> {
+    switch (need.tag) {
+      case "trial":
+        return this.trial(need.trial);
+      case "loadFailures":
+        return this.run.reportFailures(this.file.load());
+      case "saveFailures":
+        return this.run.reportSaved(this.file.save(need.entries));
+      case "timestamp":
+        return this.run.reportTimestamp(new Date().toISOString());
+      case "warn":
+        console.warn(need.text);
+        return this.run.reportDone();
+      case "print":
+        console.log(need.text.trimEnd());
+        return this.run.reportDone();
+    }
+  }
+
+  private trial(c: TrialCase): void | Promise<void> {
+    const startedMs = performance.now() - this.t0;
+    let src: ChoiceSource | null = null;
+    let args: Args;
+    if (c.kind === "example") {
+      args = this.spec.examples[c.index]!.args;
+    } else {
+      src =
+        c.kind === "explore"
+          ? ChoiceSource.forExploration(new ChoiceRng(c.seed, c.words, c.next), true)
+          : ChoiceSource.forReplay(c.atoms, c.fallback === null ? null : new ChoiceRng(c.fallback));
+      try {
+        args = drawAllArgs<Args>(this.spec.gens, src);
+      } catch (err) {
+        if (err instanceof FilterRejectedError) return this.report(src, null, { kind: "filtered" }, startedMs);
+        if (err instanceof OverrunAbortError) return this.report(src, null, { kind: "tooLarge" }, startedMs);
+        throw err;
+      }
+    }
+    const cx = new TrialContextImpl();
+    const res = callProperty(this.spec.fn, args, cx);
+    if (res instanceof Promise) return res.then((r) => this.called(r, args, src, cx, startedMs));
+    this.called(res, args, src, cx, startedMs);
+  }
+
+  private called(res: CallResult, args: Args, src: ChoiceSource | null, cx: TrialContextImpl, startedMs: number): void {
+    let outcome: TrialOutcome;
+    if (res.status === "pass") {
+      outcome = { kind: "passed" };
+    } else if (res.status === "rejected") {
+      outcome = { kind: "rejected" };
+    } else if (res.error instanceof UsageError) {
+      this.usageError = res.error;
+      outcome = { kind: "usage", message: res.error.message };
+    } else {
+      const value = this.kept.push({ args, error: res.error }) - 1;
+      outcome = {
+        kind: "failed",
+        origin: extractFailureOrigin(res.error, this.cfg.propertyId),
+        message: errorMessageOf(res.error),
+        value,
+      };
+    }
+    this.report(src, cx, outcome, startedMs);
+  }
+
+  private report(src: ChoiceSource | null, cx: TrialContextImpl | null, outcome: TrialOutcome, startedMs: number): void {
+    this.run.reportTrial({
+      outcome,
+      words: src?.words() ?? NO_WORDS,
+      atoms: src?.atomCount ?? 0,
+      spans: src?.spanList() ?? [],
+      labels: src?.labels ?? [],
+      events: cx?.events ?? [],
+      targets: cx?.targets ?? [],
+      startedMs,
+      endedMs: performance.now() - this.t0,
+    });
+  }
+
+  private finish(result: CoreResult): PropertyReport {
+    const coverage = result.coverage as CoverageResult[];
+    const report: PropertyReport = {
+      status: "passed",
+      seed: result.seed,
+      runs: result.runs,
+      rejected: result.rejected,
+      statistics: result.statistics,
+      targets: result.targets,
+      coverage,
+      neverHit: coverage.filter((c) => c.runs === 0).map((c) => c.label),
+      failure: null,
+    };
+    if (result.failure === null) return report;
+    const err = this.failureError(result.failure);
+    if (err instanceof PropertyFailureError || err instanceof HealthCheckError) {
+      err.propertyReport = { ...report, status: "failed", failure: failureSummary(err) };
+    }
+    throw err;
+  }
+
+  private failureError(f: CoreFailure): unknown {
+    if (f.kind === "usage") {
+      if (f.label === "InvalidReplayToken") return new TokenDecodeError(f.message);
+      return this.usageError ?? new UsageError(f.message);
+    }
+    const cfg = this.cfg;
+    const kept = f.value === null ? undefined : this.kept[f.value];
+    const example = f.example === null ? undefined : this.spec.examples[f.example];
+    const details = {
+      testName: cfg.testName,
+      propertyId: f.origin?.property ?? cfg.propertyId,
+      propertyTitle: cfg.propertyTitle,
+      verdictLabel: f.label,
+      seed: f.seed,
+      minimalArgs: kept?.args ?? example?.args,
+      savedPath: f.savedTo,
+      token: f.token,
+      testCommand: cfg.testCommand,
+      maxValueChars: cfg.maxValueChars,
+      statisticsTable: f.statsTable?.trimEnd() ?? null,
+    };
+    if (f.kind === "health") {
+      const message =
+        f.label === "UnexpectedPass" && f.example !== null
+          ? "Explicit xfailExample #" + String(f.example + 1) + " passed unexpectedly"
+          : f.message;
+      return new HealthCheckError(f.label as HealthCheckCode, { ...details, failureCauseMessage: message }, kept?.error);
+    }
+    const shrunk = f.example === null && cfg.replayToken === null;
+    return new PropertyFailureError(
+      f.origin!,
+      {
+        ...details,
+        ...(shrunk
+          ? {
+              initialAtoms: f.initialAtoms,
+              minimalAtoms: f.minimalAtoms,
+              shrinkTrials: f.shrinkTrials,
+              shrinkElapsedSec: f.shrinkElapsedMs / 1000,
+            }
+          : {}),
+        failureCauseMessage:
+          f.example !== null ? "Explicit example #" + String(f.example + 1) + " failed: " + f.message : f.message,
+        secondaryFailures: f.secondary.map((s) => ({
+          origin: s.origin,
+          minimalArgs: this.kept[s.value]!.args,
+          token: s.token,
+          errorMessage: s.message,
+        })),
+      },
+      kept?.error,
+    );
+  }
+}
+
+/**
+ * Runs the property and returns its report (§12.4), or a Promise of it when the callback is async.
+ * Failures throw, with the report attached as `err.propertyReport`.
+ */
+export function executePlainProperty<Args extends unknown[]>(
+  spec: PlainPropertySpec<Args>,
+  opts?: PropertyOptions,
+): PropertyReport | Promise<PropertyReport> {
+  const cfg = resolveRunConfig({ ...spec.baseOptions, ...opts });
+  const coverage = validateCoverage({ ...spec.baseOptions.cover, ...opts?.cover });
+  return new PropertyDriver(spec, cfg, coverage).start();
+}
+
+export async function executePlainPropertyAsync<Args extends unknown[]>(
+  spec: PlainPropertySpec<Args>,
+  opts?: PropertyOptions,
+): Promise<PropertyReport> {
+  return await executePlainProperty(spec, opts);
+}

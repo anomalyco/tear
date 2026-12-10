@@ -1,0 +1,156 @@
+import { describe, expect, test } from "bun:test";
+import {
+  type HostTestFn,
+  PropertyFailureError,
+  createPropTest,
+  gen,
+  property,
+} from "@tear/pbt";
+import { createNodePropTest, type NodeTestFn, type NodeTestOptions } from "@tear/pbt/node";
+
+type Registration = {
+  readonly name: string;
+  readonly fn: () => Promise<void>;
+  readonly options?: NodeTestOptions;
+};
+
+type HostRegistration = { readonly name: string; readonly fn: () => Promise<void>; readonly timeout?: number };
+
+function captureHost(): {
+  readonly host: HostTestFn;
+  readonly registered: HostRegistration[];
+} {
+  const registered: HostRegistration[] = [];
+  const host = Object.assign(
+    (name: string, fn: () => Promise<void>, timeout?: number) => {
+      registered.push({ name, fn, timeout });
+    },
+    {
+      skip: () => {},
+      only: () => {},
+      todo: () => {},
+    },
+  );
+  return { host, registered };
+}
+
+/** A `node:test`-shaped mock: `test(name, options?, fn?)`, plus skip, only and todo. */
+function captureNodeTest(): {
+  readonly test: NodeTestFn;
+  readonly registered: Registration[];
+  readonly skipped: Registration[];
+  readonly only: Registration[];
+  readonly todo: string[];
+} {
+  const registered: Registration[] = [];
+  const skipped: Registration[] = [];
+  const only: Registration[] = [];
+  const todo: string[] = [];
+  const registrar =
+    (bucket: Registration[]) =>
+    (name: string, optionsOrFn?: NodeTestOptions | (() => Promise<void>), fn?: () => Promise<void>): void => {
+      if (typeof optionsOrFn === "function") bucket.push({ name, fn: optionsOrFn });
+      else bucket.push({ name, options: optionsOrFn, fn: fn! });
+    };
+  const testFn = Object.assign(registrar(registered), {
+    skip: registrar(skipped),
+    only: registrar(only),
+    todo: (name: string) => {
+      todo.push(name);
+    },
+  });
+  return { test: testFn as NodeTestFn, registered, skipped, only, todo };
+}
+
+describe("@tear/pbt/node adapter and the public createPropTest", () => {
+  test("createPropTest is exported from @tear/pbt and wraps any host test function", async () => {
+    const { host, registered } = captureHost();
+    const propTest = createPropTest(() => host, "my-runner");
+
+    propTest(
+      "public-createPropTest",
+      { seed: 7n, maxRuns: 5, failureDir: "none", timeout: 1234 },
+      property(gen.int({ min: 0, max: 10 }), () => {}),
+    );
+
+    expect(registered).toHaveLength(1);
+    expect(registered[0]!.name).toBe("public-createPropTest");
+    expect(registered[0]!.timeout).toBe(1234);
+    await registered[0]!.fn();
+  });
+
+  test("createPropTest uses the default command in a failure report", async () => {
+    const { host, registered } = captureHost();
+    const propTest = createPropTest(() => host, "my-runner");
+    propTest(
+      "default-command",
+      { seed: 8n, maxRuns: 10, failureDir: "none" },
+      property(gen.int({ min: 0, max: 100 }), (x) => {
+        expect(x).toBeLessThan(5);
+      }),
+    );
+
+    const error = await registered[0]!.fn().then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(error).toBeInstanceOf(PropertyFailureError);
+    expect((error as PropertyFailureError).message).toContain("my-runner");
+  });
+
+  test("createNodePropTest forwards node:test options on normal, skip and only registrations", async () => {
+    const { test: nodeTest, registered, skipped, only, todo } = captureNodeTest();
+    const propTest = createNodePropTest(nodeTest);
+
+    propTest("runs", { timeout: 1_500 }, property(gen.bool(), () => {}));
+    propTest.skip("is skipped", { timeout: 2_500 }, property(gen.bool(), () => {}));
+    propTest.only("is focused", { timeout: 3_500 }, property(gen.bool(), () => {}));
+    propTest.todo("is a todo");
+
+    expect(registered.map((r) => r.name)).toEqual(["runs"]);
+    expect(registered[0]!.options).toEqual({ timeout: 1_500 });
+    expect(skipped.map((r) => r.name)).toEqual(["is skipped"]);
+    expect(skipped[0]!.options).toEqual({ timeout: 2_500 });
+    expect(only.map((r) => r.name)).toEqual(["is focused"]);
+    expect(only[0]!.options).toEqual({ timeout: 3_500 });
+    expect(todo).toEqual(["is a todo"]);
+
+    await registered[0]!.fn();
+    await only[0]!.fn();
+  });
+
+  test("createNodePropTest passes no options object when no timeout is set", () => {
+    const { test: nodeTest, registered, skipped } = captureNodeTest();
+    const propTest = createNodePropTest(nodeTest);
+
+    propTest("plain", property(gen.bool(), () => {}));
+    propTest.skip("skipped", property(gen.bool(), () => {}));
+
+    expect(registered[0]!.name).toBe("plain");
+    expect(registered[0]!.options).toBeUndefined();
+    expect(skipped[0]!.name).toBe("skipped");
+    expect(skipped[0]!.options).toBeUndefined();
+  });
+
+  test("createNodePropTest runs a failing property and scopes the replay command to it", async () => {
+    const { test: nodeTest, registered } = captureNodeTest();
+    const propTest = createNodePropTest(nodeTest);
+    propTest(
+      "shrunk-node-failure",
+      { seed: 12n, maxRuns: 30, failureDir: "none" },
+      property(gen.int({ min: 0, max: 500 }), (x) => {
+        expect(x).toBeLessThan(25);
+      }),
+    );
+
+    const error = await registered[0]!.fn().then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(error).toBeInstanceOf(PropertyFailureError);
+    const failure = error as PropertyFailureError;
+    expect(failure.minimalArgs).toEqual([25]);
+    expect(failure.message).toContain("node --test --test-name-pattern 'shrunk-node-failure$'");
+    expect(failure.message).toContain("PBT_REPLAY=tpbt1_");
+  });
+});

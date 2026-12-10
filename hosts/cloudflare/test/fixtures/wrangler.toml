@@ -1,0 +1,45 @@
+# A test Worker with three Durable Object classes.
+name = "fixture"
+main = "worker.ts"
+compatibility_date = "2026-07-30"
+
+kv_namespaces = [{ binding = "KV", id = "kv-1" }]
+
+[vars]
+GREETING = "hi"
+
+[durable_objects]
+bindings = [
+  { name = "COUNTER", class_name = "Counter" },  # plain
+  { name = "PROBE", class_name = "Probe" },
+]
+
+[[durable_objects.bindings]]
+name = "GATED"
+class_name = "Gated"
+
+[[durable_objects.bindings]]
+name = "EFX"
+class_name = "Efx"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "fixture-db"
+database_id = "db-1"
+
+[[queues.producers]]
+binding = "JOBS"
+queue = "jobs"
+
+[[queues.producers]]
+binding = "DEAD"
+queue = "jobs-dead"
+
+[[queues.consumers]]
+queue = "jobs"
+max_batch_size = 2
+max_retries = 2
+dead_letter_queue = "jobs-dead"
+
+[[queues.consumers]]
+queue = "jobs-dead"

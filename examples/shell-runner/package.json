@@ -1,0 +1,14 @@
+{
+  "name": "tear-example-shell-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "test:tear": "tear test runner.system.ts --runs 200 --twice",
+    "typecheck": "../../hosts/typescript/node_modules/.bin/tsc --noEmit"
+  },
+  "dependencies": {
+    "@anomaly/tear": "workspace:*"
+  }
+}

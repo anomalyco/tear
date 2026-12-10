@@ -1,0 +1,419 @@
+import { describe, expect, test } from "bun:test";
+import {
+  FrameReassembler,
+  decodeDriverReply,
+  encodeDriverRequest,
+  type DriverReply,
+  type DriverRequest,
+  type DriverWorld,
+} from "@tear/host/system";
+import { assert, choice, knownBug, reply, test as declare, type Choice, type ProcessHost } from "../src/index.ts";
+import { serveDriverOn } from "../src/driver.ts";
+
+type ChatAction =
+  | { client: { kind: "type"; text: string } }
+  | { client: { kind: "send" } }
+  | { llm: { call: string; part: unknown } }
+  | { env: { kind: "hold"; link: string } };
+
+const host: ProcessHost = { serve: async () => {} };
+
+const world = (step: number, snapshots: Record<string, unknown> = {}): DriverWorld => ({
+  step,
+  snapshots,
+  calls: [],
+  events: [],
+  deliveries: [],
+  nowNs: 1_767_225_600_000_000_000n,
+});
+
+async function run(target: Parameters<typeof serveDriverOn>[0], requests: DriverRequest[]): Promise<DriverReply[]> {
+  const writes: string[] = [];
+  const input = (async function* () {
+    for (const request of requests) yield encodeDriverRequest(0, request).trimEnd();
+  })();
+  await serveDriverOn(target, input, (frame) => void writes.push(frame));
+  const reassembler = new FrameReassembler();
+  const frames: string[] = [];
+  for (const line of writes.flatMap((w) => w.split("\n"))) {
+    if (line.trim() === "") continue;
+    const frame = reassembler.pushLine(line);
+    if (frame !== null) frames.push(frame);
+  }
+  return frames.map(decodeDriverReply);
+}
+
+const chat = declare<
+  ChatAction,
+  { prompts: number; last: unknown },
+  { client: ProcessHost; server: ProcessHost },
+  readonly ["llm"]
+>({
+  id: "two-host-chat",
+  description: "a chat",
+  maxSteps: 12,
+  bug: "response-clobbers-sse",
+  services: ["llm"],
+  hosts: { client: host, server: host },
+  links: { client: ["server"], server: ["llm"] },
+  allowPending: true,
+  state: () => ({ prompts: 0, last: null }),
+  choices: (w): Choice<ChatAction>[] => [
+    choice({ client: { kind: "type", text: "hi" } }),
+    ...w.calls
+      .filter((c) => c.service === "llm")
+      .flatMap((c) => [
+        choice<ChatAction>({ llm: { call: c.id, part: reply.sseJson({ delta: "Hel" }) } }, 3),
+        choice<ChatAction>({ llm: { call: c.id, part: { kind: "end" } } }),
+      ]),
+  ],
+  reply: (w, sent, replyValue) => {
+    w.state.prompts += 1;
+    w.state.last = { sent, reply: replyValue };
+  },
+  check: (w) => {
+    assert(
+      (w.snapshots["client"] as { busy?: boolean } | undefined)?.busy ===
+        ((w.snapshots["server"] as { busy?: boolean } | undefined)?.busy ?? false),
+      "busy-agrees",
+      "client and server disagree",
+    );
+  },
+});
+
+describe("the driver protocol", () => {
+  test("describe lists the test, its hosts and allowPending", async () => {
+    const [r] = await run(chat, [{ op: "describe" }]);
+    expect(r).toMatchObject({
+      ok: true,
+      result: {
+        tests: [
+          {
+            id: "two-host-chat",
+            description: "a chat",
+            maxSteps: 12,
+            bug: "response-clobbers-sse",
+            services: ["llm"],
+            hosts: ["client", "server"],
+            allowPending: true,
+          },
+        ],
+      },
+    });
+  });
+
+  test("open keeps the state, and choices reads the world and sends gen descriptions", async () => {
+    const w = world(0, { client: { busy: false }, server: { busy: false } });
+    const calls = [
+      {
+        id: "llm#1",
+        service: "llm",
+        method: "POST",
+        path: "/v1/chat",
+        headers: {},
+        body: null,
+        started: true,
+      },
+    ];
+    const replies = await run(chat, [
+      { op: "open", seed: 7n, bug: "response-clobbers-sse" },
+      { op: "choices", world: { ...w, calls } },
+    ]);
+    expect(replies[0]).toMatchObject({ ok: true, state: { prompts: 0 } });
+    expect(replies[1]).toMatchObject({
+      ok: true,
+      state: { prompts: 0 },
+      result: {
+        choices: [
+          { weight: 1, action: { client: { kind: "type", text: "hi" } } },
+          { weight: 3, action: { llm: { call: "llm#1", part: { kind: "send", text: expect.any(String) } } } },
+          { weight: 1, action: { llm: { call: "llm#1", part: { kind: "end" } } } },
+        ],
+      },
+    });
+  });
+
+  test("act performs the default act and returns the commands in action order", async () => {
+    const replies = await run(chat, [
+      { op: "open", seed: 1n, bug: null },
+      {
+        op: "act",
+        world: world(1, { client: { busy: true }, server: { busy: true } }),
+        actions: [
+          { client: { kind: "send" } },
+          { llm: { call: "llm#1", part: { kind: "end" } } },
+          { env: { kind: "hold", link: "client>server" } },
+        ],
+      },
+    ]);
+    expect(replies[1]).toEqual({
+      id: 0,
+      ok: true,
+      result: {
+        commands: [
+          { send: { host: "client", action: { kind: "send" }, id: "client#1" } },
+          { serviceReply: { service: "llm", call: "llm#1", part: { kind: "end" } } },
+          { env: { kind: "hold", link: "client>server" } },
+        ],
+      },
+      state: { prompts: 0, last: null },
+    });
+  });
+
+  test("a custom act sends through the world's handles and returns its commands", async () => {
+    const custom = declare<ChatAction, { sent: number }, { client: ProcessHost }>({
+      id: "custom",
+      hosts: { client: host },
+      state: () => ({ sent: 0 }),
+      choices: () => [choice({ client: { kind: "send" } })],
+      act(w, action) {
+        w.hosts.client.send(action);
+        w.state.sent += 1;
+      },
+    });
+    const replies = await run(custom, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "act", world: world(1), actions: [{ client: { kind: "send" } }] },
+    ]);
+    expect(replies[1]).toMatchObject({
+      ok: true,
+      result: { commands: [{ send: { host: "client", action: { client: { kind: "send" } }, id: "client#1" } }] },
+      state: { sent: 1 },
+    });
+  });
+
+  test("act runs every action in its array and keeps action order", async () => {
+    const concurrent = declare<{ client: { n: number } }, { sent: number }, { client: ProcessHost }>({
+      id: "concurrent",
+      hosts: { client: host },
+      state: () => ({ sent: 0 }),
+      choices: () => [],
+      act(w, action) {
+        w.state.sent += 1;
+        w.hosts.client.send(action);
+      },
+    });
+    const replies = await run(concurrent, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "act", world: world(1), actions: [{ client: { n: 1 } }, { client: { n: 2 } }] },
+    ]);
+    expect(replies[1]).toMatchObject({
+      ok: true,
+      result: {
+        commands: [
+          { send: { host: "client", action: { client: { n: 1 } }, id: "client#1" } },
+          { send: { host: "client", action: { client: { n: 2 } }, id: "client#2" } },
+        ],
+      },
+      state: { sent: 2 },
+    });
+  });
+
+  test("reply runs the test's reply hook with the sent record and the reply", async () => {
+    const replies = await run(chat, [
+      { op: "open", seed: 1n, bug: null },
+      {
+        op: "reply",
+        world: world(2, { client: { busy: false }, server: { busy: false } }),
+        sent: { id: "client#1", step: 1, host: "client", action: { client: { kind: "send" } } },
+        reply: { ok: true },
+      },
+    ]);
+    expect(replies[1]).toEqual({
+      id: 0,
+      ok: true,
+      state: {
+        prompts: 1,
+        last: { sent: { id: "client#1", step: 1, host: "client", action: { client: { kind: "send" } } }, reply: { ok: true } },
+      },
+    });
+  });
+
+  test("check passes at quiet and fails with an assertion failure", async () => {
+    const replies = await run(chat, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "check", world: world(0, { client: { busy: true }, server: { busy: true } }) },
+      { op: "check", world: world(0, { client: { busy: true }, server: { busy: false } }) },
+    ]);
+    expect(replies[1]).toEqual({ id: 0, ok: true, state: { prompts: 0, last: null } });
+    expect(replies[2]).toMatchObject({
+      ok: false,
+      error: { kind: "assert", message: "client and server disagree", failure: { name: "busy-agrees" } },
+      state: { prompts: 0, last: null },
+    });
+  });
+
+  test("check's state is read-only", async () => {
+    const readOnly = declare({
+      id: "read-only",
+      hosts: { client: host },
+      state: () => ({ n: 0 }),
+      choices: () => [],
+      check(w) {
+        (w as { state: unknown }).state = { n: 1 };
+      },
+    });
+    const replies = await run(readOnly, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "check", world: world(0) },
+    ]);
+    expect(replies[1]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "check is read-only", phase: "check" },
+    });
+  });
+
+  test("check's nested state is read-only too", async () => {
+    const readOnly = declare({
+      id: "nested-read-only",
+      hosts: { client: host },
+      state: () => ({ held: [0] }),
+      choices: () => [],
+      check(w) {
+        (w.state as { held: number[] }).held.push(1);
+      },
+    });
+    const replies = await run(readOnly, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "check", world: world(0) },
+    ]);
+    expect(replies[1]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "check is read-only", phase: "check" },
+    });
+  });
+
+  test("choices' state is read-only", async () => {
+    const readOnly = declare({
+      id: "choices-read-only",
+      hosts: { client: host },
+      state: () => ({ n: 0 }),
+      choices(w) {
+        (w as { state: unknown }).state = { n: 1 };
+        return [];
+      },
+    });
+    const replies = await run(readOnly, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "choices", world: world(0) },
+    ]);
+    expect(replies[1]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "choices is read-only", phase: "choices" },
+    });
+  });
+
+  test("a state JSON can't carry fails at open, naming the path", async () => {
+    const bad = declare({
+      id: "bad-state",
+      hosts: { client: host },
+      state: () => ({ held: new Set([1]) }) as never,
+      choices: () => [],
+    });
+    const [r] = await run(bad, [{ op: "open", seed: 1n, bug: null }]);
+    expect(r).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "state.held is a Set", phase: "state" },
+    });
+  });
+
+  test("a hook that leaves the state non-JSON fails without carrying it", async () => {
+    const bad = declare({
+      id: "bad-act-state",
+      hosts: { client: host },
+      state: () => ({ n: 0 }),
+      choices: () => [choice({ client: { kind: "send" } })],
+      act(w) {
+        (w.state as { n: unknown }).n = 1n;
+      },
+    });
+    const replies = await run(bad, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "act", world: world(1), actions: [{ client: { kind: "send" } }] },
+    ]);
+    expect(replies[1]).toMatchObject({ ok: false, error: { kind: "defect", phase: "state" } });
+    expect((replies[1] as { error: { message: string } }).error.message).toContain("state.n is a bigint");
+    expect("state" in (replies[1] as object)).toBe(false);
+  });
+
+  test("the world carries the step's deliveries to check", async () => {
+    const delivered = declare({
+      id: "delivered",
+      hosts: { a: host, b: host },
+      links: { a: ["b"] },
+      choices: () => [],
+      check: (w) => {
+        const deliveries = w.deliveries ?? [];
+        assert(deliveries.length === 1, "one-delivery", "the step delivered one message");
+        const d = deliveries[0]!;
+        const payload = d.payload;
+        assert(d.from === "a" && d.to === "b" && d.kind === "chunk", "delivery");
+        assert(d.label === "a>b:chunk GET /event", "label", d.label);
+        assert(payload.kind === "chunk", "payload-kind");
+        assert("text" in payload.body && payload.body.text === "data: 1\n\n", "payload");
+      },
+    });
+    const w = {
+      ...world(1, { a: null, b: null }),
+      deliveries: [
+        {
+          from: "a",
+          to: "b",
+          label: "a>b:chunk GET /event",
+          conn: "a/0",
+          kind: "chunk" as const,
+          tNs: 1n,
+          payload: { kind: "chunk" as const, body: { text: "data: 1\n\n" } },
+        },
+      ],
+    };
+    const replies = await run(delivered, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "check", world: w },
+    ]);
+    expect(replies[1]).toMatchObject({ ok: true });
+  });
+
+  test("a known bug is a structured assert failure with knownBug", async () => {
+    const buggy = declare({
+      id: "buggy",
+      hosts: { a: host },
+      choices: () => {
+        knownBug("planted");
+      },
+    });
+    const [, r] = await run(buggy, [{ op: "open", seed: 1n, bug: null }, { op: "choices", world: world(0) }]);
+    expect(r).toMatchObject({
+      ok: false,
+      error: { kind: "assert", failure: { name: "planted", knownBug: true } },
+    });
+  });
+
+  test("a thrown error is a defect; ops need an open trial", async () => {
+    const exploding = declare({
+      id: "exploding",
+      hosts: { a: host },
+      choices: () => {
+        throw new Error("boom");
+      },
+    });
+    const replies = await run(exploding, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "choices", world: world(0) },
+    ]);
+    expect(replies[1]).toMatchObject({ ok: false, error: { kind: "defect", message: "boom" } });
+
+    const [closed] = await run(chat, [{ op: "check", world: world(0) }]);
+    expect(closed).toMatchObject({ ok: false, error: { kind: "not-open" } });
+  });
+
+  test("close ends the trial", async () => {
+    const replies = await run(chat, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "close" },
+      { op: "choices", world: world(0) },
+    ]);
+    expect(replies[1]).toEqual({ id: 0, ok: true });
+    expect(replies[2]).toMatchObject({ ok: false, error: { kind: "not-open" } });
+  });
+});

@@ -1,0 +1,202 @@
+---
+title: Pin regressions
+description: Turn a found bug into a pinned token and a static Vitest, Jest or Bun test that runs in CI without tear.
+sidebar:
+  order: 5
+---
+
+import { Aside, FileTree, LinkCard, CardGrid, Steps } from '@astrojs/starlight/components';
+
+A test run finds bugs by exploring; a **pin** keeps one found. `tear pin` records a `tpbt1_` replay token in `tear.pins.json`, and `tear export --pins` compiles every pinned token into a standalone Vitest, Jest or Bun test. The static test opens the same test object, runs the recorded actions, and runs its own `reply` and `check` hooks, so the bug's assertions still fail the build without starting tear. Both commands generate TypeScript tests only: a Rust crate, a `--host` command or a Swift host keeps its failure with `tear test --replay`.
+
+**You'll build:** a regression pin for the two-host chat race, exported as a Vitest test, plus the CI check that keeps the generated files in sync. Pins are the reviewed record of found bugs.
+
+**You'll need:** the `tear` CLI, Bun, and a checkout of the tear repository ([Installation](/tear-docs/start/installation/)). Run the commands from the repository root.
+
+<Aside type="tip" title="When to use this">
+Pin a bug once you've understood it and want it to stay fixed: a shrunk failure from a test run, a race you reproduced by hand, or a passing property witness you want to keep passing. Export the pins when CI runs your project's ordinary test runner, so regressions are checked without building the tear CLI.
+
+Don't pin a token you haven't shrunk: a long token makes a slow test and a vague bug report. Don't pin a bug whose test still changes every day; fix the test first, then pin.
+</Aside>
+
+<FileTree>
+- your-project/
+  - tear.pins.json the pinned tokens
+  - tests/
+    - tear-regressions/
+      - chat-sse-race.dst.test.ts generated, checked in
+  - examples/two-host-race/chat.system.ts the test the token replays
+</FileTree>
+
+## Find something to pin
+
+Start from a failing run. Here is the two-host chat from the [flaky race guide](/tear-docs/guides/flaky-race/):
+
+```sh
+tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 5
+```
+
+```text
+FAIL test two-host-chat (system chat.system.ts (hosts client, server)): 2 runs, 19 steps
+  failed: assert:busy-agrees (assert)
+    check: expected true, observed false
+    ...
+  replay: tear test examples/two-host-race/chat.system.ts --test two-host-chat --plant-bug --replay tpbt1_VFBCVAEBqgarYNsGQZEBQAAEAAAAAAEGc3dpdGNoAQABAQIuc2VydmVyPmNsaWVudDpyZXNwb25zZSBQT1NUIC9zZXNzaW9uLyovbWVzc2FnZR5zZXJ2ZXI-Y2xpZW50OmNodW5rIEdFVCAvZXZlbnQ3Hkls
+```
+
+Copy the token. If you recorded the run, you can skip the copy: `tear test ... --record rec` writes the token and the settings into `rec/manifest.json`, and `tear pin --from rec` reads them.
+
+## Pin the token
+
+<Steps>
+
+1. **Add it to `tear.pins.json`.**
+
+   ```sh
+   tear pin examples/two-host-race/chat.system.ts tpbt1_... --plant-bug \
+     --id chat-sse-race --title "Two-host chat: the response clobbers the SSE event"
+   ```
+
+   ```text
+   pinned chat-sse-race (bug, examples/two-host-race/chat.system.ts, 1 steps) in tear.pins.json
+   ```
+
+   `tear pin` replays the token once to check it still fails, then adds an entry. `--plant-bug` stores `"bug": true` so the export replays the planted variant to read the steps; `--bug <NAME>` stores a named bug instead. Keep the id stable: it names the generated file.
+
+   Or read everything from a recording:
+
+   ```sh
+   tear pin --from rec
+   ```
+
+   The id defaults to `<testId>-<origin>-<token6>`; `--id` makes it readable.
+
+2. **Read the manifest.**
+
+   ```json title="tear.pins.json"
+   {
+     "version": 1,
+     "runner": "vitest",
+     "outDir": "tests/tear-regressions",
+     "pins": [
+       {
+         "id": "chat-sse-race",
+         "kind": "bug",
+         "file": "examples/two-host-race/chat.system.ts",
+         "token": "tpbt1_VFBCVAEBqgarYNsGQZEBQAAEAAAAAAEGc3dpdGNoAQABAQIuc2VydmVyPmNsaWVudDpyZXNwb25zZSBQT1NUIC9zZXNzaW9uLyovbWVzc2FnZR5zZXJ2ZXI-Y2xpZW50OmNodW5rIEdFVCAvZXZlbnQ3Hkls",
+         "title": "Two-host chat: the response clobbers the SSE event",
+         "bug": true
+       }
+     ]
+   }
+   ```
+
+   `kind` is `bug` when the replay fails and `property` when it passes; `--kind` sets it yourself. `runner` and `outDir` are defaults for the whole manifest, set with `--runner` and `--out-dir` when the file is created. Paths in `file` are relative to the manifest.
+
+   A `property` pin is a passing witness: a run you found interesting (a deep stream, a rare branch) that must keep passing. It exports to the same static test, with no planted bug.
+
+3. **List and remove.**
+
+   ```sh
+   tear pin list
+   tear pin remove chat-sse-race
+   ```
+
+   ```text
+   1 pin(s) in tear.pins.json (runner: vitest, outDir: tests/tear-regressions):
+     chat-sse-race                    bug      examples/two-host-race/chat.system.ts (tpbt1_VFBCVA...) [bug]
+   ```
+
+   The manifest stays sorted by id, so reviews see one entry added or removed.
+
+</Steps>
+
+## Export the pinned tests
+
+<Steps>
+
+1. **Generate the test files.**
+
+   ```sh
+   tear export --pins
+   ```
+
+   ```text
+   exported 1 pin(s) to tests/tear-regressions (1 written, 0 unchanged, vitest)
+   ```
+
+   ```ts title="tests/tear-regressions/chat-sse-race.dst.test.ts"
+   // Generated by `tear export examples/two-host-race/chat.system.ts --plant-bug --replay tpbt1_...`
+   import { test } from "vitest";
+   import { openSystem } from "@anomaly/tear/dst";
+
+   test("Two-host chat: the response clobbers the SSE event", async () => {
+     const sys = await openSystem("../../examples/two-host-race/chat.system.ts", {
+       seed: 12251668268787843473n,
+     });
+     try {
+       // Step 0: client/type
+       await sys.act("client", { kind: "type", text: "hi" });
+     } finally {
+       await sys.close();
+     }
+   });
+   ```
+
+   The generated test imports `openSystem` (or `openTest` for a local-host `*.tear.ts` file, `openComponent` for a `*.tear.tsx`), opens the test with the recorded seed, and runs the recorded actions. All three run the test's `state`, `act`, `reply` and `check` hooks around every step, so the assertions that caught the bug run here too.
+
+   The file carries a generated header; don't edit it. Change the test and pin again.
+
+2. **Run it in your test runner.**
+
+   ```sh
+   bunx vitest run tests/tear-regressions
+   ```
+
+   Vitest, Jest and Bun are all supported; pick one with `--runner`, either when the manifest is created or per export:
+
+   ```sh
+   tear export --pins --runner jest --out-dir tests/regressions
+   ```
+
+   The generated file imports `@anomaly/tear/dst`; add the package to your project's dev dependencies. See [Deterministic static tests](/tear-docs/mbt/dst-runners/) for the runner configuration.
+
+3. **Check it in CI.**
+
+   ```sh
+   tear export --pins --check
+   ```
+
+   ```text
+   pins export up-to-date (1 pin(s), vitest)
+   ```
+
+   `--check` exits 1 with a diff when a generated file is missing or out of date, so CI fails when someone changes a pin but forgets to regenerate. Run `tear export --pins` in the same job before the runner, or commit the generated files and check them:
+
+   ```sh
+   tear export --pins --check && bunx vitest run tests/tear-regressions
+   ```
+
+   `--prune` deletes generated files in `outDir` that no pin lists, leaving hand-written tests alone.
+
+4. **Check the bug still fails, and the fix passes.**
+
+   By default the exported test doesn't plant the bug: it verifies the fixed app. To prove the regression still catches the bug, export with `--include-bug`; the generated `openSystem` / `openTest` call then carries `bug: ...` and the test fails the same way. Use that in a one-off check when you need to see the bug caught again.
+
+</Steps>
+
+<Aside type="caution" title="What a pin replays">
+A token fixes the steps, the seed and every schedule tear chose. It does not make OS threads or processes tear doesn't start deterministic. A pin whose bug depends on those may pass on some machines; move the work onto a host scheduler or a system, as in the [flaky race guide](/tear-docs/guides/flaky-race/), and pin that. A token also means what its test meant when it was found: if a test's choices or actions change, replay it once (`tear pin` does this for you) before trusting the pin.
+</Aside>
+
+## Where to go next
+
+- The exported test's API: [Deterministic static tests in Vitest, Jest & Bun](/tear-docs/mbt/dst-runners/).
+- Every `tear pin` and `tear export` flag: [CLI reference](/tear-docs/reference/cli/).
+- Failure identities, which a pin keeps matching: [Failures and identity](/tear-docs/mbt/failures/).
+- Replaying manually: [Guided runs](/tear-docs/mbt/guided-runs/).
+
+<CardGrid>
+  <LinkCard title="Make a flaky race reproducible" href="/tear-docs/guides/flaky-race/" description="Put the interleaving under tear's control before you pin it." />
+  <LinkCard title="Test a TypeScript app" href="/tear-docs/guides/typescript-app/" description="Where the ledger race comes from, and how to fix it." />
+</CardGrid>

@@ -1,0 +1,247 @@
+---
+title: Single-file component testing
+description: Test a React, Preact, Vue or Svelte UI component deterministically in one *.tear.tsx or *.tear.jsx file with browser(), zero-config Bun.build or Vite, and cached builds.
+sidebar:
+  order: 4
+---
+
+import { Aside, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
+
+A full [deterministic system](/tear-docs/mbt/systems/) tests several apps talking to each other. When the bug you care about lives inside **one UI component**—debounced auto-save, stale async search responses, focus trapping, optimistic submit racing a cancel button—you don't need a separate app server, HTML shell or multi-file system.
+
+A **single-file component test** (`*.tear.tsx` or `*.tear.jsx`) is a test whose one host is a `browser()` host and whose file also exports the function that mounts the page. `tear test` bundles `mount()` once into a cached static bundle, serves it at `http://<node>.tear.localhost/` inside headless Chromium on tear's virtual clock and in-band switch, and runs the test against it. A component is a **one-node system**: the same `World`, choices, optional state, `reply`, `check` and service actions, with the component as the `ui` node.
+
+<Aside type="tip" title="When to use this">
+- You want to test a stateful UI component (React, Preact, Vue, Svelte, or plain DOM) against debounces, timers, keyboard focus, or out-of-order `fetch` replies from a stand-in API.
+- You want one `*.tear.tsx` file per component, runnable directly with `tear test`, with `--record` screenshots and `--replay` tokens.
+
+**When not to:** if the bug lives between a browser frontend and your real backend server, use a multi-node [browser system](/tear-docs/mbt/browser/) (`*.system.ts`). For simple static snapshots or pure visual layout checks, use your unit test runner or Playwright directly.
+</Aside>
+
+## The file
+
+A component test exports exactly two things:
+
+1. **`export default test({ hosts: { ui: browser({...}) }, ... })`**: the declaration. The `browser()` host drives the page; the test adds choices, optional state, `reply` and `check`.
+2. **`export function mount(root, ctx)`**: runs inside the browser page. `root` is the element to render into; `ctx` has `urls` (the base URL of every stand-in service, by name) and `bug` (the planted bug active in this trial, or `null`).
+
+There is no other shape: one `browser()` host, one test object, one `mount` export.
+
+```tsx title="examples/component-app/tests/modal.tear.tsx (trimmed)"
+import { assert, choice, expect, reply, test, type Choice, type OpenCall, type ReplyPart, type Sent, type World } from "@anomaly/tear/mbt";
+import { browser, type MountContext } from "@anomaly/tear-browser";
+import { createRoot } from "react-dom/client";
+import { MultiStepModal } from "@/components/MultiStepModal";
+import "@/styles.css";
+
+type UiAction = { kind: "open" } | { kind: "title"; text: string } | { kind: "click"; id: "next" | "submit" | "cancel" };
+type Action = { ui: UiAction } | { api: { call: string; part: ReplyPart } };
+interface Snap { step: string; items: string[]; focus: string }
+interface Ref { items: { text: string; pending: boolean; call?: string }[] }
+
+const snapOf = (w: World<Ref>): Snap => w.snapshots["ui"] as Snap;
+
+export default test<Action, Ref>({
+  id: "multi-step-modal",
+  bug: "cancel-race",
+  maxSteps: 12,
+  hosts: {
+    ui: browser<void, UiAction, Snap>({
+      build: "vite",
+      viewport: { width: 640, height: 420 },
+      act: async (page, a) => {
+        if (a.kind === "open") await page.click("#new-note");
+        else if (a.kind === "title") await page.fill("#title", a.text);
+        else await page.click(`#${a.id}`);
+      },
+      observe: (page) =>
+        page.evaluate(() => ({
+          step: document.getElementById("modal")?.dataset["step"] ?? "closed",
+          items: Array.from(document.querySelectorAll("#items li")).map((li) => li.textContent ?? ""),
+          focus: document.activeElement?.id ?? "",
+        })),
+    }),
+  },
+  services: ["api"],
+  state: (): Ref => ({ items: [] }),
+  choices(w): Choice<Action>[] {
+    const s = snapOf(w);
+    const out: Choice<Action>[] = w.calls.map((call) =>
+      choice<Action>({ api: { call: call.id, part: reply.json(200, { ok: true }) } }, 2),
+    );
+    if (s.step === "closed") out.push(choice({ ui: { kind: "open" } }, 2));
+    if (s.step === "step1") out.push(choice({ ui: { kind: "title", text: "Plan" } }, 4));
+    if (s.step === "step1") out.push(choice({ ui: { kind: "click", id: "next" } }, 2));
+    return out;
+  },
+  act(w, action) {
+    if ("ui" in action) w.hosts.ui.send(action.ui);
+    else w.services.api.reply(action.api.call, action.api.part);
+  },
+  reply(w, sent: Sent) {
+    // The page's rows show what the action did by the time the reply arrives.
+    const a = sent.action as UiAction;
+    if (a.kind === "click" && a.id === "submit") w.state.items.push({ text: snapOf(w).items.at(-1) ?? "", pending: true });
+  },
+  check(w) {
+    const s = snapOf(w);
+    expect(s.items, "items").toEqual(w.state.items.map((n) => n.text));
+    assert(s.step !== "closed" || !s.items.some((row) => row.startsWith("(pending) ")), "no-pending-when-closed");
+    const focus = s.step === "step1" ? ["title", "cancel", "next"] : s.step === "step2" ? ["owner", "cancel", "submit"] : null;
+    if (focus !== null) assert(focus.includes(s.focus), "focus-in-dialog", `focus is on "${s.focus}", outside the dialog`);
+  },
+});
+
+/** Runs in the page. */
+export function mount(root: HTMLElement, ctx: MountContext) {
+  createRoot(root).render(<MultiStepModal apiBase={ctx.urls["api"] ?? ""} bug={ctx.bug} />);
+}
+```
+
+The `ui` key is the component node. The browser host drives the page with `act` and reads it with `observe`; the test only sees the snapshot, the open calls and its own state. Actions offered under `ui` are sent with `w.hosts.ui.send(action)`, and service replies with `w.services.<name>.reply(call, part)`.
+
+## Options
+
+The test fields are those of every test; a component adds the browser host's options.
+
+| Field | Meaning |
+|---|---|
+| `hosts.ui` | The component's `browser({...})` host. Exactly one host. |
+| `services` | Fake services the component opens stand-ins for, by name. |
+| `horizonMs` | How far time advances by itself at quiet, per step. Default **0**: a component holds time. |
+| `bug`, `maxSteps`, `state`, `choices`, `act`, `reply`, `check` | As for any test. |
+
+`browser({...})` takes the page's `act`, `observe`, `build`, `viewport` and the adapter options in [Browser apps](/tear-docs/mbt/browser/). A component test must export `mount`; `tear test` checks that in the AST before it builds anything.
+
+## Virtual time: the horizon
+
+A component's host defaults to a horizon of **0**: when the page goes quiet after an action, virtual time stays at the current `T`. That lets the test choose exactly when a debounce fires:
+
+```ts
+choices: (w) => [
+  choice({ ui: { kind: "type", ch: "a" } }),
+  choice(env.advance(250)),   // past the search debounce
+],
+```
+
+Set `horizonMs: 250` when pending timers should just fire on every step, as they do in a [system](/tear-docs/mbt/systems/#time). Steps that don't move the clock share one instant, so the player spreads that instant's frames over them in order.
+
+## Three build modes
+
+`tear test` runs the component's bundler **once** in the parent `tear` process before any browser worker starts. Choose how your component is bundled via `browser({ build })`:
+
+<Tabs syncKey="component-build">
+<TabItem label="Zero-config Bun.build (default)">
+
+Omit `build` to use tear's built-in `bun build $TEAR_ENTRY_HTML --outdir $TEAR_OUT`. No bundler config is needed; TypeScript, JSX/TSX, CSS imports and `tsconfig.json` path aliases work out of the box.
+
+```ts
+hosts: {
+  ui: browser({
+    viewport: { width: 640, height: 360 },
+    act,
+    observe,
+  }),
+},
+```
+
+</TabItem>
+<TabItem label="Vite (build: &quot;vite&quot;)">
+
+Set `build: "vite"` to bundle with Vite, automatically inheriting your project's `vite.config.{ts,mts,mjs,js}` (plugins, CSS preprocessors, Tailwind, path aliases and defines).
+
+For production apps whose `vite.config.ts` includes deploy-only plugins (such as `vite-plugin-pwa` or `@sentry/vite-plugin`), pass `build: { vite: { excludePlugins, config? } }` to strip plugins by Vite `Plugin.name`, prefix, or common scoped plugin package name (e.g. `"@sentry/vite-plugin"`, `"@cloudflare/vite-plugin"`), or point at an alternate Vite config file. tear also sets `TEAR_COMPONENT_BUILD=1` during every component build if you prefer to guard plugins inside `vite.config.ts`.
+
+```ts
+hosts: {
+  ui: browser({
+    build: {
+      vite: {
+        excludePlugins: ["vite-plugin-pwa", "@sentry/vite-plugin"],
+        // config: "./vite.tear.config.ts",
+      },
+    },
+    viewport: { width: 480, height: 320 },
+    act,
+    observe,
+  }),
+},
+```
+
+</TabItem>
+<TabItem label="Custom build command">
+
+Pass a shell string, an argv array, or `{ command, cwd? }` to run any bundler (esbuild, Webpack, Rspack, Rsbuild, Parcel). tear invokes the command once with these environment variables:
+
+| Env var | Meaning |
+|---|---|
+| `TEAR_COMPONENT_BUILD` | Always set to `"1"` during any component build (`bun build`, Vite, or custom command). |
+| `TEAR_ENTRY_HTML` | Generated HTML entry document that mounts `<div id="root">` and loads `TEAR_ENTRY_JS`. |
+| `TEAR_ENTRY_JS` | Generated JS/TS entry module that calls your exported `mount(root, globalThis.__TEAR_MOUNT_CTX__)`. |
+| `TEAR_OUT` | Output directory where the bundler must write the built `index.html` and assets. |
+| `TEAR_DEPS_OUT` | Optional file path where a custom bundler can write newline-separated dependency paths to opt into `.tear-deps` caching. |
+
+```ts
+hosts: {
+  ui: browser({
+    build: {
+      command: ["bun", "run", "scripts/build-component.ts"],
+      cwd: ".",
+    },
+    act,
+    observe,
+  }),
+},
+```
+
+</TabItem>
+</Tabs>
+
+## Build caching and `--no-build`
+
+Component builds are content-addressed and cached under:
+
+```text
+<projectRoot>/node_modules/.cache/tear/builds/<cacheKey>/
+```
+
+The base cache key hashes the AST-split `mount-entry` and `host-entry` (not the raw `*.tear.tsx` file), generated entries, build spec, root config files and lockfile metadata—so editing only `choices`, `act` or `observe` hits the cache immediately without rebuilding. Both built-in bundlers (`bun build` and Vite) also write a `.tear-deps` module-graph manifest listing every real bundled file, including sibling `workspace:*` monorepo packages outside `<projectRoot>`, so only those exact dependencies are re-hashed on lookup. Up to 20 most-recently-used cached builds are kept automatically.
+
+- **Cache hit:** subsequent `tear test` runs (including test-only edits) skip bundling completely and start Chromium immediately.
+- **`--no-build`:** immediately reuses the latest cached build for that component file without hashing or re-running the bundler.
+- **`TEAR_NO_BUILD_CACHE=1`:** bypass the cache and force a fresh build.
+
+```sh
+tear test examples/component-app/tests/combobox.tear.tsx            # builds and caches once
+tear test examples/component-app/tests/combobox.tear.tsx --no-build # reuses the cached build
+TEAR_NO_BUILD_CACHE=1 tear test examples/component-app/tests/combobox.tear.tsx
+```
+
+## Examples in `examples/component-app/`
+
+`examples/component-app/` is a React + Vite app with three single-file component tests, each with a planted bug that `tear test --plant-bug` finds and shrinks:
+
+<FileTree>
+- examples/component-app/
+  - src/components/
+    - RichEditor.tsx undo/redo + 300 ms debounced auto-save + dirty indicator
+    - AsyncSearchCombobox.tsx 250 ms debounced search + keyboard navigation
+    - MultiStepModal.tsx 2-step form + focus trap + optimistic submit & cancel
+  - tests/
+    - editor.tear.tsx zero-config `Bun.build`, planted `stale-dirty` bug
+    - combobox.tear.tsx `build: "vite"` + stand-in `search` API, planted `stale-response` bug
+    - modal.tear.tsx `build: "vite"` + stand-in `api`, planted `cancel-race` bug
+</FileTree>
+
+```sh
+tear test examples/component-app/tests/editor.tear.tsx --plant-bug
+tear test examples/component-app/tests/combobox.tear.tsx --plant-bug
+tear test examples/component-app/tests/modal.tear.tsx --plant-bug
+```
+
+## Next
+
+- [Browser apps](/tear-docs/mbt/browser/): how `@anomaly/tear-browser` runs headless Chromium with CDP `VirtualTime`, `BeginFrame`, in-band `fetch`/`EventSource`/`WebSocket`, and `--record` screenshots.
+- [Deterministic systems](/tear-docs/mbt/systems/): the test API a component reuses, and the switch between nodes.
+- [External services](/tear-docs/mbt/external-services/): stand-in APIs and out-of-order replies.
+- [Watching runs](/tear-docs/mbt/visualizer/): `tear view` and `--explore`.

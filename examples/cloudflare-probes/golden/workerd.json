@@ -1,0 +1,884 @@
+{
+  "recordedFrom": {
+    "target": "workerd via Miniflare",
+    "miniflare": "4.20260730.0",
+    "workerd": "1.20260730.1",
+    "compatibilityDate": "2026-07-30"
+  },
+  "traces": {
+    "storage-transaction": {
+      "probe": "storage-transaction",
+      "steps": [
+        {
+          "step": "read-initial",
+          "status": 200,
+          "body": {
+            "a": null,
+            "b": null
+          }
+        },
+        {
+          "step": "fail",
+          "status": 500,
+          "body": {
+            "committed": false,
+            "seenInside": {
+              "a": 1,
+              "b": 2
+            },
+            "error": "planned failure after both writes"
+          }
+        },
+        {
+          "step": "read-after-fail",
+          "status": 200,
+          "body": {
+            "a": null,
+            "b": null
+          }
+        },
+        {
+          "step": "ok",
+          "status": 200,
+          "body": {
+            "committed": true
+          }
+        },
+        {
+          "step": "read-after-ok",
+          "status": 200,
+          "body": {
+            "a": 10,
+            "b": 20
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
+    },
+    "alarm-fires": {
+      "probe": "alarm-fires",
+      "steps": [
+        {
+          "step": "set-60s",
+          "status": 200,
+          "body": {
+            "pending": true,
+            "scheduledIn": 60000
+          }
+        },
+        {
+          "step": "state-60s",
+          "status": 200,
+          "body": {
+            "pending": true,
+            "scheduledIn": 60000,
+            "alarmRuns": 0,
+            "alarmSawPending": null
+          }
+        },
+        {
+          "step": "set-120s",
+          "status": 200,
+          "body": {
+            "pending": true,
+            "scheduledIn": 120000
+          }
+        },
+        {
+          "step": "state-120s",
+          "status": 200,
+          "body": {
+            "pending": true,
+            "scheduledIn": 120000,
+            "alarmRuns": 0,
+            "alarmSawPending": null
+          }
+        },
+        {
+          "step": "set-50ms",
+          "status": 200,
+          "body": {
+            "pending": true,
+            "scheduledIn": 50
+          }
+        },
+        {
+          "step": "state-fired",
+          "status": 200,
+          "body": {
+            "pending": false,
+            "scheduledIn": null,
+            "alarmRuns": 1,
+            "alarmSawPending": false
+          }
+        },
+        {
+          "step": "state-later",
+          "status": 200,
+          "body": {
+            "pending": false,
+            "scheduledIn": null,
+            "alarmRuns": 1,
+            "alarmSawPending": false
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
+    },
+    "eviction-keeps-storage": {
+      "probe": "eviction-keeps-storage",
+      "steps": [
+        {
+          "step": "write-1",
+          "status": 200,
+          "body": {
+            "memCount": 1,
+            "persisted": 1
+          }
+        },
+        {
+          "step": "write-2",
+          "status": 200,
+          "body": {
+            "memCount": 2,
+            "persisted": 2
+          }
+        },
+        {
+          "step": "read-before",
+          "status": 200,
+          "body": {
+            "memCount": 2,
+            "persisted": 2,
+            "alarmPending": true,
+            "alarmScheduledIn": 3600000
+          }
+        },
+        {
+          "step": "read-after-restart",
+          "status": 200,
+          "body": {
+            "memCount": 0,
+            "persisted": 2,
+            "alarmPending": true,
+            "alarmScheduledIn": 3600000
+          }
+        },
+        {
+          "step": "write-3",
+          "status": 200,
+          "body": {
+            "memCount": 1,
+            "persisted": 3
+          }
+        },
+        {
+          "step": "abort",
+          "status": 500,
+          "body": {
+            "error": "stub.fetch threw",
+            "message": "probe eviction"
+          }
+        },
+        {
+          "step": "read-after-abort",
+          "status": 200,
+          "body": {
+            "memCount": 0,
+            "persisted": 3,
+            "alarmPending": true,
+            "alarmScheduledIn": 3600000
+          }
+        },
+        {
+          "step": "cleanup",
+          "status": 200,
+          "body": {
+            "alarmPending": false
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
+    },
+    "input-gate-holds": {
+      "probe": "input-gate-holds",
+      "steps": [
+        {
+          "step": "A",
+          "status": 200,
+          "body": {
+            "fetched": {
+              "released": true
+            },
+            "log": [
+              "A:enter",
+              "A:exit"
+            ]
+          }
+        },
+        {
+          "step": "B",
+          "status": 200,
+          "body": {
+            "log": [
+              "A:enter",
+              "A:exit",
+              "B:enter"
+            ]
+          }
+        },
+        {
+          "step": "log",
+          "status": 200,
+          "body": {
+            "log": [
+              "A:enter",
+              "A:exit",
+              "B:enter"
+            ],
+            "receipt": null
+          }
+        }
+      ],
+      "outbound": [
+        {
+          "method": "POST",
+          "url": "http://sync.tear.test/blocked",
+          "contentType": null,
+          "body": ""
+        },
+        {
+          "method": "POST",
+          "url": "http://sync.tear.test/dispatched",
+          "contentType": null,
+          "body": ""
+        }
+      ],
+      "notes": {}
+    },
+    "outbound-fetch": {
+      "probe": "outbound-fetch",
+      "steps": [
+        {
+          "step": "A",
+          "status": 200,
+          "body": {
+            "status": 201,
+            "receipt": {
+              "chargeId": "ch_1",
+              "amount": 42
+            },
+            "log": [
+              "A:enter",
+              "B:enter",
+              "A:fetched"
+            ]
+          }
+        },
+        {
+          "step": "B",
+          "status": 200,
+          "body": {
+            "log": [
+              "A:enter",
+              "B:enter"
+            ]
+          }
+        },
+        {
+          "step": "log",
+          "status": 200,
+          "body": {
+            "log": [
+              "A:enter",
+              "B:enter",
+              "A:fetched"
+            ],
+            "receipt": {
+              "chargeId": "ch_1",
+              "amount": 42
+            }
+          }
+        }
+      ],
+      "outbound": [
+        {
+          "method": "POST",
+          "url": "http://payments.tear.test/charge",
+          "contentType": "application/json",
+          "body": {
+            "seat": "12A",
+            "amount": 42
+          }
+        }
+      ],
+      "notes": {
+        "bCompletedBeforeOutboundReply": true
+      }
+    },
+    "d1": {
+      "probe": "d1",
+      "steps": [
+        {
+          "step": "exec",
+          "status": 200,
+          "body": {
+            "count": 2
+          }
+        },
+        {
+          "step": "run",
+          "status": 200,
+          "body": {
+            "changes": 1,
+            "last_row_id": 3,
+            "results": []
+          }
+        },
+        {
+          "step": "all",
+          "status": 200,
+          "body": {
+            "changes": 0,
+            "results": [
+              {
+                "id": 1,
+                "v": "a"
+              },
+              {
+                "id": 2,
+                "v": "b"
+              },
+              {
+                "id": 3,
+                "v": "c"
+              }
+            ]
+          }
+        },
+        {
+          "step": "first",
+          "status": 200,
+          "body": {
+            "row": {
+              "id": 2,
+              "v": "b"
+            }
+          }
+        },
+        {
+          "step": "first-column",
+          "status": 200,
+          "body": {
+            "row": "b"
+          }
+        },
+        {
+          "step": "first-none",
+          "status": 200,
+          "body": {
+            "row": null
+          }
+        },
+        {
+          "step": "first-bad-column",
+          "status": 200,
+          "body": {
+            "error": "D1_COLUMN_NOTFOUND: Column not found (nope)"
+          }
+        },
+        {
+          "step": "raw",
+          "status": 200,
+          "body": {
+            "rows": [
+              [
+                "id",
+                "v"
+              ],
+              [
+                1,
+                "a"
+              ],
+              [
+                2,
+                "b"
+              ]
+            ]
+          }
+        },
+        {
+          "step": "bind-bool",
+          "status": 200,
+          "body": {
+            "row": 1
+          }
+        },
+        {
+          "step": "duplicate",
+          "status": 200,
+          "body": {
+            "error": "D1_ERROR: UNIQUE constraint failed: t.v: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)"
+          }
+        },
+        {
+          "step": "syntax",
+          "status": 200,
+          "body": {
+            "error": "D1_ERROR: near \"selec\": syntax error: SQLITE_ERROR"
+          }
+        },
+        {
+          "step": "batch-fails",
+          "status": 200,
+          "body": {
+            "error": "D1_ERROR: UNIQUE constraint failed: t.v: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)"
+          }
+        },
+        {
+          "step": "after-failed-batch",
+          "status": 200,
+          "body": {
+            "changes": 0,
+            "results": [
+              {
+                "v": "a"
+              },
+              {
+                "v": "b"
+              },
+              {
+                "v": "c"
+              }
+            ]
+          }
+        },
+        {
+          "step": "batch-ok",
+          "status": 200,
+          "body": {
+            "results": [
+              {
+                "changes": 1,
+                "last_row_id": 4,
+                "results": []
+              },
+              {
+                "changes": 0,
+                "results": [
+                  {
+                    "n": 4
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "step": "clock",
+          "status": 200,
+          "body": {
+            "row": {
+              "t": "text",
+              "u": "integer",
+              "r": "integer",
+              "b": 8
+            }
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
+    },
+    "kv": {
+      "probe": "kv",
+      "steps": [
+        {
+          "step": "get-missing",
+          "status": 200,
+          "body": {
+            "value": null
+          }
+        },
+        {
+          "step": "put-a",
+          "status": 200,
+          "body": {
+            "ok": null
+          }
+        },
+        {
+          "step": "put-b",
+          "status": 200,
+          "body": {
+            "ok": null
+          }
+        },
+        {
+          "step": "put-c",
+          "status": 200,
+          "body": {
+            "ok": null
+          }
+        },
+        {
+          "step": "get-a",
+          "status": 200,
+          "body": {
+            "value": "1"
+          }
+        },
+        {
+          "step": "get-b-json",
+          "status": 200,
+          "body": {
+            "value": {
+              "x": 2
+            }
+          }
+        },
+        {
+          "step": "meta-a",
+          "status": 200,
+          "body": {
+            "value": "1",
+            "metadata": {
+              "m": 1
+            }
+          }
+        },
+        {
+          "step": "meta-missing",
+          "status": 200,
+          "body": {
+            "value": null,
+            "metadata": null
+          }
+        },
+        {
+          "step": "list",
+          "status": 200,
+          "body": {
+            "keys": [
+              {
+                "name": "a",
+                "metadata": {
+                  "m": 1
+                }
+              },
+              {
+                "name": "b"
+              },
+              {
+                "name": "c"
+              }
+            ],
+            "list_complete": true,
+            "cursor": null
+          }
+        },
+        {
+          "step": "list-page",
+          "status": 200,
+          "body": {
+            "keys": [
+              {
+                "name": "a",
+                "metadata": {
+                  "m": 1
+                }
+              },
+              {
+                "name": "b"
+              }
+            ],
+            "list_complete": false,
+            "cursor": "Yg=="
+          }
+        },
+        {
+          "step": "list-next",
+          "status": 200,
+          "body": {
+            "keys": [
+              {
+                "name": "c"
+              }
+            ],
+            "list_complete": true,
+            "cursor": null
+          }
+        },
+        {
+          "step": "list-prefix",
+          "status": 200,
+          "body": {
+            "keys": [
+              {
+                "name": "b"
+              }
+            ],
+            "list_complete": true,
+            "cursor": null
+          }
+        },
+        {
+          "step": "overwrite-a",
+          "status": 200,
+          "body": {
+            "ok": null
+          }
+        },
+        {
+          "step": "get-a-again",
+          "status": 200,
+          "body": {
+            "value": "one",
+            "metadata": null
+          }
+        },
+        {
+          "step": "delete-a",
+          "status": 200,
+          "body": {
+            "ok": null
+          }
+        },
+        {
+          "step": "get-deleted",
+          "status": 200,
+          "body": {
+            "value": null
+          }
+        },
+        {
+          "step": "empty-key",
+          "status": 200,
+          "body": {
+            "error": "Key name cannot be empty."
+          }
+        },
+        {
+          "step": "short-ttl",
+          "status": 200,
+          "body": {
+            "error": "KV PUT failed: 400 Invalid expiration_ttl of 10. Expiration TTL must be at least 60."
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
+    },
+    "queues": {
+      "probe": "queues",
+      "steps": [
+        {
+          "step": "send",
+          "status": 200,
+          "body": {
+            "sent": 3
+          }
+        },
+        {
+          "step": "log",
+          "status": 200,
+          "body": {
+            "count": 4,
+            "entries": [
+              {
+                "queue": "probe-jobs",
+                "body": {
+                  "id": "one"
+                },
+                "attempts": 1
+              },
+              {
+                "queue": "probe-jobs",
+                "body": {
+                  "id": "retry"
+                },
+                "attempts": 1
+              },
+              {
+                "queue": "probe-jobs",
+                "body": {
+                  "id": "retry"
+                },
+                "attempts": 2
+              },
+              {
+                "queue": "probe-jobs",
+                "body": {
+                  "id": "two"
+                },
+                "attempts": 1
+              }
+            ]
+          }
+        },
+        {
+          "step": "log-later",
+          "status": 200,
+          "body": {
+            "count": 4,
+            "entries": [
+              {
+                "queue": "probe-jobs",
+                "body": {
+                  "id": "one"
+                },
+                "attempts": 1
+              },
+              {
+                "queue": "probe-jobs",
+                "body": {
+                  "id": "retry"
+                },
+                "attempts": 1
+              },
+              {
+                "queue": "probe-jobs",
+                "body": {
+                  "id": "retry"
+                },
+                "attempts": 2
+              },
+              {
+                "queue": "probe-jobs",
+                "body": {
+                  "id": "two"
+                },
+                "attempts": 1
+              }
+            ]
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
+    },
+    "hibernating-websockets": {
+      "probe": "hibernating-websockets",
+      "steps": [
+        {
+          "step": "reply-1",
+          "status": 0,
+          "body": {
+            "echo": "hi",
+            "n": 1,
+            "mem": 1,
+            "tags": [
+              "room"
+            ]
+          }
+        },
+        {
+          "step": "sockets-1",
+          "status": 200,
+          "body": {
+            "all": 1,
+            "tagged": 1,
+            "attachments": [
+              {
+                "n": 1
+              }
+            ],
+            "closed": null
+          }
+        },
+        {
+          "step": "reply-after-hibernation",
+          "status": 0,
+          "body": {
+            "echo": "again",
+            "n": 2,
+            "mem": 1,
+            "tags": [
+              "room"
+            ]
+          }
+        },
+        {
+          "step": "sockets-after-hibernation",
+          "status": 200,
+          "body": {
+            "all": 1,
+            "tagged": 1,
+            "attachments": [
+              {
+                "n": 2
+              }
+            ],
+            "closed": null
+          }
+        },
+        {
+          "step": "closed",
+          "status": 200,
+          "body": {
+            "all": 0,
+            "tagged": 0,
+            "attachments": [],
+            "closed": {
+              "code": 1000,
+              "reason": "done",
+              "wasClean": true
+            }
+          }
+        },
+        {
+          "step": "server-close",
+          "status": 0,
+          "body": "close:4000:bye"
+        },
+        {
+          "step": "sockets-end",
+          "status": 200,
+          "body": {
+            "all": 0,
+            "tagged": 0,
+            "attachments": [],
+            "closed": {
+              "code": 4000,
+              "reason": "bye",
+              "wasClean": true
+            }
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
+    },
+    "wait-until": {
+      "probe": "wait-until",
+      "steps": [
+        {
+          "step": "respond",
+          "status": 200,
+          "body": {
+            "returned": true
+          }
+        },
+        {
+          "step": "object-write",
+          "status": 200,
+          "body": {
+            "wu": 1
+          }
+        },
+        {
+          "step": "kv-write",
+          "status": 200,
+          "body": {
+            "value": "written"
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
+    }
+  }
+}

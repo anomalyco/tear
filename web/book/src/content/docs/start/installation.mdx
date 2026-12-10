@@ -1,0 +1,243 @@
+---
+title: Installation
+description: What each layer of tear needs, how to build the tear CLI, and how to check your machine with tear doctor.
+sidebar:
+  order: 2
+---
+
+import { Aside, LinkCard, CardGrid, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+This page covers what you need for each part of tear, how to build the `tear` command-line tool, and how to check your machine. You only need the parts you'll use: a property test in a TypeScript project needs nothing but Bun.
+
+<Aside type="tip" title="When to use this">
+Follow this page once per machine. Install the CLI first: everything in the [Quickstart](/tear-docs/start/quickstart/) needs it. Not sure which parts you'll use? See [Choosing a layer](/tear-docs/start/choosing-a-layer/).
+</Aside>
+
+## What each layer needs
+
+| You want to use | You need | Runs on |
+|---|---|---|
+| **The `tear` CLI & TypeScript SDK** (`@anomaly/tear`) | Bun or Node.js (installs the prebuilt native `tear` binary automatically); Rust and Cargo (stable) only to build from source | Linux, macOS, Windows |
+| **Model-based tests in TypeScript** (`@anomaly/tear/mbt`: `*.tear.ts`, `*.system.ts`, `*.tear.tsx`) | The `tear` CLI and Bun; Node.js 26 or later only for `js({ engine: "node" })` hosts; `ffmpeg` only for `tear view --video` | Linux, macOS, Windows |
+| **Model-based tests in Rust** (`tear-host`) | Rust and Cargo; the test is a crate binary that calls `serve_tests`, built and run by `tear test` | Linux, macOS, Windows |
+| **Model-based tests in Swift** (`TearHost`) | Swift 6.0 or later; the test is a host binary that calls `serveTests` | Linux, macOS |
+| **Hosts** in TypeScript, Rust or Swift | Bun (`@anomaly/tear/host`), Cargo (`tear-host`), Swift 6.0+ (`TearHost`) | Linux, macOS, Windows (Swift: Linux, macOS) |
+| **Browser components** (`*.tear.tsx`) | `@anomaly/tear-browser` (Playwright/Chromium) | Linux, macOS, Windows |
+| **Cloudflare apps** (Workers, Durable Objects, D1, KV) | `@anomaly/tear-cloudflare` (`workerd`) | Linux, macOS, Windows |
+| **Property tests in TypeScript** (`@anomaly/tear/pbt`) | Bun or Node.js. Adapters also exist for Node.js's `node:test`, Vitest and Jest. | Linux, macOS, Windows |
+| **Property tests in Rust** (`tear-pbt`) | Rust and Cargo | Linux, macOS, Windows |
+| **Property tests in Swift** (`TearPBT`) | Swift 6.0 or later (macOS 15+, iOS 18+), or Swift 6.2 or later on Linux | Linux, macOS |
+| **Static DST tests** (`tear export` into `@anomaly/tear/vitest`, `/jest`, `/bun`) | The `tear` CLI and the runner you target | Linux, macOS, Windows |
+| **Cross-language conformance** (`tear pbt verify`) | Bun, Python 3, Rust and Swift | Linux, macOS |
+
+tear's own development uses Rust 1.98, Bun 1.4 and Swift 6.2.3. Older stable toolchains may work but aren't tested.
+
+<Aside type="note" title="TypeScript via npm; Rust & Swift via checkout or Git">
+TypeScript projects install the all-in-one `@anomaly/tear` npm package (the native `tear` CLI binary via platform optional dependencies, plus `/pbt`, `/mbt`, `/host`, `/dst`, `/bun`, `/vitest`, and `/jest` exports), plus the optional `@anomaly/tear-browser` and `@anomaly/tear-cloudflare` adapters. Rust and Swift libraries come from a local checkout (or Git repository) via `tear init --kind host`.
+</Aside>
+
+## Install for TypeScript (npm)
+
+```sh
+bun add -d @anomaly/tear
+# or
+npm install -D @anomaly/tear
+```
+
+Optional platform adapters:
+
+```sh
+bun add -d @anomaly/tear-browser     # Playwright/Chromium browser() and *.tear.tsx components
+bun add -d @anomaly/tear-cloudflare  # Cloudflare Workers, Durable Objects, D1 and KV
+```
+
+Verify the bundled CLI binary works:
+
+```sh
+bunx tear --version
+```
+
+### Install the agent skill
+
+The package ships tear's agent skill at `node_modules/@anomaly/tear/skills/tear/SKILL.md`, and `tear skill` prints it. Save it where your agent loads skills:
+
+```sh
+npx -y @anomaly/tear skill > .agents/skills/tear/SKILL.md   # Claude Code: .claude/skills/tear/SKILL.md
+                                                            # OpenCode: .opencode/skills/tear/SKILL.md
+```
+
+Without npm, the `tear` binary on your `PATH` prints the same file:
+
+```sh
+tear skill > .agents/skills/tear/SKILL.md
+```
+
+## Install the CLI standalone (from release or source)
+
+`tear` is one binary. If you aren't using npm, install it from a prebuilt release asset, checked against a pinned SHA-256, or build it from source.
+
+<Steps>
+
+1. **Clone the repository.** The Rust and Swift libraries come from a checkout, and so does the installer.
+
+   ```sh
+   git clone https://github.com/anomalyco/tear
+   cd tear
+   ```
+
+2. **Install `tear`.**
+   
+   ```sh
+   sh install.sh
+   ```
+
+   `install.sh` looks up the prebuilt `tear` for your machine in the table at its top, downloads it, checks it against the SHA-256 pinned there, and installs it as `~/.local/bin/tear` (`--dir DIR` puts it elsewhere). An asset whose hash doesn't match is refused and nothing is installed. When no asset is pinned for your machine, or with `--from-source`, it builds `tear` with `cargo install --locked` instead, from the checkout (or from the Git repository when the script runs on its own), which needs Rust and Cargo. The script works on its own too, without a checkout. Building directly works as well:
+
+   ```sh
+   cargo install --locked --path crates/tear-cli
+   ```
+
+   which puts `tear` in `~/.cargo/bin`. Make sure the directory you installed into is on your `PATH`.
+
+3. **Check it works.**
+
+   ```sh
+   tear --version
+   tear --help
+   ```
+
+   You should see the version, then:
+
+   ```text
+   tear — run tests against real apps, deterministic systems, and property-based conformance
+
+   USAGE:
+     tear <COMMAND> [OPTIONS]
+
+   COMMANDS:
+     test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
+               and host commands (guided, --replay, --shrink, --record)
+     export    Compile a tpbt1_ replay token (or tear.pins.json) into standalone Vitest, Jest, or Bun tests
+     pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
+     view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video
+     det       Print Ring 0-2 determinism environment (env) or exec a command inside it (exec)
+     pbt       Cross-language property-based testing conformance (verify)
+     doctor    Check the host OS and architecture and the toolchains tear uses (cargo, bun, node, swift, ffmpeg)
+     init      Scaffold a test, a tear-pbt setup, or a host process (--kind test|pbt|host)
+     skill     Print the tear agent skill (skills/tear/SKILL.md) to stdout
+   ```
+
+   Every subcommand has its own help, for example `tear test --help`.
+
+4. **Try it on a bundled example.** From the checkout, `tear` finds the examples under `examples/` by itself:
+
+   ```sh
+   tear test examples/counter --plant-bug
+   ```
+
+   The first run builds the example crate, so it takes a little longer. You can also point `tear test` at a test file, a system, a component or a Rust crate.
+
+</Steps>
+
+Every command prints readable text on a terminal and takes `--json` (one JSON document on stdout) and `--out <FILE>` (the full JSON report saved to a file) for scripts. Exit codes are the same everywhere:
+
+| Code | Meaning |
+|---|---|
+| `0` | pass |
+| `1` | fail: a test failed |
+| `2` | inconclusive: a shrink of a token that passes, or a broken run |
+| `3` | usage, build or infrastructure error |
+
+## Set up a project
+
+### A TypeScript test
+
+```sh
+tear init my-test
+cd my-test && bun install
+tear test my-test.tear.ts
+```
+
+The scaffold is one `*.tear.ts` file with a small app, its choices, an optional oracle and its assertions. The [Quickstart](/tear-docs/start/quickstart/) walks through it. For a test against a real product, write the app behind `open` and `act`, or serve it from a [host process](/tear-docs/mbt/hosts/).
+
+### A host process
+
+A host serves one or more tests over tear's protocol. Scaffold one in the language of the product:
+
+```sh
+tear init my-ts-host --kind host --lang typescript
+tear init my-rust-host --kind host --lang rust
+tear init my-swift-host --kind host --lang swift
+```
+
+A TypeScript host runs with `tear test --host 'bun host.ts'`; a Rust crate is found and built by `tear test path/to/Cargo.toml`; a Swift host is a binary you build and pass to `tear test --host`. Each scaffold implements the same `Test` / `TearTest` hooks: `open`, `choices`, `act`, `check`.
+
+### Property tests
+
+You don't install the property-testing libraries globally. Scaffold a project, or add the library to an existing one:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```sh
+    tear init my-ts-props --lang typescript
+    cd my-ts-props && bun install && bun test
+    ```
+    The scaffold's `package.json` depends on `@anomaly/tear`, whose `/pbt` subpath is the property-testing library. In an existing project: `npm install --save-dev @anomaly/tear` (or `bun add -d @anomaly/tear`), then import from `@anomaly/tear/pbt`.
+  </TabItem>
+  <TabItem label="Rust">
+    ```sh
+    tear init my-rust-props --lang rust
+    cargo test --manifest-path my-rust-props/Cargo.toml
+    ```
+    In an existing crate, add `tear-pbt = { path = "<tear>/crates/tear-pbt" }` under `[dev-dependencies]`.
+  </TabItem>
+  <TabItem label="Swift">
+    ```sh
+    tear init MySwiftProps --lang swift
+    swift test -j 2 --package-path MySwiftProps
+    ```
+    The scaffold's `Package.swift` depends on the checkout by path and uses the `TearPBT` and `TearPBTSwiftTesting` products.
+  </TabItem>
+</Tabs>
+
+## Native determinism (Ring 1)
+
+Ring 1 (`tear-det`) is **default-on across all three desktop platforms**, with no manual setup required:
+
+| Platform | Architectures | Native shim & sandbox |
+|---|---|---|
+| **Linux** | x86_64, ARM64 | `libtear_det.so` (`LD_PRELOAD` + user/net/PID/UTS namespaces) |
+| **macOS** | ARM64 (Apple Silicon) & Intel | `libtear_det.dylib` + `tear_spawn` (Seatbelt sandbox) |
+| **Windows** | x64 & ARM64 | `tear_det.dll` + `tear_launch.exe` (Detours inline hooks, 0 Defender detections) |
+
+Non-browser process hosts launched by `tear test`, workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest`, and `@anomaly/tear/bun`, and processes started with `tear det exec` enable Ring 1 by default (set `TEAR_DET=0` to opt out for debugging). `browser()` hosts (including `*.tear.tsx` components) use Ring-2 CDP `VirtualTime`, and local-host tests can opt into Ring 1 with `TEAR_DET=1`.
+
+## Check your machine
+
+```sh
+tear doctor
+```
+
+`tear doctor` reports your OS and architecture and which of the toolchains tear uses are on your `PATH`: `cargo` and `rustc` (Rust hosts and property tests), `bun` (TypeScript tests, hosts, systems and property tests; `TEAR_BUN` overrides it), and, optionally, `node` (`js({ engine: "node" })` hosts in systems; `TEAR_NODE` overrides it), `swift` (Swift hosts and `TearPBT`) and `ffmpeg` (`tear view --video`; `TEAR_FFMPEG` overrides it). A machine with everything installed prints lines like these:
+
+```text
+PASS tear doctor
+  Host: linux/x86_64
+  cargo: cargo 1.98.1 (797e8a9bc 2026-08-05)
+  rustc: rustc 1.98.1 (48a229cea 2026-09-01)
+  bun: 1.4.2
+  node: v26.7.0
+  swift: Swift version 6.2.3 (swift-6.2.3-RELEASE)
+  ffmpeg: ffmpeg version n9.0.1 Copyright (c) 2000-2026 the FFmpeg developers
+```
+
+A missing toolchain is listed as `not found`, with what it's for, and never fails the check: install only what the parts you use need. `tear doctor` exits with `0` on Linux and macOS, and with `2` on any other OS, where tear is untested. `tear doctor --json` reports the same as one JSON document, with a `toolchains` entry per tool.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Quickstart" href="/tear-docs/start/quickstart/" description="Scaffold a test and find, shrink and replay a bug." />
+  <LinkCard title="Choosing a layer" href="/tear-docs/start/choosing-a-layer/" description="Decide which part of tear fits what you're testing." />
+  <LinkCard title="Writing tests" href="/tear-docs/mbt/writing-tests/" description="The test object: choices, optional state and assertions." />
+  <LinkCard title="CLI reference" href="/tear-docs/reference/cli/" description="Every command and flag." />
+</CardGrid>

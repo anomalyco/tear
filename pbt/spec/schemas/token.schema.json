@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tear.dev/pbt/spec/schemas/token.schema.json",
+  "title": "Decoded tpbt1_ Replay Token",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "seed",
+    "tape"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "seed": {
+      "$ref": "tape.schema.json#/$defs/u64String"
+    },
+    "tape": {
+      "$ref": "tape.schema.json"
+    }
+  }
+}

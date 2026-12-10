@@ -1,0 +1,173 @@
+---
+title: Shrinking and replay
+description: How tear shrinks failures to a minimal case, what a replay token holds, and how the failure database and health checks work.
+sidebar:
+  order: 8
+---
+
+import { Aside, Steps, LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+A failing property is only useful if the failure is **small** and **repeatable**. This page explains how tear gets both: how a property run is ordered, how shrinking works on recorded choices, what's inside a `tpbt1_` replay token, what the `.tear-failures/` directory is for, and which health checks can fail a test that didn't find a bug. Everything here is the same in TypeScript, Rust and Swift.
+
+<Aside type="tip" title="When to use this">
+Read this page when you want to:
+
+- understand a report: why 53 choices became 21, why a test says `FlakyFailure`;
+- replay a failure from CI on your machine;
+- decide what to do with `.tear-failures/` and how to keep a fixed bug fixed;
+- silence a health check you've judged to be wrong for one property.
+
+You don't need it to write properties: the defaults are meant to work.
+</Aside>
+
+## The five phases of a run
+
+Every property runs these phases inside one test case:
+
+<Steps>
+
+1. **Examples.** Cases pinned with `.example(…)` (or `examples:` in Swift) run first. An `xfail` example must fail.
+2. **Saved failures.** Each token in the property's failure file is replayed. If one still fails, tear re-shrinks it and stops there.
+3. **Random exploration.** Up to the profile's run count (100 in `pr`). About one draw in eight is biased toward edge cases: bounds, zero, empty, special floats, unusual characters. It's on by default; switch it off for one generator with `.edges(false)` ([details](/tear-docs/pbt/data-generation/#edge-cases-per-generator)). If the property declares [coverage requirements](/tear-docs/pbt/data-generation/#requiring-coverage) that are still uncertain, exploration continues in batches of 100.
+4. **Targeting.** If the property called `target(score, label)`, tear spends extra runs mutating the best inputs found so far to push each label's score higher (50 steps in `pr`). Scores must be finite.
+5. **Shrinking**, if anything failed. If everything passed, the coverage check runs instead: every `cover` requirement must be met.
+
+</Steps>
+
+## Shrinking works on choices, not values
+
+Generators don't produce values directly. Each one makes a series of **choices**, small integers, and the value is built from them. tear records every choice in a **tape**. To shrink, it edits the tape (deletes choices, lowers them, swaps them) and rebuilds the value by running your generators again on the edited tape.
+
+That has three consequences:
+
+- **Any generator shrinks**, however you combine `map`, `flatMap`, `filter` and records. You never write a shrinker.
+- **Shrunk values are always valid.** They come out of your own generators, so a "user with an id between 1 and 10,000" stays one.
+- **"Smaller" has one meaning:** a shorter tape is simpler; for equal lengths, smaller choices are simpler. Each generator's choices are arranged so simpler choices give simpler values: 0 rather than 1,000, fewer list elements, `"a"` rather than `"中"`, the first `oneOf` branch.
+
+The passes run in a fixed order until none of them makes progress, or the profile's budget (1,000 shrink trials in `pr`) runs out:
+
+| Pass | What it tries |
+|---|---|
+| Zero spans | reset a whole sub-value (an argument, an element) to its simplest form |
+| Delete elements | remove list, set and map elements |
+| Minimize choices | binary-search each choice toward its simplest value |
+| Swap and sort | reorder neighbouring choices and collection elements |
+| Redistribute pairs | lower two coupled numbers together, or move value from one to another while keeping their sum |
+
+The last pass is what lets a pair that fails only when `a + b >= 1000` keep shrinking by moving value from one number to the other, where lowering either one alone would make the failure disappear.
+
+### Shrinking stays on the same bug
+
+Every failure has an identity, its **origin**: a failed assertion (`assertionFailed`) or an unexpected exception or panic (`defect`). In TypeScript, a thrown `TypeError`, `ReferenceError`, `RangeError` or `SyntaxError` (including subclasses) is a defect; any other thrown value -- a plain `Error`, a string, or a failed `expect`/`assert` -- is an assertion failure. A shrink candidate only counts if it fails with the **same** origin, so shrinking can't wander off to a different, easier bug: an assertion failure doesn't shrink into a crash on an empty input, and a crash doesn't shrink into an assertion.
+
+If a candidate fails with a different origin, that's a second bug. tear keeps up to four of them, shrinks each one separately (with a quarter of the budget), and lists them in the report with their own tokens.
+
+### Flaky failures
+
+Before shrinking, tear replays the failing case once on its own. If it passes this time, or fails differently, the failure depends on something tear didn't control: a real thread, a socket, the wall clock. tear then fails the test with `FlakyFailure`, saves the token, and prints its `PBT_REPLAY=tpbt1_…` command. Replaying it reruns the same inputs, but whatever tear didn't control can still go either way: move that part under tear's control, through a [host](/tear-docs/mbt/hosts/#schedulers) whose tasks tear schedules or a [deterministic system](/tear-docs/mbt/systems/).
+
+`FlakyFailure` can't be suppressed. See [Make a flaky race reproducible](/tear-docs/guides/flaky-race/).
+
+## Replay tokens
+
+The report ends with the command that replays it:
+
+```text
+  Replay natively:  PBT_REPLAY=tpbt1_VFBCVAEAGhbri-IHmpIEAQIAAAIAAQIAAAIAAgAABAEABLP73EM bun test -t 'decode\(encode\(s\)\) returns s$'
+```
+
+With `PBT_REPLAY` set, every property in the run executes **only** that tape, once: no random cases, no shrinking, no saved failures. The printed command scopes the run to the failing test with the runner's name filter (`-t '…$'`, or `--test-name-pattern '…$'` for `node --test`), escaped and anchored at the end so it also matches a property inside a `describe` block; other properties won't replay a tape that isn't theirs. If you copy only the `PBT_REPLAY=…` part, point it at that one test yourself with a file, `--filter` or a test name.
+
+A token is a compact, checksummed encoding of the minimal tape:
+
+| Part | Contents |
+|---|---|
+| `tpbt1_` | prefix and format version |
+| header | magic `TPBT`, version, flags (all zero for a property; `tear test` sets them for its tokens) |
+| seed | the failing run's own 64-bit seed |
+| body | the tape: every choice and generator boundary, as variable-length integers |
+| checksum | CRC-32C, then everything base64url-encoded |
+
+A token's length grows with the minimal input: every recorded choice and every generator boundary is in it, at roughly 8 characters per choice. A failure over a couple of integers fits in a few dozen characters (the token above is 50 after the prefix); structured inputs such as an array of records typically give 100–600 characters. They're safe to paste into an issue, but copy the whole token: log filters and terminals that cut long lines break it. A cut or edited token is rejected before it runs, with an error that says it is probably truncated or corrupted and how many characters it has. The format is identical in TypeScript, Rust and Swift.
+
+<Aside type="caution" title="A token replays choices, not values">
+The token records your generators' **choices**. Replayed against the same test code, it rebuilds the same values. If you change the generators, the same choices may build something different. To keep a specific case forever, pin it as an `.example(…)`.
+</Aside>
+
+When there's no single failing run to replay, as with `InsufficientCoverage` or `FilterTooMuch`, the report gives the seed instead:
+
+```text
+  Replay seed:      PBT_SEED=1879948880498891410 bun test -t 'decode\(encode\(s\)\) returns s$'
+```
+
+The `seed` in the verdict is always the campaign's **master seed**, the same value the property report's `seed` field carries. Even when a token replays the failing case, `PBT_SEED=<that seed>` reruns the whole campaign from the start and reaches the same failure; the token's own seed is the failing trial's, derived from the master seed. A failure that replays from a saved `.tear-failures/` token in phase 2 reports the seed of that run too (`PBT_SEED` doesn't choose what phase 2 replays: only an explicit `PBT_REPLAY` token does that).
+
+## The failure database
+
+Each failure is saved to `.tear-failures/<test-id>.jsonl` at the root of your project (the nearest directory with `.git`, `package.json`, `Cargo.toml` or `Package.swift`). One line per distinct failure origin:
+
+```json title=".tear-failures/decode_encode_s_returns_s.jsonl"
+{"v":1,"testId":"decode(encode(s)) returns s","origin":{"property":"default","operator":"assertion","verdict":"assertionFailed"},"token":"tpbt1_VFBCVAEAGhbri-IHmpIEAQIAAAIAAQIAAAIAAgAABAEABLP73EM","flaky":false,"recordedAt":"2026-11-18T22:15:31.334Z"}
+```
+
+How it changes:
+
+- **On failure**, the shrunk token is saved, or replaces an older one for the same origin if it's simpler.
+- **On the next run**, saved tokens are replayed before any random case (phase 2), so a bug you haven't fixed fails immediately, with the same minimal case.
+- **When everything passes**, entries that now pass are removed, and the file is deleted when it's empty.
+
+The file name comes from the sanitized test id, so different ids can share a file: `suite::case` and `suite_case` both become `suite_case.jsonl`. A test only replays and prunes entries whose `testId` is its own, so tests that share a file leave each other's failures alone.
+
+Set `PBT_FAILURE_DIR=<dir>` to move it, or `PBT_FAILURE_DIR=none` (or the `failureDir` option) to turn it off, for example in throwaway CI jobs.
+
+<Aside type="note">
+The store is public in each language: `FileStore` in Rust, `FailureDatabase` in Swift, and `FailureFile` in TypeScript (`path`, `load()`, `save()`), for tools that manage saved failures themselves. In TypeScript, only a missing file loads as empty; any other read error loads as none but warns on `console.warn`, as does a `save()` that can't persist the entries, so the property failure is still reported.
+</Aside>
+
+Turn it off for **throwaway runs** too, such as mutation testing, where you run the same suite against many deliberately broken builds. Otherwise one mutant's saved failure is replayed first against the next mutant, and the database fills with failures of code that never shipped:
+
+```sh
+for m in mutant-a mutant-b; do MUTANT=$m PBT_FAILURE_DIR=none bun test; done
+```
+
+Add `PBT_MAX_RUNS=<n>` to make each mutant run shorter or longer without editing tests.
+
+<Aside type="note">
+The database is a local memory of recent failures, not a regression suite. A common setup is to keep `.tear-failures/` out of version control and, once a bug is fixed, pin its minimal case as an `.example(…)` in the test.
+</Aside>
+
+## Health checks
+
+Some problems aren't bugs in your code but in the test. tear catches them and fails the test, rather than letting a broken property pass:
+
+| Check | Fires when | Suppressible |
+|---|---|---|
+| `FilterTooMuch` | more than 90% of cases were discarded by `assume` or `filter` (or none was valid in the first 50) | yes |
+| `DataTooLarge` | one case needed more than 65,536 choices | yes |
+| `TooSlow` | one case took longer than the profile allows (2 s in `pr`), three times; the first time is a warning | yes |
+| `FlakyFailure` | a failure didn't reproduce on its immediate replay | no |
+| `UnexpectedPass` | an `xfail` example passed | no |
+| `InsufficientCoverage` | a `cover(label, percent)` requirement wasn't met (or couldn't be shown to be met) | no |
+
+Suppress one for a single property with `suppressHealthChecks: ["TooSlow"]` (TypeScript), `.suppress_health_check(HealthCheck::TooSlow)` (Rust) or `suppressHealthChecks: [.tooSlow]` (Swift). A check marked no is not accepted: TypeScript and Swift exclude it from the option's type (TypeScript also throws a `RangeError` at runtime), and Rust panics. Usually the better fix is a better generator: build valid values directly instead of filtering them.
+
+## Statistics
+
+`collect(tag)` counts how often each tag appeared. Set `PBT_STATS=1` (or `showStats`) to print the table on passing runs; it's always included in failure reports:
+
+```text
+Statistics for "percentages always add up to 100" (100 valid runs, 0 rejected):
+  [events]
+    several buckets :  84.0% (84/100 runs, 84 hits)
+    one bucket      :  16.0% (16/100 runs, 16 hits)
+```
+
+Use it to check that your generators reach the cases you care about. A tag at 0% means a branch of your code was never tested.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Make a flaky race reproducible" href="/tear-docs/guides/flaky-race/" description="From FlakyFailure to a replayable token." />
+  <LinkCard title="The spec and conformance suite" href="/tear-docs/pbt/spec/" description="The exact algorithms behind this page." />
+  <LinkCard title="Failure identities in tear tests" href="/tear-docs/mbt/failures/" description="How tear tests name and shrink their failures." />
+</CardGrid>

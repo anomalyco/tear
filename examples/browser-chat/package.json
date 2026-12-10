@@ -1,0 +1,18 @@
+{
+  "name": "tear-example-browser-chat",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "test:tear": "tear test chat.system.ts --schedule pct --runs 200 --twice"
+  },
+  "dependencies": {
+    "@anomaly/tear-browser": "workspace:*",
+    "@anomaly/tear": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3"
+  }
+}

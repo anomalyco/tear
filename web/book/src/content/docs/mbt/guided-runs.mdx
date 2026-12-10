@@ -1,0 +1,258 @@
+---
+title: Runs, shrinking and replay
+description: How tear test runs trials against the real apps, picks actions and concurrent steps, shrinks failures, replays tokens, and reports several bugs at once.
+sidebar:
+  order: 9
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+`tear test` runs **trials**. One trial opens the real apps, takes up to `--max-steps` steps, and checks at quiet after each one. Choices, weights, seeds, concurrency and scheduling decide which steps it takes. When a trial fails, tear shrinks it to a minimal sequence that fails the same way and prints a **replay token** that reproduces it exactly.
+
+This page covers the run itself: how a trial picks its actions, how many trials to run and with which seeds, how concurrency works, how shrinking and replay fit together, and how to read a batch with several different failures. The API each test implements is in [Writing tests](/tear-docs/mbt/writing-tests/) and [Deterministic systems](/tear-docs/mbt/systems/).
+
+<Aside type="tip" title="When to use this">
+- You have a test that passes; you want to know whether the real app disagrees under sequences you didn't think of.
+- You found a failure and want to shrink it, replay it, or keep hunting for other bugs in the same run.
+- You're tuning a suite for CI: how many trials, which seed range, how many jobs.
+</Aside>
+
+## Seeds and trials
+
+```sh
+tear test shop.tear.ts                        # 50 trials
+tear test shop.tear.ts --runs 200             # 200 trials from the base seed
+tear test shop.tear.ts --seed 7 --runs 50     # a different batch
+tear test shop.tear.ts --seeds 1..20 --runs 5 # 5 trials per seed, reported per seed
+```
+
+- **`--runs N`** (default 50) runs `N` trials. With `--seed S`, trial `i`'s seed is derived from `S` and `i`, the same derivation property-based testing uses for its runs, so neighbouring base seeds share no trials. The `seed=` in a failure is that trial's own seed.
+- **`--seeds A..B`** runs `--runs` trials (default 50) for each seed from `A` to `B` inclusive, and lists each:
+
+```text
+$ tear test examples/rare-path-ts/rare-path.tear.ts --plant-bug --seeds 1..30 --runs 1
+FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 28/30 passed, 2 failed (706 steps)
+  seed 1: pass (1 runs, 24 steps)
+  …
+  seed 10: FAIL (1 runs, 11 steps) token=tpbt1_VFBCVAEBAAAAAAAAAAoGAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAQUAAAAAAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAgUAAAAAOiCVFQ
+  seed 11: pass (1 runs, 24 steps)
+  …
+```
+
+- **`--max-steps N`** caps a trial. Without it, a test's own `maxSteps` is used, else 32.
+- **`--seed S`** and **`--seeds`** are mutually exclusive.
+
+The seed decides every random draw: which choice at each step, the generated action values, and the scheduling decisions when `--schedule` is on.
+
+## Picking actions
+
+A step's action is drawn from the list `choices` returns for that state, by weight. Three things shape the odds without changing what's legal:
+
+- **Choice weights.** `choice(action, 3)` weighs an exact action; `generated("note", g.alphanumeric(), { weight: 10 })` weighs a generated one. The default is 1.
+- **`--weight KEY=N`** multiplies every choice whose action tag or generated-choice name matches `KEY` (repeatable). `N=0` means "only when nothing else is offered". A node action's tag is `<route>/<kind>` (`client/esc`, `llm/chunk`); a local host's action tag is its `op`/`kind`/`type`, or its variant name.
+- **Empty choices end the trial.** A `choices` list that is empty means the test is done; the trial passes.
+
+There is no novelty mode, no choice subsets and no start prefix. If you want a specific sequence, replay a token, use `tear export` for a regression, or make the choices depend on the state.
+
+<Aside type="note" title="Tokens don't depend on weights">
+Weights only affect which choice is picked. Each step still records the chosen choice's index in the full list, so shrinking and replay ignore weights: a token found with `--weight client/esc=20` replays identically without it.
+</Aside>
+
+## Concurrency
+
+A **concurrent step** runs several actions together, in one step, overlapping in the app. It finds races inside one process (two requests to the same cache, a write and a read of one store) without needing a second app.
+
+- A local-host test declares the most actions a step may hold with `concurrency` (at least 2; omit it for none). A system refuses it and runs one action per step. `--concurrency` chooses the width for a run: `--concurrency` alone means up to 3, `--concurrency 5` up to 5, `--concurrency 0` or `1` none.
+- The engine draws the step's width (2 up to that limit) and its actions from one `choices` list. The run's limit must not exceed the test's `concurrency`, and actions routed to a fake service or `env` are never mixed into a concurrent step.
+- A local host's `round` runs the actions. The default starts every `act` in the same tick; a host can implement `round` itself to interleave differently, and the Rust helper `tear_host::parallel_round` runs actions on scoped threads.
+- Replies in a concurrent step arrive in an arbitrary order. Assert on the app in `check`, which runs after the step settles; assert an individual reply only when the host's `round` guarantees an order.
+
+```sh
+tear test examples/stream-race --plant-bug --concurrency 2 --runs 100
+```
+
+[Concurrency](/tear-docs/mbt/concurrency/) covers writing and reading concurrent failures.
+
+## What one trial does
+
+<Steps>
+
+1. **Open.** Every host runs `open` with the trial's seed, bug and stand-in service URLs; the test's optional `state()` is made. The apps settle, their snapshots are read, and `check` runs once at quiet.
+
+2. **Choose.** tear asks the test for `choices` (for process hosts, with the world's snapshots, calls and clock). An empty list ends the trial, and it passes. Otherwise tear draws one action, or a concurrent step, on the choice tape.
+
+3. **Act.** The test's `act` records sends, service replies and environment changes; tear performs them in call order. A local host runs its sends in its own process (through `round` for a concurrent step).
+
+4. **Settle.** The apps run to quiet; timers due within the horizon fire, and messages become ready and are delivered (for process hosts). A step that never goes quiet fails as `no-quiet`.
+
+5. **Reply and check.** Each host reply that arrived runs `reply`; then `check` runs at quiet. An assertion failure stops the trial there.
+
+6. **Mask or continue.** A thrown `knownBug` is handled per `--masks`; otherwise the trial fails at the first failure.
+
+</Steps>
+
+The report prints the failing step and everything the test recorded for it: the action, its reply, the optional state after it, and the assertion's message, expected and observed values.
+
+## Known bugs and `--masks`
+
+`knownBug(name)` can be thrown from any hook. `--masks` decides what happens:
+
+| Mode | Behavior |
+| --- | --- |
+| `skip` (default) | The trial ends cleanly at that step, the verdict says `PASS (masked)`, the bug is counted as masked, and the next trial runs. |
+| `stop` | The trial ends cleanly, the bug is counted as masked, and the batch stops there. |
+| `run` | The step fails with `known-bug:<name>`, and shrinks. |
+
+```text
+$ tear test examples/rare-path-ts/rare-path-triaged.tear.ts --plant-bug --runs 50
+PASS (masked) test rare-path-triaged-ts (examples/rare-path-ts/rare-path-triaged.tear.ts) — 50/50 passed, 0 failed (1190 steps)
+  masked: abort_drops_commit x2 (known bugs hit and skipped; --masks run fails on them)
+```
+
+## Shrinking
+
+Every trial is recorded on a **choice tape**: which choice was picked at each step, the generated values drawn, and, for a system, every stream's decisions. When a trial fails, the shrinker tries smaller tapes and replays each against the real app:
+
+- drop steps;
+- pick earlier choices (choices earlier in the list are simpler);
+- shrink generated values towards their generator's simplest value;
+- narrow concurrent steps, and drop switch, platform and runtime deviations.
+
+A candidate is kept only if it still fails **with the same identity** as the original. Different failures met along the way are kept separately as secondary failures. [Failures and identity](/tear-docs/mbt/failures/) explains how that target works.
+
+```text
+$ tear test examples/rare-path-ts/rare-path.tear.ts --plant-bug --runs 5
+FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 0/1 passed, 1 failed (22 steps)
+  failed: assert:reply@/committed (assert)
+    act assertion reply failed at step 6: expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
+    at /committed: expected 1, observed 0
+    shrunk from 22 to 6 steps in 50 trials
+  steps:
+    …
+  replay: tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMGAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAQUAAAAAAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAgUAAAAANvs5sQ
+```
+
+Things change with shrinking: seeds, generated values and step count all differ from the trial that first failed. Only the identity is held fixed.
+
+- **`--no-shrink`** reports the raw failing trial.
+- **`--max-trials N`** caps the shrinker's trials (default 1,000).
+- **`--max-stalls N`** caps consecutive shrink trials that don't improve (default 200).
+- **`--shrink <TOKEN>`** shrinks a token later, for example one found with `--no-shrink`.
+
+```text
+$ tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --shrink tpbt1_VFBCVAEDsxiADk5zZUMW…
+FAIL test rare-path-ts shrink — shrunk 22 -> 6 steps in 50 trials
+  failed: assert:reply@/committed (assert)
+    act assertion reply failed at step 6: expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
+    at /committed: expected 1, observed 0
+  replay: tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMGAAAD…
+```
+
+## Replay
+
+A `tpbt1_…` token holds the trial's seed and its choice tape. `--replay` runs exactly those steps once, without shrinking:
+
+```text
+$ tear test examples/two-host-race/chat.system.ts --test two-host-chat --plant-bug --replay tpbt1_VFBCVAEBqgarYNsGQZEBQ…
+FAIL replay two-host-chat (system chat.system.ts (hosts client, server))
+  failed: assert:busy-agrees (assert)
+    …
+  replay: tear test examples/two-host-race/chat.system.ts --test two-host-chat --plant-bug --replay tpbt1_VFBCVAEBqgarYNsGQZEBQ…
+
+$ tear test examples/two-host-race/chat.system.ts --test two-host-chat --fixed --replay tpbt1_VFBCVAEBqgarYNsGQZEBQ…
+PASS replay two-host-chat (system chat.system.ts (hosts client, server))
+  replayed 1 steps; no failure
+```
+
+`--fixed` runs the app's fixed variant instead of the planted-bug variant. For a token found with concurrency, pass the same `--concurrency` setting on replay. A token replays **choices**, so it stays valid only while the test offers the same choices in the same order; for regressions that must survive test changes, use [`tear export`](/tear-docs/mbt/dst-runners/).
+
+**`--twice`** runs a replay, an exploring batch, or a whole system twice and compares every request and reply between tear and the hosts (hashed). If anything differs, it names the first step and field (or exchange) that did, and still prints a failure either run reproduced:
+
+```text
+--twice: both runs made the same 23 exchanges
+```
+
+That's the quickest way to find a source of nondeterminism the adapters don't cover.
+
+## Several failures at once
+
+`--keep-going` runs every trial of a batch instead of stopping at the first failure. The first trial of each distinct identity is shrunk and kept, repeats are counted, and each failure prints with its own replay command. `--quiet-runs N` stops after `N` trials with nothing new.
+
+```text
+$ tear test examples/seat-booking/booking.system.ts --bug-name alarm-races-pay --runs 60 --schedule random --keep-going
+FAIL test seat-booking (system booking.system.ts (hosts client, edge)): 60 runs, 597 steps
+  1 distinct failure in 1 failing trials (--keep-going):
+  [1/1] in 1 trials:
+  failed: assert:charge-on-live-hold (assert)
+    assert:charge-on-live-hold: charged A2 at 1767226200000 after its hold expired at 1767226200000
+    client/hold {"client":{"op":"hold","seat":"A1","user":"alice"}}
+    client/hold {"client":{"op":"hold","seat":"A2","user":"alice"}}
+    client/pay {"client":{"op":"pay","seat":"A1","user":"alice"}}
+    client/pay {"client":{"op":"pay","seat":"A2","user":"alice"}}
+    env/advance {"env":{"kind":"advance","by":{"ms":600000}}}
+    payments {"payments":{"call":"payments#1","part":{"kind":"respond","bytes":[… ]}}}
+  replay: tear test examples/seat-booking/booking.system.ts --test seat-booking --bug-name alarm-races-pay --replay tpbt1_VFBCVAEBAvT_ANaaW_8GAAADAAAAAAACBgAAAAAAAAcAAAAAAAMGAAAAAAAFBgAAAAAAAAcAAAAA0KdMwA
+```
+
+The JSON report adds `failures`, `failedRuns` and `occurrences`; see [Failures and identity](/tear-docs/mbt/failures/#json-output).
+
+## Where tests come from
+
+`tear test` finds tests around the current directory (and the repository's `examples/`):
+
+| Target | What runs |
+| --- | --- |
+| `*.tear.ts` | Every test the file exports (the default export first). |
+| `*.system.ts` | The system's test, one process per host plus a driver. |
+| `*.tear.tsx` / `.jsx` | The component test, in headless Chromium. |
+| a `Cargo.toml` or crate directory | The crate's binary, built and run as a Rust host; the crate must depend on `tear-host`. |
+| `--host '<cmd>'` | Any host command, in any language. |
+
+A positional argument that exists on disk (or ends in `.ts`, `.tsx`, `.jsx` or `Cargo.toml`) is a target; anything else filters test ids. `tear test FILE ID` runs one test from a file that exports several.
+
+```sh
+tear test examples/rare-path-ts/rare-path.tear.ts
+tear test examples/two-host-race/chat.system.ts --schedule pct
+tear test examples/counter --plant-bug
+tear test --host 'bun run my-host.ts' --runs 100
+```
+
+Rust and Swift hosts serve the same protocol. In Rust, a `Host` implementation opens, acts on and observes the app, and a `Test` implementation supplies `choices`, `act`, `reply` and `check`; `tear_host::serve_tests(vec![…])` serves one or more of them. `tear test path/to/Cargo.toml` builds the crate and runs its binary as the host. In Swift, `TearHostApp` and `TearTest` are the same split. [The Rust API](/tear-docs/reference/rust-api/) has the signatures.
+
+## Flags
+
+| Flag | Meaning |
+| --- | --- |
+| `--runs N` | Trials in a batch, and per seed with `--seeds` (default 50). |
+| `--time DURATION` | Stop starting new trials after this long (`30s`, `5m`, `1h`): one trial in progress finishes, shrinking still completes, and the summary says how many runs executed. Cannot be combined with `--replay`, `--shrink` or `--twice`. |
+| `--progress` | Print `tear: N/total runs, F failures, Ss` to stderr at most once a second (on by default when stderr is a terminal and output isn't `--json`). |
+| `--seed N` | Base seed; with `--runs`, each trial derives its own. |
+| `--seeds A..B` | `--runs` trials for each seed in the range (default 50). |
+| `--max-steps N` | Steps per trial (default: the test's `maxSteps`, else 32). |
+| `--weight KEY=N` | Multiply a choice's weight (repeatable; 0 means only as a last resort). |
+| `--concurrency [LEN]` | Concurrent actions per step (default LEN 3; 0 or 1: none). |
+| `--schedule S` | For hosts that schedule their own tasks: `random`, `pct`, `pct:<depth>`; systems take per-stream pairs. |
+| `--masks skip\|stop\|run` | What to do with `knownBug` steps (default `skip`). |
+| `--keep-going` | Keep running after a failure, collecting distinct identities. |
+| `--quiet-runs N` | With `--keep-going`, stop after N trials with no new identity. |
+| `--no-shrink` | Report the raw failing trial. |
+| `--max-trials N`, `--max-stalls N` | Shrinking budget. |
+| `--plant-bug`, `--bug-name NAME`, `--fixed` | Select the test's planted-bug or fixed variant. |
+| `--replay TOKEN`, `--shrink TOKEN` | Replay or shrink a `tpbt1_` token. |
+| `--twice` | Run twice and compare every exchange. |
+| `--record DIR` | Record the trial the run ends on (see [Watching runs](/tear-docs/mbt/visualizer/)). |
+| `--jobs N` | Tests run at once, counted in processes: a MySQL host is two (its host and its server). One system runs its trials on up to `N` workers. |
+| `--host-stderr` | Print each host's output, behind `[host <name>]`. |
+| `--no-build` | Components and Rust crates: reuse the last build. |
+| `--listen PATH` | Wait for a host started elsewhere to dial this socket. |
+| `--conditions C` | Bun export conditions for a TypeScript test, system or component. |
+| `--json`, `--out FILE` | Structured report on stdout, or saved to a file. |
+
+Run `tear test --help` for the exact list. The [CLI reference](/tear-docs/reference/cli/) covers exit codes and every command.
+
+## Next
+
+- [Failures and identity](/tear-docs/mbt/failures/): read a report, understand an identity, script `--json`.
+- [Watching runs](/tear-docs/mbt/visualizer/): `--record`, `tear view`, and the live tree.
+- [Deterministic static tests](/tear-docs/mbt/dst-runners/): turn a token into a Vitest, Jest or Bun regression.
+- [Concurrency](/tear-docs/mbt/concurrency/): overlapping actions and the races they find.

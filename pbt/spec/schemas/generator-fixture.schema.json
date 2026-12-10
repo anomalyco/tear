@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tear.dev/pbt/spec/schemas/generator-fixture.schema.json",
+  "title": "tear-pbt Core Generator Fixture File",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "family",
+    "version",
+    "cases"
+  ],
+  "properties": {
+    "family": {
+      "const": "generators"
+    },
+    "version": {
+      "const": 1
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "generator",
+          "mode",
+          "expectedStatus"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "seed",
+              "tape"
+            ]
+          },
+          "seed": {
+            "type": "string"
+          },
+          "bias": {
+            "type": "boolean"
+          },
+          "inputTape": {
+            "$ref": "tape.schema.json#/$defs/plainTape"
+          },
+          "generator": {
+            "type": "object",
+            "description": "A §13.2 generator DSL node. The 128-bit, NonZero and float32 kinds are specified in $defs."
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Runner capabilities this case needs (\"int128\", \"nonzero\", \"float32\"). A runner that does not advertise one skips the case as unsupported (§13.1)."
+          },
+          "expectedStatus": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "rejected"
+            ]
+          },
+          "expectedValue": {},
+          "expectedTape": {
+            "$ref": "tape.schema.json#/$defs/plainTape"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "int128Generator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "min",
+        "max"
+      ],
+      "properties": {
+        "kind": {
+          "const": "int128"
+        },
+        "min": {
+          "type": "string",
+          "pattern": "^-?[0-9]+$"
+        },
+        "max": {
+          "type": "string",
+          "pattern": "^-?[0-9]+$"
+        },
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^-?[0-9]+$"
+        }
+      },
+      "description": "Signed 128-bit range (§4.3): one atom when max - min <= 2^64 - 1, otherwise a Custom span over a high and low atom; origin defaults to clamp(0, min, max)."
+    },
+    "uint128Generator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "min",
+        "max"
+      ],
+      "properties": {
+        "kind": {
+          "const": "uint128"
+        },
+        "min": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        },
+        "max": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        },
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]+$"
+        }
+      },
+      "description": "Unsigned 128-bit range (§4.3), same atom layout as int128."
+    },
+    "nonzeroGenerator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "nonZeroU8",
+            "nonZeroU16",
+            "nonZeroU32",
+            "nonZeroU64",
+            "nonZeroU128",
+            "nonZeroI8",
+            "nonZeroI16",
+            "nonZeroI32",
+            "nonZeroI64",
+            "nonZeroI128"
+          ]
+        }
+      },
+      "description": "Arbitrary's NonZero integers (§4.3): unsigned draws range(1..=MAX); signed draws one_of(range(1..=MAX), range(MIN..=-1)) inside an Alt span. No bounds or origin."
+    },
+    "float32Generator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "float32"
+        },
+        "min": {
+          "description": "A finite binary32 bound (a JSON number or {\"$float\": \"-0.0\"}); rounded to nearest binary32."
+        },
+        "max": {
+          "description": "A finite binary32 bound (a JSON number or {\"$float\": \"-0.0\"}); rounded to nearest binary32."
+        },
+        "allowNan": {
+          "type": "boolean"
+        },
+        "allowInfinity": {
+          "type": "boolean"
+        },
+        "allowNegZero": {
+          "type": "boolean"
+        }
+      },
+      "description": "IEEE-754 binary32 generator (§4.4) with the binary64 decomposition's algorithm over 1/8/23-bit fields; values encode as the exact widening to binary64 ($floatBits)."
+    }
+  }
+}

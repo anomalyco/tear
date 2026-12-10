@@ -1,0 +1,27 @@
+name = "seat-booking"
+main = "app/worker.ts"
+compatibility_date = "2026-07-30"
+
+[[durable_objects.bindings]]
+name = "INVENTORY"
+class_name = "Inventory"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Inventory"]
+
+# Which confirmation emails went out (the queue consumer's dedupe record).
+[[d1_databases]]
+binding = "DB"
+database_name = "seat-booking"
+database_id = "seat-booking"
+
+# A sale queues its confirmation email; the Worker consumes the queue and sends it.
+[[queues.producers]]
+binding = "EMAILS"
+queue = "booking-emails"
+
+[[queues.consumers]]
+queue = "booking-emails"
+max_batch_size = 10
+max_retries = 3

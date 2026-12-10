@@ -1,0 +1,27 @@
+[package]
+name = "tear-cli"
+version = "0.3.1"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "tear"
+path = "src/main.rs"
+
+[dependencies]
+tear-det = { path = "../tear-det", version = "0.1.0" }
+tear-mbt-core = { path = "../tear-mbt-core", version = "0.1.0" }
+tear-pbt-core = { path = "../tear-pbt-core", version = "0.1.0" }
+tear-run = { path = "../tear-run", version = "0.1.0" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+
+tempfile = "3"
+
+[dev-dependencies]
+tear-pbt = { path = "../tear-pbt", version = "0.1.0" }
+tear-protocol = { path = "../tear-protocol", version = "0.1.0" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

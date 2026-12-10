@@ -1,0 +1,13 @@
+body { font: 16px/1.4 sans-serif; margin: 0; background: #f6f7fb; color: #1d2433; }
+header { display: flex; align-items: baseline; gap: 12px; padding: 12px 20px; background: #1d2433; color: #fff; }
+h1 { font-size: 20px; margin: 0; }
+#status { font-size: 13px; color: #f5c26b; }
+#status[data-connected="true"] { color: #7ee2a8; }
+#log { list-style: none; margin: 0; padding: 16px 20px; min-height: 260px; }
+#log li { background: #fff; border-radius: 8px; padding: 6px 12px; margin: 0 0 8px; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+#log li.pending { opacity: 0.55; font-style: italic; }
+#log li .id { color: #8a93a6; font-size: 12px; margin-right: 8px; }
+#composer { display: flex; gap: 8px; padding: 12px 20px; align-items: center; }
+#text { flex: 1; font: inherit; padding: 6px 10px; border: 1px solid #c8cedb; border-radius: 6px; }
+#send { font: inherit; padding: 6px 16px; border: 0; border-radius: 6px; background: #3b6cf6; color: #fff; }
+#flash { color: #2f9e62; font-size: 13px; min-width: 60px; }

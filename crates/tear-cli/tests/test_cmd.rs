@@ -1,0 +1,1020 @@
+//! `tear test` against single-host tests, Rust crate hosts and hosts started elsewhere: planted
+//! bugs are found, shrunk and replayed; masks, concurrency and keep-going shape the report.
+
+mod support;
+
+use serde_json::{json, Value};
+use std::path::Path;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Child, Command, Output};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use support::{
+    fixtures, json, printed_replay, repo_root, rust_host_bin, rust_host_manifest, said, tear_bin,
+    Project,
+};
+
+fn run_tear(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(tear_bin())
+        .arg("--json")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap()
+}
+
+fn operator(rep: &Value) -> &str {
+    rep["failure"]["origin"]["operator"].as_str().unwrap_or("")
+}
+
+#[test]
+fn a_token_the_choices_no_longer_fit_reports_a_stale_token_not_a_reproduction() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let found = json(
+        &project.tear(&["test", "counter.tear.ts", "--plant-bug"]),
+        1,
+    );
+    let token = found["failure"]["replayToken"].as_str().unwrap().to_owned();
+
+    // The token's Dec is the second choice; a test that no longer offers it can't replay it.
+    let edited = fixtures::COUNTER.replace(
+        "...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),",
+        "",
+    );
+    assert_ne!(edited, fixtures::COUNTER);
+    project.install("counter.tear.ts", &edited);
+
+    let replay = json(
+        &project.tear(&["test", "counter.tear.ts", "--plant-bug", "--replay", &token]),
+        1,
+    );
+    assert_eq!(replay["reproducedFailure"], false, "{replay}");
+    assert_eq!(replay["staleToken"], true, "{replay}");
+    assert_eq!(replay["failure"]["kind"]["phase"], "choices", "{replay}");
+
+    let human = project.tear_human(&["test", "counter.tear.ts", "--plant-bug", "--replay", &token]);
+    assert_eq!(human.status.code(), Some(1), "{}", said(&human));
+    let text = said(&human);
+    assert!(text.contains("replay — stale token"), "{text}");
+    assert!(!text.contains("reproduced the failure"), "{text}");
+}
+
+#[test]
+fn a_planted_bug_is_found_shrunk_and_replayed_and_the_fixed_app_passes() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let out = project.tear(&["test", "counter.tear.ts", "--plant-bug", "--runs", "20"]);
+    let rep = json(&out, 1);
+    assert_eq!(rep["operation"], "test", "{rep}");
+    assert_eq!(rep["testId"], "counter-ts", "{rep}");
+    assert_eq!(rep["target"], "counter.tear.ts", "{rep}");
+    assert_eq!(rep["status"], "fail", "{rep}");
+    assert_eq!(rep["verdict"], "fail", "{rep}");
+    assert_eq!(rep["bug"], "dec_twice", "{rep}");
+    assert_eq!(rep["runs"], 1, "{rep}");
+    assert_eq!(rep["failedRuns"], 1, "{rep}");
+    assert_eq!(rep["totalSteps"], 2, "{rep}");
+    assert_eq!(rep["maskedBugs"], json!({}), "{rep}");
+    assert!(
+        rep.get("models").is_none() && rep.get("modelId").is_none(),
+        "{rep}"
+    );
+
+    let failure = &rep["failure"];
+    assert_eq!(
+        failure["origin"],
+        json!({ "property": "counter-ts", "operator": "assert:count-agrees", "verdict": "assert" }),
+        "{rep}"
+    );
+    assert_eq!(failure["kind"]["kind"], "assert", "{rep}");
+    assert_eq!(failure["kind"]["phase"], "check", "{rep}");
+    assert_eq!(failure["kind"]["name"], "count-agrees", "{rep}");
+    assert_eq!(failure["kind"]["message"], "-1 != 0", "{rep}");
+    assert_eq!(failure["step"], 1, "{rep}");
+    let steps = failure["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{rep}");
+    assert_eq!(steps[0]["step"], json!({ "op": "Inc" }), "{rep}");
+    assert_eq!(steps[0]["reply"], json!({ "count": 1 }), "{rep}");
+    assert_eq!(steps[0]["state"], json!({ "count": 1 }), "{rep}");
+    assert_eq!(steps[0]["snapshot"], json!({ "count": 1 }), "{rep}");
+    assert_eq!(steps[1]["step"], json!({ "op": "Dec" }), "{rep}");
+    assert_eq!(steps[1]["reply"], json!({ "count": -1 }), "{rep}");
+    assert_eq!(
+        steps[1]["failures"],
+        json!([{ "name": "count-agrees", "operator": "assert:count-agrees", "message": "-1 != 0" }]),
+        "{rep}"
+    );
+    let token = failure["replayToken"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("tpbt1_"), "{rep}");
+
+    // Shrinking keeps the shortest witness.
+    let shrunk = json(
+        &project.tear(&["test", "counter.tear.ts", "--shrink", &token, "--plant-bug"]),
+        1,
+    );
+    assert_eq!(shrunk["operation"], "shrink", "{shrunk}");
+    assert_eq!(shrunk["status"], "shrunk", "{shrunk}");
+    assert_eq!(shrunk["unshrunkSteps"], 2, "{shrunk}");
+    assert_eq!(shrunk["shrunkSteps"], 2, "{shrunk}");
+    assert_eq!(shrunk["failure"]["origin"], failure["origin"], "{shrunk}");
+
+    // Replay reproduces it, twice in a row identically.
+    let replay = json(
+        &project.tear(&["test", "counter.tear.ts", "--plant-bug", "--replay", &token]),
+        1,
+    );
+    assert_eq!(replay["operation"], "replay", "{replay}");
+    assert_eq!(replay["reproducedFailure"], true, "{replay}");
+    assert_eq!(replay["replays"], 1, "{replay}");
+    assert_eq!(replay["identical"], Value::Null, "{replay}");
+    assert_eq!(replay["totalSteps"], 2, "{replay}");
+    assert_eq!(replay["steps"], failure["steps"], "{replay}");
+    let twice = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--replay",
+            &token,
+            "--twice",
+        ]),
+        1,
+    );
+    assert_eq!(twice["replays"], 2, "{twice}");
+    assert_eq!(twice["identical"], true, "{twice}");
+
+    // Without the bug the same actions pass, and so does a batch.
+    let fixed = json(
+        &project.tear(&["test", "counter.tear.ts", "--replay", &token]),
+        0,
+    );
+    assert_eq!(fixed["reproducedFailure"], false, "{fixed}");
+    assert_eq!(fixed["failure"], Value::Null, "{fixed}");
+    let passing = json(
+        &project.tear(&["test", "counter.tear.ts", "--runs", "5"]),
+        0,
+    );
+    assert_eq!(passing["status"], "pass", "{passing}");
+    assert_eq!(passing["passed"], 5, "{passing}");
+    assert_eq!(passing["failedRuns"], 0, "{passing}");
+
+    // --out saves the same report it prints.
+    let out_file = project.path().join("report.json");
+    let saved = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--runs",
+            "5",
+            "--out",
+            out_file.to_str().unwrap(),
+        ]),
+        1,
+    );
+    let written: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
+    assert_eq!(written, saved, "the file holds the report");
+
+    // The human report names the failure and prints a replay command that runs as printed.
+    let human = project.tear_human(&["test", "counter.tear.ts", "--plant-bug", "--runs", "20"]);
+    assert_eq!(human.status.code(), Some(1), "{}", said(&human));
+    let text = String::from_utf8_lossy(&human.stdout).into_owned();
+    assert!(text.contains("FAIL test counter-ts"), "{text}");
+    assert!(
+        text.contains("failed: assert:count-agrees (assert)"),
+        "{text}"
+    );
+    assert!(text.contains("state: {\"count\":1}"), "{text}");
+    let replay = printed_replay(&text);
+    assert_eq!(replay[0], "counter.tear.ts", "{text}");
+    assert_eq!(&replay[1..3], ["--test", "counter-ts"], "{text}");
+    assert_eq!(&replay[3..5], ["--plant-bug", "--replay"], "{text}");
+    let mut args = vec!["test"];
+    args.extend(replay.iter().map(String::as_str));
+    let printed = json(&project.tear(&args), 1);
+    assert_eq!(printed["reproducedFailure"], true, "{printed}");
+}
+
+#[test]
+fn a_seed_range_runs_runs_trials_per_seed() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let rep = json(
+        &project.tear(&["test", "counter.tear.ts", "--seeds", "1..3", "--runs", "4"]),
+        0,
+    );
+    assert_eq!(rep["status"], "pass", "{rep}");
+    assert_eq!(rep["runs"], 12, "{rep}");
+    assert_eq!(rep["passed"], 12, "{rep}");
+    let seeds: Vec<(u64, u64)> = rep["seeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["seed"].as_u64().unwrap(), s["runs"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(seeds, [(1, 4), (2, 4), (3, 4)], "{rep}");
+
+    // A failing seed stops at its first failure: its report counts the trials that ran.
+    let failing = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--seeds",
+            "1..3",
+            "--runs",
+            "4",
+        ]),
+        1,
+    );
+    assert_eq!(failing["status"], "fail", "{failing}");
+    assert_eq!(failing["runs"], 3, "{failing}");
+    assert_eq!(failing["passed"], 0, "{failing}");
+    assert_eq!(failing["failedRuns"], 3, "{failing}");
+    let seed_runs: Vec<u64> = failing["seeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["runs"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seed_runs, [1, 1, 1], "{failing}");
+    assert_eq!(
+        seed_runs.iter().sum::<u64>(),
+        failing["runs"].as_u64().unwrap(),
+        "the seed counts add up to the summary"
+    );
+    let human = project.tear_human(&[
+        "test",
+        "counter.tear.ts",
+        "--plant-bug",
+        "--seeds",
+        "1..3",
+        "--runs",
+        "4",
+    ]);
+    assert_eq!(human.status.code(), Some(1), "{}", said(&human));
+    let text = String::from_utf8_lossy(&human.stdout).into_owned();
+    assert!(text.contains("0/3 passed"), "{text}");
+    assert!(text.contains("seed 1: FAIL (1 runs"), "{text}");
+
+    let both = project.tear(&["test", "counter.tear.ts", "--seed", "1", "--seeds", "1..2"]);
+    assert_eq!(both.status.code(), Some(3), "{}", said(&both));
+    assert!(said(&both).contains("--seed"), "{}", said(&both));
+}
+
+#[test]
+fn a_time_budget_stops_a_long_batch_and_says_so() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let started = std::time::Instant::now();
+    let out = project.tear_human(&[
+        "test",
+        "counter.tear.ts",
+        "--runs",
+        "100000",
+        "--time",
+        "2s",
+        "--progress",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the budget ended the batch: {}",
+        said(&out)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("time budget reached"), "{text}");
+    let progress = String::from_utf8_lossy(&out.stderr);
+    assert!(progress.contains("tear: "), "{progress}");
+    assert!(progress.contains("/100000 runs"), "{progress}");
+}
+
+#[test]
+fn a_time_budget_is_refused_with_a_token_or_twice() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    for args in [
+        vec![
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            "tpbt1_demo",
+            "--time",
+            "1s",
+        ],
+        vec![
+            "test",
+            "counter.tear.ts",
+            "--shrink",
+            "tpbt1_demo",
+            "--time",
+            "1s",
+        ],
+        vec!["test", "counter.tear.ts", "--twice", "--time", "1s"],
+    ] {
+        let out = project.tear(&args);
+        assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+        assert!(said(&out).contains("--time"), "{}", said(&out));
+    }
+}
+
+#[test]
+fn a_seed_range_reports_progress_across_the_whole_sweep() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let out = project.tear_human(&[
+        "test",
+        "counter.tear.ts",
+        "--seeds",
+        "1..3",
+        "--runs",
+        "2",
+        "--progress",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let progress = String::from_utf8_lossy(&out.stderr);
+    // Two runs for each of three seeds: progress counts the whole sweep, not one seed's batch.
+    assert!(progress.contains("/6 runs"), "{progress}");
+    assert!(!progress.contains("/2 runs"), "{progress}");
+}
+
+#[test]
+fn one_run_at_a_seed_is_a_range_of_one_and_the_failure_seed_reproduces() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let one = json(
+        &project.tear(&["test", "counter.tear.ts", "--seed", "7", "--runs", "1"]),
+        0,
+    );
+    let range = json(
+        &project.tear(&["test", "counter.tear.ts", "--seeds", "7..7", "--runs", "1"]),
+        0,
+    );
+    assert_eq!(
+        one["lastReplayToken"], range["lastReplayToken"],
+        "{one} {range}"
+    );
+
+    let found = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--seed",
+            "7",
+            "--runs",
+            "1",
+        ]),
+        1,
+    );
+    let seed = found["failure"]["seed"].as_u64().expect("a failure seed");
+    let again = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--seed",
+            &seed.to_string(),
+            "--runs",
+            "1",
+        ]),
+        1,
+    );
+    assert_eq!(
+        again["failure"]["replayToken"], found["failure"]["replayToken"],
+        "the printed failure seed reproduces the trial"
+    );
+
+    let batch = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--seed",
+            "3",
+            "--runs",
+            "5",
+        ]),
+        1,
+    );
+    let seed = batch["failure"]["seed"]
+        .as_u64()
+        .expect("a failing run's seed");
+    let again = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--seed",
+            &seed.to_string(),
+            "--runs",
+            "1",
+        ]),
+        1,
+    );
+    assert_eq!(
+        again["failure"]["replayToken"], batch["failure"]["replayToken"],
+        "a failing run's seed reproduces it as one trial"
+    );
+}
+
+#[test]
+fn keep_going_reports_each_distinct_failure_identity() {
+    let project = Project::new();
+    project.install("keepgoing.tear.ts", fixtures::KEEPGOING);
+
+    let rep = json(
+        &project.tear(&[
+            "test",
+            "keepgoing.tear.ts",
+            "--runs",
+            "20",
+            "--keep-going",
+            "--no-shrink",
+        ]),
+        1,
+    );
+    assert_eq!(rep["status"], "fail", "{rep}");
+    assert_eq!(rep["runs"], 20, "{rep}");
+    let failures = rep["failures"].as_array().unwrap();
+    let names: Vec<&str> = failures
+        .iter()
+        .map(|f| f["origin"]["operator"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["assert:bad-a", "assert:bad-b"], "{rep}");
+    assert_eq!(rep["failure"], failures[0], "{rep}");
+    assert!(rep["failedRuns"].as_u64().unwrap() > 0, "{rep}");
+    let occurrences = rep["occurrences"].as_array().unwrap();
+    assert!(
+        occurrences
+            .iter()
+            .any(|o| o["origin"]["operator"] == "assert:bad-b"),
+        "{rep}"
+    );
+
+    // Without --keep-going the first identity ends the batch.
+    let first = json(
+        &project.tear(&["test", "keepgoing.tear.ts", "--runs", "20"]),
+        1,
+    );
+    assert_eq!(first["runs"], 1, "{first}");
+    assert_eq!(first["failures"].as_array().unwrap().len(), 1, "{first}");
+}
+
+#[test]
+fn known_bugs_skip_stop_or_fail_by_masks() {
+    let project = Project::new();
+    project.install("masks.tear.ts", fixtures::MASKS);
+
+    let skipped = json(
+        &project.tear(&["test", "masks.tear.ts", "--plant-bug", "--runs", "3"]),
+        0,
+    );
+    assert_eq!(skipped["status"], "pass", "{skipped}");
+    assert_eq!(skipped["runs"], 3, "{skipped}");
+    assert_eq!(
+        skipped["maskedBugs"],
+        json!({ "known-flaky": 3 }),
+        "{skipped}"
+    );
+    assert_eq!(skipped["masked"], true, "{skipped}");
+    assert_eq!(
+        skipped["maskedIssues"],
+        json!({ "known-flaky": "TICKET-1" }),
+        "{skipped}"
+    );
+    assert_eq!(skipped["failure"], Value::Null, "{skipped}");
+    let human = said(&project.tear_human(&["test", "masks.tear.ts", "--plant-bug", "--runs", "3"]));
+    assert!(human.contains("PASS (masked) test masks-ts"), "{human}");
+    assert!(
+        human.contains(
+            "  masked: known-flaky x3 (TICKET-1) (known bugs hit and skipped; --masks run fails on them)"
+        ),
+        "{human}"
+    );
+
+    let stopped = json(
+        &project.tear(&[
+            "test",
+            "masks.tear.ts",
+            "--plant-bug",
+            "--runs",
+            "3",
+            "--masks",
+            "stop",
+        ]),
+        0,
+    );
+    assert_eq!(stopped["status"], "pass", "{stopped}");
+    assert_eq!(stopped["runs"], 1, "stop ends the batch: {stopped}");
+    assert_eq!(stopped["masked"], true, "{stopped}");
+    assert_eq!(
+        stopped["maskedBugs"],
+        json!({ "known-flaky": 1 }),
+        "{stopped}"
+    );
+
+    let run = json(
+        &project.tear(&[
+            "test",
+            "masks.tear.ts",
+            "--plant-bug",
+            "--runs",
+            "3",
+            "--masks",
+            "run",
+        ]),
+        1,
+    );
+    assert_eq!(run["status"], "fail", "{run}");
+    assert_eq!(run["masked"], false, "{run}");
+    assert_eq!(run["maskedBugs"], json!({}), "{run}");
+    assert_eq!(run["maskedIssues"], json!({}), "{run}");
+    assert_eq!(
+        run["failure"]["origin"],
+        json!({ "property": "masks-ts", "operator": "known-bug:known-flaky", "verdict": "knownBug" }),
+        "{run}"
+    );
+    assert_eq!(run["failure"]["kind"]["kind"], "knownBug", "{run}");
+    assert_eq!(run["failure"]["kind"]["name"], "known-flaky", "{run}");
+    assert_eq!(run["failure"]["kind"]["issue"], "TICKET-1", "{run}");
+    let steps = run["failure"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{run}");
+    assert_eq!(steps[0]["step"], json!({ "op": "Risky" }), "{run}");
+
+    let fixed = json(&project.tear(&["test", "masks.tear.ts", "--runs", "3"]), 0);
+    assert_eq!(fixed["masked"], false, "{fixed}");
+    assert_eq!(fixed["maskedBugs"], json!({}), "{fixed}");
+    assert_eq!(fixed["runs"], 3, "{fixed}");
+}
+
+#[test]
+fn concurrent_actions_are_one_step() {
+    let project = Project::new();
+    project.install("concurrency.tear.ts", fixtures::CONCURRENCY);
+
+    let rep = json(
+        &project.tear(&["test", "concurrency.tear.ts", "--plant-bug", "--runs", "50"]),
+        1,
+    );
+    assert_eq!(operator(&rep), "assert:count-agrees", "{rep}");
+    let steps = rep["failure"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "the round shrinks to one step: {rep}");
+    assert_eq!(
+        steps[0]["step"],
+        json!({ "round": [{ "op": "Deposit" }, { "op": "Deposit" }] }),
+        "{rep}"
+    );
+    assert_eq!(
+        steps[0]["reply"],
+        json!([{ "count": 1 }, { "count": 1 }]),
+        "{rep}"
+    );
+    assert_eq!(steps[0]["state"], json!({ "count": 2 }), "{rep}");
+    assert_eq!(steps[0]["snapshot"], json!({ "count": 1 }), "{rep}");
+    assert_eq!(rep["failure"]["unshrunkSteps"], 2, "{rep}");
+
+    // One action at a time, the lost update cannot happen.
+    let sequential = json(
+        &project.tear(&[
+            "test",
+            "concurrency.tear.ts",
+            "--plant-bug",
+            "--runs",
+            "10",
+            "--concurrency",
+            "1",
+        ]),
+        0,
+    );
+    assert_eq!(sequential["status"], "pass", "{sequential}");
+    let fixed = json(
+        &project.tear(&["test", "concurrency.tear.ts", "--runs", "10"]),
+        0,
+    );
+    assert_eq!(fixed["status"], "pass", "{fixed}");
+}
+
+#[test]
+fn a_file_runs_every_test_and_a_positional_filters_by_id() {
+    let project = Project::new();
+    project.install("list.tear.ts", fixtures::LIST);
+
+    let both = json(&project.tear(&["test", "list.tear.ts", "--runs", "2"]), 0);
+    assert_eq!(both["status"], "pass", "{both}");
+    let tests = both["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2, "{both}");
+    assert_eq!(tests[0]["test"], "a-test", "{both}");
+    assert_eq!(tests[0]["status"], "pass", "{both}");
+    assert_eq!(tests[0]["report"]["testId"], "a-test", "{both}");
+    assert_eq!(tests[1]["test"], "b-test", "{both}");
+    assert!(both.get("models").is_none(), "{both}");
+
+    let one = json(
+        &project.tear(&["test", "list.tear.ts", "a-test", "--runs", "2"]),
+        0,
+    );
+    assert_eq!(one["testId"], "a-test", "{one}");
+    assert_eq!(one["runs"], 2, "{one}");
+
+    let missing = project.tear(&["test", "list.tear.ts", "nope"]);
+    assert_eq!(missing.status.code(), Some(3), "{}", said(&missing));
+    assert!(
+        said(&missing).contains("no test \"nope\" found"),
+        "{}",
+        said(&missing)
+    );
+}
+
+#[test]
+fn a_rust_crate_is_built_and_run_as_the_host() {
+    let manifest = rust_host_manifest();
+    let root = repo_root();
+    let manifest = manifest.to_str().unwrap();
+
+    let rep = json(
+        &run_tear(&root, &["test", manifest, "--plant-bug", "--runs", "20"]),
+        1,
+    );
+    assert_eq!(rep["testId"], "rust-counter", "{rep}");
+    assert_eq!(operator(&rep), "assert:count-agrees", "{rep}");
+    assert_eq!(rep["failure"]["kind"]["phase"], "check", "{rep}");
+    let steps = rep["failure"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3, "{rep}");
+    assert_eq!(steps[2]["step"], json!({ "kind": "inc" }), "{rep}");
+    assert_eq!(steps[2]["state"], json!({ "promised": 3 }), "{rep}");
+    let token = rep["failure"]["replayToken"].as_str().unwrap().to_owned();
+    let replayed = json(
+        &run_tear(
+            &root,
+            &["test", manifest, "--plant-bug", "--replay", &token],
+        ),
+        1,
+    );
+    assert_eq!(replayed["reproducedFailure"], true, "{replayed}");
+
+    let fixed = json(&run_tear(&root, &["test", manifest, "--runs", "5"]), 0);
+    assert_eq!(fixed["status"], "pass", "{fixed}");
+    assert_eq!(fixed["passed"], 5, "{fixed}");
+    let cached = json(
+        &run_tear(&root, &["test", manifest, "--runs", "2", "--no-build"]),
+        0,
+    );
+    assert_eq!(cached["status"], "pass", "{cached}");
+
+    // The crate's directory is a target too.
+    let dir = support::fixture("rust-host");
+    let by_dir = json(
+        &run_tear(&root, &["test", dir.to_str().unwrap(), "--runs", "2"]),
+        0,
+    );
+    assert_eq!(by_dir["testId"], "rust-counter", "{by_dir}");
+}
+
+#[test]
+fn a_host_command_serves_its_tests_to_tear() {
+    let root = repo_root();
+    // Build the fixture once so --host has a binary.
+    let built = json(
+        &run_tear(
+            &root,
+            &[
+                "test",
+                rust_host_manifest().to_str().unwrap(),
+                "--runs",
+                "2",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(built["status"], "pass", "{built}");
+    let bin = rust_host_bin();
+    let command = bin.to_str().unwrap();
+
+    let rep = json(
+        &run_tear(
+            &root,
+            &[
+                "test",
+                "--host",
+                command,
+                "rust-counter",
+                "--plant-bug",
+                "--runs",
+                "20",
+            ],
+        ),
+        1,
+    );
+    assert_eq!(rep["testId"], "rust-counter", "{rep}");
+    assert_eq!(operator(&rep), "assert:count-agrees", "{rep}");
+    assert!(
+        rep["target"].as_str().unwrap().starts_with("--host "),
+        "{rep}"
+    );
+
+    let fixed = json(
+        &run_tear(
+            &root,
+            &["test", "--host", command, "rust-counter", "--runs", "3"],
+        ),
+        0,
+    );
+    assert_eq!(fixed["passed"], 3, "{fixed}");
+}
+
+#[cfg(unix)]
+struct HostGuard(Child);
+
+#[cfg(unix)]
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_socket(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "tear never listened on {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn listen_waits_for_a_host_started_elsewhere() {
+    let root = repo_root();
+    let manifest = rust_host_manifest();
+    let manifest = manifest.to_str().unwrap();
+    // Build the fixture first.
+    let built = json(&run_tear(&root, &["test", manifest, "--runs", "2"]), 0);
+    assert_eq!(built["status"], "pass", "{built}");
+    let bin = rust_host_bin();
+
+    for (plant, runs, code) in [(false, 3, 0), (true, 20, 1)] {
+        let runs = runs.to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("host.sock");
+        let mut args = vec![
+            "--json",
+            "test",
+            manifest,
+            "rust-counter",
+            "--listen",
+            sock.to_str().unwrap(),
+            "--runs",
+            &runs,
+        ];
+        if plant {
+            args.push("--plant-bug");
+        }
+        let run = Command::new(tear_bin())
+            .args(&args)
+            .current_dir(&root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_socket(&sock);
+
+        let host = Command::new(&bin)
+            .env("TEAR_SOCKET", &sock)
+            .current_dir(&root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut host = HostGuard(host);
+        let out = run.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "plant={plant}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rep["testId"], "rust-counter", "{rep}");
+        if plant {
+            assert_eq!(operator(&rep), "assert:count-agrees", "{rep}");
+        } else {
+            assert_eq!(rep["passed"], 3, "{rep}");
+        }
+        // tear hung up, so the host's serve returned and it exited.
+        let status = host.0.wait().unwrap();
+        assert!(status.success(), "{status:?}");
+    }
+}
+
+/// A --twice replay whose runs diverge must still print a failure either run reproduced, and
+/// name the first step and field that differed.
+#[test]
+fn a_diverging_twice_replay_shows_the_failure_and_the_first_difference() {
+    let project = Project::new();
+    project.install("drift.tear.ts", fixtures::DRIFT);
+
+    let found = json(
+        &project.tear(&["test", "drift.tear.ts", "--runs", "1", "--no-shrink"]),
+        1,
+    );
+    let token = found["failure"]["replayToken"].as_str().unwrap().to_owned();
+
+    let out = project.tear(&["test", "drift.tear.ts", "--replay", &token, "--twice"]);
+    let rep = json(&out, 1);
+    assert_eq!(rep["status"], "fail", "{rep}");
+    assert_eq!(rep["identical"], false, "{rep}");
+    assert_eq!(rep["reproducedFailure"], true, "{rep}");
+    assert_eq!(operator(&rep), "assert:second-open", "{rep}");
+    assert_eq!(rep["divergence"]["step"], 0, "{rep}");
+    assert_eq!(rep["divergence"]["field"], "reply", "{rep}");
+    assert_eq!(rep["divergence"]["path"], "n", "{rep}");
+    assert_eq!(rep["divergence"]["first"], json!(1), "{rep}");
+    assert_eq!(rep["divergence"]["second"], json!(2), "{rep}");
+
+    let human = project.tear_human(&["test", "drift.tear.ts", "--replay", &token, "--twice"]);
+    assert_eq!(human.status.code(), Some(1), "{}", said(&human));
+    let text = String::from_utf8_lossy(&human.stdout).into_owned();
+    assert!(text.contains("diverged across replays"), "{text}");
+    assert!(text.contains("failed: assert:second-open"), "{text}");
+    assert!(text.contains("steps:"), "{text}");
+    assert!(text.contains("replay: tear test"), "{text}");
+    assert!(
+        text.contains("diverged at step 1 reply.n: 1 -> 2"),
+        "{text}"
+    );
+}
+
+/// --record's refusal names how many tests matched: --runs doesn't narrow the choice.
+#[test]
+fn record_names_how_many_tests_matched() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    project.install("recording.tear.ts", fixtures::RECORDING);
+
+    let out = project.tear(&["test", "--record", "rec"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("2 tests matched"), "{text}");
+    assert!(text.contains("--test"), "{text}");
+}
+
+#[test]
+fn usage_errors_name_the_flag_and_the_command() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    for (args, what) in [
+        (vec!["test", "counter.tear.ts", "--novelty"], "--novelty"),
+        (
+            vec![
+                "test",
+                "counter.tear.ts",
+                "--replay",
+                "tpbt1_demo",
+                "--runs",
+                "5",
+            ],
+            "--runs",
+        ),
+        (vec!["test", "counter.tear.ts", "--twice"], "--twice"),
+    ] {
+        let out = project.tear(&args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {}", said(&out));
+        assert!(said(&out).contains(what), "{args:?}: {}", said(&out));
+    }
+
+    let empty = Project::new();
+    let none = empty.tear(&["test"]);
+    assert_eq!(none.status.code(), Some(3), "{}", said(&none));
+    assert!(said(&none).contains("no tests found"), "{}", said(&none));
+
+    let both = project.tear(&["test", "counter.tear.ts", "--plant-bug", "--fixed"]);
+    assert_eq!(both.status.code(), Some(3), "{}", said(&both));
+    assert!(said(&both).contains("--plant-bug"), "{}", said(&both));
+}
+
+/// --record for a single-host test: the recording trial's host gets <DIR>/host as its
+/// recordDir, its frame series is collected into the manifest after the host exits, and the
+/// steps are stamped with the frames' clock (the first frame is the epoch). Only the recording
+/// trial gets a recordDir: the exploring trials don't.
+#[test]
+fn a_single_host_test_records_frames_and_stamps_its_steps() {
+    let project = Project::new();
+    project.install("recording.tear.ts", fixtures::RECORDING);
+    let plain = json(
+        &project.tear(&["test", "recording.tear.ts", "--runs", "3", "--seed", "1"]),
+        0,
+    );
+    let out = project.tear(&[
+        "test",
+        "recording.tear.ts",
+        "--runs",
+        "3",
+        "--seed",
+        "1",
+        "--record",
+        "rec",
+    ]);
+    let rep = json(&out, 0);
+    assert_eq!(
+        rep["totalSteps"], plain["totalSteps"],
+        "--record changed the run: {rep} {plain}"
+    );
+    assert_eq!(
+        rep["lastReplayToken"], plain["lastReplayToken"],
+        "--record changed the run: {rep} {plain}"
+    );
+    assert_eq!(rep["recording"]["frames"], 4, "{rep}");
+    assert_eq!(rep["recording"]["steps"], 3, "{rep}");
+
+    let rec = project.path().join("rec");
+    let opens: Value =
+        serde_json::from_str(&std::fs::read_to_string(rec.join("host/opens.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        opens,
+        json!({ "plain": 3, "recorded": 1 }),
+        "only the recording trial got a recordDir"
+    );
+    let m: Value =
+        serde_json::from_str(&std::fs::read_to_string(rec.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(m["clock"], json!(true), "{m}");
+    assert_eq!(m["hosts"], json!(["host"]), "{m}");
+    assert_eq!(
+        m["artifacts"],
+        json!([{
+            "node": "host",
+            "kind": "frame-series",
+            "mime": "application/vnd.tear.frame-series+jsonl",
+            "path": "host/frames.jsonl",
+            "host": "host",
+            "meta": { "width": 8, "height": 6, "frames": 4 },
+        }]),
+        "{m}"
+    );
+    let frames: Vec<Value> = std::fs::read_to_string(rec.join("host/frames.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(m["epochNs"], frames[0]["tNs"], "{m}");
+    let steps = m["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    for (i, step) in steps.iter().enumerate() {
+        assert_eq!(step["tStartNs"], frames[i]["tNs"], "step {i}: {step}");
+        assert_eq!(step["tEndNs"], frames[i + 1]["tNs"], "step {i}: {step}");
+        assert_eq!(step["clockJumpMs"], 100.0, "step {i}: {step}");
+    }
+
+    // A recording replay run twice records both and keeps the last one's frames.
+    let token = rep["lastReplayToken"].as_str().unwrap();
+    let twice = json(
+        &project.tear(&[
+            "test",
+            "recording.tear.ts",
+            "--replay",
+            token,
+            "--twice",
+            "--record",
+            "rec2",
+        ]),
+        0,
+    );
+    assert_eq!(twice["identical"], true, "{twice}");
+    assert_eq!(twice["recording"]["frames"], 4, "{twice}");
+    let rec2 = project.path().join("rec2");
+    let m2: Value =
+        serde_json::from_str(&std::fs::read_to_string(rec2.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(m2["clock"], json!(true), "{m2}");
+    assert_eq!(m2["steps"][2]["tEndNs"], frames[3]["tNs"], "{m2}");
+    let opens2: Value =
+        serde_json::from_str(&std::fs::read_to_string(rec2.join("host/opens.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        opens2,
+        json!({ "plain": 0, "recorded": 2 }),
+        "both replays recorded, neither was an exploring trial"
+    );
+
+    let info = json(&project.tear(&["view", "rec", "--info"]), 0);
+    assert_eq!(info["frameCount"], 4, "{info}");
+    assert_eq!(info["artifacts"][0]["path"], "host/frames.jsonl", "{info}");
+    assert_eq!(info["artifacts"][0]["frames"], 4, "{info}");
+}

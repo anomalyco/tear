@@ -1,0 +1,854 @@
+{
+  "family": "loop",
+  "version": 1,
+  "cases": [
+    {
+      "id": "loop_01_passing_run_prunes_saved_entries",
+      "description": "entries that pass, no longer decode or no longer fit the generator are pruned once the run passes (\u00a75.1, \u00a78.1.4)",
+      "testId": "loop_01_passing_run_prunes_saved_entries",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "filter",
+        "gen": {
+          "kind": "int",
+          "min": 0,
+          "max": 9
+        },
+        "pred": {
+          "op": "ne",
+          "value": 5
+        }
+      },
+      "failurePredicate": null,
+      "assumePredicate": null,
+      "saved": [
+        {
+          "origin": {
+            "property": "default",
+            "operator": "a",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAwoAAP3PHHI",
+          "flaky": false
+        },
+        {
+          "origin": {
+            "property": "default",
+            "operator": "b",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_not-a-token",
+          "flaky": false
+        },
+        {
+          "origin": {
+            "property": "default",
+            "operator": "c",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMQBQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoAAC1jIz4",
+          "flaky": false
+        }
+      ],
+      "expected": {
+        "verdict": "passed",
+        "runs": 100,
+        "rejected": 0,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_02_failing_saved_entry_is_shrunk_and_replaced",
+      "description": "a saved flaky failure that fails again is shrunk and replaces its entry (\u00a78.1.4)",
+      "testId": "loop_02_failing_saved_entry_is_shrunk_and_replaced",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": {
+        "op": "intGe",
+        "threshold": 42
+      },
+      "assumePredicate": null,
+      "saved": [
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwAAaXkbsQ",
+          "flaky": true
+        }
+      ],
+      "expected": {
+        "verdict": "AssertionFailed",
+        "runs": 0,
+        "rejected": 0,
+        "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAEAAAG-xlb9",
+        "minimalValue": 42,
+        "statistics": [],
+        "saved": [
+          {
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAEAAAG-xlb9",
+            "flaky": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "loop_03_narrowed_bug_replaces_the_dead_witness",
+      "description": "the saved 42 passes; exploration finds the narrowed bug and its 80 replaces 42 although it isn't simpler (\u00a78.1.4, D30)",
+      "testId": "loop_03_narrowed_bug_replaces_the_dead_witness",
+      "seed": "99999",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": {
+        "op": "intGe",
+        "threshold": 80
+      },
+      "assumePredicate": null,
+      "saved": [
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAAcDAbe",
+          "flaky": false
+        }
+      ],
+      "expected": {
+        "verdict": "AssertionFailed",
+        "runs": 0,
+        "rejected": 0,
+        "token": "tpbt1_VFBCVAEAfJh59t-AXJ8BUOkHAAEAAAHoMtqu",
+        "minimalValue": 80,
+        "statistics": [],
+        "saved": [
+          {
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAfJh59t-AXJ8BUOkHAAEAAAHoMtqu",
+            "flaky": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "loop_04_shifted_origin_keeps_the_other_witness",
+      "description": "a saved 'a' now fails as 'b'; the unshrunk 500 must not replace b's simpler 10 (\u00a78.1.4, D30)",
+      "testId": "loop_04_shifted_origin_keeps_the_other_witness",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 0,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": {
+        "op": "intGe",
+        "threshold": 10,
+        "operator": "b"
+      },
+      "assumePredicate": null,
+      "saved": [
+        {
+          "origin": {
+            "property": "default",
+            "operator": "a",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwAAaXkbsQ",
+          "flaky": false
+        },
+        {
+          "origin": {
+            "property": "default",
+            "operator": "b",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBCukHAAAHpLOJ",
+          "flaky": false
+        }
+      ],
+      "expected": {
+        "verdict": "AssertionFailed",
+        "runs": 0,
+        "rejected": 0,
+        "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwABAAABb9b8ag",
+        "minimalValue": 500,
+        "statistics": [],
+        "saved": [
+          {
+            "origin": {
+              "property": "default",
+              "operator": "a",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwAAaXkbsQ",
+            "flaky": false
+          },
+          {
+            "origin": {
+              "property": "default",
+              "operator": "b",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBCukHAAAHpLOJ",
+            "flaky": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "loop_05_filter_too_much_when_starved",
+      "description": "every trial is rejected: FilterTooMuch after 50 attempts with no valid run (\u00a78.2)",
+      "testId": "loop_05_filter_too_much_when_starved",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": null,
+      "assumePredicate": {
+        "op": "intGe",
+        "threshold": 0
+      },
+      "saved": [],
+      "expected": {
+        "verdict": "FilterTooMuch",
+        "runs": 0,
+        "rejected": 50,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_06_filter_too_much_when_attempts_run_out",
+      "description": "max_runs 5 allows 50 attempts; only a few pass, so FilterTooMuch fires below 100 attempts (\u00a78.2)",
+      "testId": "loop_06_filter_too_much_when_attempts_run_out",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 5,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 999
+      },
+      "failurePredicate": null,
+      "assumePredicate": {
+        "op": "intGe",
+        "threshold": 1
+      },
+      "saved": [],
+      "expected": {
+        "verdict": "FilterTooMuch",
+        "runs": 3,
+        "rejected": 47,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_07_rejected_trials_are_counted",
+      "description": "assume rejects x >= 900; the run passes with its rejections counted (\u00a75.3)",
+      "testId": "loop_07_rejected_trials_are_counted",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 50,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": null,
+      "assumePredicate": {
+        "op": "intGe",
+        "threshold": 900
+      },
+      "saved": [],
+      "expected": {
+        "verdict": "passed",
+        "runs": 50,
+        "rejected": 6,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_08_exploration_statistics_count_labels",
+      "description": "gen.label labels count as collect() calls in valid runs (\u00a78.3)",
+      "testId": "loop_08_exploration_statistics_count_labels",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 20,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "label",
+        "name": "small",
+        "gen": {
+          "kind": "int",
+          "min": 0,
+          "max": 3
+        }
+      },
+      "failurePredicate": null,
+      "assumePredicate": null,
+      "saved": [],
+      "expected": {
+        "verdict": "passed",
+        "runs": 20,
+        "rejected": 0,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [
+          {
+            "category": "events",
+            "tag": "small",
+            "runs": 20,
+            "hits": 20
+          }
+        ],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_09_secondary_failure_is_saved",
+      "description": "a second origin found while shrinking is shrunk and saved beside the first (\u00a76.4, \u00a78.1.4)",
+      "testId": "loop_09_secondary_failure_is_saved",
+      "seed": "5",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": {
+        "op": "multiBug",
+        "branches": [
+          {
+            "op": "intGe",
+            "threshold": 500,
+            "operator": "big"
+          },
+          {
+            "op": "intLe",
+            "threshold": 3,
+            "operator": "small"
+          }
+        ]
+      },
+      "assumePredicate": null,
+      "saved": [],
+      "expected": {
+        "verdict": "AssertionFailed",
+        "runs": 1,
+        "rejected": 0,
+        "token": "tpbt1_VFBCVAEASIMnajjr5tsB9APpBwABAAABw0wJBA",
+        "minimalValue": 500,
+        "statistics": [],
+        "saved": [
+          {
+            "origin": {
+              "property": "default",
+              "operator": "big",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEASIMnajjr5tsB9APpBwABAAABw0wJBA",
+            "flaky": false
+          },
+          {
+            "origin": {
+              "property": "default",
+              "operator": "small",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEASIMnajjr5tsBAOkHAAEAAAGBz4T-",
+            "flaky": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "loop_10_passing_replay_keeps_statistics",
+      "description": "a passing PBT_REPLAY run is one valid run, with its labels in the statistics (\u00a78.3, \u00a712.1)",
+      "testId": "loop_10_passing_replay_keeps_statistics",
+      "seed": "1",
+      "replay": "tpbt1_VFBCVAEAAAAAAAAAAAMBB-kHAAAal2kE",
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "label",
+        "name": "drawn",
+        "gen": {
+          "kind": "int",
+          "min": 0,
+          "max": 1000
+        }
+      },
+      "failurePredicate": null,
+      "assumePredicate": null,
+      "saved": [],
+      "expected": {
+        "verdict": "passed",
+        "runs": 1,
+        "rejected": 0,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [
+          {
+            "category": "events",
+            "tag": "drawn",
+            "runs": 1,
+            "hits": 1
+          }
+        ],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_11_failing_replay_reports_the_effective_token",
+      "description": "a failing replay reports the token of the choices it used, not the input token (\u00a712.1)",
+      "testId": "loop_11_failing_replay_reports_the_effective_token",
+      "seed": "1",
+      "replay": "tpbt1_VFBCVAEAAAAAAAAAAAwCBwoAAwoAABzmJQw",
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 9
+      },
+      "failurePredicate": {
+        "op": "intGe",
+        "threshold": 0
+      },
+      "assumePredicate": null,
+      "saved": [],
+      "expected": {
+        "verdict": "AssertionFailed",
+        "runs": 0,
+        "rejected": 0,
+        "token": "tpbt1_VFBCVAEAAAAAAAAAAAwBBwoAAQAAAf2Qbi8",
+        "minimalValue": 7,
+        "statistics": [],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_12_aborted_replay_is_replay_rejected",
+      "description": "a replay tape the generator no longer accepts fails with ReplayRejected (\u00a712.1)",
+      "testId": "loop_12_aborted_replay_is_replay_rejected",
+      "seed": "1",
+      "replay": "tpbt1_VFBCVAEAAAAAAAAAAAMQBQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoAAC1jIz4",
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "filter",
+        "gen": {
+          "kind": "int",
+          "min": 0,
+          "max": 9
+        },
+        "pred": {
+          "op": "ne",
+          "value": 5
+        }
+      },
+      "failurePredicate": null,
+      "assumePredicate": null,
+      "saved": [],
+      "expected": {
+        "verdict": "ReplayRejected",
+        "runs": 0,
+        "rejected": 0,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_13_phase2_reports_the_campaign_seed",
+      "description": "a saved failure that fails again reports the campaign master seed, not the stored token's seed (\u00a75.1, \u00a712.4)",
+      "testId": "loop_13_phase2_reports_the_campaign_seed",
+      "seed": "424242",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": {
+        "op": "intGe",
+        "threshold": 42
+      },
+      "assumePredicate": null,
+      "saved": [
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwAAaXkbsQ",
+          "flaky": true
+        }
+      ],
+      "requires": [
+        "loop-seed"
+      ],
+      "expected": {
+        "verdict": "AssertionFailed",
+        "seed": "424242",
+        "runs": 0,
+        "rejected": 0,
+        "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAEAAAG-xlb9",
+        "minimalValue": 42,
+        "statistics": [],
+        "saved": [
+          {
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAEAAAG-xlb9",
+            "flaky": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "loop_14_replay_ignores_an_unknown_profile",
+      "description": "PBT_REPLAY runs the token under the replay profile even when PBT_PROFILE names an unknown profile (\u00a75.1, \u00a75.2)",
+      "testId": "loop_14_replay_ignores_an_unknown_profile",
+      "seed": "1",
+      "replay": "tpbt1_VFBCVAEAAAAAAAAAAAMBB-kHAAAal2kE",
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": null,
+      "assumePredicate": null,
+      "saved": [],
+      "profile": "no-such-profile",
+      "requires": [
+        "loop-profile",
+        "loop-seed"
+      ],
+      "expected": {
+        "verdict": "passed",
+        "seed": "3",
+        "runs": 1,
+        "rejected": 0,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_15_unknown_profile_without_replay_is_invalid",
+      "description": "PBT_PROFILE with an unknown name and no replay token is an InvalidProfile usage error (\u00a75.2)",
+      "testId": "loop_15_unknown_profile_without_replay_is_invalid",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": null,
+      "assumePredicate": null,
+      "saved": [],
+      "profile": "no-such-profile",
+      "requires": [
+        "loop-profile",
+        "loop-seed"
+      ],
+      "expected": {
+        "verdict": "InvalidProfile",
+        "seed": "0",
+        "runs": 0,
+        "rejected": 0,
+        "statistics": [],
+        "token": null,
+        "minimalValue": null,
+        "saved": []
+      }
+    },
+    {
+      "id": "loop_16_shared_file_keeps_another_tests_failing_entry",
+      "description": "another test id's entry in the same failure file is neither replayed nor pruned on a passing run (\u00a78.1.3, \u00a78.1.4)",
+      "testId": "loop_16_shared_file_keeps_another_tests_failing_entry",
+      "seed": "31337",
+      "replay": null,
+      "maxRuns": 50,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1100
+      },
+      "failurePredicate": {
+        "op": "intGe",
+        "threshold": 1000
+      },
+      "assumePredicate": {
+        "op": "intGe",
+        "threshold": 1000
+      },
+      "saved": [
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBmgjNCAAAhgQdzQ",
+          "flaky": false,
+          "testId": "loop_shared_other"
+        }
+      ],
+      "requires": [
+        "loop-test-ids",
+        "loop-seed"
+      ],
+      "expected": {
+        "verdict": "passed",
+        "seed": "31337",
+        "runs": 50,
+        "rejected": 5,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": [
+          {
+            "testId": "loop_shared_other",
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBmgjNCAAAhgQdzQ",
+            "flaky": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "loop_17_shared_file_stored_order_by_origin_then_test_id",
+      "description": "a shared failure file stays sorted by origin then test id, and the other test id's entry is untouched (\u00a78.1.3)",
+      "testId": "loop_17_shared_file_stored_order_by_origin_then_test_id",
+      "seed": "77777",
+      "replay": null,
+      "maxRuns": 100,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 1000
+      },
+      "failurePredicate": {
+        "op": "intGe",
+        "threshold": 100
+      },
+      "assumePredicate": null,
+      "saved": [
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "flaky": false,
+          "testId": "loop_shared_sort_b"
+        },
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "flaky": false,
+          "testId": "\ud800\udc00"
+        },
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "flaky": false,
+          "testId": "\ue000"
+        },
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "flaky": false,
+          "testId": "\u00e9"
+        },
+        {
+          "origin": {
+            "property": "default",
+            "operator": "assertion",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "flaky": false,
+          "testId": "e\u0301"
+        },
+        {
+          "origin": {
+            "property": "default",
+            "operator": "zzz",
+            "verdict": "assertionFailed"
+          },
+          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "flaky": false
+        }
+      ],
+      "requires": [
+        "loop-test-ids",
+        "loop-seed"
+      ],
+      "expected": {
+        "verdict": "AssertionFailed",
+        "seed": "77777",
+        "runs": 0,
+        "rejected": 0,
+        "token": "tpbt1_VFBCVAEARYECdjKQi9wBZOkHAAEAAAGwfI-1",
+        "minimalValue": 100,
+        "statistics": [],
+        "saved": [
+          {
+            "testId": "e\u0301",
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "flaky": false
+          },
+          {
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEARYECdjKQi9wBZOkHAAEAAAGwfI-1",
+            "flaky": false
+          },
+          {
+            "testId": "loop_shared_sort_b",
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "flaky": false
+          },
+          {
+            "testId": "\u00e9",
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "flaky": false
+          },
+          {
+            "testId": "\ue000",
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "flaky": false
+          },
+          {
+            "testId": "\ud800\udc00",
+            "origin": {
+              "property": "default",
+              "operator": "assertion",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "flaky": false
+          },
+          {
+            "origin": {
+              "property": "default",
+              "operator": "zzz",
+              "verdict": "assertionFailed"
+            },
+            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "flaky": false
+          }
+        ]
+      }
+    }
+  ]
+}

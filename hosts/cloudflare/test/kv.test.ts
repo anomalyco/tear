@@ -1,0 +1,120 @@
+/**
+ * KV: workerd's API and results, kept across a restart, and eventual consistency as a platform
+ * choice: another node reading within a minute of a write may see the value before it.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { addressed } from "@tear/host/effect";
+import type { Schedule } from "@tear/host/system";
+import { KV_STALE_MS } from "../src/kv.ts";
+import { MS, Rig, fixtureHost } from "./helpers.ts";
+
+let rig: Rig | null = null;
+afterEach(async () => {
+  await rig?.close();
+  rig = null;
+});
+
+async function open(): Promise<Rig> {
+  rig = new Rig(fixtureHost());
+  await rig.open();
+  return rig;
+}
+
+const text = (r: Rig, c: string) => JSON.parse(r.response(c)!.text);
+
+describe("the API", () => {
+  test("put, get, delete; the writer reads its own write", async () => {
+    const r = await open();
+    r.send("/kv/put?key=a&value=1", "GET");
+    await r.run();
+    const c = r.send("/kv/get?key=a", "GET");
+    await r.run();
+    expect(text(r, c)).toEqual({ value: "1" });
+    expect(r.replies.every((x) => x.decisions.platform.decisions.length === 0)).toBe(true);
+  });
+
+  test("getWithMetadata, list with prefix, limit and cursor, json and arrayBuffer reads, validation", async () => {
+    const r = await open();
+    const ctx = {
+      node: "worker",
+      nowNs: () => r.T,
+      io: <T>(_l: string, f: () => T | Promise<T>) => Promise.resolve().then(f),
+      choose: () => 0,
+    };
+    const { KvStore } = await import("../src/kv.ts");
+    const store = new KvStore("T", `${r.dataDir}/kv-test.sqlite`);
+    const kv = store.namespace(ctx);
+    await kv.put("a", "1", { metadata: { m: 1 } });
+    await kv.put("b", "{\"x\":2}");
+    await kv.put("c", new Uint8Array([1, 2]));
+    expect(await kv.getWithMetadata("a")).toEqual({ value: "1", metadata: { m: 1 }, cacheStatus: null });
+    expect(await kv.getWithMetadata("zz")).toEqual({ value: null, metadata: null, cacheStatus: null });
+    expect(await kv.get("b", "json")).toEqual({ x: 2 });
+    expect(new Uint8Array((await kv.get("c", "arrayBuffer")) as ArrayBuffer)).toEqual(new Uint8Array([1, 2]));
+    expect(await kv.list()).toEqual({ keys: [{ name: "a", metadata: { m: 1 } }, { name: "b" }, { name: "c" }], list_complete: true, cacheStatus: null });
+    const page = await kv.list({ limit: 2 });
+    expect(page).toEqual({ keys: [{ name: "a", metadata: { m: 1 } }, { name: "b" }], list_complete: false, cursor: "Yg==", cacheStatus: null });
+    expect((await kv.list({ cursor: page.cursor })).keys).toEqual([{ name: "c" }]);
+    expect((await kv.list({ prefix: "b" })).keys).toEqual([{ name: "b" }]);
+    // SQLite counts a prefix in characters: a non-BMP one (an emoji, two UTF-16 units) still matches.
+    await kv.put("🎉:x", "1");
+    await kv.put("🎉:y", "2");
+    await kv.put("🎉z", "3");
+    expect((await kv.list({ prefix: "🎉:" })).keys).toEqual([{ name: "🎉:x" }, { name: "🎉:y" }]);
+    expect((await kv.list({ prefix: "🎉" })).keys).toEqual([{ name: "🎉:x" }, { name: "🎉:y" }, { name: "🎉z" }]);
+    expect((await kv.list({ prefix: "🎉:", limit: 1 })).keys).toEqual([{ name: "🎉:x" }]);
+    for (const key of ["🎉:x", "🎉:y", "🎉z"]) await kv.delete(key);
+    await kv.delete("a");
+    expect(await kv.get("a")).toBeNull();
+    await expect(kv.put("", "x")).rejects.toThrow("Key name cannot be empty.");
+    await expect(kv.put("t", "x", { expirationTtl: 10 })).rejects.toThrow("Invalid expiration_ttl of 10. Expiration TTL must be at least 60.");
+    await kv.put("t", "x", { expirationTtl: 60 });
+    r.T += 61_000n * MS;
+    expect(await kv.get("t")).toBeNull();
+    store.close();
+  });
+});
+
+describe("eventual consistency", () => {
+  /** The Worker writes v1 then v2; a Durable Object reads soon after (another location). */
+  async function staleRead(platform?: Schedule, waitMs = 1000): Promise<{ value: unknown; decisions: number; log: unknown }> {
+    const r = await open();
+    r.send("/kv/put?key=k&value=v1", "GET");
+    await r.run();
+    r.T += 120_000n * MS;
+    r.send("/kv/put?key=k&value=v2", "GET");
+    await r.run();
+    r.T += BigInt(waitMs) * MS;
+    const c = r.send("/probe/reader/kv-get?key=k", "GET");
+    await r.next(); // the Worker forwards it
+    const turn = await r.next(platform);
+    await r.run();
+    const value = text(r, c).value;
+    await r.close();
+    rig = null;
+    return { value, decisions: turn.decisions.platform.decisions.length, log: turn.decisions.platform };
+  }
+
+  test("by default another node reads the latest value; the read is a recorded choice point", async () => {
+    const r = await staleRead();
+    expect(r.value).toBe("v2");
+    expect(r.decisions).toBe(1);
+  });
+
+  test("a random platform schedule can read the previous value, and replays it", async () => {
+    let found: Awaited<ReturnType<typeof staleRead>> | null = null;
+    for (let seed = 1n; seed <= 20n && found === null; seed++) {
+      const r = await staleRead({ strategy: "random", seed });
+      if (r.value === "v1") found = r;
+    }
+    expect(found).not.toBeNull();
+    const replay = { replay: addressed(found!.log as never) };
+    expect(replay.replay[0]).toMatchObject({ pick: 1, among: ["kv KV/k: fresh", "kv KV/k: stale"] });
+    expect((await staleRead(replay)).value).toBe("v1");
+  });
+
+  test("past the window there's no choice", async () => {
+    const r = await staleRead({ strategy: "random", seed: 1n }, KV_STALE_MS + 1);
+    expect(r).toMatchObject({ value: "v2", decisions: 0 });
+  });
+});

@@ -1,0 +1,565 @@
+//! Host-side task scheduling, engine side: the strategy sent with each step to hosts that
+//! schedule their own tasks, the schedule log they return, and how that log is stored, replayed
+//! and shrunk.
+//!
+//! A step's logs are stored in its frame's host streams ([`HOST_STREAM`](crate::tape::HOST_STREAM)
+//! and [`DB_STREAM`](crate::tape::DB_STREAM)) as their deviations only, each addressed by task
+//! label and occurrence ("at the 2nd choice point where {charge, cashback} are runnable, run
+//! cashback"), with the choice point's index as well. A single-node host has two: its runtime
+//! stream and its database stream. Replay tokens carry them, saved cases carry them per step, and
+//! [`shrink_schedules`] removes deviations, coarse to fine, until only the ones the failure
+//! needs are left.
+
+pub mod stream;
+
+use crate::tape::{stream_order, validate_decisions, StatefulTape, MAX_TASK_NAME_BYTES};
+pub use stream::{
+    points_with_floor, ScheduleSpec, StreamScheduler, StreamStrategy, PCT_BURST_FLOOR,
+    PCT_POINTS_FLOOR,
+};
+use tear_pbt_core::derive_subseed;
+pub use tear_protocol::{
+    ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, StepScheduler,
+    StepSchedulerOptions, Task,
+};
+
+/// Stream tag deriving the runtime stream's per-step schedule seeds from the trial seed
+/// ("HOSTSCHD").
+const TAG_HOST_SCHED: u64 = 0x484F_5354_5343_4844;
+
+/// The database stream's tag ("DBSCHED"), so its seed never repeats the runtime stream's.
+const TAG_DB_SCHED: u64 = 0x0044_4253_4348_4544;
+
+/// Which strategy guided runs send to hosts that schedule their own tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduleStrategy {
+    pub kind: ScheduleKind,
+    /// PCT depth (change points + 1). Ignored by `random`.
+    pub depth: Option<u32>,
+}
+
+impl ScheduleStrategy {
+    /// At each choice point, the default task with probability 1/2, otherwise another one.
+    pub const fn random() -> Self {
+        Self {
+            kind: ScheduleKind::Random,
+            depth: None,
+        }
+    }
+
+    /// PCT with `depth - 1` change points per step.
+    pub const fn pct(depth: u32) -> Self {
+        Self {
+            kind: ScheduleKind::Pct,
+            depth: Some(depth),
+        }
+    }
+
+    /// Parses `random`, `pct` (depth 2) or `pct:<depth>`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "random" => Some(Self::random()),
+            "pct" => Some(Self::pct(2)),
+            _ => s
+                .strip_prefix("pct:")
+                .and_then(|d| d.parse().ok())
+                .filter(|&d: &u32| d >= 1)
+                .map(Self::pct),
+        }
+    }
+
+    /// The runtime stream's schedule for step `step` of the trial seeded `trial_seed`, expecting
+    /// `points` choice points (PCT's change points are drawn among them). An estimate is never
+    /// below [`PCT_POINTS_FLOOR`], so a step after one with a single choice point can still
+    /// change priority past its first; with none the host's own default applies.
+    pub fn for_step(&self, trial_seed: u64, step: usize, points: Option<u32>) -> Schedule {
+        self.for_tag(trial_seed, step, points, TAG_HOST_SCHED)
+    }
+
+    /// The database stream's schedule for the same step: the same strategy, a seed of its own.
+    pub fn for_db_step(&self, trial_seed: u64, step: usize, points: Option<u32>) -> Schedule {
+        self.for_tag(trial_seed, step, points, TAG_DB_SCHED)
+    }
+
+    fn for_tag(&self, trial_seed: u64, step: usize, points: Option<u32>, tag: u64) -> Schedule {
+        Schedule::Strategy {
+            strategy: self.kind,
+            seed: derive_subseed(trial_seed, step as u64, tag),
+            depth: self.depth,
+            points: if self.kind == ScheduleKind::Pct {
+                points.map(|p| p.max(PCT_POINTS_FLOOR))
+            } else {
+                None
+            },
+            calls: None,
+        }
+    }
+}
+
+/// A log's deviations as stored in a step frame: addressed by label and occurrence, with names
+/// too long for the tape falling back to the index.
+pub fn decisions_from_log(log: &ScheduleLog) -> Vec<ReplayDecision> {
+    log.addressed()
+        .into_iter()
+        .filter(|d| {
+            d.among
+                .as_ref()
+                .is_none_or(|a| a.len() >= 2 && (d.pick as usize) < a.len())
+        })
+        .map(|d| {
+            if d.among
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|n| n.len() > MAX_TASK_NAME_BYTES))
+            {
+                ReplayDecision {
+                    among: None,
+                    nth: None,
+                    ..d
+                }
+            } else {
+                d
+            }
+        })
+        .collect()
+}
+
+/// Adds one request's log to a step's log: its task ids are prefixed with `ordinal`, so
+/// requests that address different tasks under the same ids stay apart, and the deviations keep
+/// their place in the step.
+pub(crate) fn merge_log(into: &mut ScheduleLog, log: &ScheduleLog, ordinal: u32) {
+    let id = |t: &str| format!("{ordinal}.{t}");
+    for d in &log.decisions {
+        for t in &d.runnable {
+            into.labels.insert(
+                id(t),
+                log.labels.get(t).cloned().unwrap_or_else(|| t.clone()),
+            );
+        }
+        into.decisions.push(ScheduleDecision {
+            pick: d.pick,
+            runnable: d.runnable.iter().map(|t| id(t)).collect(),
+        });
+    }
+    into.forced += log.forced;
+}
+
+/// The recorded decisions of the request that follows the choice points `so_far` made: rebased
+/// to that request's own numbering. A labeled decision applies only when its occurrence hasn't
+/// passed yet; an unlabeled one when its choice point is still ahead.
+pub(crate) fn rebase(recorded: &[ReplayDecision], so_far: &ScheduleLog) -> Vec<ReplayDecision> {
+    let offset = so_far.decisions.len() as u32;
+    let mut seen: std::collections::BTreeMap<Vec<String>, u32> = std::collections::BTreeMap::new();
+    for d in &so_far.decisions {
+        let mut key: Vec<String> = d
+            .runnable
+            .iter()
+            .map(|t| so_far.name(t).to_owned())
+            .collect();
+        key.sort();
+        *seen.entry(key).or_insert(0) += 1;
+    }
+    recorded
+        .iter()
+        .filter_map(|d| match (&d.among, d.nth) {
+            (Some(among), Some(nth)) => {
+                let mut key = among.clone();
+                key.sort();
+                let before = seen.get(&key).copied().unwrap_or(0);
+                (nth > before).then(|| ReplayDecision {
+                    at: d.at.checked_sub(offset).unwrap_or(u32::MAX),
+                    nth: Some(nth - before),
+                    ..d.clone()
+                })
+            }
+            _ => (d.at >= offset).then(|| ReplayDecision {
+                at: d.at - offset,
+                ..d.clone()
+            }),
+        })
+        .collect()
+}
+
+/// `(steps with deviations, deviations)` over a tape, every stream included.
+pub fn tape_stats(tape: &StatefulTape) -> (usize, usize) {
+    tape.steps.iter().fold((0, 0), |(s, d), f| {
+        let deviations: usize = f.streams.iter().map(|st| st.decisions.len()).sum();
+        (s + usize::from(deviations > 0), d + deviations)
+    })
+}
+
+/// The streams a tape records decisions for, coarse to fine (runtime before database).
+fn stream_names(tape: &StatefulTape) -> Vec<String> {
+    let mut names: Vec<String> = tape
+        .steps
+        .iter()
+        .flat_map(|f| f.streams.iter().map(|s| s.stream.clone()))
+        .collect();
+    names.sort_by(|a, b| stream_order(a, b));
+    names.dedup();
+    names
+}
+
+/// Choice points the pair pass of [`shrink_lists`] covers (at most 528 candidates per step).
+const MAX_PAIR_POINTS: u32 = 32;
+
+/// "At choice point `at`, run the second task of the default order."
+const fn index_deviation(at: u32) -> ReplayDecision {
+    ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    }
+}
+
+/// Shrinks per-step deviation lists: drop every deviation at once, then per step drop all of
+/// them, try each single deviation and then each pair of deviations in their place, keep the first half, drop them one at a time
+/// (keeping the rest by label, then by index), move each one choice point earlier, and lower
+/// each pick. `try_cand` runs a
+/// candidate and returns the lists the run actually used when it still fails the same way.
+/// Returns the smallest lists found and the trials spent.
+pub(crate) async fn shrink_lists(
+    mut best: Vec<Vec<ReplayDecision>>,
+    max_trials: usize,
+    mut try_cand: impl AsyncFnMut(&[Vec<ReplayDecision>]) -> Option<Vec<Vec<ReplayDecision>>>,
+) -> (Vec<Vec<ReplayDecision>>, usize) {
+    let mut trials = 0usize;
+    let mut attempt = async |cand: Vec<Vec<ReplayDecision>>,
+                             best: &mut Vec<Vec<ReplayDecision>>| {
+        if trials >= max_trials
+            || cand == *best
+            || cand.iter().any(|l| validate_decisions(l).is_err())
+        {
+            return false;
+        }
+        trials += 1;
+        match try_cand(&cand).await {
+            Some(effective) => {
+                *best = effective;
+                true
+            }
+            None => false,
+        }
+    };
+
+    if best.iter().any(|l| !l.is_empty()) {
+        let cand = vec![Vec::new(); best.len()];
+        attempt(cand, &mut best).await;
+    }
+    let mut s = 0;
+    while s < best.len() {
+        if best[s].is_empty() {
+            s += 1;
+            continue;
+        }
+        let mut cand = best.clone();
+        cand[s].clear();
+        if attempt(cand, &mut best).await {
+            s += 1;
+            continue;
+        }
+        // Several deviations may stand in for one the run never made: try each single deviation
+        // up to just past the last one, then each pair.
+        if best.get(s).is_some_and(|l| l.len() > 1) {
+            let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
+            for at in 0..=last.saturating_add(1) {
+                if best.get(s).is_none_or(|l| l.len() <= 1) {
+                    break;
+                }
+                let mut cand = best.clone();
+                cand[s] = vec![index_deviation(at)];
+                attempt(cand, &mut best).await;
+            }
+        }
+        // Then each pair, for failures that need two deviations: a detour the run took on the way
+        // can't be dropped one deviation at a time.
+        if best.get(s).is_some_and(|l| l.len() > 2) {
+            let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
+            let end = last.saturating_add(1).min(MAX_PAIR_POINTS);
+            'pairs: for a in 0..end {
+                for b in a + 1..=end {
+                    if best.get(s).is_none_or(|l| l.len() <= 2) {
+                        break 'pairs;
+                    }
+                    let mut cand = best.clone();
+                    cand[s] = vec![index_deviation(a), index_deviation(b)];
+                    attempt(cand, &mut best).await;
+                }
+            }
+        }
+        while let Some(len) = best.get(s).map(Vec::len) {
+            if len < 2 {
+                break;
+            }
+            let mut cand = best.clone();
+            cand[s].truncate(len / 2);
+            if !attempt(cand, &mut best).await {
+                break;
+            }
+        }
+        let mut i = 0;
+        while best.get(s).is_some_and(|l| i < l.len()) {
+            let mut cand = best.clone();
+            cand[s].remove(i);
+            if attempt(cand.clone(), &mut best).await {
+                continue;
+            }
+            // Without it, the later deviations may need to land by index, where the run first
+            // put them, rather than on the tasks they named.
+            cand[s].iter_mut().skip(i).for_each(|d| {
+                d.among = None;
+                d.nth = None;
+            });
+            if !attempt(cand, &mut best).await {
+                i += 1;
+            }
+        }
+        // Move each deviation one choice point earlier, as far as it still fails.
+        let mut i = 0;
+        while best.get(s).is_some_and(|l| i < l.len()) {
+            let d = &best[s][i];
+            if d.at == 0 || d.nth == Some(1) {
+                i += 1;
+                continue;
+            }
+            let mut cand = best.clone();
+            cand[s][i].at -= 1;
+            if let Some(n) = cand[s][i].nth.as_mut() {
+                *n -= 1;
+            }
+            if !attempt(cand, &mut best).await {
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while best.get(s).is_some_and(|l| i < l.len()) {
+            if best[s][i].pick > 1 {
+                let mut cand = best.clone();
+                cand[s][i].pick -= 1;
+                if attempt(cand, &mut best).await {
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        s += 1;
+    }
+    (best, trials)
+}
+
+/// A stateful tape with each stream's per-step lists set from `lists`, which runs stream by
+/// stream (coarse to fine), `steps` entries each.
+fn with_lists(
+    tape: &StatefulTape,
+    streams: &[String],
+    lists: &[Vec<ReplayDecision>],
+) -> StatefulTape {
+    let mut t = tape.clone();
+    let batch = t.steps.len().max(1);
+    for (stream, chunk) in streams.iter().zip(lists.chunks(batch)) {
+        for (f, l) in t.steps.iter_mut().zip(chunk) {
+            f.set_stream(stream, l.clone());
+        }
+    }
+    t
+}
+
+/// Every step's list for every stream, stream by stream (coarse to fine).
+fn lists_of(tape: &StatefulTape, streams: &[String]) -> Vec<Vec<ReplayDecision>> {
+    streams
+        .iter()
+        .flat_map(|stream| tape.steps.iter().map(move |f| f.stream(stream).to_vec()))
+        .collect()
+}
+
+/// Shrinks the host schedules of a failing tape (see [`shrink_lists`]). A candidate is kept when
+/// it still fails with `target`; the tape the run produced becomes the new best.
+pub(crate) async fn shrink_schedules<T>(
+    best_tape: StatefulTape,
+    best_value: T,
+    target: &tear_pbt_core::FailureOrigin,
+    max_trials: usize,
+    mut run: impl AsyncFnMut(&StatefulTape) -> tear_pbt_core::shrink::CandidateOutcome<StatefulTape, T>,
+) -> (StatefulTape, T, usize) {
+    if tape_stats(&best_tape).1 == 0 {
+        return (best_tape, best_value, 0);
+    }
+    let mut tape = best_tape;
+    let mut value = best_value;
+    let streams = stream_names(&tape);
+    let lists = lists_of(&tape, &streams);
+    let (_, trials) = shrink_lists(lists, max_trials, async |cand: &[Vec<ReplayDecision>]| {
+        let candidate = with_lists(&tape, &streams, cand);
+        match run(&candidate).await {
+            tear_pbt_core::shrink::CandidateOutcome::Failed {
+                origin,
+                effective_tape,
+                value: v,
+            } if &origin == target => {
+                tape = effective_tape;
+                value = v;
+                Some(lists_of(&tape, &streams))
+            }
+            _ => None,
+        }
+    })
+    .await;
+    (tape, value, trials)
+}
+
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// One stored deviation in words: "at the 2nd choice point where {cashback, charge} are
+/// runnable, ran cashback before charge".
+pub fn describe_decision(d: &ReplayDecision) -> String {
+    match (&d.among, d.nth) {
+        (Some(among), Some(nth)) => {
+            let mut set = among.clone();
+            set.sort();
+            let ran = among.get(d.pick as usize).map_or("?", String::as_str);
+            let default = among.first().map_or("?", String::as_str);
+            format!(
+                "at the {} choice point where {{{}}} are runnable, ran {ran} before {default}",
+                ordinal(nth),
+                set.join(", ")
+            )
+        }
+        _ => format!(
+            "at choice point {}, ran the task at index {} of the default order",
+            d.at + 1,
+            d.pick
+        ),
+    }
+}
+
+/// A step's schedule log in one line, naming its stream when it is a database stream so a
+/// failure reads which statements moved.
+pub fn describe_stream(stream: &str, log: &ScheduleLog) -> String {
+    let text = describe(log);
+    if stream.starts_with("db:") {
+        format!("{stream}: {text}")
+    } else {
+        text
+    }
+}
+
+/// A step's schedule log in one line: its choice points and deviations.
+pub fn describe(log: &ScheduleLog) -> String {
+    let devs: Vec<String> = decisions_from_log(log)
+        .iter()
+        .map(describe_decision)
+        .collect();
+    format!(
+        "{} choice point{}, {} deviation{}{}{}",
+        log.decisions.len(),
+        if log.decisions.len() == 1 { "" } else { "s" },
+        devs.len(),
+        if devs.len() == 1 { "" } else { "s" },
+        if devs.is_empty() { "" } else { ": " },
+        devs.join("; ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedule::ScheduleDecision;
+    use tear_pbt_core::shrink::ready;
+
+    fn log(picks: &[u32]) -> ScheduleLog {
+        ScheduleLog {
+            decisions: picks
+                .iter()
+                .map(|&p| ScheduleDecision {
+                    pick: p,
+                    runnable: vec!["1".into(), "2".into(), "3".into()],
+                })
+                .collect(),
+            labels: [("2".to_owned(), "cashback".to_owned())]
+                .into_iter()
+                .collect(),
+            forced: 0,
+        }
+    }
+
+    #[test]
+    fn stores_deviations_by_label_and_occurrence() {
+        let d = decisions_from_log(&log(&[0, 2, 0, 1]));
+        assert_eq!(d.len(), 2);
+        assert_eq!((d[0].at, d[0].pick, d[0].nth), (1, 2, Some(2)));
+        assert_eq!(d[1].among.as_deref().unwrap()[1], "cashback");
+        assert_eq!(
+            describe(&log(&[0, 1])),
+            "2 choice points, 1 deviation: at the 2nd choice point where {1, 3, cashback} are \
+             runnable, ran cashback before 1"
+        );
+        // A database stream names itself, so a failure reads which statements moved.
+        assert_eq!(
+            describe_stream(crate::tape::DB_STREAM, &log(&[0, 1])),
+            "db:app: 2 choice points, 1 deviation: at the 2nd choice point where {1, 3, cashback} \
+             are runnable, ran cashback before 1"
+        );
+    }
+
+    #[test]
+    fn shrinks_to_the_deviations_the_failure_needs() {
+        let d = |at: u32, pick: u32| ReplayDecision {
+            at,
+            pick,
+            among: None,
+            nth: None,
+        };
+        // Fails while step 1 keeps a deviation at choice point 4 with pick >= 1.
+        let start = vec![vec![d(0, 1), d(2, 2)], vec![d(1, 2), d(4, 2), d(6, 1)]];
+        let (best, trials) = ready(shrink_lists(
+            start,
+            100,
+            async |cand: &[Vec<ReplayDecision>]| {
+                cand.get(1)
+                    .is_some_and(|l| l.iter().any(|x| x.at == 4))
+                    .then(|| cand.to_vec())
+            },
+        ));
+        assert_eq!(best, vec![vec![], vec![d(4, 1)]]);
+        assert!(trials > 0);
+    }
+
+    #[test]
+    fn shrinks_a_detour_to_the_pair_of_deviations_the_failure_needs() {
+        let d = index_deviation;
+        // The run took a detour (3, 4) on the way; without it the window needs 6 and 8, and no
+        // single deviation or removal of one deviation fails.
+        let detour = vec![d(3), d(4), d(7), d(8)];
+        let witness = vec![d(6), d(8)];
+        let (best, _) = ready(shrink_lists(
+            vec![detour.clone()],
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                (cand[0] == detour || cand[0] == witness).then(|| cand.to_vec())
+            },
+        ));
+        assert_eq!(best, vec![witness]);
+    }
+
+    #[test]
+    fn parses_strategies() {
+        assert_eq!(
+            ScheduleStrategy::parse("random"),
+            Some(ScheduleStrategy::random())
+        );
+        assert_eq!(
+            ScheduleStrategy::parse("pct:3"),
+            Some(ScheduleStrategy::pct(3))
+        );
+        assert_eq!(ScheduleStrategy::parse("pct:0"), None);
+    }
+}

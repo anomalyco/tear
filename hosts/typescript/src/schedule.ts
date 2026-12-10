@@ -1,0 +1,239 @@
+import { SplitMix64 } from "./effect/prng.ts";
+import type { ReplayDecision, Schedule, ScheduleDecision, ScheduleLog } from "./protocol.ts";
+
+/** A runnable task as the host's runtime reports it: an opaque id, and an optional stable label. */
+export interface TaskRef {
+  readonly id: string;
+  readonly label?: string;
+}
+
+export interface StepSchedulerOptions {
+  /** PCT: choice points to expect when the schedule has no `points` (default 8). */
+  readonly pctExpectedPoints?: number;
+  /** PCT depth when the schedule has no `depth` (default 2: one change point). */
+  readonly pctDepth?: number;
+}
+
+const MAX_LOGGED_DECISIONS = 4_096;
+
+const nameOf = (t: TaskRef): string => t.label ?? t.id;
+
+function compareIds(a: string, b: string): number {
+  const numeric = /^[0-9]+$/;
+  if (numeric.test(a) && numeric.test(b)) {
+    const x = BigInt(a);
+    const y = BigInt(b);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Decides which runnable task runs at each scheduling point of one step, following the step's
+ * `Schedule` from tear, and records the decisions as a `ScheduleLog`. The same rule and the same
+ * seeded draws as `tear_host::StepScheduler` in Rust.
+ *
+ * The default order is ascending task id (numeric ids numerically), with demoted tasks after the
+ * rest in the order they were demoted. Pick 0 runs the first task in that order. A pick `i > 0`
+ * runs the `i`-th task and demotes the one that would have run, so a single deviation is a
+ * priority change point that lasts for the rest of the step, as in PCT.
+ *
+ * - no schedule, or a replay without a matching decision: pick 0;
+ * - `random`: pick 0 with probability 1/2, otherwise one of the others uniformly;
+ * - `pct`: pick 0, except at `depth - 1` change points drawn among the first `points` choice
+ *   points, where one of the others runs;
+ * - replay: a decision with `among` applies at the `nth` choice point whose runnable tasks have
+ *   those names and runs `among[pick]`; one without `among` applies at choice point `at`.
+ */
+export class StepScheduler {
+  private readonly opts: StepSchedulerOptions;
+  private schedule: Schedule | undefined;
+  private rng: SplitMix64 | null = null;
+  private changePoints = new Set<number>();
+  private used: boolean[] = [];
+  private occurrences = new Map<string, number>();
+  private demoted: string[] = [];
+  private decisions: ScheduleDecision[] = [];
+  private labels: Record<string, string> = {};
+  private forced = 0;
+  private totalChoices = 0;
+
+  constructor(opts: StepSchedulerOptions = {}) {
+    this.opts = opts;
+  }
+
+  /**
+   * Starts a request with tear's schedule for it (or none: the default order). A step has several
+   * requests, its act and then its turn; the turn is a `continuation`. A continuation keeps the
+   * step's demotions, so a replay's turn orders its statements as the recorded one did, and under
+   * the same strategy it also keeps the PCT change points, choice counter and PRNG: the turn must
+   * not re-apply a change point the act already spent. Only the request's own decision log starts
+   * over. The engine's `points` estimate may grow between the act and the turn; that is the same
+   * step, so a continuation never compares it.
+   */
+  begin(schedule: Schedule | undefined, continuation = false): void {
+    if (continuation) {
+      const current = this.schedule;
+      if (
+        schedule !== undefined &&
+        "strategy" in schedule &&
+        current !== undefined &&
+        "strategy" in current &&
+        current.strategy === schedule.strategy
+      ) {
+        this.beginRequest(schedule);
+        return;
+      }
+      const demoted = this.demoted;
+      this.reset(schedule);
+      this.demoted = demoted;
+      return;
+    }
+    this.reset(schedule);
+  }
+
+  private reset(schedule: Schedule | undefined): void {
+    this.schedule = schedule;
+    this.rng = null;
+    this.changePoints = new Set();
+    this.used = [];
+    this.occurrences = new Map();
+    this.demoted = [];
+    this.decisions = [];
+    this.labels = {};
+    this.forced = 0;
+    this.totalChoices = 0;
+    if (schedule && "strategy" in schedule) {
+      this.rng = new SplitMix64(schedule.seed);
+      if (schedule.strategy === "pct") {
+        const depth = Math.max(1, schedule.depth ?? this.opts.pctDepth ?? 2);
+        const k = Math.max(1, schedule.points ?? this.opts.pctExpectedPoints ?? 8);
+        for (let i = 1; i < depth; i++) {
+          this.changePoints.add(Number(this.rng.below(BigInt(k))));
+        }
+      }
+    } else if (schedule) {
+      this.used = schedule.replay.map(() => false);
+    }
+  }
+
+  /** Starts one later request of a step: its log and labels are its own, its strategy carries. */
+  private beginRequest(schedule: Schedule): void {
+    this.schedule = schedule;
+    this.decisions = [];
+    this.labels = {};
+    this.forced = 0;
+  }
+
+  /** The round size the step's schedule announced: wait for that many calls before running. */
+  expectedCalls(): number {
+    return Math.max(1, this.schedule?.calls ?? 1);
+  }
+
+  /** Orders runnable tasks by the default order. */
+  order<T extends TaskRef>(runnable: readonly T[]): T[] {
+    const rank = (t: TaskRef): number => this.demoted.indexOf(t.id);
+    return [...runnable].sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra === -1 && rb === -1) return compareIds(a.id, b.id);
+      if (ra === -1) return -1;
+      if (rb === -1) return 1;
+      return ra - rb;
+    });
+  }
+
+  /** Picks the task to run among `runnable` and records the decision; returns it. */
+  pick<T extends TaskRef>(runnable: readonly T[]): T {
+    if (runnable.length === 0) throw new RangeError("pick needs at least one runnable task");
+    if (runnable.length === 1) {
+      this.forced += 1;
+      return runnable[0]!;
+    }
+    const ordered = this.order(runnable);
+    const n = ordered.length;
+    const names = ordered.map(nameOf);
+    const key = [...names].sort().join("\u0000");
+    const nth = (this.occurrences.get(key) ?? 0) + 1;
+    this.occurrences.set(key, nth);
+    const point = this.totalChoices++;
+    let idx = 0;
+    const s = this.schedule;
+    if (s && "replay" in s) {
+      const byLabel = s.replay.findIndex(
+        (d, i) =>
+          !this.used[i] &&
+          d.among !== undefined &&
+          (d.nth ?? 1) === nth &&
+          [...d.among].sort().join("\u0000") === key,
+      );
+      if (byLabel !== -1) {
+        this.used[byLabel] = true;
+        idx = resolveLabel(s.replay[byLabel]!, names);
+      } else {
+        const byIndex = s.replay.findIndex((d, i) => !this.used[i] && d.among === undefined && d.at === point);
+        if (byIndex !== -1) {
+          this.used[byIndex] = true;
+          idx = Math.min(s.replay[byIndex]!.pick, n - 1);
+        }
+      }
+    } else if (s && this.rng) {
+      if (s.strategy === "random") {
+        if (!this.rng.chance(0.5)) idx = 1 + Number(this.rng.below(BigInt(n - 1)));
+      } else if (this.changePoints.has(point)) {
+        idx = 1 + Number(this.rng.below(BigInt(n - 1)));
+      }
+    }
+    if (idx > 0) {
+      const leader = ordered[0]!.id;
+      this.demoted = this.demoted.filter((id) => id !== leader);
+      this.demoted.push(leader);
+    }
+    for (const t of ordered) {
+      if (t.label !== undefined) this.labels[t.id] = t.label;
+    }
+    // T55: Cap logged decisions per step so runaway fibers never overflow tear-protocol's 1 MiB frame limit.
+    if (this.decisions.length < MAX_LOGGED_DECISIONS) {
+      this.decisions.push({ pick: idx, runnable: ordered.map((t) => t.id) });
+    }
+    return ordered[idx]!;
+  }
+
+  /** Demotes `id` to the end of the priority order (used by PCT replay adapters). */
+  demote(id: string): void {
+    this.demoted = this.demoted.filter((x) => x !== id);
+    this.demoted.push(id);
+  }
+
+  /** The step's log so far. */
+  log(): ScheduleLog {
+    const log: ScheduleLog = { decisions: [...this.decisions], forced: this.forced };
+    if (Object.keys(this.labels).length > 0) log.labels = { ...this.labels };
+    return log;
+  }
+}
+
+/** The index in `names` of the task `d` ran: `among[pick]`, counting duplicate names. */
+function resolveLabel(d: ReplayDecision, names: readonly string[]): number {
+  const among = d.among ?? [];
+  const pick = Math.min(d.pick, Math.max(0, among.length - 1));
+  const target = among[pick];
+  if (target === undefined) return 0;
+  const dup = among.slice(0, pick).filter((n) => n === target).length;
+  const positions = names.flatMap((n, i) => (n === target ? [i] : []));
+  return positions[dup] ?? positions[0] ?? 0;
+}
+
+/** A log's deviations addressed by label and occurrence (what tear stores and sends back). */
+export function addressed(log: ScheduleLog): ReplayDecision[] {
+  const seen = new Map<string, number>();
+  const out: ReplayDecision[] = [];
+  log.decisions.forEach((d, i) => {
+    const names = d.runnable.map((id) => log.labels?.[id] ?? id);
+    const key = [...names].sort().join("\u0000");
+    const nth = (seen.get(key) ?? 0) + 1;
+    seen.set(key, nth);
+    if (d.pick !== 0) out.push({ at: i, pick: d.pick, among: names, nth });
+  });
+  return out;
+}

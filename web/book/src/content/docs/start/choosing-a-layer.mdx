@@ -1,0 +1,147 @@
+---
+title: Choosing a layer
+description: A decision guide for picking unit tests, property-based testing or model-based testing (single-host tests, deterministic systems and components), with worked scenarios.
+sidebar:
+  order: 4
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+tear gives you three kinds of test. This page tells you which to use for what you're testing, why, and what to avoid. Start with the table, check your case against the four questions, then read the scenario closest to yours.
+
+<Aside type="tip" title="When to use this">
+Read this before writing your first tear test, and come back whenever you're unsure. The rule of thumb: **pick the lightest layer that directly exercises the behaviour at risk.** Most code needs only unit tests. Reach for the other layers where unit tests can't reach.
+</Aside>
+
+## The short answer
+
+| I want to test… | Use | Why | Don't |
+|---|---|---|---|
+| A single function, input validation, a known edge case, a pinned regression | **Unit tests** in your own framework | One example says everything. tear adds nothing here. | Don't wrap it in a generative harness: it adds code and rarely finds more. |
+| Sequential CRUD (create, read, update, delete one thing at a time) | **Unit tests** | The behaviour is a list of examples. | Don't generate sequences of plain CRUD calls. If each call is independent, they find nothing a short test doesn't. |
+| A parser, encoder or data structure: round trips, laws, invariants | **Property-based testing** (`@anomaly/tear/pbt`, `tear-pbt`, `TearPBT`) | Generated inputs find edge cases you didn't think of, and shrinking makes them readable. | Don't re-implement the code to compare against it (a shadow model). Check properties instead. |
+| Anything stateful driven by sequences of actions: a cache, a queue, a mailbox, actors, racing requests | **Model-based testing**: one `test()` | The test opens the real app, lists the actions it can take now, acts and checks. Optional state gives it a small oracle. | Don't mock internal collaborators, and don't write a second cache to compare against. |
+| Multi-step behaviour at a public surface: HTTP API, CLI, IPC, public contract | **Model-based testing**: one `test()` | Choices and checks sit at the surface a caller sees, so the app's internals stay free to change. | Don't model internal services one by one. Drive what the caller can do. |
+| A product in another process or language: a TypeScript app, a Swift app, a server | **Model-based testing through a host process** | A host in the product's language drives it over JSON lines; the test can be TypeScript, Rust or Swift. | Don't port the product to another language or bridge it in process. |
+| An app that calls an LLM, OAuth, payments or any external HTTP service | **Model-based testing with services** | The test answers each open call: a whole response, a chunk, an end or a cut. It can read the request as the app sent it. | Don't mock the client library inside the app, and don't call the real service. Stand in only at the network boundary. |
+| One stateful UI component (debounces, async search, focus traps, optimistic submit) | **Component test** (`*.tear.tsx`) | `test()`, `mount()` and `browser()` live in one file; tear bundles it once, runs it on virtual time and an in-band switch, and shrinks races. | Don't build a full multi-node system when only one component is under test. |
+| Several apps that talk to each other: a client and its server, a Worker and its Durable Objects | **Deterministic system** (`*.system.ts`) | tear is the apps' only network, clock and scheduler, so the orderings of their messages replay exactly. | Don't test each app alone against a mock of the other. |
+| A shrunk `tear test` failure you want to run on every commit in Vitest, Jest, or Bun | **Static DST test** (`tear export` + `@anomaly/tear/vitest` / `@anomaly/tear/jest` / `@anomaly/tear/bun`) | Compiles a `tpbt1_` token into a readable Vitest, Jest, or Bun test with full Rings 0–3 determinism. | Don't hand-copy flaky sleeps or mock timers around a shrunk repro. |
+| A race that fails only sometimes | **Model-based testing** on a schedule tear controls: a host that schedules its own tasks, or a system | tear picks the interleaving from a seed and records it, so a failing seed fails again and shrinks. | Don't add retries or sleeps to hide it. |
+
+## Four questions
+
+Ask these in order. Stop at the first "yes"; question 4 refines a "yes" to question 2.
+
+<Steps>
+
+1. **Can one example show it?** Sequential logic, validation, a specific regression. → **Unit test.** Done.
+
+2. **Does the behaviour depend on a sequence of steps against something that keeps state?** Multi-step interactions, an API contract, concurrent calls racing, what happens after a lost reply, the requests your app sends to an external service. → **Model-based testing.** Write one test object that composes the real app as a host, lists the choices it has now, sends actions and checks at quiet. Use a [process host](/tear-docs/mbt/hosts/) if the app runs in its own process, or a Rust/Swift local host if it isn't TypeScript.
+
+3. **Is it a rule about one input, with no history?** A parser, an encoder, a data structure's laws, a pure function. → **Property-based testing** in that language's test runner, with no shadow model. If you need a sequence of actions against something that keeps state, go back to question 2.
+
+4. **Does the bug depend on an interleaving, or does it only fail sometimes?** Async tasks inside one app racing each other, two apps whose messages cross, a CI failure you can't reproduce. → **Put the interleaving under tear's control**: a host that [schedules its own tasks](/tear-docs/mbt/hosts/#schedulers) (`tear test <target> --schedule pct`) for races inside one app, or a [deterministic system](/tear-docs/mbt/systems/) (`*.system.ts`) for races between apps.
+
+</Steps>
+
+<Aside type="note" title="Layers confirm each other">
+A failure found in a small piece is a strong lead, not the final word. Confirm its user-visible impact at the public surface: a property test finds the parser bug, a test shows what the user sees when that input arrives.
+</Aside>
+
+## How the layers compare
+
+| | Unit tests | Property-based testing | Model-based testing: one test | Systems and components |
+|---|---|---|---|---|
+| **What it is** | Single examples | Generated inputs, checked by properties | A test object that opens the real app, chooses an action, acts and checks, with optional oracle state | The same test over several apps: snapshots, open calls, events and one clock |
+| **Written in** | Your language | TypeScript, Rust or Swift | TypeScript (`*.tear.ts`), Rust (`tear-host`), Swift (`TearHost`) | TypeScript (`*.system.ts`, `*.tear.tsx`) |
+| **Runs in** | Your test runner | Your test runner (`bun test`, Vitest, Jest, `cargo test`, Swift Testing, XCTest) | `tear test` | `tear test` |
+| **Finds** | Regressions you anticipated | Edge cases in parsers, encoders, data structures and pure functions | Wrong replies, broken invariants, races between requests, wrong outgoing requests | Races between apps, message orderings, lost or duplicated work across nodes |
+| **Replay** | Rerun the test | `tpbt1_` token, `.tear-failures/` database | `tpbt1_` token | `tpbt1_` token, `--twice`, `--record` and `tear view` |
+| **Needs** | Nothing | The library for your language | The `tear` CLI, plus Bun, Cargo or Swift | The `tear` CLI and Bun, on Linux, macOS, or Windows |
+
+## Scenarios
+
+### A CRUD endpoint
+
+You have `POST /tickets`, `GET /tickets/:id`, `PATCH` and `DELETE`.
+
+- **Use unit tests** for each handler: validation errors, 404s, the shape of each reply. This is most of the value, and it's cheap.
+- **Add a test** only when there's a multi-step contract a caller depends on: a ticket can be claimed only when open, a cancelled ticket must stay cancelled even after a retry, a create whose reply was lost may or may not have happened. Let `choices` read the API's own state, keep a little optional state for what the API must remember, and assert the contract in `check`.
+- **Don't** generate sequences of independent create-read-delete calls. If each call is independent, generated sequences find nothing a unit test doesn't.
+
+→ [Writing tests](/tear-docs/mbt/writing-tests/), [Failures](/tear-docs/mbt/failures/)
+
+### A concurrent cache
+
+An in-process cache with `get`, `set` and `invalidate`, used from many async tasks.
+
+- **This is model-based testing**, because the risk is in sequences of calls and in calls racing each other. Write a test whose `choices` read what the cache shows (a `get` after a completed `invalidate` misses; a `get` racing a `set` may see either value) and whose `act` calls the real cache.
+- **Use concurrency** for calls that must run together: tear draws several actions from one `choices` list and acts them together. A local host's default round starts every `act` in the same tick; `check` then compares the cache at quiet. Assert on a single reply only when the host's `round` guarantees its order, and let `check` catch the race.
+- **Use property tests for the pieces with no history**: the eviction policy's ordering, the key hashing, the serializer.
+- **Don't** write a second, simpler cache to compare against. That's a shadow model: it doubles the code and shares the bugs.
+- **Control the interleaving** when the cache's own tasks race: a host that schedules its own tasks (`EffectHostScheduler` in TypeScript, `StepScheduler` in Rust) follows the schedule tear sends, so `--schedule pct` tries orderings and every failure replays from its token.
+
+→ [Concurrency](/tear-docs/mbt/concurrency/), [Hosts](/tear-docs/mbt/hosts/)
+
+### A streaming chat app that calls an LLM
+
+Your app takes a user's message, calls an LLM API, and streams the reply back to the user over server-sent events.
+
+- **Use a test with the LLM as a service.** Declare `services: ["llm"]`; tear starts a local stand-in and gives its address to the host. The app's request appears in `w.calls`, with its method, path, headers and body.
+- **Answer each call from the test**: a whole response, one streamed chunk, a clean end, or a cut connection. A service action is `{ llm: { call: call.id, part: reply.sseJson({ delta: "Hel" }) } }`.
+- **This finds** the app sending the wrong history, retrying when it shouldn't, sending telemetry nobody declared, or showing a half-finished answer as complete when the stream is cut. Each is its own failure: a wrong reply, an error, or a broken invariant.
+- **Don't** mock the LLM client library inside the app, and don't call a real LLM. The test decides every reply, so runs are repeatable and free.
+- **The test decides when each chunk lands**, so a cut stream or a late chunk is an action it can place anywhere in a sequence. The `two-host-race` and `llm-chat` examples do this.
+
+→ [External services](/tear-docs/mbt/external-services/), [Testing an LLM app](/tear-docs/guides/llm-app/)
+
+### A parser
+
+A Markdown parser, a config file reader, a binary format decoder.
+
+- **Use property tests**: round trips (`parse(print(x)) == x`), "never throws on any input", "output is always valid", "parsing a prefix never reads past it". Generators build structured values, and shrinking turns a failing 4 KB input into the five characters that break it.
+- **Keep unit tests** for specific documents you know matter, and pin every shrunk failure as a unit test once it's fixed.
+- **Don't** use a test object: there's no multi-step sequence of calls.
+
+→ [Property tests in TypeScript](/tear-docs/pbt/typescript/), [Rust](/tear-docs/pbt/rust/), [Swift](/tear-docs/pbt/swift/)
+
+### A flaky race
+
+A test fails once in fifty runs in CI. Locally, it never fails.
+
+- **Find where the interleaving comes from.** If it's async tasks inside one app, test the app through a host that schedules its own tasks on the schedule tear sends: `EffectHostScheduler` (`@anomaly/tear/host/effect`) for Effect code, `StepScheduler` for Rust. If it's two apps whose messages cross, write a [deterministic system](/tear-docs/mbt/systems/): tear becomes their network and decides every delivery order.
+- **Search, then replay exactly.** `tear test fiber-race --plant-bug --schedule pct` tries orderings with PCT; each failure prints a `tpbt1_` token whose recorded decisions replay the same interleaving, and shrinking keeps only the ones that matter. `--twice` runs the same exchanges twice and compares them.
+- **Don't** add sleeps or retries. They hide the race and leave the bug in.
+- **Be aware of the limits.** tear controls the orderings it schedules: the host's own tasks, or messages between a system's apps. Real OS threads inside a native app aren't scheduled by tear, so a race between them can stop failing by luck.
+
+→ [Make a flaky race reproducible](/tear-docs/guides/flaky-race/), [Concurrency](/tear-docs/mbt/concurrency/)
+
+### One stateful component
+
+A search box that debounces input, fires requests and must never show an older answer over a newer one.
+
+- **Use a component test** (`*.tear.tsx`): one file declares `test({ hosts: { ui: browser({...}) }, services: ["search"], ... })` and exports `mount(root, ctx)`.
+- **The test sees the rendered page** through the host's snapshot, and the open requests in `w.calls`. It types, advances time, answers out of order and checks which answer the page shows.
+- **Don't** reach for a whole system for one page. The component test already runs the real browser code and controls time and the network.
+
+→ [Components](/tear-docs/mbt/components/)
+
+## Common mistakes
+
+- **Writing a shadow model.** A test is not a second implementation. Choices and checks read the real app; optional state is a few fields of oracle, not a copy. If it grows, delete it.
+- **Modelling everything.** A test describes a surface in a few hundred lines. If yours mirrors your internal services, it will drift and share their bugs.
+- **Reaching for a system by default.** A single test is lighter. Use a [deterministic system](/tear-docs/mbt/systems/) when the bug lives between apps.
+- **Expecting every run to be tried.** tear samples runs from seeds. Passing runs are evidence, not proof.
+- **Trusting a check that never failed.** Plant a bug and watch each property and test catch it before you rely on it.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Model-based testing" href="/tear-docs/mbt/overview/" description="One test object at a public surface: the loop, step by step." />
+  <LinkCard title="Property-based testing" href="/tear-docs/pbt/overview/" description="Native properties in TypeScript, Rust and Swift." />
+  <LinkCard title="Components" href="/tear-docs/mbt/components/" description="One *.tear.tsx file for stateful UI components in headless Chromium." />
+  <LinkCard title="Deterministic systems" href="/tear-docs/mbt/systems/" description="Several apps, one test, every message through tear." />
+  <LinkCard title="Static DST tests" href="/tear-docs/mbt/dst-runners/" description="Export shrunk tpbt1_ repros and run them on every commit." />
+  <LinkCard title="Concepts" href="/tear-docs/start/concepts/" description="The vocabulary used across the book." />
+</CardGrid>

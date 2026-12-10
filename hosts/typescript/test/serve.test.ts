@@ -1,0 +1,1420 @@
+import { describe, expect, test } from "bun:test";
+import {
+  type Host,
+  type HostScheduler,
+  type Sent,
+  type Test,
+  TestFailure,
+  type World,
+  assert,
+  choice,
+  env,
+  expect as tearExpect,
+  fail,
+  g,
+  generated,
+  host,
+  knownBug,
+  service,
+  serveTestsOn,
+} from "../src/index.ts";
+import { DbGates } from "../src/db/gates.ts";
+import type { GatedConnection, LockProbe, StatementHandle } from "../src/db/types.ts";
+import { addressed } from "../src/schedule.ts";
+import type { Schedule, ScheduleLog } from "../src/protocol.ts";
+import { act, check, choices, close, describe as describeReq, fromLines, call, open, outcome, replies, reply, settle, stateOf, T0, turn } from "./wire.ts";
+
+async function run(tests: readonly Test<any, any, any>[], lines: readonly string[]) {
+  const frames: string[] = [];
+  await serveTestsOn(tests, fromLines(lines), (f) => frames.push(f));
+  return replies(frames);
+}
+
+/** Serves the lines, waiting gapMs before the line at index at: the gap between an act's reply and its turn. */
+async function runWithGap(tests: readonly Test<any, any, any>[], lines: readonly string[], at: number, gapMs: number) {
+  const frames: string[] = [];
+  async function* source(): AsyncIterable<string> {
+    let index = 0;
+    for (const line of lines) {
+      if (index++ === at) await new Promise((resolve) => setTimeout(resolve, gapMs));
+      yield line;
+    }
+  }
+  await serveTestsOn(tests, source(), (f) => frames.push(f));
+  return replies(frames);
+}
+
+/** A probe that never reports a wait: these tests decide order, not locks. */
+const quietProbe = (): LockProbe => ({
+  snapshot: async () => ({ waiting: new Set<string>(), edges: [] }),
+  interrupt: async () => {},
+  close: () => {},
+});
+
+type Counter = { n: number };
+const counter = (extra: Partial<Host<Counter, number, number, Counter>> = {}) =>
+  host<Counter, number, number, Counter>({
+    open: () => ({ n: 0 }),
+    act: (app, by) => {
+      app.n += by;
+      return app.n;
+    },
+    observe: (app) => ({ n: app.n }),
+    ...extra,
+  });
+
+describe("declarations", () => {
+  test("host() validates its hooks, clock and maxTrials, and refuses clock: virtual with a scheduler", () => {
+    expect(() => host({ open: () => ({}), act: () => null, maxTrials: 0 })).toThrow("maxTrials");
+    expect(() => host({ open: () => ({}), act: () => null, maxTrials: 1.5 })).toThrow("maxTrials");
+  });
+
+  test("the action builders make the default act's route objects", () => {
+    expect(env.hold("client>server")).toEqual({ env: { kind: "hold", link: "client>server" } });
+    expect(env.release("client>server")).toEqual({ env: { kind: "release", link: "client>server" } });
+    expect(env.advance(5)).toEqual({ env: { kind: "advance", by: { ms: 5 } } });
+    expect(env.cut("client>server")).toEqual({ env: { kind: "cut", between: ["client", "server"] } });
+    expect(env.restart("client")).toEqual({ env: { kind: "restart", host: "client" } });
+    expect(env.evict("client")).toEqual({ env: { kind: "evict", node: "client" } });
+    expect(service("llm", "llm#1", { kind: "end" })).toEqual({ llm: { call: "llm#1", part: { kind: "end" } } });
+    expect(() => env.advance(-1)).toThrow("ms");
+    expect(() => env.cut("nope")).toThrow("from>to");
+  });
+
+  test("g.object keeps literal fields literal, and generated takes its weight positionally", () => {
+    const gen: import("../src/index.ts").Gen<{ op: "Note"; n: number }> = g.object({ op: "Note", n: g.int(1, 2) });
+    expect(gen.desc).toEqual({
+      kind: "object",
+      fields: { op: { kind: "const", value: "Note" }, n: { kind: "int", min: 1, max: 2 } },
+    });
+    expect(generated("x", g.bool(), 3)).toEqual({ weight: 3, name: "x", gen: { desc: { kind: "bool" } } });
+    expect(() => generated("", g.bool())).toThrow("non-empty name");
+    expect(() => choice("x", 0)).toThrow("weight");
+  });
+});
+
+describe("serveTestsOn: a test host over its local hosts", () => {
+  test("describe lists the tests with their metadata and hosts", async () => {
+    const client = counter();
+    const edge = counter();
+    const test1: Test<number, undefined, { client: typeof client; edge: typeof edge }> = {
+      kind: "tear-test",
+      id: "one",
+      description: "first",
+      maxSteps: 7,
+      bug: "planted",
+      services: ["llm"],
+      concurrency: 3,
+      allowPending: true,
+      hosts: { client, edge },
+      choices: () => [],
+    };
+    const two: Test<undefined, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "two",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const got = await run([test1, two], [describeReq(1)]);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({
+      id: 1,
+      ok: true,
+      result: {
+        tests: [
+          {
+            id: "one",
+            description: "first",
+            maxSteps: 7,
+            bug: "planted",
+            services: ["llm"],
+            hosts: ["client", "edge"],
+            concurrency: 3,
+            allowPending: true,
+          },
+          { id: "two", hosts: ["app"] },
+        ],
+      },
+      timers: {},
+    });
+  });
+
+  test("open builds each host's ctx, makes the state, and runs the boot check", async () => {
+    const seen: { name: string; ctx: Parameters<Host<Counter, number>["open"]>[0] }[] = [];
+    const steps: number[] = [];
+    const make = (name: string) =>
+      counter({
+        open(ctx) {
+          seen.push({ name, ctx });
+          return { n: 0 };
+        },
+      });
+    const client = make("client");
+    const edge = make("edge");
+    const t: Test<number, { n: number }, { client: typeof client; edge: typeof edge }> = {
+      kind: "tear-test",
+      id: "ctx",
+      bug: "planted",
+      state: () => ({ n: 0 }),
+      hosts: { client, edge },
+      choices: () => [],
+      check(w) {
+        steps.push(w.step);
+      },
+    };
+    const got = await run([t], [
+      open(1, {
+        test: "ctx",
+        seed: 18446744073709551615n,
+        bug: "override",
+        urls: { llm: "http://127.0.0.1:9000" },
+        dataDir: "/tmp/data",
+        sharedDir: "/tmp/shared",
+        recordDir: "/tmp/record",
+      }),
+    ]);
+    expect(got[0]).toMatchObject({ id: 1, ok: true });
+    expect(seen.map((s) => s.name)).toEqual(["client", "edge"]);
+    for (const { ctx } of seen) {
+      expect(ctx.seed).toBe(18446744073709551615n);
+      expect(ctx.bug).toBe("override");
+      expect(ctx.services).toEqual({ llm: "http://127.0.0.1:9000" });
+      expect(ctx.dataDir).toBe("/tmp/data");
+      expect(ctx.sharedDir).toBe("/tmp/shared");
+      expect(ctx.recordDir).toBe("/tmp/record");
+      expect(ctx.clock).toBeUndefined();
+    }
+    expect(stateOf(got[0]!)).toEqual({ n: 0 });
+    expect(steps).toEqual([0]);
+  });
+
+  test("open needs a test id this host serves, one node, and only local hosts", async () => {
+    const t = { kind: "tear-test", id: "t1", hosts: { app: counter() }, choices: () => [] } as const;
+    const got = await run([t], [open(1, { test: "missing" }), open(2, { nodes: ["a", "b"] })]);
+    expect(got.map(outcome)).toEqual([
+      { error: { kind: "protocol", message: "no test named 'missing' (this host serves: t1)" } },
+      { error: { kind: "unknown-node", message: "a test host holds one node, but open names 2" } },
+    ]);
+
+    const mixed = {
+      kind: "tear-test",
+      id: "mixed",
+      hosts: { app: counter(), other: { kind: "tear-js-host" } },
+      choices: () => [],
+    } as unknown as Test;
+    const refused = await run([mixed], [describeReq(1)]);
+    expect((outcome(refused[0]!) as { error: { message: string } }).error.message).toContain("not a local host");
+  });
+
+  test("an action sends to its host, runs reply once, and the act reply carries the commands", async () => {
+    const repliesSeen: { sent: Sent; reply: unknown; step: number; state: unknown }[] = [];
+    const checkSteps: number[] = [];
+    const app = counter();
+    const t: Test<{ app: number }, { n: number }, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "send",
+      state: () => ({ n: 0 }),
+      hosts: { app },
+      choices: (w) => [choice({ app: w.state.n }, 3)],
+      reply(w, sent, reply) {
+        repliesSeen.push({ sent, reply, step: w.step, state: structuredClone(w.state) });
+        w.state.n += 1;
+      },
+      check(w) {
+        checkSteps.push(w.step);
+        assert(w.state.n >= 0, "non-negative");
+      },
+    };
+    const got = await run([t], [
+      open(1),
+      act(2, { app: 2 }),
+      reply(3),
+      check(4),
+      act(5, { app: 3 }),
+      reply(6),
+      check(7),
+    ]);
+    expect(got.map(outcome)).toEqual([null, 2, null, null, 5, null, null]);
+    expect(repliesSeen.map((r) => [r.sent.id, r.sent.step, r.sent.host, r.sent.action, r.reply, r.step])).toEqual([
+      ["app#1", 1, "app", 2, 2, 1],
+      ["app#2", 2, "app", 3, 5, 2],
+    ]);
+    expect(repliesSeen.map((r) => r.state)).toEqual([{ n: 0 }, { n: 1 }]);
+    expect(stateOf(got[5]!)).toEqual({ n: 2 });
+    expect(checkSteps).toEqual([0, 1, 2]);
+  });
+
+  test("a reply failure names the send and the step it was sent in", async () => {
+    const app = counter();
+    const t: Test<number, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "reply-fails",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+      reply() {
+        throw new TestFailure({ message: "not yet" });
+      },
+    };
+    const got = await run([t], [open(1), act(2, 1), reply(3)]);
+    expect(got[2]).toMatchObject({
+      ok: false,
+      error: { kind: "assert", failure: { name: "app", message: "reply to app/app (sent in step 1): not yet" } },
+    });
+  });
+
+  test("a concurrent step starts every send in one tick, and replies arrive in completion order", async () => {
+    const order: string[] = [];
+    const slow = host<{ log: string[] }, string, string>({
+      open: () => ({ log: [] }),
+      async act(app, name) {
+        order.push("start:" + name);
+        await new Promise((resolve) => setTimeout(resolve, name === "slow" ? 20 : 1));
+        order.push("end:" + name);
+        return name;
+      },
+    });
+    const fast = host<{ log: string[] }, string, string>({
+      open: () => ({ log: [] }),
+      async act(app, name) {
+        order.push("start:" + name);
+        await new Promise((resolve) => setTimeout(resolve, name === "slow" ? 20 : 1));
+        order.push("end:" + name);
+        return name;
+      },
+    });
+    const seen: Sent[] = [];
+    const t: Test<string, undefined, { slow: typeof slow; fast: typeof fast }> = {
+      kind: "tear-test",
+      id: "round",
+      concurrency: 2,
+      hosts: { slow, fast },
+      choices: () => [],
+      act(w, action) {
+        if (action === "slow") w.hosts.slow.send("slow");
+        else w.hosts.fast.send("fast");
+      },
+      reply(_w, sent) {
+        seen.push(sent);
+      },
+    };
+    const got = await run([t], [open(1), act(2, "slow", { replay: [], calls: 2 }), act(3, "fast"), reply(4), turn(5), close(6)]);
+    expect(order.slice(0, 2)).toEqual(["start:slow", "start:fast"]);
+    expect(seen.map((s) => s.id)).toEqual(["fast#1", "slow#1"]);
+    expect(got[1]).toMatchObject({ ok: true, result: "slow" });
+    expect(got[2]).toMatchObject({ ok: true, result: "fast" });
+  });
+
+  test("a host's round runs its actions itself", async () => {
+    let got: unknown[] = [];
+    const app = counter({
+      round: (_app, actions) => {
+        got = actions;
+        return actions.map((a) => a * 10);
+      },
+    });
+    const seen: unknown[] = [];
+    const t: Test<number, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "custom",
+      concurrency: 2,
+      hosts: { app },
+      choices: () => [],
+      act(w, n) {
+        w.hosts.app.send(n);
+      },
+      reply(_w, _sent, reply) {
+        seen.push(reply);
+      },
+    };
+    const gotFrames = await run([t], [open(1), act(2, 1, { replay: [], calls: 2 }), act(3, 2), reply(4), turn(5), close(6)]);
+    expect(got).toEqual([1, 2]);
+    expect(seen).toEqual([10, 20]);
+    expect(gotFrames[1]).toMatchObject({ ok: true, result: 10 });
+    expect(gotFrames[2]).toMatchObject({ ok: true, result: 20 });
+  });
+
+  test("without concurrency, a concurrent act is a protocol error", async () => {
+    const app = counter();
+    const t: Test<number, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "t1",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), act(2, 1, { replay: [], calls: 2 })]);
+    expect(outcome(got[1]!)).toEqual({ error: { kind: "protocol", message: "host doesn't support concurrent rounds" } });
+  });
+
+  test("service replies and an env advance come back to tear as commands", async () => {
+    const app = host<{ now: number }, string, string>({
+      clock: "virtual",
+      open: (ctx) => ({ now: ctx.clock!.nowMs() }),
+      act: (app, action) => {
+        if (action === "arm") setTimeout(() => (app.now = Date.now()), 10);
+        return String(Date.now() - app.now);
+      },
+    });
+    const t: Test<Record<string, unknown>, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "commands",
+      services: ["llm"],
+      hosts: { app },
+      choices: () => [],
+    };
+    const got = await run([t], [
+      open(1),
+      act(2, { llm: { call: "llm#1", part: { kind: "end" } } }),
+      act(3, { env: { kind: "advance", by: { ms: 10 } } }),
+      act(4, { app: "arm" }),
+      act(5, { env: { kind: "advance", by: { ms: 10 } } }),
+      act(6, { llm: { call: "llm#1", part: { status: 201, json: { ok: true } } } }),
+      close(7),
+    ]);
+    expect(got[1]!.commands).toEqual([{ serviceReply: { service: "llm", call: "llm#1", part: { kind: "end" } } }]);
+    const shaped = got[5]!.commands as unknown as { serviceReply: { part: { kind: string; text: string } } }[];
+    expect(shaped[0]!.serviceReply.part.kind).toBe("respond");
+    expect(shaped[0]!.serviceReply.part.text).toContain("HTTP/1.1 201 Created");
+    expect(shaped[0]!.serviceReply.part.text).toContain('{"ok":true}');
+    expect(got[2]!.commands).toEqual([{ env: { kind: "advance", by: { ms: 10 } } }]);
+    expect(got[3]!.nowNs).toBe(T0 + 10_000_000n);
+    expect(got[4]!.nowNs).toBe(T0 + 20_000_000n);
+  });
+
+  test("a local act can't send to a host after replying to a service", async () => {
+    const app = counter();
+    const t: Test<number, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "mixed-order",
+      services: ["llm"],
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(0);
+        w.services.llm.reply("llm#1", { kind: "end" });
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), act(2, 7)]);
+    expect(got[1]).toMatchObject({ ok: false, error: { kind: "defect" } });
+    expect(((got[1] as { error: { message: string } }).error.message)).toContain(
+      "can't send to a host after replying to a service",
+    );
+  });
+
+  test("a concurrent step can't mix host sends with a service reply", async () => {
+    const app = counter();
+    const t: Test<number, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "mixed-round",
+      concurrency: 2,
+      services: ["llm"],
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        if (action === 0) w.services.llm.reply("llm#1", { kind: "end" });
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), act(2, 0, { replay: [], calls: 2 }), act(3, 1)]);
+    expect(got[1]).toMatchObject({ ok: false, error: { kind: "defect" } });
+    expect(((got[1] as { error: { message: string } }).error.message)).toContain(
+      "a concurrent step can't mix host sends",
+    );
+  });
+
+  test("a local test refuses env changes that need a process switch", async () => {
+    const t: Test<Record<string, unknown>, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "env",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const got = await run([t], [open(1), act(2, { env: { kind: "hold", link: "a>b" } })]);
+    expect(got[1]).toMatchObject({ ok: false, error: { kind: "defect" } });
+    expect((got[1] as { error: { message: string } }).error.message).toContain("needs process hosts");
+  });
+
+  test("choices see the calls, keep their weight positionally, and stay synchronous", async () => {
+    let seenCalls: readonly unknown[] = [];
+    const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "t1",
+      hosts: { app: counter() },
+      choices(w) {
+        seenCalls = w.calls;
+        return [choice({ op: "Open" }, 3), generated("note", g.bool(), 4), generated("obj", g.object({ op: "Note", text: g.alphanumeric() }))];
+      },
+    };
+    const got = await run([t], [open(1), choices(2, [call({ id: "llm#3", path: "/x" })])]);
+    expect(got[1]).toMatchObject({
+      id: 2,
+      ok: true,
+      result: {
+        choices: [
+          { weight: 3, action: { op: "Open" } },
+          { weight: 4, name: "note", gen: { kind: "bool" } },
+          { weight: 1, name: "obj", gen: { kind: "object", fields: { op: { kind: "const", value: "Note" }, text: { kind: "string", charset: "alphanumeric" } } } },
+        ],
+      },
+    });
+    expect(seenCalls).toHaveLength(1);
+    expect(seenCalls[0]).toMatchObject({ id: "llm#3", path: "/x" });
+
+    const asyncChoices = {
+      kind: "tear-test",
+      id: "t1",
+      hosts: { app: counter() },
+      choices: () => Promise.resolve([]),
+    } as unknown as Test;
+    const bad = await run([asyncChoices], [open(1), choices(2)]);
+    expect(outcome(bad[1]!)).toEqual({ error: { kind: "defect", message: "choices() must be synchronous", phase: "choices" } });
+  });
+
+  test("choices may not write the state", async () => {
+    const t: Test<unknown, { n: number }, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "t1",
+      state: () => ({ n: 0 }),
+      hosts: { app: counter() },
+      choices(w) {
+        w.state = { n: 1 };
+        return [];
+      },
+    };
+    const got = await run([t], [open(1), choices(2)]);
+    expect(got[1]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "choices is read-only", phase: "choices" },
+    });
+  });
+
+  test("check is read-only: writes through w.state fail and the state is frozen", async () => {
+    const app = counter();
+    const writes: Test<number, { n: number }, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "t1",
+      state: () => ({ n: 0 }),
+      hosts: { app },
+      choices: () => [],
+      check(w) {
+        w.state = { n: 9 };
+      },
+    };
+    const first = await run([writes], [open(1)]);
+    expect(first[0]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "check is read-only", phase: "check" },
+    });
+
+    const mutate: Test<number, { n: number }, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "t2",
+      state: () => ({ n: 0 }),
+      hosts: { app },
+      choices: () => [],
+      check(w) {
+        w.state.n = 1;
+      },
+    };
+    const second = await run([mutate], [open(1)]);
+    expect(second[0]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "check is read-only", phase: "check" },
+    });
+  });
+
+  test("state must be JSON, and a bad value names its path", async () => {
+    const bad = (state: () => unknown) => {
+      const t = {
+        kind: "tear-test",
+        id: "bad",
+        state,
+        hosts: { app: counter() },
+        choices: () => [],
+      } as unknown as Test;
+      return run([t], [open(1)]);
+    };
+    const set = await bad(() => ({ held: [0, new Set([1])] }));
+    expect(set[0]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "state.held[1] is a Set", phase: "state" },
+    });
+    const big = await bad(() => ({ n: 1n }));
+    expect(big[0]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "state.n is a bigint; convert it first", phase: "state" },
+    });
+
+    const app = host<{ log: number[] }, string, string>({
+      open: () => ({ log: [] }),
+      act: (a, _action) => {
+        (a as unknown as { held: (number | undefined)[] }).held = [1, undefined];
+        return "ok";
+      },
+    });
+    const late: Test<string, { held: (number | undefined)[] }, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "late",
+      state: () => ({ held: [] }),
+      hosts: { app },
+      choices: () => [],
+      act(w) {
+        w.state.held = [1, undefined];
+      },
+    };
+    const got = await run([late], [open(1), act(2, "x")]);
+    expect(got[1]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "state.held[1] is undefined", phase: "state" },
+    });
+  });
+
+  test("assertion names are required and failures carry their structure", async () => {
+    expect(() => tearExpect(1, "")).toThrow("expect needs a non-empty name");
+    expect(() => assert(true, "")).toThrow("assert needs a non-empty name");
+    expect(() => fail("")).toThrow("fail needs a non-empty name");
+    expect(() => knownBug("")).toThrow("knownBug needs a non-empty name");
+    expect(() => knownBug("stale", { issue: "" })).toThrow("knownBug issue needs a non-empty name");
+
+    const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "assert",
+      hosts: { app: counter() },
+      choices: () => [],
+      act(_w, action) {
+        if (action === "equal") tearExpect({ a: 1 }, "reply").toEqual({ a: 2 } as never);
+        if (action === "match") tearExpect({ a: 1, b: 2 }, "pattern").toMatch({ a: 2 });
+        if (action === "assert") assert(false, "invariant", "it broke");
+        if (action === "fail") fail("planted", "boom");
+        if (action === "known") knownBug("stale", { issue: "TICKET-1" });
+      },
+    };
+    const high = await run([t], [open(1), act(2, "equal"), act(3, "match"), act(4, "assert"), act(5, "fail"), act(6, "known")]);
+    expect(high[1]).toMatchObject({
+      id: 2,
+      ok: false,
+      error: { kind: "assert", message: "expected { a: 2 }, observed { a: 1 }", failure: { name: "reply", expected: { a: 2 }, observed: { a: 1 } } },
+    });
+    expect(high[2]).toMatchObject({ error: { kind: "assert", failure: { name: "pattern", pattern: { a: 2 }, observed: { a: 1, b: 2 } } } });
+    expect(high[3]).toMatchObject({ error: { kind: "assert", failure: { name: "invariant", message: "it broke" } } });
+    expect(high[4]).toMatchObject({ error: { kind: "assert", failure: { name: "planted", message: "boom" } } });
+    expect(high[5]).toMatchObject({ error: { kind: "assert", failure: { name: "stale", message: "known bug: stale (TICKET-1)", knownBug: true, issue: "TICKET-1" } } });
+  });
+
+  test("an unnamed act failure takes the action's tag", async () => {
+    const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "t1",
+      hosts: { app: counter() },
+      choices: () => [],
+      act() {
+        throw new TestFailure({ message: "no" });
+      },
+    };
+    const got = await run([t], [open(1), act(2, { tag: "x" })]);
+    expect(got[1]).toMatchObject({ ok: false, error: { kind: "assert", failure: { name: "tag", message: "no" } } });
+  });
+
+  test("a throwing act is a defect with its stack, and the state still comes back", async () => {
+    const t: Test<unknown, { ok: boolean }, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "t1",
+      state: () => ({ ok: false }),
+      hosts: { app: counter() },
+      choices: () => [],
+      act() {
+        throw new TypeError("boom");
+      },
+    };
+    const got = await run([t], [open(1), act(2, "x")]);
+    expect(got[1]).toMatchObject({ id: 2, ok: false, error: { kind: "defect", message: "TypeError: boom" } });
+    expect(stateOf(got[1]!)).toEqual({ ok: false });
+  });
+
+  test("settle returns a snapshot and turns carry the earliest timer", async () => {
+    const app = host<{ done: number }, string, string, { done: number }>({
+      open: () => ({ done: 0 }),
+      act(app) {
+        setImmediate(() => {
+          app.done++;
+        });
+        return "ok";
+      },
+      settle(app) {
+        app.done += 10;
+      },
+      observe: (app) => ({ done: app.done }),
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "t1",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), act(2, "go"), turn(3), settle(4)]);
+    expect(outcome(got[3]!)).toEqual({ done: 31 });
+    expect(got[2]!.nextTimerNs).toBeNull();
+  });
+
+  test("an observe that throws is an observe error, and a settle hook stays a settle error", async () => {
+    let reads = 0;
+    const throwingObserve = counter({
+      observe: (app) => {
+        reads += 1;
+        if (reads > 1) throw new TypeError("snapshot broke");
+        return { n: app.n };
+      },
+    });
+    const first: Test<undefined, undefined, { app: typeof throwingObserve }> = {
+      kind: "tear-test",
+      id: "t1",
+      hosts: { app: throwingObserve },
+      choices: () => [],
+    };
+    const got = await run([first], [open(1), settle(2)]);
+    expect(got[1]).toMatchObject({
+      id: 2,
+      ok: false,
+      error: { kind: "defect", message: "TypeError: snapshot broke", phase: "observe" },
+    });
+
+    let settles = 0;
+    const brokenSettle = counter({
+      settle() {
+        settles += 1;
+        if (settles > 1) throw new TypeError("settle broke");
+      },
+    });
+    const second: Test<undefined, undefined, { app: typeof brokenSettle }> = {
+      kind: "tear-test",
+      id: "t2",
+      hosts: { app: brokenSettle },
+      choices: () => [],
+    };
+    const failed = await run([second], [open(1), settle(2)]);
+    expect(failed[1]).toMatchObject({
+      id: 2,
+      ok: false,
+      error: { kind: "defect", message: "TypeError: settle broke", phase: "settle" },
+    });
+  });
+
+  test("close ends the trial, and the next open is fresh", async () => {
+    let opens = 0;
+    let closes = 0;
+    const app = counter({
+      open() {
+        opens++;
+        return { n: 0 };
+      },
+      close() {
+        closes++;
+      },
+    });
+    const t: Test<number, { n: number }, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "t1",
+      state: () => ({ n: 0 }),
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), close(2), open(3), act(4, 1), close(5)]);
+    expect(opens).toBe(2);
+    expect(closes).toBe(2);
+    expect(got.map((r) => r.ok)).toEqual([true, true, true, true, true]);
+    expect(stateOf(got[3]!)).toEqual({ n: 0 });
+  });
+
+  test("a request outside a trial is not-open; another node is unknown; evict is a protocol error", async () => {
+    const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "t1",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const outside = await run([t], [act(1, "x")]);
+    expect(outcome(outside[0]!)).toEqual({ error: { kind: "not-open", message: "act outside a trial: a trial starts with open" } });
+    const got = await run([t], [open(1), settle(2, "other"), close(3)]);
+    expect(outcome(got[1]!)).toEqual({ error: { kind: "unknown-node", message: "no node 'other' on this host (it holds 'app')" } });
+  });
+});
+
+describe("serveTestsOn: virtual clock and scheduler", () => {
+  test("clock: virtual runs Date.now and timers on the trial clock", async () => {
+    const app = host<{ value: number }, string, number>({
+      clock: "virtual",
+      open: () => ({ value: 0 }),
+      act(app) {
+        app.value = Date.now();
+        return app.value;
+      },
+      observe: (app) => app.value,
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "virtual",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1, { test: "virtual" }), act(2, "now"), turn(3), close(4)]);
+    expect(outcome(got[1]!)).toBe(Number(T0 / 1_000_000n));
+    expect(got[1]!.nowNs).toBe(T0);
+    expect(got[2]!.nextTimerNs).toBeNull();
+  });
+
+  test("env.advance fires timers on the trial clock", async () => {
+    const fired: number[] = [];
+    const app = host<Record<string, never>, string, string>({
+      clock: "virtual",
+      open: () => ({}),
+      act(_app, action) {
+        if (action === "arm") setTimeout(() => fired.push(Date.now()), 300_000);
+        if (action === "arm-now") setTimeout(() => fired.push(Date.now()), 2_000);
+        return "ok";
+      },
+    });
+    const t: Test<Record<string, unknown>, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "virtual",
+      hosts: { app },
+      choices: () => [],
+    };
+    const got = await run([t], [
+      open(1),
+      act(2, { app: "arm" }),
+      act(3, { app: "arm-now" }),
+      act(4, { env: { kind: "advance", by: { ms: 2_000 } } }),
+      act(5, { env: { kind: "advance", by: { ms: 298_000 } } }),
+      close(6),
+    ]);
+    expect(fired).toEqual([Number(T0 / 1_000_000n) + 2_000, Number(T0 / 1_000_000n) + 300_000]);
+    expect(got[4]!.nowNs).toBe(T0 + 300_000_000_000n);
+  });
+
+  test("a virtual act that waits on a timer only env.advance can move fails as no-quiet", async () => {
+    const app = host<Record<string, never>, string, string>({
+      clock: "virtual",
+      open: () => ({}),
+      async act() {
+        await new Promise((resolve) => setTimeout(resolve, 60_000));
+        return "late";
+      },
+    });
+    const t: Test<Record<string, unknown>, undefined, { app: typeof app }> = { kind: "tear-test", id: "virtual", hosts: { app }, choices: () => [] };
+    const got = await run([t], [open(1), act(2, { app: "wait" })]);
+    expect(got[1]).toMatchObject({ id: 2, ok: false, error: { kind: "no-quiet" } });
+    expect((got[1] as { error: { message: string } }).error.message).toContain("env.advance");
+  });
+
+  test("a scheduler's begin/settle/log run each step, and its decisions ride replies", async () => {
+    let settles = 0;
+    const sched: HostScheduler = {
+      begin: () => {},
+      log: () => ({ decisions: [], forced: 0 }),
+      settle: async () => {
+        settles++;
+        return { settled: true, reason: "idle", pendingIo: [], nextTimerNs: T0 + 250_000_000n };
+      },
+      teardown: () => {},
+    };
+    const app = counter({ scheduler: () => sched });
+    const t: Test<number, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "sched",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), act(2, 1, { replay: [] }), turn(3, { replay: [] }), close(4)]);
+    expect(settles).toBeGreaterThan(0);
+    expect(got[1]).toMatchObject({ id: 2, ok: true, result: 1 });
+    expect(got[1]!.decisions.runtime).toBeDefined();
+    expect(got[2]!.nextTimerNs).toBe(T0 + 250_000_000n);
+  });
+
+  test("an act waiting on work its scheduler can never settle fails as no-quiet with its labels and log", async () => {
+    // Catches: awaiting only the act hook, so a stuck statement surfaces as the opaque host call
+    // timeout with no label and no decisions on the step.
+    let aborts = 0;
+    const sched: HostScheduler = {
+      stream: "db",
+      begin: () => {},
+      log: () => ({
+        decisions: [{ pick: 0, runnable: ["1000002", "2000001"] }],
+        labels: { "1000002": "c1: SELECT", "2000001": "c2: BEGIN" },
+        forced: 0,
+      }),
+      settle: async () => ({ settled: true, reason: "idle", pendingIo: [], nextTimerNs: null }),
+      onStall(listener) {
+        const timer = setTimeout(
+          () => listener({ settled: false, reason: "io", pendingIo: ["c1: SELECT"], nextTimerNs: null }),
+          10,
+        );
+        return () => clearTimeout(timer);
+      },
+      takeEvents: () => [{ name: "db.release", data: { label: "c1: SELECT", conn: "c1" } }],
+      abort: () => {
+        aborts++;
+      },
+      teardown: () => {},
+    };
+    const app = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      act: () => new Promise<string>(() => {}),
+      scheduler: () => sched,
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "stall",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), act(2, { app: "sleep" }), close(3)]);
+    const failed = got[1] as unknown as {
+      ok: boolean;
+      error: { kind: string; message: string };
+      decisions: { db: unknown };
+      events: unknown[];
+    };
+    expect(failed).toMatchObject({ id: 2, ok: false, error: { kind: "no-quiet" } });
+    expect(failed.error.message).toContain("c1: SELECT");
+    expect(failed.decisions.db).toMatchObject({
+      decisions: [{ pick: 0, runnable: ["1000002", "2000001"] }],
+      labels: { "1000002": "c1: SELECT", "2000001": "c2: BEGIN" },
+    });
+    expect(failed.events[0]).toMatchObject({ node: "app", name: "db.release", data: { label: "c1: SELECT", conn: "c1" } });
+    // A no-quiet step releases the schedulers' pending work before the close that follows (and
+    // the close aborts again).
+    expect(aborts).toBeGreaterThanOrEqual(1);
+  });
+
+  test("an act that is merely slow in app code is not a stall", async () => {
+    // Catches: treating any pending act as stuck: only an outcome the scheduler can never settle
+    // out of may fail the step.
+    const sched: HostScheduler = {
+      stream: "db",
+      begin: () => {},
+      log: () => ({ decisions: [], forced: 0 }),
+      settle: async () => ({ settled: true, reason: "idle", pendingIo: [], nextTimerNs: null }),
+      onStall: () => () => {},
+      teardown: () => {},
+    };
+    const app = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      async act() {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return "slow but done";
+      },
+      scheduler: () => sched,
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "slow",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), act(2, { app: "slow" }), close(3)]);
+    expect(got[1]).toMatchObject({ id: 2, ok: true, result: "slow but done" });
+  });
+
+  test("clock: virtual with a runtime scheduler is refused on open", async () => {
+    const sched: HostScheduler = {
+      begin: () => {},
+      log: () => ({ decisions: [], forced: 0 }),
+      settle: async () => ({ settled: true, reason: "idle", pendingIo: [], nextTimerNs: null }),
+      teardown: () => {},
+    };
+    const app = counter({ clock: "virtual", scheduler: () => sched });
+    const t: Test<number, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "virtual-sched",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1)]);
+    expect(got[0]).toMatchObject({
+      ok: false,
+      error: {
+        kind: "defect",
+        message: 'host "app": clock: "virtual" and a runtime scheduler are exclusive: use one or the other',
+      },
+    });
+  });
+
+  test("statements started after an act's reply are chosen in the turn, logged, and replay in that order", async () => {
+    // Catches: the gates picking in the gap between the act's reply and the turn. The act's log
+    // has been read by then and the turn's begin replaces the decisions, so those statements
+    // are missing from the step's token, and their ids collide with the act's.
+    const runTurn = async (turnSchedule: Schedule | undefined) => {
+      const gates = new DbGates({ pollMs: 1, ioDeadlineMs: 1_000, deadlockGraceMs: 20, weightSettleMs: 0 });
+      const releaseOrder: string[] = [];
+      const conns: GatedConnection[] = [];
+      const submit = (conn: GatedConnection, sql: string): Promise<void> =>
+        new Promise<void>((resolve, reject) => {
+          let handle!: StatementHandle;
+          handle = conn.submit({
+            sql,
+            gated: true,
+            send: () => {
+              releaseOrder.push(conn.name + ": " + sql);
+              setTimeout(() => {
+                handle.done();
+                resolve();
+              }, 1);
+            },
+            fail: reject,
+          });
+        });
+      const app = host<Record<string, never>, string, string>({
+        open() {
+          conns.push(gates.connection({ serverId: () => "s1", probe: quietProbe() }));
+          conns.push(gates.connection({ serverId: () => "s2", probe: quietProbe() }));
+          return {};
+        },
+        act() {
+          setTimeout(() => {
+            submit(conns[0]!, "COMMIT").catch(() => {});
+            submit(conns[1]!, "COMMIT").catch(() => {});
+          }, 10);
+          return "ok";
+        },
+        scheduler: () => gates,
+        close() {},
+      });
+      const t: Test<string, undefined, { app: typeof app }> = {
+        kind: "tear-test",
+        id: "background",
+        hosts: { app },
+        choices: () => [],
+        act(w, action) {
+          w.hosts.app.send(action);
+        },
+      };
+      const got = await runWithGap([t], [open(1), act(2, "go"), turn(3, undefined, T0 + 5n, turnSchedule), close(4)], 2, 40);
+      return { got, releaseOrder };
+    };
+
+    const first = await runTurn({ replay: [{ at: 0, pick: 1 }] });
+    const actReply = first.got[1] as unknown as { decisions: { db: { decisions: unknown[] } } };
+    expect(actReply.decisions.db.decisions).toEqual([]);
+    const turnReply = first.got[2] as unknown as {
+      decisions: { db: ScheduleLog };
+      events: Array<{ name: string; data: { label: string } }>;
+    };
+    expect(turnReply.decisions.db.decisions).toHaveLength(1);
+    expect(turnReply.decisions.db.labels).toMatchObject({ "1000001": "c1: COMMIT", "2000001": "c2: COMMIT" });
+    const released = turnReply.events.filter((event) => event.name === "db.release").map((event) => event.data.label);
+    expect(released).toEqual(["c2: COMMIT", "c1: COMMIT"]);
+    expect(first.releaseOrder).toEqual(released);
+
+    const replay = await runTurn({ replay: addressed(turnReply.decisions.db) });
+    const replayReply = replay.got[2] as unknown as { events: Array<{ name: string; data: { label: string } }> };
+    const replayed = replayReply.events.filter((event) => event.name === "db.release").map((event) => event.data.label);
+    expect(replayed).toEqual(released);
+    expect(replay.releaseOrder).toEqual(first.releaseOrder);
+  });
+
+  test("a stall that clears before the grace period doesn't fail a healthy act", async () => {
+    // Catches: leaving STALL_GRACE_MS's timer armed after the scheduler says the stall cleared:
+    // an act that recovers inside the grace is failed later anyway with a stale label.
+    let listener: ((outcome: import("../src/index.ts").SchedulerSettle | null) => void) | null = null;
+    const sched: HostScheduler = {
+      stream: "db",
+      begin: () => {},
+      log: () => ({ decisions: [], forced: 0 }),
+      settle: async () => ({ settled: true, reason: "idle", pendingIo: [], nextTimerNs: null }),
+      onStall(report) {
+        listener = report;
+        return () => {
+          listener = null;
+        };
+      },
+      teardown: () => {},
+    };
+    const app = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      async act() {
+        listener?.({ settled: false, reason: "io", pendingIo: ["c1: SELECT"], nextTimerNs: null });
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        listener?.(null);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return "ok";
+      },
+      scheduler: () => sched,
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "stall-clears",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await run([t], [open(1), act(2, "go"), close(3)]);
+    expect(got[1]).toMatchObject({ id: 2, ok: true, result: "ok" });
+  });
+  test("close aborts every scheduler before a host closes, so a blocked statement can't hang it", async () => {
+    // Catches: running host.close() before the schedulers' teardown: an app's pool.end() queues
+    // behind a statement still parked or blocked in the server and waits for the host call
+    // timeout. abort() fails the parked submission and drops the connections first.
+    const order: string[] = [];
+    let gates!: DbGates;
+    let conn!: GatedConnection;
+    let pending!: Promise<unknown>;
+    const submit = (sql: string): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        let handle!: StatementHandle;
+        handle = conn.submit({ sql, gated: true, send: () => {}, fail: reject });
+        void handle;
+      });
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        gates = new DbGates({ pollMs: 1, ioDeadlineMs: 5_000, deadlockGraceMs: 20 });
+        gates.onAbort(() => {
+          order.push("abort");
+        });
+        conn = gates.connection({ serverId: () => "s1", probe: quietProbe() });
+        return {};
+      },
+      act() {
+        // The first statement is sent and never answered; the second stays queued, and the
+        // host's close waits for it, as a pool's end() waits for its in-flight command.
+        submit("SELECT slow").catch(() => {});
+        pending = submit("SELECT queued");
+        pending.catch(() => {});
+        return "ok";
+      },
+      scheduler: () => gates,
+      async close() {
+        order.push("close");
+        await pending.then(
+          () => {},
+          () => {},
+        );
+        order.push("closed");
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "close-order",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const running = run([t], [open(1), act(2, "go"), close(3)]);
+    const got = await Promise.race([
+      running,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 400)),
+    ]);
+    if (got === null) {
+      // The bug: close hung. Release it so the trial can end, then fail below.
+      gates.abort();
+      await running;
+    }
+    expect(got).not.toBeNull();
+    expect(got![2]).toMatchObject({ id: 3, ok: true });
+    expect(order).toEqual(["abort", "close", "closed"]);
+  });
+
+  test("observe and check read through the app's gated connection without hanging or deciding", async () => {
+    // Catches: pausing the gates before observeHosts/checkOn, so a statement a read-only hook
+    // sends through the app's own pool is parked and open/settle hangs to the host call timeout.
+    let gates!: DbGates;
+    let conn!: GatedConnection;
+    const gatedRead = (sql: string): Promise<string> =>
+      new Promise<string>((resolve, reject) => {
+        let handle!: StatementHandle;
+        handle = conn.submit({
+          sql,
+          gated: true,
+          send: () => {
+            setTimeout(() => {
+              handle.done();
+              resolve("row");
+            }, 1);
+          },
+          fail: reject,
+        });
+      });
+    const app = host<{ value: string }, string, string>({
+      open() {
+        gates = new DbGates({ pollMs: 1, ioDeadlineMs: 1_000, deadlockGraceMs: 20, weightSettleMs: 0 });
+        conn = gates.connection({ serverId: () => "s1", probe: quietProbe() });
+        return { value: "" };
+      },
+      act(app, action) {
+        app.value = action;
+        return action;
+      },
+      async observe(app) {
+        return { value: app.value, row: await gatedRead("SELECT value") };
+      },
+      scheduler: () => gates,
+      async close() {},
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "observe-gated",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+      check: async () => {
+        expect(await gatedRead("SELECT checked")).toBe("row");
+      },
+    };
+    const running = run([t], [open(1), act(2, "x"), turn(3), settle(4), check(5), close(6)]);
+    const got = await Promise.race([
+      running,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+    ]);
+    if (got === null) {
+      // The bug: the hook's read stayed parked. Release it so the trial can end, then fail.
+      gates?.abort();
+      await running;
+    }
+    expect(got).not.toBeNull();
+    expect(got![0]).toMatchObject({ id: 1, ok: true });
+    expect(got![1]).toMatchObject({ id: 2, ok: true, result: "x" });
+    expect(got![3]).toMatchObject({ id: 4, ok: true, result: { value: "x", row: "row" } });
+    expect(got![4]).toMatchObject({ id: 5, ok: true });
+    const opened = got![0] as unknown as {
+      events: Array<{ name: string; data: { label: string } }>;
+      decisions: { db: ScheduleLog };
+    };
+    expect(opened.events.filter((event) => event.name === "db.release").map((event) => event.data.label)).toContain("c1: SELECT");
+    expect(opened.decisions.db.decisions).toEqual([]);
+    const settled = got![3] as unknown as { decisions: { db: ScheduleLog } };
+    expect(settled.decisions.db.decisions).toEqual([]);
+  });
+
+  test("a gated read that blocks in observe fails as no-quiet instead of hanging", async () => {
+    // Catches: observeHosts reading through the gates without subscribing to their stall
+    // notification, so a SELECT blocked behind another connection's lock hangs the hook until
+    // the host call timeout, naming nothing and taking the warm mysqld down with it.
+    let gates!: DbGates;
+    let conn!: GatedConnection;
+    let blocking = false;
+    let releaseBlocked: ((error: Error) => void) | null = null;
+    const blockedRead = (sql: string): Promise<void> =>
+      new Promise<void>((_resolve, reject) => {
+        releaseBlocked = reject;
+        conn.submit({ sql, gated: true, send: () => {}, fail: reject });
+      });
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        gates = new DbGates({ pollMs: 1, ioDeadlineMs: 60, deadlockGraceMs: 20, weightSettleMs: 0 });
+        conn = gates.connection({ serverId: () => "s1", probe: quietProbe() });
+        gates.onAbort(() => releaseBlocked?.(new Error("aborted")));
+        return {};
+      },
+      act() {
+        blocking = true;
+        return "ok";
+      },
+      async observe() {
+        if (blocking) await blockedRead("SELECT blocked");
+        return "snapshot";
+      },
+      scheduler: () => gates,
+      close() {},
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "observe-stall",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const running = run([t], [open(1), act(2, "block"), turn(3), settle(4), close(5)]);
+    const got = await Promise.race([
+      running,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000)),
+    ]);
+    if (got === null) {
+      // The bug: the hook's read never came back. Release it so the trial can end, then fail.
+      gates?.abort();
+      await running;
+    }
+    expect(got).not.toBeNull();
+    expect(got![3]).toMatchObject({ id: 4, ok: false, error: { kind: "no-quiet" } });
+    expect((got![3] as unknown as { error: { message: string } }).error.message).toContain("c1: SELECT");
+  });
+
+  test("a gated read that blocks in check fails as no-quiet instead of hanging", async () => {
+    // Catches: observing() running a read-only hook's work without subscribing to the gates'
+    // stall notification, so a blocked SELECT hangs choices/check to the host call timeout.
+    let gates!: DbGates;
+    let conn!: GatedConnection;
+    let blocking = false;
+    let releaseBlocked: ((error: Error) => void) | null = null;
+    const blockedRead = (sql: string): Promise<void> =>
+      new Promise<void>((_resolve, reject) => {
+        releaseBlocked = reject;
+        conn.submit({ sql, gated: true, send: () => {}, fail: reject });
+      });
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        gates = new DbGates({ pollMs: 1, ioDeadlineMs: 60, deadlockGraceMs: 20, weightSettleMs: 0 });
+        conn = gates.connection({ serverId: () => "s1", probe: quietProbe() });
+        gates.onAbort(() => releaseBlocked?.(new Error("aborted")));
+        return {};
+      },
+      act() {
+        blocking = true;
+        return "ok";
+      },
+      scheduler: () => gates,
+      close() {},
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "check-stall",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+      async check() {
+        if (blocking) await blockedRead("SELECT checked");
+      },
+    };
+    const running = run([t], [open(1), act(2, "block"), turn(3), settle(4), check(5), close(6)]);
+    const got = await Promise.race([
+      running,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000)),
+    ]);
+    if (got === null) {
+      gates?.abort();
+      await running;
+    }
+    expect(got).not.toBeNull();
+    expect(got![4]).toMatchObject({ id: 5, ok: false, error: { kind: "no-quiet" } });
+    expect((got![4] as unknown as { error: { message: string } }).error.message).toContain("c1: SELECT");
+  });
+
+  test("choices fail as no-quiet when a statement is parked before they run", async () => {
+    // Catches: starting the observe hook before the pre-hook settle guard, so a statement the
+    // app started between an act's reply and the next step's choices is released in default
+    // order and logged nowhere instead of failing as leaked work.
+    let gates!: DbGates;
+    let conn!: GatedConnection;
+    const submit = (sql: string): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        let handle!: StatementHandle;
+        handle = conn.submit({
+          sql,
+          gated: true,
+          send: () =>
+            setTimeout(() => {
+              handle.done();
+              resolve();
+            }, 1),
+          fail: reject,
+        });
+      });
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        gates = new DbGates({ pollMs: 1, ioDeadlineMs: 1_000, deadlockGraceMs: 20, weightSettleMs: 0 });
+        conn = gates.connection({ serverId: () => "s1", probe: quietProbe() });
+        return {};
+      },
+      act() {
+        setTimeout(() => {
+          submit("SELECT leaked").catch(() => {});
+        }, 5);
+        return "ok";
+      },
+      scheduler: () => gates,
+      close() {},
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "choices-guard",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const got = await runWithGap([t], [open(1), act(2, "go"), choices(3), close(4)], 2, 40);
+    expect(got[2]).toMatchObject({ id: 3, ok: false, error: { kind: "no-quiet" } });
+    expect((got[2] as unknown as { error: { message: string } }).error.message).toContain("c1: SELECT");
+  });
+
+  test("a gated statement a check leaves running fails as no-quiet", async () => {
+    // Catches: ending the observe hook before its un-awaited statements settle, so a query the
+    // hook fired stays parked and becomes the next step's logged decision.
+    let gates!: DbGates;
+    let conn!: GatedConnection;
+    let blocking = false;
+    let releaseBlocked: ((error: Error) => void) | null = null;
+    const blockedRead = (sql: string): Promise<void> =>
+      new Promise<void>((_resolve, reject) => {
+        releaseBlocked = reject;
+        conn.submit({ sql, gated: true, send: () => {}, fail: reject });
+      });
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        gates = new DbGates({ pollMs: 1, ioDeadlineMs: 60, deadlockGraceMs: 20, weightSettleMs: 0 });
+        conn = gates.connection({ serverId: () => "s1", probe: quietProbe() });
+        gates.onAbort(() => releaseBlocked?.(new Error("aborted")));
+        return {};
+      },
+      act() {
+        blocking = true;
+        return "ok";
+      },
+      scheduler: () => gates,
+      close() {},
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "check-leak",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+      check() {
+        if (blocking) void blockedRead("SELECT leaked").catch(() => {});
+      },
+    };
+    const got = await run([t], [open(1), act(2, "go"), turn(3), settle(4), check(5), close(6)]);
+    expect(got[4]).toMatchObject({ id: 5, ok: false, error: { kind: "no-quiet" } });
+    expect((got[4] as unknown as { error: { message: string } }).error.message).toContain("c1: SELECT");
+  });
+
+});

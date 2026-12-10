@@ -1,0 +1,594 @@
+/**
+ * `js({ engine: "node" })`: host processes on real Node.js (`node`, or `TEAR_NODE`), started the
+ * way tear starts them (`--import @tear/host/node-loader`, then the preloads). Node's own APIs go
+ * through tear as Bun's do, an app's modules (and what they import) load afresh each trial unless
+ * it keeps them, and an installed package's TypeScript under a real `node_modules` loads.
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Effect } from "effect";
+import { effectHost } from "../../src/effect/index.ts";
+import type { Message, SystemReply, TearEffectLayers } from "../../src/system/index.ts";
+import { NODE, NODE_IMPORTS, T, URLS, json, nodeImports, spawnNodeHost } from "./helpers.ts";
+
+const FIX = join(import.meta.dir, "fixtures", "node");
+const SHELL_URLS = { ...URLS, shell: "http://shell.tear.test" };
+const scratch = mkdtempSync(join(tmpdir(), "tear-node-engine-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
+type Okay = Extract<SystemReply, { ok: true }> & { result?: unknown };
+
+function okay(r: SystemReply): Okay {
+  if (!r.ok) throw new Error(`${r.error.kind}: ${r.error.message}`);
+  return r as Okay;
+}
+
+/** A Node host process for one node, `solo`, with the usual requests. */
+function nodeHost(file: string, args: string[] = [], cwd?: string, imports?: string[]) {
+  const h = spawnNodeHost(file, args, cwd, imports);
+  let seq = 0n;
+  const dataDir = mkdtempSync(join(scratch, "data-"));
+  return {
+    ...h,
+    open: (seed = 1n) => h.send({ op: "open", seed, nowNs: T, nodes: ["solo"], urls: SHELL_URLS, dataDir, bug: null, restart: false }),
+    act: (action: unknown) => h.send({ op: "act", node: "solo", nowNs: T, action, schedules: {} }),
+    deliver: (m: Message) => h.send({ op: "turn", node: "solo", nowNs: T, deliver: { ...m, seq: ++seq } as never, schedules: {} }),
+    timers: (nowNs: bigint) => h.send({ op: "turn", node: "solo", nowNs, timers: true, schedules: {} }),
+    settle: () => h.send({ op: "settle", node: "solo", nowNs: T }),
+    close: () => h.send({ op: "close" }),
+  };
+}
+
+const probes = () => nodeHost(join(FIX, "probe-host.ts"));
+
+describe("a js({ engine: \"node\" }) host process", () => {
+  test("runs on Node, not Bun, with the virtual pid", async () => {
+    const h = probes();
+    okay(await h.open());
+    const seen = okay(await h.act({ probe: "engine" })).result as { node: string; bun: string; release: string; pid: number };
+    expect(seen.release).toBe("node");
+    expect(seen.bun).toBe("undefined");
+    expect(seen.node).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(seen.pid).not.toBe(process.pid);
+    okay(await h.close());
+    expect(await h.exit()).toBe(0);
+    expect(await h.stderr).toBe("");
+  });
+
+  test("node:crypto's randomUUID is the seed's, trial after trial", async () => {
+    const h = probes();
+    const draw = async (seed: bigint) => {
+      okay(await h.open(seed));
+      const ids = okay(await h.act({ probe: "uuid" })).result as string[];
+      okay(await h.close());
+      return ids;
+    };
+    const [a, b, c] = [await draw(5n), await draw(5n), await draw(6n)];
+    expect(a).toEqual(b);
+    expect(a).not.toEqual(c);
+    expect(a[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    await h.exit();
+  });
+
+  test("node:http.createServer().listen() answers inbound requests, every Set-Cookie kept", async () => {
+    const h = probes();
+    okay(await h.open());
+    const r = okay(await h.deliver({ conn: "c1", from: "client", to: "solo", kind: "request", method: "GET", url: "http://solo.tear.test/hi", headers: {}, body: null }));
+    const res = r.out.find((m) => m.kind === "response") as Message & { status: number; headers: Record<string, string | string[]>; body: { text: string } };
+    expect(res.status).toBe(200);
+    expect(res.headers["set-cookie"]).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+    expect(res.body.text).toBe("hello /hi");
+    okay(await h.close());
+    await h.exit();
+  });
+
+  test("node:fs and node:fs/promises are local I/O, util.promisify(fs.read) included", async () => {
+    const h = probes();
+    okay(await h.open());
+    expect(okay(await h.act({ probe: "fs" })).result).toEqual({ viaPromises: "kept", viaCallback: "kept", bytesRead: 4, exists: true });
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("fetch with a ReadableStream body (duplex: \"half\") goes out through the switch", async () => {
+    const h = probes();
+    okay(await h.open());
+    const r = okay(await h.act({ probe: "fetch stream" }));
+    const req = r.out.find((m) => m.kind === "request") as Message & { method: string; url: string; body: { text: string } };
+    expect([req.method, req.url, req.body.text]).toEqual(["POST", "http://server.tear.test/upload", "streamed body"]);
+    okay(await h.deliver({ conn: req.conn, from: "server", to: "solo", kind: "response", status: 201, headers: {}, body: { text: "stored" } }));
+    expect(json(okay(await h.settle()).result)).toEqual([["fetched", 201, "stored"]]);
+    okay(await h.close());
+    await h.exit();
+  });
+
+  test("ws, imported as ESM (named and default) and required, is tear's", async () => {
+    const h = probes();
+    okay(await h.open());
+    const r = okay(await h.act({ probe: "ws" }));
+    expect(r.result).toEqual({ esmNamed: "function", esmDefault: true, cjs: true, cjsServer: true });
+    expect(r.out.map((m) => `${m.kind} ${m.to} ${(m as { url?: string }).url}`)).toEqual(["ws-open server ws://server.tear.test/live"]);
+    okay(await h.close());
+    await h.exit();
+  });
+
+  test("node:child_process spawn goes to the spawn service through the switch", async () => {
+    const h = probes();
+    okay(await h.open());
+    const r = okay(await h.act({ probe: "spawn" }));
+    expect(r.result).toBe(60000);
+    const req = r.out[0] as Message & { url: string; body: { text: string } };
+    expect([req.kind, req.to, req.url, JSON.parse(req.body.text)]).toEqual(["request", "shell", "http://shell.tear.test/spawn", { cmd: ["echo", "hi"] }]);
+    okay(await h.deliver({ conn: req.conn, from: "shell", to: "solo", kind: "response", status: 200, headers: { "content-type": "application/json" }, body: { text: JSON.stringify({ stdout: "hi\n" }) } }));
+    expect(json(okay(await h.settle()).result)).toEqual([["stdout", "hi\n"], ["close", 0]]);
+    okay(await h.close());
+    await h.exit();
+  });
+
+  test("node:net fails the turn as unhooked-traffic", async () => {
+    const h = probes();
+    okay(await h.open());
+    const r = await h.act({ probe: "net" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.kind).toBe("unhooked-traffic");
+      expect(r.error.message).toContain("node:net");
+    }
+    await h.close();
+    await h.exit();
+  });
+});
+
+describe("an app's modules on Node", () => {
+  /** Three trials of the isolate host, bumping its count twice in each: what each trial saw. */
+  async function trials(mode: "fresh" | "keep") {
+    const h = nodeHost(join(FIX, "isolate-host.ts"), [mode]);
+    const seen: { count: number; loads: number; mainUrl: string }[] = [];
+    for (let i = 0; i < 3; i++) {
+      okay(await h.open());
+      okay(await h.act({}));
+      okay(await h.act({}));
+      seen.push(okay(await h.settle()).result as (typeof seen)[number]);
+      okay(await h.close());
+    }
+    expect(await h.exit()).toBe(0);
+    expect(await h.stderr).toBe("");
+    return seen;
+  }
+
+  test("by default main and what it imports (./state.ts) load afresh every trial", async () => {
+    const seen = await trials("fresh");
+    expect(seen.map((s) => [s.count, s.loads])).toEqual([[2, 1], [2, 1], [2, 1]]);
+    expect(new Set(seen.map((s) => s.mainUrl)).size).toBe(3);
+    expect(seen[0]!.mainUrl).toContain("?tear-isolate=");
+  });
+
+  test("with keepModules they load once, and their state lives on", async () => {
+    const seen = await trials("keep");
+    expect(seen.map((s) => [s.count, s.loads])).toEqual([[2, 1], [4, 1], [6, 1]]);
+    expect(seen[0]!.mainUrl).not.toContain("?tear-isolate=");
+  });
+
+  test("a module imported by two queries stays two modules, its query and fragment kept", async () => {
+    const h = nodeHost(join(FIX, "isolate-host.ts"), ["fresh"]);
+    const runs: { urls: string[]; v: (string | null)[]; hashes: string[]; distinct: boolean }[] = [];
+    for (let i = 0; i < 2; i++) {
+      okay(await h.open());
+      runs.push(okay(await h.act({ kind: "plugins" })).result as (typeof runs)[number]);
+      okay(await h.close());
+    }
+    await h.exit();
+    for (const [i, r] of runs.entries()) {
+      expect(r.distinct).toBe(true);
+      expect(r.v).toEqual(["a", "b"]);
+      expect(r.hashes).toEqual(["#top", ""]);
+      expect(r.urls[0]).toMatch(/\/plugin\.ts\?v=a&tear-isolate=\d+#top$/);
+      expect(r.urls[1]).toMatch(/\/plugin\.ts\?v=b&tear-isolate=\d+$/);
+      if (i > 0) expect(r.urls[0]).not.toBe(runs[0]!.urls[0]);
+    }
+    expect(await h.stderr).toBe("");
+  });
+});
+
+describe("Effect on Node", () => {
+  test("js({ engine: \"node\", runtime: effect({ patchBuiltins: true }) }): the same fibers, order and clock every run", async () => {
+    const run = async () => {
+      const h = nodeHost(join(FIX, "effect-host.ts"));
+      okay(await h.open(3n));
+      const first = okay(await h.act({}));
+      const fired = okay(await h.timers(T + 5_000_000n));
+      okay(await h.close());
+      await h.exit();
+      return JSON.stringify(json([first, fired]));
+    };
+    const a = await run();
+    expect(a).toContain('"engine":"node"');
+    expect(a).toContain("a0");
+    expect(await run()).toBe(a);
+  });
+});
+
+describe("effectHost({ engine })", () => {
+  const opts = { layer: (tear: TearEffectLayers) => tear.runtime, observe: () => Effect.succeed(null) };
+
+  test("is \"bun\" by default, or the engine it names", () => {
+    expect(effectHost(opts).engine).toBe("bun");
+    expect(effectHost({ ...opts, engine: "bun" }).engine).toBe("bun");
+    expect(effectHost({ ...opts, engine: "node" }).engine).toBe("node");
+  });
+
+  test("refuses any other engine", () => {
+    expect(() => effectHost({ ...opts, engine: "bogus" as never })).toThrow('effectHost({ engine }): engine must be "bun" or "node", got "bogus"');
+    expect(() => effectHost({ ...opts, engine: null as never })).toThrow('effectHost({ engine }): engine must be "bun" or "node", got null');
+  });
+});
+
+describe("TypeScript inside a real node_modules", () => {
+  test("@tear/host copied into node_modules (no symlink) loads under the node loader, in a path with # and %", async () => {
+    const root = mkdtempSync(join(scratch, "installed #1 100%-"));
+    const host = join(root, "node_modules", "@tear", "host");
+    mkdirSync(host, { recursive: true });
+    cpSync(join(import.meta.dir, "..", "..", "src"), join(host, "src"), { recursive: true });
+    cpSync(join(import.meta.dir, "..", "..", "package.json"), join(host, "package.json"));
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "installed", type: "module" }));
+    writeFileSync(
+      join(root, "host.ts"),
+      [
+        'import { js } from "@tear/host/js";',
+        'await js({ engine: "node", main: new URL("./app.ts", import.meta.url), act: (app) => app.facts() }).serve();',
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(join(root, "app.ts"), "export const facts = (): object => ({ release: process.release.name, bun: typeof Bun });\n");
+    const imports = nodeImports(join(host, "src"));
+    const h = nodeHost(join(root, "host.ts"), [], root, imports);
+    okay(await h.open());
+    expect(okay(await h.act({})).result).toEqual({ release: "node", bun: "undefined" });
+    okay(await h.close());
+    expect(await h.exit()).toBe(0);
+    expect(await h.stderr).toBe("");
+
+    // Without the loader, Node refuses the same files.
+    const bare = nodeHost(join(root, "host.ts"), [], root, imports.slice(0, 1).concat(imports.slice(3)));
+    expect(await bare.exit()).not.toBe(0);
+    expect(await bare.stderr).toContain("ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING");
+  }, 30_000);
+});
+
+test("the node these tests run is real Node.js", () => {
+  const r = Bun.spawnSync([NODE, ...NODE_IMPORTS.slice(0, 1), "-p", "process.release.name + ' ' + typeof Bun"]);
+  expect(r.stdout.toString().trim()).toBe("node undefined");
+});
+
+const dirs: string[] = [];
+afterAll(() => {
+  for (const d of dirs) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {
+      // Windows can hold a temp dir handle briefly after child exit.
+    }
+  }
+});
+
+/** A directory outside the repository (and `/tmp/opencode`), where no `ws` resolves unless planted. */
+function outside(): string {
+  const dir = mkdtempSync(join(tmpdir(), "tear-node-engine-"));
+  dirs.push(dir);
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "outside", type: "module" }));
+  return dir;
+}
+
+/** A stand-in `ws` package, shaped as ws 8's `index.js`: every export on its `WebSocket`. */
+function plantWs(dir: string): void {
+  const pkg = join(dir, "node_modules", "ws");
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "ws", version: "8.0.0", main: "index.js" }));
+  writeFileSync(
+    join(pkg, "index.js"),
+    [
+      "class WebSocket { constructor(url) { this.url = url; } }",
+      "class WebSocketServer { constructor(opts) { this.opts = opts; } }",
+      "for (const n of ['Receiver', 'Sender', 'PerMessageDeflate']) WebSocket[n] = class { static planted = n; };",
+      "WebSocket.createWebSocketStream = () => 'stream';",
+      "WebSocket.extension = { parse: () => 'extension' };",
+      "WebSocket.subprotocol = { parse: () => 'subprotocol' };",
+      "WebSocket.Server = WebSocketServer;",
+      "WebSocket.WebSocket = WebSocket;",
+      "WebSocket.WebSocketServer = WebSocketServer;",
+      "module.exports = WebSocket;",
+      "",
+    ].join("\n"),
+  );
+}
+
+/** Runs `code` as an ES module in `dir` on Node with `imports`: what it printed, and its stderr. */
+function nodeEval(dir: string, imports: string[], code: string) {
+  writeFileSync(join(dir, "probe.mjs"), code);
+  const r = Bun.spawnSync([NODE, ...imports, join(dir, "probe.mjs")], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+  return { out: r.stdout.toString().trim(), err: r.stderr.toString() };
+}
+
+/** Only the node loader: no `js()` host in the process. */
+const LOADER_ONLY = NODE_IMPORTS.slice(0, 3);
+
+const WS_NAMES = ["WebSocket", "WebSocketServer", "Server", "createWebSocketStream", "Receiver", "Sender", "PerMessageDeflate", "extension", "subprotocol"];
+
+const WS_SHAPE = `
+import { createRequire } from "node:module";
+import def, * as ns from "ws";
+const req = createRequire(import.meta.url)("ws");
+console.log(JSON.stringify({
+  names: ${JSON.stringify(WS_NAMES)}.filter((n) => ns[n] !== undefined),
+  cjs: req === def,
+  serverOnDefault: def.WebSocketServer === ns.WebSocketServer,
+  planted: ns.PerMessageDeflate?.planted ?? null,
+  extension: ns.extension?.parse?.() ?? null,
+  subprotocol: ns.subprotocol?.parse?.() ?? null,
+}));
+`;
+
+/**
+ * A `js({ engine: "node" })` host on pure `effect()` (the escape watch) in a directory of its own
+ * outside the repository: its app's escapes report their call sites, and no `ws` is installed.
+ */
+function watchedHost() {
+  const dir = outside();
+  const src = join(import.meta.dir, "..", "..", "src");
+  writeFileSync(
+    join(dir, "escapes.ts"),
+    [
+      'import * as dns from "node:dns";',
+      'import { createConnection } from "node:net";',
+      'import { promisify } from "node:util";',
+      "export const swallow = async (f: () => unknown) => {",
+      "  try {",
+      "    await f();",
+      "  } catch {",
+      "    // The app swallows it.",
+      "  }",
+      '  return "swallowed";',
+      "};",
+      "export const probes: Record<string, () => unknown> = {",
+      '  net: () => swallow(() => createConnection({ host: "127.0.0.1", port: 1 })),',
+      '  dns: () => swallow(() => promisify(dns.lookup)("example.com")),',
+      "  clock: () => swallow(() => Date.now()),",
+      "};",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "app.ts"),
+    [
+      'import def, { WebSocketServer } from "ws";',
+      'import { createRequire } from "node:module";',
+      'import { probes as escapes, swallow } from "./escapes.ts";',
+      "const d = def as unknown as Record<string, unknown>;",
+      "export const probes: Record<string, () => unknown> = {",
+      "  ...escapes,",
+      '  shape: () => ({ cjs: createRequire(import.meta.url)("ws") === def, serverOnDefault: d["WebSocketServer"] === WebSocketServer, deflate: typeof d["PerMessageDeflate"] }),',
+      "  listen: () => swallow(() => new WebSocketServer({ noServer: true })),",
+      "};",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "host.ts"),
+    [
+      `import { js } from ${JSON.stringify(pathToFileURL(join(src, "js", "index.ts")).href)};`,
+      `import { effect } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
+      'type App = typeof import("./app.ts");',
+      "await js<App, { probe: string }>({",
+      '  engine: "node",',
+      "  runtime: effect(),",
+      '  start: async () => (await import("./app.ts")) as App,',
+      "  act: (app, a) => app.probes[a.probe]!(),",
+      "  observe: () => null,",
+      "}).serve();",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "effect-host.ts"),
+    [
+      'import { Effect } from "effect";',
+      `import { effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
+      'import { probes } from "./escapes.ts";',
+      "await effectHost({",
+      "  layer: (tear) => tear.runtime,",
+      "  act: (a: { probe: string }) => Effect.promise(async () => probes[a.probe]!()),",
+      "  observe: () => Effect.succeed(null),",
+      "}).serve();",
+      "",
+    ].join("\n"),
+  );
+  // `effect` resolves from the repository's copy.
+  mkdirSync(join(dir, "node_modules"), { recursive: true });
+  symlinkSync(join(import.meta.dir, "..", "..", "node_modules", "effect"), join(dir, "node_modules", "effect"));
+  return Object.assign(nodeHost(join(dir, "host.ts"), [], dir), {
+    /** The same app on `effectHost()`, no platform: escapes go to the watch alone. */
+    effectHost: () => nodeHost(join(dir, "effect-host.ts"), [], dir, [...NODE_IMPORTS.slice(0, 5), "--import", pathToFileURL(join(src, "system", "preload-builtins.ts")).href]),
+  });
+}
+
+describe("escapes on Node name the app's call site", () => {
+  /** The escape each probe makes, in two trials of one warm host process. */
+  async function twice(h: ReturnType<typeof nodeHost>, probes: string[]) {
+    const messages: Record<string, string[]> = {};
+    for (let i = 0; i < 2; i++) {
+      for (const probe of probes) {
+        okay(await h.open());
+        const r = await h.act({ probe });
+        expect(r.ok, probe).toBe(false);
+        if (!r.ok) (messages[probe] ??= []).push(`${r.error.kind}: ${r.error.message}`);
+        await h.close();
+      }
+    }
+    expect(await h.exit()).toBe(0);
+    for (const [probe, [first, second]] of Object.entries(messages)) {
+      expect(second, probe).toBe(first!);
+      expect(first, probe).not.toContain("tear-isolate");
+      expect(first, probe).toMatch(/called directly at .*\/(app|escapes)\.ts:\d+:\d+/);
+      expect(first, probe).not.toContain("node:internal");
+    }
+    return messages;
+  }
+
+  test("the same in every trial of a warm js() host: no ?tear-isolate= in the site", async () => {
+    const m = await twice(watchedHost(), ["listen", "clock"]);
+    expect(m["listen"]![0]).toStartWith("unhooked-traffic: ");
+    expect(m["clock"]![0]).toStartWith("unhooked-time: ");
+  });
+
+  test("promisify(dns.lookup) names the app's line, not node:internal/util", async () => {
+    const m = await twice(watchedHost().effectHost(), ["dns", "net"]);
+    expect(m["dns"]![0]).toContain("node:dns lookup");
+  });
+});
+
+describe("ws on Node", () => {
+  test("not installed: tear's shim, wrapped, so pure effect() catches new WebSocketServer() as unhooked-traffic", async () => {
+    const h = watchedHost();
+    okay(await h.open());
+    expect(okay(await h.act({ probe: "shape" })).result).toEqual({ cjs: true, serverOnDefault: true, deflate: "undefined" });
+    const r = await h.act({ probe: "listen" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.kind).toBe("unhooked-traffic");
+      expect(r.error.message).toContain("ws WebSocketServer");
+    }
+    await h.close();
+    expect(await h.exit()).toBe(0);
+  });
+
+  test("installed: every export of the package (PerMessageDeflate, extension, subprotocol too), under a js() host and without one", () => {
+    const dir = outside();
+    plantWs(dir);
+    const expected = { names: WS_NAMES, cjs: true, serverOnDefault: true, planted: "PerMessageDeflate", extension: "extension", subprotocol: "subprotocol" };
+    for (const imports of [NODE_IMPORTS, LOADER_ONLY]) {
+      const r = nodeEval(dir, imports, WS_SHAPE);
+      expect(r.err).toBe("");
+      expect(JSON.parse(r.out)).toEqual(expected);
+    }
+  });
+});
+
+describe("ws on Node under effectHost()", () => {
+  /**
+   * An `effectHost({ engine: "node" })` (no `js()` in the process) whose app imports an installed
+   * `ws` named, as the default and through `require`, in a directory of its own outside the
+   * repository, so no other copy of `ws` can stand in for the planted one.
+   */
+  function wsEffectHost(mixed: boolean) {
+    const dir = outside();
+    plantWs(dir);
+    const src = join(import.meta.dir, "..", "..", "src");
+    writeFileSync(
+      join(dir, "app.ts"),
+      [
+        'import def, { WebSocket } from "ws";',
+        'import { createRequire } from "node:module";',
+        "const req = createRequire(import.meta.url)(\"ws\") as new (url: string) => object;",
+        "type Ctor = new (url: string) => object;",
+        "export const probes: Record<string, () => unknown> = {",
+        '  named: () => new (WebSocket as unknown as Ctor)("ws://example.com/live"),',
+        '  default: () => new (def as unknown as Ctor)("ws://example.com/live"),',
+        '  require: () => new req("ws://example.com/live"),',
+        "};",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "host.ts"),
+      [
+        'import { Effect } from "effect";',
+        `import { effect, effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
+        "await effectHost({",
+        '  engine: "node",',
+        mixed ? "  runtime: effect({ patchBuiltins: true })," : "",
+        "  layer: (tear) => tear.runtime,",
+        '  act: (a: { probe: string }) => Effect.promise(async () => (await import("./app.ts")).probes[a.probe]!()).pipe(Effect.as("opened")),',
+        "  observe: () => Effect.succeed(null),",
+        "}).serve();",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(dir, "node_modules"), { recursive: true });
+    symlinkSync(join(import.meta.dir, "..", "..", "node_modules", "effect"), join(dir, "node_modules", "effect"));
+    const imports = [...NODE_IMPORTS.slice(0, 5), "--import", pathToFileURL(join(src, "system", "preload-builtins.ts")).href];
+    return nodeHost(join(dir, "host.ts"), [], dir, imports);
+  }
+
+  for (const mixed of [false, true]) {
+    test(`an installed ws, imported named, default or required, is watched (${mixed ? "mixed" : "pure"})`, async () => {
+      const h = wsEffectHost(mixed);
+      for (const probe of ["named", "default", "require"]) {
+        okay(await h.open());
+        const r = await h.act({ probe });
+        expect(r.ok, `${probe}: ${JSON.stringify(json(r))}`).toBe(false);
+        if (!r.ok) {
+          expect(r.error.kind, probe).toBe("unhooked-traffic");
+          expect(r.error.message, probe).toContain("ws WebSocket");
+        }
+        await h.close();
+      }
+      expect(await h.exit()).toBe(0);
+    }, 30_000);
+  }
+});
+
+describe("TypeScript of each kind inside a real node_modules", () => {
+  test(".cts and a CommonJS package's .ts run as CommonJS, .mts and a module package's .ts as ES modules, .d.ts not at all", () => {
+    const dir = outside();
+    const pkg = (name: string, json: object, files: Record<string, string>) => {
+      const at = join(dir, "node_modules", name);
+      mkdirSync(at, { recursive: true });
+      writeFileSync(join(at, "package.json"), JSON.stringify({ name, ...json }));
+      for (const [f, text] of Object.entries(files)) writeFileSync(join(at, f), text);
+    };
+    pkg("cjs-ts", { main: "index.ts" }, {
+      "index.ts": 'const n: number = 1;\nmodule.exports = { n, cjs: typeof module !== "undefined" };\n',
+      "extra.cts": 'const n: number = 3;\nmodule.exports = { n, cjs: typeof module !== "undefined" };\n',
+    });
+    pkg("esm-ts", { type: "module", exports: { ".": "./index.ts", "./extra.mts": "./extra.mts", "./types.d.ts": "./types.d.ts" } }, {
+      "index.ts": 'export const n: number = 2;\nexport const esm: boolean = typeof module === "undefined";\n',
+      "extra.mts": "export const n: number = 4;\n",
+      "types.d.ts": "export declare const n: number;\n",
+    });
+    const r = nodeEval(
+      dir,
+      LOADER_ONLY,
+      `
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const out = {
+  required: require("cjs-ts"),
+  requiredCts: require("cjs-ts/extra.cts"),
+  imported: (await import("cjs-ts")).default,
+  esm: { ...(await import("esm-ts")) },
+  mts: (await import("esm-ts/extra.mts")).n,
+};
+try {
+  await import("esm-ts/types.d.ts");
+  out.dts = "loaded";
+} catch (err) {
+  out.dts = err.code;
+}
+console.log(JSON.stringify(out));
+`,
+    );
+    expect(r.err).toBe("");
+    expect(JSON.parse(r.out)).toEqual({
+      required: { n: 1, cjs: true },
+      requiredCts: { n: 3, cjs: true },
+      imported: { n: 1, cjs: true },
+      esm: { n: 2, esm: true },
+      mts: 4,
+      dts: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING",
+    });
+  });
+});

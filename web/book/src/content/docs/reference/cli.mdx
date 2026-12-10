@@ -1,0 +1,525 @@
+---
+title: CLI reference
+description: Every tear command and flag that exists today, with its defaults, JSON output and exit codes.
+sidebar:
+  order: 1
+---
+
+This page lists every `tear` command and the flags it accepts, written from the `--help` output of the binary in `crates/tear-cli`. Every command has its own help: `tear test --help`, `tear export --help`, `tear view --help` and the rest print just that command's usage and options.
+
+```text
+tear <COMMAND> [OPTIONS]
+```
+
+| Command | What it does |
+|---|---|
+| [`tear test`](#tear-test) | Run tests: `*.tear.ts` files, `*.system.ts` systems, `*.tear.tsx` components, Rust crates and host commands |
+| [`tear export`](#tear-export) | Compile a `tpbt1_` replay token, or a pin, into a standalone Vitest, Jest or Bun regression test |
+| [`tear pin`](#tear-pin) | Record replay tokens in `tear.pins.json` |
+| [`tear view`](#tear-view) | Play a recording written by `tear test --record`, or explore a test's state tree live |
+| [`tear det`](#tear-det) | Print the Ring 0–2 determinism environment, or run a command inside it |
+| [`tear pbt`](#tear-pbt-verify) | Run the cross-language property-testing conformance suite |
+| [`tear doctor`](#tear-doctor) | Check the host and the toolchains tear uses |
+| [`tear init`](#tear-init) | Scaffold a test, a property-testing project or a host |
+
+`tear help`, `tear -h` and `tear --help` print the top-level help:
+
+```text
+$ tear --help
+tear — run tests against real apps, deterministic systems, and property-based conformance
+
+USAGE:
+  tear <COMMAND> [OPTIONS]
+
+COMMANDS:
+  test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
+            and host commands (guided, --replay, --shrink, --record)
+  export    Compile a tpbt1_ replay token (or tear.pins.json) into standalone Vitest, Jest, or Bun tests
+  pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
+  view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video
+  det       Print Ring 0-2 determinism environment (env) or exec a command inside it (exec)
+  pbt       Cross-language property-based testing conformance (verify)
+  doctor    Check the host OS and architecture and the toolchains tear uses (cargo, bun, node, swift, ffmpeg)
+  init      Scaffold a test, a tear-pbt setup, or a host process (--kind test|pbt|host)
+
+GLOBAL OPTIONS:
+  --json        Emit structured JSON to stdout for scripts (default: human-readable output)
+  --out <FILE>  Write the full JSON report to FILE
+  -h, --help    Print human-readable help
+  -V, --version Print tear's version
+
+EXIT CODES:
+  0  pass
+  1  fail / counterexample / mismatch
+  2  bounded / inconclusive
+  3  usage or infrastructure error
+
+EXAMPLES:
+  tear test
+  tear test examples/counter --plant-bug
+  tear test examples/stream-race --seeds 1..5
+  tear test examples/two-host-race/chat.system.ts --record ./rec
+  tear view ./rec --video rec.mp4
+  tear pbt verify
+  tear doctor
+  tear init my-test --kind test
+  tear init my-host --kind host --lang typescript
+```
+
+## Global options
+
+`--json` and `--out` work with every command that prints a report. They're taken out of the argument list anywhere before a `--` separator, so `tear --json doctor` and `tear doctor --json` are the same. `tear --version` (or `tear -V`) prints the version.
+
+| Flag | Meaning |
+|---|---|
+| `--json` | Print one JSON document on stdout instead of the human-readable report. |
+| `--out <FILE>`, `--out=<FILE>` | Also write the full JSON report, pretty-printed, to `FILE`. Parent directories are created. |
+| `-h`, `--help` | Print help for the command and exit 0. |
+
+## Output and exit codes
+
+**Human output** is the default. `tear test` prints one `PASS`, `FAIL`, `BOUNDED` or `ERROR` block per test. `tear export`, `tear pin`, `tear doctor` and `tear init` print a one-line result, followed by detail lines. Badges are coloured only when stdout is a terminal and `NO_COLOR` isn't set.
+
+**JSON output** (`--json`) is one line. Reports have a `verdict` field (`"pass"`, `"fail"`, `"unknown"` or `"error"`) and usually an `operation` field naming the command.
+
+**Errors** (a bad argument, a missing file, a build that failed, a host that couldn't start) go to stderr as one plain line, `error: <message>`, even with `--json`. Nothing is written to stdout.
+
+| Exit code | Verdict | Meaning |
+|---|---|---|
+| `0` | `pass` | Every test passed. Help also exits 0. |
+| `1` | `fail` | A test failed, a replay reproduced a failure, or an assertion did not hold. |
+| `2` | `unknown` | Inconclusive: a `--shrink` was given a token that passes, or `tear doctor` ran on an untested OS. |
+| `3` | `error` | A usage, build or infrastructure error. |
+
+A command rejects any flag it doesn't take, with exit code 3:
+
+```text
+$ tear test examples/counter --bogus
+error: unknown option "--bogus" for 'tear test'; run 'tear test --help'
+```
+
+## tear test
+
+```text
+tear test [TARGET...] [TEST...] [OPTIONS]
+tear test <TARGET> --test <TEST> --replay <TOKEN> [OPTIONS]
+tear test <TARGET> --test <TEST> --shrink <TOKEN> [OPTIONS]
+```
+
+One kind of test: it opens the real apps, lists the choices available now, sends the chosen action, receives each reply, and checks at quiet. The same command runs five kinds of target:
+
+| Target | What it is | Served by |
+|---|---|---|
+| `*.tear.ts` | A test: one `test({...})` object or several named ones, with local or process hosts | A Bun process running `@anomaly/tear/mbt`'s host role, or one process per process host plus a driver |
+| `*.system.ts` | A deterministic system: several process hosts, links and fake services, one `test({...})` | One process per host, plus a driver process for the test |
+| `*.tear.tsx`, `*.tear.jsx` | A single-file component test: one `browser()` host | A headless browser host, plus a driver |
+| A Rust crate (its `Cargo.toml` or directory) | A host binary that depends on `tear-host` and serves `Test`s | The crate's own binary, built by tear |
+| `--host '<cmd>'` | Any host command that speaks the [host protocol](/tear-docs/reference/host-protocol/) | That command |
+
+A `*.tear.ts` file may export several tests by name; its default export is the file's test when there is one, and `tear test file.tear.ts --test <ID>` picks one. A positional that exists on disk, or ends in `.ts`, `.tsx`, `.jsx` or `Cargo.toml`, is a target. Anything else filters test ids: `tear test shop.tear.ts adds` runs only the test whose id is `adds`. With no positional at all, tear finds the tests under the current directory and under the repository's `examples/` (four levels deep each), plus the current directory's own crate and every Rust crate under `examples/` that depends on `tear-host`.
+
+### Flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--runs <N>` | `50` | Trials in a batch, and per seed with `--seeds`. |
+| `--time <DURATION>` | — | Stop starting new trials once this much time has passed: `30s`, `5m`, `1h` or plain seconds. One budget covers the whole command, however many tests it runs. A trial in progress finishes and shrinking still completes. The summary says how many runs executed, with `(time budget reached)` when the budget cut the run short. Cannot be combined with `--replay`, `--shrink` or `--twice`. |
+| `--progress` | on when stderr is a terminal and output isn't `--json` | Print a progress line to stderr at most once a second, such as `tear: 120/1000 runs, 0 failures, 41s`. |
+| `--seed <N>` | `1` | A 64-bit seed. With `--runs 1`, the trial runs on exactly this seed. |
+| `--seeds <A..B>` | — | Every seed in the inclusive range, each with `--runs` trials (default `50`). Cannot be combined with `--seed`. |
+| `--max-steps <N>` | the test's `maxSteps`, else `32` | Maximum steps per trial. |
+| `--weight <KEY=N>` | — | Multiply the weight of choices whose action tag or generated-choice name is `KEY` by `N`. `N=0` offers it only when nothing else is. Repeatable. |
+| `--schedule <S>` | none (the host's default order) | `random`, `pct` or `pct:<depth>`. A single-host test applies it to both its streams, `runtime:app` (the app's tasks) and `db:app` (its database statements). For a system, a strategy for every stream or `stream=strategy` pairs, such as `switch=pct,runtime=default,platform=none,db:server=pct`; `default` records the default order, `none` sends no schedule. |
+| `--concurrency [LEN]` | `3` when the flag is bare | Concurrent actions per step; `0` or `1` means none. Overrides the test's `concurrency`. |
+| `--masks <MODE>` | `skip` | What a `knownBug(name)` does: `skip` ends the trial cleanly and counts it (the verdict says `PASS (masked)`), `stop` does the same and stops the batch, `run` fails with `known-bug:{name}`. |
+| `--keep-going` | off | Continue after a failure to collect every distinct failure identity. |
+| `--quiet-runs <N>` | — | With `--keep-going`: stop after `N` runs in a row that found no new identity. |
+| `--no-shrink` | off | Don't shrink failing runs. |
+| `--max-trials <N>` | shrinker default | Maximum shrink trials. |
+| `--max-stalls <N>` | shrinker default | Maximum consecutive shrink trials with no improvement. |
+| `--plant-bug` | off | Select the test's planted-bug variant: every host's `open` gets the test's declared `bug` in `ctx.bug`, and the test's `reply` and `check` see it in `w.bug`. |
+| `--bug-name <NAME>` | — | Plant the named bug instead. Implies `--plant-bug`. |
+| `--fixed` | — | Run the fixed variant (the default when no bug flag is given). Cannot be combined with `--plant-bug`. |
+| `--replay <TOKEN>` | — | Replay a `tpbt1_` token. Takes one target and one test, and refuses the run-shaping flags (`--runs`, `--seed`, `--seeds`, `--max-steps`, `--weight`, `--schedule`, `--keep-going`, `--quiet-runs`). |
+| `--shrink <TOKEN>` | — | Shrink an unshrunk token. Takes one target and one test. A token that passes exits 2. |
+| `--test <ID>` | — | Run the test with this id (repeatable). For a file that exports several tests, or an id that could also be a path. |
+| `--twice` | off | Replay twice and compare every exchange, or run a system twice. |
+| `--host-stderr` | off | Print the hosts' output as they write it, each line behind `[host <name>]`. |
+| `--no-build` | off | Components and Rust crates: reuse the last build. Bypass the component cache with `TEAR_NO_BUILD_CACHE=1`. |
+| `--record <DIR>` | — | Record the trial the run ends on into `DIR`: `manifest.json` and a self-contained player. A local-host test records its frames under `DIR/host`, a process-host test under `DIR/<host>`. One target and one test. |
+| `--jobs <N>` | the number of CPUs | Tests run at once, counted in processes. A test is one host process plus anything it declares it owns: a MySQL host counts as two (its host and the `mysqld` it starts), so the default runs at most half as many MySQL tests as there are CPUs. `N` is the total process budget, not a test count: `--jobs 4` runs two MySQL tests or four others. A single test larger than `N` still runs on its own. One system alone runs its trials on up to `N` workers. |
+| `--listen <PATH>` | — | Don't start the host: wait for one started elsewhere to dial this Unix socket (`TEAR_SOCKET=<PATH>`). One test. |
+| `--conditions <C>` | — | Bun `--conditions` for every Bun process of a `*.tear.ts`, `*.system.ts` or `*.tear.tsx` file. Comma-separated or repeated. |
+| `--json` | off | Emit the JSON report. |
+| `--out <FILE>` | — | Save the JSON report to `FILE`. |
+| `-h`, `--help` | — | Print this help. |
+
+### Environment
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TEAR_CALL_TIMEOUT_MS` | `10000` | How long tear waits for each host reply, in milliseconds, capped at 24 hours. A MySQL host's liveness bound defaults to half of it. |
+| `TEAR_OPEN_TIMEOUT_MS` | `120000` | How long a freshly started host process gets for its first `open`, its own startup included (an owned `mysqld`'s data-directory copy, start and migrations). Its later opens get 30 seconds while the process stays up, whatever this says; a process tear has to start again gets this time again. |
+
+### What a run finds
+
+A trial opens the test, settles the app, runs `check`, then for each step:
+
+1. asks `choices` for what may happen now (an empty list ends the trial and passes);
+2. draws one action on the seeded choice tape, weighted by the choices' weights and `--weight`;
+3. performs it with `act`: sends go to their hosts, service actions answer an open call, and `env` actions move the switch or the clock; with `--concurrency`, up to that many actions are acted in one tick;
+4. turns and settles the apps, runs `reply` for each host reply that arrived, then runs `check`.
+
+The first failure stops the trial. A `knownBug` is masked per `--masks`; a run that masked one passes as `PASS (masked)`. Distinct failures keep distinct identities (see [Failure identities](/tear-docs/reference/failure-identities/)); shrinking reduces each to the shortest steps that still fail, and every failure carries a `tpbt1_` replay token.
+
+```sh
+tear test examples/counter --plant-bug --runs 100
+tear test examples/rare-path-ts/rare-path.tear.ts --seed 3 --runs 300 --plant-bug
+tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 20
+tear test examples/db-gates-ts/bank.tear.ts --plant-bug --schedule pct --runs 100
+tear test examples/mysql-host-ts/bank.tear.ts --plant-bug --schedule random --runs 100
+tear test examples/query-cache-ts/gc.tear.ts --runs 200
+```
+
+### Replay and shrink
+
+A failure prints the command that reproduces it:
+
+```text
+FAIL test counter (examples/counter/Cargo.toml) — 0/1 passed, 1 failed (10 steps)
+  failed: assert:reply (assert)
+    act assertion reply failed at step 3: 2 != 0
+    expected: 0
+    observed: 2
+    at value: expected 0, observed 2
+    shrunk from 10 to 3 steps in 19 trials
+  steps:
+    1. Increment
+       reply: 1
+       state: {"count":1}
+    2. Increment
+       reply: 2
+       state: {"count":2}
+    3. Reset
+       state: {"count":0}
+       failure: assert:reply (reply): 2 != 0
+  replay: tear test examples/counter/Cargo.toml --test counter --plant-bug --replay tpbt1_...
+```
+
+Replay the token as printed. Add `--fixed` to run the fixed variant through the same steps, which must pass:
+
+```sh
+tear test examples/counter --test counter --replay tpbt1_VFBCVAEBsxiADk5zZUMDAAACAAAAAAAAAwAAAAAAAQMAAAAArQxPXg --plant-bug
+tear test examples/counter --test counter --replay tpbt1_VFBCVAEBsxiADk5zZUMDAAACAAAAAAAAAwAAAAAAAQMAAAAArQxPXg --fixed
+```
+
+Replay prints `reproduced the failure` and exits 1 when the failure is still there, and `passed` and exits 0 when it isn't. A token the test's choices no longer fit (the test changed since it was recorded) prints `stale token` instead, reports `"staleToken": true` and `"reproducedFailure": false` in JSON, and exits 1: run `tear test` again for a fresh token. `--twice` replays twice and compares every host exchange; a difference fails the replay with `diverged across replays`, names the first step and field that differed, and still prints a failure either run reproduced.
+
+`--shrink <TOKEN>` shrinks an unshrunk token and prints the shorter one. A token that passes prints `the token passes; nothing to shrink` and exits 2.
+
+### Systems and components
+
+A system or component target takes the same flags. Its concurrency comes from its nodes' own tasks and messages, and from `--concurrency` when it declares `concurrency`. A failure names the route and host at each step:
+
+```text
+FAIL test two-host-chat (examples/two-host-race/chat.system.ts) — 1/2 passed, 1 failed (1 steps)
+  failed: assert:busy-agrees (assert)
+    check assertion busy-agrees failed at step 1: expected true, observed false
+    expected: true
+    observed: false
+    at value: expected true, observed false
+  steps:
+    1. client/type {"kind":"type","text":"hi"}
+       reply: {"submitted":true}
+       state: {"streaming":[],"cancelled":false,"serverBusy":true}
+  replay: tear test examples/two-host-race/chat.system.ts --test two-host-chat --plant-bug --replay tpbt1_...
+```
+
+A system's replay records the switch's and every host's scheduling decisions, so `--replay` reproduces the same interleaving. Its streams are `switch`, `platform:<node>`, `runtime:<node>` and `db:<node>`; a node's `db` stream orders the statements its database client sends, which a process host carries but its shipped adapters don't gate yet. `--record` writes the player described in [`tear view`](#tear-view).
+
+### Rust crates and host commands
+
+```sh
+tear test examples/ledger/Cargo.toml --plant-bug --runs 100
+tear test examples/llm-chat --bug-name cut --runs 30
+tear test --host 'bun run my-host.ts' --test adds --replay tpbt1_...
+tear test shop.tear.ts --test adds --listen /tmp/my-host.sock --replay tpbt1_...
+```
+
+A crate target must depend on `tear-host`; tear builds its binary and runs it as the host, reusing the build unless `--no-build` is given. `--host` takes any command, split like a shell would, and `--listen` is for a host that dials in on `TEAR_SOCKET`. In both cases the host's `describe` lists the tests it serves.
+
+### The JSON report
+
+One test produces the batch report directly:
+
+```json
+{
+  "operation": "test",
+  "testId": "rare-path-ts",
+  "target": "examples/rare-path-ts/rare-path.tear.ts",
+  "runs": 300,
+  "passed": 299,
+  "failedRuns": 1,
+  "totalSteps": 4231,
+  "masked": false,
+  "maskedBugs": {},
+  "maskedIssues": {},
+  "failure": { "origin": { "property": "rare-path-ts", "operator": "assert:reply@/committed", "verdict": "assert" }, "replayToken": "tpbt1_...", "steps": [] },
+  "failures": [],
+  "secondaryFailures": [],
+  "occurrences": [],
+  "lastReplayToken": "tpbt1_...",
+  "seeds": [{ "seed": 1, "runs": 300, "passed": 299, "failedRuns": 1, "totalSteps": 4231 }],
+  "bug": "abort_drops_commit",
+  "status": "fail",
+  "verdict": "fail"
+}
+```
+
+With several tests, the top level is `{ "status", "masked", "tests": [{ "test", "status", "report" }], "elapsedMs" }`. Replay reports use `"operation": "replay"` and add `identical`, `reproducedFailure` and `steps`; shrink reports use `"operation": "shrink"` and add `unshrunkSteps`, `shrunkSteps` and `shrinkTrials`.
+
+## tear export
+
+Compile a recorded failure into a standalone test for Vitest, Jest or Bun. It generates TypeScript tests only; Rust and Swift tests keep their failure with `tear test --replay`.
+
+```text
+tear export <FILE> [TEST] --replay <TOKEN> [OPTIONS]
+tear export --from-record <DIR> [OPTIONS]
+tear export --pins [<PATH>] [--out-dir <DIR>] [--runner vitest|jest|bun] [--check] [--prune]
+tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--replay <TOKEN>` | The `tpbt1_` token to compile. |
+| `--from-record <DIR>` | Read the file, token, test, bug and conditions from `<DIR>/manifest.json`. |
+| `--runner <vitest\|jest\|bun>` | Target framework (default `vitest`). |
+| `--out <FILE>` | Write the generated test to `FILE` (default stdout; not with `--pins`). |
+| `--pins [<PATH>]` | Batch-export every entry of `tear.pins.json` (or `PATH`). |
+| `--out-dir <DIR>` | Output directory for `--pins` (overrides the manifest's `outDir`). |
+| `--check` | With `--pins`: exit 1 with a diff if a generated file is missing or stale. |
+| `--prune` | With `--pins`: delete stale tear-exported files in `--out-dir` that aren't in the manifest. |
+| `--name <TITLE>` | Custom test title (default `"<testId>: <origin> (<token-prefix>)"`). |
+| `--plant-bug` | Replay with the planted-bug variant. |
+| `--bug-name <NAME>` | Replay a specific named bug (implies `--plant-bug`). |
+| `--include-bug` | Emit `{ bug }` in `openTest`/`openSystem`/`openComponent` (omitted by default). |
+| `--concurrency [LEN]` | The concurrent-step setting the token was found with. |
+| `--conditions <C>` | Bun export conditions, as for `tear test`. |
+| `--no-build` | Reuse the latest cached component build (`*.tear.tsx`). |
+| `--prepare-component` | Build and resolve the component cache; print `{ outDir, hostEntryPath, hash }`. |
+| `--json` | Emit JSON metadata (`runner`, `testId`, `origin`, `seed`, `steps`, `reproducedFailure`, `code`, `outPath`). |
+
+`--check` exits 1 when a generated file is missing or stale; every other export error exits 3. The generated test imports the original target module, finds the test by id, opens it with `openTest` (a local-host test), `openSystem` (a process-host test) or `openComponent` (a component), and replays the recorded actions. Assertions inside `act`, `reply` and `check` run again, so the regression fails on the bug and passes when fixed.
+
+```sh
+tear export examples/query-cache-ts/gc.tear.ts --plant-bug --replay tpbt1_... --out gc.dst.test.ts
+tear export examples/two-host-race/chat.system.ts --plant-bug --replay tpbt1_... --runner jest
+tear export --from-record ./rec --out regression.dst.test.ts
+```
+
+## tear pin
+
+Record tokens in `tear.pins.json`, then export them as one regression suite. Pins export as TypeScript tests only; a Rust or Swift test keeps its failure with `tear test --replay`.
+
+```text
+tear pin <FILE> <TOKEN> [OPTIONS]
+tear pin <FILE> [TEST] --replay <TOKEN> [OPTIONS]
+tear pin --from <RECORD_DIR> [OPTIONS]
+tear pin list [--pins <PATH>]
+tear pin remove <ID> [--pins <PATH>]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--id <ID>` | Stable pin id (default `<testId>-<origin>-<token6>`). |
+| `--kind <bug\|property>` | Pin kind (default: detected from the replay outcome). |
+| `--bug <NAME>` | Replay a named planted bug and store `"bug": "<NAME>"`. |
+| `--plant-bug` | Replay the default planted bug and store `"bug": true`. |
+| `--title <TEXT>` | Custom title for the exported test. |
+| `--test <TEST>` | Test id, for a multi-test `*.tear.ts` file. |
+| `--replay <TOKEN>` | The token, as an alternative to the positional. |
+| `--from <RECORD_DIR>`, `--from-record <DIR>` | Read the target, token, bug, verdict, test id and conditions from a recording's `manifest.json`. |
+| `--concurrency [LEN]` | The concurrent-step setting used when the token was found. |
+| `--conditions <C>` | Bun export conditions. |
+| `--no-build` | Reuse the latest cached component build. |
+| `--pins <PATH>` | The pins manifest (default `tear.pins.json`). |
+| `--runner <vitest\|jest\|bun>` | Runner recorded when `tear.pins.json` is created (default `vitest`). |
+| `--out-dir <DIR>` | Output directory recorded when the manifest is created. |
+| `--pin-out <FILE>` | Output test path for this pin, relative to the manifest. |
+| `--list`, `--remove <ID>` | Aliases for the subcommands. |
+| `--json` | Emit structured JSON. |
+
+```sh
+tear pin --from ./rec
+tear pin examples/two-host-race/chat.system.ts tpbt1_... --plant-bug --id chat-abort-race
+tear pin list
+tear export --pins --check
+```
+
+## tear view
+
+```text
+tear view <DIR> [--port <N>] [--no-open]
+tear view <DIR> --info [--json]
+tear view <DIR> --video <OUT.mp4> [--frame-ms <N>] [--jump-pause-ms <N>] [--node <NAME>]
+tear view --explore <FILE> [TEST]
+tear view --explore --host '<CMD>' [TEST]
+```
+
+A recording is a directory `tear test --record` writes:
+
+- `manifest.json`: the test, status, every step's action, reply, optional state and failures, the artifacts, frames, clock jumps and replay token;
+- `index.html`: a self-contained player;
+- one directory per host for the files it recorded.
+
+| Flag | Meaning |
+|---|---|
+| `--port <N>` | Port to serve the player on (default: any free port). |
+| `--no-open` | Don't open a browser; print the URL. |
+| `--info` | Print a summary: test, status, steps, artifacts, frames, clock jumps, token. |
+| `--video <OUT.mp4>` | Render an H.264 MP4 (needs `ffmpeg`). |
+| `--frame-ms <N>` | With `--video`: each frame's time on screen (default 200). |
+| `--jump-pause-ms <N>` | With `--video`: the extra pause after a clock jump (default 600). |
+| `--node <NAME>` | With `--video` or `--info`: only this node's frames. |
+| `--explore` | Serve the live state-tree explorer for a test, system or component. |
+| `--host <CMD>` | With `--explore`: drive any host command instead of a file. |
+| `--depth <N>` | With `--explore`: initial exploration depth (default 20). |
+| `--branches <B>` | With `--explore`: side branches sampled off the spine (default 2). |
+| `--seed <S>` | With `--explore`: seed for the deterministic walks (default 1). |
+| `--cache <DIR>` | With `--explore`: persistent cache directory (default: a temporary directory removed on exit). |
+| `--conditions <C>` | With `--explore`: Bun export conditions. |
+| `--json` | Print JSON (implies `--info` unless `--video` is given). |
+
+In the player, space plays and pauses; `←` `→` step; `[` `]` move a frame; `D` switches a frame between current and a pixel diff against the frame before; `I` hides the sidebar. The pill over the stage picks Frames, Frames + State, or Model, which shows the test's optional state before and after the action with its inline diff. The Model pill is there only when a step kept state.
+
+```sh
+tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --record ./rec
+tear view ./rec
+tear view ./rec --info --json
+tear view ./rec --video rec.mp4
+tear view --explore examples/two-host-race/chat.system.ts --depth 20 --branches 2
+```
+
+## tear det
+
+Print the Ring 0–2 determinism environment, or run a command inside it.
+
+```text
+tear det env  [--engine <node|bun|native|rust|swift>] [--timer-mode <off|external|auto>] [--seed <u64>] [--net <loopback|strict|inherit>] [--json]
+tear det exec [--shm <path>] [--home <dir>] [--data-dir <dir>] [--shared-dir <dir>]
+              [--net <loopback|strict|inherit>] [--engine <node|bun|native|rust|swift>]
+              [--timer-mode <off|external|auto>] [--seed <u64>] [--vpid <u64>] [--no-namespaces] -- <prog> [args...]
+```
+
+`env` prints the environment (`TZ`, `LC_ALL`, `OPENSSL_*`, the engine's flags, `TEAR_SEED`, `TEAR_TIMER_MODE`, `TEAR_NET_STRICT`), the resolved `libtear_det` and `libtear_audit` paths, and the engine arguments to prepend. With `--json`, the same as one object with `tearBin`, `platform`, `detLib`, `auditLib`, `env`, `prependArgs` and `verdict`.
+
+`exec` applies the same settings and replaces itself with the command, keeping open descriptors. `--shm` names the 4 KiB shared-memory file; `--home`, `--data-dir`, `--tmp` and `--shared-dir` isolate the app's directories; `--vpid` sets the root virtual PID (2 to `i32::MAX`, needs `--shm`); `--no-namespaces` skips Linux user, network and UTS namespaces.
+
+```sh
+tear det env --engine bun --json
+tear det exec --engine node --net strict -- node app.js
+```
+
+## tear pbt verify
+
+```text
+tear pbt verify [OPTIONS]
+```
+
+Runs `pbt/spec/verify.ts` across the Python reference, TypeScript, Rust and Swift runners.
+
+| Flag | Meaning |
+|---|---|
+| `--runner <ID>` | Check one runner: `python-reference`, `typescript`, `rust` or `swift`. Without it, a missing runner or a skipped family fails the run. |
+| `--family <FAMILY>` | One fixture family: `prng`, `generators`, `tokens`, `targeting`, `shrinking` or `loop`. |
+| `--spec-dir <DIR>` | Explicit path to `pbt/spec` (defaults to the repository root). |
+| `--json` | Capture the runners' output and emit a structured result. |
+
+```sh
+tear pbt verify
+tear pbt verify --runner typescript --family shrinking
+```
+
+## tear doctor
+
+```text
+tear doctor
+```
+
+Prints the OS and architecture, then one line per toolchain: `cargo`, `rustc`, `bun` (or `TEAR_BUN`), `node` (or `TEAR_NODE`), `swift` and `ffmpeg` (or `TEAR_FFMPEG`). `cargo`, `rustc` and `bun` are core; `node` (Node hosts in systems), `swift` (Swift hosts and `TearPBT`) and `ffmpeg` (`tear view --video`) are optional. A missing toolchain is reported as `not found` and never fails the check. On an OS tear doesn't know, the header says `(untested)` and the command exits 2.
+
+```text
+PASS tear doctor
+  Host: linux/x86_64
+  cargo: cargo 1.98.1 (…)
+  rustc: rustc 1.98.1 (…)
+  bun: 1.4.2
+  node: v26.7.0
+  swift: Swift version 6.2.3 (…)
+  ffmpeg: ffmpeg version …
+```
+
+With `--json`: `operation: "doctor"`, `os`, `arch`, `supported`, and `toolchains` with one entry per tool (`found`, `version`, `command`, `optional`, `role`).
+
+## tear init
+
+```text
+tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift] [--tear-path <DIR>]
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `<DIR>` | required | A new or empty directory. Its name must start with an ASCII letter or digit and contain only `A-Z a-z 0-9 _ -`. |
+| `--kind <test\|pbt\|host>` | `test`, or `pbt` when `--lang` is given | What to scaffold. `test` writes a `*.tear.ts` file and its `package.json`; `pbt` a property-testing project; `host` a host process serving a `Test`. |
+| `--lang <typescript\|rust\|swift>` | `typescript` | Language for `pbt` and `host`. `ts` and `rs` are accepted. A test is always TypeScript. |
+| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Host scaffolds fail when it can't be found. |
+
+| Kind and language | Printed next command |
+|---|---|
+| `test` | `tear test <dir>/<name>.tear.ts` |
+| `pbt`, TypeScript | `bun test --cwd <dir>` |
+| `pbt`, Rust | `cargo test --manifest-path <dir>/Cargo.toml` |
+| `pbt`, Swift | `swift test --package-path <dir>` |
+| `host`, TypeScript | `cd <dir> && bun install && bun host.ts` |
+| `host`, Rust | `cd <dir> && cargo run` |
+| `host`, Swift | `cd <dir> && swift run` |
+
+```text
+$ tear init my-test
+PASS initialized test (typescript) in /home/me/my-test
+  next: tear test /home/me/my-test/my-test.tear.ts
+```
+
+With `--json`: `operation: "init"`, `name`, `kind`, `language`, `directory`, `nextCommand`.
+
+## A checked walkthrough
+
+These commands run from the root of a tear checkout. They cover the exit codes, the Rust host and a recording. The repository's docs check (`web/book/scripts/check-docs.sh`) runs this block as written, with `$scratch` set to a temporary directory, and fails if a command exits with a different code than its `# exit N` comment or a `test` line fails.
+
+{/* check: walkthrough */}
+```sh
+tear --help >/dev/null # exit 0
+tear test --help >/dev/null # exit 0
+tear export --help >/dev/null # exit 0
+tear pin --help >/dev/null # exit 0
+tear view --help >/dev/null # exit 0
+tear doctor >/dev/null # exit 0
+tear init "$scratch/demo" >/dev/null # exit 0
+test -f "$scratch/demo/demo.tear.ts"
+tear test examples/counter --plant-bug --runs 10 --json --out "$scratch/counter.json" >/dev/null # exit 1
+test "$(jq -r '.status' "$scratch/counter.json")" = "fail"
+TOKEN=$(jq -r '.failure.replayToken' "$scratch/counter.json")
+tear test examples/counter --replay "$TOKEN" --plant-bug >/dev/null # exit 1
+tear test examples/counter --replay "$TOKEN" --fixed >/dev/null # exit 0
+tear test examples/counter --record "$scratch/rec" --plant-bug --seed 1 --runs 1 >/dev/null # exit 1
+tear view "$scratch/rec" --info --json > "$scratch/rec.json" # exit 0
+test "$(jq -r '.replayToken != null and .steps > 0' "$scratch/rec.json")" = "true"
+tear bogus-command 2>/dev/null # exit 3
+```
+
+## Next
+
+- [Host protocol](/tear-docs/reference/host-protocol/): every frame `tear test` exchanges with a host or driver.
+- [Failure identities](/tear-docs/reference/failure-identities/): what the `failed:` line means.
+- [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/): how to use `tear test`, `--replay` and `--shrink` well.
+- [Deterministic systems](/tear-docs/mbt/systems/): `tear test <FILE.system.ts>`, `--record` and `tear view` in practice.

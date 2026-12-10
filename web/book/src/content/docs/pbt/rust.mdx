@@ -1,0 +1,508 @@
+---
+title: Rust
+description: Write property-based tests in Rust with tear-pbt and run them with cargo test.
+sidebar:
+  order: 3
+---
+
+import { Aside, LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+`tear-pbt` is tear's property-based testing library for Rust. Properties are ordinary `cargo test` tests, written with the `#[tear_pbt::test]` attribute or the `property(…)` builder. This page covers installing it, writing your first property, the generators and `#[derive(Arbitrary)]`, what you can do inside a property, the `cargo test` integration and configuration.
+
+The [TypeScript](/tear-docs/pbt/typescript/) and [Swift](/tear-docs/pbt/swift/) pages have the same sections in the same order.
+
+Scripts that only need values, or a property's results as data, don't need a test runner: see [Generating data and scripts](/tear-docs/pbt/data-generation/) for `sample`, the report (`check()` returns a `PropertyReport`), labels, coverage requirements and per-generator edge cases.
+
+<Aside type="tip" title="When to use this">
+Use `tear-pbt` for Rust code you can call from a test: parsers, codecs, data structures and other functions you can state a rule about, sync or `async`.
+
+**When not to:** to test something stateful with sequences of actions (a Rust service through its HTTP or CLI surface, a queue with racing requests), that is model-based testing: write a [model](/tear-docs/mbt/overview/) with `tear-mbt-core`. Races between async tasks are model-based testing too, through a host that [schedules its own tasks](/tear-docs/mbt/hosts/#hosts-that-schedule-their-own-tasks).
+</Aside>
+
+## Install
+
+The crates live in your tear checkout under `crates/`: `tear-pbt` (the engine) and `tear-pbt-macros` (the attribute and derive, re-exported by `tear-pbt`). The quickest start is to let `tear init` create a crate that depends on them:
+
+```sh
+tear init my-rust-props --lang rust
+cd my-rust-props
+cargo test
+```
+
+It writes a crate with an empty library, a test file and this manifest:
+
+```toml title="Cargo.toml"
+[package]
+name = "my-rust-props"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+tear-pbt = { path = "/path/to/tear/crates/tear-pbt" }
+```
+
+Run outside a checkout, `tear init` writes `tear-pbt = { git = "https://github.com/anomalyco/tear" }` instead. To add it to an existing crate, add either line under `[dev-dependencies]`.
+
+Everything you need is in the prelude: `use tear_pbt::prelude::*;`.
+
+`tear-pbt` runs properties under `cargo test`: it reads the `PBT_*` variables, saves failures to `.tear-failures/` and replays them, and seeds unseeded runs from OS entropy. The engine underneath is `tear-pbt-core`, which does none of that and builds for WebAssembly. To run a property with no environment, files or clock (WebAssembly, an embedded engine), call `.check_in(&mut tear_pbt::NoEnv)`, implement `tear_pbt::RunEnv` for your own storage and clock, or depend on `tear-pbt-core` alone.
+
+<Aside type="caution">
+In the Rust 2024 edition, `gen` is a reserved keyword, so the `gen::…` module paths on this page need to be written `r#gen::…`. `tear init` uses edition 2021, where `gen` works as written.
+</Aside>
+
+## Your first property
+
+This is the test `tear init` generates:
+
+```rust title="tests/props.rs"
+use tear_pbt::prelude::*;
+
+#[tear_pbt::test]
+fn reverse_roundtrip() {
+    property(gen::vec(gen::i32_range(-100..=100), 0..=16), |_cx, xs| {
+        let mut copy = xs.clone();
+        copy.reverse();
+        copy.reverse();
+        assert_eq!(copy, xs);
+    })
+    .check();
+}
+```
+
+- `property(generator, |cx, value| …)` takes a generator (or a tuple of up to eight generators) and a closure. The closure gets a context `cx`, then the generated value.
+- `.check()` runs pinned examples, saved failures, 100 random cases and, if one fails, the shrinker. It panics with the failure report, so `cargo test` shows it as a failed test.
+- `#[tear_pbt::test]` marks the function as a test and applies any options you give it (see [Configuration](#configuration)).
+
+When the inputs have `Arbitrary` types, you can skip the builder and take them as parameters:
+
+```rust
+#[tear_pbt::test(runs = 200)]
+fn sort_is_idempotent(xs: Vec<i32>) {
+    let mut once = xs.clone();
+    once.sort();
+    let mut twice = once.clone();
+    twice.sort();
+    assert_eq!(once, twice);
+}
+```
+
+The attribute generates each parameter (one to eight of them) from its type. Add `cx: &mut PropCx` as the first parameter to use the [context](#inside-a-property).
+
+## Finding a bug
+
+Here is a run-length encoder with a planted bug: `decode` reads each count as one digit.
+
+```rust title="tests/rle.rs"
+use tear_pbt::prelude::*;
+
+fn encode(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i;
+        while j < chars.len() && chars[j] == chars[i] {
+            j += 1;
+        }
+        out.push_str(&format!("{}{}", j - i, chars[i]));
+        i = j;
+    }
+    out
+}
+
+fn decode(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    for pair in chars.chunks(2) {
+        let n = pair[0].to_digit(10).unwrap_or(0) as usize;
+        if let Some(c) = pair.get(1) {
+            out.extend(std::iter::repeat(*c).take(n));
+        }
+    }
+    out
+}
+
+#[tear_pbt::test]
+fn rle_round_trip() {
+    // Mostly 'a', with some 'b', so long runs are likely.
+    let text = gen::vec(gen::frequency([(4, gen::constant('a')), (1, gen::constant('b'))]), 0..=40)
+        .map(|chars| chars.into_iter().collect::<String>());
+
+    property(text, |cx, s| {
+        cx.collect(if s.is_empty() { "empty" } else { "non-empty" });
+        prop_assert_eq!(decode(&encode(&s)), s);
+    })
+    .check();
+}
+```
+
+`cargo test --test rle` fails and prints the same report sections as every tear library: the verdict and shrink summary, the minimal counterexample (ten `'a'`s, the shortest input with a two-digit run), the `collect` table, where the failure was saved, and the replay commands:
+
+```text
+  Saved to: /home/you/my-crate/.tear-failures/rle_round_trip.jsonl (will run first on next cargo test)
+  Replay natively:   PBT_REPLAY=tpbt1_… cargo test rle_round_trip
+```
+
+See the [TypeScript page](/tear-docs/pbt/typescript/#finding-a-bug) for this report in full, and [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) for what each line means.
+
+<Aside title="Test ids">
+The test id names the failure file and goes into the replay command. It defaults to the test's name: inside `#[tear_pbt::test]`, the function's path without the crate name (`rle_round_trip` here, `tests::rle_round_trip` in a `mod tests`); inside a plain `#[test]`, the name `cargo test` gave the test. So the printed `cargo test …` command runs exactly this test. Set `.id("…")` only to choose another name. Replaying the token keeps the failure's original seed.
+</Aside>
+
+`prop_assert!`, `prop_assert_eq!` and `prop_assert_ne!` fail the case without printing a panic message for every shrink attempt. The failure's `Reason` includes the assertion's file and line, and the eq/ne macros print both values. All three take an optional format message, as in `prop_assert_eq!(got, want, "case {i}")`. Plain `assert!`, `assert_eq!` and `assert_ne!` also work.
+
+## Generators
+
+A `Gen<T>` describes how to build a `T` from random choices. tear records every choice, which is what lets it [shrink](/tear-docs/pbt/shrinking-and-replay/) any value you build. The constructors are in the `gen` module:
+
+| Generator | Produces | Shrinks toward |
+|---|---|---|
+| `gen::constant(v)` | always `v` | |
+| `gen::bool()`, `gen::bool_with_prob(p)` | `bool` | `false` |
+| `gen::i8_range(a..=b)` … `gen::i64_range`, `gen::i128_range`, `gen::u8_range` … `gen::u64_range`, `gen::u128_range`, `gen::isize_range`, `gen::usize_range` | integers in a range; `.origin(x)` sets the shrink target | 0, or the bound nearest it |
+| `gen::f64()`, `gen::f64_range(a..=b)` | doubles; `.allow_nan(true)`, `.allow_infinity(true)`, `.allow_neg_zero(…)` | simple values like 0 and 1 |
+| `gen::f32()`, `gen::f32_range(a..=b)` | single-precision floats, drawn as binary32 (subnormals included); the same `.allow_nan(true)`, `.allow_infinity(true)`, `.allow_neg_zero(…)` | simple values like 0 and 1 |
+| `gen::string()`, `gen::ascii()`, `gen::ascii_printable()`, `gen::alphanumeric()` | `String`; `.min_len(n)`, `.max_len(n)` (default 64), `.charset(Charset::…)` | shorter, simpler characters |
+| `gen::char()` | `char`, any Unicode scalar value | simpler characters |
+| `gen::char_from(charset)` | `char` from a `Charset` | simpler characters |
+| `gen::char_range(a..=b)` | `char` in the range, skipping the surrogate gap | `a` |
+| `gen::string_of(ch, len)` | `String` of characters from `ch`; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | shorter, simpler characters |
+| `gen::bytes()`, `gen::bytes_len(len)` | `Vec<u8>` | shorter, zero bytes |
+| `gen::option(g)` | `Option<T>`, `None` once per five values | `None` |
+| `gen::vec(g, len)` | `Vec<T>`; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | fewer, simpler elements |
+| `gen::unique_vec(g, len)`, `gen::unique_vec_by(g, len, key)` | `Vec<T>` with no two equal elements, or no two equal `key` values, in draw order; `len` as for `gen::vec` | fewer, simpler elements |
+| `gen::btree_set(g, len)`, `gen::hash_set(g, len)`, `gen::btree_map(k, v, len)`, `gen::hash_map(k, v, len)` | sets and maps with distinct keys; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | fewer entries |
+| `gen::tuple((g1, g2, …))` | tuples of up to eight elements | each element |
+| `gen::one_of([g1, g2, …])` | a value from one branch | the first branch |
+| `gen::constant_from([v1, v2, …])` | one of these values | the first value |
+| `gen::frequency([(w, g), …])` | a weighted choice | the first branch |
+| `gen::recursive(base, extend)`, `gen::recursive_with_depth(base, d, extend)` | trees (default depth 5, or `.max_depth(d)`) | `base` leaves |
+| `gen::lazy(f)` | the generator `f()` builds, made on the first draw; for self-referential and mutually recursive types | as that generator |
+| `gen::wtf16_units(len)` | `Vec<u16>` that may hold lone surrogates | |
+| `gen::label(name, g)`, `g.label(name)` | the same values as `g`, counting `name` like `cx.collect(name)` each time `g` is drawn | as `g` |
+| `gen::edges(g, on)`, `g.edges(on)` | the same values as `g`, with the 1-in-8 edge-case bias switched on or off inside it (on by default) | as `g` |
+
+Ranges are inclusive (`gen::i64_range(0..=3)` returns 0 to 3). Strings count length in Unicode scalar values, the same as the other languages. `gen::char_range` also counts scalar values, so a range spanning U+D800..=U+DFFF never yields a surrogate (which a Rust `char` cannot hold anyway). Every generator also has `.map(f)`, `.filter(pred)` (16 tries; `.filter_with_tries(n, pred)` for more) and `.flat_map(f)`:
+
+```rust
+use tear_pbt::prelude::*;
+
+let email = gen::alphanumeric()
+    .min_len(1)
+    .max_len(12)
+    .map(|name| format!("{name}@example.com"));
+
+// Mostly small sizes, sometimes large ones.
+let size = gen::frequency([(9, gen::u32_range(0..=9)), (1, gen::u32_range(1_000..=9_999))]);
+
+let even = gen::u32_range(0..=100).filter(|n| n % 2 == 0);
+
+// A length first, then a list of exactly that length.
+let sized = gen::usize_range(0..=5).flat_map(|n| gen::vec(gen::bool(), n));
+
+let pair = gen::tuple((email, size));
+```
+
+Builder methods belong to the generator they configure. `.min_len(n)`, `.max_len(n)` and `.charset(…)` work only on `gen::string()` (or `gen::ascii()` and the other charset shorthands) and `gen::bytes()` / `gen::bytes_len()`; `.allow_nan(…)`, `.allow_infinity(…)` and `.allow_neg_zero(…)` work only on `gen::f64()`, `gen::f64_range(…)`, `gen::f32()` and `gen::f32_range(…)`. Calling one on a generator that was mapped or composed with another combinator panics with a message naming the method, rather than silently building a fresh default generator. A `min_len` above the default 64 cap raises the cap; a `max_len` below the current `min_len`, or a `min_len` above a `max_len` you set, panics at the call.
+
+A generator that refers to itself, directly or through another generator, is built with `gen::lazy`. The closure runs on the first draw, so it can name the generator it returns:
+
+```rust
+use tear_pbt::prelude::*;
+
+#[derive(Clone, Debug)]
+enum Nest {
+    End,
+    Next(Box<Nest>),
+}
+
+fn nest() -> Gen<Nest> {
+    gen::lazy(|| {
+        gen::one_of([
+            gen::constant(Nest::End),
+            nest().map(|n| Nest::Next(Box::new(n))),
+        ])
+    })
+}
+```
+
+For a generator built from your own draws, `Gen::from_fn(f)` takes a closure over a `ChoiceSource`. Record every choice with `src.draw_atom(width, shrink_toward)` (or a draw helper), so tear can replay and shrink it; choices made any other way are invisible to both:
+
+```rust
+use tear_pbt::{ChoiceSource, DrawAbort, Gen};
+
+// A die: one choice atom in 0..6, shifted to 1..=6.
+let die: Gen<u32> = Gen::from_fn(|src: &mut ChoiceSource| -> Result<u32, DrawAbort> {
+    src.draw_atom(6, 0).map(|n| n as u32 + 1)
+});
+```
+
+### `Arbitrary` and `#[derive(Arbitrary)]`
+
+Types that implement `Arbitrary` have a default generator, `T::arbitrary()`. The integer types (including `i128` and `u128`) and the `NonZero` integer types, `f32`, `f64`, `bool`, `char`, `String`, `PathBuf`, `Duration`, `Option`, `Result`, `Vec`, `VecDeque`, `BinaryHeap`, arrays, tuples of up to eight elements, `Box`/`Rc`/`Arc`/`Wrapping`/`Cow`, the standard sets and maps, and the IP and socket address types implement it. Derive it for your own structs and enums:
+
+```rust
+use tear_pbt::prelude::*;
+
+#[derive(Clone, Debug, Arbitrary)]
+struct KeyCase {
+    #[arbitrary(with = gen::string().max_len(16))]
+    prefix: String,
+    #[arbitrary(default)]
+    tag: String,
+}
+
+#[derive(Clone, Debug, Arbitrary)]
+enum Command {
+    Ping,
+    Put {
+        #[arbitrary(with = gen::alphanumeric().min_len(1).max_len(8))]
+        key: String,
+        val: i32,
+    },
+    #[arbitrary(weight = 3)]
+    Batch(#[arbitrary(with = gen::vec(gen::i16_range(-20..=20), 0..=4))] Vec<i16>),
+}
+```
+
+| Attribute | Where | Effect |
+|---|---|---|
+| `#[arbitrary(with = <gen>)]` | field | Use this generator instead of the type's default |
+| `#[arbitrary(default)]` | field | Always `Default::default()`, never generated |
+| `#[arbitrary(weight = N)]` | enum variant | Pick this variant N times as often |
+| `#[arbitrary(skip)]` | enum variant | Never generate this variant |
+| `#[arbitrary(filter = <pred>)]` | struct or enum | Reject values that fail the predicate |
+
+## Inside a property
+
+The context `cx: &mut PropCx` comes first in the closure (or as the first parameter of an attribute test):
+
+| Call | What it does |
+|---|---|
+| `assume!(cond)` | Discards this case if `cond` is false. Use it for rare preconditions. |
+| `cx.collect(tag)`, `cx.collect_in(category, tag)` | Counts how often a tag appears, so you can see what you're testing. |
+| `cx.target(score, label)` | Asks tear to search for inputs that maximize `score` after the random phase. |
+| `prop_assert!`, `prop_assert_eq!`, `prop_assert_ne!` | Fail the case quietly, recording the assertion's file and line. |
+
+Pin cases you always want to run with `.example(value)`. They run first. `.xfail_example(value)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`.
+
+```rust title="tests/percent.rs"
+use tear_pbt::prelude::*;
+
+#[tear_pbt::test]
+fn percentages_add_up_to_100() {
+    property(gen::vec(gen::u32_range(0..=1_000), 1..=8), |cx, counts| {
+        assume!(counts.iter().any(|&n| n > 0));
+        cx.collect(if counts.len() == 1 { "one bucket" } else { "several buckets" });
+        cx.target(counts.len() as f64, "buckets");
+        let total: u32 = to_percentages(&counts).iter().sum();
+        prop_assert_eq!(total, 100);
+    })
+    .example(vec![1, 1, 1]) // the classic rounding trap: 33 + 33 + 33
+    .example(vec![0, 5])
+    .id("percentages_add_up_to_100")
+    .check();
+}
+```
+
+With `PBT_STATS=1`, a passing run prints the `collect` table under the test's output.
+
+## Test-runner integration
+
+`#[tear_pbt::test]` turns a function into a `cargo test` test. It accepts three shapes:
+
+```rust
+use tear_pbt::prelude::*;
+
+// 1. No parameters: the body builds and checks properties itself.
+#[tear_pbt::test(profile = "pr")]
+fn builder_style() {
+    property(gen::u8_range(0..=10), |_cx, n| assert!(n <= 10)).check();
+}
+
+// 2. Generated parameters, with an optional context first.
+#[tear_pbt::test(seed = 42)]
+fn param_style(cx: &mut PropCx, a: u16, b: u16) {
+    cx.collect(if a == b { "equal" } else { "distinct" });
+    assert_eq!(u32::from(a) + u32::from(b), u32::from(b) + u32::from(a));
+}
+
+// 3. async: each case runs to completion on tear_pbt::block_on.
+#[tear_pbt::test(runs = 50)]
+async fn async_property(xs: Vec<u8>) {
+    let n = async { xs.len() }.await;
+    assert_eq!(n, xs.len());
+}
+```
+
+| Attribute option | Meaning |
+|---|---|
+| `profile = "nightly"` | Profile name: `pr` (default), `nightly`, `replay`, or a name registered with `register_profile` |
+| `runs = 200` | Number of random cases |
+| `seed = 42` | Fix the random seed |
+| `id = "…"` | Test id used for the failure file |
+| `failure_dir = "none"` | Where saved failures go; `none` turns saving off |
+| `show_stats = true` | Print the `collect` table on passing runs |
+| `target_steps = 50` | Guided-search steps in Phase 4 |
+| `max_shrink_trials = 1_000` | Shrink attempts per failure |
+
+These options work with all three shapes, including generated parameters. The function may be `async`, but generic parameters, `where` clauses, `unsafe fn` and `extern fn` are rejected with a compile error rather than silently dropped.
+
+A failing property panics with the report, so `cargo test`'s usual filters and `--nocapture` work. You can also call `.run()` instead of `.check()` to get a `Result<PropertyReport, Box<FailureReport>>` and handle it yourself.
+
+### Expected failures
+
+To keep a property that fails today, for a known bug you haven't fixed, add `#[should_panic]` next to `#[tear_pbt::test]` (it keeps your other attributes). The test passes while the property fails and fails once the bug is fixed:
+
+```rust
+// KNOWN BUG #123: sums past 100 are rejected.
+#[tear_pbt::test]
+#[should_panic(expected = "Minimal counterexample")]
+fn known_bug_sums_past_100() {
+    property((gen::i64_range(0..=100), gen::i64_range(0..=100)), |_cx, (a, b)| {
+        prop_assert!(a + b <= 100);
+    })
+    .failure_dir("none")
+    .check();
+}
+```
+
+The property still runs its full search and shrink each time; `.failure_dir("none")` keeps the known failure out of `.tear-failures/`. To pin one known-bad *input* instead, use `.xfail_example(value)`.
+
+You can also run a property without a test runner, from a plain `main` in a script or an example binary:
+
+{/* check: rust-pbt */}
+```rust
+use tear_pbt::prelude::*;
+
+fn main() {
+    property(gen::vec(gen::i32_range(-1000..=1000), 0..=16), |_cx, xs| {
+        let mut copy = xs.clone();
+        copy.reverse();
+        copy.reverse();
+        assert_eq!(copy, xs);
+    })
+    .seed(42)
+    .runs(50)
+    .failure_dir("none")
+    .check();
+
+    // An async body: the same run, awaited to completion on tear_pbt::block_on.
+    property_async(gen::vec(gen::i32_range(-1000..=1000), 0..=16), |mut cx, xs| async move {
+        cx.collect(if xs.is_empty() { "empty" } else { "non-empty" });
+        let mut copy = async { xs.clone() }.await;
+        copy.reverse();
+        copy.reverse();
+        assert_eq!(copy, xs);
+    })
+    .seed(42)
+    .runs(50)
+    .failure_dir("none")
+    .check();
+}
+```
+
+`.check()` panics with the failure report, as it does inside `cargo test`.
+
+## Configuration
+
+The builder methods set options per property:
+
+```rust
+property(gen::string(), |_cx, s| { /* … */ })
+    .id("parser-round-trip")
+    .profile_name("nightly")
+    .seed(42)
+    .runs(500)
+    .max_shrink_trials(2_000)
+    .failure_dir("none")
+    .show_stats(true)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .cover("non-empty", 50.0) // see "Requiring coverage" on the data generation page
+    .check(); // returns a PropertyReport
+```
+
+Only `FilterTooMuch`, `DataTooLarge` and `TooSlow` can be suppressed. A profile can also be registered by name, then selected in code or with `PBT_PROFILE`:
+
+```rust
+register_profile(Profile { name: "fast-ci".into(), max_runs: 12, ..Profile::pr_plain() });
+property(gen::u8_range(0..=10), |_cx, n| assert!(n <= 10)).profile_name("fast-ci").check();
+```
+
+An unknown profile name fails the run with a usage error (`InvalidProfile`), the same as `PBT_PROFILE=missing-name`. One property can override its budgets with `.max_shrink_stalls(n)`, `.slow_case_ms(Some(ms))` (`None` disables the per-case limit), `.total_generation_timeout_ms(Some(ms))`, or `.max_value_chars(n)`.
+
+The built-in profiles:
+
+| Profile | Runs | Shrink trials | Use it for |
+|---|---|---|---|
+| `pr` | 100 | 1,000 | Every commit and pull request |
+| `nightly` | 1,000 | 5,000 | Scheduled deep runs |
+| `replay` | 1 | 0 | Rerunning one token |
+
+Environment variables override code:
+
+| Variable | Effect |
+|---|---|
+| `PBT_PROFILE` | Use this profile for every property: `pr`, `nightly`, `replay`, or a registered custom name |
+| `PBT_SEED` | Pin the seed (decimal or `0x` hex) |
+| `PBT_REPLAY` | Run only this `tpbt1_…` token, once, without shrinking; `PBT_PROFILE` doesn't apply |
+| `PBT_FAILURE_DIR` | Move `.tear-failures/`, or `none` to turn saving off |
+| `PBT_STATS` | `1` or `true` prints the `collect` table on passing runs |
+| `PBT_MAX_RUNS` | Run this many cases per property, over the profile and over `runs`/`maxRuns` in code; ignored when replaying |
+| `PBT_MAX_VALUE_CHARS` | Characters printed per counterexample value before `… (N more characters)` (default 10,000; `0` for no limit) |
+
+For throwaway runs, such as running the suite against each mutant in mutation testing, set `PBT_FAILURE_DIR=none` so one run's saved failure isn't replayed first in the next: `MUTANT=$m PBT_FAILURE_DIR=none cargo test`. See [The failure database](/tear-docs/pbt/shrinking-and-replay/#the-failure-database).
+
+## Async properties
+
+`property_async(generator, |mut cx, value| async move { … })` is `property` with an async body. The builder is the same — `.seed`, `.runs`, `.example`, `.cover`, `.failure_dir`, `profile`/`profile_name`, the lot — and so is everything after the draw: the five phases, the shrinker, the saved failure, the `tpbt1_` token and the report. The body owns its context (the future it returns holds it, hence `mut cx`), and the run waits for each body before it starts the next trial, so trials never overlap.
+
+```rust title="tests/codec.rs"
+use tear_pbt::prelude::*;
+
+#[tear_pbt::test(seed = 42)]
+fn async_transcode_roundtrip() {
+    property_async(gen::vec(gen::u8_range(0..=255), 0..=32), |mut cx, bytes| async move {
+        cx.collect(if bytes.is_empty() { "empty" } else { "non-empty" });
+        prop_assert_eq!(transcode(&bytes).await, bytes);
+    })
+    .failure_dir("none")
+    .check(); // blocks on tear_pbt::block_on
+}
+```
+
+`.check()` and `.run()` drive the run on `tear_pbt::block_on`, the same minimal single-threaded executor `#[tear_pbt::test]` uses for an `async fn`, so an async property works under plain `cargo test`. Inside a runtime you already have, await the run instead:
+
+```rust
+let report = property_async(gen::string(), |mut cx, s| async move {
+    cx.collect(if s.is_empty() { "empty" } else { "non-empty" });
+})
+.check_async()
+.await; // or .run_async().await for Result<PropertyReport, Box<FailureReport>>
+```
+
+`check_async` and `run_async` await the whole run (`check_async_in` and `run_async_in` take any `RunEnv`). Neither gives control over how tasks interleave: the body awaits like any other async code. A body that needs Tokio can build a runtime and call `block_on` on it inside a plain property.
+
+Races, timeouts and rules over time are sequences against a stateful system. Test them with [model-based testing](/tear-docs/mbt/concurrency/), through a host that [schedules its own tasks](/tear-docs/mbt/hosts/#hosts-that-schedule-their-own-tasks) (`tear_host::StepScheduler`) when the order of tasks matters. If a failure doesn't reproduce on its immediate replay, tear reports `FlakyFailure` and prints the `PBT_REPLAY` command for the token.
+
+## Runnable examples
+
+In the tear repository:
+
+```sh
+cargo test -p tear-pbt -p tear-pbt-macros   # the library's own tests
+```
+
+`crates/tear-pbt/tests/self_properties.rs` shows `#[derive(Arbitrary)]` and attribute tests in use.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Data generation" href="/tear-docs/pbt/data-generation/" description="sample, labels, coverage requirements and reports." />
+  <LinkCard title="Shrinking and replay" href="/tear-docs/pbt/shrinking-and-replay/" description="Tokens, the failure database and health checks." />
+  <LinkCard title="Add PBT to an existing project" href="/tear-docs/guides/property-tests-in-an-existing-project/" description="A step-by-step guide." />
+</CardGrid>

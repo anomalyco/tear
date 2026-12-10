@@ -1,0 +1,13 @@
+[package]
+name = "tear-pbt-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "tear-pbt-core behind a small C ABI: TypeScript loads it as WebAssembly, Swift links it as a static library"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+tear-pbt-core = { path = "../tear-pbt-core", version = "0.1.0" }

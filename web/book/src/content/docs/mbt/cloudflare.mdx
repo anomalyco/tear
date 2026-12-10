@@ -1,0 +1,226 @@
+---
+title: Cloudflare Workers and Durable Objects
+description: Test a Worker, its Durable Objects, KV, D1 and Queues deterministically with @anomaly/tear-cloudflare, from your wrangler.toml, and how the emulation is verified against real workerd.
+sidebar:
+  order: 13
+---
+
+import { Aside, FileTree } from '@astrojs/starlight/components';
+
+`@anomaly/tear-cloudflare` is a [platform adapter](/tear-docs/mbt/adapters/) that runs a Cloudflare Worker and its Durable Objects in Bun, from your `wrangler.toml`, as nodes of a [deterministic system](/tear-docs/mbt/systems/). Every request between them goes through tear's switch, every storage operation suspends at the object's input gate the way workerd's does, alarms run on tear's clock, and the platform's own concurrency (which queued event the gate lets in next, whether unawaited work survives a response, whether a KV read is stale) is a recorded choice. So a double-sold seat that needs a request and an alarm to meet at the gate at the same instant is found, replays from its token, and shrinks to the one gate decision that causes it.
+
+<Aside type="tip" title="When to use this">
+- Your app is a Worker in front of Durable Objects, and the bugs you fear are about **order**: two requests interleaving across an outbound `fetch`, an alarm firing against a request, a queue redelivering a message, a KV read seeing an old value.
+- You want those tests to run natively in milliseconds per step, not against a deployed Worker.
+
+**When not to:** a Worker with no state and no fan-out is a single HTTP service: test it as one node. The emulation covers the bindings below; anything else your Worker uses (R2, service bindings, Workers AI) isn't emulated yet.
+</Aside>
+
+## The seat-booking example
+
+`examples/seat-booking` is a Worker in front of one `Inventory` Durable Object per concert, written with Effect 4 and no tear imports, with a D1 database and an email queue, plus a booking client. The fake `payments` and `email` services are declared by the system's test.
+
+<FileTree>
+- examples/seat-booking/
+  - wrangler.toml the Worker's `main`, the `INVENTORY` namespace, D1 `DB`, queue `EMAILS`
+  - app/
+    - worker.ts the Worker, `Inventory` and the queue consumer
+    - client.ts the booking client (Effect)
+  - hosts/
+    - edge.ts `cloudflare({ wrangler, runtime, durableObjects, observe })`
+    - client.ts `effectHost({ … })`
+  - booking.system.ts
+</FileTree>
+
+```toml title="examples/seat-booking/wrangler.toml"
+name = "seat-booking"
+main = "app/worker.ts"
+compatibility_date = "2026-07-30"
+
+[[durable_objects.bindings]]
+name = "INVENTORY"
+class_name = "Inventory"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Inventory"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "seat-booking"
+database_id = "seat-booking"
+
+[[queues.producers]]
+binding = "EMAILS"
+queue = "booking-emails"
+
+[[queues.consumers]]
+queue = "booking-emails"
+max_batch_size = 10
+max_retries = 3
+```
+
+```ts title="examples/seat-booking/hosts/edge.ts (trimmed)"
+import { cloudflare } from "@anomaly/tear-cloudflare";
+import { effect } from "@anomaly/tear/host/effect";
+import { Layer } from "effect";
+import { InventoryLive, expireHolds, handleInventory } from "../app/worker.ts";
+
+export const edge = cloudflare({
+  wrangler: new URL("../wrangler.toml", import.meta.url),
+  runtime: effect({ patchBuiltins: true }),
+  env: ({ urls, bug }) => ({ PAYMENTS_URL: urls["payments"] ?? "", EMAIL_URL: urls["email"] ?? "", PLANTED_BUG: bug ?? "" }),
+  // The app's own layer, with tear's HttpClient and runtime in place of FetchHttpClient and Effect's defaults.
+  durableObjects: {
+    Inventory: {
+      layer: (tear, state, env) => InventoryLive(state, env).pipe(Layer.provide(tear.httpClient), Layer.provideMerge(tear.runtime)),
+      fetch: handleInventory,
+      alarm: () => expireHolds,
+    },
+  },
+  // Reads the files; never wakes anything. Expired holds show as free.
+  observe: (node, cf) => {
+    if (node === "worker") return { emails: cf.d1("DB", "select user, seat from emails_sent order by rowid") };
+    if (!node.startsWith("do:Inventory/")) return {};
+    const file = cf.storageFile(node);
+    const seats = liveSeats(file.list({ prefix: "seat:" }), cf.nowMs());   // unexpired holds and sales
+    return { seats, sales: file.get("sales") ?? [] };
+  },
+});
+```
+
+```ts title="examples/seat-booking/booking.system.ts"
+export default test({
+  id: "seat-booking",
+  bug: "check-then-act-across-fetch",
+  hosts: { client, worker: edge },
+  links: { client: ["worker"], worker: ["do:Inventory/*", "worker", "email"], "do:Inventory/*": ["payments"] },
+  services: ["payments", "email"],
+  state: () => ({ /* what the snapshots don't show */ }),
+  choices(w) { return [/* client requests, payments and email replies, env actions */]; },
+  reply(w, sent, reply) { /* update the state, assert on replies */ },
+  check(w) { assert(/* the booking invariants */); },
+});
+```
+
+The Worker is plain JavaScript (its queue consumer calls `fetch`), so the host runs on `effect({ patchBuiltins: true })`: the Durable Object's Effect code gets tear's layers, and the plain code's globals go to the same clock and switch. The links name Durable Objects by pattern, because they're created on demand; the Worker sends its own queue's messages to itself (`worker: ["worker"]`).
+
+```sh
+tear test examples/seat-booking/booking.system.ts --runs 300 --schedule random --twice
+tear test examples/seat-booking/booking.system.ts --runs 3000 --schedule random --bug-name alarm-races-pay
+```
+
+| Planted bug | Found as | Shrunk to |
+|---|---|---|
+| `check-then-act-across-fetch`: `/pay` doesn't hold the gate across the charge | A seat leaves its hold while a charge is open (`assert:held-while-charging`) | hold, pay |
+| `alarm-races-pay`: `/pay` trusts the alarm to have released expired holds | Alice's `/pay` and the alarm wait behind a held charge at her hold's expiry; the gate lets `/pay` in first, and an expired hold is charged (`assert:charge-on-live-hold`) | a few actions and one `platform:do:Inventory/concert-42` decision |
+| `duplicate-email-on-redelivery`: the consumer doesn't check `emails_sent` | The queue delivers the acknowledged confirmation again and the customer gets a second email (`assert:one-email-per-sale`) | hold, pay, deliver the email, redeliver |
+
+Each replays from its token, identically with `--twice`, and the fixed app passes 300 runs with every stream random.
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `wrangler` | `wrangler.toml`: the Worker's `main`, its Durable Object, KV, D1 and Queue bindings, and its `vars`. Relative paths resolve from the working directory; prefer `new URL(…, import.meta.url)`. |
+| `main`, `bindings` | The Worker's module, and Durable Object bindings (`{ name, className }`), instead of or added to `wrangler`'s. |
+| `runtime` | The runtime adapter: `effect({ patchBuiltins: true })` for most Workers, `effect()` when every class is wired as Effect. Default `builtins()`, for a Worker of plain code with no class wired as Effect. |
+| `durableObjects` | Classes run as Effect, by class name: `layer(tear, state, env)` builds the object's layer from its `state` and `env` as the production class does, composed with `tear.runtime` and `tear.httpClient`; `fetch`, `alarm`, `webSocketMessage` and `webSocketClose` are the effects its handlers run. Other classes are instantiated from the Worker's module and called as they are. |
+| `env(ctx)` | More `env` entries for the Worker and every object (fake services' URLs, the planted bug). |
+| `observe(node, cf)` | A node's snapshot. Default: an object's key-value pairs and alarm, `{}` for the Worker. |
+| `worker` | The Worker's node name (default `worker`). |
+| `maxRounds` | Settle rounds before a turn fails as `no-quiet` (default 1,000). |
+| `coalesce` | Complete an object's issued storage operations together while nothing waits at its gate (default `true`). |
+| `outputGate` | Hold an object's messages until its writes are confirmed (default `true`; off only to see the built-in check fail). |
+| `fsync` | fsync every storage write (default `false`: a write still survives a host restart). |
+
+**`observe` never wakes anything.** `cf` reads files read-only: `cf.storageFile(node)` (`get`, `list`, and `sql`), `cf.kv(binding)`, `cf.d1(binding, sql, …params)`, `cf.nowMs()`, `cf.nowNs()` and `cf.asleep(node)` (no instance: never woken, or evicted).
+
+## Nodes
+
+- The Worker is the static node `worker`.
+- A Durable Object is the **dynamic** node `do:<Class>/<name>`, created the first time a namespace's `get(id)` makes its stub: `<name>` is the name given to `idFromName` (`do:Inventory/concert-42`), or the object's id. It's reported in the reply's `nodes`, and instantiated lazily, when its first event is delivered. Links and actions use the full name or a pattern (`do:Inventory/*`).
+- **Isolates.** The Worker and each Durable Object class run in an isolate of their own: one copy of the Worker's module per isolate per trial, so module globals are shared by every object of a class (as in workerd) and are reset only by an isolate reset, never by eviction.
+
+**Worker actions.** An action routed to `worker` is one request through its `fetch` (`{ method?, path, headers?, body? }`, whose result is `{ status, body }`), or one of two platform events:
+
+| Action | Effect |
+|---|---|
+| `{ worker: { kind: "redeliver", queue: "booking-emails" } }` | The queue delivers its last acknowledged batch again, as Cloudflare may after an acknowledgement is lost (at-least-once delivery). Its result is `{ redelivered: n }`. |
+| `{ worker: { kind: "reset-isolate", isolate: "Inventory" } }` | Resets an isolate's module globals (`"worker"` or a Durable Object class), as a new isolate would start. |
+
+## The input gate
+
+Requests, alarms and WebSocket frames for an object queue at its **input gate**, and are delivered only while it's open:
+
+- Every asynchronous storage operation (`get`, `put`, `delete`, `list`, `getAlarm`, `setAlarm`, `deleteAlarm`, `transaction`) **suspends the invocation**: the platform completes it on a later settle round, never synchronously, and the gate is closed while it's in flight. Storage is `bun:sqlite` per object, in the trial's `dataDir`, transactional; a synchronous SQLite call would never exercise the gate, so the API in front of it is asynchronous, as workerd's is. `ctx.storage.sql.exec` is synchronous, as in workerd.
+- `blockConcurrencyWhile` and `transaction` keep the gate closed until their callback settles, **even across an outbound `fetch`**.
+- An outbound `fetch` outside them leaves the gate open, so a queued request can interleave.
+- When the gate is open and two or more queued items could go next (events, and binding I/O completing), the object's platform stream picks one: a `platform:<node>` choice point labelled like `gate do:Inventory/*: POST /pay` or `alarm do:Inventory/*`. Whether a request or the object's due alarm *arrives* first is the switch's choice (`timers@<node>` against the message); the platform only orders what already waits at the gate. Responses to the object's own outbound requests are never gated.
+
+**The output gate.** A message an object sends while one of its storage writes is unconfirmed is held until the write completes, and dropped if the object is reset first. A built-in check fails the request as a `defect` (`output-gate violation`) if a message ever left ahead of a write that was then lost.
+
+## Alarms, eviction and `ctx.abort`
+
+- **Alarms** live in the object's SQLite file, so they survive eviction and host restarts. The earliest pending one is the node's timer, a `timers` turn at its time queues it at the gate, and a throwing `alarm()` is retried with workerd's backoff (2 s first, up to 6 retries). An hour-away alarm needs `env.advance`: it's past the [horizon](/tear-docs/mbt/systems/#time).
+- **`env.evict`** drops an object's instance, its built Effect context and its fibers and sleeps, **without** running `Scope` finalizers (production doesn't); its file, alarm and hibernated WebSockets stay. The next event instantiates it again from storage.
+- **`ctx.abort(reason)`** does the same from inside, and also closes its WebSockets.
+- **`env.restart`** of the host respawns its process: module state starts over, files stay, and objects are found again from their files.
+
+## `ctx.waitUntil` and the background cut
+
+Work passed to `ctx.waitUntil` runs to completion after the Worker responded. Other work still running once every invocation of the Worker is done (an unawaited `fetch`, a forked fiber, a timer) is background work workerd may cut: a `platform:worker` choice point between `keep worker: background work` (the default) and `cut worker: background work`, which resets its connections, drops its fibers and timers, and records a `worker:background.cut` event. An `Effect.forkDaemon` after a response, without `waitUntil`, is a bug this finds.
+
+## Bindings
+
+| Binding | Emulation |
+|---|---|
+| Durable Object namespaces and stubs | `idFromName`, `idFromString`, `newUniqueId`, `get`, `getByName`; `stub.fetch()` is a `request` through the switch, and a stub `fetch` with `Upgrade: websocket` is a `ws-open` |
+| Durable Object storage | `bun:sqlite` per object behind the asynchronous API, transactions, `sql.exec`, alarms; under Ring 1 (`libtear_det`), loads `sqlite3_tearsqlite_init` and swaps per-DO `TEAR_SHM` RNG slots (below) |
+| Hibernating WebSockets | `ctx.acceptWebSocket` with tags, `webSocketMessage`, `webSocketClose`, `serializeAttachment`; `WebSocketPair` and `new Response(null, { status: 101, webSocket })`; frames are `ws-message`s. Eviction keeps the sockets and their attachments, and a new instance gets them |
+| KV (`kv_namespaces`) | `get`, `getWithMetadata`, `put`, `delete`, `list` (prefix, limit, cursor), in `${dataDir}/kv/`, with Miniflare's result shapes and validation errors. **Eventual consistency:** a write is seen at once by the node that made it; another node reading the key within 60 s of the write may still see the previous value, a `platform:<node>` choice point (`kv <BINDING>/<key>: fresh`, the default, or `: stale`). Once a node has seen a version it never sees an older one; `list` is always fresh |
+| D1 (`d1_databases`) | `prepare`/`bind`/`all`/`first`/`run`/`raw`, `batch` (rolled back as a whole on an error), `exec`, over `bun:sqlite`, with Miniflare's result shapes and errors (`D1_ERROR: <message>: SQLITE_<CODE>`). Under Ring 1 (`libtear_det`), D1 and Durable Object SQLite connections load `sqlite3_tearsqlite_init` with zero SQL rewriting: `CURRENT_TIMESTAMP`, `datetime('now')`, `unixepoch()` and `DEFAULT CURRENT_TIMESTAMP` DDL defaults read Ring 1's virtual clock `T` natively, and `random()` / `randomblob(n)` read `TEAR_SHM`'s active per-node RNG slot. Each call is the node's I/O: it completes on a later settle round and leaves a Durable Object's gate open, as a network call does |
+| Queues (`queues.producers`, `queues.consumers`) | `send` and `sendBatch` are `enqueue` messages to the consuming Worker, whose `queue(batch, env, ctx)` gets one `enqueue` as a batch. A retried message (`msg.retry()`, `batch.retryAll()`, or a throwing handler) comes back with `attempts + 1`, up to `max_retries`; redelivery of an acknowledged batch is the `redeliver` action |
+| Outbound `fetch` | A `request` to a peer or fake service; anything else fails as `unhooked-traffic` |
+| `vars` | Plain `env` entries |
+
+## Ring-1 SQLite and per-DO RNG isolation
+
+When the host runs under Ring 1 (`libtear_det` / `TEAR_SHM`, see [Determinism](/tear-docs/mbt/systems/#determinism)), `@anomaly/tear-cloudflare` does **no SQL string rewriting**:
+
+- Every opened `bun:sqlite` database (both Durable Object storage and D1) loads the C SQLite extension `sqlite3_tearsqlite_init` from `libtear_det` and sets `pragma journal_mode = delete` with `pragma cache_spill = off` (avoiding WAL-shm inode collisions under Ring 1's virtualized `st_ino`). On macOS, where Apple's system SQLite disables extension loading, it picks up Homebrew SQLite (or `TEAR_SQLITE_LIB`) automatically.
+- SQLite's time functions (`CURRENT_TIMESTAMP`, `datetime('now')`, `unixepoch()`, including `DEFAULT CURRENT_TIMESTAMP` in `CREATE TABLE`) read Ring 1's virtual clock `T` natively.
+- SQLite's `random()` and `randomblob(n)` read `TEAR_SHM`'s active per-node RNG slot on every row. `@anomaly/tear-cloudflare` swaps the active slot whenever entering the Worker or a Durable Object—and mixes in a persisted restart epoch across `env.restart`—so evicting, restarting or reordering one Durable Object never shifts another object's SQLite random stream.
+
+## Verifying against workerd
+
+An emulator that's wrong produces false bugs or hides real ones, so `@anomaly/tear-cloudflare` is checked against real `workerd`, through Miniflare, in `examples/cloudflare-probes`:
+
+- **Ten probes** of Cloudflare semantics, each run against both `@anomaly/tear-cloudflare` and workerd, with workerd's outcomes recorded in `golden/workerd.json`: `storage-transaction`, `alarm-fires`, `eviction-keeps-storage`, `input-gate-holds`, `outbound-fetch`, `d1`, `kv`, `queues`, `hibernating-websockets` and `wait-until`. The unmodified probe app and its `wrangler.toml` run on both sides.
+- **A platform trace model** (`src/platform-model.ts`) generates seeded traces over storage (`get`, `put`, `delete` and their batch forms, `list`, `deleteAll`), transactions that commit or throw, `sql.exec`, alarms, eviction (a restart, `ctx.abort`), D1 and KV, and runs each serially on both targets; 20 traces must agree step for step.
+- **Planted bugs** in the probes fail on both sides, so the probes can't pass by checking nothing.
+
+A real runtime can only be driven one thing at a time, so the probes that need an order force it through the app's own I/O, never a sleep: in `input-gate-holds`, request B is sent from inside the outbound handler while A is known to be suspended, and A is released only once the Worker reports that B left for the object. Building the platform model caught four places where the emulator differed from workerd, all fixed: `sql.exec` errors carry SQLite's result code, a SQLite-backed `deleteAll()` also drops the object's tables and alarm, `setAlarm` needs an `alarm()` handler, and a server's WebSocket close waits for the client's answering close.
+
+```sh
+cd examples/cloudflare-probes
+bun install          # Miniflare and workerd's binary; the example has its own bun.lock
+bun run typecheck
+bun test             # 10/10 probes against the golden file on both sides, 20 model traces, planted-bug controls
+bun run record       # re-record golden/workerd.json (three runs must agree)
+```
+
+```text
+platform model: 20/20 traces agree between @anomaly/tear-cloudflare and workerd
+
+ 64 pass
+ 0 fail
+```
+
+The test also prints each probe's time on both sides: the emulator runs the ten probes in about 0.2 s, workerd in about 14 s (most of it the hibernation probe's ten idle seconds).
+
+## Next
+
+- [Deterministic systems](/tear-docs/mbt/systems/): the test, the switch, time, `env` actions and shrinking.
+- [Platform and runtime adapters](/tear-docs/mbt/adapters/): `effect()`, `patchBuiltins`, and the contract a platform adapter implements.
+- [Examples](/tear-docs/reference/examples/#systems): `seat-booking` and `cloudflare-probes`.

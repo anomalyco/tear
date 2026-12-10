@@ -1,0 +1,14 @@
+[package]
+name = "tear-example-fiber-race"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tear-host = { path = "../../crates/tear-host" }
+tear-mbt-core = { path = "../../crates/tear-mbt-core" }
+tear-run = { path = "../../crates/tear-run" }

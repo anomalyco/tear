@@ -1,0 +1,133 @@
+---
+title: Examples
+description: The standalone examples under examples/, the tests each one serves, and what each demonstrates.
+sidebar:
+  order: 4
+---
+
+Every directory under `examples/` is a standalone project. The Rust ones are Cargo crates outside the root workspace; the TypeScript ones are packages that reach `@anomaly/tear` through the root workspace (or their own `tsconfig.json` paths). `tear test` runs each one from the repository root, and each example's own `bun test` or `cargo test` checks its test object and then runs the real `tear test` when a `tear` binary is found.
+
+Run `bun install` at the repository root once before the TypeScript examples, and have `bun` and `cargo` on `PATH`; `tear doctor` checks both.
+
+The examples are the reference for the shapes a test takes:
+
+| Shape | File | Declares |
+|---|---|---|
+| Local-host test | `*.tear.ts` | `test({ id, hosts, choices, act, reply, check, ... })` over `host({...})` values |
+| Process-host test | `*.tear.ts` or `*.system.ts` | The same `test({...})` over `js()`, `effectHost()`, `browser()` or `cloudflare()` hosts, with `links`, `services` and `horizonMs` |
+| Component | `*.tear.tsx` | `test({ hosts: { ui: browser({...}) }, ... })` plus `mount(root, ctx)` |
+| Rust host | `src/main.rs` (or `src/lib.rs` for the test) | A `tear_host::Host` and `tear_host::Test` served by `tear_host::serve_tests` |
+| Swift host | `Sources/<Host>/main.swift` | A `TearHost.TearHostApp` and `TearTest` served by `serveTests` |
+
+## Local-host tests in TypeScript
+
+These open the real app in a local host, read it in `choices`, send actions, assert each reply, and keep optional state only where it is the oracle (`w.state`). `examples/db-gates-ts` also needs a MySQL 8 server; point `TEAR_MYSQL_URL` at a scratch database. `examples/mysql-host-ts` needs no server: `mysqlServer()` owns one, found through `TEAR_MYSQLD` or on `PATH` (MySQL 8.4.3 or newer).
+
+| Example | Test ids | What it demonstrates |
+|---|---|---|
+| `examples/rare-path-ts` | `rare-path-ts`, `rare-path-triaged-ts` | A planted bug six steps deep behind the least likely action. `choices` read `isOpen()` and `status()`; `act` updates the oracle and sends; `reply` asserts the reply; `check` compares `status()` at quiet. The triaged test calls `knownBug("abort_drops_commit")`, so `--masks skip` (the default) passes and counts it and `--masks run` fails as `known-bug:abort_drops_commit`. |
+| `examples/query-cache-ts` | `query-retryer-ts`, `query-gc-ts` | `concurrency: 3`: a step can send `Cancel` and `Fetch` in one tick, and `check` catches the query left `fetching` (`same-tick-cancel`). `query-gc-ts` uses `clock: "virtual"`: `Wait` advances the app's timers, so five minutes pass in one step and a stale 300 s gc timer removes a query that is still observed (`stale-gc`). |
+| `examples/replica-push-ts` | `replica-push-ts` | A host that schedules its own tasks: `write`, `read`, `hold` and `release` run on `TaskHostScheduler`, and `check` holds the replica to the newest version. `--schedule random` reorders two queued pushes behind a held link, and the missing version check applies the older one last. |
+| `examples/fiber-race` (`host/wallet.tear.ts`) | `fiber-race-ts` | Effect fibers inside one step: `EffectHostScheduler` lets `--schedule random` interleave a charge and a cashback. Two planted bugs: a lost update needing one deviation, a double hold needing two. |
+| `examples/retry-backoff` (`ts/retry.tear.ts`) | `retry-backoff-ts` | An app that retries a dropped model call after a 500 ms backoff. The choices answer the open `llm` call by `w.calls` id; `settle` stops at the backoff so the next step lands inside it; `Interrupt` there must still finish the entry as `"aborted"` (`orphan_row`). |
+| `examples/ledger/hosts/typescript` | `ledger-ts` | The ledger test in TypeScript, beside the TypeScript ledger. `concurrency: 2` starts two deposits together, and `check` compares the balance with the oracle, catching the lost update. |
+| `examples/db-gates-ts` | `bank-db-gates` | A bank on mysql2 with drizzle on top, against a real MySQL server. `DbGates` from `@anomaly/tear/host/db` schedules the statements of two withdrawals in one step: with a plain `SELECT` both pass the balance check (`double-spend`), and with `SELECT ... FOR UPDATE` the second waits on the server. Needs `TEAR_MYSQL_URL`. |
+| `examples/mysql-host-ts` | `bank-mysql-host` | The same bank through the MySQL proxy host. `mysqlServer()` owns an unmodified `mysqld`, gives each trial a gated URL and a reset database, and returns `trial.gates` from the host's `scheduler`. The app is a drizzle/mysql2 pool on `trial.url`; nothing in it is patched. The planted `double-spend` is found, shrunk and replayed through the proxy. Needs `TEAR_MYSQLD` or `mysqld` on `PATH` (8.4.3 or newer). |
+
+```sh
+tear test examples/rare-path-ts/rare-path.tear.ts --seed 3 --runs 300 --plant-bug
+tear test examples/query-cache-ts/gc.tear.ts --runs 200
+tear test examples/replica-push-ts/replica.tear.ts --plant-bug --schedule random --runs 300
+tear test examples/fiber-race/host/wallet.tear.ts --plant-bug --schedule random
+tear test examples/retry-backoff/ts/retry.tear.ts --plant-bug --runs 40
+export TEAR_MYSQL_URL=mysql://root:tear@127.0.0.1:3306/tear
+tear test examples/db-gates-ts/bank.tear.ts --plant-bug --schedule pct --runs 100
+export TEAR_MYSQLD=/opt/mysql-8.4/bin/mysqld
+tear test examples/mysql-host-ts/bank.tear.ts --plant-bug --schedule random --runs 100
+tear test examples/mysql-host-ts/bank.tear.ts --fixed --schedule random --runs 100
+```
+
+## Rust test hosts
+
+A Rust test is a host binary: it implements `tear_host::Host` for the app and `tear_host::Test` for the test, and serves one or more tests with `tear_host::serve_tests`. tear builds the crate and runs the binary; `cargo test` runs the test's own unit tests.
+
+| Example | Test id | What it demonstrates |
+|---|---|---|
+| `examples/counter` | `counter` | A bounded counter. `choices` reads the count; `act` updates the oracle and asserts the reply; `check` asserts the count at quiet. The planted `stale-reset` returns the old count from a reset, shrunk to `Increment, Increment, Reset`. |
+| `examples/git-index` | `git-index` | The real `git` CLI in a throwaway repository. `choices` reads the index and working tree, `check` runs at quiet after every step and also refuses a leftover `.git/index.lock`. The planted `same-size-stage` skips `git add` for an edit of the same length. |
+| `examples/stream-race` | `stream-race` | Concurrent steps without mocks: the host's `round` polls the actions as tasks in a seeded order, and a read between a deliver's two polls sees a torn `(text, complete)` cell (`torn-publication`). Shrinks to one step of `Deliver` and `Read`. |
+| `examples/llm-chat` | `llm-chat` | An app calling a fake `llm` service over HTTP/SSE. The choices answer each open call by id with a head, chunks, `[DONE]` or a cut; `reply` maintains the reference transcript; `check` asserts the status and that the open calls are exactly the expected requests. Planted bugs `cut`, `prompt`, `extra` and `unwired`. |
+| `examples/retry-backoff` | `retry-backoff` | The same retry-backoff app and test in Rust, with a `settle` that stops inside the backoff and `reply` for each service reply. |
+| `examples/fiber-race` | `fiber-race-rust` | The wallet's purchase on `tear_host::StepScheduler`: the charge and cashback tasks report what is runnable at each yield and ask tear which one runs. `--schedule random` finds the lost update; `tests/socket.rs` runs the same host over `TEAR_SOCKET`. |
+| `examples/ledger` | `ledger-rust` | `concurrency: 2`, with `parallel_round` starting two deposits together. `reply` asserts an exact reply only when the step held one action; `check` keeps the balance and audit invariants. Planted bugs `race`, `withdraw`, `audit` and `event`. |
+
+```sh
+tear test examples/counter --plant-bug --runs 100
+tear test examples/git-index --bug-name same-size-stage --runs 100
+tear test examples/stream-race --plant-bug --runs 200
+tear test examples/llm-chat --bug-name cut --runs 30
+tear test examples/retry-backoff --plant-bug --runs 40
+tear test examples/fiber-race --plant-bug --schedule random
+tear test examples/ledger --bug-name race --runs 100
+```
+
+## Systems
+
+Systems run several real process hosts on one clock, one seed and one switch. A `*.system.ts` is a `test({...})` whose `hosts` are `js()`, `effectHost()`, `browser()` or `cloudflare()` values, with `links` and `services`; its choices read every node's snapshot and the calls the services hold open. `tear test` runs each host in its own process and the test in a driver process.
+
+| Example | Test id | What it demonstrates |
+|---|---|---|
+| `examples/two-host-race` | `two-host-chat` | A plain Bun chat server and a plain `fetch` + SSE client on `js()` and `builtins()`, with a fake `llm`. The choices type a prompt, press Esc, answer each open model call by id, and hold/release the client→server link. `reply` checks each reply and keeps a small state; `check` compares the client's busy indicator and transcript with the server at global quiet. Planted `response-clobbers-sse` and `abort-before-prompt`. |
+| `examples/two-host-race-effect` | `chat-effect`, `chat-mixed-effect` | The same race in Effect 4 on `effectHost()`, plus a mixed client on `effect({ patchBuiltins: true })` that uses plain `setTimeout` and `fetch`. Planted switch and fiber races, including one that needs both. |
+| `examples/browser-chat` | `browser-chat` | A real page in headless Chromium under `browser()` beside a Bun server. The page's own `EventSource` and `fetch` race the message's id (`sse-duplicate`); `check` compares the page's messages with the server's. `--record` keeps the page's screenshots for `tear view --video`. |
+| `examples/node-http-race` | `node-orders` | Two plain Node.js apps (`node:http`, `node:crypto`, `fetch`) on `js({ engine: "node" })`. An order's confirmation arrives on the SSE stream while the response still says `placed` (`response-clobbers-confirm`). |
+| `examples/ws-race` | `ws-room` | A WebSocket chat room with presence and a lobby bot. The buggy client applies whichever presence arrives last, so an older join response can hide the bot (`ws-stale-presence`). |
+| `examples/shell-runner` | `shell-runner` | `js({ spawn: "shell" })`: `Bun.spawn` and `node:child_process` become requests to a fake `shell` service, so the test answers each process's stdout and exit by call id. The planted `leaked-timeout` lets a finished job's 30 s timeout mark it timed out. |
+| `examples/seat-booking` | `seat-booking` | A Cloudflare Worker, a Durable Object per concert, D1 and a queue, on `cloudflare()` with fake `payments` and `email` services. Sends finish in later steps and `reply` sees them then; `check` holds the hold, gate, expiry and double-sell rules. |
+
+```sh
+tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 20
+tear test examples/two-host-race-effect/chat.system.ts --bug-name stale-response-busy --schedule random --runs 200
+tear test examples/browser-chat/chat.system.ts --plant-bug --schedule pct --runs 20
+tear test examples/node-http-race/orders.system.ts --plant-bug --schedule pct
+tear test examples/ws-race/room.system.ts --plant-bug --schedule pct
+tear test examples/shell-runner/runner.system.ts --plant-bug --seed 2
+tear test examples/seat-booking/booking.system.ts --runs 300 --schedule random --twice
+```
+
+## Components
+
+| Example | Test ids | What it demonstrates |
+|---|---|---|
+| `examples/component-app` | `rich-editor`, `async-search-combobox`, `multi-step-modal` | Three React components, each mounted in headless Chromium by its own `*.tear.tsx` file. `test({ hosts: { ui: browser({ ... }) }, ... })` and `mount(root, ctx)` are the whole declaration. The choices read the page: undo only while `canUndo`, the keys the combobox's list shows, the buttons the dialog shows, and each open `search`/`api` call by id. The components' planted bugs are `stale-dirty`, `stale-response` and `cancel-race`. |
+
+```sh
+tear test examples/component-app/tests/editor.tear.tsx --plant-bug --runs 20
+tear test examples/component-app/tests/combobox.tear.tsx --plant-bug --runs 20
+tear test examples/component-app/tests/modal.tear.tsx --plant-bug --runs 200
+```
+
+## Other hosts
+
+`examples/ledger` implements the same ledger and the same test three times: Rust (`ledger-rust`), TypeScript (`ledger-ts`) and Swift (`ledger-swift`). The Swift host is a `TearHostApp` and `TearTest` served by `serveTests`; all three keep the same balance oracle, so the planted bugs have the same identities in every language.
+
+```sh
+tear test examples/ledger --plant-bug --runs 100
+tear test examples/ledger/hosts/typescript/ledger.tear.ts --plant-bug --runs 100
+swift test -j 2 --package-path examples/ledger/hosts/swift
+```
+
+## Adapter conformance
+
+`examples/cloudflare-probes` is not a tear test: it checks `@anomaly/tear-cloudflare` against real `workerd` through Miniflare, probe by probe, and against a seeded platform model. It stays out of the root workspaces because Miniflare brings its own native binary and dependency tree.
+
+```sh
+bun run --cwd examples/cloudflare-probes test
+```
+
+## Next
+
+- [Writing a test](/tear-docs/mbt/writing-tests/): the test object in full.
+- [Deterministic systems](/tear-docs/mbt/systems/): process hosts, links, the switch and the clock.
+- [Components](/tear-docs/mbt/components/): `*.tear.tsx` in full.
+- [Hosts](/tear-docs/mbt/hosts/): a local or process host, in Rust, Swift or TypeScript.

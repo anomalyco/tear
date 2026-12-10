@@ -1,0 +1,580 @@
+#![cfg(unix)]
+//! `tear export`: a replay token from a single-host test compiles to a standalone test that fails
+//! on the bug and passes when fixed; pins export as a checked-in set.
+
+mod support;
+
+use support::{assert_valid_ts, fixtures, json, said, Project};
+
+fn capture_token_for(project: &Project, file: &str, args: &[&str]) -> String {
+    let mut full = vec!["test", file];
+    full.extend_from_slice(args);
+    let rep = json(&project.tear(&full), 1);
+    rep["failure"]["replayToken"].as_str().unwrap().to_owned()
+}
+
+fn capture_token(project: &Project, args: &[&str]) -> String {
+    capture_token_for(project, "counter.tear.ts", args)
+}
+
+#[test]
+fn export_help_documents_the_token_flags_and_the_deleted_ones_are_gone() {
+    let out = std::process::Command::new(support::tear_bin())
+        .args(["export", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    for flag in [
+        "--replay",
+        "--from-record",
+        "--runner",
+        "--out",
+        "--name",
+        "--plant-bug",
+        "--bug-name",
+        "--include-bug",
+        "--concurrency",
+        "--conditions",
+        "--prepare-component",
+        "--json",
+        "--help",
+    ] {
+        assert!(text.contains(flag), "missing {flag} in help:\n{text}");
+    }
+    assert!(!text.contains("--masks"), "{text}");
+    assert!(!text.contains("--model <"), "{text}");
+}
+
+#[test]
+fn export_rejects_rust_swift_and_host_targets() {
+    let project = Project::new();
+    let crate_dir = support::fixture("rust-host");
+    let manifest = support::rust_host_manifest();
+    let token = "tpbt1_AAAA";
+
+    for target in [crate_dir.to_str().unwrap(), manifest.to_str().unwrap()] {
+        let out = project.tear_human(&["export", target, "--replay", token]);
+        assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+        let text = said(&out);
+        assert!(
+            text.contains("tear export generates TypeScript tests"),
+            "{text}"
+        );
+        assert!(
+            text.contains("doesn't support Rust or Swift tests yet"),
+            "{text}"
+        );
+        assert!(text.contains("tear test "), "{text}");
+        assert!(text.contains("--replay <token>"), "{text}");
+    }
+
+    // A Swift package is a host binary, never a path `tear test` accepts as a target.
+    let swift_dir = project.path().join("swift-host");
+    std::fs::create_dir_all(&swift_dir).unwrap();
+    let package = swift_dir.join("Package.swift");
+    std::fs::write(&package, "// swift-tools-version: 6.0\n").unwrap();
+    for target in [swift_dir.to_str().unwrap(), package.to_str().unwrap()] {
+        let out = project.tear_human(&["export", target, "--replay", token]);
+        assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+        let text = said(&out);
+        assert!(
+            text.contains("doesn't support Rust or Swift tests yet"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tear test --host '<swift-host-bin>' --replay <token>"),
+            "{text}"
+        );
+        assert!(!text.contains("tear test '"), "{text}");
+    }
+
+    let out = project.tear_human(&["export", "--host", "counter-host", "--replay", token]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("tear export generates TypeScript tests"),
+        "{text}"
+    );
+    assert!(text.contains("--host counter-host"), "{text}");
+}
+
+#[test]
+fn export_rejects_native_targets_before_parsing_the_command_line() {
+    let project = Project::new();
+    let crate_dir = support::fixture("rust-host");
+    let target = crate_dir.to_str().unwrap();
+
+    // A printed Rust replay command carries --test <id>; swapping test for export must still
+    // name the native target rather than the unknown option.
+    let out = project.tear_human(&[
+        "export",
+        target,
+        "--test",
+        "counter",
+        "--replay",
+        "tpbt1_AAAA",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(
+        said(&out).contains("doesn't support Rust or Swift tests yet"),
+        "{}",
+        said(&out)
+    );
+
+    // Without --replay the target's message wins over the missing token.
+    let out = project.tear_human(&["export", target]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(
+        said(&out).contains("doesn't support Rust or Swift tests yet"),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        !said(&out).contains("missing required --replay"),
+        "{}",
+        said(&out)
+    );
+}
+
+#[test]
+fn pin_rejects_rust_crate_and_host_targets() {
+    let project = Project::new();
+    let crate_dir = support::fixture("rust-host");
+    let token = "tpbt1_AAAA";
+
+    let out = project.tear_human(&[
+        "pin",
+        crate_dir.to_str().unwrap(),
+        token,
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("tear pin generates TypeScript tests"),
+        "{text}"
+    );
+    assert!(
+        text.contains("doesn't support Rust or Swift tests yet"),
+        "{text}"
+    );
+    assert!(text.contains("tear test "), "{text}");
+
+    let out = project.tear_human(&["pin", "--host", "counter-host", "counter.tear.ts", token]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("tear pin generates TypeScript tests"),
+        "{text}"
+    );
+    assert!(text.contains("--host counter-host"), "{text}");
+}
+
+#[test]
+fn recordings_and_pins_of_host_targets_are_rejected() {
+    let project = Project::new();
+    let rec = project.path().join("host-rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    std::fs::write(
+        rec.join("manifest.json"),
+        r#"{"system":"--host 'counter --port 1'","testId":"counter-rust","replayToken":"tpbt1_AAAA"}"#,
+    )
+    .unwrap();
+
+    let out = project.tear_human(&["export", "--from-record", rec.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("tear export generates TypeScript tests"),
+        "{text}"
+    );
+    assert!(text.contains("--host 'counter --port 1'"), "{text}");
+
+    let out = project.tear_human(&[
+        "pin",
+        "--from",
+        rec.to_str().unwrap(),
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("tear pin generates TypeScript tests"),
+        "{text}"
+    );
+    assert!(text.contains("--host 'counter --port 1'"), "{text}");
+
+    project.write(
+        "host-pins.json",
+        r#"{"version":1,"runner":"vitest","outDir":"tests/tear-regressions","pins":[{"id":"host-pin","kind":"property","file":"--host 'counter --port 1'","token":"tpbt1_AAAA"}]}"#,
+    );
+    let out = project.tear_human(&["export", "--pins", "host-pins.json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("tear export generates TypeScript tests"),
+        "{text}"
+    );
+    assert!(text.contains("--host 'counter --port 1'"), "{text}");
+}
+
+#[test]
+fn a_single_host_export_fails_on_the_bug_and_passes_fixed() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+
+    let bug_file = "counter.bug.test.ts";
+    let out = project.tear(&[
+        "export",
+        "counter.tear.ts",
+        "counter-ts",
+        "--plant-bug",
+        "--include-bug",
+        "--replay",
+        &token,
+        "--out",
+        bug_file,
+    ]);
+    let meta = json(&out, 0);
+    assert_eq!(meta["runner"], "vitest", "{meta}");
+    assert_eq!(meta["testId"], "counter-ts", "{meta}");
+    assert_eq!(meta["origin"], "assert:count-agrees", "{meta}");
+    assert_eq!(meta["steps"], 2, "{meta}");
+    assert_eq!(meta["reproducedFailure"], true, "{meta}");
+    assert_eq!(meta["outPath"], bug_file, "{meta}");
+    assert!(
+        meta.get("hostExport").is_none() && meta.get("clock").is_none(),
+        "{meta}"
+    );
+    let code = meta["code"].as_str().unwrap();
+    assert_valid_ts(code);
+    assert!(code.contains("import { test } from \"vitest\";"), "{code}");
+    assert!(
+        code.contains("import { dst, openTest } from \"@anomaly/tear/dst\";"),
+        "{code}"
+    );
+    assert!(
+        code.contains("import * as targetModule from \"./counter.tear.ts\";"),
+        "{code}"
+    );
+    assert!(
+        code.contains("const h = await openTest(targetTest, { bug: \"dec_twice\" });"),
+        "{code}"
+    );
+    assert!(
+        code.contains("await h.act({ op: \"Inc\" }); // step 0"),
+        "{code}"
+    );
+    assert!(
+        code.contains("await h.act({ op: \"Dec\" }); // step 1"),
+        "{code}"
+    );
+    assert!(!code.contains("expect("), "{code}");
+    assert!(!code.contains("expectReply"), "{code}");
+
+    // The generated test opens the buggy app and fails with the assertion's identity.
+    let run = project.bun(bug_file);
+    assert!(
+        !run.status.success(),
+        "the buggy app must fail the regression"
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("count-agrees"),
+        "{}",
+        said(&run)
+    );
+
+    // The openTest(test) shape has no host export to import.
+    assert!(
+        !code.contains("uploadHost") && !code.contains("counterHost"),
+        "{code}"
+    );
+
+    // Without the planted bug the same recorded actions pass.
+    let fixed_file = "counter.fixed.test.ts";
+    let fixed = json(
+        &project.tear(&[
+            "export",
+            "counter.tear.ts",
+            "counter-ts",
+            "--replay",
+            &token,
+            "--out",
+            fixed_file,
+        ]),
+        0,
+    );
+    assert_eq!(fixed["reproducedFailure"], false, "{fixed}");
+    let fixed_code = fixed["code"].as_str().unwrap();
+    assert!(!fixed_code.contains("bug:"), "{fixed_code}");
+    let run = project.bun(fixed_file);
+    assert!(run.status.success(), "the fixed app passes: {}", said(&run));
+}
+
+#[test]
+fn a_service_step_exports_as_act_and_runs() {
+    let project = Project::new();
+    project.install("service.tear.ts", fixtures::SERVICE_EXPORT);
+    let token = capture_token_for(
+        &project,
+        "service.tear.ts",
+        &["--plant-bug", "--runs", "20"],
+    );
+
+    let bug = json(
+        &project.tear(&[
+            "export",
+            "service.tear.ts",
+            "--plant-bug",
+            "--include-bug",
+            "--replay",
+            &token,
+            "--out",
+            "service.bug.test.ts",
+        ]),
+        0,
+    );
+    let code = bug["code"].as_str().unwrap();
+    assert_valid_ts(code);
+    assert!(code.contains("await h.act({ llm: {"), "{code}");
+    assert!(!code.contains("await h.after("), "{code}");
+
+    let run = project.bun("service.bug.test.ts");
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the buggy app must fail: {}",
+        said(&run)
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("charge-answer"),
+        "{}",
+        said(&run)
+    );
+
+    let fixed = json(
+        &project.tear(&[
+            "export",
+            "service.tear.ts",
+            "--replay",
+            &token,
+            "--out",
+            "service.fixed.test.ts",
+        ]),
+        0,
+    );
+    assert!(
+        fixed["code"]
+            .as_str()
+            .unwrap()
+            .contains("await h.act({ llm: {"),
+        "{fixed}"
+    );
+    let run = project.bun("service.fixed.test.ts");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "the fixed app passes: {}",
+        said(&run)
+    );
+}
+
+#[test]
+fn export_runners_change_only_the_test_import() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+
+    for (runner, import) in [
+        ("vitest", "import { test } from \"vitest\";"),
+        ("jest", "import { test } from \"@jest/globals\";"),
+        ("bun", "import { test } from \"bun:test\";"),
+    ] {
+        let meta = json(
+            &project.tear(&[
+                "export",
+                "counter.tear.ts",
+                "--plant-bug",
+                "--replay",
+                &token,
+                "--runner",
+                runner,
+                "--json",
+            ]),
+            0,
+        );
+        assert_eq!(meta["runner"], runner, "{meta}");
+        let code = meta["code"].as_str().unwrap();
+        assert_valid_ts(code);
+        assert!(code.contains(import), "{runner}: {code}");
+        assert!(
+            code.contains("import { dst, openTest } from \"@anomaly/tear/dst\";"),
+            "{runner}: {code}"
+        );
+    }
+}
+
+#[test]
+fn export_from_a_recording_needs_no_token_on_the_command_line() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    let rec = project.path().join("rec");
+    let recorded = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--replay",
+            &token,
+            "--record",
+            rec.to_str().unwrap(),
+        ]),
+        1,
+    );
+    assert!(recorded["recording"].is_object(), "{recorded}");
+
+    let out = project.path().join("from-record.test.ts");
+    let meta = json(
+        &project.tear(&[
+            "export",
+            "--from-record",
+            rec.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]),
+        0,
+    );
+    assert_eq!(meta["testId"], "counter-ts", "{meta}");
+    assert_eq!(meta["outPath"], out.to_str().unwrap(), "{meta}");
+    let code = std::fs::read_to_string(&out).unwrap();
+    assert_valid_ts(&code);
+    assert!(code.contains("counter.tear.ts"), "{code}");
+    assert!(code.contains("await h.act({ op: \"Inc\" });"), "{code}");
+    let run = project.bun("from-record.test.ts");
+    assert_eq!(run.status.code(), Some(0), "{}", said(&run));
+}
+
+#[test]
+fn pins_export_check_and_report_drift() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "counter.tear.ts",
+            &token,
+            "--plant-bug",
+            "--test",
+            "counter-ts",
+            "--id",
+            "counter-bug",
+            "--pins",
+            "tear.pins.json",
+            "--out-dir",
+            "regressions",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["action"], "pinned", "{pinned}");
+    assert_eq!(pinned["pin"]["kind"], "bug", "{pinned}");
+    assert_eq!(pinned["pin"]["test"], "counter-ts", "{pinned}");
+
+    let exported = json(
+        &project.tear(&["export", "--pins", "tear.pins.json", "--json"]),
+        0,
+    );
+    assert_eq!(exported["count"], 1, "{exported}");
+    assert_eq!(exported["written"], 1, "{exported}");
+    let generated = project.path().join("regressions/counter-bug.dst.test.ts");
+    assert!(generated.is_file());
+    assert_valid_ts(&std::fs::read_to_string(&generated).unwrap());
+
+    let check = project.tear_human(&["export", "--pins", "tear.pins.json", "--check"]);
+    assert_eq!(check.status.code(), Some(0), "{}", said(&check));
+    assert!(said(&check).contains("up-to-date"), "{}", said(&check));
+
+    let mut text = std::fs::read_to_string(&generated).unwrap();
+    text.push_str("// edited by hand\n");
+    std::fs::write(&generated, text).unwrap();
+    let stale = project.tear_human(&["export", "--pins", "tear.pins.json", "--check"]);
+    assert_eq!(stale.status.code(), Some(1), "{}", said(&stale));
+    assert!(said(&stale).contains("drift"), "{}", said(&stale));
+}
+
+#[test]
+fn prepare_component_reports_the_build_and_hits_it_again() {
+    let project = Project::new();
+    project.install("counter.tear.tsx", fixtures::COMPONENT);
+
+    let first = json(
+        &project.tear(&[
+            "export",
+            "--prepare-component",
+            "counter.tear.tsx",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(first["node"], "ui", "{first}");
+    assert_eq!(first["cached"], false, "{first}");
+    let out_dir = first["outDir"].as_str().unwrap();
+    let host_entry = first["hostEntryPath"].as_str().unwrap();
+    assert!(
+        std::path::Path::new(out_dir).join("index.html").is_file(),
+        "{first}"
+    );
+    assert!(std::path::Path::new(host_entry).is_file(), "{first}");
+    assert_eq!(first["hash"].as_str().unwrap().len(), 32, "{first}");
+
+    let again = json(
+        &project.tear(&[
+            "export",
+            "--prepare-component",
+            "counter.tear.tsx",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(again["cached"], true, "{again}");
+    assert_eq!(again["hash"], first["hash"], "{again}");
+}
+
+#[test]
+fn export_errors_exit_3() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let missing = project.tear(&["export", "counter.tear.ts"]);
+    assert_eq!(missing.status.code(), Some(3), "{}", said(&missing));
+    assert!(
+        said(&missing).contains("--replay") || said(&missing).contains("--from-record"),
+        "{}",
+        said(&missing)
+    );
+
+    let runner = project.tear(&[
+        "export",
+        "counter.tear.ts",
+        "--replay",
+        "tpbt1_dummy",
+        "--runner",
+        "mocha",
+    ]);
+    assert_eq!(runner.status.code(), Some(3), "{}", said(&runner));
+    assert!(said(&runner).contains("mocha"), "{}", said(&runner));
+
+    let token = project.tear(&["export", "counter.tear.ts", "--replay", "not_a_token"]);
+    assert_eq!(token.status.code(), Some(3), "{}", said(&token));
+
+    let unknown = project.tear(&["export", "counter.tear.ts", "--masks", "run"]);
+    assert_eq!(unknown.status.code(), Some(3), "{}", said(&unknown));
+    assert!(said(&unknown).contains("--masks"), "{}", said(&unknown));
+}

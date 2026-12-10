@@ -1,0 +1,713 @@
+---
+title: Test an HTTP JSON service
+description: Drive a small todo API over real HTTP from a Rust tear test, let tear find a planted id bug, then shrink and replay it.
+sidebar:
+  order: 1
+---
+
+import { Aside, FileTree, LinkCard, CardGrid, Steps } from '@astrojs/starlight/components';
+
+This guide tests a small HTTP JSON service from the outside, the way its clients see it. You write one test in Rust: it opens the service, lists the requests a client could make now, performs the chosen one over real HTTP, and checks the service when it's quiet. When the service gets something wrong, tear shrinks the failing sequence to the shortest one that still fails and gives you a token that replays it.
+
+**You'll build:** a todo service (`POST /todos`, `GET /todos/{id}`, `POST /todos/{id}/done`, `DELETE /todos/{id}`) and a `tear-host` test that drives it, including a planted id bug.
+
+**You'll need:** Rust (stable), the `tear` CLI and a checkout of the tear repository ([Installation](/tear-docs/start/installation/)).
+
+<Aside type="tip" title="When to use this">
+Use this pattern when your product is a service with a public API: REST or JSON-RPC endpoints, a gateway, a CLI that wraps one. The test describes requests and replies at that surface, so it survives refactors of everything behind it.
+
+Don't use it to copy your database or your internal modules. If what you want to check is one pure function (a parser, a serializer, a pricing rule), a [property test](/tear-docs/guides/property-tests-in-an-existing-project/) is shorter.
+</Aside>
+
+<Aside type="note" title="About this code">
+The crate on this page was built from this page exactly as shown, and every output below is copied from a real run of it. Your seeds and replay tokens will differ.
+</Aside>
+
+## The layout
+
+One standalone crate holds the service and its test. In a real project the service lives in its own crate; the test only needs a way to start it, or the address of one that's already running.
+
+<FileTree>
+- todo-api/
+  - Cargo.toml
+  - src/
+    - service.rs the HTTP service under test
+    - main.rs the test, and the host binary tear runs
+</FileTree>
+
+## Build the service
+
+<Steps>
+
+1. **Create the crate.**
+
+   Run this next to your tear checkout, so `todo-api/` and `tear/` are siblings:
+
+   ```sh
+   cargo new --bin todo-api
+   ```
+
+   Replace `Cargo.toml`:
+
+   ```toml title="todo-api/Cargo.toml"
+   [package]
+   name = "todo-api"
+   version = "0.1.0"
+   edition = "2021"
+   publish = false
+
+   [workspace]
+
+   [dependencies]
+   serde = { version = "1", features = ["derive"] }
+   serde_json = "1"
+   tear-host = { path = "../tear/crates/tear-host" }
+   ```
+
+   The empty `[workspace]` keeps the crate standalone, like the examples in the tear repository. `tear test` finds a Rust target by its `tear-host` dependency.
+
+2. **Write the service.**
+
+   This is a deliberately small HTTP/1.1 server on `std::net`, so the guide needs no web framework. It keeps todos in memory and hands out ids from a counter. It has one planted bug you can switch on: `Bug::ReuseId` computes the next id as "number of todos + 1", so after a delete a new todo can get an id that's already in use.
+
+   ```rust title="todo-api/src/service.rs"
+   //! A small JSON-over-HTTP todo service. In a real project this is your existing service.
+
+   use serde::Serialize;
+   use serde_json::{json, Value};
+   use std::io::{self, BufRead, BufReader, Read, Write};
+   use std::net::{SocketAddr, TcpListener, TcpStream};
+   use std::sync::atomic::{AtomicBool, Ordering};
+   use std::sync::{Arc, Mutex};
+   use std::thread;
+
+   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+   pub enum Bug {
+       None,
+       /// Hands out `len + 1` as the next id, so an id can come back after a delete.
+       ReuseId,
+   }
+
+   #[derive(Clone, Debug, Serialize)]
+   struct Todo {
+       id: u32,
+       title: String,
+       done: bool,
+   }
+
+   struct Store {
+       todos: Vec<Todo>,
+       next_id: u32,
+   }
+
+   /// A running service. Dropping it stops it and frees its port.
+   pub struct Service {
+       pub addr: SocketAddr,
+       stopping: Arc<AtomicBool>,
+   }
+
+   impl Drop for Service {
+       fn drop(&mut self) {
+           self.stopping.store(true, Ordering::SeqCst);
+           // Wake the accept loop so it sees the flag and drops the listener.
+           let _ = TcpStream::connect(self.addr);
+       }
+   }
+
+   /// Starts the service on a free local port.
+   pub fn start(bug: Bug) -> io::Result<Service> {
+       let listener = TcpListener::bind("127.0.0.1:0")?;
+       let addr = listener.local_addr()?;
+       let store = Arc::new(Mutex::new(Store {
+           todos: Vec::new(),
+           next_id: 1,
+       }));
+       let stopping = Arc::new(AtomicBool::new(false));
+       let stop = Arc::clone(&stopping);
+       thread::spawn(move || {
+           for conn in listener.incoming() {
+               if stop.load(Ordering::SeqCst) {
+                   break;
+               }
+               let Ok(stream) = conn else { continue };
+               let store = Arc::clone(&store);
+               thread::spawn(move || {
+                   let _ = handle(stream, &store, bug);
+               });
+           }
+       });
+       Ok(Service { addr, stopping })
+   }
+
+   fn handle(stream: TcpStream, store: &Mutex<Store>, bug: Bug) -> io::Result<()> {
+       let mut reader = BufReader::new(stream.try_clone()?);
+       let mut request_line = String::new();
+       reader.read_line(&mut request_line)?;
+       let mut parts = request_line.split_whitespace();
+       let method = parts.next().unwrap_or("").to_owned();
+       let path = parts.next().unwrap_or("").to_owned();
+
+       let mut content_length: usize = 0;
+       loop {
+           let mut line = String::new();
+           reader.read_line(&mut line)?;
+           let line = line.trim_end();
+           if line.is_empty() {
+               break;
+           }
+           if let Some((name, value)) = line.split_once(':') {
+               if name.eq_ignore_ascii_case("content-length") {
+                   content_length = value.trim().parse().unwrap_or(0);
+               }
+           }
+       }
+       let mut body = vec![0; content_length];
+       reader.read_exact(&mut body)?;
+
+       let (status, reply) = route(&method, &path, &body, store, bug);
+       respond(stream, status, reply)
+   }
+
+   fn route(
+       method: &str,
+       path: &str,
+       body: &[u8],
+       store: &Mutex<Store>,
+       bug: Bug,
+   ) -> (u16, Option<Value>) {
+       let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+       let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+       match (method, segments.as_slice()) {
+           ("GET", ["todos"]) => (200, Some(json!(store.todos))),
+           ("POST", ["todos"]) => {
+               let title = serde_json::from_slice::<Value>(body)
+                   .ok()
+                   .and_then(|v| v.get("title").and_then(Value::as_str).map(str::to_owned));
+               let Some(title) = title.filter(|t| !t.is_empty()) else {
+                   return (400, Some(json!({ "error": "title is required" })));
+               };
+               let id = match bug {
+                   Bug::ReuseId => store.todos.len() as u32 + 1,
+                   Bug::None => store.next_id,
+               };
+               store.next_id += 1;
+               let todo = Todo { id, title, done: false };
+               store.todos.push(todo.clone());
+               (201, Some(json!(todo)))
+           }
+           (_, ["todos", id, rest @ ..]) => {
+               let Ok(id) = id.parse::<u32>() else {
+                   return (404, Some(json!({ "error": "not found" })));
+               };
+               let Some(index) = store.todos.iter().position(|t| t.id == id) else {
+                   return (404, Some(json!({ "error": "not found" })));
+               };
+               match (method, rest) {
+                   ("GET", []) => (200, Some(json!(store.todos[index]))),
+                   ("POST", ["done"]) => {
+                       store.todos[index].done = true;
+                       (200, Some(json!(store.todos[index])))
+                   }
+                   ("DELETE", []) => {
+                       store.todos.remove(index);
+                       (204, None)
+                   }
+                   _ => (405, Some(json!({ "error": "method not allowed" }))),
+               }
+           }
+           _ => (404, Some(json!({ "error": "not found" }))),
+       }
+   }
+
+   fn respond(mut stream: TcpStream, status: u16, body: Option<Value>) -> io::Result<()> {
+       let reason = match status {
+           200 => "OK",
+           201 => "Created",
+           204 => "No Content",
+           400 => "Bad Request",
+           404 => "Not Found",
+           _ => "Method Not Allowed",
+       };
+       let payload = body.map(|b| b.to_string()).unwrap_or_default();
+       write!(
+           stream,
+           "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+           payload.len()
+       )?;
+       stream.flush()
+   }
+   ```
+
+</Steps>
+
+## Write the test
+
+<Steps>
+
+3. **Describe what the client sends and sees.**
+
+   The test owns three types: the requests a client can make, the reply it sees, and an optional reference state. The reference state is not a second implementation of the service. It's only what the test needs to predict each reply and to compare at quiet: which todos should exist and which id comes next.
+
+   The service is a **local host**: `TodoHost` opens it, performs one HTTP request per action and returns the reply, and observes how many todos it holds. The **test** composes that host, lists the requests a client can make by reading the running service, and keeps the oracle.
+
+   ```rust title="todo-api/src/main.rs"
+   //! The todo service as a local host, and its test: choices read the running service,
+   //! each reply is checked against the optional reference state, and `check` asserts the
+   //! invariants at quiet.
+
+   mod service;
+
+   use serde::{Deserialize, Serialize};
+   use serde_json::{json, Value};
+   use std::collections::{BTreeMap, BTreeSet};
+   use std::io::{Read, Write};
+   use std::net::TcpStream;
+   use tear_host::{
+       expect_eq, g, serve_tests, Choice, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo,
+       World,
+   };
+
+   /// One request a client can make.
+   #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+   pub enum TodoAction {
+       Create { title: String },
+       Get { id: u32 },
+       Complete { id: u32 },
+       Delete { id: u32 },
+   }
+
+   /// What the client sees: the status code and the JSON body (null when empty).
+   #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+   pub struct HttpReply {
+       pub status: u16,
+       pub body: Value,
+   }
+
+   #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+   pub struct Todo {
+       pub title: String,
+       pub done: bool,
+   }
+
+   /// The optional reference state: the todos the service should hold, and the next id.
+   #[derive(Clone, Debug, Default, Serialize)]
+   pub struct TodoState {
+       pub todos: BTreeMap<u32, Todo>,
+       pub next_id: u32,
+   }
+
+   fn todo_json(id: u32, todo: &Todo) -> Value {
+       json!({ "id": id, "title": todo.title, "done": todo.done })
+   }
+
+   fn not_found() -> HttpReply {
+       HttpReply {
+           status: 404,
+           body: json!({ "error": "not found" }),
+       }
+   }
+
+   /// Sends one HTTP request to the running service.
+   fn request(
+       service: &service::Service,
+       method: &str,
+       path: &str,
+       body: Option<Value>,
+   ) -> Result<HttpReply, String> {
+       let addr = service.addr;
+       let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+       let payload = body.map(|b| b.to_string()).unwrap_or_default();
+       write!(
+           stream,
+           "{method} {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+           payload.len()
+       )
+       .map_err(|e| format!("send request: {e}"))?;
+
+       let mut raw = String::new();
+       stream
+           .read_to_string(&mut raw)
+           .map_err(|e| format!("read response: {e}"))?;
+       let (head, body) = raw.split_once("\r\n\r\n").ok_or("malformed HTTP response")?;
+       let status: u16 = head
+           .split_whitespace()
+           .nth(1)
+           .and_then(|s| s.parse().ok())
+           .ok_or("malformed status line")?;
+       let body = if body.is_empty() {
+           Value::Null
+       } else {
+           serde_json::from_str(body).map_err(|e| format!("bad JSON body: {e}"))?
+       };
+       Ok(HttpReply { status, body })
+   }
+
+   /// The todos the service holds now, by id.
+   fn list(service: &service::Service) -> Result<Vec<(u32, Todo)>, String> {
+       let reply = request(service, "GET", "/todos", None)?;
+       let todos = reply
+           .body
+           .as_array()
+           .ok_or("GET /todos didn't return a list")?
+           .iter()
+           .map(|todo| {
+               let id = todo["id"].as_u64().unwrap_or(0) as u32;
+               let title = todo["title"].as_str().unwrap_or("").to_owned();
+               let done = todo["done"].as_bool().unwrap_or(false);
+               (id, Todo { title, done })
+           })
+           .collect();
+       Ok(todos)
+   }
+   ```
+
+   **What just happened.** `TodoAction` is the wire shape the engine stores in a replay token; serialising it as `{"Create":{"title":"a"}}` keeps the tokens readable. `HttpReply` is deliberately the raw status and body. When a reply is wrong, tear reports the difference field by field by JSON Pointer (here `/body/id`), so there's no need to parse replies into richer types first.
+
+4. **Predict each reply and record what happened.**
+
+   ```rust title="todo-api/src/main.rs (continued)"
+   /// What the service must reply to `action`, given the reference state.
+   fn expected_reply(state: &TodoState, action: &TodoAction) -> HttpReply {
+       let todo = |id: u32| state.todos.get(&id).map(|todo| (id, todo));
+       match action {
+           TodoAction::Create { title } => {
+               let id = state.next_id;
+               let todo = Todo {
+                   title: title.clone(),
+                   done: false,
+               };
+               HttpReply {
+                   status: 201,
+                   body: todo_json(id, &todo),
+               }
+           }
+           TodoAction::Get { id } => match todo(*id) {
+               Some((id, todo)) => HttpReply {
+                   status: 200,
+                   body: todo_json(id, todo),
+               },
+               None => not_found(),
+           },
+           TodoAction::Complete { id } => match todo(*id) {
+               Some((id, todo)) => {
+                   let done = Todo {
+                       title: todo.title.clone(),
+                       done: true,
+                   };
+                   HttpReply {
+                       status: 200,
+                       body: todo_json(id, &done),
+                   }
+               }
+               None => not_found(),
+           },
+           TodoAction::Delete { id } => {
+               if state.todos.contains_key(id) {
+                   HttpReply {
+                       status: 204,
+                       body: Value::Null,
+                   }
+               } else {
+                   not_found()
+               }
+           }
+       }
+   }
+
+   /// Records a successful action in the reference state.
+   fn record(state: &mut TodoState, action: &TodoAction) {
+       match action {
+           TodoAction::Create { title } => {
+               state.todos.insert(
+                   state.next_id,
+                   Todo {
+                       title: title.clone(),
+                       done: false,
+                   },
+               );
+               state.next_id += 1;
+           }
+           TodoAction::Get { .. } => {}
+           TodoAction::Complete { id } => {
+               if let Some(mut todo) = state.todos.remove(id) {
+                   todo.done = true;
+                   state.todos.insert(*id, todo);
+               }
+           }
+           TodoAction::Delete { id } => {
+               state.todos.remove(id);
+           }
+       }
+   }
+   ```
+
+5. **Open and drive the service as a host.**
+
+   ```rust title="todo-api/src/main.rs (continued)"
+   /// The todo service a test opens: one HTTP server in the test's own process.
+   struct TodoHost;
+
+   impl Host for TodoHost {
+       type App = service::Service;
+       type Action = TodoAction;
+       type Reply = HttpReply;
+       type Snap = Value;
+
+       fn open(&self, ctx: &HostCtx) -> Result<service::Service, Failure> {
+           let bug = match ctx.bug.as_deref() {
+               Some("reuse-id") => service::Bug::ReuseId,
+               _ => service::Bug::None,
+           };
+           service::start(bug)
+               .map_err(|e| Failure::assert("start", format!("start the service: {e}")))
+       }
+
+       fn act(
+           &self,
+           app: &mut service::Service,
+           action: TodoAction,
+           _ctx: &HostCtx,
+       ) -> Result<HttpReply, Failure> {
+           match action {
+               TodoAction::Create { title } => {
+                   request(app, "POST", "/todos", Some(json!({ "title": title })))
+               }
+               TodoAction::Get { id } => request(app, "GET", &format!("/todos/{id}"), None),
+               TodoAction::Complete { id } => {
+                   request(app, "POST", &format!("/todos/{id}/done"), None)
+               }
+               TodoAction::Delete { id } => {
+                   request(app, "DELETE", &format!("/todos/{id}"), None)
+               }
+           }
+           .map_err(|e| Failure::assert("http", e))
+       }
+
+       fn observe(&self, app: &service::Service, _ctx: &HostCtx) -> Option<Value> {
+           list(app)
+               .map(|todos| json!({ "todos": todos.len() }))
+               .ok()
+       }
+   }
+   ```
+
+   `open` starts a fresh service for each trial on a free port, so no state leaks between trials; `ctx.bug` selects the planted bug. `act` performs the request over real HTTP and returns the reply. `observe` is the snapshot recordings and `tear view` show; it is optional.
+
+6. **Compose the host and write the test.**
+
+   ```rust title="todo-api/src/main.rs (continued)"
+   struct TodoTest;
+
+   impl Test for TodoTest {
+       type State = TodoState;
+       type Action = TodoAction;
+
+       fn info(&self) -> TestInfo {
+           TestInfo {
+               id: "todo-api".to_owned(),
+               description: Some("the todo HTTP JSON service, driven over real HTTP".to_owned()),
+               max_steps: Some(12),
+               bug: Some("reuse-id".to_owned()),
+               services: None,
+               hosts: vec!["todo".to_owned()],
+               concurrency: None,
+               allow_pending: None,
+               processes: None,
+           }
+       }
+
+       fn hosts(&self) -> Hosts {
+           Hosts::new().host("todo", TodoHost)
+       }
+
+       fn state(&self) -> TodoState {
+           TodoState {
+               todos: BTreeMap::new(),
+               next_id: 1,
+           }
+       }
+
+       fn choices(&self, w: &World<'_, TodoState>) -> Vec<Choice<TodoAction>> {
+           let todos = list(w.app::<service::Service>("todo")).unwrap_or_default();
+           let mut out = vec![
+               Choice::generated(
+                   "create",
+                   g::object([(
+                       "Create",
+                       g::object([("title", g::alphanumeric().min_len(1).max_len(8))]),
+                   )]),
+               )
+               .weight(3),
+               Choice::exact(TodoAction::Create {
+                   title: "milk".to_owned(),
+               }),
+           ];
+           for (id, todo) in &todos {
+               out.push(Choice::exact(TodoAction::Get { id: *id }));
+               if !todo.done {
+                   out.push(Choice::exact(TodoAction::Complete { id: *id }));
+               }
+               out.push(Choice::exact(TodoAction::Delete { id: *id }));
+           }
+           // An id that isn't in use, so the 404 path gets exercised too.
+           let missing = todos.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+           out.push(Choice::exact(TodoAction::Get { id: missing }));
+           out
+       }
+
+       fn act(&self, w: &mut World<'_, TodoState>, action: TodoAction) -> Result<(), Failure> {
+           w.send("todo", action);
+           Ok(())
+       }
+
+       fn reply(
+           &self,
+           w: &mut World<'_, TodoState>,
+           sent: &Sent,
+           reply: Value,
+       ) -> Result<(), Failure> {
+           let action = sent.decode::<TodoAction>()?;
+           let reply: HttpReply = serde_json::from_value(reply)
+               .map_err(|e| Failure::assert("reply", format!("invalid HTTP reply: {e}")))?;
+           expect_eq!("reply", reply, expected_reply(w.state, &action));
+           record(w.state, &action);
+           Ok(())
+       }
+
+       fn check(&self, w: &World<'_, TodoState>) -> Result<(), Failure> {
+           let todos = list(w.app::<service::Service>("todo"))
+               .map_err(|e| Failure::assert("http", e))?;
+           let mut seen = BTreeSet::new();
+           for (id, _) in &todos {
+               if !seen.insert(*id) {
+                   return Err(Failure::assert(
+                       "ids-unique",
+                       format!("id {id} appears twice"),
+                   ));
+               }
+           }
+           expect_eq!("todos-agree", todos.len(), w.state.todos.len());
+           Ok(())
+       }
+   }
+   ```
+
+   **What just happened.**
+
+   - **`choices`** reads the running service. The generated `create` is the interesting case; fixed creates of `"milk"` give the shrinker a short alternative. Existing todos get `Get`, `Complete` and `Delete`; a missing id gets `Get` so the 404 path is exercised. An empty list would end the trial early.
+   - **`act`** only sends: tear performs the send after it returns, and the host's `act` does the HTTP request.
+   - **`reply`** compares the whole reply with the expected one, then records it in the reference state. Because the state is still the pre-action one, `expected_reply` sees the id the create should get. `expect_eq!` returns `Failure::mismatch`, so the engine reports the first differing field.
+   - **`check`** runs at quiet after boot and every step. It reads `GET /todos` and asserts the ids are unique and the service has the todos the reference state predicts.
+   - **`observe`** returns a bare snapshot for recordings and `tear view`.
+
+7. **Serve the test.**
+
+   ```rust title="todo-api/src/main.rs (continued)"
+   fn main() {
+       let tests: Vec<Box<dyn tear_host::ErasedTest>> = vec![Box::new(TodoTest)];
+       if let Err(err) = serve_tests(tests) {
+           eprintln!("todo-api host error: {err}");
+           std::process::exit(1);
+       }
+   }
+   ```
+
+   `serve_tests` serves one or more tests on the channel tear gives the process. Started by hand it reads stdin and writes stdout; either way the protocol never shares a stream with your app's own output.
+
+</Steps>
+
+## Run it
+
+<Steps>
+
+8. **Run the healthy service.**
+
+   From the directory that holds `todo-api/`:
+
+   ```sh
+   tear test todo-api
+   ```
+
+   ```text
+   PASS test todo-api (todo-api/Cargo.toml) — 50/50 passed, 0 failed (600 steps)
+   ```
+
+   tear builds the crate's binary, starts it once and runs each trial through `open`, `choices`, `act`, `reply` and `check`. Every request the test offers is a real HTTP request to a fresh service.
+
+9. **Plant the id bug.**
+
+   ```sh
+   tear test todo-api --plant-bug
+   ```
+
+   The report names the assertion and the field that differs:
+
+   ```text
+   FAIL test todo-api (todo-api/Cargo.toml) — 1/2 passed, 1 failed (22 steps)
+     failed: assert:reply@/body/id (assert)
+       act assertion reply failed at step 3: {"body":{"done":false,"id":1,"title":"a"},"status":201} != {"body":{"done":false,"id":2,"title":"a"},"status":201}
+       expected: {"body":{"done":false,"id":2,"title":"a"},"status":201}
+       observed: {"body":{"done":false,"id":1,"title":"a"},"status":201}
+       at /body/id: expected 2, observed 1
+       shrunk from 10 to 3 steps in 46 trials
+     steps:
+       1. Create({"title":"a"})
+          state: {"next_id":2,"todos":{"1":{"done":false,"title":"a"}}}
+       2. Delete({"id":1})
+          state: {"next_id":2,"todos":{}}
+       3. Create({"title":"a"})
+          failure: assert:reply@/body/id (reply): …
+     replay: tear test todo-api/Cargo.toml --test todo-api --plant-bug --replay tpbt1_…
+   ```
+
+   Read it from the bottom up. The **steps** are the shrunk run: create a todo (it gets id 1), delete it, create another. The reference state says the second todo gets id 2; the buggy service counts the remaining todos and says 1. The shrinker dropped every step that wasn't needed and shortened the generated titles to `"a"`, keeping only changes that still fail the same way. The **identity** `assert:reply@/body/id` names the assertion and the field that differs, so shrinking stays on this bug and doesn't drift to another.
+
+   The first run that failed was ten steps long. `shrunk from 10 to 3 steps in 46 trials` says how much work that took. With `--json` the same report is structured data.
+
+10. **Replay it.**
+
+    Copy the `replay:` line from your report:
+
+    ```sh
+    tear test todo-api --plant-bug --replay tpbt1_...   # fails again: exit code 1
+    tear test todo-api --fixed --replay tpbt1_...       # same steps, healthy service: exit code 0
+    ```
+
+    ```text
+    $ tear test todo-api --plant-bug --replay tpbt1_…
+    FAIL test todo-api replay — reproduced the failure (3 steps)
+      failed: assert:reply@/body/id (assert)
+        at /body/id: expected 2, observed 1
+      ...
+    $ tear test todo-api --fixed --replay tpbt1_…
+    PASS test todo-api replay — passed (3 steps)
+    ```
+
+    The token holds the run's seed and the drawn choices, so it replays the same requests in the same order. Fix the bug in `service.rs` (use `store.next_id` unconditionally) and the replay passes even with `--plant-bug`.
+
+11. **Watch the run.**
+
+    ```sh
+    tear test todo-api --plant-bug --record ./rec
+    tear view ./rec
+    ```
+
+    `--record` keeps the trial the run ends on: every step, every action's reply, and the reference state before and after it. `tear view` serves a player; the `Model` pill shows the state diff, and `--info` prints a summary instead of opening a browser.
+
+</Steps>
+
+<Aside type="caution" title="What the test can't see">
+The test checks the service at its HTTP surface and at quiet. Requests that never reach the server, private methods, database rows and logs are outside it. Add them to `check` only when the service can observe them the way a client would.
+</Aside>
+
+## Where to go next
+
+- Requests that run concurrently: [Concurrency](/tear-docs/mbt/concurrency/) covers `concurrency` and a host's `round`.
+- A product that calls another service (payments, an LLM, OAuth): [External services](/tear-docs/mbt/external-services/).
+- Every `tear-host` type and signature: [Rust API](/tear-docs/reference/rust-api/).
+- The protocol between tear and a host: [Host protocol](/tear-docs/reference/host-protocol/).
+
+<CardGrid>
+  <LinkCard title="Test a TypeScript app" href="/tear-docs/guides/typescript-app/" description="The same shape in TypeScript, with a lost-update race in a concurrent step." />
+  <LinkCard title="Reading failures" href="/tear-docs/mbt/failures/" description="Failure identities, field differences, shrinking and replay." />
+</CardGrid>

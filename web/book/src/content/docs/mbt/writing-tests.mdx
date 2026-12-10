@@ -1,0 +1,692 @@
+---
+title: Writing a test
+description: "The test object in full: hosts, the world, choices, sends and replies, assertions, optional state, known bugs, and the Rust and Swift traits."
+sidebar:
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A tear test is one object. It composes the **hosts** that run real apps, lists what can happen next, performs an action by sending it to a host, receives each reply, and checks what must hold. This page is the reference for that object in TypeScript, Rust and Swift.
+
+<Aside type="tip" title="When to use this">
+Read this page while writing your first test, then keep it open as a reference. Start with [Overview](/tear-docs/mbt/overview/) if you haven't seen a test yet. If your test drives several apps that talk to each other, the hooks are the same and the world has more snapshots: see [Deterministic tests](/tear-docs/mbt/systems/).
+</Aside>
+
+## Start from a scaffold
+
+`tear init my-test --kind test` writes a package and one `my-test.tear.ts` file. This is what it contains:
+
+```ts title="my-test.tear.ts"
+import { assert, choice, expect, host, test } from "@anomaly/tear/mbt";
+
+type Action = { Add: { n: number } };
+type App = { total: number; bug: boolean };
+type State = { promised: number };
+type Snap = { total: number };
+
+const counterHost = host<App, Action, Snap, Snap>({
+  open: (ctx) => ({ total: 0, bug: ctx.bug === "skip" }),
+  act(app, action) {
+    app.total += action.Add.n;
+    if (app.bug && app.total >= 3) app.total += 1;
+    return { total: app.total };
+  },
+  observe: (app) => ({ total: app.total }),
+});
+
+export default test<Action, State>({
+  id: "my-test",
+  description: "a counter whose planted bug skips a count",
+  maxSteps: 12,
+  bug: "skip",
+  hosts: { counter: counterHost },
+  state: (): State => ({ promised: 0 }),
+  choices: () => [
+    choice({ Add: { n: 1 } }, 3),
+    choice({ Add: { n: 2 } }),
+  ],
+  act(w, action) {
+    w.hosts.counter.send(action);
+    w.state.promised += action.Add.n;
+  },
+  check(w) {
+    expect(w.apps.counter.total, "total").toEqual(w.state.promised);
+  },
+});
+```
+
+Run it:
+
+```sh
+tear test my-test.tear.ts
+tear test my-test.tear.ts --plant-bug
+```
+
+Without `--plant-bug`, `ctx.bug` is undefined and the counter is correct. With it, the app reads `"skip"` and the test's oracle catches the extra count. That is the point of a planted bug: see the test fail before you trust it.
+
+## `test()` fields
+
+The declaration is checked when the file loads. `id` must be a non-empty string, `choices` must be a function, `hosts` must name at least one host, `maxSteps` must be at least 1, `concurrency` at least 2, and a test's hosts are all local (`host({...})`) or all process hosts (`js()`, `effectHost()`, `browser()`, `cloudflare()`).
+
+| Field | Type | What it does |
+|---|---|---|
+| `id` | `string` | The test's name in reports and filters. Required, non-empty. |
+| `description` | `string` | One line shown by `describe` and the viewer. |
+| `maxSteps` | `number` | The default step limit. `tear test --max-steps` overrides it; without either, 32. |
+| `bug` | `string` | The name of the app's planted bug. `--plant-bug` sends it to each host's `open` as `ctx.bug`; `--bug-name` sends a named one. |
+| `services` | `string[]` | Fake services the run opens stand-ins for. See [External services](/tear-docs/mbt/external-services/). |
+| `links` | `Record<string, string[]>` | Who may talk to whom. Process hosts only: see [Deterministic tests](/tear-docs/mbt/systems/). |
+| `horizonMs` | `number` | How far time moves by itself at quiet, per step. Process hosts only; default 250, and `0` holds time. |
+| `concurrency` | `number` | At least 2: up to that many actions are drawn into one step and acted in the same tick. |
+| `allowPending` | `boolean` | Sends still pending at the trial's end are OK. |
+| `hosts` | `Record<string, Host>` | Every host the test composes, by the name actions and snapshots use. |
+| `state` | `() => State` | Makes the optional state at open. Omit it and `w.state` is `undefined`. |
+| `choices` | `(w) => Choice<Act>[]` | What can happen now. Synchronous and read-only. An empty list ends the trial (it passes). |
+| `act` | `(w, action) => void` | Carries the action out: sends, service replies, environment changes. May update `w.state` and assert. |
+| `reply` | `(w, sent, reply) => void` | One call per host reply, in completion order. May update `w.state` and assert. |
+| `check` | `(w) => void` | Read-only invariants at quiet after boot and every step. |
+
+`tear test` prints `describe` before it opens anything, so `id`, `description`, `maxSteps`, `bug`, `services`, `links`, `horizonMs`, `concurrency` and `allowPending` are read without starting an app. Keep them plain values: don't open an app at module load.
+
+## Hosts
+
+A **local host** runs one real app in the test's own process. Declare it with `host({...})`:
+
+```ts
+export const storeHost = host<Store, Act, Reply, Snap>({
+  open: (ctx) => new Store(ctx.bug),
+  act: (store, action, ctx) => store.apply(action),
+  observe: (store) => store.snapshot(),
+  settle: async (store) => store.flush(),
+  close: (store) => store.close(),
+});
+```
+
+The host's `open`, `act`, `observe`, `settle`, `scheduler`, `round` and `close` hooks receive the live app and the same **`ctx`** for the trial:
+
+| `ctx` field | What it is |
+|---|---|
+| `seed` | The trial's seed, as a `bigint`. |
+| `bug` | The planted bug this trial runs, or undefined. |
+| `services` | The stand-in services' base URLs, by name. |
+| `dataDir` | A directory the app may keep files in. |
+| `sharedDir` | A directory every host of the trial shares; undefined for one host. |
+| `recordDir` | Where the host may write recorder files; undefined when tear isn't recording. |
+| `clock` | The trial's virtual clock, for `clock: "virtual"`; otherwise undefined. |
+
+The host hooks and their capabilities are on [Hosts](/tear-docs/mbt/hosts/).
+
+A **process host** runs one app in a process of its own: `js({...})`, `effectHost({...})`, `browser({...})` and `cloudflare({...})`. Put them in the same `hosts` map:
+
+```ts
+import { js } from "@anomaly/tear/host/js";
+import { clientHost } from "./hosts/client.ts";
+
+export default test<Act, State>({
+  id: "chat",
+  hosts: { client: clientHost, server: js({ main: new URL("./app/server.ts", import.meta.url) }) },
+  links: { client: ["server"] },
+  // …
+});
+```
+
+A local host's app is at `w.apps.<name>` for read-only use in `choices` and `check`. A process host's app stays in its own process; the test sees its snapshot at `w.snapshots.<name>` and its traffic in `w.deliveries`. Mixing local and process hosts in one test is refused.
+
+## The world `w`
+
+The same object reaches `choices`, `act`, `reply` and `check`. `choices` and `check` get a read-only view: `w.state` is frozen in `check` and assigning to it throws, and a hook that does work while only being read fails as `settle-did-work`.
+
+| Field | What it is |
+|---|---|
+| `state` | The optional state made by `state()` at open. `undefined` when the test has no `state`. |
+| `step` | 0 at boot, then 1, 2, … for each step. |
+| `seed` | The trial's seed, as a `bigint`. |
+| `bug` | The planted bug this trial runs, or undefined. |
+| `nowNs` | The trial's clock, in Unix-epoch nanoseconds. |
+| `snapshots` | Every host's snapshot at quiet, by host name. Typed from each local host's `observe`. |
+| `apps` | Every local host's live app, by host name. Empty when every host runs in its own process. |
+| `calls` | The calls the app has open at its stand-in services, as of this hook. |
+| `events` | The events emitted during the current step. |
+| `deliveries` | The messages the switch delivered during the step. Process hosts only. |
+| `hosts` | Each host's send handle: `w.hosts.client.send(action)`. |
+| `services` | Each declared service's reply handle: `w.services.llm.reply(call, part)`. |
+| `env` | The environment's commands: `hold`, `release`, `advance`, `cut`, `restart`, `evict`. |
+| `emit` | Records an event at the current step: `w.emit(name, data?)`. |
+
+An **open call** is what a stand-in service has received:
+
+| Field | What it is |
+|---|---|
+| `id` | The engine's name for the call, in arrival order: `llm#1`, `llm#2`, … |
+| `service` | The fake service's name (`"llm"`). |
+| `method`, `path` | The request line. |
+| `headers` | `Record<string, string \| string[]>`. |
+| `body` | Parsed JSON when the content type says JSON, a string when it's UTF-8, else `{ bytes }` with base64. |
+| `started` | Whether the app has sent anything yet. A connection can open before its request. |
+
+## Choices read the app
+
+`choices` returns the actions the app accepts right now. It may read the app, `w.state`, `w.calls` and `w.events`. It must be synchronous and read-only: it may not act, wait, schedule work or deliver a message. If it does, tear fails the step with `settle-did-work` rather than run on a moving app.
+
+```ts title="examples/rare-path-ts/rare-path.tear.ts (excerpt)"
+function uploadChoices(store: UploadStore): Choice<Act>[] {
+  const out: Choice<Act>[] = [];
+  const status = store.status();
+  if (store.isOpen()) {
+    if (status.chunks < 4) {
+      out.push(generated("chunk", g.object({ op: "Chunk" as const, bytes: g.alphanumeric() }), 10));
+    }
+    if (status.chunks > 0) out.push(choice({ op: "Commit" }, 3));
+    out.push(choice({ op: "Abort" }));
+  } else {
+    out.push(choice({ op: "Begin" }, 3));
+  }
+  out.push(choice({ op: "Status" }, 10));
+  out.push(generated("note", g.object({ op: "Note" as const, text: g.alphanumeric() }), 10));
+  return out;
+}
+```
+
+Because the choices come from the app, an action is only ever offered when it makes sense. You don't enumerate legal states or write a transition table.
+
+- **`choice(action, weight = 1)`** offers one exact action.
+- **`generated(name, gen, weight = 1)`** offers a family: the engine draws the action from `gen` and records the draw. Generated values shrink with the rest of the run.
+
+An empty list ends the trial early and the trial passes. A weight is relative: a choice with weight 3 is drawn three times as often as one with weight 1.
+
+`--weight` tunes weights from the command line by the action's tag or the generated choice's name: `--weight Commit=10`, `--weight chunk=0` (only when nothing else is offered), or `--weight note=2`.
+
+### How a choice is recorded
+
+A step records which entry was picked by its **position** in the list, not by the action itself. A list whose length or order changes with state therefore shrinks poorly: a smaller run can offer a shorter list, and the position kept from a larger run then picks a different entry. Keep the order stable: put choices that are always available first, and append conditional ones at the end in a fixed order, even while they are unavailable. For families of values, prefer `generated(name, …)` over one entry per value, so the family keeps one position whatever it draws. Editing `choices` (adding, removing or reordering entries) can also make an old replay token pick a different action or fail. A test generated by `tear export` stores the concrete actions, so it keeps replaying the same steps across such edits; a pin in `tear.pins.json` stores the token itself, so re-pin it (`tear pin`) when an edit invalidates its choices.
+
+```ts
+choices: (w) => [
+  choice({ op: "Status" }), // always available, so its position never moves
+  ...(w.state.open ? [choice({ op: "Commit" })] : []),
+  ...(w.state.open && w.state.chunks > 0 ? [choice({ op: "Abort" })] : []),
+],
+```
+
+## Generated values
+
+A generator is data, not code: the engine turns it into a [tear-pbt](/tear-docs/pbt/overview/) generator and draws it from its own choice tape, so draws replay and shrink exactly. The descriptions are the same JSON in TypeScript, Rust and Swift.
+
+| TypeScript | Draws |
+|---|---|
+| `g.constant(value)` | The value itself; draws nothing. |
+| `g.bool()` | `true` or `false`. |
+| `g.int(min, max)` | An integer in `min..=max`. |
+| `g.string({ charset?, minLen?, maxLen? })` | A string; `charset` is `"unicode"` by default. |
+| `g.alphanumeric({ minLen?, maxLen? })` | Letters and digits. |
+| `g.ascii({ minLen?, maxLen? })` | ASCII characters. |
+| `g.asciiPrintable({ minLen?, maxLen? })` | Printable ASCII characters. |
+| `g.element(values)` | One of `values`. |
+| `g.oneOf(gen, …)` | A value from one of the generators. |
+| `g.frequency([weight, gen], …)` | A value from one branch, by weight. |
+| `g.option(gen)` | The generator's value, or `null`. |
+| `g.array(gen, { minLen?, maxLen? })` | An array of the element generator. |
+| `g.tuple(gen, …)` | A tuple, one value per part in order. |
+| `g.object(fields, order?)` | An object drawn field by field. Plain values become constants. |
+
+`g.object` draws fields in author order. Pass `order` when the keys are integer-like and the author's order matters, because JSON would otherwise sort them.
+
+In Rust the builders are `g::constant`, `g::boolean` (not `bool`), `g::int`, `g::string`, `g::string_with`, `g::alphanumeric`, `g::ascii`, `g::ascii_printable`, `g::element`, `g::one_of`, `g::frequency`, `g::option`, `g::array`, `g::tuple` and `g::object`; `min_len` and `max_len` are methods on `GenDesc`. In Swift they are `g.constant`, `g.bool()`, `g.int`, `g.string(charset:minLen:maxLen:)`, `g.alphanumeric`, `g.ascii`, `g.asciiPrintable`, `g.element`, `g.oneOf`, `g.frequency`, `g.option`, `g.array`, `g.tuple` and `g.object`.
+
+## `act`: send, reply, assert
+
+`act` carries one action out. State changes only here and in `reply`; `choices` and `check` are read-only. An action can do three things:
+
+- **Send to a host.** `w.hosts.<name>.send(action)` records the send, returns its `Sent` record, and the host's reply arrives in `reply`.
+- **Answer a service call.** `w.services.<name>.reply(callId, part)` delivers a reply part to an open call. See [External services](/tear-docs/mbt/external-services/).
+- **Move the environment.** `w.env.hold("client>edge")`, `release`, `advance(ms)`, `cut`, `restart(host)` and `evict(node)`. Holding, cutting and restarting are for process hosts; `advance` also moves a local host on a virtual clock.
+
+Commands recorded in `act` are performed **after it returns, in call order**. `send` returns immediately; `act` must not wait for a reply. A local host's `send` runs inside `act`, so a local test may not send to a host after it replies to a service in the same action (tear refuses it: split the action in two); a concurrent step may not mix host sends with service replies or environment changes. This is what lets a test send to one host, then send to another, and see both replies later:
+
+```ts title="examples/seat-booking/booking.system.ts (excerpt)"
+act(w, action) {
+  if ("client" in action) {
+    w.hosts.client.send(action.client);
+    return;
+  }
+  if ("llm" in action) {
+    w.services.llm.reply(action.llm.call, action.llm.part);
+    return;
+  }
+  switch (action.env.kind) {
+    case "hold": w.env.hold(action.env.link); break;
+    case "release": w.env.release(action.env.link); break;
+    case "advance": w.env.advance(action.env.by.ms); break;
+  }
+}
+```
+
+If `act` is omitted, tear performs the action by its outer key:
+
+- `{ <host>: action }` → `w.hosts.<host>.send(action)`
+- `{ <service>: { call, part } }` → `w.services.<service>.reply(call, part)`
+- `{ env: { kind, … } }` → the matching `w.env.*`
+
+The action builders `env.hold(link)`, `env.release(link)`, `env.advance(ms)`, `env.cut(link)`, `env.restart(host)`, `env.evict(node)` and `service(name, callId, part)` return those action objects, so a default-`act` test can write `choice(env.advance(250))` or `choice(service("llm", call.id, reply.sseJson({ delta: "Hel" })))`.
+
+## `reply`: one call per host reply
+
+`reply(w, sent, reply)` runs once for every host reply that arrived during the step, in completion order. For a local host that is the same step the send was made in; for a process host the reply may arrive in a later step. `sent` is the record `send` returned:
+
+```ts
+interface Sent<A> {
+  readonly id: string;   // "client#1", unique in the trial
+  readonly step: number; // the step the send was made in
+  readonly host: string;
+  readonly action: A;
+}
+```
+
+Use it to assert the reply and update the oracle:
+
+```ts title="examples/rare-path-ts/rare-path.tear.ts (excerpt)"
+reply(w, _sent, reply) {
+  expect(reply as Status, "reply").toEqual({ committed: w.state.committed, chunks: w.state.chunks });
+},
+```
+
+A failure inside `reply` is reported at the step the reply arrived, naming the sent step: `reply to client/pay (sent in step 2)`. Assertions there have the identity `assert:<name>`; a reply the test never handles is not a failure, but a send still pending at the trial's end is, unless `allowPending` is set.
+
+## `check`: what must always hold
+
+`check` runs at quiet after boot and after every step. It takes the world, reads the snapshots and state, and throws on a broken invariant. It may be async, because it may need to read a file or ask the app a question that settles. It may not change anything: `w.state` is frozen, and assigning to it (or into it) throws `check is read-only`, which the report names `error:check`.
+
+```ts title="examples/rare-path-ts/rare-path.tear.ts (excerpt)"
+check(w) {
+  expect(w.snapshots.store, "status").toEqual({
+    committed: w.state.committed,
+    chunks: w.state.chunks,
+  });
+}
+```
+
+`check` is where a race is caught. A single reply can look fine while two overlapping actions leave the app in a state neither would produce alone; `check` sees the state after both. Keep it an invariant that holds at rest, not a restatement of the last reply.
+
+## Optional state
+
+A test can keep its own small record of what should be true. It is made once at open by `state()`, lives in the host process for the trial (in the driver process for process hosts), and is updated by `act` and `reply`. `choices` and `check` read it.
+
+```ts
+interface Ref {
+  committed: number;
+  chunks: number;
+}
+
+export default test<Act, Ref>({
+  // …
+  state: () => ({ committed: 0, chunks: 0 }),
+  act(w, a) {
+    apply(w.state, a);
+    w.hosts.store.send(a);
+  },
+  check(w) {
+    expect(w.snapshots.store, "status").toEqual({
+      committed: w.state.committed,
+      chunks: w.state.chunks,
+    });
+  },
+});
+```
+
+The state is optional in both senses:
+
+- **You don't need one.** If the app can answer every question through `choices`, `act`, `reply` and `check`, omit `state` and `w.state` is `undefined`.
+- **It needn't mirror the app.** Keep only what the app can't tell you: what a lost reply promised, which request is the newest, whether the user cancelled. A few fields are usually enough.
+
+State is not a second implementation. If you find yourself copying the app's data model into it, ask what an assertion on the app itself could check instead. State is also not persisted: a fresh trial makes a fresh one.
+
+State must be JSON: bigints, `Map`, `Set`, functions, `undefined` inside arrays and cycles fail under the `state` phase, naming the path (`error:state`: `state.held[2] is a Set`). Every step's report shows a `state:` line when the test keeps one, and the viewer's Model pill displays it; with no state, the line and the pill are absent.
+
+## Assertions and identities
+
+The assertion calls fail a step. They all throw a `TestFailure`, and the host sends it to tear as structured data: `name`, `message`, and optionally `expected`, `observed` and `pattern`. Every call requires a name.
+
+| Call | Fails when |
+|---|---|
+| `expect(actual, name).toEqual(expected)` | The values differ deeply: object keys and array order both matter. |
+| `expect(actual, name).toMatch(pattern)` | `actual` doesn't contain `pattern`: every field the pattern names must match; fields it doesn't name are ignored. Pattern arrays must have the same length. |
+| `assert(cond, name, message?)` | `cond` is falsy. |
+| `fail(name, message?)` | Always. |
+| `knownBug(name)` | Never directly: it marks a known bug. See below. |
+
+### Identities
+
+An identity is what tear keeps fixed while shrinking and what a report's `failed:` line names. It is built from the assertion's name and, when there is a structural difference, the path where the values differ.
+
+| Situation | Identity |
+|---|---|
+| `assert(held, "held")` | `assert:held` |
+| `expect(x, "reply")` differing at `/committed` | `assert:reply@/committed` |
+| An ordinary `Error` thrown in `choices` | `error:choices` |
+| A send still pending at the trial's end | `pending-act:client:pay` |
+| `knownBug("abort_drops_commit")` under `--masks run` | `known-bug:abort_drops_commit` |
+
+The rules behind the table:
+
+- **The name is the assertion's.** A difference adds its JSON Pointer path: `/committed`, `/sessions/s1/busy`, `/items/0/id`. When the whole value differs, there's no `@` part.
+- **A changed variant adds it too.** When an enum-like value changes to a different variant, the identity gets `:variant:{observed}`, so a bug that returns `Busy` instead of `Idle` shrinks separately from one that returns the wrong number.
+- **Anything else adds the phase.** A thrown `Error` that isn't a `TestFailure` becomes `error:{phase}`, with phases `open`, `choices`, `act`, `reply`, `check`, `settle` and `close`.
+
+Here is the identity in a real failure from `examples/rare-path-ts`:
+
+```text
+$ tear test examples/rare-path-ts/rare-path.tear.ts --plant-bug --runs 5
+FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 0/1 passed, 1 failed (22 steps)
+  failed: assert:reply@/committed (assert)
+    reply assertion reply failed at step 6: reply to store/Abort (sent in step 6): expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
+    expected: {"committed":1,"chunks":0}
+    observed: {"committed":0,"chunks":0}
+    at /committed: expected 1, observed 0
+    shrunk from 22 to 6 steps in 50 trials
+  steps:
+    1. Begin
+       reply: {"commands":[]}
+       state: {"committed":0,"chunks":0}
+    …
+    6. Abort
+       state: {"committed":1,"chunks":0}
+       failure: assert:reply@/committed (reply): reply to store/Abort (sent in step 6): expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
+  replay:  tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMGAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAQUAAAAAAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAgUAAAAANvs5sQ
+```
+
+The report elides steps 2–5 with `…` above; the full report lists them. `assert:reply@/committed` says the `reply` assertion differed at `/committed`, not at `/chunks`. A different field is a different failure and shrinks on its own.
+
+Shrinking keeps the identity fixed, so a report never swaps the bug it is chasing partway through. The [failures page](/tear-docs/mbt/failures/) covers the report and the diff in detail.
+
+## Known bugs
+
+When you know about a bug and are fixing it elsewhere, mark it instead of hiding the run:
+
+```ts title="examples/rare-path-ts/rare-path-triaged.tear.ts (excerpt)"
+import { expect, knownBug, test } from "@anomaly/tear/mbt";
+
+reply(w, _sent, reply) {
+  if (w.state.committed > 0 && (reply as Status).committed < w.state.committed) {
+    knownBug("abort_drops_commit");
+  }
+  expect(reply as Status, "reply").toEqual({ committed: w.state.committed, chunks: w.state.chunks });
+},
+```
+
+`knownBug` throws a special `TestFailure`; it can be thrown from any hook. What happens next depends on `--masks`:
+
+| `--masks` | What happens |
+|---|---|
+| `skip` (default) | The trial ends cleanly, the verdict says `PASS (masked)`, the report counts `masked: {name} xN`, and the run continues. |
+| `stop` | The trial ends cleanly and the remaining runs stop, so a known bug doesn't waste them. |
+| `run` | The trial fails with identity `known-bug:{name}`, shrinks, and prints a replay token. |
+
+```text
+$ tear test examples/rare-path-ts/rare-path-triaged.tear.ts --plant-bug --runs 10
+PASS (masked) test rare-path-triaged-ts (examples/rare-path-ts/rare-path-triaged.tear.ts) — 10/10 passed, 0 failed (237 steps)
+  masked: abort_drops_commit x1 (known bugs hit and skipped; --masks run fails on them)
+```
+
+Under `--masks run` the same test reports `failed: known-bug:abort_drops_commit`. Choose `run` once the fix is in to turn the known bug into a normal regression.
+
+There are no choice-level masks. Mark the step, not the choice.
+
+## How a step runs
+
+```text
+choices(w) → draw → act(w, action) → perform the recorded commands
+           → settle to quiet → observe snapshots
+           → reply(w, sent, reply) for each host reply that arrived
+           → check(w)
+```
+
+Boot is the same without the draw: open every host, settle, observe, check. The first failure ends the trial; tear shrinks it and prints the replay command.
+
+## Several tests in one file
+
+Export a test as the default and any others by name. The default is served first, then named tests by id:
+
+```ts
+export default test({ id: "main", /* … */ });
+export const triaged = test({ id: "triaged", /* … */ });
+```
+
+`tear test file.tear.ts triaged` runs one of them. A positional that exists on disk is a target; anything else filters test ids.
+
+## Composition
+
+A test is a value, and `test()` accepts a spread of another test:
+
+```ts
+test({
+  ...base,
+  id: "base-triaged",
+  check(w) {
+    base.check?.(w);
+    // more checks
+  },
+});
+```
+
+Hosts are reusable values: declare one with `host()` and use it in as many tests as you like.
+
+## Rust: `tear_host::Host` and `Test`
+
+A Rust test is a host binary. Implement `Host` for the app, then `Test` over the named hosts the test composes, and serve them with `serve_tests`:
+
+```rust title="src/main.rs"
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tear_host::{
+    expect_eq, serve_tests, Choice, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo, World,
+};
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Action {
+    Increment,
+    Reset,
+}
+
+#[derive(Default, Serialize)]
+struct State {
+    count: u64,
+}
+
+struct Counter {
+    count: u64,
+    stale_reset: bool,
+}
+
+struct CounterHost;
+
+impl Host for CounterHost {
+    type App = Counter;
+    type Action = Action;
+    type Reply = u64;
+    type Snap = Value;
+
+    fn open(&self, ctx: &HostCtx) -> Result<Counter, Failure> {
+        Ok(Counter { count: 0, stale_reset: ctx.bug.as_deref() == Some("stale-reset") })
+    }
+
+    fn act(&self, app: &mut Counter, action: Action, _ctx: &HostCtx) -> Result<u64, Failure> {
+        match action {
+            Action::Increment => app.count = (app.count + 1).min(4),
+            Action::Reset if !(app.stale_reset && app.count >= 2) => app.count = 0,
+            Action::Reset => {}
+        }
+        Ok(app.count)
+    }
+
+    fn observe(&self, app: &Counter, _ctx: &HostCtx) -> Option<Value> {
+        Some(serde_json::json!({ "count": app.count }))
+    }
+}
+
+struct CounterTest;
+
+impl Test for CounterTest {
+    type State = State;
+    type Action = Action;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "counter".to_owned(),
+            description: Some("a counter".to_owned()),
+            max_steps: Some(12),
+            bug: Some("stale-reset".to_owned()),
+            services: None,
+            hosts: vec!["counter".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host("counter", CounterHost)
+    }
+
+    fn state(&self) -> State {
+        State::default()
+    }
+
+    fn choices(&self, _w: &World<'_, State>) -> Vec<Choice<Action>> {
+        vec![
+            Choice::exact(Action::Increment).weight(2),
+            Choice::exact(Action::Reset),
+        ]
+    }
+
+    fn act(&self, w: &mut World<'_, State>, action: Action) -> Result<(), Failure> {
+        match action {
+            Action::Increment => w.state.count = (w.state.count + 1).min(4),
+            Action::Reset => w.state.count = 0,
+        }
+        w.send("counter", action);
+        Ok(())
+    }
+
+    fn reply(&self, w: &mut World<'_, State>, _sent: &Sent, reply: Value) -> Result<(), Failure> {
+        let count = serde_json::from_value::<u64>(reply)
+            .map_err(|e| Failure::assert("reply", format!("not a count: {e}")))?;
+        expect_eq!("reply", count, w.state.count);
+        Ok(())
+    }
+
+    fn check(&self, w: &World<'_, State>) -> Result<(), Failure> {
+        expect_eq!("count", w.app::<Counter>("counter").count, w.state.count);
+        Ok(())
+    }
+}
+
+fn main() {
+    let tests: Vec<Box<dyn tear_host::ErasedTest>> = vec![Box::new(CounterTest)];
+    serve_tests(tests).expect("serve the counter host");
+}
+```
+
+The pieces that differ from TypeScript:
+
+- **`Host` holds the app.** `open`, `act`, `observe`, `settle`, `scheduler`, `next_timer_ns`, `round` and `close` are the host's; the test never owns the app.
+- **`Test` holds the logic.** `hosts()` returns the named hosts; `state()` makes a fresh state at open (no `Default` requirement); `act` records sends with `w.send(host, action)` and service replies with `w.reply_service(service, call, part)`; `reply` gets a `Sent` and the reply as `serde_json::Value`; `check` reads `w.snapshots`, `w.app` and `w.state`.
+- **`World` spells fields in snake case.** `state`, `step`, `seed`, `bug`, `now_ns`, `snapshots`, `apps`, `calls`, `events`, and `env` with `hold`, `release`, `advance`, `cut`, `restart` and `evict`.
+- **`Failure` is the error type.** `Failure::assert(name, message)`, `Failure::mismatch(name, expected, observed)` and `Failure::known_bug(name)` map to the same wire shape. `expect_eq!("name", observed, expected)` is the shorthand for a comparison.
+
+`tear test path/to/Cargo.toml` builds the crate and runs its binary as the host. A crate directory works too, and a crate is discovered when it depends on `tear-host`. To run a binary that isn't a crate target, pass `tear test --host '<command>'`.
+
+## Swift: `TearHost.TearTest`
+
+A Swift host is a `TearHostApp` plus a `TearTest`, served by `serveTests`:
+
+```swift title="Sources/CounterHost/main.swift"
+import Foundation
+import TearHost
+
+struct Increment: Codable, Sendable { let by: Int }
+struct Value: Encodable, Sendable { let count: Int }
+struct Ref: Codable, Sendable { var count = 0 }
+
+final class Counter: TearHostApp, @unchecked Sendable {
+    typealias Action = Increment
+    typealias Reply = Value
+    typealias Snap = JSONValue
+
+    private let lock = NSLock()
+    private var count = 0
+
+    init(ctx: HostCtx) {}
+
+    func act(_ action: Increment, ctx: HostCtx) throws -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        count += action.by
+        return Value(count: count)
+    }
+
+    func observe(ctx: HostCtx) -> JSONValue? {
+        lock.lock()
+        defer { lock.unlock() }
+        return .object(["count": .int(Int64(count))])
+    }
+}
+
+struct CounterTest: TearTest {
+    func info() -> TestInfo {
+        TestInfo(id: "counter", maxSteps: 12, hosts: ["counter"])
+    }
+
+    func hosts() -> [String: AnyTearHost] {
+        ["counter": AnyTearHost(Counter.self)]
+    }
+
+    func state() -> Ref { Ref() }
+
+    func choices(_ w: World<Ref>) -> [Choice<Increment>] {
+        [.exact(Increment(by: 1), weight: 3)]
+    }
+
+    func act(_ w: inout World<Ref>, _ action: Increment) throws {
+        _ = w.send("counter", action)
+    }
+
+    func reply(_ w: inout World<Ref>, _ sent: Sent, _ reply: JSONValue) throws {
+        let value = try decodeJSON(reply, as: Value.self)
+        w.state.count = value.count
+        try expect(value.count, "count-agrees").toEqual(w.state.count)
+    }
+
+    func check(_ w: World<Ref>) throws {
+        let app = w.app("counter", Counter.self)
+        app.lock.lock()
+        let count = app.count
+        app.lock.unlock()
+        try expect(count, "state-agrees").toEqual(w.state.count)
+    }
+}
+
+serveTests([AnyTearTest(CounterTest())])
+```
+
+- **`TearHostApp` is the app.** `init(ctx:)` opens it, `act` drives it, `observe` snapshots it, and `round`, `settle`, `close` and `nextTimerNs` are optional.
+- **`TearTest` is the test.** `hosts()` names the apps, `state()` makes the optional state, `act` records `w.send` and `w.replyService`, `reply` receives each `Sent` and reply, and `check` is read-only.
+- **Failures are `TestFailure` values.** `TestFailure.assert(name, message)`, `TestFailure.mismatch(name:expected:observed:)` and `TestFailure.knownBug(name)`. `expect(actual, "name")` and `assert(condition, "name")` require a name.
+- **`World` carries `state`, `step`, `seed`, `bug`, `nowNs`, `snapshots`, `apps`, `calls`, `events`, `send`, `replyService` and `env`.**
+
+`tear init my-host --kind host --lang swift` writes a package. Build it, then point tear at the binary:
+
+```sh
+tear test --host '.build/debug/my-host'
+```
+
+## Run it
+
+```sh
+tear test my-test.tear.ts
+tear test my-test.tear.ts --plant-bug --runs 200
+tear test my-test.tear.ts --test my-test --replay tpbt1_…
+tear test examples/counter --plant-bug
+```
+
+With no target, `tear test` finds tests, process-host tests, components and Rust crates around the current directory (and the repository's `examples/`). [Guided runs](/tear-docs/mbt/guided-runs/) explains runs, seeds, shrinking and replay tokens; [Failures](/tear-docs/mbt/failures/) explains the report.

@@ -1,0 +1,12 @@
+# A Worker and two Durable Object classes for the gate, alarm, storage-order and close-handshake tests.
+name = "fidelity"
+main = "worker.ts"
+compatibility_date = "2026-07-30"
+
+[[durable_objects.bindings]]
+name = "FID"
+class_name = "Fid"
+
+[[durable_objects.bindings]]
+name = "BARE"
+class_name = "Bare"

@@ -1,0 +1,219 @@
+#![cfg(unix)]
+//! `tear init`: a TypeScript test and TypeScript/Rust host processes that `tear test` then runs.
+
+mod support;
+
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Output};
+use support::{json, repo_root, said, tear_bin};
+
+fn init(dest: &Path, args: &[&str]) -> Output {
+    Command::new(tear_bin())
+        .arg("init")
+        .arg(dest)
+        .args(args)
+        .current_dir(repo_root())
+        .output()
+        .expect("run tear init")
+}
+
+fn json_out(out: &Output, code: i32) -> Value {
+    json(out, code)
+}
+
+fn bun_install(dest: &Path) {
+    let out = Command::new(support::bun())
+        .arg("install")
+        .current_dir(dest)
+        .output()
+        .expect("run bun install");
+    assert!(
+        out.status.success(),
+        "bun install failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn tear(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(tear_bin())
+        .arg("--json")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run tear")
+}
+
+#[test]
+fn init_test_scaffolds_a_typescript_test_that_tear_finds_and_shrinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("demo-test");
+    let out = init(&dest, &["--kind", "test"]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("PASS initialized test"), "{text}");
+    assert!(text.contains("next: tear test"), "{text}");
+    assert!(dest.join("package.json").is_file());
+    assert!(dest.join("demo-test.tear.ts").is_file());
+    assert!(dest.join("README.md").is_file());
+    bun_install(&dest);
+
+    let file = dest.join("demo-test.tear.ts");
+    let file = file.to_str().unwrap();
+    let passing = json_out(&tear(&dest, &["test", file, "--runs", "3"]), 0);
+    assert_eq!(passing["testId"], "demo-test", "{passing}");
+    assert_eq!(passing["passed"], 3, "{passing}");
+
+    let failing = json_out(
+        &tear(&dest, &["test", file, "--plant-bug", "--runs", "50"]),
+        1,
+    );
+    assert_eq!(failing["testId"], "demo-test", "{failing}");
+    assert_eq!(
+        failing["failure"]["origin"]["operator"], "assert:total",
+        "{failing}"
+    );
+    assert!(
+        failing["failure"]["kind"]["expected"].is_number(),
+        "{failing}"
+    );
+    let token = failing["failure"]["replayToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replayed = json_out(
+        &tear(&dest, &["test", file, "--plant-bug", "--replay", &token]),
+        1,
+    );
+    assert_eq!(replayed["reproducedFailure"], true, "{replayed}");
+}
+
+#[test]
+fn init_host_typescript_serves_its_test_to_tear() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("ts-counter-host");
+    let out = init(&dest, &["--kind", "host", "--lang", "typescript"]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("bun host.ts"), "{text}");
+    assert!(
+        text.contains("https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx"),
+        "{text}"
+    );
+    assert!(dest.join("package.json").is_file());
+    assert!(dest.join("host.ts").is_file());
+    assert!(dest.join("README.md").is_file());
+    bun_install(&dest);
+
+    let command = format!("{} {}", support::bun(), dest.join("host.ts").display());
+    let passing = json_out(
+        &tear(&repo_root(), &["test", "--host", &command, "--runs", "3"]),
+        0,
+    );
+    assert_eq!(passing["testId"], "counter", "{passing}");
+    assert_eq!(passing["passed"], 3, "{passing}");
+}
+
+#[test]
+fn init_host_rust_builds_a_crate_tear_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("rust-counter-host");
+    let out = init(&dest, &["--kind", "host", "--lang", "rust"]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("cargo run"), "{text}");
+    assert!(
+        text.contains("https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx"),
+        "{text}"
+    );
+    assert!(dest.join("Cargo.toml").is_file());
+    assert!(dest.join("src/main.rs").is_file());
+    assert!(dest.join("README.md").is_file());
+
+    let manifest = dest.join("Cargo.toml");
+    let passing = json_out(
+        &tear(&dest, &["test", manifest.to_str().unwrap(), "--runs", "2"]),
+        0,
+    );
+    assert_eq!(passing["testId"], "counter", "{passing}");
+    assert_eq!(passing["passed"], 2, "{passing}");
+}
+
+#[test]
+#[ignore = "slow: builds a Swift package with swift build -j 2"]
+fn init_host_swift_builds_a_package_tear_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("swift-counter-host");
+    let out = init(&dest, &["--kind", "host", "--lang", "swift"]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(dest.join("Package.swift").is_file());
+    assert!(dest.join("Sources/swift-counter-host/main.swift").is_file());
+    let build = Command::new("swift")
+        .args(["build", "-j", "2", "--package-path"])
+        .arg(&dest)
+        .output()
+        .expect("run swift build");
+    assert!(
+        build.status.success(),
+        "swift build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+}
+
+#[test]
+fn init_help_names_the_kinds_and_tear_path_refuses_a_directory_that_is_not_tear() {
+    let help = Command::new(tear_bin())
+        .args(["init", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--kind test|pbt|host"), "{text}");
+    assert!(text.contains("--tear-path"), "{text}");
+
+    let temp = tempfile::tempdir().unwrap();
+    let fake = temp.path().join("not-tear");
+    std::fs::create_dir_all(&fake).unwrap();
+    let bad_dest = temp.path().join("should-fail");
+    let bad = init(
+        &bad_dest,
+        &[
+            "--kind",
+            "host",
+            "--lang",
+            "rust",
+            "--tear-path",
+            fake.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(3), "{}", said(&bad));
+    assert!(said(&bad).contains("--tear-path"), "{}", said(&bad));
+    assert!(!bad_dest.exists(), "a failed init creates nothing");
+
+    let mbt = init(&temp.path().join("old-model"), &["--kind", "mbt"]);
+    assert_eq!(mbt.status.code(), Some(3), "{}", said(&mbt));
+    assert!(said(&mbt).contains("--kind mbt"), "{}", said(&mbt));
+
+    let good_dest = temp.path().join("explicit-host");
+    let good = Command::new(tear_bin())
+        .args([
+            "init",
+            good_dest.to_str().unwrap(),
+            "--kind",
+            "host",
+            "--lang",
+            "typescript",
+            "--tear-path",
+            repo_root().to_str().unwrap(),
+            "--json",
+        ])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(good.status.success(), "{}", said(&good));
+    let doc: Value = serde_json::from_slice(&good.stdout).expect("valid JSON output");
+    assert_eq!(doc["kind"], "host");
+    assert_eq!(doc["language"], "typescript");
+}

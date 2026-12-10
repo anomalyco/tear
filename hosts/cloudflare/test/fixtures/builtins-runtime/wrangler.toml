@@ -1,0 +1,8 @@
+# A Worker and one plain Durable Object class, for cloudflare({ runtime: builtins() }).
+name = "builtins"
+main = "worker.ts"
+compatibility_date = "2026-07-30"
+
+[[durable_objects.bindings]]
+name = "TIMERS"
+class_name = "Timers"

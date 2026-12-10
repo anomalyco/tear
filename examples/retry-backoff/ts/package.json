@@ -1,0 +1,17 @@
+{
+  "name": "tear-example-retry-backoff-ts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "test:tear": "tear test retry.tear.ts --runs 40",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anomaly/tear": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "tear-pbt-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "tear's property-based testing engine with no I/O: generators, choice tapes, shrinking and replay tokens"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }

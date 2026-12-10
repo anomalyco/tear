@@ -1,0 +1,395 @@
+//! A replay token records a choice by its position in `choices()`. When the list no longer
+//! offers that position, replay says so instead of picking a different action.
+
+#[path = "support/single.rs"]
+mod single;
+
+use serde_json::{json, Value};
+use single::{choice, named, Did, FakeApp};
+use tear_mbt_core::run::{HostError, Opened};
+use tear_mbt_core::tape::{encode_token, StatefulHeader, StatefulTape, StepFrame, StepPhase, Tape};
+use tear_mbt_core::test::{ChoiceWire, OpenCall, TestInfo};
+use tear_mbt_core::{
+    drive_system, replay_guided, replay_system, run_guided, ActionWeight, GuidedConfig,
+    HostAdapter, HostReply, StepCommand, StepNext, SystemAdapter, SystemAnswer, SystemConfig,
+    SystemNeed, SystemReply, SystemRunConfig, SystemStepCommand, SystemStepNext, SystemStepper,
+    TestStepper,
+};
+use tear_pbt_core::{ChoiceAtom, PlainTape};
+use tear_protocol::{DriverReply, DriverReplyOutcome};
+
+/// Offers three choices, whatever its state.
+struct Three;
+
+impl FakeApp for Three {
+    fn test(&self) -> TestInfo {
+        single::info("three", 4)
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, _bug: Option<&str>) -> Result<Opened, HostError> {
+        Ok(Opened::default())
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        Ok(vec![
+            choice(json!({ "kind": "a" })),
+            choice(json!({ "kind": "b" })),
+            choice(json!({ "kind": "c" })),
+        ])
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        Ok(Did::null())
+    }
+}
+
+fn config() -> GuidedConfig<'static> {
+    GuidedConfig::new().with_test("three")
+}
+
+#[test]
+fn a_token_whose_choice_is_no_longer_offered_fails_with_a_hint() {
+    // Recorded when the step offered eight choices, at index 5.
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![StepFrame::new(
+            StepPhase::Fuzz,
+            ChoiceAtom::new(5, 8, 0),
+            PlainTape::default(),
+            Vec::new(),
+        )],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+
+    let mut host = single::Adapter::new(Three);
+    let report = replay_guided(&mut host, &token, &config()).expect("a stateful token");
+    let failure = report.failure.expect("the token cannot replay");
+    assert_eq!(failure.origin.operator, "error:choices");
+    assert_eq!(failure.step, Some(0));
+    assert!(
+        failure.kind.message().contains(
+            "the token picks choice 6 at step 1, but choices() offered 3: the test's choices changed since this token was recorded"
+        ),
+        "{:?}",
+        failure.kind.message()
+    );
+}
+
+#[test]
+fn a_token_whose_choice_is_still_offered_replays() {
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![StepFrame::new(
+            StepPhase::Fuzz,
+            ChoiceAtom::new(2, 3, 0),
+            PlainTape::default(),
+            Vec::new(),
+        )],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+
+    let mut host = single::Adapter::new(Three);
+    let report = replay_guided(&mut host, &token, &config()).expect("a stateful token");
+    assert!(report.is_ok(), "{:?}", report.failure);
+    assert_eq!(report.total_steps, 1);
+}
+
+/// Offers one more choice after each act: the last one is always the real action, so every
+/// step records the list's last position.
+struct Growing {
+    acts: usize,
+}
+
+impl FakeApp for Growing {
+    fn test(&self) -> TestInfo {
+        single::info("growing", 4)
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, _bug: Option<&str>) -> Result<Opened, HostError> {
+        self.acts = 0;
+        Ok(Opened::default())
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        let mut out = Vec::new();
+        for _ in 0..self.acts {
+            out.push(choice(json!({ "kind": "skip" })));
+        }
+        out.push(choice(json!({ "kind": "go" })));
+        Ok(out)
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        self.acts += 1;
+        if self.acts == 3 {
+            return Err(HostError::assertion(named(
+                "ThirdAct",
+                "the third act fails",
+            )));
+        }
+        Ok(Did::null())
+    }
+}
+
+/// Deleting a step shortens `choices()` at the steps after it, so a shrink candidate's recorded
+/// position is routinely past the list. That is not a stale token: the candidate clamps, as it did
+/// before replay warned about stale choices, and the stale-choice hint is never a second bug.
+#[test]
+fn a_shrink_candidate_whose_choices_shrank_does_not_report_a_stale_choice() {
+    let weights = [ActionWeight::new("skip", 0)];
+    let mut host = single::Adapter::new(Growing { acts: 0 });
+    let report = run_guided(
+        &mut host,
+        &GuidedConfig::new()
+            .with_test("growing")
+            .with_seed(1)
+            .with_runs(1)
+            .with_action_weights(&weights),
+    );
+    let failure = report.failure.expect("the third act fails");
+    assert_eq!(failure.origin.operator, "assert:ThirdAct");
+    assert!(
+        report.secondary_failures.is_empty(),
+        "{:?}",
+        report
+            .secondary_failures
+            .iter()
+            .map(|f| f.origin.operator.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A frame recorded when the step offered eight choices, at index 5.
+fn stale_frame() -> StepFrame {
+    StepFrame::new(
+        StepPhase::Fuzz,
+        ChoiceAtom::new(5, 8, 0),
+        PlainTape::default(),
+        Vec::new(),
+    )
+}
+
+fn quiet_driver() -> SystemReply {
+    Ok(SystemAnswer::Driver(DriverReply {
+        id: 0,
+        outcome: DriverReplyOutcome::Plain,
+        state: None,
+    }))
+}
+
+/// A one-host system whose driver offers `choices` and whose host does nothing.
+struct SystemChoices {
+    choices: Vec<Value>,
+}
+
+impl SystemAdapter for SystemChoices {
+    fn answer(&mut self, need: SystemNeed) -> SystemReply {
+        match need {
+            SystemNeed::Open { .. } | SystemNeed::Turn { .. } | SystemNeed::Close { .. } => {
+                Ok(SystemAnswer::Host(HostReply::quiet()))
+            }
+            SystemNeed::Settle { .. } => {
+                let mut reply = HostReply::quiet();
+                reply.result = Some(json!({}));
+                Ok(SystemAnswer::Host(reply))
+            }
+            SystemNeed::DriverOpen { .. }
+            | SystemNeed::DriverReply { .. }
+            | SystemNeed::DriverCheck { .. }
+            | SystemNeed::DriverClose => quiet_driver(),
+            SystemNeed::DriverChoices { .. } => {
+                let choices: Vec<Value> = self
+                    .choices
+                    .iter()
+                    .map(|action| json!({ "action": action }))
+                    .collect();
+                let result = single::raw(&json!({ "choices": choices }));
+                Ok(SystemAnswer::Driver(DriverReply {
+                    id: 0,
+                    outcome: DriverReplyOutcome::Result(result),
+                    state: None,
+                }))
+            }
+            other => panic!("unexpected need {other:?}"),
+        }
+    }
+}
+
+fn three_actions() -> Vec<Value> {
+    vec![
+        json!({ "app": { "kind": "a" } }),
+        json!({ "app": { "kind": "b" } }),
+        json!({ "app": { "kind": "c" } }),
+    ]
+}
+
+fn system_config() -> SystemRunConfig<'static> {
+    SystemRunConfig {
+        runs: 1,
+        seed: 1,
+        max_steps: 4,
+        test_id: "three".to_owned(),
+        ..SystemRunConfig::default()
+    }
+}
+
+fn one_host() -> SystemConfig {
+    SystemConfig::new([("app", vec!["app"])], Vec::<String>::new())
+}
+
+#[test]
+fn a_system_replay_whose_choice_is_no_longer_offered_fails_with_a_hint() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![stale_frame()],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoices {
+        choices: three_actions(),
+    };
+    let report = drive_system(
+        replay_system(&sys, &rc, &token).expect("a stateful token"),
+        &mut hosts,
+    );
+    let (origin, failure) = report.failure.expect("the token cannot replay");
+    assert_eq!(origin.operator, "error:choices");
+    assert!(
+        failure.message().contains(
+            "the token picks choice 6 at step 1, but choices() offered 3: the test's choices changed since this token was recorded"
+        ),
+        "{:?}",
+        failure.message()
+    );
+}
+
+#[test]
+fn a_system_replay_whose_choices_are_now_empty_fails_instead_of_passing() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![stale_frame()],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoices {
+        choices: Vec::new(),
+    };
+    let report = drive_system(
+        replay_system(&sys, &rc, &token).expect("a stateful token"),
+        &mut hosts,
+    );
+    let (origin, failure) = report.failure.expect("the token cannot replay");
+    assert_eq!(origin.operator, "error:choices");
+    assert!(
+        failure.message().contains("choices() offered 0"),
+        "{:?}",
+        failure.message()
+    );
+}
+
+#[test]
+fn a_system_stepper_replay_whose_choice_is_no_longer_offered_fails_with_a_hint() {
+    let sys = one_host();
+    let rc = system_config();
+    let mut hosts = SystemChoices {
+        choices: three_actions(),
+    };
+    let mut stepper = SystemStepper::new(&sys, &rc, 1);
+    let booted = loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Booted(boot) => break boot,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(booted.failure.is_none(), "{:?}", booted.failure);
+    assert_eq!(booted.choices.len(), 3);
+    stepper.send(SystemStepCommand::Step {
+        choice: 0,
+        frame: Some(stale_frame()),
+    });
+    let stepped = loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Stepped(step) => break step,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let failure = stepped.failure.expect("the stale frame fails");
+    assert_eq!(failure.origin("three").operator, "error:choices");
+    assert!(
+        failure.message().contains(
+            "the token picks choice 6 at step 1, but choices() offered 3: the test's choices changed since this token was recorded"
+        ),
+        "{:?}",
+        failure.message()
+    );
+    assert_eq!(stepped.step.failures.len(), 1);
+    assert!(
+        stepped.step.failures[0].contains("choices() offered 3"),
+        "{:?}",
+        stepped.step.failures
+    );
+    stepper.send(SystemStepCommand::Close);
+    loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Closed => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_stepper_replay_whose_choice_is_no_longer_offered_fails_with_a_hint() {
+    let cfg = config();
+    let mut host = single::Adapter::new(Three);
+    let mut stepper = TestStepper::new(&cfg, 1);
+    let booted = loop {
+        match stepper.next() {
+            StepNext::Need(need) => stepper.report(host.answer(need)),
+            StepNext::Booted(boot) => break boot,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(booted.failure.is_none(), "{:?}", booted.failure);
+    assert_eq!(booted.choices.len(), 3);
+    stepper.send(StepCommand::Step {
+        choice: 0,
+        frame: Some(stale_frame()),
+    });
+    let stepped = loop {
+        match stepper.next() {
+            StepNext::Need(need) => stepper.report(host.answer(need)),
+            StepNext::Stepped(step) => break step,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let failure = stepped.failure.expect("the stale frame fails");
+    assert_eq!(failure.origin("three").operator, "error:choices");
+    assert!(
+        failure.message().contains(
+            "the token picks choice 6 at step 1, but choices() offered 3: the test's choices changed since this token was recorded"
+        ),
+        "{:?}",
+        failure.message()
+    );
+    stepper.send(StepCommand::Close);
+    loop {
+        match stepper.next() {
+            StepNext::Need(need) => stepper.report(host.answer(need)),
+            StepNext::Closed => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

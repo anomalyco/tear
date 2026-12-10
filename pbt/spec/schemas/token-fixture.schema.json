@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tear.dev/pbt/spec/schemas/token-fixture.schema.json",
+  "title": "tear-pbt Replay Token Conformance Fixture File",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "family",
+    "version",
+    "cases"
+  ],
+  "properties": {
+    "family": {
+      "const": "tokens"
+    },
+    "version": {
+      "const": 1
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "valid"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "codec",
+              "campaign",
+              "sample"
+            ]
+          },
+          "sample": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "seed",
+              "count",
+              "index",
+              "generator"
+            ],
+            "properties": {
+              "seed": {
+                "$ref": "tape.schema.json#/$defs/u64String"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "generator": {
+                "type": "object"
+              }
+            }
+          },
+          "campaign": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "seed",
+              "maxRuns",
+              "generator",
+              "failurePredicate"
+            ],
+            "properties": {
+              "seed": {
+                "$ref": "tape.schema.json#/$defs/u64String"
+              },
+              "maxRuns": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "targetSteps": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "maxShrinkTrials": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "generator": {
+                "type": "object"
+              },
+              "targets": {
+                "type": "array"
+              },
+              "failurePredicate": {
+                "type": "object"
+              }
+            }
+          },
+          "valid": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "string"
+          },
+          "expectedToken": {
+            "type": "string",
+            "pattern": "^tpbt1_[A-Za-z0-9_-]+$"
+          },
+          "decoded": {
+            "$ref": "token.schema.json"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,68 @@
+---
+title: Principles
+description: What tear is for, and the rules that shape how tests are written with it and how tear itself is built.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+These are the ideas behind tear's design. They explain why it works the way it does: why a test opens the real app instead of running a separate model, why external services are the only thing replaced, why every failure has a replay token, and why every check has to be seen to fail. If a tear feature ever seems to fight you, the reason is usually here.
+
+<Aside type="tip" title="When to use this">
+Read this when you're deciding how to test something with tear, or when you want to know why a test is shaped the way it is. It's also the reasoning behind the rules in [Contributing](/tear-docs/project/contributing/).
+</Aside>
+
+## 1. Three layers, each in its place
+
+tear has three testing tools. Each has a job, and you should use the smallest one that fits.
+
+1. **Tests that drive real apps** (`tear-mbt-core`, Rust). Anything stateful, tested with sequences of actions. One test object opens the real app, lists the choices for the next step, performs the chosen action on the app, and checks assertions and invariants against it at quiet. The choices may read the app, so what is legal comes from what the app shows; a reference state is optional and lives with the test. Several apps that talk to each other are one [deterministic system](/tear-docs/mbt/systems/), with tear as their only network, clock and scheduler. A browser page is a one-node system, written as a [component](/tear-docs/mbt/components/).
+   - **The product can be in any language.** A host process drives it over a simple JSON-lines protocol.
+   - **The app is always opened.** tear doesn't run a test against a model in memory, and there's no second description to keep in step with the product.
+   - **External services are fake services.** The test lists the calls the app opened, answers them by id, and may stream a reply or cut the connection. See [External services](/tear-docs/mbt/external-services/).
+2. **Property-based testing** (`@anomaly/tear/pbt`, `tear-pbt`, `TearPBT`). Pure properties: generate inputs, check a rule across them, and shrink a failure to the smallest input, for parsers, encoders, data structures and pure functions, in the product's own language and existing test runner. Sequences of actions against something that keeps state are tear's tests, not here. **Never write a shadow model** (a second implementation of the system used as an oracle).
+3. **Unit tests**, in your project's own framework. Sequential CRUD, validation and single-example regressions belong here. tear adds nothing.
+
+The [decision guide](/tear-docs/start/choosing-a-layer/) turns this into concrete advice.
+
+## 2. Real code over simulation
+
+4. **Mock only at external boundaries.** Run the real composed application, real storage and real parsers. Stand in only for what's outside your system (LLM providers, OAuth, payments, upstream services), and only at the network boundary.
+5. **Nothing app-specific in tear.** Transports, protocols, codecs and helpers are generic. tear ships only generic codecs (HTTP, JSON, text and bytes, server-sent events). A format specific to one service is written by whoever needs it, on top of those.
+6. **Confirm findings at the public surface.** A bug found in an isolated subsystem is a strong lead; confirm what users would see through the real product's public surface.
+7. **Test where the behaviour lives.** A library harness can't see routing, process lifecycles or UI focus. Test those at the surface that owns them.
+
+## 3. Determinism, shrinking and evidence
+
+8. **Every source of nondeterminism is an explicit input.** Clocks, timers, random bytes, schedules, message order and external replies are controlled: in process, by a host's seeded scheduler (such as `@anomaly/tear/host/effect`), a virtual clock (`clock: "virtual"`) or a deterministic system's switch.
+9. **Shrinking keeps failures distinct.** Each step's choices are recorded on their own, so shrinking one step never shifts the next. Failures with different identities are always kept apart, and other failures met while shrinking are kept separately. (An identity names a symptom, not a root cause.) See [Failure identities](/tear-docs/reference/failure-identities/).
+10. **Replay is portable.** Every failure prints a replay token that reproduces it exactly. `tear export` turns a token into a standalone regression test with concrete actions, so the suite is a normal test in your runner.
+11. **Repeatability is measured, not assumed.** Replay rates are measured over fixed batches of seeds with exact time, and any remaining nondeterminism is reported honestly rather than hidden.
+12. **Every check must be seen to fail.** Assertions and harnesses are validated against planted bugs. A check that passes both with the bug planted and with it fixed isn't checking anything.
+
+The last rule is why every test example under `examples/` ships with a planted bug you can switch on:
+
+```sh
+tear test examples/counter --plant-bug   # FAIL: assert:reply, shrunk to 3 steps
+tear test examples/counter --fixed       # PASS
+```
+
+If a check passes on both, it isn't checking anything.
+
+## 4. How tear itself is built
+
+These matter if you [contribute](/tear-docs/project/contributing/).
+
+13. **Property-testing logic lives once, in the Rust core, held to one spec.** `tear-pbt-core` (no I/O; it builds for WebAssembly) runs every library's loop, shrinking, tokens and saved failures: Rust uses it directly, `@anomaly/tear/pbt` drives it through a WebAssembly module shipped inside the package and Swift's `TearPBT` links it as a static library shipped inside the package. Each language keeps only its generators, the property and its test-runner glue. `pbt/spec` (the written spec, schemas and conformance fixtures) stays the contract every library is checked against. (Host processes are a different thing: they're how tear's tests reach products in other languages.)
+14. **Plans state goals; builders design.** A plan says what to build and what "done" means. The design comes from those goals and the current code, not from porting earlier implementations.
+15. **Explicit state machines.** Lifecycle phases are one enum whose variants hold only that phase's state, not loose booleans and nullable fields.
+16. **Exact identity and typed authoring.** Failures are named by identity, and shrinking targets them. Test code is typed in each host language; the engine and the host protocol speak JSON, so a test can drive a host in any language.
+17. **Iterate fast and keep negative results.** APIs change directly, without compatibility shims; fixtures are regenerated in the same change; failed hypotheses are recorded alongside what worked.
+
+## Next
+
+- [Choosing a layer](/tear-docs/start/choosing-a-layer/): the principles as a decision guide.
+- [Writing tests](/tear-docs/mbt/writing-tests/): the test object in practice.
+- [Contributing](/tear-docs/project/contributing/): working on tear itself.
+- [Roadmap](/tear-docs/project/roadmap/): what's done and what's next.

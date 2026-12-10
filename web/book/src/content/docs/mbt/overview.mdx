@@ -1,0 +1,159 @@
+---
+title: Overview
+description: "One test object composes hosts, offers the choices available now, sends the drawn action, receives each reply, and checks the apps after every step."
+sidebar:
+  order: 1
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+A tear test is a small program that drives real apps. It composes **hosts** (each one opens, drives and observes one real app), lists what the apps can do now, sends the chosen action to a host, receives each reply, waits for quiet, and checks the apps. When a step fails, tear shrinks the run to the few steps that still fail and prints a token that replays it exactly.
+
+There is one kind of test. It composes hosts, reads their real state, sends actions and asserts against them. A test may keep a little state of its own, but it doesn't have to: the apps are what's under test.
+
+<Aside type="tip" title="When to use this">
+Reach for a tear test when the risk is in **multi-step behaviour at a public surface**: a sequence of calls to an HTTP API, a CLI, an IPC endpoint, an app's command layer or a user interface, where the right next action and the right reply depend on what happened before.
+
+- A ticket service where *create → claim → cancel → retry* must never bring a cancelled ticket back.
+- An upload store where an abort after a commit must not drop the committed chunks.
+- A chat app that streams from an LLM and must cope with a reply cut off halfway.
+- Two clients calling the same endpoint at once, where one interleaving loses an update.
+- A client and its server, or a Worker and its Durable Objects, that disagree after some ordering of the messages between them.
+
+**When not to:** a rule about one input (a parser, an encoder, a data structure, a pure function) is a [property test](/tear-docs/pbt/overview/). Sequential CRUD with no interesting history is an ordinary unit test. See [Choosing a layer](/tear-docs/start/choosing-a-layer/).
+</Aside>
+
+## One test
+
+A test composes its hosts, lists what can happen, sends an action, and checks what must be true. This is a shortened version of the upload store in `examples/rare-path-ts`:
+
+```ts title="examples/rare-path-ts/rare-path.tear.ts (excerpt)"
+import { type Choice, choice, expect, g, generated, host, test } from "@anomaly/tear/mbt";
+import { UploadStore, type Status } from "./src/upload-store.ts";
+
+export const uploadHost = host<UploadStore, Act, Status, Status>({
+  open: (ctx) => new UploadStore(ctx.bug === BUG),
+  async act(store, action) {
+    await perform(store, action);
+    return store.status();
+  },
+  observe: (store) => store.status(),
+});
+
+export default test<Act, Ref, { store: typeof uploadHost }>({
+  id: "rare-path-ts",
+  maxSteps: 24,
+  bug: "abort_drops_commit",
+  hosts: { store: uploadHost },
+
+  state: () => ({ committed: 0, chunks: 0 }),
+  choices: (w) => uploadChoices(w.apps.store),
+
+  act(w, a) {
+    apply(w.state, a);
+    w.hosts.store.send(a);
+  },
+
+  reply(w, _sent, reply) {
+    expect(reply as Status, "reply").toEqual({ committed: w.state.committed, chunks: w.state.chunks });
+  },
+
+  check(w) {
+    expect(w.snapshots.store, "status").toEqual({
+      committed: w.state.committed,
+      chunks: w.state.chunks,
+    });
+  },
+});
+```
+
+- **`hosts`** names the real apps. Each local host's `open` starts its app for one trial; `observe` reports its snapshot at quiet.
+- **`choices`** returns what the apps can do next. It reads the real app, so it only offers actions the app accepts now.
+- **`act`** sends the chosen action and updates the optional oracle. A send returns at once; the reply comes later.
+- **`reply`** receives each host reply and asserts on it.
+- **`check`** runs at quiet after boot and after every step. It holds the invariants.
+
+The full authoring reference is [Writing a test](/tear-docs/mbt/writing-tests/).
+
+## A real failure
+
+Here is `tear test` finding the planted bug in `examples/counter`. The counter clamps at four; the test's oracle expects a reset to zero it, and the planted `stale-reset` bug leaves it at two:
+
+```text
+$ tear test examples/counter --plant-bug --runs 10
+FAIL test counter (examples/counter/Cargo.toml) — 0/1 passed, 1 failed (12 steps)
+  failed: assert:reply (assert)
+    reply assertion reply failed at step 3: reply to counter/Reset (sent in step 3): 2 != 0
+    expected: 0
+    observed: 2
+    at value: expected 0, observed 2
+    shrunk from 12 to 3 steps in 16 trials
+  steps:
+    1. Increment
+       reply: 1
+       state: {"count":1}
+    2. Increment
+       reply: 2
+       state: {"count":2}
+    3. Reset
+       state: {"count":0}
+       failure: assert:reply (reply): reply to counter/Reset (sent in step 3): 2 != 0
+  replay:  tear test examples/counter/Cargo.toml --test counter --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMDAAACAAAAAAAAAwAAAAAAAQMAAAAArQxPXg
+```
+
+Read it from the top:
+
+- **`assert:reply`** is the failure's identity: an assertion named `reply`. It is what shrinking keeps fixed.
+- **`at value`** is where the reply differs: the whole value.
+- **`state`** is the test's optional oracle after each step: two increments promised a count of two, and the reset promised zero.
+- **`shrunk from 12 to 3 steps`** is the shortest run tear found that fails the same way.
+- **`replay:`** runs exactly that trial again. `--fixed` runs the counter without its planted bug and passes.
+
+## The loop
+
+<Steps>
+
+1. **Write the test.** Compose hosts, list their choices, send actions, receive replies, and say what must hold. Start from the [writing guide](/tear-docs/mbt/writing-tests/) or `tear init my-test --kind test`.
+
+2. **Run it.** `tear test my-test.tear.ts` runs many trials with different seeds. `--plant-bug` turns on each host's planted bug, so you can see the test catch it before you trust it.
+
+3. **Shrink it.** The first failing trial is shrunk automatically: fewer steps, simpler generated values, narrower concurrent steps. The report shows the short run, not the random one that found it.
+
+4. **Replay, fix, repeat.** `--replay tpbt1_…` reruns the exact failure. After the fix, the same token passes; `--fixed` proves the unplanted app passes too. [Guided runs](/tear-docs/mbt/guided-runs/) covers runs, shrinking and replay in depth.
+
+</Steps>
+
+## Three shapes, one idea
+
+The same test object drives one app, several apps, or a component. Pick the shape that reaches the behaviour at risk:
+
+| What you're testing | Shape | What runs |
+|---|---|---|
+| One app: an HTTP handler, a store, a queue, a library | **`*.tear.ts`** with `host({...})` | The app in the test's process, opened and driven by its host. |
+| Several apps that talk to each other | **`*.system.ts`** with process hosts | One process per host, plus a driver that runs the test. tear carries every message, the clock and the scheduler. See [Deterministic tests](/tear-docs/mbt/systems/). |
+| A UI component, on its own | **`*.tear.tsx`** with `browser()` | The component in a browser host, as a one-node test. See [Components](/tear-docs/mbt/components/). |
+| An app in Rust or Swift | A Rust crate or any host command | The same test API in the language's helper: `tear_host::Test` or `TearHost.TearTest`. See [Hosts](/tear-docs/mbt/hosts/). |
+
+A process-host test has the same shape as a local-host test, with two differences: `choices` reads a `World` of every node's snapshot, the open service calls and the clock, and `reply` receives each host's reply, which may arrive in a later step. The [systems page](/tear-docs/mbt/systems/) has the details.
+
+## What a tear test is not
+
+The app is the only implementation. A test doesn't need a separate description of the app to explore, compare or predict replies from. That means:
+
+- **No separate model to explore.** Choices read the real app, and every action runs on it. There is no in-memory exploration pass, no canonicalization and no sampling of a model.
+- **No predicted replies or expected calls.** `reply` receives the reply that came back and asserts on it; `check` asserts on the app at quiet. A test doesn't declare replies ahead of time.
+- **No idle rules or temporal properties.** Invariants live in `check`, which runs at quiet after boot and every step. Events are recorded with `w.emit` and read back in assertions and snapshots.
+- **No liveness checking.** A test checks what the app does, not that a fair schedule eventually does something.
+- **No linearizability check.** [Concurrency](/tear-docs/mbt/concurrency/) sends actions overlapping, and your own assertions and `check` decide whether the outcome is legal.
+- **No campaigns and no separate model commands.** A found failure is a replay token you rerun, record, pin or export. `tear test` is the command.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Writing a test" href="/tear-docs/mbt/writing-tests/" description="Hosts, the world, choices, assertions, optional state, and the Rust and Swift traits." />
+  <LinkCard title="Deterministic tests" href="/tear-docs/mbt/systems/" description="Several apps, one test, and tear as their only network, clock and scheduler." />
+  <LinkCard title="Hosts" href="/tear-docs/mbt/hosts/" description="Local and process hosts, the virtual clock, schedulers and concurrency." />
+  <LinkCard title="Concurrency" href="/tear-docs/mbt/concurrency/" description="Overlapping actions, races, and schedules that replay." />
+  <LinkCard title="Failures and identity" href="/tear-docs/mbt/failures/" description="Read a failure, its identity and its differences." />
+  <LinkCard title="Guided runs" href="/tear-docs/mbt/guided-runs/" description="Runs, shrinking, replay tokens and the report." />
+</CardGrid>

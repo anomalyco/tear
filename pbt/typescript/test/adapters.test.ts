@@ -1,0 +1,326 @@
+import { describe, expect, test } from "bun:test";
+import { createBunPropTest, propTest as bunPropTest } from "@tear/pbt/bun";
+import { createJestPropTest, type PropTestFn as JestPropTestFn } from "@tear/pbt/jest";
+import { createNodePropTest } from "@tear/pbt/node";
+import { createVitestPropTest, type PropTestFn as VitestPropTestFn } from "@tear/pbt/vitest";
+import { HealthCheckError, PropertyFailureError, collect, gen, property } from "@tear/pbt";
+import {
+  escapeRegExp,
+  shellQuote,
+  testNameFilteredCommand,
+} from "../src/adapters/shared.ts";
+
+const LINE_TERMINATORS = ["\n", "\r", "\r\n", "\u2028", "\u2029"];
+
+/**
+ * Whether an end-anchored pattern could match `candidate`. JavaScript's `$` also matches just
+ * before a final line terminator, so "name$" matches "name\n" as well as "name".
+ */
+function couldEndWith(candidate: string, name: string): boolean {
+  return candidate.endsWith(name) || LINE_TERMINATORS.some((t) => candidate.endsWith(name + t));
+}
+
+/** Unquotes the one shell word `shellQuote` produced, rejecting anything it wouldn't produce. */
+function unquoteShellWord(word: string): string {
+  let out = "";
+  for (let i = 0; i < word.length; i++) {
+    const ch = word[i]!;
+    if (ch === "'") {
+      i += 1;
+      while (i < word.length && word[i] !== "'") {
+        out += word[i];
+        i += 1;
+      }
+      if (i >= word.length) throw new Error("unterminated single quote in " + word);
+    } else if (ch === "\\") {
+      i += 1;
+      if (i >= word.length) throw new Error("dangling backslash in " + word);
+      out += word[i];
+    } else {
+      throw new Error("unquoted character in " + word);
+    }
+  }
+  return out;
+}
+
+/** Registers one always-failing property through an adapter and returns the command it prints. */
+async function replayCommandFor(make: (host: any) => any, name: string): Promise<string> {
+  let run: (() => Promise<void>) | undefined;
+  const registrar = (
+    registeredName: string,
+    optionsOrFn?: unknown,
+    fn?: () => Promise<void>,
+  ): void => {
+    if (registeredName !== name) return;
+    run = typeof optionsOrFn === "function" ? (optionsOrFn as () => Promise<void>) : fn;
+  };
+  const host = Object.assign(registrar, { skip: registrar, only: registrar, todo: () => {} });
+  const propTest = make(host);
+  propTest(
+    name,
+    { seed: 1n, maxRuns: 1, failureDir: "none" },
+    property(gen.bool(), () => {
+      throw new Error("always fails");
+    }),
+  );
+  if (run === undefined) throw new Error("the adapter did not register the test");
+  try {
+    await run();
+  } catch (err) {
+    expect(err).toBeInstanceOf(PropertyFailureError);
+    return (err as PropertyFailureError).details.testCommand;
+  }
+  throw new Error("expected the property to fail");
+}
+
+describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/jest)", () => {
+  // 1. Real live @tear/pbt/bun propTest executing directly as top-level bun:test cases!
+  bunPropTest(
+    "bun adapter runs plain property with examples and exploration in one test",
+    { seed: 101n, maxRuns: 25, failureDir: "none" },
+    property(gen.int({ min: -50, max: 50 }), gen.int({ min: -50, max: 50 }), (a, b) => {
+      expect(a + b).toBe(b + a);
+    }).example([0, 0]),
+  );
+
+
+  bunPropTest.skip(
+    "bun adapter supports propTest.skip",
+    property(gen.bool(), () => {
+      throw new Error("should not execute when skipped");
+    }),
+  );
+
+  test("vitest and jest adapters execute all 5 phases, coverage checks, and format framework replay commands", async () => {
+    const runCapturedSuite = async (
+      factory: (host: any) => VitestPropTestFn | JestPropTestFn,
+    ): Promise<{ name: string; error: unknown }[]> => {
+      const registered: { name: string; fn: () => Promise<void>; timeout?: number }[] = [];
+      const hostFn = Object.assign(
+        (name: string, fn: () => Promise<void>, timeout?: number) => {
+          registered.push({ name, fn, timeout });
+        },
+        {
+          skip: () => {},
+          only: (name: string, fn: () => Promise<void>, timeout?: number) => {
+            registered.push({ name, fn, timeout });
+          },
+          todo: () => {},
+        },
+      );
+
+      const pTest = factory(hostFn);
+
+      pTest(
+        "passing-addition",
+        { seed: 11n, maxRuns: 15, failureDir: "none", timeout: 5000 },
+        property(gen.int({ min: 0, max: 100 }), (x) => {
+          expect(x).toBeGreaterThanOrEqual(0);
+        }),
+      );
+
+      pTest(
+        "shrunk-failure",
+        { seed: 12n, maxRuns: 30, failureDir: "none" },
+        property(gen.int({ min: 0, max: 500 }), (x) => {
+          expect(x).toBeLessThan(25);
+        }),
+      );
+
+      pTest(
+        "coverage-unmet",
+        { seed: 13n, maxRuns: 100, failureDir: "none" },
+        property(gen.int({ min: 0, max: 100 }), (x) => {
+          if (x > 1000) collect("never");
+        }).cover("never", 30),
+      );
+
+      const outcomes: { name: string; error: unknown }[] = [];
+      for (const item of registered) {
+        try {
+          await item.fn();
+          outcomes.push({ name: item.name, error: null });
+        } catch (err) {
+          outcomes.push({ name: item.name, error: err });
+        }
+      }
+      return outcomes;
+    };
+
+    const vitestResults = await runCapturedSuite(createVitestPropTest);
+    expect(vitestResults[0]!.error).toBeNull();
+    expect(vitestResults[1]!.error).toBeInstanceOf(PropertyFailureError);
+    const vitestFail = vitestResults[1]!.error as PropertyFailureError;
+    expect(vitestFail.minimalArgs).toEqual([25]);
+    expect(vitestFail.message).toContain("npx vitest run");
+    expect(vitestFail.message).toContain("PBT_REPLAY=tpbt1_");
+    expect(vitestResults[2]!.error).toBeInstanceOf(HealthCheckError);
+    expect((vitestResults[2]!.error as HealthCheckError).code).toBe("InsufficientCoverage");
+
+    const jestResults = await runCapturedSuite(createJestPropTest);
+    expect(jestResults[0]!.error).toBeNull();
+    expect(jestResults[1]!.error).toBeInstanceOf(PropertyFailureError);
+    const jestFail = jestResults[1]!.error as PropertyFailureError;
+    expect(jestFail.minimalArgs).toEqual([25]);
+    expect(jestFail.message).toContain("npx jest");
+    expect(jestResults[2]!.error).toBeInstanceOf(HealthCheckError);
+    expect((jestResults[2]!.error as HealthCheckError).code).toBe("InsufficientCoverage");
+  });
+});
+
+describe("Adapter replay commands are scoped to the failing test (§12.2)", () => {
+  const runFailingProperty = async (
+    factory: (host: any) => VitestPropTestFn | JestPropTestFn,
+    name: string,
+    options: { testCommand?: string } = {},
+  ): Promise<string> => {
+    const registered: { name: string; fn: () => Promise<void> }[] = [];
+    const hostFn = Object.assign(
+      (testName: string, fn: () => Promise<void>) => {
+        registered.push({ name: testName, fn });
+      },
+      { skip: () => {}, only: () => {}, todo: () => {} },
+    );
+    const pTest = factory(hostFn);
+    pTest(
+      name,
+      { seed: 7n, maxRuns: 1, failureDir: "none", ...options },
+      property(gen.int({ min: 0, max: 10 }), () => {
+        throw new Error("always fails");
+      }),
+    );
+    try {
+      await registered[0]!.fn();
+    } catch (err) {
+      return (err as Error).message;
+    }
+    throw new Error("expected the property to fail");
+  };
+
+  test("shell quote and regex escape keep names literal", () => {
+    expect(escapeRegExp("a+b (c) [d] {e} ^$ .*?|\\")).toBe(
+      "a\\+b \\(c\\) \\[d\\] \\{e\\} \\^\\$ \\.\\*\\?\\|\\\\",
+    );
+    expect(shellQuote("it's")).toBe("'it'\\''s'");
+    expect(testNameFilteredCommand("bun test", "a+b")).toBe("bun test -t 'a\\+b$'");
+    expect(testNameFilteredCommand("node --test", "a+b", "--test-name-pattern")).toBe(
+      "node --test --test-name-pattern 'a\\+b$'",
+    );
+  });
+
+  test("replay filters escape line terminators and NUL, so the command stays one line", () => {
+    for (const ch of ["\n", "\r", "\u2028", "\u2029", "\0"]) {
+      const name = "line" + ch + "break" + ch;
+      const pattern = escapeRegExp(name) + "$";
+      expect(pattern).not.toContain(ch);
+      const quoted = shellQuote(pattern);
+      expect(quoted).not.toMatch(/[\n\r\u2028\u2029\0]/);
+      expect(unquoteShellWord(quoted)).toBe(pattern);
+      expect(new RegExp(pattern).test(name)).toBe(true);
+      const command = testNameFilteredCommand("bun test", name);
+      expect(command).not.toMatch(/[\n\r\u2028\u2029\0]/);
+    }
+  });
+
+  test("the escaped filter stays exact for names drawn from line terminators and NUL", async () => {
+    const alphabet = ["a", "Z", " ", "+", "(", "\n", "\r", "\u2028", "\u2029", "\0"];
+    const nameGen = gen
+      .array(gen.constantFrom(...alphabet), { minLength: 1, maxLength: 8 })
+      .map((parts) => parts.join(""));
+    await property(nameGen, async (name) => {
+      const command = testNameFilteredCommand("bun test", name);
+      const prefix = "bun test -t ";
+      expect(command.startsWith(prefix)).toBe(true);
+      expect(command).not.toMatch(/[\n\r\u2028\u2029\0]/);
+      const pattern = unquoteShellWord(command.slice(prefix.length));
+      const filter = new RegExp(pattern);
+      expect(filter.test(name)).toBe(true);
+      expect(filter.test("suite " + name)).toBe(true);
+      expect(filter.test(name + "x")).toBe(false);
+    }).check({ seed: 123n, maxRuns: 24, failureDir: "none" });
+  });
+
+  test("the filter is end-anchored only, so a test inside describe still matches", () => {
+    expect(testNameFilteredCommand("bun test", "inner")).toBe("bun test -t 'inner$'");
+  });
+
+  test("bun, vitest and jest append an escaped, end-anchored -t name filter", async () => {
+    const name = "fails on a+b (and 'quotes')";
+    const filter = " -t 'fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
+    expect(await runFailingProperty(createBunPropTest, name)).toContain("bun test" + filter);
+    expect(await runFailingProperty(createVitestPropTest, name)).toContain(
+      "npx vitest run" + filter,
+    );
+    expect(await runFailingProperty(createJestPropTest, name)).toContain("npx jest" + filter);
+  });
+
+  test("node --test appends an escaped, end-anchored --test-name-pattern filter", async () => {
+    const name = "fails on a+b (and 'quotes')";
+    const filter = " --test-name-pattern 'fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
+    const registered: { name: string; fn: () => Promise<void> }[] = [];
+    const registrar = (testName: string, optionsOrFn?: unknown, fn?: () => Promise<void>) => {
+      const run = typeof optionsOrFn === "function" ? (optionsOrFn as () => Promise<void>) : fn!;
+      registered.push({ name: testName, fn: run });
+    };
+    const nodeTest = Object.assign(registrar, { skip: registrar, only: registrar, todo: () => {} });
+    const pTest = createNodePropTest(nodeTest);
+    pTest(
+      name,
+      { seed: 7n, maxRuns: 1, failureDir: "none" },
+      property(gen.int({ min: 0, max: 10 }), () => {
+        throw new Error("always fails");
+      }),
+    );
+    const report = await registered[0]!.fn().then(
+      () => "",
+      (err: unknown) => (err as Error).message,
+    );
+    expect(report).toContain("node --test" + filter);
+  });
+
+  test("every adapter prints a shell-quoted, escaped, end-anchored filter for arbitrary names", async () => {
+    const adapters = [
+      { base: "bun test", flag: "-t", make: createBunPropTest },
+      { base: "npx vitest run", flag: "-t", make: createVitestPropTest },
+      { base: "npx jest", flag: "-t", make: createJestPropTest },
+      { base: "node --test", flag: "--test-name-pattern", make: createNodePropTest },
+    ] as const;
+    const nameGen = gen.string({ minLength: 1, maxLength: 12, charset: "unicode" });
+    await property(nameGen, gen.array(nameGen, { minLength: 0, maxLength: 4 }), async (name, others) => {
+      for (const adapter of adapters) {
+        const command = await replayCommandFor(adapter.make as (host: any) => any, name);
+        const prefix = adapter.base + " " + adapter.flag + " ";
+        expect(command.startsWith(prefix)).toBe(true);
+        const argument = command.slice(prefix.length);
+        const pattern = unquoteShellWord(argument);
+        expect(argument).toBe(shellQuote(pattern));
+        expect(pattern).toBe(escapeRegExp(name) + "$");
+
+        const filter = new RegExp(pattern);
+        expect(filter.test(name)).toBe(true);
+        expect(filter.test("suite " + name)).toBe(true);
+        expect(filter.test(name + "x")).toBe(false);
+        for (const other of others) {
+          if (couldEndWith(other, name)) continue;
+          expect(filter.test(other)).toBe(false);
+        }
+      }
+    }).check({ seed: 123n, maxRuns: 24, failureDir: "none" });
+  });
+
+  test("an explicit testCommand is printed verbatim, without a name filter", async () => {
+    const report = await runFailingProperty(createJestPropTest, "named", {
+      testCommand: "npx jest test/money.test.ts",
+    });
+    expect(report).toContain("npx jest test/money.test.ts");
+    expect(report).not.toContain("-t 'named$'");
+  });
+
+  test("a wrapper forwarding testCommand: undefined keeps the adapter's runner command", async () => {
+    // Wrapper helpers spread `{ testCommand: opts?.testCommand }` over the adapter's options; an
+    // explicit undefined must fall back to the adapter's command, not the bare "bun test" default.
+    const report = await runFailingProperty(createJestPropTest, "wrapped", { testCommand: undefined });
+    expect(report).toContain("npx jest -t 'wrapped$'");
+    expect(report).not.toContain("bun test");
+  });
+});

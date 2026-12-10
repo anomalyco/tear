@@ -1,0 +1,141 @@
+---
+title: Concepts
+description: The vocabulary used across the tear book, with a short definition of each term and a link to where it's explained.
+sidebar:
+  order: 5
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+This page defines the words the rest of the book uses, in the order you'll meet them. Each entry is two sentences and a link to the chapter that explains it properly. The examples use the counter from the [Quickstart](/tear-docs/start/quickstart/).
+
+<Aside type="tip" title="When to use this">
+Skim it once after the Quickstart, then come back when a term on another page isn't clear. For an alphabetical list, see the [Glossary](/tear-docs/reference/glossary/).
+</Aside>
+
+## The test
+
+### Test
+One object that composes hosts, lists the actions available next, sends the chosen one, receives each reply, and checks what the apps did. Every test is `test({...})`: one app in a local host, several apps in process hosts, or one page in a browser host.
+→ [Writing tests](/tear-docs/mbt/writing-tests/)
+
+### Host
+One real app for a test. A **local host** (`host({...})`) runs its app in the test's own process and is at `w.apps.<name>`; a **process host** (`js()`, `effectHost()`, `browser()`, `cloudflare()`) runs it in its own process and is seen through `w.snapshots.<name>` and `w.deliveries`.
+→ [Hosts](/tear-docs/mbt/hosts/)
+
+### Action
+One thing a caller or the environment can do, as plain JSON: `{ "op": "Commit" }`, `{ "host": { "kind": "join" } }` or `{ "env": { "kind": "advance", "by": { "ms": 250 } } }`. The test offers actions as choices and `act` carries the chosen one out.
+→ [Writing tests](/tear-docs/mbt/writing-tests/)
+
+### Choice
+An action offered for the next step, returned by `choices`: exact (`choice(action, weight?)`) or generated (`generated(name, gen, weight?)`). Choices are synchronous and may read the apps, the optional state, the open calls and the events; an empty list ends the trial.
+→ [Writing tests](/tear-docs/mbt/writing-tests/)
+
+### Send and reply
+A host action is a **send**: `w.hosts.<name>.send(action)` returns a `Sent` record and the host performs the action after `act` returns. Its result arrives later in `reply(w, sent, reply)`, once per reply, in completion order.
+→ [Writing tests](/tear-docs/mbt/writing-tests/#reply-one-call-per-host-reply)
+
+### Optional state
+A small JSON value the test keeps for itself, made by `state()` at open and updated in `act` and `reply`, to compare the apps against an oracle. Leave it out when the apps' own snapshots are enough; it is not a second implementation.
+→ [Writing tests](/tear-docs/mbt/writing-tests/#optional-state)
+
+### Assertion
+A check that throws a `TestFailure` with a name: `expect(actual, "name").toEqual(...)`, `expect(actual, "name").toMatch({...})`, `assert(cond, "name")`, `fail("name")` or `knownBug("name")`. Every assertion requires a name; tear puts it in the failure identity and shrinks toward that same failure.
+→ [Failures](/tear-docs/mbt/failures/)
+
+### Check
+The test's `check(w)`, run at quiet after boot and after every step. Invariants belong here: rules that must hold however the action was chosen. It is read-only; `w.state` is frozen.
+→ [Writing tests](/tear-docs/mbt/writing-tests/#check-what-must-always-hold)
+
+### Phase
+Which hook was running when something threw: `open`, `choices`, `act`, `reply`, `check`, `settle`, `close`, or `state` when the state is not JSON. A thrown `TestFailure` keeps its name; any other error is reported with its phase, such as `error:act` or `error:state`.
+→ [Failures](/tear-docs/mbt/failures/)
+
+### Trial and run
+One seeded execution of a test from open to a failure or `maxSteps`. `tear test` runs many trials (50 by default), each with its own seed, and a batch stops at the first failure unless you pass `--keep-going`.
+→ [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/)
+
+### Seed
+The 64-bit number that fixes every random decision in a trial: which choice is drawn, every generated value, and the schedule the switch follows. The same seed and the same test produce the same run; `--seeds 1..50` sweeps a range.
+→ [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/)
+
+## The apps
+
+### Driver
+The process that runs a process-host test's hooks: `state`, `choices`, `act`, `reply` and `check`. The engine sends it each step's snapshots, open calls, events and clock, while the hosts run the apps.
+→ [Deterministic systems](/tear-docs/mbt/systems/)
+
+### System
+Several apps as one test: `test({ hosts, links, services })` over process hosts runs one process per host, makes tear their network and clock, and checks their snapshots and open calls at quiet. A component is a one-host test with a browser host.
+→ [Deterministic systems](/tear-docs/mbt/systems/)
+
+### World
+What a test sees at one step: `w.state`, `w.step`, `w.seed`, `w.bug`, `w.nowNs`, `w.snapshots`, `w.apps`, `w.calls`, `w.events`, `w.deliveries`, `w.hosts`, `w.services`, `w.env` and `w.emit`.
+→ [Writing tests](/tear-docs/mbt/writing-tests/#the-world-w)
+
+### Snapshot
+The value a host reports for its app at quiet, usually the app's user-visible view: a count, a transcript, a list of jobs. A local host's `observe` value is at `w.snapshots.<name>`; a process host reports one through its adapter.
+→ [Hosts](/tear-docs/mbt/hosts/), [Visualizer](/tear-docs/mbt/visualizer/)
+
+### Step
+One action, or one concurrent group of actions, with the replies that arrived and the state after it. Boot is step 0; each following step is 1, 2, …
+→ [Writing tests](/tear-docs/mbt/writing-tests/)
+
+### Open call
+A request an app has open at a stand-in service: `{ id, service, method, path, headers, body, started }`. The engine assigns ids in arrival order (`llm#1`, `llm#2`), and the test answers one with `w.services.<name>.reply(id, part)`.
+→ [External services](/tear-docs/mbt/external-services/)
+
+### Service
+An external HTTP service your app calls, declared in `services`. tear runs a local stand-in, gives its URL to the host, and lets the test decide every reply: a response, a chunk, an end or a cut.
+→ [External services](/tear-docs/mbt/external-services/)
+
+### Reply part
+One piece of a service reply the test sends: `reply.json(...)`, `reply.sseHead()`, `reply.sseJson(...)`, `reply.end()` or `reply.cut()`. A plain `{ status, json | text, headers? }` response is accepted too.
+→ [External services](/tear-docs/mbt/external-services/)
+
+### Event
+A history entry a host records with `ctx.emit(name, data)` or the test records with `w.emit(name, data)`. Events are recorded with the step and its time, so a check can reason about what happened during it.
+→ [Hosts](/tear-docs/mbt/hosts/)
+
+### Concurrency
+A step in which several actions are drawn and acted in the same tick, declared by the test's `concurrency` and sized by `--concurrency`. A local host's `round` decides how they overlap; a process-host step sends all of them before settling.
+→ [Concurrency](/tear-docs/mbt/concurrency/)
+
+### Adapter
+A platform adapter (`js()`, `cloudflare()`, `browser()`) makes a process host for one kind of app; a runtime adapter (`builtins()`, `effect()`) decides how its tasks and time run. Most tests never name one; reach for an adapter when the default doesn't fit.
+→ [Adapters](/tear-docs/mbt/adapters/)
+
+### Schedule and switch
+The order in which a host runs its own tasks, or a system delivers messages between nodes. `--schedule random` or `pct` tries those orders, and the replay token records the decisions that mattered.
+→ [Concurrency](/tear-docs/mbt/concurrency/), [Deterministic systems](/tear-docs/mbt/systems/)
+
+## Failures
+
+### Shrinking
+Reducing a failure to the smallest run that fails the same way: fewer steps, simpler generated values, narrower concurrent steps. The result prints its step list and a replay token.
+→ [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/), [Failures](/tear-docs/mbt/failures/)
+
+### Replay token
+A `tpbt1_…` string that encodes every choice a failing trial made, including scheduling decisions. `tear test <target> --test <test> --replay <token>` reproduces the run.
+→ [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/)
+
+### Failure identity
+A structured name for what went wrong: `assert:{name}` (plus `@{path}` for the first differing field), `error:{phase}`, `known-bug:{name}`, or a built-in such as `no-quiet` or `unhooked-traffic:client>server`. Shrinking only accepts runs with the same identity; it is a triage bucket, not a root cause.
+→ [Failure identities](/tear-docs/reference/failure-identities/)
+
+## Properties
+
+### Property
+A statement that must hold for every generated input, checked by `@anomaly/tear/pbt`, `tear-pbt` or `TearPBT` inside your normal test runner. tear draws inputs from generators, runs the property many times, and shrinks any failing input.
+→ [Property-based testing](/tear-docs/pbt/overview/)
+
+A property checks one generated input at a time. Generating **sequences of actions** against something that keeps state is model-based testing, described above.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Choosing a layer" href="/tear-docs/start/choosing-a-layer/" description="Which tool to reach for, with worked scenarios." />
+  <LinkCard title="Writing tests" href="/tear-docs/mbt/writing-tests/" description="The test object, hosts, choices, state and assertions." />
+  <LinkCard title="Property-based testing" href="/tear-docs/pbt/overview/" description="Properties in TypeScript, Rust and Swift." />
+  <LinkCard title="Glossary" href="/tear-docs/reference/glossary/" description="Every term, alphabetically." />
+</CardGrid>

@@ -1,0 +1,20 @@
+[package]
+name = "tear-run"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Runs the tear engine on a real machine: host processes, stand-in services, drivers, batches, replay tokens and shrinking"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+tear-det = { path = "../tear-det", version = "0.1.0" }
+tear-mbt-core = { path = "../tear-mbt-core", version = "0.1.0" }
+tear-pbt-core = { path = "../tear-pbt-core", version = "0.1.0" }
+tear-protocol = { path = "../tear-protocol", version = "0.1.0" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+tempfile = "3"

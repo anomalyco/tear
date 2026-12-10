@@ -1,0 +1,260 @@
+---
+title: Database races
+description: "Put a MySQL wire proxy between your app and a real server tear owns, so every statement on every connection becomes a choice point: lost updates, lock waits and deadlocks are found, shrunk and replayed exactly."
+sidebar:
+  order: 15
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Two transactions that read a balance and then debit it can lose money in the gap between the read and the write. The gap is real: each statement travels over its own connection to a server with its own threads, buffers and locks. tear can repeat the two withdrawals' actions exactly and still see a different outcome on the next run, because the order in which their statements reached the server was never tear's to choose.
+
+A **MySQL proxy host** gives tear that order. The app connects to a URL that tear provides; the host runs a MySQL wire proxy that holds every statement at the head of its connection until tear picks it, then relays it to an unmodified `mysqld` that tear owns. Nothing in the app or its client is patched, so mysql2, drizzle on mysql2, `@effect/sql-mysql2` and any other client that speaks the MySQL protocol work unchanged. Auth is the one place clients differ: the proxy speaks the `caching_sha2_password` fast-auth exchange that `libmysqlclient` clients (the `mysql` CLI, `mysqlclient`, PDO) require, and asks a client that names another plugin to switch to it. InnoDB stays exact: real row locks, real MVCC, real deadlock detection.
+
+<Aside type="tip" title="When to use this">
+Use the proxy when the bug lives in the order of statements:
+
+- a check-then-act race: two withdrawals or transfers that both read the balance before either writes it;
+- a row lock whose holder's next statement (a `COMMIT`, say) decides whether another transaction waits, deadlocks or times out;
+- a missing `SELECT ... FOR UPDATE`, or a lock held across a call the app makes in the middle of a transaction;
+- a client library that builds its own pool, which patching in place cannot reach.
+
+**When not to:** a sequential test of one query, a migration, or a single transaction whose statements can only run in one order gets nothing from it. Use a plain unit test or a test without `DbGates`. A bug in the app's own tasks around the database needs a [host scheduler](/tear-docs/mbt/hosts/#schedulers); a bug between two apps needs a [deterministic system](/tear-docs/mbt/systems/).
+</Aside>
+
+## Why the database needs a gate
+
+tear already controls the order of a test's actions, of a concurrent step's actions, and of the app's own tasks through a scheduler. A database sits outside all three. When two transactions run at once, MySQL decides which connection's statement reaches InnoDB first, and how a statement blocked on a lock waits. A replay reran the same actions and the same tasks and asked the server again; the answer could differ.
+
+So the control point has to sit between the app's client and the server. `mysqlServer()` from `@anomaly/tear/host/db` puts it there: a loopback listener that speaks the MySQL protocol to the app and relays each connection to one session on the owned server, holding gated statements until tear picks them. The decisions follow a stream of their own, **`db`**, next to `runtime` and `platform`.
+
+## How the proxy works
+
+The proxy runs in the host process, next to the app. It listens on `127.0.0.1` and gives every client connection its own upstream socket to the owned server's Unix socket; connections are never multiplexed, because collapsing two transactions onto one session would remove the race. It parses only what it must: the command byte, the SQL of a query or prepare, statement ids, and where each response ends. Everything else is relayed byte for byte.
+
+- **Auth ends at the proxy.** It greets the client with the server's version, a synthetic connection id and the capabilities it can forward, checks the client's password against the host's generated secret, logs in upstream as the same user over the Unix socket, and answers the client `OK` only once upstream is ready. A `caching_sha2_password` login is answered the way MySQL 8.4 answers it, with `AuthMoreData` `[0x01, 0x03]` before the `OK`; a `mysql_native_password` login gets the `OK` alone; a client that names another plugin (`sha256_password`, `mysql_clear_password`) is sent an `AuthSwitchRequest` to `caching_sha2_password` and its switched response is checked.
+- **Server-side cursors work unchanged.** A `COM_STMT_EXECUTE` that asks for a read-only cursor answers with the column definitions and one `EOF` carrying `SERVER_STATUS_CURSOR_EXISTS` and no rows. The proxy ends the response there, so the client's `COM_STMT_FETCH` follows; each fetch ends at its own `EOF`, `CURSOR_EXISTS` while rows remain and `LAST_ROW_SENT` after the last one.
+- **Connection ids never collide with the server's.** The greeting's synthetic id is 1,000,000 plus the connection's place in accept order. A `KILL [QUERY|CONNECTION] <synthetic>` is rewritten to that session's real id, after any leading comments (an executable `/*! … */` comment included: MySQL runs its contents); a `KILL` naming a synthetic id that is unknown or already closed is answered locally with `ER_NO_SUCH_THREAD` (1094) and never reaches mysqld, so it cannot interrupt a real session whose small thread id shares the number.
+- **The app gets a URL, not a patch.** `trial.url` is a normal MySQL URL. Every client pointed at it is gated, however many pools, runtimes or ORMs the app builds.
+- **One pair of listeners per host, fresh gates per trial.** The gated and admin ports stay put for the host process's life. Each `trial()` resets the database, binds fresh `DbGates`, and gives the next trial the same endpoints.
+
+## The host
+
+Make the server once, at module level, so it is started lazily for the first trial and stays warm. Then take a trial in `open` and point the app at `trial.url`:
+
+```ts title="examples/mysql-host-ts/bank.tear.ts (excerpt)"
+import { host } from "@anomaly/tear/mbt";
+import { mysqlServer } from "@anomaly/tear/host/db";
+import { drizzle } from "drizzle-orm/mysql2";
+import { createPool } from "mysql2/promise";
+
+const server = mysqlServer({
+  async setup(target) {
+    // Runs once per host process, against the template database.
+    await migrate(target.url);
+    await seed(target.url);
+  },
+});
+
+export const bankHost = host<Bank, Action, Reply, Snapshot>({
+  async open(ctx) {
+    const trial = await server.trial();
+    const pool = createPool(trial.url);
+    return new Bank(drizzle(pool), pool, trial, ctx.bug === "double-spend");
+  },
+  act: (bank, action) => bank.apply(action),
+  async observe(bank) {
+    const result = await bank.trial.query("SELECT SUM(balance) AS total FROM accounts");
+    return { total: Number(result.rows[0]?.[0] ?? 0) };
+  },
+  scheduler: (bank) => bank.trial.gates,
+  async close(bank) {
+    // Close the trial before the pool: a blocked statement must not hold up the pool's quit.
+    await bank.trial.close();
+    await bank.pool.end().catch(() => {});
+  },
+});
+```
+
+`mysqlServer` also takes `database` (default `app`), `user` (the account the app and `setup` log in as, default `root`; the host creates it before `setup` runs and before the app connects), `binary`, `mysqldArgs` (extra server arguments, appended last so they override tear's defaults), `gates` (options shared by every trial) and `templateKey` (an opt-in cross-process template cache, below). `trial()` takes its own `gates` options for one trial.
+
+A trial exposes:
+
+| Member | What it is |
+|---|---|
+| `url` | The gated URL the app connects to. |
+| `adminUrl` | The same database through an ungated listener. |
+| `gates` | The `DbGates` to return from the host's `scheduler`. |
+| `query(sql)` | An ungated query on the trial database, for seeding and `observe`. |
+| `close()` | Ends the trial's client connections, kills any upstream session still running, tears the gates down and releases the probe. |
+| `abort()` | Drops the trial's client connections and retires their upstream sessions, without tearing the gates down. Idempotent; the engine calls it through the gates before `close` when a step fails, so an app pool ending then cannot hang. `close()` and the next trial wait for that retirement to finish, so no session, lock or lock wait outlives the trial that made it. |
+
+Use `trial.query` or `adminUrl` for reading a snapshot: they are ungated and cost nothing. An async read through the app's own gated pool also works in `open`, `observe` and `check`: while a read-only hook runs, tear releases the hook's statements at once in the default order, without a choice point and without logging a decision, so a model whose snapshot is served by its own pool does not race the schedule. `choices` is synchronous, so it reads `w.snapshots` (or the live `w.apps` of a local host) instead of awaiting a gated query. In `close`, call `trial.close()` before `pool.end()`: the trial releases its client connections (and retires their upstream sessions, including any abort a failed step started) before the host closes, so a pool ending over a statement the server is still running cannot queue its `COM_QUIT` behind it and hang until the host call timeout. It also closes the trial's admin connections, so none lingers into the next trial. The next trial starts by closing the previous one and resetting the data.
+
+A test then puts two transactions in one step:
+
+```ts title="examples/mysql-host-ts/bank.tear.ts (excerpt)"
+export default test<Action, State, { bank: typeof bankHost }>({
+  id: "bank-mysql-host",
+  bug: "double-spend",
+  concurrency: 2,
+  hosts: { bank: bankHost },
+  // choices, act, reply and check as any other test
+});
+```
+
+With `concurrency: 2`, one step can carry two withdrawals. Each action starts its own transaction on a pooled connection, and the gates decide which statement of the two reaches MySQL first. In the planted `double-spend` variant the read is a plain `SELECT`, so a schedule that releases both reads before either `UPDATE` lets both withdrawals pass the balance check. The fix reads the row with `SELECT ... FOR UPDATE`: the second locking read waits on the server, the gates notice it and release the first transaction's `COMMIT`, and the second sees the new balance.
+
+## What is scheduled
+
+- **One statement in flight per connection.** A connection sends its next command only when the server answered the one before it. A transaction on one connection therefore never has two statements racing; the race is between connections.
+- **Every gated statement at the head of its connection is a choice point.** That is `COM_QUERY`, `COM_STMT_EXECUTE`, `COM_STMT_FETCH` and `COM_RESET_CONNECTION`: a query, an execute, `BEGIN`, `COMMIT` or `ROLLBACK` that has come to rest at the head of a connection is offered to the `db` schedule, and tear picks which ready statement is sent next. A statement behind an in-flight one on the same connection is not ready.
+- **Stable ids come from the connection, not the wire.** Connections are named `c1`, `c2`, … in the order the proxy accepted them, and a decision addresses `cN` and the statement's place in that connection's queue. Warm the pool the same way in every trial: a lazily grown pool opens connections in whatever order the schedule produced, and deleting a step can renumber the connections after it. `db.release` and `db.wait` events make a shift visible.
+- **Housekeeping is not a choice point.** `COM_STMT_PREPARE`, `COM_PING`, `COM_INIT_DB`, `COM_SET_OPTION`, `COM_STATISTICS`, `COM_FIELD_LIST` and `COM_STMT_RESET` go as soon as they reach the head, in order. `COM_STMT_CLOSE`, `COM_STMT_SEND_LONG_DATA` and `COM_QUIT` have no reply. Protocol traffic never becomes a decision.
+- **Statements in a read-only hook run in the default order.** In `open`, `observe` and `check`, gated statements are released in default order at once and never become decisions or consume the schedule's randomness; the step's schedule starts at the first step. A statement a hook leaves running when it returns fails the step as `no-quiet` rather than leaking into the next step. `choices` is synchronous, so it reads `w.snapshots` (or `w.apps`), never a gated pool. Open the connections a step will use in `open`, and prefer `trial.query` for setup and snapshots: it is ungated.
+
+The default release order is by connection, then by the statement's place in it. `--schedule` explores other orders on the `db` stream, as it does for a host's tasks.
+
+## Lock waits
+
+A statement blocked on a lock is not runnable, and tear must know that without waiting for a wall clock. While statements are in flight, a separate, ungated monitor connection reads `performance_schema.data_locks` with `LOCK_STATUS = 'WAITING'` (one row per blocked statement: row, gap, insert-intention and foreign-key waits), `performance_schema.data_lock_waits` (the holder edge, where the server knows it) and `performance_schema.metadata_locks` (`PENDING` requests; ALTER, DROP and `GET_LOCK`). Each upstream session is mapped to its `THREAD_ID` once, at connect, and every row is filtered to the proxy's own sessions. Another trial, another host, or a colleague's query on the same `mysqld` never appears; and because every host process owns its server, there is no other trial to see.
+
+A wait is enqueued before the thread sleeps, so it is visible almost at once. A row wait is attributed to its connection through the waiting transaction's own granted table-intention locks (`LOCK_TYPE = 'TABLE'`), one row per transaction, never through its record locks: when an implicit lock is converted, InnoDB stamps the holder's new record lock with the *colliding* session's `THREAD_ID`, so a record-lock join would report an innocent session as waiting. It never reads `information_schema.innodb_trx` either: that view is served from a ~100 ms cache, so it can miss a transaction that has just started waiting and still list one that finished, and a stale entry must never mark a statement waiting that is not. The gates record `db.wait`, and while something else can run they release it: usually the holder's `COMMIT`. A waiting statement against a peer that is held at a choice point stays waiting, so the observation is stable across probes.
+
+A `PENDING` metadata request is a wait only when another session holds a `GRANTED` lock on the same object (`OBJECT_TYPE`, `OBJECT_SCHEMA`, `OBJECT_NAME`) whose type conflicts with the requested one under MySQL's metadata-lock compatibility matrix for that namespace, or when an earlier `PENDING` request is one it must queue behind — a plain `SELECT` behind a pending `ALTER`, even though their lock types are compatible. That is a real metadata-lock wait: tear never kills a plain read, so it fails the step as `no-quiet` naming it (see [Stuck steps](#stuck-steps)). The same request (thread, object and type) must also have been `PENDING` in two consecutive snapshots. Under load `metadata_locks` shows transient or stale `PENDING` rows for a plain read, and counting one would let tear kill a statement that is not waiting.
+
+## Tear-chosen lock-wait timeouts
+
+The server's own timers are maxed when it starts: `innodb_lock_wait_timeout = 1073741824`, `lock_wait_timeout` one year, `innodb_rollback_on_timeout = OFF`. MySQL must not time a statement out on a wall clock tear cannot control.
+
+- **When everything left waits, tear picks a victim.** With `onStuck: "timeout"` (the default), the victim is a recorded decision. The monitor sends `KILL QUERY <real id>`, the proxy rewrites the server's `1317 Query execution was interrupted` reply to `1205 Lock wait timeout exceeded; try restarting transaction`, and the client sees its driver's own `ER_LOCK_WAIT_TIMEOUT`. The statement is rolled back, the transaction and connection stay open, and earlier locks stay held, exactly as MySQL behaves with `innodb_rollback_on_timeout = OFF`.
+- **Why the kill cannot race the next statement.** The monitor only kills a statement it has observed waiting, and the gates hold the victim's next command until both the killed statement's reply and the `KILL QUERY`'s own `OK` have arrived. MySQL 8.4 also clears a residual `KILL_QUERY` when the next command starts. Sending the next command before the kill's `OK` is what would make it hit the wrong statement.
+- **The app's lock-timeout `SET`s are neutralized.** The proxy tokenizes each statement, skipping strings and comments but reading MySQL's executable `/*! … */` comments as SQL and treating `--` as a comment only when whitespace follows it, as MySQL does: any top-level `SET` that assigns `innodb_lock_wait_timeout` or `lock_wait_timeout` (bare, `@@session`, `SESSION`, `@@global` or `GLOBAL`) is followed by a re-assertion of the maximum on that session before the connection's next command, and of the global maximum too when `GLOBAL` was used. It re-asserts even when a later statement of a multi-statement query fails, and an `UPDATE ... SET` that merely has the variable name in a string never matches. An app's 5-second setting cannot re-arm MySQL's timer. `innodb_rollback_on_timeout` is a startup setting and stays `OFF`.
+
+## Deadlocks
+
+A deadlock is still the server's to break. `innodb_deadlock_detect = ON`; MySQL 8.4 detects the cycle in a background thread and answers one transaction with `ER_LOCK_DEADLOCK` (1213). The gates do not treat a wait-for cycle as stuck for `deadlockGraceMs` (250 ms, the cycle is broken in under 5 ms in practice), so the app gets the server's own error and the trial carries on with the surviving transaction.
+
+The victim is the lighter transaction, and ties go to the statement that closed the cycle. A fixed admission order mostly fixes which one that is, but the server has the final say; use `--twice` to check that a replay agrees.
+
+## Stuck steps
+
+A step fails as `no-quiet` when the database never becomes quiescent, and the message names the statements:
+
+- **Every in-flight statement waits on a lock**, and `onStuck: "fail"` is set. This needs no wall clock at all. Pass it per trial, `db.trial({ gates: { onStuck: "fail" } })`, or for the whole host.
+- **A statement is neither answered nor waiting** within `ioDeadlineMs`. The default is half of tear's host call timeout: 5 seconds under the 10-second default, raised or lowered with `TEAR_CALL_TIMEOUT_MS`. It catches a slow scan, a `SLEEP`, or a wait the server does not report.
+
+A plain read is never the victim of the timeout tear chooses. A statement is ruled out only when it is certainly a plain read: every top-level statement (split on `;`) is a `SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `VALUES` or `TABLE`, with no `FOR UPDATE`, `FOR SHARE` or `LOCK IN SHARE MODE` at any depth and no CTE over DML. Everything else may take a row lock, including a CTE (`WITH ... UPDATE`), a multi-statement `COM_QUERY`, a parenthesized or `UNION` locking read, `CALL`, `FLUSH`/`OPTIMIZE`/`ANALYZE`/`XA`/`LOAD`, or SQL tear cannot parse, so it is eligible. When only plain reads are waiting, the step reports `no-quiet` naming them and injects no `1205`: a plain read takes no row lock, so what the probe saw is either a false positive or a genuine metadata-lock wait (behind `LOCK TABLES ... WRITE` or a pending `ALTER`), and tear fails the step rather than manufacturing a timeout the app never earned.
+
+Either way the trial fails with a `no-quiet` identity, keeps the stuck step's decisions on the tape, and prints a replay token that reproduces the blocked step:
+
+```text
+the app didn't go quiet: I/O still open: c2: SELECT accounts FOR UPDATE waits on a lock held by c1, c1: UPDATE accounts waits on a lock
+```
+
+The liveness bound is deliberately below the host call timeout, so tear names the blocked statements before the host gives up on the call.
+
+## Labels and events
+
+A label is how the decision tape names a statement, so it must be the same on every run. The proxy builds it from the connection and a short summary of the SQL:
+
+```text
+c1: BEGIN
+c2: SELECT accounts FOR UPDATE
+c1: UPDATE accounts
+c2: COMMIT
+```
+
+- **The summary keeps the leading keyword and the first table.** `summarizeSql` drops literals, comments, column lists and schema qualifiers, and adds `FOR UPDATE`, `FOR SHARE` or `LOCK IN SHARE MODE` when the statement has one. `BEGIN` and `START TRANSACTION` both read `BEGIN`. Prepared statements are labelled from the SQL of their prepare, never from a server statement id.
+- **Keep SQL text stable.** A label that changes between runs (a schema-qualified table name, a table renamed per trial, a different comment) makes the recorded decisions address different statements. Use one database per trial with the same unqualified names.
+
+The gates emit trace events, which arrive in `w.events` with the step and in recordings:
+
+| Event | When | Data |
+|---|---|---|
+| `db.release` | tear sent a gated statement | `{ label, conn, sql? }` |
+| `db.wait` | the server reported the in-flight statement waiting on a lock | `{ label, conn, sql? }` |
+| `db.done` | the server answered the statement | `{ label, conn, sql?, error? }`; `error` is the driver's code, such as `ER_LOCK_DEADLOCK` |
+| `db.timeout` | tear ended the statement as a lock-wait timeout | `{ label, conn, sql? }` |
+| `db.gate` | a `gates.reached(name)` gate parked | `{ label, conn }` |
+
+Replies to statements in flight on different connections can reach the client in either order. The events between two choices are therefore ordered by connection, which is fixed by the schedule, so a replay's trace is the same trace even though the server answered at its own speed. `db.gate` comes from `DbGates.reached`, which a proxy app only uses if the host hands it the gates object; the proxy's own choice points are all statements.
+
+## The owned server
+
+`mysqlServer()` owns an unmodified `mysqld`, so there is nothing to install or configure by hand:
+
+- **Binary.** `TEAR_MYSQLD` (a path), else `mysqld` on `PATH`. It must be MySQL 8.4.3 or newer; older servers and MariaDB are refused with an error that says why (before 8.4.3 the lock-wait view takes a global mutex and is too slow to poll). Oracle publishes an 8.4 "Linux – Generic" tarball; it needs `libaio` and `libnuma` on the library path. tear never downloads one.
+- **One per host process.** The first `trial()` starts it lazily and runs the `setup` callback once; later trials reuse it. It listens on a Unix socket only (`--skip-networking`), so nothing can reach it around the proxy. Its data directory is on tmpfs (`/dev/shm` when present); the trimmed configuration idles at roughly 165 MB of memory, and its data directory takes about 230 MB, the 128 MB redo log included so a chatty app does not stall behind a redo log switch.
+- **A shared template cache for slow migrations.** `mysqlServer({ setup, templateKey })` makes the first host process to need a key run `setup`, close its sessions, stop `mysqld` with a clean exit (never a `SIGKILL`) and save the datadir, template database included, under the cache root. Concurrent and later host processes with the same key wait on a lock and copy that datadir instead of running the migrations again, so four workers starting at once pay for `setup` once. The lock names its holder's pid, so a builder that dies is detected at once instead of wedging every retry, and the cache keeps the three most recent templates. `templateKey` is a string you derive (a hash of the migrations, say); change it whenever the migrations change. Without it, every host process runs `setup`. File import and export are disabled (`secure_file_priv = NULL`).
+- **Only this process can reach the socket.** The tmpfs root and each run directory are created `0700`; an existing root that is a symlink or another user's is refused, and one an older tear left reachable by other users is tightened to `0700` rather than refused. The app's password is checked: `trial.url` and `trial.adminUrl` carry a random per-host secret, and a wrong password is refused with `ER_ACCESS_DENIED_ERROR` (1045).
+- **It counts as a process.** A test whose host owns a server is two processes: its host process and this `mysqld`. `tear test` uses that count for `--jobs`, so the default (the CPU count) runs at most half as many MySQL tests at once, and an explicit `--jobs` sets the total process budget. On a small box say what you mean: `--jobs 2` on two CPUs runs one MySQL test at a time.
+- **Its first open may take 120 seconds.** A fresh host process's first `open` covers starting `mysqld` and running `setup`; tear gives it 120 seconds (`TEAR_OPEN_TIMEOUT_MS`), then 30 seconds for later opens.
+- **One database per trial, reset at `open`.** `setup` receives an ungated URL to a template database and builds the app's schema and seed data there with any client. Each trial gets the same database name; `trial()` brings it back to the template: tables the trial dirtied, plus their foreign-key cascade closure, are truncated and re-seeded, a changed table set is rebuilt, and auto-increment counters are restored. Ids replay.
+- **Admin access is ungated.** `trial.adminUrl` and `trial.query` reach the same database on a listener with no gates. Seeding and observation never become choice points.
+- **One trial at a time.** A host process serves one trial, and every host process owns its server, so `--jobs`, several models and several tests never share a database.
+- **Stopped on exit.** The server is kept warm across trials and stopped cleanly when the host process exits or is interrupted.
+
+## Running it
+
+```sh
+tear test examples/mysql-host-ts/bank.tear.ts --plant-bug --schedule random --runs 100
+tear test examples/mysql-host-ts/bank.tear.ts --fixed --schedule random --runs 100
+```
+
+A file of MySQL tests weighs twice in `--jobs`: the default CPU count means at most half that many of them run at once, and `--jobs 2` on a two-core box keeps exactly one MySQL host and its server running.
+
+`--schedule` covers the `db` stream too. A single-host test has two streams, `runtime:app` and `db:app`; one `--schedule` strategy applies to both, each with a seed of its own. Start with `pct` when one changed release is enough, and sweep `random` when the bug needs several. Without `--schedule`, statements are released in the default order: by connection, then by the statement's place in that connection.
+
+The failure is usually a `check` assertion at quiet, after the step's transactions have committed. Replay the printed token to repeat the same statement order, add `--twice` to compare two replays, and run `--fixed` through the same token: with `FOR UPDATE`, the second read waits and the second withdrawal is declined.
+
+<Steps>
+
+1. **Read the identity.** `assert:no-overdraft` says your invariant, not the SQL: the balance went below zero at quiet.
+2. **Replay it.** The printed `--replay tpbt1_…` command repeats the same statements in the same order. `--twice` must agree.
+3. **Run the fixed variant.** `--fixed` through the same token must pass.
+
+</Steps>
+
+## Requirements and limits
+
+- **Plaintext MySQL only.** The proxy does not forward TLS or compression: it clears `SSL`, `COMPRESS`, `ZSTD`, `LOCAL_FILES`, `QUERY_ATTRIBUTES`, `OPTIONAL_RESULTSET_METADATA`, `DEPRECATE_EOF`, `SESSION_TRACK` and `MULTI_FACTOR_AUTHENTICATION` from its greeting. A client that insists on TLS fails at connect with a clear error. Connect without `ssl`.
+- **`COM_CHANGE_USER` is refused.** Binlog, replication and clone commands are refused too. A client that only uses ordinary queries, prepares, transactions and pings works.
+- **The local endpoint checks a generated password.** Auth terminates at the proxy. `trial.url` (and `trial.adminUrl`, and the `setup` target's `url`) carry a random per-host secret as the password, and the proxy verifies the `caching_sha2_password`/`mysql_native_password` response against it, answering `ER_ACCESS_DENIED_ERROR` (1045) otherwise. A `caching_sha2_password` login gets the `AuthMoreData` `[0x01, 0x03]` packet before its `OK`, as MySQL 8.4 does, and a client that names another plugin is switched to `caching_sha2_password`; an empty response is refused, because the host always has a password. Connect with the URL as given. Upstream it still logs in over the Unix socket as the configured user (`root` by default), whose account has no password.
+- **Grant order is InnoDB's.** When several statements wait on one lock, 8.0.20+ grants by CATS `schedule_weight`, published asynchronously. Before releasing a statement while two or more wait, the gates let the newest wait age `weightSettleMs` (50 ms) so the published weights agree in every run. The server still has the final say; `--twice` catches drift.
+- **One statement is the unit.** Rows inside a single `UPDATE` or `DELETE` are ordered by InnoDB, not by tear. Two statements can be scheduled; the rows one of them touches cannot.
+- **App timers still run on wall time.** A query timeout, retry delay or `setTimeout` in the app is not tear's timer, so keep it well above the liveness bound.
+- **A Unix server.** The owned `mysqld` listens on a Unix socket, so this host runs on Linux and macOS, not Windows.
+- **It is a local host.** A process host's dispatcher carries the `db` stream on the wire, but the shipped platform adapters do not gate a database client; use a local host. Only MySQL ships; PostgreSQL would follow the same `LockProbe` contract in `hosts/typescript/src/db/types.ts`.
+- **A reset discards a trial's data.** Anything the app wrote, and any uncommitted transaction, is gone at the next `open`; only the template's schema and seed rows come back.
+
+## In-client gates: `gateMysql2`
+
+For a server you do not own, `DbGates` still has an in-client adapter. `gateMysql2(pool, gates)` patches an existing mysql2 pool or connection in place, so every statement goes through the same gates, with the same labels, events and `db` stream. You supply the server and its URL yourself:
+
+```ts
+import { dbGates, gateMysql2 } from "@anomaly/tear/host/db";
+
+const pool = createPool(process.env.TEAR_MYSQL_URL!);
+const gates = dbGates();
+const db = drizzle(gateMysql2(pool, gates));
+```
+
+It suits a database you cannot restart and a client you can patch. It cannot give you the owned server, the per-trial reset, the admin URL or a probe scoped to one trial, and it can only see clients whose pool you patch. It also raises `innodb_lock_wait_timeout` on each connection, but the server's global timer and other work on that server remain outside tear's control.
+
+To migrate to the proxy:
+
+1. Make one `mysqlServer({ setup })` at module level, and move the app's migrations and seed into `setup`.
+2. Replace `TEAR_MYSQL_URL` and the patched pool with `const trial = await server.trial()` and `createPool(trial.url)`.
+3. Return `trial.gates` from `scheduler`, read snapshots with `trial.query`, and in `close` call `trial.close()` before `pool.end()`.
+4. Delete the pool patch, the `innodb_lock_wait_timeout` workaround and any per-slot database cloning.
+
+`examples/db-gates-ts` is the in-client version of the same bank; `examples/mysql-host-ts` is the proxy version.
+
+## Next
+
+- [Concurrency](/tear-docs/mbt/concurrency/): concurrent steps, `--schedule` and how a race shrinks.
+- [Hosts](/tear-docs/mbt/hosts/): `scheduler` and the other host hooks.
+- [Examples](/tear-docs/reference/examples/): `examples/mysql-host-ts`, and the commands that find and fix its bug.
+- [CLI reference](/tear-docs/reference/cli/): `--schedule`, `--replay` and `--twice`.
+- [Host protocol](/tear-docs/reference/host-protocol/): the `db` schedule and its decisions on the wire.

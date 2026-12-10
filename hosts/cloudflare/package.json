@@ -1,0 +1,42 @@
+{
+  "name": "@anomaly/tear-cloudflare",
+  "version": "0.3.1",
+  "description": "Deterministic Cloudflare Workers, Durable Objects, D1, and KV platform adapter for @anomaly/tear",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anomalyco/tear.git",
+    "directory": "hosts/cloudflare"
+  },
+  "homepage": "https://github.com/anomalyco/tear#readme",
+  "bugs": {
+    "url": "https://github.com/anomalyco/tear/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "bun ../../npm/scripts/build-packages.ts --only cloudflare",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@tear/host": "*",
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@tear/host": "workspace:*",
+    "@types/bun": "1.4.2",
+    "effect": "4.1.0",
+    "typescript": "5.9.3"
+  }
+}

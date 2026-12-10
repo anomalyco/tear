@@ -1,0 +1,949 @@
+//! Running a test for the CLI: seeded batches, replays and shrinking over a warm host link,
+//! a live stepper for the tree explorer, and the same for systems with their driver.
+
+use crate::host_link::capture_wire_hashes;
+#[cfg(unix)]
+use crate::host_link::SocketLink;
+use crate::host_link::{HostCommand, HostLink, LinkHost, ProcessLink};
+use crate::system::{self, Divergence, SystemHosts};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+use tear_mbt_core::diff_values;
+use tear_mbt_core::guided::{
+    replay_guided, run_guided, shrink_token, ActionWeight, BatchProgress, FailureOccurrence,
+    GuidedConfig, GuidedFailure, GuidedReport, ProgressCallback, StopCallback,
+};
+use tear_mbt_core::schedule::ScheduleStrategy;
+use tear_mbt_core::system::{
+    explore_system, replay_system, shrink_system, SystemConfig, SystemFailure, SystemReport,
+    SystemRunConfig, SystemTrialReport,
+};
+use tear_mbt_core::tape::StepFrame;
+use tear_mbt_core::{
+    BootOutcome, HostAdapter, Masks, Need, StepCommand, StepNext, StepOutcome, TestStepper,
+};
+use tear_pbt_core::shrink::ShrinkConfig;
+use tear_pbt_core::TokenDecodeError;
+
+/// Everything one CLI run of a single-host test is configured with.
+#[derive(Clone, Debug)]
+pub struct BatchConfig<'a> {
+    /// The test to open; None opens the host's only test.
+    pub test: Option<String>,
+    /// The seed of a single batch.
+    pub seed: u64,
+    /// `runs` trials per seed in the inclusive range, instead of a batch at seed.
+    pub seeds: Option<(u64, u64)>,
+    /// Trials in the batch, and per seed when seeds is a range.
+    pub runs: usize,
+    /// 0 uses the test's maxSteps, else 32.
+    pub max_steps: usize,
+    pub weights: &'a [ActionWeight],
+    pub schedule: Option<ScheduleStrategy>,
+    /// Actions drawn per step, when at least 2: overrides the test's own `concurrency`.
+    pub concurrency: usize,
+    pub masks: Masks,
+    pub keep_going: bool,
+    pub quiet_runs: usize,
+    /// Whether a failure is shrunk.
+    pub shrink: bool,
+    pub shrink_config: ShrinkConfig,
+    /// The planted bug sent to open.
+    pub bug: Option<String>,
+    /// Stops starting new trials once it returns true (the caller's time budget).
+    pub should_stop: Option<StopCallback>,
+    /// Called after each trial with the batch's counts so far.
+    pub progress: Option<ProgressCallback>,
+}
+
+impl Default for BatchConfig<'_> {
+    fn default() -> Self {
+        Self {
+            test: None,
+            seed: 1,
+            seeds: None,
+            runs: 1,
+            max_steps: 0,
+            weights: &[],
+            schedule: None,
+            concurrency: 0,
+            masks: Masks::Skip,
+            keep_going: false,
+            quiet_runs: 0,
+            shrink: true,
+            shrink_config: ShrinkConfig {
+                max_trials: 1_000,
+                max_stalls: 200,
+            },
+            bug: None,
+            should_stop: None,
+            progress: None,
+        }
+    }
+}
+
+impl<'a> BatchConfig<'a> {
+    fn guided(&self, seed: u64, runs: usize, literal: bool) -> GuidedConfig<'a> {
+        let mut cfg = GuidedConfig::new()
+            .with_seed(seed)
+            .with_runs(runs)
+            .with_max_steps(self.max_steps)
+            .with_action_weights(self.weights)
+            .with_concurrency(self.concurrency)
+            .with_masks(self.masks)
+            .with_shrink_config(self.shrink_config)
+            .with_bug(self.bug.clone());
+        if let Some(test) = &self.test {
+            cfg = cfg.with_test(test.clone());
+        }
+        if self.keep_going {
+            cfg = cfg.with_keep_going();
+        }
+        if self.quiet_runs > 0 {
+            cfg = cfg.with_quiet_runs(self.quiet_runs);
+        }
+        if !self.shrink {
+            cfg = cfg.without_shrinking();
+        }
+        if let Some(strategy) = self.schedule {
+            cfg = cfg.with_schedule(strategy);
+        }
+        if literal {
+            cfg = cfg.with_literal_seed();
+        }
+        if let Some(stop) = &self.should_stop {
+            cfg = cfg.with_should_stop(stop.clone());
+        }
+        if let Some(progress) = &self.progress {
+            cfg = cfg.with_progress(progress.clone());
+        }
+        cfg
+    }
+}
+
+/// One seed's report.
+#[derive(Clone, Debug)]
+pub struct SeedReport {
+    pub seed: u64,
+    pub runs: usize,
+    pub report: GuidedReport,
+}
+
+/// A batch's reports, with the failures of every seed gathered.
+#[derive(Clone, Debug)]
+pub struct BatchReport {
+    pub test_id: String,
+    /// One entry per seed: the seeds range, or the one batch seed.
+    pub seeds: Vec<SeedReport>,
+    pub runs_executed: usize,
+    pub failed_runs: usize,
+    pub total_steps: usize,
+    pub masked_bugs: BTreeMap<String, usize>,
+    /// The issue tracking each masked bug, when its test gave one.
+    pub masked_issues: BTreeMap<String, String>,
+    pub failure: Option<GuidedFailure>,
+    pub failures: Vec<GuidedFailure>,
+    pub secondary_failures: Vec<GuidedFailure>,
+    pub occurrences: Vec<FailureOccurrence>,
+    pub last_replay_token: Option<String>,
+    /// The test's state after open, from the seed whose steps the report ends on (the first
+    /// failing one, else the last).
+    pub boot_state: Option<Value>,
+    /// The host's snapshot at quiet after open, from that same trial.
+    pub boot_snapshot: Option<Value>,
+    /// The batch stopped for its stop callback before it ran every trial.
+    pub stopped_early: bool,
+}
+
+impl BatchReport {
+    pub fn is_ok(&self) -> bool {
+        self.failure.is_none()
+    }
+}
+
+/// A replay's report, with whether a second replay answered every request the same way.
+#[derive(Clone, Debug)]
+pub struct ReplayReport {
+    pub report: GuidedReport,
+    /// The first run's report, when the token was replayed twice.
+    pub first: Option<GuidedReport>,
+    /// None when it wasn't run twice, or nothing ran; otherwise whether both runs were identical.
+    pub identical: Option<bool>,
+    /// The first difference between the two runs, when there was one.
+    pub divergence: Option<ReplayDivergence>,
+}
+
+/// The first difference between two replays of one token.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayDivergence {
+    /// The step (0-based) the runs first differ at, when the difference is in the steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    /// What differed: a step's `reply`, `state`, `snapshot`, `step`, `events`, `failures` or
+    /// `schedules`; `steps` for a count; a report field; or `replyFrame`.
+    pub field: String,
+    /// A JSON Pointer within `field`, when the difference is inside a value.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    pub first: Value,
+    pub second: Value,
+}
+
+impl ReplayDivergence {
+    /// One line naming the first difference: its step (or frame) and the field that differed.
+    pub fn describe(&self) -> String {
+        if self.field == "replyFrame" {
+            let frame = self.path.parse::<usize>().map_or(0, |i| i + 1);
+            return format!("reply frame {frame}: {} -> {}", self.first, self.second);
+        }
+        let at = self
+            .step
+            .map_or_else(|| "the report".to_owned(), |s| format!("step {}", s + 1));
+        let field = if self.path.is_empty() {
+            self.field.clone()
+        } else {
+            format!("{}.{}", self.field, self.path)
+        };
+        format!("{at} {field}: {} -> {}", self.first, self.second)
+    }
+}
+
+/// A single-host test over one warm host link.
+pub struct SingleTest<L: HostLink> {
+    host: LinkHost<L>,
+}
+
+impl<L: HostLink> SingleTest<L> {
+    pub fn new(host: LinkHost<L>) -> Self {
+        Self { host }
+    }
+
+    pub fn host(&self) -> &LinkHost<L> {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut LinkHost<L> {
+        &mut self.host
+    }
+
+    /// The directory sent with every open as the trial's dataDir.
+    #[must_use]
+    pub fn with_data_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.host = self.host.with_data_dir(dir);
+        self
+    }
+
+    /// The directory sent with every open as the trial's recordDir, emptied when a trial opens
+    /// so it holds the last trial's recording. A relative path is from the current directory.
+    #[must_use]
+    pub fn with_record_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.host = self.host.with_record_dir(dir);
+        self
+    }
+
+    /// Sets (or clears) the recordDir sent with every open.
+    pub fn set_record_dir(&mut self, dir: Option<&Path>) {
+        self.host.set_record_dir(dir);
+    }
+
+    /// How long to wait for each host reply.
+    #[must_use]
+    pub fn with_call_timeout(mut self, d: Duration) -> Self {
+        self.host = self.host.with_call_timeout(d);
+        self
+    }
+
+    /// How long to wait for an open reply once the host process has started.
+    #[must_use]
+    pub fn with_open_timeout(mut self, d: Duration) -> Self {
+        self.host = self.host.with_open_timeout(d);
+        self
+    }
+
+    /// How long to wait for a freshly started host process's first open reply.
+    #[must_use]
+    pub fn with_first_open_timeout(mut self, d: Duration) -> Self {
+        self.host = self.host.with_first_open_timeout(d);
+        self
+    }
+
+    /// The stand-in service steps of the last trial.
+    pub fn service_steps(&self) -> &[crate::host_link::ServiceStepRecord] {
+        self.host.service_steps()
+    }
+
+    /// Runs the configured batch (or its trials for each seed), shrinking failures.
+    pub fn run(&mut self, cfg: &BatchConfig<'_>) -> BatchReport {
+        let runs = cfg.runs.max(1);
+        let mut stopped_early = false;
+        let seeds: Vec<SeedReport> = match cfg.seeds {
+            Some((first, last)) => {
+                let seed_count = usize::try_from(last.saturating_sub(first).saturating_add(1))
+                    .unwrap_or(usize::MAX);
+                let total = seed_count.saturating_mul(runs);
+                let mut reports: Vec<SeedReport> = Vec::new();
+                let (mut runs_so_far, mut failures_so_far) = (0usize, 0usize);
+                for seed in first..=last {
+                    if cfg.should_stop.as_ref().is_some_and(StopCallback::reached) {
+                        stopped_early = true;
+                        break;
+                    }
+                    // Each seed runs its own batch, so its progress counts alone; count them
+                    // across the whole sweep instead.
+                    let mut one = cfg.guided(seed, runs, runs == 1);
+                    if let Some(progress) = &cfg.progress {
+                        let progress = progress.clone();
+                        one = one.with_progress(ProgressCallback::new(move |p| {
+                            progress.report(BatchProgress {
+                                runs: runs_so_far + p.runs,
+                                total,
+                                failures: failures_so_far + p.failures,
+                            });
+                        }));
+                    }
+                    let report = run_guided(&mut self.host, &one);
+                    runs_so_far += report.runs_executed;
+                    failures_so_far += report.failed_runs;
+                    stopped_early |= report.stopped_early;
+                    reports.push(SeedReport {
+                        seed,
+                        runs: report.runs_executed,
+                        report,
+                    });
+                    if stopped_early {
+                        break;
+                    }
+                }
+                reports
+            }
+            None => {
+                let report = run_guided(&mut self.host, &cfg.guided(cfg.seed, runs, false));
+                stopped_early = report.stopped_early;
+                vec![SeedReport {
+                    seed: cfg.seed,
+                    runs: report.runs_executed,
+                    report,
+                }]
+            }
+        };
+        let mut out = BatchReport {
+            test_id: cfg.test.clone().unwrap_or_default(),
+            seeds,
+            runs_executed: 0,
+            failed_runs: 0,
+            total_steps: 0,
+            masked_bugs: BTreeMap::new(),
+            masked_issues: BTreeMap::new(),
+            failure: None,
+            failures: Vec::new(),
+            secondary_failures: Vec::new(),
+            occurrences: Vec::new(),
+            last_replay_token: None,
+            boot_state: None,
+            boot_snapshot: None,
+            stopped_early,
+        };
+        for seed in &out.seeds {
+            let report = &seed.report;
+            if out.test_id.is_empty() {
+                out.test_id.clone_from(&report.test_id);
+            }
+            out.runs_executed += report.runs_executed;
+            out.failed_runs += report.failed_runs;
+            out.total_steps += report.total_steps;
+            for (name, count) in &report.masked_bugs {
+                *out.masked_bugs.entry(name.to_string()).or_insert(0) += count;
+            }
+            for (name, issue) in &report.masked_issues {
+                out.masked_issues
+                    .entry(name.to_string())
+                    .or_insert_with(|| issue.clone());
+            }
+            out.failures.extend(report.failures.iter().cloned());
+            out.secondary_failures
+                .extend(report.secondary_failures.iter().cloned());
+            out.occurrences.extend(report.occurrences.iter().cloned());
+            if let Some(token) = &report.last_replay_token {
+                out.last_replay_token = Some(token.clone());
+            }
+        }
+        out.failure = out
+            .seeds
+            .iter()
+            .find_map(|seed| seed.report.failure.clone());
+        let source = out
+            .seeds
+            .iter()
+            .find(|seed| seed.report.failure.is_some())
+            .or_else(|| out.seeds.last());
+        if let Some(seed) = source {
+            out.boot_state.clone_from(&seed.report.boot_state);
+            out.boot_snapshot.clone_from(&seed.report.boot_snapshot);
+        }
+        out
+    }
+
+    /// Replays one token; with twice, replays it again and compares both runs.
+    pub fn replay(
+        &mut self,
+        cfg: &BatchConfig<'_>,
+        token: &str,
+        twice: bool,
+    ) -> Result<ReplayReport, TokenDecodeError> {
+        let guided = cfg.guided(cfg.seed, cfg.runs.max(1), false);
+        // The describe before open counts requests too: start both runs at 1.
+        self.host.reset_request_ids();
+        let (first, first_wire) =
+            capture_wire_hashes(|| replay_guided(&mut self.host, token, &guided));
+        let first = first?;
+        if !twice {
+            return Ok(ReplayReport {
+                report: first,
+                first: None,
+                identical: None,
+                divergence: None,
+            });
+        }
+        self.host.reset_request_ids();
+        let (second, second_wire) =
+            capture_wire_hashes(|| replay_guided(&mut self.host, token, &guided));
+        let second = second?;
+        let divergence = replay_divergence(&first, &second, &first_wire, &second_wire);
+        let identical = if divergence.is_some() {
+            Some(false)
+        } else if first.total_steps == 0 {
+            None
+        } else {
+            Some(!second_wire.is_empty())
+        };
+        Ok(ReplayReport {
+            report: second,
+            first: Some(first),
+            identical,
+            divergence,
+        })
+    }
+
+    /// Replays the trial a token records and, if it fails, shrinks it.
+    pub fn shrink(
+        &mut self,
+        cfg: &BatchConfig<'_>,
+        token: &str,
+    ) -> Result<Option<GuidedFailure>, TokenDecodeError> {
+        let guided = cfg.guided(cfg.seed, cfg.runs.max(1), false);
+        shrink_token(&mut self.host, token, &guided)
+    }
+}
+
+/// The first field the two runs answered differently, if any.
+fn replay_divergence(
+    first: &GuidedReport,
+    second: &GuidedReport,
+    first_wire: &[u64],
+    second_wire: &[u64],
+) -> Option<ReplayDivergence> {
+    let shared = first.steps.len().min(second.steps.len());
+    for i in 0..shared {
+        let (a, b) = (&first.steps[i], &second.steps[i]);
+        // Compare the fields a reader cares about in that order, not the JSON's key order.
+        let fields = [
+            ("reply", json!(a.reply), json!(b.reply)),
+            ("state", json!(a.state), json!(b.state)),
+            ("snapshot", json!(a.snapshot), json!(b.snapshot)),
+            ("step", json!(a.step), json!(b.step)),
+            ("events", json!(a.events), json!(b.events)),
+            ("failures", json!(a.failures), json!(b.failures)),
+            ("schedules", json!(a.schedules), json!(b.schedules)),
+        ];
+        for (field, first_value, second_value) in fields {
+            if first_value == second_value {
+                continue;
+            }
+            let diff = diff_values(&first_value, &second_value)
+                .into_iter()
+                .next()?;
+            return Some(ReplayDivergence {
+                step: Some(i),
+                field: field.to_owned(),
+                path: diff.path.strip_prefix('/').unwrap_or(&diff.path).to_owned(),
+                first: diff.expected,
+                second: diff.observed,
+            });
+        }
+    }
+    if first.steps.len() != second.steps.len() {
+        return Some(ReplayDivergence {
+            step: Some(shared),
+            field: "steps".to_owned(),
+            path: "length".to_owned(),
+            first: json!(first.steps.len()),
+            second: json!(second.steps.len()),
+        });
+    }
+    for (field, a, b) in [
+        (
+            "totalSteps",
+            json!(first.total_steps),
+            json!(second.total_steps),
+        ),
+        (
+            "maskedBugs",
+            json!(first.masked_bugs),
+            json!(second.masked_bugs),
+        ),
+        (
+            "lastReplayToken",
+            json!(first.last_replay_token),
+            json!(second.last_replay_token),
+        ),
+        ("failure", json!(first.failure), json!(second.failure)),
+    ] {
+        if a == b {
+            continue;
+        }
+        let diff = diff_values(&a, &b).into_iter().next()?;
+        let (_, path) = split_pointer(&diff.path);
+        return Some(ReplayDivergence {
+            step: None,
+            field: field.to_owned(),
+            path,
+            first: diff.expected,
+            second: diff.observed,
+        });
+    }
+    let shared = first_wire.len().min(second_wire.len());
+    for i in 0..shared {
+        if first_wire[i] != second_wire[i] {
+            return Some(ReplayDivergence {
+                step: None,
+                field: "replyFrame".to_owned(),
+                path: i.to_string(),
+                first: json!(first_wire[i]),
+                second: json!(second_wire[i]),
+            });
+        }
+    }
+    if first_wire.len() != second_wire.len() {
+        return Some(ReplayDivergence {
+            step: None,
+            field: "replyFrames".to_owned(),
+            path: "length".to_owned(),
+            first: json!(first_wire.len()),
+            second: json!(second_wire.len()),
+        });
+    }
+    None
+}
+
+/// Splits a JSON Pointer into its first field and the rest of the path.
+fn split_pointer(pointer: &str) -> (String, String) {
+    let rest = pointer.strip_prefix('/').unwrap_or(pointer);
+    match rest.split_once('/') {
+        Some((field, path)) => (field.to_owned(), path.to_owned()),
+        None => (rest.to_owned(), String::new()),
+    }
+}
+
+impl SingleTest<ProcessLink> {
+    /// Runs a host command: one warm host process for every trial.
+    pub fn process(command: HostCommand) -> Self {
+        Self::new(LinkHost::new(ProcessLink::new(command)))
+    }
+
+    /// Names the environment variable that carries the planted bug's name to the process.
+    #[must_use]
+    pub fn with_bug_env(mut self, env_var: impl Into<String>) -> Self {
+        self.host = self.host.with_bug_env(env_var);
+        self
+    }
+}
+
+#[cfg(unix)]
+impl SingleTest<SocketLink> {
+    /// Listens at path for a host that dials in (the CLI's --listen).
+    pub fn listen(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Ok(Self::new(LinkHost::listen(path)?))
+    }
+}
+
+/// A single-host test over one warm host link, one step at a time: the tree explorer's driver.
+pub struct LiveTest<'a, L: HostLink> {
+    host: &'a mut LinkHost<L>,
+    cfg: &'a GuidedConfig<'a>,
+    seed: u64,
+    stepper: TestStepper<'a>,
+    frames: Vec<StepFrame>,
+    now_ns: u64,
+    position: LivePosition,
+    closed: bool,
+}
+
+/// Where a live stepper is parked: after boot, or after a prefix of replayed steps.
+#[derive(Clone, Debug, Default)]
+pub struct LivePosition {
+    pub state: Option<Value>,
+    pub snapshot: Option<Value>,
+    pub now_ns: u64,
+    pub choices: Vec<tear_protocol::ChoiceWire>,
+    pub failure: Option<tear_mbt_core::guided::GuidedFailureKind>,
+    pub replay_token: String,
+}
+
+impl<'a, L: HostLink> LiveTest<'a, L> {
+    /// Starts a live trial of cfg's test with seed; the host stays warm between rewinds.
+    pub fn new(host: &'a mut LinkHost<L>, cfg: &'a GuidedConfig<'a>, seed: u64) -> Self {
+        Self {
+            host,
+            cfg,
+            seed,
+            stepper: TestStepper::new(cfg, seed),
+            frames: Vec::new(),
+            now_ns: 0,
+            position: LivePosition::default(),
+            closed: false,
+        }
+    }
+
+    /// Boots the trial: opens the test, settles it and reads its first choices.
+    pub fn boot(&mut self) -> Result<LivePosition, String> {
+        let booted = match self.next()? {
+            StepNext::Booted(boot) => boot,
+            StepNext::Stepped(_) => return Err("the stepper stepped before it booted".to_owned()),
+            StepNext::Closed => return Err("the stepper closed before it booted".to_owned()),
+            StepNext::Need(_) => unreachable!("needs are answered while advancing"),
+        };
+        let position = position_from_boot(&booted, self.now_ns);
+        self.position = position.clone();
+        Ok(position)
+    }
+
+    /// Runs the choice at index, and returns the step with the choices after it.
+    pub fn step(&mut self, choice: usize) -> Result<StepOutcome, String> {
+        self.run_step(StepCommand::Step {
+            choice,
+            frame: None,
+        })
+    }
+
+    /// Runs a recorded step frame (a replay), and returns the step with the choices after it.
+    pub fn step_frame(&mut self, frame: StepFrame) -> Result<StepOutcome, String> {
+        self.run_step(StepCommand::Step {
+            choice: 0,
+            frame: Some(frame),
+        })
+    }
+
+    /// Replays the first depth steps on the same warm host process and parks there.
+    pub fn rewind(&mut self, depth: usize) -> Result<LivePosition, String> {
+        let depth = depth.min(self.frames.len());
+        self.close_trial()?;
+        self.frames.truncate(depth);
+        let replay = self.frames.clone();
+        self.stepper = TestStepper::new(self.cfg, self.seed);
+        self.closed = false;
+        let mut position = self.boot()?;
+        for (i, frame) in replay.iter().enumerate() {
+            self.stepper.send(StepCommand::Step {
+                choice: 0,
+                frame: Some(frame.clone()),
+            });
+            match self.next()? {
+                StepNext::Stepped(step) => {
+                    if step.failure.is_some() {
+                        // Park on the failing step: the tree's leaf is where it failed.
+                        self.frames.truncate(i + 1);
+                        position = position_from_step(&step, self.now_ns);
+                        self.position = position.clone();
+                        return Ok(position);
+                    }
+                    position = position_from_step(&step, self.now_ns);
+                }
+                StepNext::Booted(_) => {
+                    return Err("the stepper booted in the middle of a rewind".to_owned())
+                }
+                StepNext::Closed => {
+                    self.closed = true;
+                    return Err("the stepper closed in the middle of a rewind".to_owned());
+                }
+                StepNext::Need(_) => unreachable!("needs are answered while advancing"),
+            }
+        }
+        self.position = position.clone();
+        Ok(position)
+    }
+
+    /// The frames of the steps taken so far: the prefix a rewind replays.
+    pub fn frames(&self) -> &[StepFrame] {
+        &self.frames
+    }
+
+    /// Where the stepper is parked now.
+    pub fn position(&self) -> &LivePosition {
+        &self.position
+    }
+
+    fn run_step(&mut self, cmd: StepCommand) -> Result<StepOutcome, String> {
+        self.stepper.send(cmd);
+        match self.next()? {
+            StepNext::Stepped(step) => {
+                self.frames.push(step.frame.clone());
+                self.position = position_from_step(&step, self.now_ns);
+                Ok(step)
+            }
+            StepNext::Booted(_) => Err("the stepper booted in the middle of a step".to_owned()),
+            StepNext::Closed => {
+                self.closed = true;
+                Err("the stepper closed in the middle of a step".to_owned())
+            }
+            StepNext::Need(_) => unreachable!("needs are answered while advancing"),
+        }
+    }
+
+    /// Advances until the stepper needs something else: answers every need from the host.
+    fn next(&mut self) -> Result<StepNext, String> {
+        loop {
+            match self.stepper.next() {
+                StepNext::Need(need) => {
+                    match &need {
+                        Need::Choices { now_ns, .. } | Need::Check { now_ns, .. } => {
+                            self.now_ns = self.now_ns.max(*now_ns);
+                        }
+                        _ => {}
+                    }
+                    let reply = self.host.answer(need);
+                    self.stepper.report(reply);
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn close_trial(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
+        self.stepper.send(StepCommand::Close);
+        match self.next()? {
+            StepNext::Closed => {
+                self.closed = true;
+                Ok(())
+            }
+            StepNext::Booted(_) | StepNext::Stepped(_) => {
+                Err("the stepper kept going after close".to_owned())
+            }
+            StepNext::Need(_) => unreachable!("needs are answered while advancing"),
+        }
+    }
+}
+
+impl<L: HostLink> Drop for LiveTest<'_, L> {
+    fn drop(&mut self) {
+        let _ = self.close_trial();
+    }
+}
+
+fn position_from_boot(boot: &BootOutcome, now_ns: u64) -> LivePosition {
+    LivePosition {
+        state: boot.state.clone(),
+        snapshot: boot.snapshot.clone(),
+        now_ns,
+        choices: boot.choices.clone(),
+        failure: boot.failure.clone(),
+        replay_token: boot.replay_token.clone(),
+    }
+}
+
+fn position_from_step(step: &StepOutcome, now_ns: u64) -> LivePosition {
+    LivePosition {
+        state: step.step.state.clone(),
+        snapshot: step.step.snapshot.clone(),
+        now_ns,
+        choices: step.choices.clone(),
+        failure: step.failure.clone(),
+        replay_token: step.replay_token.clone(),
+    }
+}
+
+/// A system's test over its warm host processes and driver.
+pub struct SystemTest {
+    hosts: SystemHosts,
+}
+
+impl SystemTest {
+    /// Wraps a system's processes (built with SystemHosts::new and with_driver).
+    pub fn new(hosts: SystemHosts) -> Self {
+        Self { hosts }
+    }
+
+    pub fn hosts(&self) -> &SystemHosts {
+        &self.hosts
+    }
+
+    pub fn hosts_mut(&mut self) -> &mut SystemHosts {
+        &mut self.hosts
+    }
+
+    /// Explores the configured batch, shrinking every distinct failure.
+    pub fn run(
+        &mut self,
+        sys: &SystemConfig,
+        rc: &SystemRunConfig<'_>,
+    ) -> Result<SystemReport, Box<Divergence>> {
+        system::drive(explore_system(sys, rc), &mut self.hosts)
+    }
+
+    /// Runs the configured batch's trials for each seed in the inclusive range.
+    pub fn run_seeds(
+        &mut self,
+        sys: &SystemConfig,
+        rc: &SystemRunConfig<'_>,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<(u64, SystemReport)>, Box<Divergence>> {
+        let total = usize::try_from(last.saturating_sub(first).saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(rc.runs.max(1));
+        let mut out: Vec<(u64, SystemReport)> = Vec::new();
+        let (mut runs_so_far, mut failures_so_far) = (0usize, 0usize);
+        for seed in first..=last {
+            if rc.should_stop.as_ref().is_some_and(StopCallback::reached) {
+                break;
+            }
+            let progress = rc.progress.clone().map(|progress| {
+                ProgressCallback::new(move |p| {
+                    progress.report(BatchProgress {
+                        runs: runs_so_far + p.runs,
+                        total,
+                        failures: failures_so_far + p.failures,
+                    });
+                })
+            });
+            let one = SystemRunConfig {
+                runs: rc.runs.max(1),
+                seed,
+                max_steps: rc.max_steps,
+                schedule: rc.schedule.clone(),
+                shrink: rc.shrink,
+                bug: rc.bug.clone(),
+                action_weights: rc.action_weights,
+                masks: rc.masks,
+                keep_going: rc.keep_going,
+                allow_pending: rc.allow_pending,
+                test_id: rc.test_id.clone(),
+                should_stop: rc.should_stop.clone(),
+                progress,
+            };
+            let report = self.run(sys, &one)?;
+            runs_so_far += report.runs_executed;
+            failures_so_far += report.failed_runs;
+            let stopped = report.stopped_early;
+            out.push((seed, report));
+            if stopped {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replays the trial a token records.
+    pub fn replay(
+        &mut self,
+        sys: &SystemConfig,
+        rc: &SystemRunConfig<'_>,
+        token: &str,
+    ) -> Result<Result<SystemTrialReport, Box<Divergence>>, TokenDecodeError> {
+        Ok(system::drive(
+            replay_system(sys, rc, token)?,
+            &mut self.hosts,
+        ))
+    }
+
+    /// Replays a token and, if it fails, shrinks it.
+    pub fn shrink(
+        &mut self,
+        sys: &SystemConfig,
+        rc: &SystemRunConfig<'_>,
+        token: &str,
+    ) -> Result<Result<Option<SystemFailure>, Box<Divergence>>, TokenDecodeError> {
+        Ok(system::drive(
+            shrink_system(sys, rc, token)?,
+            &mut self.hosts,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tear_mbt_core::guided::GuidedStep;
+    use tear_mbt_core::tape_walk::TraceStep;
+
+    fn report() -> GuidedReport {
+        GuidedReport {
+            test_id: "t".to_owned(),
+            runs_executed: 1,
+            total_steps: 1,
+            masked_bugs: BTreeMap::new(),
+            masked_issues: BTreeMap::new(),
+            failure: None,
+            failures: Vec::new(),
+            secondary_failures: Vec::new(),
+            last_replay_token: None,
+            steps: Vec::new(),
+            boot_state: None,
+            boot_snapshot: None,
+            failed_runs: 0,
+            occurrences: Vec::new(),
+            stopped_early: false,
+        }
+    }
+
+    fn step(reply: Value) -> GuidedStep {
+        GuidedStep {
+            index: 0,
+            step: TraceStep::Action(json!({ "kind": "go" })),
+            reply: Some(reply),
+            state: None,
+            events: Vec::new(),
+            snapshot: None,
+            failures: Vec::new(),
+            schedules: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn twice_compares_both_replays_wire_frames() {
+        let first = report();
+        let second = report();
+        assert!(replay_divergence(&first, &second, &[1, 2, 3], &[1, 2, 3]).is_none());
+        let frame = replay_divergence(&first, &second, &[1, 2, 3], &[1, 2, 4])
+            .expect("a different wire frame makes the replays differ");
+        assert_eq!(frame.field, "replyFrame");
+        assert_eq!(frame.path, "2");
+        assert_eq!(
+            replay_divergence(&first, &second, &[1], &[1, 2])
+                .expect("a reply the second replay didn't make makes them differ")
+                .field,
+            "replyFrames"
+        );
+    }
+
+    #[test]
+    fn a_divergence_names_the_first_step_and_field() {
+        let mut first = report();
+        first.steps = vec![step(json!({ "n": 1 }))];
+        let mut second = report();
+        second.steps = vec![step(json!({ "n": 2 }))];
+        let divergence = replay_divergence(&first, &second, &[1], &[1]).expect("a divergence");
+        assert_eq!(divergence.step, Some(0));
+        assert_eq!(divergence.field, "reply");
+        assert_eq!(divergence.path, "n");
+        assert_eq!(divergence.first, json!(1));
+        assert_eq!(divergence.second, json!(2));
+        assert_eq!(divergence.describe(), "step 1 reply.n: 1 -> 2");
+    }
+}

@@ -1,0 +1,4 @@
+# A Worker whose top level throws: the failure's stack names the module.
+name = "throwing"
+main = "throwing.ts"
+compatibility_date = "2026-07-30"

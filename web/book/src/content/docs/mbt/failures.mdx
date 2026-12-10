@@ -1,0 +1,271 @@
+---
+title: Failures and identity
+description: How tear names every failure, how to read human and JSON failure reports, and how shrinking and replay keep a failure on its target.
+sidebar:
+  order: 8
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Every failure tear reports has an **identity**: a short, stable name for *what* went wrong, such as `assert:reply@/committed` or `known-bug:abort_drops_commit`. Identity is how tear groups failures that look alike, how shrinking stays on the symptom it started with, and how `--keep-going` decides whether a failure is new. It names a symptom, not a root cause.
+
+<Aside type="tip" title="When to use this">
+Read this page when a run fails and you want to understand the report, when you're triaging failures into buckets, or when you're writing tooling on top of `--json`. If you name your assertions, read [Shaping identities](#shaping-identities) too: a little care in the test gives much sharper identities.
+</Aside>
+
+## Reading a failure report
+
+Here is a real report from `examples/rare-path-ts`, run with its planted bug:
+
+```text
+$ tear test examples/rare-path-ts/rare-path.tear.ts --plant-bug --runs 5
+FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 0/1 passed, 1 failed (22 steps)
+  failed: assert:reply@/committed (assert)
+    reply assertion reply failed at step 6: reply to store/Abort (sent in step 6): expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
+    expected: {"committed":1,"chunks":0}
+    observed: {"committed":0,"chunks":0}
+    at /committed: expected 1, observed 0
+    shrunk from 22 to 6 steps in 50 trials
+  steps:
+    1. Begin
+       state: {"committed":0,"chunks":0}
+    …
+    6. Abort
+       state: {"committed":1,"chunks":0}
+       failure: assert:reply@/committed (reply): reply to store/Abort (sent in step 6): expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
+  replay: tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMGAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAQUAAAAAAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAgUAAAAANvs5sQ
+```
+
+Line by line:
+
+| Line | What it tells you |
+| --- | --- |
+| `FAIL test rare-path-ts (examples/…/rare-path.tear.ts) — 0/1 passed, 1 failed (22 steps)` | The verdict, the test id, its target, and how many trials passed. |
+| `failed: assert:reply@/committed (assert)` | The **primary identity**: the assertion named `reply` differed at the JSON Pointer `/committed`. |
+| `act assertion reply failed at step 6: …` | Where it failed: the phase (`open`, `choices`, `act`, `reply`, `check`, `observe`, `settle`, `close`) and the assertion's name and message. |
+| `expected: … / observed: …` | The two values, compactly, when the assertion compared two. |
+| `at /committed: expected 1, observed 0` | One line per differing path, in path order. |
+| `shrunk from 22 to 6 steps in 50 trials` | The original failing trial's length, the shrinking trial count, and the result. Omitted when the run is already minimal, or `--no-shrink` was passed. |
+| `steps:` | The shrunk steps, each action and the test's optional state after it. |
+| `replay:` | The command that runs exactly these steps again. It names the target and the test id, then the token. |
+
+A system's report is the same, with node-tagged actions and stream deviations:
+
+```text
+$ tear test examples/two-host-race/chat.system.ts --plant-bug --runs 50 --schedule pct
+FAIL test two-host-chat (system chat.system.ts (hosts client, server)): 2 runs, 19 steps
+  failed: assert:busy-agrees (assert)
+    check: expected true, observed false
+    expected: true
+    observed: false
+    at value: expected true, observed false
+    client/type {"client":{"kind":"type","text":"hi"}}   [switch 1]
+       state: {"streaming":[],"cancelled":false}
+  replay: tear test examples/two-host-race/chat.system.ts --test two-host-chat --plant-bug --replay tpbt1_VFBCVAEBqgarYNsGQZEBQAAEAAAAAAEGc3dpdGNoAQABAQIuc2VydmVyPmNsaWVudDpyZXNwb25zZSBQT1NUIC9zZXNzaW9uLyovbWVzc2FnZR5zZXJ2ZXI-Y2xpZW50OmNodW5rIEdFVCAvZXZlbnQ3Hkls
+```
+
+`[switch 1]` is the step's deviation on the switch stream: the first decision differed from the default order. See [Deterministic systems](/tear-docs/mbt/systems/#tokens-and-shrinking).
+
+## What an identity is
+
+An identity (`FailureOrigin` in the API) has three parts. In JSON:
+
+```json
+"origin": { "property": "rare-path-ts", "operator": "assert:reply@/committed", "verdict": "assert" }
+```
+
+- `property`: the test's `id`.
+- `operator`: what went wrong, where. This is the line printed after `failed:`.
+- `verdict`: the failure kind: `assert`, `knownBug` or `error`, or a system built-in such as `noQuiet`.
+
+Identity never contains a seed, a step number or a concrete value (except a variant name), so the same symptom found by different trials, at different depths, with different data, has the same identity.
+
+An identity is two things: a **shrink target** (shrinking only accepts smaller runs that fail with it) and a **triage bucket** (failures with equal identities are reported once). It isn't proof about root causes, in either direction:
+
+- **Equal identities can be different bugs.** Two unrelated mistakes can both corrupt `/committed` and land in the same bucket.
+- **Different identities can be one bug.** One mistake often shows in several places.
+
+So don't count identities as bugs, and don't take "this identity no longer fails" as proof a fix is complete: confirm a root cause by reading the witnesses and re-running them after the fix.
+
+A failure can have **several** identities, one per differing field. The first, in path order, is the primary and is what's printed, and shrinking targets it; the others are harvested as secondary failures if they show up in shrink candidates, and each is a triage bucket of its own.
+
+## Every identity
+
+| Kind (`verdict`) | Identity (`operator`) | When |
+| --- | --- | --- |
+| `assert` | `assert:<name>` | An assertion failed without a value diff: `assert(cond, "name")`, `fail`, or an `expect` whose values are the same shape but unequal at the root. |
+| | `assert:<name>@<pointer>` | The compared values differ at that JSON Pointer. One identity per differing field. |
+| | `assert:<name>@<pointer>:variant:<observed>` | The value is a different enum variant (`Err` instead of `Ok`, `cancelled` instead of `open`). |
+| `knownBug` | `known-bug:<name>` | The test threw `knownBug(name)` and `--masks run` was set. |
+| `error` | `error:<phase>` | A hook threw something that isn't an assertion: `open`, `choices`, `act`, `reply`, `check`, `observe`, `settle` or `close`. |
+| `unhookedTraffic` | `unhooked-traffic:<from>><to>` | A system host sent traffic its `links` don't allow, or left the process. |
+| `unhookedTime` | `unhooked-time:<node>` | An Effect host read the clock, randomness or a timer directly. |
+| `noQuiet` | `no-quiet` | A step or observation never went quiet. |
+| `timerStorm` | `timer-storm` | Timers kept scheduling more timers without the clock advancing. |
+| `nodeFailed` | `node:<node>` | A host hook threw, or an adapter check failed; the node is named. |
+| `pendingAct` | `pending-act:<host>:<tag>` | A send was still pending and nothing explained it at the end of a trial. |
+| `settleDidWork` | `settle-did-work:<node>` | An observation ran app code that changed the app (a timer, a message). |
+| `unknownRoute` | `unknown-route` | An action's route is no node, fake service or `env` action. |
+
+`<name>` is the assertion's name; assertions require one. A service action's tag is its service and kind (`llm/send`), and a send's tag is its host and action (`client/pay`).
+
+## Diffs and variants
+
+tear diffs the expected and observed values as JSON and names each difference by its [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901).
+
+**A wrong field.** The upload store's `Abort` forgot to commit what it had:
+
+```text
+  failed: assert:reply@/committed (assert)
+    at /committed: expected 1, observed 0
+```
+
+**A wrong whole value.** When the compared values are plain values, the pointer is empty and the identity has no `@`:
+
+```text
+  failed: assert:busy-agrees (assert)
+    check: expected true, observed false
+```
+
+**A pattern.** `expect(value, name).toMatch(pattern)` checks only the fields the pattern names; only those can differ.
+
+**Several wrong fields.** Each differing field is its own identity. If two different bugs each break a different field of the same reply, they shrink and report separately instead of merging into one; if they break the same field, they share an identity.
+
+**A different variant.** When both sides are enum variants with different names, tear reports the variant change instead of diving into fields:
+
+```text
+  failed: assert:reply@/status:variant:cancelled (assert)
+    at /status: expected "open", observed "cancelled" (variant open -> cancelled)
+```
+
+Two objects compare as variants when they are single-key objects with different keys (externally tagged enums), when both carry a string `kind`, `type` or `op` field with different values, or when they share exactly one string field whose values differ and both look like identifiers. Otherwise they are compared field by field.
+
+## Shaping identities
+
+Three things sharpen identities:
+
+- **Name every assertion.** `expect(reply, "reply")` and `assert(cond, "cancelled-prompt-runs")` give an assertion its own identity. The name is required, so unrelated checks can't merge by accident.
+- **Name assertions by meaning, not by call site.** Two checks that mean different things should have different names; two checks that mean the same thing (in `act` and `check`) can share one.
+- **Tag reply enums** (serde's default external tagging, a `kind`, `type` or `op` field, or a single string field). Then a wrong variant is one identity, `…:variant:<name>`, rather than a difference in every field.
+
+## How shrinking stays on its target
+
+When a trial fails, its primary identity becomes the **target**. Every shrink candidate is replayed against the real app, and it's accepted only if one of *its* identities equals the target. So:
+
+- a smaller run whose primary identity differs is not accepted, and the shrinker can't slide from one bug into another;
+- a candidate that hits the target *and* other problems is accepted, so the result can drop unrelated noise along the way.
+
+Different identities met while shrinking aren't thrown away. They're **harvested** as secondary failures and each is shrunk on its own, with its own identity as the target. Each comes with its own steps and token, printed under `also found:`.
+
+## Several bugs at once
+
+- **Without `--keep-going`**, the run stops at the first failing trial. You get its shrunk failure plus any secondary failures harvested while shrinking it.
+- **With `--keep-going`**, the run continues. Each failing trial whose primary identity is new is shrunk and added; repeats are skipped. Add `--quiet-runs N` to stop after `N` trials with nothing new.
+
+In the human output, the first failure is printed first, and every further one, from `failures` and `secondaryFailures` alike, follows an `also found:` line.
+
+## Known bugs
+
+`knownBug(name)` marks the step as a planted, known bug. It can be thrown from any hook: `open`, `choices`, `act`, `reply`, `check`, `observe`, `settle` or `close`.
+
+`--masks` decides what happens:
+
+| Mode | Behavior |
+| --- | --- |
+| `skip` (default) | The trial ends cleanly at that step, the verdict says `PASS (masked)`, the bug is counted as masked, and the next trial runs. It isn't a failure. |
+| `stop` | The trial ends cleanly, the bug is counted as masked, and the batch stops there. |
+| `run` | The step fails with `known-bug:<name>`, and shrinks like any other failure. |
+
+```text
+$ tear test examples/rare-path-ts/rare-path-triaged.tear.ts --plant-bug --runs 50
+PASS (masked) test rare-path-triaged-ts (examples/rare-path-ts/rare-path-triaged.tear.ts) — 50/50 passed, 0 failed (1190 steps)
+  masked: abort_drops_commit x2 (known bugs hit and skipped; --masks run fails on them)
+
+$ tear test examples/rare-path-ts/rare-path-triaged.tear.ts --plant-bug --runs 50 --masks run
+FAIL test rare-path-triaged-ts (examples/rare-path-ts/rare-path-triaged.tear.ts) — 0/1 passed, 1 failed (22 steps)
+  failed: known-bug:abort_drops_commit (knownBug)
+    known bug abort_drops_commit at step 6
+```
+
+A known bug that carries an issue (`knownBug(name, { issue: "TICKET-1" })`, `known_bug(name).with_issue`) prints it by its count: `masked: abort_drops_commit x2 (TICKET-1) (known bugs hit and skipped; --masks run fails on them)`.
+
+`--masks run` is how you keep a known bug as a live target while you work on it; the default gives a suite that can stay green while the bug is open.
+
+## Replay and shrinking
+
+Every failure's report ends with a `tpbt1_` token and the command that replays it. A token holds the trial's seed and its choice tape: which choice was picked at each step, the generated values drawn, and, for a system, every stream's decisions. Replaying runs exactly those steps once, without shrinking:
+
+```text
+$ tear test examples/two-host-race/chat.system.ts --test two-host-chat --fixed --replay tpbt1_VFBCVAEBqgarYNsGQZEBQ…
+PASS replay two-host-chat (system chat.system.ts (hosts client, server))
+  replayed 1 steps; no failure
+```
+
+`--shrink <TOKEN>` shrinks a token found with `--no-shrink` (or one you edited), and `--twice` replays twice and compares every exchange, a quick check that the failure is deterministic.
+
+Because a token replays **choices**, it stays valid only while the test offers the same choices in the same order. Change `choices`, and an old token may replay a different sequence. If a choice the token recorded is no longer offered at all, replay stops with an error naming the step, the recorded position and how many `choices()` offered, instead of guessing. For a regression that must survive test changes, store the concrete actions by compiling the token into a static test with `tear export` (see [Deterministic static tests](/tear-docs/mbt/dst-runners/)). A pin in `tear.pins.json` stores the token itself, so re-pin it if `choices()` changes.
+
+## Other kinds, briefly
+
+- **`error:<phase>`**: a hook threw something that isn't an assertion (a bug in the test or a broken app handle). The message and stack are printed under the identity.
+- **`no-quiet` / `timer-storm`**: the app never settled, or its timers fed themselves without time moving. Usually an app stuck in a loop; the message says which node and how many rounds.
+- **`unhooked-traffic` / `unhooked-time`**: the app escaped the hooks. The message names the API and destination or call site; see [Platform and runtime adapters](/tear-docs/mbt/adapters/).
+- **`node:<node>`**: the host failed. The message and, with `--host-stderr`, the host's own output say where.
+- **`pending-act:<host>:<tag>`**: a send never got its reply, and no open call, held link or timer explained it at the end of the trial. The message names the host and action, and the sent step.
+
+## JSON output
+
+`--json` prints the whole report. A failure looks like this (abridged):
+
+```json
+{
+  "operation": "test",
+  "testId": "rare-path-ts",
+  "target": "examples/rare-path-ts/rare-path.tear.ts",
+  "runs": 1,
+  "passed": 0,
+  "failedRuns": 1,
+  "totalSteps": 22,
+  "masked": false,
+  "maskedBugs": {},
+  "maskedIssues": {},
+  "failure": {
+    "seed": 12905205531164239171,
+    "kind": {
+      "kind": "assert",
+      "step": 5,
+      "phase": "act",
+      "name": "reply",
+      "message": "expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }",
+      "expected": { "committed": 1, "chunks": 0 },
+      "observed": { "committed": 0, "chunks": 0 },
+      "diffs": [{ "path": "/committed", "expected": 1, "observed": 0 }]
+    },
+    "origin": { "property": "rare-path-ts", "operator": "assert:reply@/committed", "verdict": "assert" },
+    "steps": [{ "index": 5, "step": { "op": "Abort" }, "state": { "committed": 1, "chunks": 0 } }],
+    "replayToken": "tpbt1_VFBCVAEB…",
+    "unshrunkSteps": 22,
+    "shrinkTrials": 50
+  },
+  "failures": [{ "origin": { "property": "rare-path-ts", "operator": "assert:reply@/committed", "verdict": "assert" } }],
+  "secondaryFailures": [],
+  "occurrences": [],
+  "lastReplayToken": "tpbt1_VFBCVAEB…",
+  "status": "fail"
+}
+```
+
+Things to know when scripting against it:
+
+- Group failures by `origin.operator` (with `origin.property`), never by message text.
+- `failure` is `failures[0]` (the same object). Iterate `failures` and `secondaryFailures` to get everything; `occurrences` has every failing trial, including repeats, with its own unshrunk token.
+- `kind.kind` is `assert`, `knownBug` or `error`; a system built-in keeps its own kind. A `diffs` entry may carry `variant: [expected, observed]`.
+- With `--seeds A..B`, `seeds` has one entry per seed with its own `failure` and `lastReplayToken`.
+- The exit code is non-zero when the verdict is `fail`.
+
+## Next
+
+- [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/): seeds, weights, concurrency, masks and the full flag list.
+- [Watching runs](/tear-docs/mbt/visualizer/): the recording of a failure, and the live tree.
+- [Deterministic static tests](/tear-docs/mbt/dst-runners/): `tear export`, `tear pin` and the failure database.
+- [Host protocol](/tear-docs/reference/host-protocol/): the failure encoding on the wire.

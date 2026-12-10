@@ -1,0 +1,45 @@
+{
+  "name": "@anomaly/tear-browser",
+  "version": "0.3.1",
+  "description": "Playwright/Chromium browser() platform adapter and *.tear.tsx component testing for @anomaly/tear",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anomalyco/tear.git",
+    "directory": "hosts/browser"
+  },
+  "homepage": "https://github.com/anomalyco/tear#readme",
+  "bugs": {
+    "url": "https://github.com/anomalyco/tear/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "bun ../../npm/scripts/build-packages.ts --only browser",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "playwright-core": "1.62.1"
+  },
+  "peerDependencies": {
+    "@tear/host": "*"
+  },
+  "devDependencies": {
+    "@tear/host": "workspace:*",
+    "@types/bun": "1.4.2",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "typescript": "5.9.3"
+  }
+}

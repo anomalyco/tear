@@ -1,0 +1,197 @@
+---
+title: Contributing
+description: How the tear repository is laid out, the checks to run before a change, and how plans and features work.
+sidebar:
+  order: 2
+---
+
+import { Aside, FileTree, Steps } from '@astrojs/starlight/components';
+
+This page is for people changing tear itself: fixing a bug, adding a feature, or extending one of the property-testing libraries. It covers where things live, the rules for what goes into tear, the local checks to run, and how planned work is organised. If you only want to *use* tear, you don't need it.
+
+<Aside type="tip" title="When to use this">
+Read this before your first change to tear, and again before you ask for a merge: the local checks section is the checklist. For the reasoning behind the rules, read [Principles](/tear-docs/project/principles/).
+</Aside>
+
+## Repository layout
+
+<FileTree>
+- crates/
+  - tear-mbt-core/ the test engine: TestInfo and Choice, Need/Reply and Run, one trial at a time, the choice tape and tokens, step-framed shrinking, host schedules, assertion diffs, fake-service codecs, deterministic systems; no I/O
+  - tear-run/ tests on a real machine: host links (a warm process or a socket), native stand-in services, system hosts and the driver, batches, replays, shrinking, the live stepper
+  - tear-protocol/ the wire between tear and the processes it drives: host protocol v4, the driver protocol, schedules, StepScheduler; no I/O
+  - tear-host/ the Rust host helper: the Test trait, serve_tests, Failure and expect_eq!, g/GenDesc
+  - tear-det/ Ring 0–2 native determinism: the shared clock and seed page, sandbox and network policy, embedded shims, tear det
+  - tear-pbt-core/ the property-testing engine, no I/O
+  - tear-pbt/ the crate a Rust user adds: the core plus #[tear_pbt::test], saved failures and PBT_* settings
+  - tear-cli/ the tear command (test, export, pin, view, det, pbt, doctor, init)
+- pbt/
+  - spec/ the property-testing spec, schemas, conformance fixtures, Python reference and verify.ts
+  - typescript/ @tear/pbt
+  - swift/ TearPBT
+- hosts/
+  - typescript/ @tear/host: the test runtime, protocol, system dispatcher, js() and builtins(), Effect, recording, DST helpers
+  - browser/ @anomaly/tear-browser: the browser() platform adapter
+  - cloudflare/ @anomaly/tear-cloudflare: the Cloudflare platform adapter
+  - swift/ TearHost
+- mbt/typescript/ @tear/mbt: test, system and component declarations, the driver, reply builders, the *.tear.tsx AST splitter and cli.ts
+- runners/ @tear/vitest-pool, @tear/jest-runner and @tear/bun-runner for exported regression tests
+- examples/ standalone test hosts and tests: counter, git-index, stream-race, ledger, llm-chat, retry-backoff, fiber-race, rare-path-ts, query-cache-ts, replica-push-ts, the systems two-host-race, two-host-race-effect, browser-chat, node-http-race, ws-race, seat-booking, shell-runner, and the component component-app
+- web/
+  - book/ this documentation, and scripts/check-docs.sh, which checks its code and commands
+  - landing/ the landing page
+- docs/ internal docs only
+  - architecture/ the internal overview and pbt-bindings.md
+  - plans/ active plans, STATUS.md, done/, unplanned/ and reviews/
+- PRINCIPLES.md
+- DETERMINISM.md
+- AGENTS.md
+</FileTree>
+
+A few things to know:
+
+- **The examples are standalone**, outside the root Cargo workspace. `tear test` finds them by path. Keep new examples standalone; don't add them to the root `Cargo.toml`.
+- **The host helpers live apart from `pbt/`.** They belong to tear's tests, not property testing.
+- **This book is the only user documentation.** `docs/` holds internal docs for people changing tear: start with [`docs/architecture/overview.md`](https://github.com/anomalyco/tear/blob/dev/docs/architecture/overview.md), which describes how the code fits together. A change that affects how tear is used updates this book.
+
+## Rules for what goes into tear
+
+- **Nothing app-specific.** Transports, protocols, codecs and helpers are generic. Code for one product belongs in that product's repository or in `examples/`.
+- **Only generic codecs:** HTTP, JSON, text and bytes, and server-sent events.
+- **Mock as little as possible.** Real code runs; only external services are stood in for, at the network boundary.
+- **Every check must be seen to fail.** Tests include planted bugs the feature must catch, not only passing runs.
+- **Keep I/O out of the engines.** `tear-pbt-core` and `tear-mbt-core` use no processes, sockets, files, threads, clock, environment or system randomness; both build for `wasm32-unknown-unknown`. Property testing's `cargo test` environment goes in `tear-pbt`, and the test engine's processes, services and files go in `tear-run`.
+- **Keep the property-testing spec stable.** `pbt/spec` conformance must stay at 100% in every language. Behaviour specific to tear's tests belongs in `crates/tear-mbt-core`, not in tear-pbt.
+- **A feature ships complete:** tests, at least one example under `examples/` that uses it, updated docs in this book (`web/book/scripts/check-docs.sh` runs its marked code blocks and checks every `tear` command it shows), and local checks for anything new.
+- **Stay in scope.** Change only what your feature needs; report problems you find elsewhere instead of fixing them in the same change.
+- **Viewer work** goes in `crates/tear-cli` (`recording.rs`, `view_cmd.rs`, `explore_view.rs`).
+- **Safety:** no real external network calls and no live credentials in fixtures.
+
+The reasons behind these are in [Principles](/tear-docs/project/principles/).
+
+## Local checks
+
+CI runs a narrow check (TypeScript hosts and Rust clippy), not the full suite: run these locally before asking for a merge, and include their output.
+
+```sh title="1. Rust formatting, lints and portable tests"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p tear-mbt-core -p tear-protocol -p tear-host -p tear-run
+cargo test -p tear-pbt-core -p tear-pbt -p tear-pbt-macros -p tear-pbt-ffi
+cargo build -p tear-pbt-core -p tear-mbt-core -p tear-protocol --target wasm32-unknown-unknown
+```
+
+The property-testing engine ships prebuilt inside the TypeScript and Swift packages. These check that the committed builds match their sources (they need Rust 1.98.1 with the WebAssembly, Linux and Apple targets, cbindgen 0.29.4 and `llvm-objcopy`; see the scripts):
+
+```sh title="1b. The prebuilt engine in @tear/pbt and TearPBT"
+bun run --cwd pbt/typescript build:wasm --check
+bun pbt/swift/scripts/build-core.ts --check
+```
+
+```sh title="2. Cross-language property-testing conformance, using this checkout's CLI"
+cargo run -q -p tear-cli -- pbt verify
+```
+
+```sh title="3. TypeScript and Swift suites"
+bun run typecheck:pbt-ts && bun run test:pbt-ts && bun run test:vitest && bun run test:jest
+swift test -j 2 --package-path pbt/swift
+```
+
+```sh title="4. Every standalone example, and the book's checked code and commands"
+for manifest in examples/*/Cargo.toml; do
+  cargo test --manifest-path "$manifest"
+done
+bash web/book/scripts/check-docs.sh
+```
+
+`examples/ledger` drives Rust, TypeScript and Swift hosts. Set `TEAR_SKIP_SWIFT_HOST=1` only on machines without Swift.
+
+```sh title="4b. Host helpers, the ledger hosts and TypeScript tests"
+bun run typecheck:host-ts && bun run test:host-ts && bun run test:ledger-ts
+swift test -j 2 --package-path hosts/swift
+swift test -j 2 --package-path examples/ledger/hosts/swift
+
+# The test API and the TypeScript tests: the library's suite, and the examples through tear test
+bun run typecheck:mbt-ts && bun run test:mbt-ts
+bun run typecheck:rare-path-ts && bun run test:rare-path-ts
+bun run typecheck:retry-backoff-ts && bun run typecheck:fiber-race-ts && bun run test:fiber-race-ts
+cargo test -p tear-cli --test test_cmd --test ts_examples --test system_runner
+```
+
+Every kept test example's planted bug is found, shrunk and replayed by `tear test`, and its fixed variant passes:
+
+```sh
+tear test examples/counter --plant-bug     # exit 1: the bug, shrunk
+tear test examples/counter --fixed         # exit 0
+tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 20
+```
+
+<Aside type="caution">
+Use `swift test -j 2` on shared machines, and never kill processes by name: signal them by exact PID.
+</Aside>
+
+## Releasing the tear binary
+
+`install.sh` installs the `tear` binary pinned for the user's machine in the asset table at its top, or builds it from source when no hash is pinned. To publish one, on each platform you release for:
+
+<Steps>
+
+1. Build it from a clean checkout of the commit you'll tag:
+
+   ```sh
+   crates/tear-cli/release.sh /tmp/tear-dist
+   ```
+
+   It builds `tear` twice into separate target directories, with paths remapped and symbols stripped, fails unless both are identical, writes `tear-<target>` into the directory and pins its SHA-256 on the target's line of `install.sh`'s asset table.
+
+2. Publish the assets with the version's tag, then commit the pinned hashes:
+
+   ```sh
+   gh release create tear-v0.1.0 --target <commit> --title "tear v0.1.0" /tmp/tear-dist/tear-*
+   ```
+
+3. Check it: `sh install.sh --dir "$(mktemp -d)/bin"` must download, verify and run `tear --version` without building.
+
+</Steps>
+
+Asset URLs must be `https://` (or `file://`, for testing; `--assets FILE` reads the table from a file). While the repository is private, release assets can't be downloaded anonymously, so until they're public `install.sh` is only useful with `--from-source` (and no hash is pinned yet, so that's what it does).
+
+## How plans work
+
+Planned work lives in [`docs/plans/`](https://github.com/anomalyco/tear/blob/dev/docs/plans/README.md):
+
+| Where | What it holds |
+|---|---|
+| `docs/plans/*.md` | **Active plans**: work in progress or next. There's one active plan per area. |
+| `docs/plans/STATUS.md` | Where things stand: what's built, what's next, and decisions waiting. |
+| `docs/plans/done/` | Finished plans, kept as a record of what was delivered. |
+| `docs/plans/reviews/` | Reviews and design records that shaped the work, copied unchanged. |
+| `docs/plans/unplanned/` | Ideas deliberately not being done now, each with the reason. Revisit one only when a real need comes up. |
+
+A plan states **goals and "done when" criteria, not designs**: no type signatures, no step-by-step implementation, and no pointers to earlier code to port. Whoever builds a feature designs its API from the plan's goals and the code as it is now. New decisions are folded into the existing plan rather than starting a second one, and finished or abandoned plans are moved, never deleted.
+
+What's built and what's next is summarised on the [roadmap](/tear-docs/project/roadmap/).
+
+## Building a feature
+
+<Steps>
+
+1. Read [Principles](/tear-docs/project/principles/), the [decision guide](/tear-docs/start/choosing-a-layer/), and the active plan's section for your feature.
+
+2. Commit directly to `dev`, the default branch. For parallel work, use a short-lived branch off `dev` and merge it back with a real merge commit, not a squash. Never force-push.
+
+3. Design from the plan's goals and the current code. Write tests with planted bugs first: the feature isn't done until each check has been seen to fail.
+
+4. Add or update an example under `examples/`, the docs, and the local checks for anything new.
+
+5. Run every local check above and keep the output. Commit in small, focused steps.
+
+6. Ask for review against the plan's "done when" list. Don't edit the active plan on your branch: it's marked done when your feature is merged, so parallel branches don't conflict.
+
+</Steps>
+
+## Next
+
+- [Principles](/tear-docs/project/principles/): the rules behind the checklist above.
+- [Roadmap](/tear-docs/project/roadmap/): what's done and what's next.
+- [The shared spec](/tear-docs/pbt/spec/): for changes to the property-testing libraries.

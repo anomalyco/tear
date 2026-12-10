@@ -1,0 +1,327 @@
+---
+title: Platform and runtime adapters
+description: How a system's hosts are built from a platform adapter and a runtime adapter, what js(), builtins(), effect() and effectHost() intercept or provide, and the checks every app on them gets.
+sidebar:
+  order: 11
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Every host of a [deterministic system](/tear-docs/mbt/systems/) is one process made of two adapters:
+
+- a **platform adapter** owns the entry points, the nodes and **all I/O**: it captures the app's servers, turns its requests into switch messages, and knows the platform's own concurrency rules (`js()`, `effectHost()`, [`cloudflare()`](/tear-docs/mbt/cloudflare/), [`browser()`](/tear-docs/mbt/browser/));
+- a **runtime adapter** owns what happens inside an invocation: the clock, randomness, the order tasks run in, and when the node is quiet (`builtins()`, `effect()`).
+
+They compose: any platform with any runtime, through one small contract. A node replies to tear only when both say it's quiet. This page covers what each adapter does, how plain apps are intercepted without code changes, how Effect apps are wired through layers with nothing patched, and the checks the adapters add.
+
+<Aside type="tip" title="Which adapters to use">
+| Your app | Host |
+|---|---|
+| Plain Bun or Node code (`fetch`, `Bun.serve`, `node:http`, WebSockets, promises and timers) | `js({ main, … })` (on `builtins()` unless you name another runtime) |
+| An Effect app that gets its HTTP, clock and randomness from layers | `effectHost({ layer: (tear) => … })` on `effect()` |
+| Effect code next to plain code that calls `setTimeout` or `fetch` directly (a UI shell, a library) | `effectHost({ runtime: effect({ patchBuiltins: true }), … })` |
+| A Cloudflare Worker and its Durable Objects | `cloudflare({ wrangler, runtime: effect({ patchBuiltins: true }), … })` from `@anomaly/tear-cloudflare` |
+| A page in a browser: a web app, a single-page GUI, an Electron or Tauri frontend | `browser({ dir, act, observe })` from `@anomaly/tear-browser`: one headless Chromium, the page's clock, randomness and network tear's |
+</Aside>
+
+| Package | Exports |
+|---|---|
+| `@anomaly/tear/host/js` | `js()` |
+| `@anomaly/tear/host/builtins` | `builtins()`, the runtime `js()` and `cloudflare()` use when you don't name one |
+| `@anomaly/tear/host/effect` | `effect()`, `effectHost()` (and the single-node `EffectHostScheduler`) |
+| `@anomaly/tear/host/system` | The contract (`PlatformAdapter`, `RuntimeAdapter`, `VirtualClock`), `serveSystem` and the protocol types, for writing adapters |
+| `@anomaly/tear/host/preload` | The preload that saves raw primitives before any app module loads |
+| `@anomaly/tear/host/preload-builtins` | The preload that wraps the built-in modules (`node:fs`, `node:crypto`, `node:http`, `node:net`, …) for hosts without `js()`: `effectHost()` (pure or mixed) and `cloudflare()` preload it automatically on every runtime, so an app's static imports of them are seeded on a patching runtime and watched on pure `effect()`; `@anomaly/tear/host/js` does it for `js()` hosts |
+| `@anomaly/tear-cloudflare` | `cloudflare()`, with its bindings ([Cloudflare](/tear-docs/mbt/cloudflare/)) |
+| `@anomaly/tear-browser` | `browser()`, a page in headless Chromium ([Browser apps](/tear-docs/mbt/browser/)) |
+
+## `js()`: plain apps, intercepted
+
+`js()` hosts one node whose app is ordinary Bun or Node code. It needs no seam in the app: nothing in `app/` imports tear.
+
+```ts title="examples/ws-race/hosts/server.ts"
+import { js } from "@anomaly/tear/host/js";
+import type * as ServerApp from "../app/server.ts";
+
+export const serverHost = js<typeof ServerApp>({
+  // By path, never imported statically: it loads after the hooks, fresh for every trial.
+  main: new URL("../app/server.ts", import.meta.url),
+  observe: (app) => app.snapshot(),
+});
+```
+
+| Option | Meaning |
+|---|---|
+| `runtime` | The runtime adapter. Default `builtins()`, for plain apps; `effect({ patchBuiltins: true })` for Effect code next to plain code. |
+| `engine` | The JavaScript engine the host process runs on: `"bun"` (the default) or `"node"` (real Node.js 26 or later: `node`, or `TEAR_NODE`; see [On Node.js](#on-nodejs-engine-node)). One system can mix both. |
+| `main` | The app's entry module, by path or URL. Imported after the hooks are installed, **once per trial** (a fresh module instance each time; with `keepModules`, once per process), so its `Bun.serve` or `listen()` is captured. |
+| `start(ctx, main)` | Start the app yourself and return a handle (after `main`, if both are given). Import app code dynamically in here. |
+| `env(ctx)` | Environment variables set before the app loads, and restored at close (`LLM_URL: ctx.urls.llm`). A variable mapped to `undefined` is unset for the trial (`HOME: undefined`), and its inherited value comes back at close. |
+| `act(app, action, ctx)` | Runs one action; its return value (or what it resolves to) is the action's reply. |
+| `observe(app, ctx)` | The node's snapshot. Observe only. |
+| `stop(app, ctx)` | Tears the app down when the trial closes or a warm host re-opens (close pools, files, servers). It runs on the node, hooks still in place, before the app's modules are forgotten; if it throws, `close` fails with its error and the teardown still finishes. |
+| `quiet(app, ctx)` | An escape hatch for idleness the adapters can't see: `false` keeps the node from counting as quiet. |
+| `node` | The node's name (default: the one node `open` names for this host, its key in `test({ hosts })`). |
+| `checks` | The [HTTP checks](#built-in-checks), each on by default; `false` turns them all off. |
+| `spawn` | The fake service (or peer) that runs the node's [subprocesses](#subprocesses-spawn): `"shell"` sends `Bun.spawn` and `node:child_process` `spawn`, `exec` and `execFile` to `http://shell.tear.test/spawn`. Default: every subprocess fails as `unhooked-traffic`. |
+| `preload` | Modules of your own the host process preloads **before** tear's (`@anomaly/tear/host/preload`, `@anomaly/tear/host/js`): paths relative to the test file's directory, or URLs (`new URL("./my-preload.ts", import.meta.url)`). They run before the raw primitives are saved, so they mustn't start app work. |
+| `maxTrials` | How many trials one host process serves: after the `close` of its last, tear stops the process and the next trial starts a fresh one (`1`: a new process every trial). For apps that can't reload their modules again and again in one process. A whole number `>= 1` (anything else is refused when the test is read); default: one warm process for every trial. Seeds, the clock and every exchange stay the same, so `--replay`, `--shrink` and `--twice` behave as without it. Any system host can set it (`{ serve, maxTrials: 1 }`). |
+| `keepModules` | Keep the app's modules loaded between the trials of a warm host process (default `false`: each trial forgets every app module the last one loaded, and evaluates the whole graph afresh). Every trial still runs the full lifecycle: `stop` at close, the hooks reinstalled, tear's clock `T`, the seeded randomness, child PIDs (from 60000), routes, connections and `env` reset, and `start(ctx)` called with the new trial's `dataDir`, `sharedDir` and `recordDir`. Only module top-level code runs once per process, so it's for apps whose `start` builds all their state, a factory (below); a heavy module graph boots several times faster from the second trial on. Seeds and exchanges stay the same, so `--replay`, `--shrink` and `--twice` behave as without it. **Forbidden with `--jobs > 1`**: tear refuses parallel workers when any host sets `keepModules: true` (use `--jobs 1` or disable `keepModules`). |
+
+<Aside type="caution" title="keepModules is for factory apps">
+With `keepModules: true`, `await import(main)` in a later trial returns the module the first trial loaded without running its top level again: a `main` that calls `Bun.serve` at the top level serves only in the first trial, and module-level state (a `const messages = []`) carries from trial to trial, as does a value read at the top level (`const url = process.env.LLM_URL` keeps the first trial's `env`; read `ctx.urls` or `process.env` inside the factory instead). Export a factory and call it from `start`, so every trial builds its state and its server afresh:
+
+```ts
+export const serverHost = js({
+  keepModules: true,
+  start: async (ctx) => (await import("../app/server.ts")).createServer(ctx),
+  observe: (app) => app.snapshot(),
+});
+```
+
+References a module took at its top level (`const now = Date.now`, `const f = fetch`) keep working in later trials: they go through tear's hooks, which every trial reinstalls.
+</Aside>
+
+`ctx` is the node's context: `node`, `urls` (every peer's and fake service's base URL, `http://<name>.tear.test`), `dataDir` (this host's own directory, `<trial>/<host>`), `sharedDir` (the directory every host of the trial shares, `<trial>/shared`: empty when the trial starts, kept across `env.restart`; opened outside a system, it's `dataDir`), `recordDir` (where to write a recording of the trial under `tear test --record`, `<DIR>/<host>`; `undefined` when tear isn't recording: see [Recording and viewing runs](/tear-docs/mbt/systems/#recording-and-viewing-runs)), `bug`, `seed`, `restart`, `inFlight` (requests this node sent that haven't had their response head yet, handy in a snapshot for a check) and `emit(name, data)`, which records a history event stamped with tear's clock.
+
+### What's intercepted
+
+While a node runs, its traffic goes to tear:
+
+| The app uses | Becomes |
+|---|---|
+| `fetch` to a peer or fake service | a `request` message; the response (whole or streamed, SSE included) arrives as `response`, `chunk` and `end` messages |
+| `node:http` and `node:https` `request`/`get` | the same, as a `ClientRequest` whose `IncomingMessage` streams the response |
+| `XMLHttpRequest` | the same |
+| `AbortSignal` on a request, a cancelled body | a `reset` message |
+| the `WebSocket` global, and Bun's `ws` module's named `WebSocket` export | `ws-open`, `ws-message`, `ws-close`; frames arrive whole and `bufferedAmount` is 0 |
+| `Bun.serve` (its `fetch` handler, and its `websocket` handlers with a stand-in `ServerWebSocket`: `send`, `close`, `data`, `subscribe`/`publish`, `server.upgrade()`) | the node's inbound side: delivered messages reach the handler; **no port is bound** |
+| `http.createServer(handler).listen(…)` | the node's inbound side too: each delivered request reaches its `request` listeners as a synthetic `IncomingMessage` and `ServerResponse`, buffered or streamed |
+| the `ws` module's `WebSocketServer` | fires `connection` for each `ws-open` delivered to the node |
+| `Bun.spawn`, `node:child_process` `spawn`, `exec` and `execFile`, with [`spawn`](#subprocesses-spawn) set | a `request` to the spawn service, whose answer is the process's output and exit |
+| anything else that leaves the process: `node:net`, `node:tls`, `node:dgram`, `Bun.connect`, `Bun.listen`, `node:child_process` (all of it without `spawn`), `Bun.spawn` (without `spawn`), `Bun.spawnSync`, `Bun.$`, `node:worker_threads` | fails the step as `unhooked-traffic`, naming the API and destination |
+
+A request to an address that isn't in `urls`, or to one `links` doesn't allow, fails as `unhooked-traffic` too. So do DNS lookups (`node:dns`, its `Resolver`s, `Bun.dns`) and Bun's native clients (`Bun.SQL`/`Bun.sql`/`Bun.postgres`, `Bun.RedisClient`/`Bun.redis`, `Bun.S3Client`/`Bun.s3`).
+
+**Between turns** (after a reply, before tear's next request to the node), the app's code can still run: a leaked callback, a late `import()`. Any traffic it starts there (`fetch`, `XMLHttpRequest`, `WebSocket`, `node:http(s)`, `node:net`, `node:tls`, `node:dns`, `node:dgram`, `Bun.connect`, `Bun.udpSocket`, `Worker`, …) never reaches the real network: it fails at once as `unhooked-traffic` (`outbound fetch to … while no turn is active`), and the node's next `act`, `turn` or `settle` fails with it, even if the app swallowed the error. Writes to one connection in one turn are merged into one `chunk`, and an open stream with nothing new doesn't keep the node from being quiet.
+
+<Aside type="caution">
+A default import of `ws` (`import WebSocket from "ws"`) is the module object itself and can't be wrapped: use its named `WebSocket` export or the global. Likewise `Bun.fetch` is read-only on `Bun` and can't be hooked: call the global `fetch`.
+</Aside>
+
+### Subprocesses (`spawn`)
+
+An app that runs commands (a build, `git`, a test runner) is tested without starting a single real process: `js({ spawn: "shell" })` turns each async subprocess into an HTTP request to a fake service named in the system's `services` (or a peer that serves `POST /spawn`), through the switch like any other traffic. `links` must let the node reach it (`links: { runner: ["shell"] }`), or the spawn fails as `unhooked-traffic`.
+
+```ts title="examples/shell-runner/hosts/runner.ts"
+export const runnerHost = js<Runner, RunnerAction, RunnerSnap>({
+  spawn: "shell",
+  start: async (ctx) => (await import("../app/runner.ts")).createRunner({ bug: ctx.bug }),
+  act: (app, a) => (a.kind === "run" ? app.run(a.job) : a.kind === "cancel" ? app.cancel(a.job) : app.version()),
+  observe: (app) => app.snapshot(),
+});
+```
+
+**The request** is `POST http://shell.tear.test/spawn` with a JSON body: `cmd` (`Bun.spawn(cmd)`'s array, `[file, ...args]` for `spawn` and `execFile`, `[command]` for `exec`), and only the options the app gave: `cwd`, `env` (keys sorted), `shell` (`true` for `exec`), and `stdin` (or `stdinBytes`, base64) when `Bun.spawn` got its input up front. It arrives as an open `shell` call like any other; assert on `call.body` (`cmd`, `cwd`, `env`, …) in `check`, and answer it with `reply.shellExit`, `reply.shellError` or the streamed `reply.shell*` parts.
+
+**The answer** is the process, in one of two shapes:
+
+| Answer | Means | `reply` helpers |
+|---|---|---|
+| JSON (`application/json`): `{ exitCode?, signal?, stdout?, stderr?, stdoutBytes?, stderrBytes? }` | the process ran and exited (default: exit 0, no output) | `reply.shellExit(0, { stdout: "ok\n" })` |
+| JSON `{ error, message? }` (or a non-2xx status) | the process didn't start: the spawn fails with `error` as its `code` (`ENOENT`). The answer comes in a later turn, so `Bun.spawn(…)` itself doesn't throw: `proc.exited` rejects and `onExit` gets the error; a `ChildProcess` emits `error`, then `close` | `reply.shellError("ENOENT")` |
+| NDJSON (`application/x-ndjson`), a line per event: `{ stdout }`, `{ stderr }` (or `stdoutBytes`, `stderrBytes`), `{ exit, signal? }`, `{ error }` | output as it happens, one step at a time; a stream that ends without `exit` is an exit 0 | `reply.shellStreamHead()`, `reply.shellStdout(text)`, `reply.shellStderr(text)`, `reply.shellStreamExit(code)`, then `reply.end()` |
+
+A cut connection (`reply.cut()`, or a cut link) is a process killed with `SIGKILL`: `Bun.spawn`'s `exited` is `137`, a `ChildProcess` emits `spawn`, then `exit` and `close` with `(null, "SIGKILL")`, even when the cut came before the answer.
+
+**Cancelling.** `proc.kill(signal)` (default `SIGTERM`, by name or number) or the spawn's `signal` aborting resets the request, which drops the call from `calls`; the test asserts on what the app does next. The streams close, `killed` is `true`, `exitCode` `null` and `signalCode` the signal; `Bun.spawn`'s `exited` is `128 +` the signal's number (`143` for `SIGTERM`) and `onExit` runs; a `ChildProcess` emits `spawn` (if it hadn't yet: killed or aborted before the answer, `killed` is already `true` by then), then an `AbortError` when its `signal` aborted, then `exit` and `close` with the signal. As in Node, every `exit` comes after a `spawn`; only a spawn error (`{ error }`) has no `spawn`, and no `exit`. A second `kill` does nothing (`ChildProcess.kill()` returns `true` the first time and `false` after; `Bun.spawn`'s returns nothing, as in Bun). A process killed in the turn it started, before its request went out, sends nothing at all. An exception the app throws from one of these callbacks (an `exit` listener, `onExit`, an `exec` callback, an `error` with no listener) fails the node's request, as any other failure would. The `timeout` option of `spawn`, `exec` and `Bun.spawn` runs on tear's clock. `Bun.spawn` with an already-aborted `signal` throws an `AbortError` at once, as Bun does, and starts nothing.
+
+**`process.kill`** is virtual while a trial is open. `process.kill(child.pid, signal)`, or `process.kill(-child.pid, signal)` for its process group (what `cross-spawn` and process-tree cleanup do), kills a running child as `kill(signal)` would; signal `0` (the number: the string `"0"`, like any unknown signal, throws `ERR_UNKNOWN_SIGNAL`, as in Node and Bun) only checks it's running (`true`), and a child that already exited throws `ESRCH`, as the OS does. It works in the host's `stop` too. `process.kill(process.pid, 0)` is `true`. Any other PID (a real process, `0`, `-1`, the host itself with a real signal), or a kill between turns, fails as `unhooked-traffic`: the OS `kill` is never called, so a virtual PID can't signal a real process that happens to have it.
+
+**What the app sees** is the real API's shape: `Bun.spawn` (either overload) gives `pid`, `stdout`/`stderr` streams (`null` unless `"pipe"`), `exited`, `exitCode`, `signalCode`, `kill` and `onExit`; `child_process.spawn` an `EventEmitter` with `stdout`/`stderr` streams (none for `stdio: "ignore"`), `spawn` (once the service answers, or before the `exit` of a process cut, killed or aborted before it does), `data`, `exit` and `close` events; `exec` and `execFile` their callbacks, `encoding`, `maxBuffer` and `killSignal`, and `util.promisify` gives `{ stdout, stderr }`. Child PIDs count from 60000 on each node, starting over every trial, so they're the same in every run, and never collide with a host's own `process.pid` (below 60000). Input written to a child's `stdin` after it started isn't sent: the request has gone out. `Bun.spawn`'s `stdin` given as a `Blob`, `Bun.file`, `Request`, `Response` or `ReadableStream` is read into the request, which keeps its place among the node's requests; one that never ends fails the request. When a trial closes, its processes still running are dropped: none of their events reaches the next trial.
+
+**Still refused**, with `spawn` set: `Bun.$` (Bun's shell), synchronous spawns (`Bun.spawnSync`, `spawnSync`, `execSync`, `execFileSync`), which can't wait for tear's next turn; `fork`, which needs an IPC channel; and any spawn between turns. A real process (a compiler, `git` itself) is not simulated in-process.
+
+### Load order and `--preload`
+
+Patching has to happen before any app module is evaluated, and static ESM imports evaluate first. On top of that, Bun links a built-in's ESM namespace (`node:net`, `node:crypto`, `node:http`) the first time any module imports it, and `module.syncBuiltinESMExports()` doesn't update it afterwards. So:
+
+- `tear test` starts a `js()` host with `bun --preload @anomaly/tear/host/preload --preload @anomaly/tear/host/js`: the first saves the raw primitives tear's own machinery needs (`setTimeout`, `queueMicrotask`, `performance.now`, `fetch`, the channel's I/O), so the host loop never runs on the frozen clock; the second wraps the built-ins before anything else imports them. The wrappers pass through to the originals while no trial is open. `js({ preload })` adds modules of your own, loaded before these two.
+- **Refer to the app by path** (`main`) or import it dynamically in `start`, never statically in the host file.
+- Every host process imports the whole test file, so host modules should load their app when the host starts, not at the top level.
+
+### On Node.js (`engine: "node"`)
+
+`js({ engine: "node" })` runs the host on real Node.js instead of Bun: `process.versions.node` is set and `Bun` is undefined, so the app runs on the engine it ships on. Everything above applies unchanged (`fetch`, `node:http`, `ws`, `node:child_process` with `spawn`, `node:fs`, `node:crypto`, the escapes), on `builtins()` or on `effect({ patchBuiltins: true })`, and one system can mix Node and Bun hosts. `examples/node-http-race` is two plain Node.js apps on it.
+
+```ts title="examples/node-http-race/hosts/server.ts"
+import { js } from "@anomaly/tear/host/js";
+import type * as ServerApp from "../app/server.ts";
+
+export const serverHost = js<typeof ServerApp>({
+  engine: "node",
+  // By path, never imported statically: it loads after the hooks, fresh for every trial.
+  main: new URL("../app/server.ts", import.meta.url),
+  observe: (app) => app.snapshot(),
+});
+```
+
+- `tear test` starts the host as `node --no-warnings=ExperimentalWarning --import @anomaly/tear/host/node-loader`, then `--conditions` and an `--import` for each preload, in the order `bun` gets them as `--preload` (yours, `@anomaly/tear/host/preload`, `@anomaly/tear/host/js`). It runs `node` from `PATH`, or `TEAR_NODE` when set; without one, a system with a Node host fails before anything starts, saying so. `tear doctor` reports the `node` it finds.
+- **`@anomaly/tear/host/node-loader`** registers Node's module hooks and nothing else. Node strips TypeScript types itself, but not under a real `node_modules/` directory, where installed copies of `@anomaly/tear/host` and `@anomaly/tear/mbt` live: the loader strips those. It maps `ws` (`import`, default or named, and `require`) to tear's, as Bun's built-in one is. And it keeps the per-trial reset: Node never forgets an ES module, so each module of the app first loaded during a trial gets `?tear-isolate=<trial>` on its URL, and `main` with everything it imports (`./state.ts`) evaluates afresh next trial; `keepModules: true` loads them once. What was loaded before the first trial (the test file, the hosts), `node_modules` and tear's own sources are shared, as on Bun. Stack traces show the paths without the tag.
+- Node runs TypeScript by stripping types only: an app's `.ts` files can't use `enum`, `namespace` or constructor parameter properties (`constructor(readonly x: T)`). Set `"erasableSyntaxOnly": true` in `tsconfig.json` and `tsc` says where.
+- A test file that declares a `cloudflare()` host next to a Node one is fine: the Node process imports `@anomaly/tear-cloudflare` without its SQLite, which only the Bun process opens.
+
+## `builtins()`: the runtime for plain code
+
+Ambient OS physics (clocks, entropy, filesystem metadata, canonical environment) come from [Rings 0–2](/tear-docs/mbt/systems/#determinism) (`tear-det` and engine flags). In Ring 3, `builtins()` owns the JS timer queue (`.unref()`), per-node seed wiring, turn quiescence, and `AsyncBoundaryScheduler` for race exploration:
+
+| Patched | With |
+|---|---|
+| `Date` (constructor and `now`), `performance.now`, `performance.timeOrigin`, `process.hrtime`, `Bun.nanoseconds` | tear's clock `T` |
+| `setTimeout`, `setInterval`, `setImmediate` and their clears, `AbortSignal.timeout`, `Bun.sleep` | the node's virtual timer queue; zero-delay timers drain within the turn, the rest count toward the node's next timer |
+| `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, `node:crypto` `randomBytes`/`randomUUID`/`randomInt`/`randomFill`, `Bun.randomUUIDv7` | a stream seeded per node from the trial seed |
+| `MessageChannel` / `postMessage` tasks | drained within the turn |
+
+- **Quiet** means no microtask, zero-delay timer or `MessageChannel` task left to run (it drains macrotask rounds until nothing changes, `quietRounds`, default 2) and no local I/O in flight. A node that never goes quiet fails after `maxRounds` (default 10,000): the request fails as a `defect`, so the step fails as `node:<node>` (`nodeFailed`) with a `didn't go quiet after … rounds` message.
+- **`.unref()`** on a timer stops it counting toward the node's next timer, as it stops one keeping Node alive: a background interval doesn't make time move. It still fires when `T` passes it.
+- **Local I/O** (`node:fs/promises` and its `FileHandle`s, callback-style `node:fs` with `fs.Dir` and `fs.realpath.native`, `Bun.file`, `Bun.write`, and `crypto.subtle`'s async methods, which run on a thread pool) stays real, inside `dataDir` (or `sharedDir`), and is tracked: the node isn't quiet while any is in flight, so completions land before the next choice point. A `node:fs` call on a file descriptor counts only when the app opened it during the trial (`fs.open`, `fs.openSync`), so reads on pipes, stdio or tear's own channel never hold a node. `runtime.pendingLocalIo(node)` and `runtime.pendingTimers(node)` show what's outstanding, for tests and debugging.
+- **`process.pid`** is a fixed number derived from the host's name (`TEAR_HOST`, else the node's), between 10000 and 59999, while a trial is open: the same in every run, `--twice` included, and different for each host. A host respawned by `env.restart` keeps it, so crash recovery that compares a lockfile's PID with `process.pid` sees its own. The real PID comes back when the trial closes (and, in a process `tear test` didn't start as a named host, outside the node's runs).
+- **`AsyncBoundaryScheduler` (`--schedule`)**: when `--schedule` is active on `runtime:<node>`, concurrent local async operations (`node:fs/promises` and `FileHandle`, `node:fs` callbacks, `Bun.file`/`Bun.write`, async `node:zlib`, async `node:crypto`/`subtle`, `Atomics.waitAsync`) and equal-deadline timers are held *before* OS execution and picked one at a time via `StepScheduler`, labelled with the caller's `file:line`. That lets tear find, shrink and replay races between concurrent file, compression, crypto or atomic operations in plain JS apps. Without `--schedule`, it runs directly with zero overhead (and `withoutGate()` in `@anomaly/tear/host/builtins` bypasses gating for host-internal I/O such as screen recording).
+
+## `effect()` and `effectHost()`: Effect apps, through layers
+
+An Effect app reads time from `Clock`, randomness from `Random`, fiber order from the `Scheduler`, and HTTP from `HttpClient` and `HttpServer`. All of them are services, so tear provides its own versions **as layers**, and the app needs no seam beyond exporting its layers apart from `main` (the usual Effect structure). Nothing is patched.
+
+```ts title="examples/two-host-race-effect/app/main.ts (production, trimmed)"
+ServerLive.pipe(
+  Layer.provide(BunHttpServer.layer({ port: 4096 })),
+  Layer.provide(FetchHttpClient.layer),
+  Layer.launch, BunRuntime.runMain)
+```
+
+```ts title="examples/two-host-race-effect/hosts/server.ts"
+import { Effect, Layer, Ref } from "effect";
+import { effectHost } from "@anomaly/tear/host/effect";
+import { ServerLive, Sessions } from "../app/server.ts";
+
+export const serverHost = effectHost({
+  layer: (tear) => ServerLive.pipe(Layer.provide(tear.httpServer), Layer.provide(tear.httpClient), Layer.provideMerge(tear.runtime)),
+  env: ({ urls, bug }) => ({ LLM_URL: urls["llm"] ?? "", PLANTED_BUG: bug ?? "" }),
+  observe: () =>
+    Effect.gen(function* () {
+      const sessions = yield* Sessions;
+      const all = yield* Ref.get(sessions.state);
+      return {
+        sessions: Object.fromEntries(Object.entries(all).map(([id, s]) => [id, { busy: s.busy, transcript: [...s.transcript] }])),
+      };
+    }),
+});
+```
+
+The host composes the app's own `ServerLive` with tear's layers exactly as `main` composes the real ones:
+
+| `tear.*` | Replaces | What it is |
+|---|---|---|
+| `tear.runtime` | Effect's defaults | `Scheduler` (fiber order: the node's runtime stream), `MaxOpsBeforeYield` (16, so fibers interleave often), `Clock` (reads `T`; `Effect.sleep` becomes the node's next timer), `Random`, `SecureRandom` (UUIDv4 and v7, ULIDs, secure bytes), `WebCrypto` and `Tracer` (span and trace IDs), all seeded per node |
+| `tear.httpClient` | `FetchHttpClient.layer` | an `HttpClient` whose requests are switch messages; it also sets `FetchHttpClient.Fetch`, so an app that provides `FetchHttpClient.layer` itself still goes through the switch |
+| `tear.httpServer` | `BunHttpServer.layer`, `NodeHttpServer.layer` | an `HttpServer` (made with `HttpServer.make`) whose `serve(app)` registers the app as the node's inbound handler, with no port, plus the services those layers provide alongside it |
+
+`tear.dataDir`, `tear.sharedDir` (the directory every host of the trial shares, as for `js()`'s `ctx.sharedDir`), `tear.recordDir` (as `ctx.recordDir`), `tear.urls` and `tear.env` are there too, for the app's own storage (``SqliteClient.layer({ filename: `${tear.dataDir}/app.db` })``). The node's context (`env(ctx)`, `act`'s `ctx`) has `dataDir` and `sharedDir` as well.
+
+- **Use `Layer.provideMerge` for `tear.runtime`** (and for storage `observe` reads): `Layer.provide` drops its dependencies' services from the built context, and `act` and `observe` run with that context.
+- **Everything runs on tear's runtime.** `effectHost` builds the layer, and runs handlers, `act` and `observe`, with `tear.runtime` already in place, so layer construction never touches Effect's default scheduler.
+- **Quiet** means no runnable fiber and no sleep due at `T`. Local I/O the fibers wait on is drained before every choice point.
+- **Fiber choices** are the `runtime:<node>` stream. Label the fibers you care about with `labelTask` (or `Effect.withSpan`): recorded decisions address fibers by label, as in `[runtime:server 1]` on `session.usage` against `session.activate`.
+- **Eviction** (Cloudflare) purges a node's fibers and sleeps **without** running `Scope` finalizers, as production doesn't.
+
+`effectHost` options: `layer(tear)` (required), `observe(ctx)` (required, an Effect), `act(action, ctx)` (an Effect; its value is the result), `env(ctx)`, `name` (the node's name), `runtime` (default `effect()`), `maxRounds` (settle rounds before `no-quiet`, default 1,000) and `engine` (`"bun"`, the default, or `"node"`: the host process runs on real Node.js, started as a [`js({ engine: "node" })` host](#on-nodejs-engine-node) is, with `@anomaly/tear/host/preload` and `@anomaly/tear/host/preload-builtins` as its preloads; pure or mixed, the escape watch and the seeded built-ins work as on Bun). `effect()` takes `patchBuiltins`, `maxOpsBeforeYield` and `ioDeadlineMs` (how long, in real milliseconds, a node waits for open I/O, local file reads and WebCrypto included, before a choice between fibers or when none can run; default 2,000).
+
+### The escape watch
+
+Under pure `effect()`, the globals aren't patched but **watched**: a direct call during a turn to the wall clock (`Date`, `performance.now`, `performance.timeOrigin`, `process.hrtime`, `Bun.nanoseconds`), a timer, `MessageChannel`, randomness (`Math.random`, `crypto`, `node:crypto`, `Bun.randomUUIDv7`, and `crypto.subtle` calls that draw OS entropy: `generateKey`, KEM encapsulation, ECDSA and RSA-PSS signatures, RSA-OAEP; refused under mixed hosts too) or the network (`fetch`, `WebSocket`, `XMLHttpRequest`, `node:http`) fails the step as `unhooked-time` or `unhooked-traffic`, naming the call site, even if the app swallows the throw. A library that bypasses Effect can't silently break determinism:
+
+```text
+unhooked-time:server: Date.now() called directly at stampReceived (app/server.ts:91:23): the app read the clock, randomness or a timer directly instead of through Effect's Clock, Random or Scheduler
+```
+
+Effect's own direct calls are covered by the services above (span IDs from `Math.random` through the tracer, UUIDs through `SecureRandom`), and its `Hash.random` (hashing a `Ref` or a function) is served from a seeded stream. `examples/two-host-race-effect` plants three escapes (`escape-date-now`, `escape-math-random`, `escape-fetch`), each caught at its call site.
+
+### Mixed hosts: `effect({ patchBuiltins: true })`
+
+An app that mixes Effect with plain code, such as a UI shell that calls `setTimeout` and `fetch` directly next to Effect fibers, uses `effect({ patchBuiltins: true })`: layers for the Effect code, and the patched globals of `builtins()` for the rest, routed to the same clock, seed and switch. `setTimeout` becomes an `Effect.sleep` on the node's scheduler (so it counts toward the next timer and fires on `T`), `Date` reads `T`, and `fetch` is the node's switch `fetch`. The escape watch applies only to pure `effect()`. Every `effectHost()`, pure or mixed, and every `cloudflare()` host preloads `@anomaly/tear/host/preload` and `@anomaly/tear/host/preload-builtins` automatically: an app's static `import { randomUUID } from "node:crypto"` (or `node:net`, `node:child_process`) is seeded on a patching runtime and watched on pure `effect()`.
+
+```ts title="examples/two-host-race-effect/hosts/client.ts"
+export const mixedClientHost = effectHost({
+  runtime: effect({ patchBuiltins: true }),
+  layer: (tear) => Mixed.layer.pipe(Layer.provide(tear.httpClient), Layer.provideMerge(tear.runtime)),
+  env,
+  act: (a: ClientAction) => Mixed.use((ui) => Effect.promise(() => ui.submit(a.text))),
+  observe: () => Mixed.use((ui) => Effect.succeed(ui.view)),
+});
+```
+
+## Built-in checks
+
+Adapters add checks every app on their platform gets, with nothing in the test. They fail the request as a `defect`, so the step fails as `node:<node>` with the check's id in the message:
+
+| Adapter | Check | Fails when | Turn it off |
+|---|---|---|---|
+| `js()` | `response-twice` | a response is sent twice on one connection (`writeHead` after the head went out, a write after the end, a handler that upgraded a request and also returned a `Response`) | `checks: { responseTwice: false }` |
+| `js()` | `stream-without-end` | the server closed a streamed response (SSE) without ending it | `checks: { streamWithoutEnd: false }` |
+| `js()` | `unanswered-at-quiet` | a request is still unanswered when the node is observed, while the server waits on nothing tear could deliver | `checks: { unansweredAtQuiet: false }` (for long polls answered by another node's traffic) |
+| `cloudflare()` | `output-gate violation` | a Durable Object's message left before its storage write was confirmed, and the write was then lost | `outputGate: false` (only to show the check failing) |
+| all | `settle-did-work`, `no-quiet`, `unhooked-traffic`, `unhooked-time` | as described above | – |
+
+```text
+http check unanswered-at-quiet on server: client/3 still unanswered at quiet, and the server waits on nothing tear could deliver
+```
+
+## The contract
+
+Write your own adapter for another platform or runtime against two interfaces in `@anomaly/tear/host/system`. One instance of each serves every node of the host.
+
+```ts title="hosts/typescript/src/system/contract.ts (trimmed)"
+interface RuntimeAdapter {
+  install(seed: bigint, clock: VirtualClock): void;           // builtins(): patch globals; effect(): watch them
+  begin(node: string, schedule: Schedule | undefined): void;   // a request on the node's runtime stream
+  run<A>(node: string, invoke: () => A | Promise<A>, nowNs: bigint): Promise<Ran<A>>;  // until quiet
+  quiet(node: string): { idle: boolean; nextTimerNs: bigint | null };
+  drainDecisions(node: string): ScheduleLog;                   // this request's runtime decisions
+  purge?(node: string): void;                                  // eviction: drop tasks and timers, no finalizers
+}
+
+interface PlatformAdapter {
+  nodes(): NodeInfo[];                                         // static nodes
+  open(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void>;
+  act(node: string, action: unknown, schedule: Schedule | undefined): Promise<ActOutcome>;  // done, or pending
+  deliver(node: string, item: WireMessage | "timers", schedule: Schedule | undefined): Promise<void>;
+  observe(node: string): Promise<unknown>;                     // never wakes an evicted node
+  quiet(node: string): boolean;                                // no queued events, no pending I/O
+  nextTimerNs?(node: string): bigint | null;                   // timers the platform keeps (alarms)
+  evict(node: string): void;                                   // memory dropped, storage kept
+  close(): Promise<void>;
+  drainOut(): Message[];                                       // everything sent since the last reply
+  drainEvents(): SystemEvent[];
+  drainNodes(): NodeInfo[];                                    // dynamic nodes created since the last reply
+  drainDecisions(node: string): ScheduleLog;                   // the platform stream, this request
+}
+```
+
+`serveSystem(platform, runtime)` speaks the [host protocol](/tear-docs/reference/host-protocol/) and calls both: it keeps the node list (static and dynamic, live or evicted), calls `runtime.begin` once per `act` or `turn`, replies only when `platform.quiet(node) && runtime.quiet(node).idle`, and drains both streams' decisions into the reply. A `run` resolves at quiet, not at completion, which is what lets an `act` that awaits another node reply `pending` instead of deadlocking.
+
+To `tear test`, a process host in `test({ hosts })` is any object with `platform` and `runtime` (adapters, or functions making them in the host's own process), or with `serve()`; it may name its `nodes`, the `dynamic` patterns it creates, and modules to `preload`. The platform adapters return such objects.
+
+## Recording a host's screens
+
+A host records what its node shows with `@anomaly/tear/host/record` into `ctx.recordDir`, which tear sets only under `tear test --record <DIR>`: `createTerminalSpanRecorder` for a terminal UI (styled spans in memory during the trial, drawn as PNGs when `finish()` runs in `stop`), `createFrameSeriesRecorder` for screenshots a host already has (`browser()` uses it for you, with a screenshot after boot, every act and every observe). Both are no-ops without a `recordDir`, write with plain synchronous `node:fs` calls that tear doesn't count as the app's local I/O, and import nothing that runs on load. [Recording and viewing runs](/tear-docs/mbt/systems/#recording-and-viewing-runs) has the details, and `tear view` plays the result.
+
+## How the adapters are verified
+
+An adapter that simulates a platform wrongly produces false bugs or hides real ones, so each is checked with tear's own tests: the TypeScript adapters' suites in `hosts/typescript/test` (interception, WebSockets, `node:http`, the escape watch, `--twice` determinism), `@anomaly/tear-cloudflare` against real `workerd` through probes and a platform trace model, in `examples/cloudflare-probes` ([Verifying against workerd](/tear-docs/mbt/cloudflare/#verifying-against-workerd)), and `@anomaly/tear-browser`'s shim against real Chromium in `hosts/browser/test` ([How it's verified](/tear-docs/mbt/browser/#how-its-verified)).
+
+## Next
+
+- [Deterministic systems](/tear-docs/mbt/systems/): the test, the switch, time and shrinking.
+- [Cloudflare Workers and Durable Objects](/tear-docs/mbt/cloudflare/): `cloudflare()` and its bindings.
+- [Browser apps](/tear-docs/mbt/browser/): `browser()`, a page in headless Chromium with tear's clock, randomness and network.
+- [Host protocol](/tear-docs/reference/host-protocol/): what these adapters speak.

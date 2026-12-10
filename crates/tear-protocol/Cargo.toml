@@ -1,0 +1,13 @@
+[package]
+name = "tear-protocol"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The protocol between tear and the systems it tests: host-protocol frames and codecs, host schedules and StepScheduler"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+
+[dev-dependencies]
+tempfile = "3"

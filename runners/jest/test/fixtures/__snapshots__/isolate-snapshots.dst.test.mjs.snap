@@ -1,0 +1,9 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`snap old 1`] = `"obsolete"`;
+
+exports[`snap one 1`] = `"alpha"`;
+
+exports[`snap one 2`] = `"obsolete-for-snap-one"`;
+
+exports[`snap two 1`] = `"beta"`;

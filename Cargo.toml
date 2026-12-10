@@ -1,0 +1,24 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["examples", "examples/*"]
+resolver = "2"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+# The WebAssembly module @tear/pbt embeds (pbt/typescript/scripts/build-wasm.ts).
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The static libraries TearPBT links (pbt/swift/scripts/build-core.ts). Panics unwind, so the
+# C entry points can catch them.
+[profile.ffi]
+inherits = "release"
+lto = true
+codegen-units = 1

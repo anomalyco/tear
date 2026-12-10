@@ -1,0 +1,61 @@
+{
+  "name": "@tear/pbt",
+  "version": "0.1.0",
+  "description": "Property-based testing engine with integrated choice-sequence shrinking for TypeScript",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./bun": {
+      "types": "./src/adapters/bun/index.ts",
+      "default": "./src/adapters/bun/index.ts"
+    },
+    "./vitest": {
+      "types": "./src/adapters/vitest/index.ts",
+      "default": "./src/adapters/vitest/index.ts"
+    },
+    "./jest": {
+      "types": "./src/adapters/jest/index.ts",
+      "default": "./src/adapters/jest/index.ts"
+    },
+    "./node": {
+      "types": "./src/adapters/node/index.ts",
+      "default": "./src/adapters/node/index.ts"
+    }
+  },
+  "peerDependencies": {
+    "@jest/globals": ">=29.0.0",
+    "vitest": ">=1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@jest/globals": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test ./test",
+    "test:vitest": "vitest run --config smoke/vitest.config.ts",
+    "test:jest": "NODE_OPTIONS=--experimental-vm-modules jest --config smoke/jest.config.mjs",
+    "test:node": "node --test --experimental-transform-types smoke/node.smoke.ts",
+    "typecheck": "tsc --noEmit",
+    "conformance": "bun src/conformance-runner.ts",
+    "build:wasm": "bun scripts/build-wasm.ts"
+  },
+  "devDependencies": {
+    "@jest/globals": "30.5.2",
+    "@types/bun": "1.4.2",
+    "@types/node": "24.13.3",
+    "jest": "30.5.2",
+    "typescript": "5.9.3",
+    "vitest": "5.1.0"
+  }
+}

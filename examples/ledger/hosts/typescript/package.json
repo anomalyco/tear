@@ -1,0 +1,18 @@
+{
+  "name": "tear-example-ledger-host-ts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "test:tear": "tear test ledger.tear.ts --runs 100",
+    "test:tear:bugs": "sh -c 'for bug in withdraw race audit event; do tear test ledger.tear.ts --bug-name \"$bug\" --runs 100; test $? -eq 1 || exit 1; done'",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anomaly/tear": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3"
+  }
+}

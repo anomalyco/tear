@@ -1,0 +1,438 @@
+/**
+ * The driver side of a test whose hosts run in their own processes: the test's `state`,
+ * `choices`, `act`, `reply` and `check` hooks run here, in their own process, and the engine
+ * sends the world it observed.
+ *
+ * Speaks the protocol v4 driver ops (`describe`, `open`, `choices`, `act`, `reply`, `check`,
+ * `close`) over tear's channel, with the same framing and codecs as a host. An `act` reply
+ * carries the commands the test recorded (sends, service replies and environment changes) for
+ * tear to perform in call order before it settles.
+ */
+
+import { freezeState, serveChannel, validateState } from "@tear/host";
+import type { Choice } from "@tear/host";
+import {
+  decodeDriverRequest,
+  encodeChunkedFrame,
+  encodeDriverReply,
+  FrameReassembler,
+  ProtocolError,
+  type Command,
+  type DriverReply,
+  type DriverRequest,
+  type DriverWorld,
+  type EnvAction,
+  type SystemError,
+  type SystemEvent,
+} from "@tear/host/system";
+import { testInfo, type Sent, type Test, type World } from "./test.ts";
+import { normalizeReplyPart, type ServicePart } from "./reply.ts";
+
+/** One choice as `choices` sends it. */
+export type ChoiceWire =
+  | { readonly weight?: number; readonly action: unknown }
+  | { readonly weight?: number; readonly name: string; readonly gen: unknown };
+
+/** A test failure as the driver reports it. */
+export interface FailureWire {
+  readonly name?: string;
+  readonly message: string;
+  readonly expected?: unknown;
+  readonly observed?: unknown;
+  readonly pattern?: unknown;
+  readonly knownBug?: true;
+  readonly issue?: string;
+}
+
+function message(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === "object" && err !== null && "message" in err) return String((err as { message: unknown }).message);
+  return String(err);
+}
+
+function stackOf(err: unknown): string | undefined {
+  if (!(err instanceof Error) || typeof err.stack !== "string") return undefined;
+  return err.stack.split("\n").slice(0, 8).join("\n");
+}
+
+function failureOf(err: unknown): FailureWire | undefined {
+  const failure = (err as { failure?: unknown } | null)?.failure;
+  if (typeof failure !== "object" || failure === null) return undefined;
+  const f = failure as FailureWire;
+  return typeof f.message === "string" ? f : undefined;
+}
+
+/** How a driver op failed: an assertion with its failure, or the thrown error. */
+function errorOf(err: unknown): SystemError {
+  const failure = failureOf(err);
+  const stack = stackOf(err);
+  const phase = phaseOf(err);
+  if (failure !== undefined) {
+    return {
+      kind: "assert",
+      message: failure.message,
+      ...(stack === undefined ? {} : { stack }),
+      ...(phase === undefined ? {} : { phase }),
+      failure,
+    };
+  }
+  return {
+    kind: "defect",
+    message: message(err),
+    ...(stack === undefined ? {} : { stack }),
+    ...(phase === undefined ? {} : { phase }),
+  };
+}
+
+/** The hook a thrown state or read-only failure names, if any. */
+function phaseOf(err: unknown): string | undefined {
+  const phase = typeof err === "object" && err !== null ? (err as { phase?: unknown }).phase : undefined;
+  return typeof phase === "string" && phase.length > 0 ? phase : undefined;
+}
+
+/** Whether err is the write a frozen state refuses in choices or check. */
+function readOnlyWrite(err: unknown): boolean {
+  if (!(err instanceof TypeError)) return false;
+  return /read.?only|not extensible/i.test(err.message);
+}
+
+/** One open choice, as `choices` sends it. */
+function encodeChoice(choice: Choice<unknown>): ChoiceWire {
+  const weight = choice.weight;
+  if (weight !== undefined && (!Number.isInteger(weight) || weight < 1)) {
+    throw new Error(`choice weight must be a whole number >= 1, got ${String(weight)}`);
+  }
+  const head = weight === undefined ? {} : { weight };
+  if ("action" in choice) return { ...head, action: choice.action };
+  if (typeof choice.name !== "string" || choice.name.length === 0) {
+    throw new Error("a generated choice needs a non-empty name");
+  }
+  const gen = choice.gen as { desc?: unknown } | undefined;
+  if (gen === undefined || typeof gen.desc !== "object" || gen.desc === null) {
+    throw new Error(`choice "${choice.name}" needs a generator from g.*`);
+  }
+  return { ...head, name: choice.name, gen: gen.desc };
+}
+
+/** The default act: `{ <host>: action }` sends, `{ <service>: { call, part } }` replies, `{ env: change }` moves. */
+function defaultAct(w: World<any, any, any>, action: unknown): void {
+  if (typeof action !== "object" || action === null || Array.isArray(action)) {
+    throw new Error("act: an action is one of { <host>: action }, { <service>: { call, part } } or { env: change }");
+  }
+  const keys = Object.keys(action);
+  if (keys.length !== 1) throw new Error("act: an action names exactly one host, service or env");
+  const key = keys[0]!;
+  const inner = (action as Record<string, unknown>)[key];
+  if (Object.prototype.hasOwnProperty.call(w.hosts, key)) {
+    w.hosts[key]!.send(inner);
+    return;
+  }
+  if (Object.prototype.hasOwnProperty.call(w.services, key)) {
+    if (typeof inner !== "object" || inner === null || !("call" in inner) || !("part" in inner)) {
+      throw new Error(`act: a ${key} action is { call, part }`);
+    }
+    const call = inner as { call: unknown; part: ServicePart };
+    w.services[key]!.reply(String(call.call), call.part);
+    return;
+  }
+  if (key === "env") {
+    const change = inner as EnvAction;
+    switch (change.kind) {
+      case "hold":
+        return w.env.hold(String(change.link));
+      case "release":
+        return w.env.release(String(change.link));
+      case "advance": {
+        const by = change.by as { ms?: unknown } | undefined;
+        const ms = by?.ms ?? (change as { ms?: unknown }).ms;
+        return w.env.advance(Number(ms));
+      }
+      case "cut": {
+        const between = change.between as readonly [string, string] | undefined;
+        return w.env.cut(between !== undefined ? `${between[0]}>${between[1]}` : String(change.link));
+      }
+      case "restart":
+        return w.env.restart(String(change.host));
+      case "evict":
+        return w.env.evict(String(change.node));
+      default:
+        throw new Error(`act: unknown env change ${String(change.kind)}`);
+    }
+  }
+  throw new Error(`act: "${key}" is neither a host, a service nor env`);
+}
+
+interface Emitted {
+  readonly step: number;
+  readonly node: string;
+  readonly name: string;
+  readonly data?: unknown;
+}
+
+interface Session {
+  state: unknown;
+  readonly seed: bigint;
+  readonly bug: string | undefined;
+  /** How many sends each host has taken this trial (`client#1`, `client#2`, …). */
+  readonly sends: Map<string, number>;
+  /** Events the test emitted itself (there is no wire command for an event, so they stay local). */
+  readonly emitted: Emitted[];
+}
+
+type Op = "choices" | "act" | "reply" | "check";
+
+const EMPTY_APPS = Object.freeze({});
+
+/** Runs one test's hooks for one trial at a time. */
+export class Driver {
+  private session: Session | undefined;
+  private readonly target: Test<any, any, any, any>;
+
+  constructor(target: Test<any, any, any, any>) {
+    this.target = target;
+  }
+
+  private requireOpen(): Session {
+    if (this.session === undefined) {
+      throw Object.assign(new Error("not open: a trial starts with open"), { tearKind: "not-open" });
+    }
+    return this.session;
+  }
+
+  private world(wire: DriverWorld, session: Session, commands: Command[], op: Op): World<any, any, any> {
+    const readOnly = op === "check" || op === "choices";
+    const stateView = readOnly ? freezeState(structuredClone(session.state)) : session.state;
+    const events: SystemEvent[] = [
+      ...wire.events,
+      ...session.emitted
+        .filter((e) => e.step === wire.step)
+        .map((e) => ({ node: e.node, name: e.name, tNs: wire.nowNs, ...(e.data === undefined ? {} : { data: e.data }) })),
+    ];
+    const hosts: Record<string, { send(action: unknown): Sent }> = {};
+    for (const name of Object.keys(this.target.hosts)) {
+      hosts[name] = {
+        send: (action: unknown): Sent => {
+          const count = (session.sends.get(name) ?? 0) + 1;
+          session.sends.set(name, count);
+          const id = `${name}#${count}`;
+          const sent: Sent = { id, step: wire.step, host: name, action };
+          commands.push({ send: { host: name, action, id } });
+          return sent;
+        },
+      };
+    }
+    const services: Record<string, { reply(call: string, part: ServicePart): void }> = {};
+    for (const name of this.target.services ?? []) {
+      services[name] = {
+        reply: (call: string, part: ServicePart): void => {
+          if (typeof call !== "string" || call.length === 0) throw new Error(`service "${name}": call must be a non-empty call id`);
+          commands.push({ serviceReply: { service: name, call, part: normalizeReplyPart(part) } });
+        },
+      };
+    }
+    const runEnv = (action: EnvAction) => void commands.push({ env: action });
+    const link = (kind: "hold" | "release" | "cut", value: string): EnvAction => {
+      const at = typeof value === "string" ? value.indexOf(">") : -1;
+      if (at <= 0 || at === value.length - 1) throw new Error(`env.${kind} needs a link "from>to", got ${String(value)}`);
+      if (kind === "cut") return { kind, between: [value.slice(0, at), value.slice(at + 1)] };
+      return { kind, link: value };
+    };
+    const advance = (ms: number): EnvAction => {
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+        throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
+      }
+      return { kind: "advance", by: { ms } };
+    };
+    const name = (kind: "restart" | "evict", value: string): EnvAction => {
+      if (typeof value !== "string" || value.length === 0) throw new Error(`env.${kind} needs a name`);
+      return kind === "restart" ? { kind, host: value } : { kind, node: value };
+    };
+    const node = Object.keys(this.target.hosts)[0] ?? "";
+    const world: Record<string, unknown> = {
+      step: wire.step,
+      seed: session.seed,
+      ...(session.bug === undefined ? {} : { bug: session.bug }),
+      nowNs: wire.nowNs,
+      snapshots: { ...wire.snapshots },
+      apps: EMPTY_APPS,
+      calls: [...wire.calls],
+      events,
+      deliveries: [...wire.deliveries],
+      hosts,
+      services,
+      env: {
+        hold: (value: string) => runEnv(link("hold", value)),
+        release: (value: string) => runEnv(link("release", value)),
+        advance: (ms: number) => runEnv(advance(ms)),
+        cut: (value: string) => runEnv(link("cut", value)),
+        restart: (host: string) => runEnv(name("restart", host)),
+        evict: (target: string) => runEnv(name("evict", target)),
+      },
+      emit(name: string, data?: unknown): void {
+        if (typeof name !== "string" || name.length === 0) throw new Error("w.emit needs a non-empty event name");
+        session.emitted.push({ step: wire.step, node, name, ...(data === undefined ? {} : { data }) });
+        events.push({ node, name, tNs: wire.nowNs, ...(data === undefined ? {} : { data }) });
+      },
+    };
+    Object.defineProperty(world, "state", {
+      enumerable: true,
+      get: () => (readOnly ? stateView : session.state),
+      set: (value: unknown) => {
+        if (readOnly) throw Object.assign(new Error(`${op} is read-only`), { phase: op });
+        session.state = value;
+      },
+    });
+    return world as unknown as World<any, any, any>;
+  }
+
+  /** Refuses commands recorded outside `act`: only `act` sends. */
+  private onlyAct(op: Op, commands: Command[]): void {
+    if (commands.length > 0) {
+      throw new Error(`${op}: sends, service replies and environment changes happen in act, not ${op}`);
+    }
+  }
+
+  private checkedState(session: Session): void {
+    if (session.state !== undefined) session.state = validateState(session.state);
+  }
+
+  /** The state a reply carries: its JSON copy, or nothing when the hook left it non-JSON. */
+  private stateField(): { state?: unknown } {
+    if (this.session?.state === undefined) return {};
+    try {
+      return { state: validateState(this.session.state) };
+    } catch {
+      return {};
+    }
+  }
+
+  /** Answers one request. */
+  async handle(id: number, req: DriverRequest): Promise<DriverReply> {
+    try {
+      const out = await this.dispatch(req);
+      return {
+        id,
+        ok: true,
+        ...(out.result === undefined ? {} : { result: out.result }),
+        ...(out.state === undefined ? {} : { state: out.state }),
+      };
+    } catch (err) {
+      const tearKind = typeof err === "object" && err !== null ? (err as { tearKind?: unknown }).tearKind : undefined;
+      const readOnly = (req.op === "check" || req.op === "choices") && readOnlyWrite(err);
+      const failure = readOnly ? Object.assign(new Error(`${req.op} is read-only`), { phase: req.op }) : err;
+      const error =
+        tearKind === "not-open" || tearKind === "protocol"
+          ? ({ kind: tearKind, message: message(err) } as const)
+          : errorOf(failure);
+      return { id, ok: false, error, ...this.stateField() };
+    }
+  }
+
+  private dispatch(req: DriverRequest): { result?: unknown; state?: unknown } | Promise<{ result?: unknown; state?: unknown }> {
+    switch (req.op) {
+      case "describe":
+        return { result: { tests: [testInfo(this.target)] } };
+      case "open": {
+        if (this.session !== undefined) {
+          throw Object.assign(new Error("the trial is already open"), { tearKind: "protocol" });
+        }
+        const raw = this.target.state?.();
+        const state = raw === undefined ? undefined : validateState(raw);
+        this.session = { state, seed: req.seed, bug: req.bug ?? undefined, sends: new Map(), emitted: [] };
+        return state === undefined ? {} : { state };
+      }
+      case "choices": {
+        const session = this.requireOpen();
+        const commands: Command[] = [];
+        const world = this.world(req.world, session, commands, "choices");
+        const choices = this.target.choices(world);
+        if (typeof (choices as { then?: unknown } | null)?.then === "function") {
+          throw new Error("choices must be synchronous");
+        }
+        if (!Array.isArray(choices)) throw new Error("choices must return a list of choices");
+        this.onlyAct("choices", commands);
+        return { result: { choices: choices.map((c) => encodeChoice(c as Choice<unknown>)) }, state: session.state };
+      }
+      case "act": {
+        const session = this.requireOpen();
+        const commands: Command[] = [];
+        const recordings = req.actions.map(() => [] as Command[]);
+        const worlds = recordings.map((recorded) => this.world(req.world, session, recorded, "act"));
+        const acts = req.actions.map(async (action, i) => {
+          if (this.target.act !== undefined) await this.target.act(worlds[i]!, action);
+          else defaultAct(worlds[i]!, action);
+        });
+        return Promise.all(acts).then(() => {
+          for (const recorded of recordings) commands.push(...recorded);
+          this.checkedState(session);
+          return { result: { commands }, state: session.state };
+        });
+      }
+      case "reply": {
+        const session = this.requireOpen();
+        const commands: Command[] = [];
+        const world = this.world(req.world, session, commands, "reply");
+        const sent: Sent = { id: req.sent.id, step: req.sent.step, host: req.sent.host, action: req.sent.action };
+        return Promise.resolve(this.target.reply?.(world, sent, req.reply)).then(() => {
+          this.onlyAct("reply", commands);
+          this.checkedState(session);
+          return { state: session.state };
+        });
+      }
+      case "check": {
+        const session = this.requireOpen();
+        const commands: Command[] = [];
+        const world = this.world(req.world, session, commands, "check");
+        return Promise.resolve(this.target.check?.(world)).then(() => {
+          this.onlyAct("check", commands);
+          this.checkedState(session);
+          return { state: session.state };
+        });
+      }
+      case "close":
+        this.session = undefined;
+        return {};
+      default:
+        throw new Error("unknown driver op");
+    }
+  }
+}
+
+/**
+ * Serves a test's hooks on tear's channel until it hangs up. Each connection runs one trial at a
+ * time: `open`, then `choices`/`act`/`reply`/`check` per step, then `close`.
+ */
+export async function serveDriverOn(
+  target: Test<any, any, any, any>,
+  lines: AsyncIterable<string>,
+  write: (frame: string) => void,
+): Promise<void> {
+  const driver = new Driver(target);
+  const reassembler = new FrameReassembler();
+  let streamId = 1;
+  const send = (reply: DriverReply) => {
+    for (const chunk of encodeChunkedFrame(encodeDriverReply(reply), streamId++)) write(chunk);
+  };
+  for await (const line of lines) {
+    if (line.trim() === "") continue;
+    const assembled = reassembler.pushLine(line);
+    if (assembled === null) continue;
+    let decoded: { id: number; request: DriverRequest };
+    try {
+      decoded = decodeDriverRequest(assembled);
+    } catch (err) {
+      if (err instanceof ProtocolError && err.id !== undefined) {
+        send({ id: err.id, ok: false, error: { kind: "protocol", message: err.message } });
+        continue;
+      }
+      throw err;
+    }
+    send(await driver.handle(decoded.id, decoded.request));
+  }
+  reassembler.finish();
+}
+
+/** Serves a test's hooks on the channel tear gave this process. */
+export async function serveDriver(target: Test<any, any, any, any>): Promise<void> {
+  await serveChannel((lines, write) => serveDriverOn(target, lines, write));
+}

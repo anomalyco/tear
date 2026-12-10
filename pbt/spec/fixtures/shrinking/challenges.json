@@ -1,0 +1,1654 @@
+{
+  "family": "shrinking",
+  "version": 1,
+  "cases": [
+    {
+      "id": "shrink_01_reverse_list",
+      "description": "reverse(xs) == xs on array<int(0..50)> shrinks to [0, 1]",
+      "seed": "42",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "array",
+        "elem": {
+          "kind": "int",
+          "min": 0,
+          "max": 50
+        },
+        "minLen": 0,
+        "maxLen": 16
+      },
+      "failurePredicate": {
+        "op": "reverseNotEqual"
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        0,
+        1
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "51",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "51",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "elem",
+            "start": 2,
+            "end": 4
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAKF0RD4F5daIFAQIAADMAAQIAATMAAAIABAAABQEABQIAAgICArbpBcA"
+    },
+    {
+      "id": "shrink_02_pair_sum_1000",
+      "description": "a + b < 1000 on tuple(0..1000, 0..1000) redistributes mass to [0, 1000]",
+      "seed": "7",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "tuple",
+        "items": [
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 1000
+          },
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 1000
+          }
+        ]
+      },
+      "failurePredicate": {
+        "op": "pairSumGe",
+        "threshold": 1000
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        0,
+        1000
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "0",
+            "width": "1001",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1000",
+            "width": "1001",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "custom",
+            "start": 0,
+            "end": 2
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAOVopDAq4WqQCAOkHAOgH6QcAAgAAAgQAAni3WEE"
+    },
+    {
+      "id": "shrink_03_coupled_equal_pair",
+      "description": "a != b || a < 10 shrinks coupled duplicates simultaneously to [10, 10]",
+      "seed": "19",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "tuple",
+        "items": [
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 30
+          },
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 30
+          }
+        ]
+      },
+      "failurePredicate": {
+        "op": "coupledEqualGe",
+        "threshold": 10
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        10,
+        10
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "10",
+            "width": "31",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "10",
+            "width": "31",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "custom",
+            "start": 0,
+            "end": 2
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAhP7lmqmlxr4CCh8ACh8AAgAAAgQAArOBeE8"
+    },
+    {
+      "id": "shrink_04_bounded_array_sum",
+      "description": "sum(xs) < 100 on array<int(0..50)> shrinks to [50, 50]",
+      "seed": "101",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "array",
+        "elem": {
+          "kind": "int",
+          "min": 0,
+          "max": 50
+        },
+        "minLen": 0,
+        "maxLen": 16
+      },
+      "failurePredicate": {
+        "op": "arraySumGe",
+        "threshold": 100
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        50,
+        50
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "50",
+            "width": "51",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "50",
+            "width": "51",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "elem",
+            "start": 2,
+            "end": 4
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAHOY9Un7PMMUFAQIAMjMAAQIAMjMAAAIABAAABQEABQIAAgICAmleGMA"
+    },
+    {
+      "id": "shrink_05_distinct_elements",
+      "description": "all elements unique on array<int(0..20)> shrinks to [0, 0]",
+      "seed": "11",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "array",
+        "elem": {
+          "kind": "int",
+          "min": 0,
+          "max": 20
+        },
+        "minLen": 0,
+        "maxLen": 12
+      },
+      "failurePredicate": {
+        "op": "hasDuplicate"
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        0,
+        0
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "21",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "21",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "elem",
+            "start": 2,
+            "end": 4
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAdit7oB5lWboFAQIAABUAAQIAABUAAAIABAAABQEABQIAAgICAvLz0Qo"
+    },
+    {
+      "id": "shrink_06_unsorted_array",
+      "description": "is_sorted(xs) on array<int(0..50)> shrinks to [1, 0]",
+      "seed": "23",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "array",
+        "elem": {
+          "kind": "int",
+          "min": 0,
+          "max": 50
+        },
+        "minLen": 0,
+        "maxLen": 12
+      },
+      "failurePredicate": {
+        "op": "notSorted"
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        1,
+        0
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "51",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "51",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "elem",
+            "start": 2,
+            "end": 4
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAX-rRVQurxkQFAQIAATMAAQIAADMAAAIABAAABQEABQIAAgICAkxkQx0"
+    },
+    {
+      "id": "shrink_07_nested_lists_len_3",
+      "description": "total elements < 3 in array<array<int(0..20)>> shrinks to [[0, 0, 0]]",
+      "seed": "55",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "array",
+        "elem": {
+          "kind": "array",
+          "elem": {
+            "kind": "int",
+            "min": 0,
+            "max": 20
+          },
+          "minLen": 0,
+          "maxLen": 8
+        },
+        "minLen": 0,
+        "maxLen": 8
+      },
+      "failurePredicate": {
+        "op": "nestedTotalLenGe",
+        "threshold": 3
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "21",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "21",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "21",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 9
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 9
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 8
+          },
+          {
+            "kind": "collection",
+            "start": 1,
+            "end": 8
+          },
+          {
+            "kind": "elem",
+            "start": 1,
+            "end": 3
+          },
+          {
+            "kind": "elem",
+            "start": 3,
+            "end": 5
+          },
+          {
+            "kind": "elem",
+            "start": 5,
+            "end": 7
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAgWzPlAsQawUJAQIAAQIAABUAAQIAABUAAQIAABUAAAIAAAIABwAACQEACQIACAEBBwIBAgIDAgIFAuFyNvM"
+    },
+    {
+      "id": "shrink_08_negative_int_threshold",
+      "description": "n > -42 on int(-1000..1000) shrinks toward 0 stopping at -42",
+      "seed": "88",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": -1000,
+        "max": 1000
+      },
+      "failurePredicate": {
+        "op": "intLe",
+        "threshold": -42
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": -42,
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "958",
+            "width": "2001",
+            "shrinkToward": "1000"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 1
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAcMnIuQrdu60BvgfRD-gHAQAAAaOLUaE"
+    },
+    {
+      "id": "shrink_09_custom_origin_100",
+      "description": "n > 50 on int(0..500, origin=100) shrinks upward toward origin=100 stopping at 50",
+      "seed": "91",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 500,
+        "origin": 100
+      },
+      "failurePredicate": {
+        "op": "intLe",
+        "threshold": 50
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": 50,
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "50",
+            "width": "501",
+            "shrinkToward": "100"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 1
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEArOrrpyLWelsBMvUDZAEAAAEf1J0N"
+    },
+    {
+      "id": "shrink_10_unicode_non_ascii",
+      "description": "all ASCII on unicode string shrinks to single U+00A0 (simplest non-ASCII scalar)",
+      "seed": "5",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "string",
+        "minLen": 0,
+        "maxLen": 16,
+        "charset": "unicode"
+      },
+      "failurePredicate": {
+        "op": "unicodeNonAscii"
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": "\u00a0",
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "128",
+            "width": "1112064",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 3
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 3
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 2
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAU8kBQF9UE0wDAQIAgAGA8EMAAAIAAwAAAwEAAwIAAg3G-qI"
+    },
+    {
+      "id": "shrink_11_unicode_astral",
+      "description": "BMP-only check on unicode string shrinks to single U+10000",
+      "seed": "12",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "string",
+        "minLen": 0,
+        "maxLen": 16,
+        "charset": "unicode"
+      },
+      "failurePredicate": {
+        "op": "unicodeAstral"
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": "\ud800\udc00",
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "392",
+            "width": "1112064",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 3
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 3
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 2
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAQ51kZd4qccoDAQIAiAOA8EMAAAIAAwAAAwEAAwIAAmMrmFo"
+    },
+    {
+      "id": "shrink_12_unicode_percent_needle",
+      "description": "unicode string containing '%' (found via edge-bias) shrinks surrounding scalars to '%'",
+      "seed": "3",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "string",
+        "minLen": 0,
+        "maxLen": 20,
+        "charset": "unicode"
+      },
+      "failurePredicate": {
+        "op": "containsSubstring",
+        "sub": "%"
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": "%",
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "67",
+            "width": "1112064",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 3
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 3
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 2
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAzja3TIu8boIDAQIAQ4DwQwAAAgADAAADAQADAgAC6Fto7Q"
+    },
+    {
+      "id": "shrink_13_bytes_sum_300",
+      "description": "sum(bytes) < 300 shrinks and redistributes byte mass to [45, 255] ('2dff')",
+      "seed": "9",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "bytes",
+        "minLen": 0,
+        "maxLen": 20
+      },
+      "failurePredicate": {
+        "op": "bytesSumGe",
+        "threshold": 300
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": {
+        "$bytes": "2dff"
+      },
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "45",
+            "width": "256",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "255",
+            "width": "256",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "elem",
+            "start": 2,
+            "end": 4
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAxDM-cpr_bZoFAQIALYACAAECAP8BgAIAAAIABAAABQEABQIAAgICAsw8-tU"
+    },
+    {
+      "id": "shrink_14_float64_threshold",
+      "description": "x < 1.5 on float64(-1000..1000) binary-searches mantissa to exact 1.5",
+      "seed": "17",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "float64",
+        "min": -1000.0,
+        "max": 1000.0
+      },
+      "failurePredicate": {
+        "op": "floatGe",
+        "threshold": 1.5
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": {
+        "$floatBits": "3ff8000000000000",
+        "approx": 1.5
+      },
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "1034",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "2251799813685248",
+            "width": "4503599627370496",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 4
+          },
+          {
+            "kind": "custom",
+            "start": 0,
+            "end": 4
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAopqj88FWAbQEAAIAAAIAAYoIAICAgICAgIAEgICAgICAgAgAAgAABAQABLr51sk"
+    },
+    {
+      "id": "shrink_15_float64_nan",
+      "description": "non-NaN check on float64(allowNan=true) shrinks to canonical NaN",
+      "seed": "1",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "float64",
+        "min": -100.0,
+        "max": 100.0,
+        "allowNan": true,
+        "allowInfinity": true
+      },
+      "failurePredicate": {
+        "op": "floatIsNan"
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": {
+        "$float": "NaN"
+      },
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "4",
+            "width": "5",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 1
+          },
+          {
+            "kind": "custom",
+            "start": 0,
+            "end": 1
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAtjhwyE3NzwwBBAUAAgAAAQQAAbyB3Nc"
+    },
+    {
+      "id": "shrink_16_record_fields",
+      "description": "record constraint shrinks active=True, count=10, tag='aa'",
+      "seed": "31",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "record",
+        "fields": [
+          {
+            "name": "active",
+            "gen": {
+              "kind": "bool",
+              "p": 0.5
+            }
+          },
+          {
+            "name": "count",
+            "gen": {
+              "kind": "int",
+              "min": 0,
+              "max": 200
+            }
+          },
+          {
+            "name": "tag",
+            "gen": {
+              "kind": "string",
+              "minLen": 0,
+              "maxLen": 10,
+              "charset": "alphanumeric"
+            }
+          }
+        ]
+      },
+      "failurePredicate": {
+        "op": "recordConstraint",
+        "minCount": 10,
+        "minTagLen": 2
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": {
+        "active": true,
+        "count": 10,
+        "tag": "aa"
+      },
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "10",
+            "width": "201",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "62",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "62",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 7
+          },
+          {
+            "kind": "custom",
+            "start": 0,
+            "end": 7
+          },
+          {
+            "kind": "collection",
+            "start": 2,
+            "end": 7
+          },
+          {
+            "kind": "elem",
+            "start": 2,
+            "end": 4
+          },
+          {
+            "kind": "elem",
+            "start": 4,
+            "end": 6
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAaEoeGtGpx6sHAQIACskBAAECAAA-AAECAAA-AAACAAUAAAcEAAcBAgUCAgICBAJAJcc-"
+    },
+    {
+      "id": "shrink_17_dependent_flatmap",
+      "description": "dependent [lo, hi] with lo >= 5 and hi - lo >= 10 shrinks cleanly to [5, 15]",
+      "seed": "64",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "flatMap",
+        "gen": {
+          "kind": "int",
+          "min": 0,
+          "max": 50
+        },
+        "bind": "rangeFromFirst"
+      },
+      "failurePredicate": {
+        "op": "flatMapDiffGe",
+        "minLo": 5,
+        "threshold": 10
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        5,
+        15
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "5",
+            "width": "51",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "10",
+            "width": "101",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "alt",
+            "start": 0,
+            "end": 2
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAjfGTsd24iRQCBTMACmUAAgAAAgMAAj2MX9Y"
+    },
+    {
+      "id": "shrink_18_recursive_tree_sum",
+      "description": "recursive tree leaf sum >= 10 on leaves 0..9 shrinks to binary branch [1, 9]",
+      "seed": "14",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "recursive",
+        "maxDepth": 3,
+        "base": {
+          "kind": "int",
+          "min": 0,
+          "max": 9
+        }
+      },
+      "failurePredicate": {
+        "op": "treeLeavesSumGe",
+        "threshold": 10
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": {
+        "branch": [
+          1,
+          9
+        ]
+      },
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "10",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "9",
+            "width": "10",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "alt",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "alt",
+            "start": 1,
+            "end": 3
+          },
+          {
+            "kind": "alt",
+            "start": 3,
+            "end": 5
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAVWhRKQ7rSMgFAQIAAAIAAQoAAAIACQoABAAABQMABQMBAgMDAk1aP0Y"
+    },
+    {
+      "id": "shrink_19_multi_bug_harvesting",
+      "description": "shrinking primary bug (n <= -50) tests positive mirror +50, harvesting and shrinking secondary bug (n >= 10 -> 10)",
+      "seed": "4",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": -100,
+        "max": 100
+      },
+      "failurePredicate": {
+        "op": "multiBug",
+        "branches": [
+          {
+            "op": "intLe",
+            "threshold": -50,
+            "property": "P_NEG",
+            "operator": "neg",
+            "verdict": "assertionFailed"
+          },
+          {
+            "op": "intGe",
+            "threshold": 10,
+            "property": "P_POS",
+            "operator": "pos",
+            "verdict": "assertionFailed"
+          }
+        ]
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": -50,
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "50",
+            "width": "201",
+            "shrinkToward": "100"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 1
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEA1eFTdumEN9MBMskBZAEAAAGvti2o",
+      "expectedSecondaryMinimalValues": [
+        10
+      ]
+    },
+    {
+      "id": "shrink_20_u64_full_width_borrow",
+      "description": "Pass 6.3 lexicographic borrow across full-width uint64 (width == 0) shrinks [4, 1] via [0, u64::MAX] to [0, 500]",
+      "seed": "30",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "tuple",
+        "items": [
+          {
+            "kind": "int",
+            "min": 0,
+            "max": 5
+          },
+          {
+            "kind": "uint64",
+            "min": "0",
+            "max": "18446744073709551615"
+          }
+        ]
+      },
+      "failurePredicate": {
+        "op": "firstGeOrSecondGe",
+        "minFirst": 1,
+        "minSecond": 500
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": [
+        0,
+        500
+      ],
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "0",
+            "width": "6",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "500",
+            "width": "0",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "custom",
+            "start": 0,
+            "end": 2
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEATjGtBOpCx7gCAAYA9AMAAAIAAAIEAAKSPH9C"
+    },
+    {
+      "id": "shrink_21_multi_bug_lex_order",
+      "description": "Multiple secondary bugs discovered out of order (P_Z=40, P_M=60, P_A=70) emit in lexicographic FailureOrigin order [70, 60, 40]",
+      "seed": "1",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int",
+        "min": 0,
+        "max": 100
+      },
+      "failurePredicate": {
+        "op": "multiBug",
+        "branches": [
+          {
+            "op": "intGe",
+            "threshold": 80,
+            "property": "P_PRI",
+            "operator": "pri",
+            "verdict": "assertionFailed"
+          },
+          {
+            "op": "intEq",
+            "value": 40,
+            "property": "P_Z",
+            "operator": "z",
+            "verdict": "assertionFailed"
+          },
+          {
+            "op": "intEq",
+            "value": 60,
+            "property": "P_M",
+            "operator": "m",
+            "verdict": "assertionFailed"
+          },
+          {
+            "op": "intEq",
+            "value": 70,
+            "property": "P_A",
+            "operator": "a",
+            "verdict": "assertionFailed"
+          }
+        ]
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": 80,
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "80",
+            "width": "101",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 1
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAsxiADk5zZUMBUGUAAQAAAR-sQTw",
+      "expectedSecondaryMinimalValues": [
+        70,
+        60,
+        40
+      ]
+    },
+    {
+      "id": "shrink_22_full_collection_delete",
+      "description": "Pass 3 deletes elements of a full (max_len) array of records followed by another field, appending the terminator coin, shrinking to one item",
+      "seed": "1",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "record",
+        "fields": [
+          {
+            "name": "items",
+            "gen": {
+              "kind": "array",
+              "minLen": 0,
+              "maxLen": 3,
+              "elem": {
+                "kind": "record",
+                "fields": [
+                  {
+                    "name": "kind",
+                    "gen": {
+                      "kind": "int",
+                      "min": 0,
+                      "max": 9
+                    }
+                  },
+                  {
+                    "name": "xs",
+                    "gen": {
+                      "kind": "array",
+                      "elem": {
+                        "kind": "int",
+                        "min": 0,
+                        "max": 20
+                      },
+                      "minLen": 0,
+                      "maxLen": 3
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "name": "n",
+            "gen": {
+              "kind": "int",
+              "min": 0,
+              "max": 20
+            }
+          }
+        ]
+      },
+      "failurePredicate": {
+        "op": "deepIntSumGe",
+        "threshold": 30
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": {
+        "items": [
+          {
+            "kind": 0,
+            "xs": [
+              10
+            ]
+          }
+        ],
+        "n": 20
+      },
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "10",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "1",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "10",
+            "width": "21",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "0",
+            "width": "2",
+            "shrinkToward": "0"
+          },
+          {
+            "value": "20",
+            "width": "21",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 7
+          },
+          {
+            "kind": "custom",
+            "start": 0,
+            "end": 7
+          },
+          {
+            "kind": "collection",
+            "start": 0,
+            "end": 6
+          },
+          {
+            "kind": "elem",
+            "start": 0,
+            "end": 5
+          },
+          {
+            "kind": "custom",
+            "start": 1,
+            "end": 5
+          },
+          {
+            "kind": "collection",
+            "start": 2,
+            "end": 5
+          },
+          {
+            "kind": "elem",
+            "start": 2,
+            "end": 4
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEAsxiADk5zZUMHAQIAAAoAAQIAChUAAAIAAAIAFBUABwAABwQABwEABgIABQQBBAECAwICAhKiOV8"
+    },
+    {
+      "id": "shrink_23_constant_from_toward_first",
+      "description": "constantFrom shrinks toward its first value: the first listed value containing 'e' is 'delete'",
+      "seed": "2",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "constantFrom",
+        "values": [
+          "add",
+          "delete",
+          "update",
+          "remove"
+        ]
+      },
+      "failurePredicate": {
+        "op": "containsSubstring",
+        "sub": "e"
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": "delete",
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "1",
+            "width": "4",
+            "shrinkToward": "0"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 1
+          },
+          {
+            "kind": "alt",
+            "start": 0,
+            "end": 1
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEApOK13N-PDHEBAQQAAgAAAQMAAd3_fLk"
+    },
+    {
+      "id": "shrink_24_int128_negative_toward_origin",
+      "description": "n <= -5 on int128(-2^70..2^70) shrinks a negative value up to -5, not down to -2^64",
+      "seed": "1",
+      "maxRuns": 400,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "int128",
+        "min": "-1180591620717411303424",
+        "max": "1180591620717411303424"
+      },
+      "failurePredicate": {
+        "op": "intLe",
+        "threshold": -5
+      },
+      "requireExactTape": true,
+      "expectedMinimalValue": {
+        "$int": "-5"
+      },
+      "expectedMinimalTape": {
+        "kind": "plain",
+        "atoms": [
+          {
+            "value": "63",
+            "width": "129",
+            "shrinkToward": "64"
+          },
+          {
+            "value": "18446744073709551611",
+            "width": "0",
+            "shrinkToward": "18446744073709551615"
+          }
+        ],
+        "spans": [
+          {
+            "kind": "arg",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "kind": "custom",
+            "start": 0,
+            "end": 2
+          }
+        ]
+      },
+      "expectedMinimalToken": "tpbt1_VFBCVAEA2oQN9tTHx08CP4EBQPv__________wEA____________AQIAAAIEAAJT74AS",
+      "requires": [
+        "int128"
+      ]
+    }
+  ]
+}

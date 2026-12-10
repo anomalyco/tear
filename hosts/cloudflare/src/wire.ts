@@ -1,0 +1,376 @@
+/**
+ * One node's in-band HTTP on the Cloudflare platform: its outbound `fetch` (to fake services and
+ * the system's nodes, by `open.urls`), its Durable Object stub requests (to a node by name), and
+ * the responses it sends on inbound connections. Nothing opens a socket: every request and
+ * response is a message the platform hands to tear, and responses come back through
+ * {@link Wire.deliver}. Bodies are read whole (no streaming in this spike).
+ */
+import { SystemFailure, headerMapOf, headerOf, webHeaders } from "@tear/host/system";
+import type { Body, Message, WireMessage } from "@tear/host/system";
+import { PlatformResponse, type TearWebSocket } from "./websocket.ts";
+
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+export function bodyOf(bytes: Uint8Array): Body {
+  try {
+    return { text: decoder.decode(bytes) };
+  } catch {
+    return { bytes: Buffer.from(bytes).toString("base64") };
+  }
+}
+
+export function bytesOf(body: Body): Uint8Array {
+  return "text" in body ? new TextEncoder().encode(body.text) : new Uint8Array(Buffer.from(body.bytes, "base64"));
+}
+
+function syncBody(body: RequestInit["body"]): Uint8Array | null | undefined {
+  if (body === null || body === undefined) return null;
+  if (typeof body === "string") return new TextEncoder().encode(body);
+  if (body instanceof Uint8Array) return body;
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof URLSearchParams) return new TextEncoder().encode(body.toString());
+  return undefined;
+}
+
+const NO_BODY_STATUS = new Set([101, 204, 205, 304]);
+
+interface Outbound {
+  readonly to: string;
+  resolve(res: Response): void;
+  reject(err: unknown): void;
+  /** Removes the request's abort listener. */
+  detach(): void;
+}
+
+export interface WireOptions {
+  readonly node: string;
+  /** Every peer's and fake service's address (`open.urls`). */
+  readonly urls: Readonly<Record<string, string>>;
+  readonly send: (message: Message) => void;
+  /**
+   * An inbound connection is answered with `101` (a WebSocket upgrade): the platform sends the
+   * `ws-accept` and takes the connection over. Returns false to answer it as an error instead.
+   */
+  readonly upgrade?: (conn: string, to: string, res: Response) => boolean;
+  /** An outbound `ws-open` was accepted: the WebSocket end the caller's response carries. */
+  readonly accepted?: (conn: string, to: string, protocol: string | null) => TearWebSocket;
+}
+
+export class Wire {
+  readonly node: string;
+  private readonly origins: ReadonlyArray<readonly [string, string]>;
+  private readonly send: (message: Message) => void;
+  private readonly opts: WireOptions;
+  private readonly outbound = new Map<string, Outbound>();
+  /** Outbound WebSockets the peer accepted: the end the caller holds, by connection. */
+  private readonly sockets = new Map<string, { to: string; end: TearWebSocket }>();
+  /** Inbound connections not answered yet, and who opened them. */
+  private readonly inbound = new Map<string, string>();
+  /** AbortControllers for inbound Requests, aborted on client disconnect / cut (T73). */
+  private readonly inboundControllers = new Map<string, AbortController>();
+  /** Local work in flight (reading a body): the node isn't quiet until it settles. */
+  private readonly local = new Set<Promise<unknown>>();
+  private nextConn = 1;
+  private dead = false;
+  /** Outbound connections this node closed (answered, aborted): crossing messages on them are dropped. */
+  private readonly closed = new Set<string>();
+  /** Traffic outside the system, reported when the request ends. */
+  readonly failures: SystemFailure[] = [];
+
+  constructor(opts: WireOptions) {
+    this.node = opts.node;
+    this.send = opts.send;
+    this.opts = opts;
+    this.origins = Object.entries(opts.urls).flatMap(([name, url]) => {
+      try {
+        return [[new URL(url).origin, name] as const];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  get busy(): boolean {
+    return this.local.size > 0;
+  }
+
+  /** Requests out and not answered yet (work the node still waits on). */
+  get waiting(): number {
+    return this.outbound.size;
+  }
+
+  /** Inbound connections not answered yet. */
+  get serving(): number {
+    return this.inbound.size;
+  }
+
+  async settleLocal(): Promise<void> {
+    while (this.local.size > 0) await Promise.allSettled([...this.local]);
+  }
+
+  private track(p: Promise<unknown>): void {
+    this.local.add(p);
+    void p.finally(() => this.local.delete(p));
+  }
+
+  private emit(m: Message): void {
+    if (!this.dead) this.send(m);
+  }
+
+  /** The node's outbound `fetch`: a request to a `urls` address becomes a `request` message. */
+  readonly fetch = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
+    let origin: string | null = null;
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      origin = null;
+    }
+    const to = this.origins.find(([o]) => o === origin)?.[1];
+    if (to === undefined) {
+      const failure = new SystemFailure(
+        "unhooked-traffic",
+        `${this.node} sent a request to ${url}, which isn't a node or fake service of the system (open.urls)`,
+      );
+      this.failures.push(failure);
+      return Promise.reject(failure);
+    }
+    return this.request(to, input, init);
+  }) as typeof globalThis.fetch;
+
+  /** A request to node `to` (a Durable Object stub's `fetch`, or `fetch` to a known address). */
+  request(to: string, input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    if (this.dead) return Promise.reject(new Error(`${this.node}'s connections are closed (it was evicted or the trial ended)`));
+    const request = input instanceof Request ? input : null;
+    const url = request !== null ? request.url : input instanceof URL ? input.href : String(input);
+    const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
+    const headers = headerMapOf(new Headers(init?.headers ?? request?.headers));
+    const signal = init?.signal ?? request?.signal ?? null;
+    const conn = `${this.node}/${this.nextConn++}`;
+    const upgrade = (headerOf(headers, "upgrade") ?? "").toLowerCase() === "websocket";
+    const aborted = () => signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    return new Promise<Response>((resolve, reject) => {
+      if (signal?.aborted === true) {
+        reject(aborted());
+        return;
+      }
+      // "reading" a body, "open" (the request is out), or "done" (answered, failed or aborted).
+      let state: "reading" | "open" | "done" = "reading";
+      const detach = () => signal?.removeEventListener("abort", onAbort);
+      const finish = () => {
+        state = "done";
+        detach();
+      };
+      // Attached before any body is read, so an abort at any point is seen; detached when done.
+      const onAbort = () => {
+        if (state === "done") return;
+        const was = state;
+        finish();
+        if (was === "open" && this.outbound.delete(conn)) {
+          this.closed.add(conn);
+          this.emit({ conn, from: this.node, to, kind: "reset", reason: "aborted" });
+        }
+        reject(aborted());
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const open = (body: Uint8Array | null) => {
+        if (state !== "reading" || this.dead) return;
+        state = "open";
+        this.outbound.set(conn, {
+          to,
+          resolve: (res) => {
+            finish();
+            resolve(res);
+          },
+          reject: (err) => {
+            finish();
+            reject(err);
+          },
+          detach,
+        });
+        if (upgrade) {
+          const protocols = (headerOf(headers, "sec-websocket-protocol") ?? "").split(",").map((p) => p.trim()).filter((p) => p !== "");
+          this.emit({ conn, from: this.node, to, kind: "ws-open", url, protocols });
+        } else this.emit({ conn, from: this.node, to, kind: "request", method, url, headers, body: body === null ? null : bodyOf(body) });
+      };
+      const fail = (err: unknown) => {
+        if (state !== "reading") return;
+        finish();
+        reject(err);
+      };
+      if (upgrade) return open(null);
+      const direct = syncBody(init?.body ?? null);
+      if (init?.body !== undefined && direct !== undefined) return open(direct);
+      const source = init?.body ?? request?.body ?? null;
+      if (source === null) return open(null);
+      this.track(new Response(source).arrayBuffer().then((b) => open(new Uint8Array(b)), fail));
+    });
+  }
+
+  /**
+   * Delivers a response (or reset) on one of this node's outbound connections. A message crossing
+   * a close this node already made (a response to a request it aborted) is dropped, and so is a
+   * reset on a connection it no longer has; anything else on an unknown connection is a protocol
+   * error.
+   */
+  deliver(msg: WireMessage): void {
+    if (this.dead) return;
+    const sock = this.sockets.get(msg.conn);
+    if (sock !== undefined && msg.from === sock.to) {
+      if (msg.kind === "ws-message") sock.end.receive(msg.body);
+      else if (msg.kind === "ws-close" || msg.kind === "reset") {
+        this.sockets.delete(msg.conn);
+        sock.end.closed(msg.kind === "ws-close" ? msg.code : 1006, msg.kind === "ws-close" ? msg.reason : msg.reason, msg.kind === "ws-close");
+      }
+      return;
+    }
+    const out = this.outbound.get(msg.conn);
+    if (out === undefined || msg.from !== out.to) {
+      if (msg.kind === "reset") {
+        this.inbound.delete(msg.conn);
+        const ac = this.inboundControllers.get(msg.conn);
+        if (ac !== undefined) {
+          this.inboundControllers.delete(msg.conn);
+          ac.abort(new DOMException(msg.reason || "connection reset", "AbortError"));
+        }
+        return;
+      }
+      if (this.closed.has(msg.conn)) return;
+      throw new SystemFailure("protocol", `${this.node} got a ${msg.kind} on ${msg.conn}, which it has no connection for`);
+    }
+    this.outbound.delete(msg.conn);
+    this.closed.add(msg.conn);
+    if (msg.kind === "ws-accept") {
+      const end = this.opts.accepted?.(msg.conn, out.to, msg.protocol);
+      if (end === undefined) throw new SystemFailure("protocol", `${this.node} got a ws-accept on ${msg.conn} but takes no WebSockets`);
+      this.sockets.set(msg.conn, { to: out.to, end });
+      out.resolve(new PlatformResponse(null, { status: 101, headers: msg.protocol === null ? {} : { "sec-websocket-protocol": msg.protocol }, webSocket: end }));
+    } else if (msg.kind === "response") {
+      const body = "stream" in msg || NO_BODY_STATUS.has(msg.status) ? null : bytesOf(msg.body);
+      out.resolve(new Response(body, { status: msg.status, headers: webHeaders(msg.headers) }));
+    } else if (msg.kind === "reset") {
+      // The reason is the error's message, as workerd reports a reset (`ctx.abort("…")`) to the caller.
+      out.reject(new Error(msg.reason || `connection reset by ${msg.from}`));
+    } else {
+      out.detach();
+      throw new SystemFailure("protocol", `${this.node} got an unexpected ${msg.kind} on ${msg.conn}`);
+    }
+  }
+
+  /** Whether `msg` answers one of this node's outbound connections (or is a frame on one of its WebSockets). */
+  answers(msg: WireMessage): boolean {
+    return msg.kind !== "request" && msg.kind !== "ws-open" && (this.outbound.has(msg.conn) || this.sockets.has(msg.conn));
+  }
+
+  /** Sends a frame on an outbound WebSocket this node holds. */
+  sendFrame(conn: string, body: Body): void {
+    const sock = this.sockets.get(conn);
+    if (sock !== undefined) this.emit({ conn, from: this.node, to: sock.to, kind: "ws-message", body });
+  }
+
+  /** Closes an outbound WebSocket this node holds. */
+  closeSocket(conn: string, code: number, reason: string): void {
+    const sock = this.sockets.get(conn);
+    if (sock === undefined) return;
+    this.sockets.delete(conn);
+    this.emit({ conn, from: this.node, to: sock.to, kind: "ws-close", code, reason });
+  }
+
+  /** Marks a connection as closed so late crossing ws-close/reset frames on it are ignored. */
+  markClosed(conn: string): void {
+    this.closed.add(conn);
+  }
+
+  /** Hands an outbound WebSocket over to the platform (a Worker proxying it): the wire no longer reads it. */
+  release(conn: string): { to: string; end: TearWebSocket } | null {
+    const sock = this.sockets.get(conn) ?? null;
+    this.sockets.delete(conn);
+    return sock;
+  }
+
+  /** An inbound connection opened (a request arrived); returns its abort signal (T73). */
+  accept(conn: string, from: string): AbortSignal {
+    this.inbound.set(conn, from);
+    const ac = new AbortController();
+    this.inboundControllers.set(conn, ac);
+    return ac.signal;
+  }
+
+  /** Answers an inbound connection with `res` once its body is read. */
+  respond(conn: string, res: Response): void {
+    const to = this.inbound.get(conn);
+    if (to === undefined) return;
+    if (res.status === 101) {
+      this.inbound.delete(conn);
+      this.inboundControllers.delete(conn);
+      if (this.opts.upgrade?.(conn, to, res) === true) return;
+      this.inbound.set(conn, to);
+      this.respondError(conn, new Error("a 101 response needs a WebSocket the platform accepted (ctx.acceptWebSocket, or a stub's)"));
+      return;
+    }
+    const headers = headerMapOf(res.headers);
+    this.track(
+      res.arrayBuffer().then(
+        (buf) => {
+          if (this.inbound.get(conn) !== to) return;
+          this.inbound.delete(conn);
+          this.inboundControllers.delete(conn);
+          this.emit({ conn, from: this.node, to, kind: "response", status: res.status, headers, body: bodyOf(new Uint8Array(buf)) });
+        },
+        (err: unknown) => this.respondError(conn, err),
+      ),
+    );
+  }
+
+  /** Answers an inbound connection with a 500 (the handler threw, as workerd reports it). */
+  respondError(conn: string, err: unknown): void {
+    const to = this.inbound.get(conn);
+    if (to === undefined) return;
+    this.inbound.delete(conn);
+    this.inboundControllers.delete(conn);
+    const text = err instanceof Error ? err.message : String(err);
+    this.emit({ conn, from: this.node, to, kind: "response", status: 500, headers: { "content-type": "text/plain" }, body: { text } });
+  }
+
+  /**
+   * Closes the node's connections for good (eviction, the trial's end): open inbound connections
+   * and outbound requests are reset (when `reset`), and late completions send nothing.
+   */
+  close(reset: boolean, reason = "evicted"): void {
+    if (this.dead) return;
+    if (reset) {
+      for (const [conn, from] of this.inbound) this.send({ conn, from: this.node, to: from, kind: "reset", reason });
+      for (const [conn, out] of this.outbound) this.send({ conn, from: this.node, to: out.to, kind: "reset", reason });
+      for (const ac of this.inboundControllers.values()) ac.abort(new DOMException(reason, "AbortError"));
+    }
+    this.dead = true;
+    for (const out of this.outbound.values()) out.detach();
+    if (reset) for (const [conn, sock] of this.sockets) this.send({ conn, from: this.node, to: sock.to, kind: "ws-close", code: 1006, reason });
+    this.sockets.clear();
+    this.inbound.clear();
+    this.inboundControllers.clear();
+    this.outbound.clear();
+    this.local.clear();
+    // A closed wire reports nothing more: failures it collected belong to the gone instance.
+    this.failures.length = 0;
+  }
+
+  /**
+   * Forgets connections whose opening message never left (the output gate dropped it): closing the
+   * wire sends nothing on them, and a late completion is dropped.
+   */
+  forget(conns: Iterable<string>): void {
+    for (const conn of conns) {
+      const out = this.outbound.get(conn);
+      out?.detach();
+      this.outbound.delete(conn);
+      this.closed.add(conn);
+    }
+  }
+
+  /** Open connections, for tests. */
+  openConnections(): { inbound: string[]; outbound: string[] } {
+    return { inbound: [...this.inbound.keys()], outbound: [...this.outbound.keys()] };
+  }
+}

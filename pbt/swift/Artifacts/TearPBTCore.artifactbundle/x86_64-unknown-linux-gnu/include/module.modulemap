@@ -1,0 +1,4 @@
+module TearPBTCore {
+    header "tear_pbt.h"
+    export *
+}

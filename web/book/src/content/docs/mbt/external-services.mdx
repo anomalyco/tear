@@ -1,0 +1,233 @@
+---
+title: External services
+description: Stand in for an LLM API, OAuth provider or payment service, see every request your app sends, and answer each call from the test.
+sidebar:
+  order: 6
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Many apps talk to a service they don't own: an LLM API, an OAuth provider, a payment gateway, a webhook receiver. The interesting bugs live at that boundary: a stream cut halfway through, a 429 at a bad moment, a prompt built from the wrong history. tear stands in for the service, shows the test **every request** the app sends, and lets the test answer each call, in any order, with a whole response, streamed chunks, an error or a cut connection.
+
+Unlike a mock inside the app, the real HTTP client, parser and state machine all run. Unlike a recorded fixture, what the "service" says is decided by the test, step by step, and shrinks with it.
+
+<Aside type="tip" title="When to use this">
+Model an external service when:
+
+- **Your app's behaviour depends on what the service says.** Streaming, retries, error handling and partial results are all things the test should drive.
+- **What your app sends matters.** That includes a prompt built from history, an idempotency key, or a signed body.
+- **You want failures at the boundary explored systematically:** errors, slow streams and dropped connections at every point in a sequence, not just the one you thought of.
+
+Leave it out when:
+
+- The service is incidental to the behaviour you're testing, for example a metrics push. Configure your app to skip it, or point it at a no-op.
+- The "service" is really your own internal component. Test internal services through their own public surface, separately.
+- You only care about one request and reply shape. A [property test](/tear-docs/pbt/overview/) over your client code is cheaper.
+</Aside>
+
+## How it works
+
+<Steps>
+
+1. The test names its services: `services: ["llm"]` in `test()`.
+2. Before each trial, tear starts one stand-in HTTP/1.1 server per service and tells the host its base URLs: `ctx.services` in a local host's `open`, `ctx.urls` in a process host.
+3. Your app uses that URL instead of the real one. When it sends a request, the request becomes an **open call**: a value the test sees in `w.calls`.
+4. A **service action** answers an open call: it sends a whole response, streams bytes, ends the stream, or cuts the connection. Service actions never reach the app; tear writes the bytes itself.
+5. The test asserts on the calls it sees, the replies it sent and the app's snapshots. Nothing is matched against a list of predicted calls: the test decides what a wrong request is, and its assertion fails with an ordinary [identity](/tear-docs/mbt/failures/).
+
+</Steps>
+
+There is no recorded fixture and no mock inside your app, and no call prediction: a call is whatever the app actually sent.
+
+## Declaring services and wiring the URL
+
+| Where | Field | The app gets |
+| --- | --- | --- |
+| Any test | `services` | The engine opens one stand-in per name. |
+| A local host's `open(ctx)` | `ctx.services["llm"]` | Its base URL. |
+| A `js()` host | `env: ({ urls })` | `urls["llm"]` in the environment variable your app reads. |
+| `effectHost` | `env: (tear)`, `tear.urls` | The base URL in the app's layer. |
+| A Cloudflare host | `env: ({ urls })` | `urls["llm"]` as a binding's environment variable. |
+| A component's `mount(root, ctx)` | `ctx.urls["llm"]` | The page's base URL for the service. |
+
+A service name is reserved once declared: a host or node can't share it. `env` is always reserved for environment actions.
+
+```ts title="examples/two-host-race/hosts/server.ts"
+export const serverHost = js<typeof ServerApp>({
+  main: new URL("../app/server.ts", import.meta.url),
+  env: ({ urls }) => ({ LLM_URL: urls["llm"]! }),
+  observe: (app) => app.snapshot(),
+});
+```
+
+```rust title="examples/llm-chat/src/main.rs (sketch)"
+fn open(&self, ctx: &HostCtx) -> Result<ChatApp, Failure> {
+    let url = ctx.services.get("llm").expect("the test declares llm").clone();
+    Ok(ChatApp::new(url))
+}
+```
+
+<Aside type="caution">
+tear only sees requests sent to the stand-in URLs. If your app ignores `services` and calls the real endpoint, nothing intercepts it. In a process-host test on the switch, an outbound request to an address that isn't a peer or a declared service fails the step as `unhooked-traffic` instead.
+</Aside>
+
+## Open calls
+
+A call is what the app opened at a stand-in service:
+
+```ts
+interface OpenCall {
+  id: string;                                        // "llm#1", "llm#2", … in arrival order
+  service: string;                                   // "llm"
+  method: string;                                    // "POST"
+  path: string;                                      // "/v1/chat"
+  headers: Record<string, string | string[]>;
+  body: unknown;                                     // parsed JSON, text, null, or { bytes }
+  started: boolean;                                  // the app has sent something (a connection can open before its request)
+}
+```
+
+`id` is assigned by the engine in arrival order, deterministically, so a service action can address it. A call that is answered, ended or cut drops out of `calls`; a request nobody answers stays there.
+
+`body` is `null` when empty, the parsed JSON when the content type contains `json` and it parses, the UTF-8 string when it's valid text, and `{ bytes: "<base64>" }` otherwise.
+
+The same `w.calls` is visible in `choices`, `act`, `reply` and `check`. A request that arrives while the app runs shows up on the next step's `choices` and `check`, after the app has settled.
+
+## Answering a call
+
+A service action's outer key is the service's name; its `call` is an open call's `id`, and its `part` is a reply part:
+
+```ts
+{ llm: { call: "llm#1", part: reply.sseJson({ delta: "Hel" }) } }
+```
+
+Offer service actions from `choices`, based on `calls`:
+
+```ts title="a test's choices (trimmed)"
+choices(w) {
+  return w.calls.map((call) =>
+    choice({ llm: { call: call.id, part: reply.json(200, { ok: true }) } }),
+  );
+},
+```
+
+With no `act`, an action shaped that way answers the call by its keys. With an explicit `act`, record it with the reply handle:
+
+```ts
+act(w, action) {
+  if ("llm" in action) w.services.llm.reply(action.llm.call, action.llm.part);
+}
+```
+
+A part carries its body as `text` (UTF-8) or base64 `bytes`; the `reply.*` builders fill in `text`.
+
+`ReplyPart` is one of:
+
+| Part | Effect on the call |
+| --- | --- |
+| `{ kind: "respond", text \| bytes }` | Write a complete HTTP response, then close cleanly (writing the terminating chunk first if the head declared chunked encoding). |
+| `{ kind: "send", text \| bytes }` | Write a response head or a streamed chunk, and keep the connection open. |
+| `{ kind: "end" }` | Finish a streamed response cleanly. |
+| `{ kind: "cut" }` | Cut the connection abruptly with a TCP reset, with no terminator, so clients distinguish a cut from a clean end. |
+
+`reply.*` builds the common ones:
+
+| Builder | Sends |
+| --- | --- |
+| `reply.json(status, body)` | A whole JSON response, with `Content-Length` and `Connection: close`. |
+| `reply.sseHead()` | A `200` `text/event-stream` chunked head. |
+| `reply.sseJson(data)` | One `data: <json>` SSE frame. |
+| `reply.ndjsonHead()`, `reply.ndjson(data)` | A newline-delimited JSON stream and one line. |
+| `reply.end()`, `reply.cut()` | A clean end, or a reset. |
+| `reply.shellExit`, `reply.shellError`, `reply.shellStreamHead`, `reply.shellStdout`, `reply.shellStderr`, `reply.shellStreamExit` | A spawn service's answer ([adapters](/tear-docs/mbt/adapters/#subprocesses-spawn)). |
+
+A plain response object is also accepted, which saves a builder for the common case:
+
+```ts
+w.services.pay.reply(call.id, { status: 200, json: { ok: true } });
+w.services.pay.reply(call.id, { status: 429, text: "slow down", headers: { "retry-after": "1" } });
+```
+
+For a whole streamed reply, send the head, the chunks and `end` as separate service actions so the test can choose when each lands; a single `respond` with a chunked head also ends the stream. For a vendor-specific wire format, build the bytes with `response`, `streamHead` and `chunk` from `@anomaly/tear/mbt`.
+
+When a service action runs, tear delivers the bytes, lets the app settle, then runs `check` (and any host replies that arrived). The action is recorded in the token, so `--replay` and shrinking replay the same deliveries.
+
+## Asserting on what the app sent
+
+There is no expected-call list to match; the test asserts. A test sees the calls in `check` and can compare the body it cares about:
+
+```ts
+check(w) {
+  for (const call of w.calls) {
+    expect(call.body, "llm-call").toMatch({
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+  }
+  assert(w.calls.every((c) => c.method === "POST"), "llm-method", "the app did not POST to the LLM");
+}
+```
+
+Useful checks:
+
+- **Shape and content:** `expect(call.body, "prompt").toMatch({ … })` checks only the fields the pattern names; `toEqual` checks the whole value.
+- **Headers:** `call.headers["idempotency-key"]` is a string or an array of strings.
+- **Counts:** `assert(w.calls.length === 1, "one-call")` catches a duplicate request.
+- **No orphans:** `assert(w.calls.length === 0, "all-calls-answered")` catches a request the app made and the test never answered.
+
+A failed assertion gets an ordinary identity, such as `assert:llm-call@/messages/0/content`; see [Failures and identity](/tear-docs/mbt/failures/). There are no automatic request failures: a wrong request, an unexpected request or a missing request is whatever your assertions say it is.
+
+## Timing and streams
+
+- **Calls cross steps.** A request may arrive in the step after the action that caused it. A service action for a call that hasn't arrived yet is an error; offer it only when `calls` contains the call.
+- **Streams stay open.** A call stays in `calls` after `send` parts until it is answered, ended or cut. `started` is true once the app has sent the first bytes of its request.
+- **Drive streams from choices.** Offer a chunk, a cut and an end as separate choices, so the shrinker can keep the one that matters:
+
+```ts
+for (const call of w.calls) {
+  out.push(choice({ llm: { call: call.id, part: reply.sseJson({ delta: "Hel" }) } }, 3));
+  out.push(choice({ llm: { call: call.id, part: reply.end() } }));
+  out.push(choice({ llm: { call: call.id, part: reply.cut() } }));
+}
+```
+
+- **Give the app's HTTP client short timeouts** in a process-host test, since a call the test holds open doesn't time out on its own. In a local host on `clock: "virtual"`, timers run on tear's clock.
+- **A send returns; its reply arrives later.** A local host's `act` may make the request and return before the answer; the reply arrives in `reply`. An action that blocks on the service inside the host can't be answered by a later step; make the app's call asynchronous, or send to a host whose action is asynchronous.
+
+## Walk-through: a streaming chat app
+
+`examples/two-host-race` has a server call a fake `llm` service, and its test answers the call's stream while the client's UI is racing the server's response. The test's choices answer only the calls the server actually opened:
+
+```ts title="examples/two-host-race/chat.system.ts (trimmed)"
+choices(w) {
+  const out: Choice<Act>[] = [];
+  for (const call of w.calls.filter((c) => c.service === "llm")) {
+    out.push(choice({ llm: { call: call.id, part: reply.sseHead() } }));
+    out.push(choice({ llm: { call: call.id, part: reply.sseJson({ delta: "Hel" }) } }, 3));
+    out.push(choice({ llm: { call: call.id, part: reply.end() } }));
+    out.push(choice({ llm: { call: call.id, part: reply.cut() } }));
+  }
+  return out;
+},
+act(w, action) {
+  if ("llm" in action) w.services.llm.reply(action.llm.call, action.llm.part);
+  else if ("client" in action) w.hosts.client.send(action.client);
+},
+check(w) {
+  for (const call of w.calls) {
+    expect(call.body, "llm-call").toMatch({ stream: true, messages: [{ role: "user", content: "hi" }] });
+  }
+},
+```
+
+The test's state records which stream got its head, so it offers the matching next parts. When the stream is cut, the app should drop the partial reply; the test's `check` compares the client's transcript with the server's, and the planted bug (keeping the partial reply) fails as `assert:transcripts-agree`.
+
+`examples/llm-chat` is the Rust version, with a hand-written HTTP client over `TcpStream`, and `examples/shell-runner` uses a spawn service to answer subprocesses. `examples/seat-booking` answers `payments` and `email` calls in a Cloudflare system.
+
+## Next
+
+- [Guide: test an LLM app](/tear-docs/guides/llm-app/): build this from scratch.
+- [Writing tests](/tear-docs/mbt/writing-tests/): `choices`, `act`, `reply` and `check` for one host.
+- [Deterministic systems](/tear-docs/mbt/systems/): open calls and service actions in a multi-node test.
+- [Failures and identity](/tear-docs/mbt/failures/): how assertion identities are formed and shrunk.
+- [Platform and runtime adapters](/tear-docs/mbt/adapters/): spawn services and the host side of `services`.

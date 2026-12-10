@@ -1,0 +1,211 @@
+{
+  "family": "coverage",
+  "version": 1,
+  "z": 6.1094102,
+  "tolerance": 0.9,
+  "cases": [
+    {
+      "id": "never_hit_at_least_once_100",
+      "runs": 100,
+      "hits": 0,
+      "minPercent": 0.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "hit_once_at_least_once_100",
+      "runs": 100,
+      "hits": 1,
+      "minPercent": 0.0,
+      "expectedStatus": "met"
+    },
+    {
+      "id": "never_hit_5pct_100",
+      "runs": 100,
+      "hits": 0,
+      "minPercent": 5.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "never_hit_5pct_709_boundary",
+      "runs": 709,
+      "hits": 0,
+      "minPercent": 5.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "never_hit_5pct_710_boundary",
+      "runs": 710,
+      "hits": 0,
+      "minPercent": 5.0,
+      "expectedStatus": "insufficient"
+    },
+    {
+      "id": "never_hit_1pct_3695_boundary",
+      "runs": 3695,
+      "hits": 0,
+      "minPercent": 1.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "never_hit_1pct_3696_boundary",
+      "runs": 3696,
+      "hits": 0,
+      "minPercent": 1.0,
+      "expectedStatus": "insufficient"
+    },
+    {
+      "id": "half_hit_5pct_100",
+      "runs": 100,
+      "hits": 50,
+      "minPercent": 5.0,
+      "expectedStatus": "met"
+    },
+    {
+      "id": "ten_pct_5pct_100",
+      "runs": 100,
+      "hits": 10,
+      "minPercent": 5.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "ten_pct_5pct_1000",
+      "runs": 1000,
+      "hits": 100,
+      "minPercent": 5.0,
+      "expectedStatus": "met"
+    },
+    {
+      "id": "exact_5pct_5pct_100",
+      "runs": 100,
+      "hits": 5,
+      "minPercent": 5.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "exact_5pct_5pct_10000",
+      "runs": 10000,
+      "hits": 500,
+      "minPercent": 5.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "two_pct_5pct_1000",
+      "runs": 1000,
+      "hits": 20,
+      "minPercent": 5.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "two_pct_5pct_3000",
+      "runs": 3000,
+      "hits": 60,
+      "minPercent": 5.0,
+      "expectedStatus": "insufficient"
+    },
+    {
+      "id": "all_hit_100pct_100",
+      "runs": 100,
+      "hits": 100,
+      "minPercent": 100.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "all_hit_100pct_335_boundary",
+      "runs": 335,
+      "hits": 335,
+      "minPercent": 100.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "all_hit_100pct_336_boundary",
+      "runs": 336,
+      "hits": 336,
+      "minPercent": 100.0,
+      "expectedStatus": "met"
+    },
+    {
+      "id": "ten_pct_5pct_539_boundary",
+      "runs": 539,
+      "hits": 53,
+      "minPercent": 5.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "ten_pct_5pct_540_boundary",
+      "runs": 540,
+      "hits": 54,
+      "minPercent": 5.0,
+      "expectedStatus": "met"
+    },
+    {
+      "id": "all_but_one_100pct_10000",
+      "runs": 10000,
+      "hits": 9999,
+      "minPercent": 100.0,
+      "expectedStatus": "met"
+    },
+    {
+      "id": "ninety_pct_100pct_1000",
+      "runs": 1000,
+      "hits": 900,
+      "minPercent": 100.0,
+      "expectedStatus": "insufficient"
+    },
+    {
+      "id": "half_50pct_100",
+      "runs": 100,
+      "hits": 50,
+      "minPercent": 50.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "half_50pct_10000",
+      "runs": 10000,
+      "hits": 5000,
+      "minPercent": 50.0,
+      "expectedStatus": "met"
+    },
+    {
+      "id": "forty_pct_50pct_10000",
+      "runs": 10000,
+      "hits": 4000,
+      "minPercent": 50.0,
+      "expectedStatus": "insufficient"
+    },
+    {
+      "id": "fortyfive_pct_50pct_10000",
+      "runs": 10000,
+      "hits": 4500,
+      "minPercent": 50.0,
+      "expectedStatus": "insufficient"
+    },
+    {
+      "id": "one_run_hit_25pct",
+      "runs": 1,
+      "hits": 1,
+      "minPercent": 25.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "one_run_miss_25pct",
+      "runs": 1,
+      "hits": 0,
+      "minPercent": 25.0,
+      "expectedStatus": "undecided"
+    },
+    {
+      "id": "tiny_requirement_hit",
+      "runs": 100,
+      "hits": 1,
+      "minPercent": 0.01,
+      "expectedStatus": "met"
+    },
+    {
+      "id": "fractional_requirement",
+      "runs": 2000,
+      "hits": 37,
+      "minPercent": 2.5,
+      "expectedStatus": "undecided"
+    }
+  ]
+}

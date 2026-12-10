@@ -1,0 +1,283 @@
+/* tear book: the home page (splash template). */
+
+[data-has-hero] body,
+html[data-has-hero] body {
+  overflow-x: clip;
+}
+[data-has-hero] .main-frame {
+  --sl-content-width: 72rem;
+}
+[data-has-hero] .content-panel {
+  padding-top: 0;
+}
+[data-has-hero] .sl-container {
+  max-width: 72rem;
+}
+
+[data-has-hero] .hero {
+  position: relative;
+  gap: 2.5rem;
+  padding-top: clamp(2rem, 1rem + 5vw, 5.5rem);
+  padding-bottom: clamp(2rem, 1rem + 3vw, 4rem);
+}
+[data-has-hero] .hero::before {
+  content: "";
+  position: absolute;
+  inset: -4rem -12vw 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 1px 1px, color-mix(in oklab, var(--sl-color-white) 7%, transparent) 1px, transparent 0) 0 0 / 26px 26px;
+  mask-image: radial-gradient(70% 90% at 50% 20%, black, transparent 75%);
+}
+@media (min-width: 50rem) {
+  [data-has-hero] .hero {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    gap: 3.5rem;
+  }
+  [data-has-hero] .hero > .hero-html {
+    width: 100%;
+  }
+}
+[data-has-hero] .hero > .hero-html {
+  order: 2;
+  width: 100%;
+  max-width: 40rem;
+}
+[data-has-hero] .hero .stack {
+  text-align: start;
+}
+[data-has-hero] .hero .copy {
+  align-items: flex-start;
+}
+[data-has-hero] .hero .actions {
+  justify-content: flex-start;
+}
+[data-has-hero] .hero h1 {
+  font-size: clamp(2.3rem, 1.4rem + 3.2vw, 3.6rem);
+  font-weight: 720;
+  letter-spacing: -0.045em;
+  line-height: 1.02;
+  text-wrap: balance;
+}
+[data-has-hero] .hero .copy > * {
+  max-width: 34rem;
+}
+[data-has-hero] .hero .tagline {
+  font-size: clamp(1rem, 0.9rem + 0.4vw, 1.125rem);
+  line-height: 1.6;
+  color: var(--tear-muted);
+  text-wrap: pretty;
+}
+[data-has-hero] .hero .actions {
+  gap: 0.75rem;
+}
+[data-has-hero] .hero .sl-link-button {
+  border-radius: 10px;
+  padding: 0.7rem 1.2rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+[data-has-hero] .hero .sl-link-button.primary {
+  background: var(--tear-cyan);
+  border-color: var(--tear-cyan);
+  color: var(--tear-cyan-ink);
+  box-shadow: 0 0 0 1px var(--tear-cyan), 0 10px 30px -10px color-mix(in oklab, var(--tear-cyan) 60%, transparent);
+}
+[data-has-hero] .hero .sl-link-button.primary:hover {
+  filter: brightness(1.08);
+}
+[data-has-hero] .hero .sl-link-button.minimal {
+  border: 1px solid var(--tear-line-strong);
+  color: var(--sl-color-white);
+  padding-inline: 1.2rem;
+}
+[data-has-hero] .hero .sl-link-button.minimal:hover {
+  border-color: var(--tear-cyan-edge);
+}
+
+/* The found-bug panel */
+.tear-run {
+  margin: 0;
+  width: 100%;
+  border: 1px solid var(--tear-line-strong);
+  border-radius: 14px;
+  background: var(--tear-code-bg);
+  box-shadow: var(--sl-shadow-lg), inset 0 1px 0 color-mix(in oklab, white 5%, transparent);
+  overflow: hidden;
+  text-align: start;
+}
+.tear-run__bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.9rem;
+  border-bottom: 1px solid var(--tear-line);
+  background: var(--tear-surface);
+  font: 600 0.6875rem/1 var(--__sl-font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--tear-dim);
+}
+.tear-run__dots {
+  display: inline-flex;
+  gap: 5px;
+}
+.tear-run__dots i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--tear-line-strong);
+}
+.tear-run__tag {
+  margin-inline-start: auto;
+  padding: 0.28rem 0.5rem;
+  border-radius: 99px;
+  color: var(--tear-red);
+  background: color-mix(in oklab, var(--tear-red) 12%, transparent);
+  border: 1px solid color-mix(in oklab, var(--tear-red) 35%, transparent);
+  letter-spacing: 0.06em;
+  text-transform: none;
+}
+.tear-run__body {
+  margin: 0;
+  padding: 1rem 1.1rem 1.15rem;
+  font: 500 0.78rem/1.75 var(--__sl-font-mono);
+  color: var(--sl-color-gray-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: transparent;
+  border: 0;
+}
+.tear-run__body .p { color: var(--tear-dim); }
+.tear-run__body .k { color: var(--tear-muted); }
+.tear-run__body .bad { color: var(--tear-red); font-weight: 650; }
+.tear-run__body .ok { color: var(--tear-green); font-weight: 650; }
+.tear-run__body .id { color: var(--tear-cyan); font-weight: 600; }
+.tear-run__body .s { color: var(--tear-violet); }
+.tear-run__body .tok {
+  color: var(--sl-color-white);
+  background: var(--tear-cyan-tint);
+  border-radius: 4px;
+  padding: 0.05em 0.25em;
+  box-shadow: inset 0 0 0 1px var(--tear-cyan-edge);
+}
+
+/* Sections below the hero */
+[data-has-hero] .sl-markdown-content {
+  padding-bottom: 3rem;
+}
+[data-has-hero] .sl-markdown-content .sl-heading-wrapper.level-h2,
+[data-has-hero] .sl-markdown-content h2 {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0.4rem;
+}
+[data-has-hero] .sl-markdown-content h2 {
+  font-size: clamp(1.5rem, 1.2rem + 1vw, 2rem);
+  letter-spacing: -0.03em;
+}
+.tear-eyebrow {
+  margin-top: 4.5rem !important;
+  font: 600 0.6875rem/1.4 var(--__sl-font-mono);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--tear-cyan);
+}
+.tear-eyebrow:first-child {
+  margin-top: 1rem !important;
+}
+[data-has-hero] .sl-markdown-content h2 + p,
+[data-has-hero] .sl-markdown-content .sl-heading-wrapper + p {
+  max-width: 44rem;
+  color: var(--tear-muted);
+  font-size: 1.0625rem;
+}
+[data-has-hero] .card-grid {
+  margin-top: 1.75rem;
+}
+[data-has-hero] .card .body p + p {
+  margin-top: 0.6rem;
+}
+
+.tear-anatomy {
+  list-style: none;
+  padding: 0 !important;
+  margin-top: 1.75rem;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 1px;
+  border: 1px solid var(--tear-line-strong);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--tear-line);
+  counter-reset: anatomy;
+}
+.tear-anatomy li {
+  margin: 0 !important;
+  padding: 1.1rem 1.2rem 1.2rem;
+  background: var(--tear-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  counter-increment: anatomy;
+}
+.tear-anatomy li::before {
+  content: "0" counter(anatomy);
+  font: 600 0.6875rem/1 var(--__sl-font-mono);
+  letter-spacing: 0.1em;
+  color: var(--tear-dim);
+}
+.tear-anatomy code {
+  align-self: flex-start;
+  color: var(--tear-cyan) !important;
+  background: var(--tear-cyan-tint) !important;
+  border-color: var(--tear-cyan-edge) !important;
+}
+.tear-anatomy span {
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--sl-color-text);
+}
+
+.tear-principles {
+  margin-top: 4.5rem !important;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 1.5rem 2rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--tear-line);
+}
+.tear-principles > div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin: 0 !important;
+}
+.tear-principles b {
+  color: var(--sl-color-white);
+  font-weight: 620;
+}
+.tear-principles span {
+  color: var(--tear-muted);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+.tear-more {
+  font-size: 0.9rem;
+  color: var(--tear-dim);
+}
+
+@media (max-width: 50rem) {
+  .tear-run__body {
+    font-size: 0.6875rem;
+    line-height: 1.65;
+    padding: 0.85rem 0.9rem 1rem;
+  }
+}
+@media (max-width: 50rem) {
+  [data-has-hero] .hero .tagline {
+    font-size: 1rem;
+  }
+}

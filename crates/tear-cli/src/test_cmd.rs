@@ -1,0 +1,1380 @@
+//! `tear test`: runs tests. Each target (a *.tear.ts file, a system or component, a Rust crate,
+//! or a host command) is listed once, then its tests run in parallel up to `--jobs`.
+
+use super::rust_host::CrateHost;
+use super::system_cmd::{data_dir, SystemFile, SystemMode, SystemOpts};
+use super::test_format as fmt;
+use super::test_targets::{self, Target};
+use super::ts_worker::TsFileWorker;
+use crate::output::{
+    badge_with_masked, shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict,
+};
+use crate::time_budget::{self, Budget};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tear_mbt_core::guided::{ActionWeight, Masks};
+use tear_mbt_core::schedule::ScheduleStrategy;
+use tear_mbt_core::test::TestInfo;
+use tear_pbt_core::shrink::ShrinkConfig;
+use tear_run::test::{BatchConfig, SingleTest};
+use tear_run::HostLink;
+
+/// What a `tear test` invocation does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    Guided,
+    Replay(String),
+    Shrink(String),
+}
+
+/// Which planted bug to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BugChoice {
+    None,
+    /// The test's declared bug.
+    Declared,
+    Named(String),
+}
+
+/// Every flag of `tear test`.
+#[derive(Clone, Debug)]
+struct Opts {
+    mode: Mode,
+    runs: usize,
+    seed: u64,
+    seeds: Option<(u64, u64)>,
+    max_steps: usize,
+    weights: Vec<ActionWeight>,
+    schedule: Option<String>,
+    rounds: usize,
+    masks: Masks,
+    keep_going: bool,
+    quiet_runs: usize,
+    shrink: bool,
+    shrink_config: ShrinkConfig,
+    bug: BugChoice,
+    twice: bool,
+    host_stderr: bool,
+    no_build: bool,
+    record: Option<PathBuf>,
+    jobs: Option<usize>,
+    listen: Option<PathBuf>,
+    conditions: Vec<String>,
+    host: Option<String>,
+    /// `--time`: stop starting new trials once this much time has passed.
+    time: Option<Duration>,
+    /// `--progress`: print progress lines to stderr (also on when stderr is a terminal).
+    progress: bool,
+    /// Test ids named with `--test`: they filter like a positional id, but can't name a target.
+    tests: Vec<String>,
+    /// Every flag `SystemOpts::parse` reads, with its value.
+    flags: Vec<String>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Guided,
+            runs: 50,
+            seed: 1,
+            seeds: None,
+            max_steps: 0,
+            weights: Vec::new(),
+            schedule: None,
+            rounds: 0,
+            masks: Masks::Skip,
+            keep_going: false,
+            quiet_runs: 0,
+            shrink: true,
+            shrink_config: ShrinkConfig::default(),
+            bug: BugChoice::None,
+            twice: false,
+            host_stderr: false,
+            no_build: false,
+            record: None,
+            jobs: None,
+            listen: None,
+            conditions: Vec::new(),
+            host: None,
+            time: None,
+            progress: false,
+            tests: Vec::new(),
+            flags: Vec::new(),
+        }
+    }
+}
+
+/// A test to run, with the target that serves it.
+struct Plan {
+    id: String,
+    /// The target as a replay command names it (a file, a crate or `--host '<cmd>'`).
+    target: String,
+    kind: PlanKind,
+}
+
+enum PlanKind {
+    Ts {
+        worker: Arc<TsFileWorker>,
+        test: TestInfo,
+    },
+    Crate {
+        host: Arc<CrateHost>,
+        bin: PathBuf,
+        test: TestInfo,
+    },
+    Host {
+        command: String,
+        test: TestInfo,
+    },
+    System(Box<SystemFile>),
+}
+
+impl Plan {
+    /// The processes the plan holds while it runs: a host process plus anything it declares
+    /// beside itself (a MySQL host's owned server), or a system's hosts and driver.
+    fn processes(&self) -> usize {
+        match &self.kind {
+            PlanKind::System(sys) => sys.processes(),
+            PlanKind::Ts { test, .. }
+            | PlanKind::Crate { test, .. }
+            | PlanKind::Host { test, .. } => test.process_count(),
+        }
+    }
+}
+
+pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return Ok(Outcome::Help(fmt::TEST_HELP.to_owned()));
+    }
+    let (mut opts, positionals) = Opts::parse(args)?;
+    opts.progress = time_budget::progress_wanted(opts.progress, flags.json);
+    let budget = Budget::new(opts.time, opts.progress);
+    let mut selection = test_targets::split_args(&positionals)?;
+    selection.tests.extend(opts.tests.iter().cloned());
+    let mut targets = selection.targets;
+    if let Some(host) = &opts.host {
+        targets.push(Target::HostCommand(host.clone()));
+    }
+    if targets.is_empty() {
+        targets = test_targets::discover()?;
+    }
+    if targets.is_empty() {
+        return Err(CliError::new(
+            "no tests found; name a *.tear.ts, *.system.ts or *.tear.tsx file, a Rust crate, or --host '<cmd>'",
+        ));
+    }
+    if opts.listen.is_some() && targets.iter().any(Target::is_system) {
+        return Err(CliError::new(
+            "--listen takes one host; a system's hosts are started by tear",
+        ));
+    }
+    if opts.listen.is_some() && opts.host.is_some() {
+        return Err(CliError::new(
+            "--listen waits for a host started elsewhere; --host starts one",
+        ));
+    }
+    let plans = plans_for(&targets, &selection.tests, &opts)?;
+    if plans.is_empty() {
+        return Err(CliError::new(format!(
+            "no tests matched {}",
+            selection.tests.join(", ")
+        )));
+    }
+    if matches!(opts.mode, Mode::Replay(_) | Mode::Shrink(_)) && plans.len() != 1 {
+        return Err(CliError::new(
+            "--replay and --shrink take one test: name its target and id",
+        ));
+    }
+    if opts.listen.is_some() && plans.len() != 1 {
+        return Err(CliError::new("--listen takes one test"));
+    }
+    if opts.record.is_some() && matches!(opts.mode, Mode::Shrink(_)) {
+        return Err(CliError::new(
+            "--record records an exploring or replayed trial, not a --shrink",
+        ));
+    }
+    if opts.record.is_some() && plans.len() != 1 {
+        return Err(CliError::new(format!(
+            "--record records one trial, but {} tests matched: name one with --test (--runs picks its trials, not the test)",
+            plans.len()
+        )));
+    }
+    if opts.twice
+        && !matches!(opts.mode, Mode::Replay(_))
+        && !matches!(plans[0].kind, PlanKind::System(_))
+    {
+        return Err(CliError::new(
+            "--twice compares a replayed trial or a system run; for a single-host test replay the token",
+        ));
+    }
+    let started = Instant::now();
+    if plans.len() == 1 {
+        let plan = &plans[0];
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_plan(plan, &opts, true, &budget)
+        }))
+        .map_err(|p| CliError::new(panic_message(&*p)))?;
+    }
+    let ids: Vec<String> = plans.iter().map(|p| p.id.clone()).collect();
+    let jobs = jobs_for(opts.jobs);
+    let mut items: Vec<(usize, Job<'_, Outcome>)> = Vec::new();
+    let opts_ref = &opts;
+    let budget_ref = &budget;
+    for plan in &plans {
+        let procs = plan.processes();
+        let job: Job<'_, Outcome> = Box::new(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_plan(plan, opts_ref, false, budget_ref)
+            }))
+            .map_or_else(
+                |p| error_outcome(&plan.id, &panic_message(&*p)),
+                |r| r.unwrap_or_else(|e| error_outcome(&plan.id, &e.message)),
+            )
+        });
+        items.push((procs, job));
+    }
+    let outcomes = run_weighted(jobs, items);
+    Ok(combine(&ids, outcomes, started.elapsed().as_millis()))
+}
+
+impl Opts {
+    fn parse(args: &[String]) -> CliResult<(Self, Vec<String>)> {
+        let mut o = Self::default();
+        let mut positionals = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let raw = args[i].clone();
+            if raw == "--" {
+                i += 1;
+                continue;
+            }
+            if !raw.starts_with('-') {
+                positionals.push(raw);
+                i += 1;
+                continue;
+            }
+            let (flag, inline) = match raw.split_once('=') {
+                Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
+                _ => (raw, None),
+            };
+            match flag.as_str() {
+                "--runs" => {
+                    o.runs = number(&value(args, &mut i, &flag, inline)?, &flag)?.max(1) as usize;
+                }
+                "--seed" => o.seed = number(&value(args, &mut i, &flag, inline)?, &flag)?,
+                "--seeds" => {
+                    o.seeds = Some(parse_seeds(&value(args, &mut i, &flag, inline)?)?);
+                }
+                "--max-steps" => {
+                    o.max_steps = number(&value(args, &mut i, &flag, inline)?, &flag)? as usize;
+                }
+                "--weight" => {
+                    let raw = value(args, &mut i, &flag, inline)?;
+                    let (key, n) = raw
+                        .rsplit_once('=')
+                        .filter(|(k, _)| !k.is_empty())
+                        .ok_or_else(|| {
+                            CliError::new(format!(
+                                "--weight expects TAG=N (e.g. Cancel=20), got {raw:?}"
+                            ))
+                        })?;
+                    let n: u32 = number(n, &flag)? as u32;
+                    o.weights.retain(|w| w.key != key);
+                    o.weights.push(ActionWeight::new(key, n));
+                }
+                "--schedule" => {
+                    o.schedule = Some(value(args, &mut i, &flag, inline)?);
+                }
+                "--concurrency" => {
+                    let mut len = 3u64;
+                    if let Some(v) = inline {
+                        len = number(&v, &flag)?;
+                    } else if let Some(Ok(n)) = args.get(i + 1).map(|s| s.parse::<u64>()) {
+                        len = n;
+                        i += 1;
+                    }
+                    // 0 and 1 both mean no rounds to the engine; 1 is the explicit "none".
+                    o.rounds = usize::try_from(len).unwrap_or(usize::MAX).max(1);
+                }
+                "--masks" => {
+                    let raw = value(args, &mut i, &flag, inline)?;
+                    o.masks = Masks::parse(&raw)
+                        .ok_or_else(|| CliError::new("--masks takes skip, stop or run"))?;
+                }
+                "--keep-going" => o.keep_going = true,
+                "--quiet-runs" => {
+                    o.quiet_runs = number(&value(args, &mut i, &flag, inline)?, &flag)? as usize;
+                }
+                "--time" => {
+                    o.time = Some(time_budget::parse_duration(&value(
+                        args, &mut i, &flag, inline,
+                    )?)?);
+                }
+                "--progress" => o.progress = true,
+                "--no-shrink" => o.shrink = false,
+                "--max-trials" => {
+                    o.shrink_config.max_trials =
+                        number(&value(args, &mut i, &flag, inline)?, &flag)? as usize;
+                }
+                "--max-stalls" => {
+                    o.shrink_config.max_stalls =
+                        number(&value(args, &mut i, &flag, inline)?, &flag)? as usize;
+                }
+                "--plant-bug" => o.bug = BugChoice::Declared,
+                "--bug-name" => {
+                    o.bug = BugChoice::Named(value(args, &mut i, &flag, inline)?);
+                }
+                "--fixed" => o.bug = BugChoice::None,
+                "--twice" => o.twice = true,
+                "--host-stderr" => o.host_stderr = true,
+                "--no-build" => o.no_build = true,
+                "--record" => {
+                    o.record = Some(PathBuf::from(value(args, &mut i, &flag, inline)?));
+                }
+                "--jobs" => {
+                    o.jobs =
+                        Some(number(&value(args, &mut i, &flag, inline)?, &flag)?.max(1) as usize);
+                }
+                "--listen" => {
+                    o.listen = Some(PathBuf::from(value(args, &mut i, &flag, inline)?));
+                }
+                "--conditions" => {
+                    let raw = value(args, &mut i, &flag, inline)?;
+                    for c in raw.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                        if !o.conditions.iter().any(|have| have == c) {
+                            o.conditions.push(c.to_owned());
+                        }
+                    }
+                }
+                "--host" => {
+                    o.host = Some(value(args, &mut i, &flag, inline)?);
+                }
+                "--test" => {
+                    let id = value(args, &mut i, &flag, inline)?;
+                    if id.is_empty() {
+                        return Err(CliError::new("--test takes a test id"));
+                    }
+                    o.tests.push(id);
+                }
+                "--replay" => {
+                    let token = value(args, &mut i, &flag, inline)?;
+                    if !matches!(o.mode, Mode::Guided) {
+                        return Err(CliError::new(
+                            "choose one of --replay and --shrink for 'tear test'",
+                        ));
+                    }
+                    o.mode = Mode::Replay(token);
+                }
+                "--shrink" => {
+                    let token = value(args, &mut i, &flag, inline)?;
+                    if !matches!(o.mode, Mode::Guided) {
+                        return Err(CliError::new(
+                            "choose one of --replay and --shrink for 'tear test'",
+                        ));
+                    }
+                    o.mode = Mode::Shrink(token);
+                }
+                other => return Err(reject(other)),
+            }
+            i += 1;
+        }
+        if o.seeds.is_some() && args.iter().any(|a| a == "--seed") {
+            return Err(CliError::new(
+                "choose either --seed N or --seeds A..B for 'tear test', not both",
+            ));
+        }
+        let no_shrink = args.iter().any(|a| a == "--no-shrink");
+        let shrink_budget = args.iter().any(|a| {
+            a == "--max-trials"
+                || a == "--max-stalls"
+                || a.starts_with("--max-trials=")
+                || a.starts_with("--max-stalls=")
+        });
+        if no_shrink && shrink_budget {
+            return Err(CliError::new(
+                "--max-trials and --max-stalls cannot be combined with --no-shrink in 'tear test'",
+            ));
+        }
+        let plant = args
+            .iter()
+            .any(|a| a == "--plant-bug" || a.starts_with("--bug-name"));
+        let fixed = args.iter().any(|a| a == "--fixed");
+        if plant && fixed {
+            return Err(CliError::new(
+                "choose either --plant-bug or --fixed for 'tear test', not both",
+            ));
+        }
+        let timed = args
+            .iter()
+            .any(|a| a == "--time" || a.starts_with("--time="));
+        if timed && matches!(o.mode, Mode::Replay(_) | Mode::Shrink(_)) {
+            return Err(CliError::new(
+                "--time is for exploring runs: a --replay or --shrink token already holds its seed and steps",
+            ));
+        }
+        if timed && o.twice {
+            return Err(CliError::new(
+                "--time cannot be combined with --twice, which runs twice and compares",
+            ));
+        }
+        o.flags = shared_flags(args);
+        Ok((o, positionals))
+    }
+
+    /// Refuses flags a token already holds: a replay or shrink runs one recorded trial.
+    fn validate_token_mode(&self) -> CliResult<()> {
+        let replay = match self.mode {
+            Mode::Guided => return Ok(()),
+            Mode::Replay(_) => true,
+            Mode::Shrink(_) => false,
+        };
+        let forbidden: &[&str] = if replay {
+            &[
+                "--runs",
+                "--seed",
+                "--seeds",
+                "--max-steps",
+                "--weight",
+                "--schedule",
+                "--keep-going",
+                "--quiet-runs",
+                "--no-shrink",
+                "--max-trials",
+                "--max-stalls",
+            ]
+        } else {
+            &[
+                "--runs",
+                "--seed",
+                "--seeds",
+                "--max-steps",
+                "--weight",
+                "--schedule",
+                "--keep-going",
+                "--quiet-runs",
+            ]
+        };
+        for flag in forbidden {
+            if self.flags.iter().any(|f| f == flag) {
+                return Err(CliError::new(format!(
+                    "{flag} is for exploring runs: a --replay or --shrink token already holds its seed and steps"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn bug_for(&self, test: &TestInfo) -> Option<String> {
+        match &self.bug {
+            BugChoice::None => None,
+            BugChoice::Declared => Some(test.bug.clone().unwrap_or_else(|| "planted".to_owned())),
+            BugChoice::Named(name) => Some(name.clone()),
+        }
+    }
+
+    fn schedule_strategy(&self) -> CliResult<Option<ScheduleStrategy>> {
+        match &self.schedule {
+            None => Ok(None),
+            Some(raw) => ScheduleStrategy::parse(raw).map(Some).ok_or_else(|| {
+                CliError::new(format!(
+                    "--schedule {raw:?}: a single-host test takes random, pct or pct:<depth>"
+                ))
+            }),
+        }
+    }
+
+    /// The bug flags, conditions, rounds and masks a printed replay command repeats.
+    fn suffix(&self) -> String {
+        let mut out = String::new();
+        match &self.bug {
+            BugChoice::None => {}
+            BugChoice::Declared => out.push_str(" --plant-bug"),
+            BugChoice::Named(name) => {
+                out.push_str(&format!(" --bug-name {}", shell_word(name)));
+            }
+        }
+        if !self.conditions.is_empty() {
+            out.push_str(&format!(
+                " --conditions {}",
+                shell_word(&self.conditions.join(","))
+            ));
+        }
+        if self.rounds != 0 {
+            out.push_str(&format!(" --concurrency {}", self.rounds));
+        }
+        if self.masks != Masks::Skip {
+            out.push_str(&format!(" --masks {}", self.masks.as_str()));
+        }
+        out
+    }
+
+    fn batch_config<'a>(
+        &'a self,
+        test: &str,
+        bug: Option<String>,
+        budget: &Budget,
+    ) -> CliResult<BatchConfig<'a>> {
+        // One run with an explicit seed is that seed, not one derived from it.
+        let seeds = self
+            .seeds
+            .or_else(|| (self.runs == 1).then_some((self.seed, self.seed)));
+        Ok(BatchConfig {
+            test: Some(test.to_owned()),
+            seed: self.seed,
+            seeds,
+            runs: self.runs,
+            max_steps: self.max_steps,
+            weights: &self.weights,
+            schedule: self.schedule_strategy()?,
+            concurrency: self.rounds,
+            masks: self.masks,
+            keep_going: self.keep_going,
+            quiet_runs: self.quiet_runs,
+            shrink: self.shrink,
+            shrink_config: self.shrink_config,
+            bug,
+            should_stop: budget.should_stop(),
+            progress: budget.progress(),
+        })
+    }
+}
+
+fn takes_value(flag: &str) -> bool {
+    !matches!(
+        flag,
+        "--keep-going"
+            | "--no-shrink"
+            | "--plant-bug"
+            | "--fixed"
+            | "--twice"
+            | "--progress"
+            | "--host-stderr"
+            | "--no-build"
+    )
+}
+
+fn value(args: &[String], i: &mut usize, flag: &str, inline: Option<String>) -> CliResult<String> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    let v = args
+        .get(*i + 1)
+        .cloned()
+        .ok_or_else(|| CliError::new(format!("missing value after {flag}")))?;
+    *i += 1;
+    Ok(v)
+}
+
+fn number(raw: &str, flag: &str) -> CliResult<u64> {
+    raw.parse()
+        .map_err(|_| CliError::new(format!("{flag} takes a whole number, got {raw:?}")))
+}
+
+fn parse_seeds(raw: &str) -> CliResult<(u64, u64)> {
+    let (a, b) = raw
+        .split_once("..")
+        .ok_or_else(|| CliError::new("--seeds expects an inclusive range A..B (e.g. 1..5)"))?;
+    let first: u64 = a
+        .parse()
+        .map_err(|_| CliError::new(format!("--seeds {raw:?}: A must be a whole number")))?;
+    let last: u64 = b
+        .parse()
+        .map_err(|_| CliError::new(format!("--seeds {raw:?}: B must be a whole number")))?;
+    if first > last {
+        return Err(CliError::new("--seeds requires first <= last"));
+    }
+    Ok((first, last))
+}
+
+fn reject(flag: &str) -> CliError {
+    if flag.starts_with('-') {
+        CliError::new(format!(
+            "unknown option {flag:?} for 'tear test'; run 'tear test --help'"
+        ))
+    } else {
+        CliError::new(format!("unexpected argument {flag:?} for 'tear test'"))
+    }
+}
+
+/// The flags `SystemOpts::parse` reads, with their values: everything but the flags only a
+/// single-host test or the dispatcher takes.
+fn shared_flags(args: &[String]) -> Vec<String> {
+    const SKIP: &[&str] = &[
+        "--host",
+        "--listen",
+        "--jobs",
+        "--conditions",
+        "--test",
+        "--replay",
+        "--shrink",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let raw = &args[i];
+        if !raw.starts_with('-') || raw == "--" {
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = match raw.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
+            _ => (raw.clone(), None),
+        };
+        if SKIP.contains(&flag.as_str()) {
+            i += if inline.is_none() { 2 } else { 1 };
+            continue;
+        }
+        if flag == "--concurrency" {
+            out.push(flag);
+            if let Some(v) = inline {
+                out.push(v);
+            } else if let Some(n) = args.get(i + 1).filter(|n| n.parse::<u64>().is_ok()) {
+                out.push(n.clone());
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = inline {
+            out.push(flag);
+            out.push(v);
+            i += 1;
+        } else if takes_value(&flag) {
+            out.push(flag);
+            if let Some(v) = args.get(i + 1) {
+                out.push(v.clone());
+                i += 1;
+            }
+            i += 1;
+        } else {
+            out.push(flag);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The tests `filters` picks, or all of them when it is empty.
+fn select(tests: &[TestInfo], filters: &[String]) -> Vec<TestInfo> {
+    tests
+        .iter()
+        .filter(|t| filters.is_empty() || filters.iter().any(|f| f == &t.id))
+        .cloned()
+        .collect()
+}
+
+fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<Vec<Plan>> {
+    let mut plans = Vec::new();
+    for target in targets {
+        match target {
+            Target::TestFile(file) => {
+                let worker = Arc::new(TsFileWorker::start(file, &opts.conditions)?);
+                for test in select(worker.tests(), filters) {
+                    plans.push(Plan {
+                        id: test.id.clone(),
+                        target: file.to_string_lossy().into_owned(),
+                        kind: PlanKind::Ts {
+                            worker: Arc::clone(&worker),
+                            test,
+                        },
+                    });
+                }
+            }
+            Target::Crate(path) => {
+                let mut host = CrateHost::load(path)?;
+                let bins = host.build(opts.no_build)?;
+                let host = Arc::new(host);
+                for bin in bins {
+                    let mut single = SingleTest::process(host.command(&bin));
+                    let described = test_targets::describe(single.host_mut())
+                        .map_err(|e| CliError::new(format!("{}: {e}", bin.display())))?;
+                    for test in select(&described, filters) {
+                        plans.push(Plan {
+                            id: test.id.clone(),
+                            target: host.display().to_owned(),
+                            kind: PlanKind::Crate {
+                                host: Arc::clone(&host),
+                                bin: bin.clone(),
+                                test,
+                            },
+                        });
+                    }
+                }
+            }
+            Target::HostCommand(command) => {
+                let mut single = SingleTest::process(test_targets::host_command(command)?);
+                let described = test_targets::describe(single.host_mut()).map_err(CliError::new)?;
+                for test in select(&described, filters) {
+                    plans.push(Plan {
+                        id: test.id.clone(),
+                        target: format!("--host {}", shell_word(command)),
+                        kind: PlanKind::Host {
+                            command: command.clone(),
+                            test,
+                        },
+                    });
+                }
+            }
+            Target::System(file) => {
+                let sys = SystemFile::load(file, &opts.conditions)?;
+                if filters.is_empty() || filters.iter().any(|f| f == sys.id()) {
+                    plans.push(Plan {
+                        id: sys.id().to_owned(),
+                        target: file.to_string_lossy().into_owned(),
+                        kind: PlanKind::System(Box::new(sys)),
+                    });
+                }
+            }
+        }
+    }
+    if !filters.is_empty() {
+        for f in filters {
+            if !plans.iter().any(|p| &p.id == f) {
+                return Err(CliError::new(format!("no test {f:?} found")));
+            }
+        }
+    }
+    Ok(plans)
+}
+
+fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<Outcome> {
+    let budget = if one {
+        budget.clone()
+    } else {
+        budget.labelled(plan.id.clone())
+    };
+    if let Some(path) = &opts.listen {
+        let single = listen(path)?;
+        let test = match &plan.kind {
+            PlanKind::Ts { test, .. }
+            | PlanKind::Crate { test, .. }
+            | PlanKind::Host { test, .. } => test,
+            PlanKind::System(_) => {
+                return Err(CliError::new(
+                    "--listen takes one host; a system's hosts are started by tear",
+                ))
+            }
+        };
+        return run_linked(single, plan, test, opts, &budget);
+    }
+    match &plan.kind {
+        PlanKind::Ts { worker, test } => {
+            let mut single = worker.single_test(&test.id);
+            if opts.host_stderr {
+                single
+                    .host_mut()
+                    .link_mut()
+                    .echo_output(Some(format!("[host {}] ", test.id)));
+            }
+            run_linked(single, plan, test, opts, &budget)
+        }
+        PlanKind::Crate { host, bin, test } => {
+            let mut single = SingleTest::process(host.command(bin));
+            if opts.host_stderr {
+                single
+                    .host_mut()
+                    .link_mut()
+                    .echo_output(Some(format!("[host {}] ", test.id)));
+            }
+            run_linked(single, plan, test, opts, &budget)
+        }
+        PlanKind::Host { command, test } => {
+            let mut single = SingleTest::process(test_targets::host_command(command)?);
+            if opts.host_stderr {
+                single
+                    .host_mut()
+                    .link_mut()
+                    .echo_output(Some(format!("[host {}] ", test.id)));
+            }
+            run_linked(single, plan, test, opts, &budget)
+        }
+        PlanKind::System(sys) => run_system(sys, opts, one, &budget),
+    }
+}
+
+#[cfg(unix)]
+fn listen(path: &std::path::Path) -> CliResult<SingleTest<tear_run::SocketLink>> {
+    SingleTest::listen(path).map_err(|e| CliError::new(format!("--listen {}: {e}", path.display())))
+}
+
+#[cfg(not(unix))]
+fn listen(path: &std::path::Path) -> CliResult<SingleTest<tear_run::ProcessLink>> {
+    Err(CliError::new(format!(
+        "--listen {}: a host that dials in needs a Unix socket",
+        path.display()
+    )))
+}
+
+fn run_system(sys: &SystemFile, opts: &Opts, one: bool, budget: &Budget) -> CliResult<Outcome> {
+    let mode = match &opts.mode {
+        Mode::Guided => SystemMode::Explore,
+        Mode::Replay(token) => SystemMode::Replay(token.clone()),
+        Mode::Shrink(token) => SystemMode::Shrink(token.clone()),
+    };
+    let system_opts = SystemOpts::parse(mode, &opts.flags)?
+        .with_progress(opts.progress)
+        .with_budget(budget.clone());
+    let system_opts = if one {
+        system_opts.with_jobs(opts.jobs)
+    } else {
+        system_opts
+    };
+    Ok(sys.run(&system_opts))
+}
+
+fn run_linked<L: HostLink>(
+    mut single: SingleTest<L>,
+    plan: &Plan,
+    test: &TestInfo,
+    opts: &Opts,
+    budget: &Budget,
+) -> CliResult<Outcome> {
+    let data = data_dir().map_err(|e| CliError::new(format!("a data directory: {e}")))?;
+    single = single.with_data_dir(data.path());
+    opts.validate_token_mode()?;
+    let bug = opts.bug_for(test);
+    let cfg = opts.batch_config(&test.id, bug.clone(), budget)?;
+    match &opts.mode {
+        Mode::Guided => {
+            let report = single.run(&cfg);
+            let mut out = fmt::format_batch(&report, &plan.target, &opts.suffix(), &json!(bug));
+            if let Some(dir) = &opts.record {
+                let token = report
+                    .failure
+                    .as_ref()
+                    .map(|f| f.replay_token.clone())
+                    .or_else(|| report.last_replay_token.clone())
+                    .ok_or_else(|| {
+                        CliError::new("--record: the run has no trial to record (it ran none)")
+                    })?;
+                let prepared = prepared_recording(dir)?;
+                single.set_record_dir(Some(&prepared.join(crate::recording::SINGLE_HOST)));
+                let replay = single
+                    .replay(&cfg, &token, false)
+                    .map_err(|e| CliError::new(e.to_string()))?;
+                let service_steps = single.service_steps().to_vec();
+                // The host flushes its frames as it exits: collect them after it's gone.
+                drop(single);
+                let rec = record(
+                    &prepared,
+                    plan,
+                    opts,
+                    &replay.report,
+                    &service_steps,
+                    "test",
+                    &token,
+                    bug.as_deref(),
+                )?;
+                out = with_recording(out, rec);
+            }
+            Ok(out)
+        }
+        Mode::Replay(token) => {
+            let prepared = opts.record.as_deref().map(prepared_recording).transpose()?;
+            if let Some(dir) = &prepared {
+                single.set_record_dir(Some(&dir.join(crate::recording::SINGLE_HOST)));
+            }
+            let replay = single
+                .replay(&cfg, token, opts.twice)
+                .map_err(|e| CliError::new(e.to_string()))?;
+            let mut out = fmt::format_replay(
+                &replay,
+                &plan.target,
+                &test.id,
+                &opts.suffix(),
+                token,
+                &json!(bug),
+                opts.twice,
+            );
+            if let Some(dir) = &prepared {
+                let service_steps = single.service_steps().to_vec();
+                // The host flushes its frames as it exits: collect them after it's gone.
+                drop(single);
+                let kept = replay
+                    .report
+                    .failure
+                    .as_ref()
+                    .map_or_else(|| token.clone(), |f| f.replay_token.clone());
+                let rec = record(
+                    dir,
+                    plan,
+                    opts,
+                    &replay.report,
+                    &service_steps,
+                    "replay",
+                    &kept,
+                    bug.as_deref(),
+                )?;
+                out = with_recording(out, rec);
+            }
+            Ok(out)
+        }
+        Mode::Shrink(token) => {
+            let failure = single
+                .shrink(&cfg, token)
+                .map_err(|e| CliError::new(e.to_string()))?;
+            Ok(fmt::format_shrink(
+                failure.as_ref(),
+                &plan.target,
+                &test.id,
+                &opts.suffix(),
+                token,
+                &json!(bug),
+            ))
+        }
+    }
+}
+
+/// Gets the recording directory ready for a single-host test: cleared for its host's files.
+fn prepared_recording(dir: &Path) -> CliResult<PathBuf> {
+    crate::recording::prepare_dir(dir, &[crate::recording::SINGLE_HOST.to_owned()])
+        .map_err(CliError::new)
+}
+
+/// Stamps the trial's steps with its frames' clock: the first frame is the epoch, and step i
+/// runs from frame i's time to frame i+1's (or the last frame's). A single-host trial reports no
+/// clock of its own, so the host's frames are its clock. Returns how many frames the trial kept.
+fn stamp_steps(manifest: &mut Value, series: &[(Value, Vec<crate::recording::Frame>)]) -> usize {
+    let frames: usize = series.iter().map(|(_, frames)| frames.len()).sum();
+    let Some(first_series) = series.first().map(|(_, frames)| frames) else {
+        return frames;
+    };
+    let Some(first) = first_series.first() else {
+        return frames;
+    };
+    manifest["epochNs"] = json!(first.t_ns.to_string());
+    manifest["clock"] = json!(true);
+    let Some(steps) = manifest["steps"].as_array_mut() else {
+        return frames;
+    };
+    let mut start = first.t_ns;
+    for (i, step) in steps.iter_mut().enumerate() {
+        let frame = first_series
+            .get(i + 1)
+            .or_else(|| first_series.last())
+            .unwrap_or(first);
+        if let Value::Object(obj) = step {
+            obj.insert("tStartNs".to_owned(), json!(start.to_string()));
+            obj.insert("tEndNs".to_owned(), json!(frame.t_ns.to_string()));
+            obj.insert(
+                "clockJumpMs".to_owned(),
+                json!(frame.t_ns.saturating_sub(start) as f64 / 1e6),
+            );
+        }
+        start = frame.t_ns;
+    }
+    frames
+}
+
+/// Writes the recording of `report` into `dir`, already prepared with `host/`; the manifest
+/// is `recording::single_host_manifest`'s, with the host's frames and the step clock added.
+#[allow(clippy::too_many_arguments)]
+fn record(
+    dir: &Path,
+    plan: &Plan,
+    opts: &Opts,
+    report: &tear_mbt_core::guided::GuidedReport,
+    service_steps: &[tear_run::ServiceStepRecord],
+    operation: &str,
+    token: &str,
+    bug: Option<&str>,
+) -> CliResult<Value> {
+    let rerun = format!(" --test {}{}", shell_word(&plan.id), opts.suffix());
+    let run = crate::recording::TestRun {
+        test_id: &plan.id,
+        target: &plan.target,
+        rerun: &rerun,
+        operation,
+        token,
+        boot_state: report.boot_state.as_ref(),
+    };
+    let mut manifest =
+        crate::recording::single_host_manifest(&run, &json!(bug), report, service_steps);
+    manifest["artifacts"] = json!(crate::recording::collect_artifacts(
+        dir,
+        &[crate::recording::SINGLE_HOST.to_owned()],
+    ));
+    let series = crate::recording::series(dir, &manifest, None);
+    let frames = stamp_steps(&mut manifest, &series);
+    crate::recording::write_manifest(dir, &manifest).map_err(CliError::new)?;
+    Ok(json!({
+        "dir": dir,
+        "manifest": dir.join("manifest.json"),
+        "index": dir.join("index.html"),
+        "replayToken": token,
+        "steps": manifest["steps"].as_array().map_or(0, Vec::len),
+        "frames": frames,
+        "artifacts": manifest["artifacts"],
+    }))
+}
+
+fn with_recording(out: Outcome, rec: Value) -> Outcome {
+    match out {
+        Outcome::Result {
+            verdict,
+            mut human,
+            mut json,
+        } => {
+            let dir = rec["dir"].as_str().unwrap_or("").to_owned();
+            human.push_str(&format!("\n  recording: {dir}  (view: tear view {dir})"));
+            json["recording"] = rec;
+            Outcome::Result {
+                verdict,
+                human,
+                json,
+            }
+        }
+        other => other,
+    }
+}
+
+fn jobs_for(requested: Option<usize>) -> usize {
+    requested.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+pub(super) type Job<'a, T> = Box<dyn FnOnce() -> T + Send + 'a>;
+
+type Pending<'a, T> = std::sync::Mutex<Option<(usize, Job<'a, T>)>>;
+
+fn slots(processes: usize, jobs: usize) -> usize {
+    processes.clamp(1, jobs.max(1))
+}
+
+/// Runs `items` (each with the processes it takes) on up to `jobs` at a time, in order.
+fn run_weighted<'a, T: Send>(jobs: usize, items: Vec<(usize, Job<'a, T>)>) -> Vec<T> {
+    let jobs = jobs.max(1);
+    let n = items.len();
+    let queue: Vec<Pending<'a, T>> = items
+        .into_iter()
+        .map(|i| std::sync::Mutex::new(Some(i)))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let free = (std::sync::Mutex::new(jobs), std::sync::Condvar::new());
+    let results: std::sync::Mutex<Vec<Option<T>>> =
+        std::sync::Mutex::new((0..n).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(n) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let (procs, job) = queue[i]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("each job runs once");
+                let want = slots(procs, jobs);
+                {
+                    let mut f = free.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while *f < want {
+                        f = free.1.wait(f).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *f -= want;
+                }
+                let out = job();
+                *free.0.lock().unwrap_or_else(|e| e.into_inner()) += want;
+                free.1.notify_all();
+                results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(out);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|r| r.expect("every job ran"))
+        .collect()
+}
+
+fn error_outcome(id: &str, message: &str) -> Outcome {
+    Outcome::Result {
+        verdict: Verdict::Error,
+        human: format!("ERROR test {id}: {message}"),
+        json: json!({ "testId": id, "status": "error", "error": message }),
+    }
+}
+
+fn rank(v: Verdict) -> u8 {
+    match v {
+        Verdict::Pass => 0,
+        Verdict::Unknown => 1,
+        Verdict::Fail => 2,
+        Verdict::Error => 4,
+    }
+}
+
+fn combine(ids: &[String], outcomes: Vec<Outcome>, ms: u128) -> Outcome {
+    let mut verdict = Verdict::Pass;
+    let mut human = Vec::new();
+    let mut reports = Vec::new();
+    let (mut passed, mut failed) = (0, 0);
+    let mut budget_reached = false;
+    for (id, outcome) in ids.iter().zip(outcomes) {
+        if let Outcome::Result {
+            verdict: v,
+            human: h,
+            json: j,
+        } = outcome
+        {
+            if v == Verdict::Pass {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+            if rank(v) > rank(verdict) {
+                verdict = v;
+            }
+            budget_reached |= j["timeBudgetReached"] == json!(true);
+            human.push(h);
+            reports.push(json!({ "test": id, "status": v.as_str(), "report": j }));
+        }
+    }
+    let masked = reports.iter().any(|r| r["report"]["masked"] == json!(true));
+    let budget = if budget_reached {
+        " (time budget reached)"
+    } else {
+        ""
+    };
+    human.push(format!(
+        "{} test: {} tests, {passed} passed, {failed} not ({ms}ms){budget}",
+        badge_with_masked(verdict, masked),
+        ids.len()
+    ));
+    Outcome::Result {
+        verdict,
+        human: human.join("\n\n"),
+        json: json!({
+            "status": verdict.as_str(),
+            "masked": masked,
+            "tests": reports,
+            "elapsedMs": ms,
+            "timeBudgetReached": budget_reached,
+        }),
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "the engine panicked".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn positionals_are_what_is_left_after_flags_and_their_values() {
+        let (o, positionals) = Opts::parse(&s(&[
+            "shop.tear.ts",
+            "adds",
+            "--runs",
+            "7",
+            "--concurrency",
+            "4",
+            "--masks=run",
+            "--plant-bug",
+            "--host",
+            "bun run h.ts",
+        ]))
+        .unwrap();
+        assert_eq!(positionals, ["shop.tear.ts", "adds"]);
+        assert_eq!(o.runs, 7);
+        assert_eq!(o.rounds, 4);
+        assert_eq!(o.masks, Masks::Run);
+        assert_eq!(o.bug, BugChoice::Declared);
+        assert_eq!(o.host.as_deref(), Some("bun run h.ts"));
+        assert_eq!(
+            o.flags,
+            [
+                "--runs",
+                "7",
+                "--concurrency",
+                "4",
+                "--masks",
+                "run",
+                "--plant-bug"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_ids_can_be_named_with_the_test_flag() {
+        let (o, positionals) =
+            Opts::parse(&s(&["shop.tear.ts", "--test", "adds", "--test=12"])).unwrap();
+        assert_eq!(positionals, ["shop.tear.ts"]);
+        assert_eq!(o.tests, ["adds", "12"]);
+        assert!(o.flags.is_empty(), "{:?}", o.flags);
+        assert!(Opts::parse(&s(&["--test="])).is_err());
+    }
+
+    #[test]
+    fn rounds_without_a_value_default_to_three() {
+        let (o, _) = Opts::parse(&s(&["--concurrency"])).unwrap();
+        assert_eq!(o.rounds, 3);
+        let (o, _) = Opts::parse(&s(&["--concurrency", "0"])).unwrap();
+        assert_eq!(o.rounds, 1, "0 and 1 both mean no rounds");
+        assert_eq!(o.flags, ["--concurrency", "0"]);
+    }
+
+    #[test]
+    fn seeds_are_an_inclusive_range_or_a_single_seed() {
+        let (o, _) = Opts::parse(&s(&["--seeds", "2..4"])).unwrap();
+        assert_eq!(o.seeds, Some((2, 4)));
+        assert!(Opts::parse(&s(&["--seeds", "4..2"])).is_err());
+        assert!(Opts::parse(&s(&["--seed", "2", "--seeds", "2..4"])).is_err());
+    }
+
+    #[test]
+    fn unknown_and_removed_flags_are_refused() {
+        for bad in [
+            "--manifest",
+            "--bin",
+            "--novelty",
+            "--subsets",
+            "--start",
+            "--campaign",
+            "--base",
+        ] {
+            let e = Opts::parse(&s(&[bad])).unwrap_err();
+            assert!(e.message.contains("unknown option"), "{bad}: {}", e.message);
+        }
+        match error_outcome("t", "x") {
+            Outcome::Result { json, .. } => assert_eq!(json["status"], "error"),
+            _ => panic!("an error is a result"),
+        }
+    }
+
+    #[test]
+    fn a_time_budget_takes_a_duration_and_refuses_tokens() {
+        let (o, _) = Opts::parse(&s(&["--time", "5m"])).unwrap();
+        assert_eq!(o.time, Some(Duration::from_secs(300)));
+        assert!(Opts::parse(&s(&["--time", "3x"])).is_err());
+        assert!(Opts::parse(&s(&["--replay", "tpbt1_x", "--time", "1s"])).is_err());
+        assert!(Opts::parse(&s(&["--shrink", "tpbt1_x", "--time", "1s"])).is_err());
+        assert!(Opts::parse(&s(&["--twice", "--time", "1s"])).is_err());
+        let (o, _) = Opts::parse(&s(&["--progress"])).unwrap();
+        assert!(o.progress);
+    }
+
+    #[test]
+    fn a_job_takes_at_most_the_slots_there_are() {
+        assert_eq!(slots(3, 8), 3);
+        assert_eq!(slots(9, 8), 8);
+        assert_eq!(slots(0, 4), 1);
+    }
+
+    #[test]
+    fn a_plan_that_declares_an_owned_server_counts_its_processes() {
+        let plan = Plan {
+            id: "bank".to_owned(),
+            target: "--host bun run bank.ts".to_owned(),
+            kind: PlanKind::Host {
+                command: "bun run bank.ts".to_owned(),
+                test: TestInfo {
+                    id: "bank".to_owned(),
+                    hosts: vec!["app".to_owned()],
+                    processes: Some(2),
+                    ..TestInfo::default()
+                },
+            },
+        };
+        assert_eq!(plan.processes(), 2);
+        let plain = Plan {
+            id: "plain".to_owned(),
+            target: "--host bun run plain.ts".to_owned(),
+            kind: PlanKind::Host {
+                command: "bun run plain.ts".to_owned(),
+                test: TestInfo {
+                    id: "plain".to_owned(),
+                    hosts: vec!["app".to_owned()],
+                    ..TestInfo::default()
+                },
+            },
+        };
+        assert_eq!(plain.processes(), 1, "an undeclared host is one process");
+    }
+
+    #[test]
+    fn two_process_plans_run_at_most_half_the_jobs_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Eight MySQL hosts, each with its owned server, on a four-CPU box: at most two plans
+        // (four processes) may run together, never all four plans.
+        let jobs = 4;
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let plans: Vec<Plan> = (0..8)
+            .map(|i| Plan {
+                id: format!("bank{i}"),
+                target: format!("--host bun run bank{i}.ts"),
+                kind: PlanKind::Host {
+                    command: format!("bun run bank{i}.ts"),
+                    test: TestInfo {
+                        id: format!("bank{i}"),
+                        hosts: vec!["app".to_owned()],
+                        processes: Some(2),
+                        ..TestInfo::default()
+                    },
+                },
+            })
+            .collect();
+        let items: Vec<(usize, Job<'_, ()>)> = plans
+            .iter()
+            .map(|plan| {
+                let weight = plan.processes();
+                let job: Job<'_, ()> = Box::new(|| {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                });
+                (weight, job)
+            })
+            .collect();
+        run_weighted(jobs, items);
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "two two-process plans fill the four slots"
+        );
+    }
+
+    #[test]
+    fn combining_passes_that_masked_a_known_bug_says_so() {
+        let outcomes = vec![
+            Outcome::Result {
+                verdict: Verdict::Pass,
+                human: "PASS a".to_owned(),
+                json: json!({ "status": "pass", "masked": true, "maskedBugs": { "late": 1 } }),
+            },
+            Outcome::Result {
+                verdict: Verdict::Pass,
+                human: "PASS b".to_owned(),
+                json: json!({ "status": "pass", "masked": false }),
+            },
+        ];
+        match combine(&s(&["a", "b"]), outcomes, 3) {
+            Outcome::Result {
+                verdict,
+                human,
+                json,
+            } => {
+                assert_eq!(verdict, Verdict::Pass);
+                assert!(human.contains("PASS (masked) test: 2 tests"), "{human}");
+                assert_eq!(json["masked"], json!(true));
+                assert_eq!(json["tests"].as_array().unwrap().len(), 2);
+            }
+            _ => panic!("combine returns a result"),
+        }
+    }
+}

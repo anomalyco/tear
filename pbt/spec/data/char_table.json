@@ -1,0 +1,490 @@
+{
+  "version": 1,
+  "smallest_char": "a",
+  "smallest_codepoint": 97,
+  "edge_codepoints": [
+    0,
+    10,
+    32,
+    34,
+    37,
+    39,
+    92,
+    127,
+    233,
+    769,
+    8203,
+    8238,
+    55295,
+    57344,
+    65279,
+    65533,
+    65535,
+    65536,
+    128578,
+    1114111
+  ],
+  "charsets": {
+    "alphanumeric": {
+      "total": 62,
+      "segments": [
+        {
+          "label": "ascii_lower",
+          "start": 97,
+          "end": 122,
+          "rank_offset": 0,
+          "count": 26
+        },
+        {
+          "label": "ascii_upper",
+          "start": 65,
+          "end": 90,
+          "rank_offset": 26,
+          "count": 26
+        },
+        {
+          "label": "ascii_digit",
+          "start": 48,
+          "end": 57,
+          "rank_offset": 52,
+          "count": 10
+        }
+      ]
+    },
+    "ascii_printable": {
+      "total": 95,
+      "segments": [
+        {
+          "label": "ascii_lower",
+          "start": 97,
+          "end": 122,
+          "rank_offset": 0,
+          "count": 26
+        },
+        {
+          "label": "ascii_upper",
+          "start": 65,
+          "end": 90,
+          "rank_offset": 26,
+          "count": 26
+        },
+        {
+          "label": "ascii_digit",
+          "start": 48,
+          "end": 57,
+          "rank_offset": 52,
+          "count": 10
+        },
+        {
+          "label": "space",
+          "start": 32,
+          "end": 32,
+          "rank_offset": 62,
+          "count": 1
+        },
+        {
+          "label": "ascii_punct_1",
+          "start": 33,
+          "end": 47,
+          "rank_offset": 63,
+          "count": 15
+        },
+        {
+          "label": "ascii_punct_2",
+          "start": 58,
+          "end": 64,
+          "rank_offset": 78,
+          "count": 7
+        },
+        {
+          "label": "ascii_punct_3",
+          "start": 91,
+          "end": 96,
+          "rank_offset": 85,
+          "count": 6
+        },
+        {
+          "label": "ascii_punct_4",
+          "start": 123,
+          "end": 126,
+          "rank_offset": 91,
+          "count": 4
+        }
+      ]
+    },
+    "ascii": {
+      "total": 128,
+      "segments": [
+        {
+          "label": "ascii_lower",
+          "start": 97,
+          "end": 122,
+          "rank_offset": 0,
+          "count": 26
+        },
+        {
+          "label": "ascii_upper",
+          "start": 65,
+          "end": 90,
+          "rank_offset": 26,
+          "count": 26
+        },
+        {
+          "label": "ascii_digit",
+          "start": 48,
+          "end": 57,
+          "rank_offset": 52,
+          "count": 10
+        },
+        {
+          "label": "space",
+          "start": 32,
+          "end": 32,
+          "rank_offset": 62,
+          "count": 1
+        },
+        {
+          "label": "ascii_punct_1",
+          "start": 33,
+          "end": 47,
+          "rank_offset": 63,
+          "count": 15
+        },
+        {
+          "label": "ascii_punct_2",
+          "start": 58,
+          "end": 64,
+          "rank_offset": 78,
+          "count": 7
+        },
+        {
+          "label": "ascii_punct_3",
+          "start": 91,
+          "end": 96,
+          "rank_offset": 85,
+          "count": 6
+        },
+        {
+          "label": "ascii_punct_4",
+          "start": 123,
+          "end": 126,
+          "rank_offset": 91,
+          "count": 4
+        },
+        {
+          "label": "lf",
+          "start": 10,
+          "end": 10,
+          "rank_offset": 95,
+          "count": 1
+        },
+        {
+          "label": "cr",
+          "start": 13,
+          "end": 13,
+          "rank_offset": 96,
+          "count": 1
+        },
+        {
+          "label": "tab",
+          "start": 9,
+          "end": 9,
+          "rank_offset": 97,
+          "count": 1
+        },
+        {
+          "label": "nul",
+          "start": 0,
+          "end": 0,
+          "rank_offset": 98,
+          "count": 1
+        },
+        {
+          "label": "ascii_ctrl_1",
+          "start": 1,
+          "end": 8,
+          "rank_offset": 99,
+          "count": 8
+        },
+        {
+          "label": "ascii_ctrl_2",
+          "start": 11,
+          "end": 12,
+          "rank_offset": 107,
+          "count": 2
+        },
+        {
+          "label": "ascii_ctrl_3",
+          "start": 14,
+          "end": 31,
+          "rank_offset": 109,
+          "count": 18
+        },
+        {
+          "label": "del",
+          "start": 127,
+          "end": 127,
+          "rank_offset": 127,
+          "count": 1
+        }
+      ]
+    },
+    "unicode": {
+      "total": 1112064,
+      "segments": [
+        {
+          "label": "ascii_lower",
+          "start": 97,
+          "end": 122,
+          "rank_offset": 0,
+          "count": 26
+        },
+        {
+          "label": "ascii_upper",
+          "start": 65,
+          "end": 90,
+          "rank_offset": 26,
+          "count": 26
+        },
+        {
+          "label": "ascii_digit",
+          "start": 48,
+          "end": 57,
+          "rank_offset": 52,
+          "count": 10
+        },
+        {
+          "label": "space",
+          "start": 32,
+          "end": 32,
+          "rank_offset": 62,
+          "count": 1
+        },
+        {
+          "label": "ascii_punct_1",
+          "start": 33,
+          "end": 47,
+          "rank_offset": 63,
+          "count": 15
+        },
+        {
+          "label": "ascii_punct_2",
+          "start": 58,
+          "end": 64,
+          "rank_offset": 78,
+          "count": 7
+        },
+        {
+          "label": "ascii_punct_3",
+          "start": 91,
+          "end": 96,
+          "rank_offset": 85,
+          "count": 6
+        },
+        {
+          "label": "ascii_punct_4",
+          "start": 123,
+          "end": 126,
+          "rank_offset": 91,
+          "count": 4
+        },
+        {
+          "label": "lf",
+          "start": 10,
+          "end": 10,
+          "rank_offset": 95,
+          "count": 1
+        },
+        {
+          "label": "cr",
+          "start": 13,
+          "end": 13,
+          "rank_offset": 96,
+          "count": 1
+        },
+        {
+          "label": "tab",
+          "start": 9,
+          "end": 9,
+          "rank_offset": 97,
+          "count": 1
+        },
+        {
+          "label": "nul",
+          "start": 0,
+          "end": 0,
+          "rank_offset": 98,
+          "count": 1
+        },
+        {
+          "label": "ascii_ctrl_1",
+          "start": 1,
+          "end": 8,
+          "rank_offset": 99,
+          "count": 8
+        },
+        {
+          "label": "ascii_ctrl_2",
+          "start": 11,
+          "end": 12,
+          "rank_offset": 107,
+          "count": 2
+        },
+        {
+          "label": "ascii_ctrl_3",
+          "start": 14,
+          "end": 31,
+          "rank_offset": 109,
+          "count": 18
+        },
+        {
+          "label": "del",
+          "start": 127,
+          "end": 127,
+          "rank_offset": 127,
+          "count": 1
+        },
+        {
+          "label": "latin1_supplement",
+          "start": 160,
+          "end": 255,
+          "rank_offset": 128,
+          "count": 96
+        },
+        {
+          "label": "c1_controls",
+          "start": 128,
+          "end": 159,
+          "rank_offset": 224,
+          "count": 32
+        },
+        {
+          "label": "combining_diacriticals",
+          "start": 768,
+          "end": 879,
+          "rank_offset": 256,
+          "count": 112
+        },
+        {
+          "label": "zero_width_and_bidi_marks",
+          "start": 8203,
+          "end": 8207,
+          "rank_offset": 368,
+          "count": 5
+        },
+        {
+          "label": "bidi_embeddings_overrides",
+          "start": 8234,
+          "end": 8238,
+          "rank_offset": 373,
+          "count": 5
+        },
+        {
+          "label": "bom",
+          "start": 65279,
+          "end": 65279,
+          "rank_offset": 378,
+          "count": 1
+        },
+        {
+          "label": "bmp_pre_surrogate_edge",
+          "start": 55291,
+          "end": 55295,
+          "rank_offset": 379,
+          "count": 5
+        },
+        {
+          "label": "private_use_start_edge",
+          "start": 57344,
+          "end": 57348,
+          "rank_offset": 384,
+          "count": 5
+        },
+        {
+          "label": "specials_and_nonchars",
+          "start": 65533,
+          "end": 65535,
+          "rank_offset": 389,
+          "count": 3
+        },
+        {
+          "label": "astral_start_edge",
+          "start": 65536,
+          "end": 65540,
+          "rank_offset": 392,
+          "count": 5
+        },
+        {
+          "label": "emoticons",
+          "start": 128512,
+          "end": 128591,
+          "rank_offset": 397,
+          "count": 80
+        },
+        {
+          "label": "max_scalar_edge",
+          "start": 1114107,
+          "end": 1114111,
+          "rank_offset": 477,
+          "count": 5
+        },
+        {
+          "label": "unicode_rest_0",
+          "start": 256,
+          "end": 767,
+          "rank_offset": 482,
+          "count": 512
+        },
+        {
+          "label": "unicode_rest_1",
+          "start": 880,
+          "end": 8202,
+          "rank_offset": 994,
+          "count": 7323
+        },
+        {
+          "label": "unicode_rest_2",
+          "start": 8208,
+          "end": 8233,
+          "rank_offset": 8317,
+          "count": 26
+        },
+        {
+          "label": "unicode_rest_3",
+          "start": 8239,
+          "end": 55290,
+          "rank_offset": 8343,
+          "count": 47052
+        },
+        {
+          "label": "unicode_rest_4",
+          "start": 57349,
+          "end": 65278,
+          "rank_offset": 55395,
+          "count": 7930
+        },
+        {
+          "label": "unicode_rest_5",
+          "start": 65280,
+          "end": 65532,
+          "rank_offset": 63325,
+          "count": 253
+        },
+        {
+          "label": "unicode_rest_6",
+          "start": 65541,
+          "end": 128511,
+          "rank_offset": 63578,
+          "count": 62971
+        },
+        {
+          "label": "unicode_rest_7",
+          "start": 128592,
+          "end": 1114106,
+          "rank_offset": 126549,
+          "count": 985515
+        }
+      ]
+    }
+  }
+}

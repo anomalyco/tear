@@ -1,0 +1,14 @@
+/target/
+*.tgz
+.env
+.env.*
+!.env.example
+*.key
+node_modules/
+.build/
+.tear-failures/
+examples/*/dist/
+npm/tear/dist/
+npm/tear/skills/
+hosts/browser/dist/
+hosts/cloudflare/dist/

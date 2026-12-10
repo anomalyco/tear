@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tear.dev/pbt/spec/schemas/targeting-fixture.schema.json",
+  "title": "tear-pbt Guided Targeting Conformance Fixture File",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "family",
+    "version",
+    "cases"
+  ],
+  "properties": {
+    "family": {
+      "const": "targeting"
+    },
+    "version": {
+      "const": 1
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "description",
+          "seed",
+          "maxRuns",
+          "targetSteps",
+          "generator",
+          "targets",
+          "expectedStatus"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "seed": {
+            "$ref": "tape.schema.json#/$defs/u64String"
+          },
+          "maxRuns": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "targetSteps": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxShrinkTrials": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "generator": {
+            "type": "object"
+          },
+          "targets": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "label",
+                "fn"
+              ],
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "fn": {
+                  "type": "object",
+                  "required": [
+                    "op"
+                  ],
+                  "properties": {
+                    "op": {
+                      "type": "string",
+                      "enum": [
+                        "intVal",
+                        "negAbsDiff",
+                        "tupleElem",
+                        "pairWeightedSum",
+                        "stringScalarLen",
+                        "constantScore"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "failurePredicate": {
+            "type": "object"
+          },
+          "expectedStatus": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "failed",
+              "usageError"
+            ]
+          },
+          "expectedFailedPhase": {
+            "type": "string",
+            "enum": [
+              "phase3",
+              "phase4"
+            ]
+          },
+          "expectedFailedStep": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedPhase4Steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "step",
+                "label",
+                "status"
+              ],
+              "properties": {
+                "step": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "label": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "rejected",
+                    "skipped"
+                  ]
+                },
+                "value": {},
+                "scores": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "expectedBestByLabel": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "score",
+                "value",
+                "tape"
+              ],
+              "properties": {
+                "score": {
+                  "type": "number"
+                },
+                "value": {},
+                "tape": {
+                  "$ref": "tape.schema.json#/$defs/plainTape"
+                }
+              }
+            }
+          },
+          "expectedMinimalValue": {},
+          "expectedMinimalTape": {
+            "$ref": "tape.schema.json#/$defs/plainTape"
+          },
+          "expectedMinimalToken": {
+            "type": "string",
+            "pattern": "^tpbt1_[A-Za-z0-9_-]+$"
+          }
+        }
+      }
+    }
+  }
+}

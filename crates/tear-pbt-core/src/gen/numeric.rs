@@ -1,0 +1,804 @@
+//! Primitive boolean, integer, and IEEE-754 float32/float64 generators (§4.2–§4.4).
+
+use std::cmp::Ordering;
+use std::ops::Neg;
+
+use crate::source::ChoiceSource;
+use crate::tape::{DrawAbort, SpanKind};
+
+const CANONICAL_NAN64_BITS: u64 = 0x7FF8_0000_0000_0000;
+const CANONICAL_NAN32_BITS: u64 = 0x7FC0_0000;
+
+/// Canonical IEEE-754 quiet NaN bit pattern (§4.4).
+pub const CANONICAL_NAN_BITS: u64 = CANONICAL_NAN64_BITS;
+
+const INT_EDGE_CONSTANTS: [i128; 11] = [
+    1,
+    -1,
+    127,
+    -128,
+    255,
+    32767,
+    -32768,
+    65535,
+    2_147_483_647,
+    -2_147_483_648,
+    4_294_967_295,
+];
+
+/// Additional edge cases for signed ranges wider than 64 bits.
+const WIDE_I128_EDGES: [i128; 7] = [
+    i64::MAX as i128,
+    i64::MIN as i128,
+    u64::MAX as i128,
+    1 << 96,
+    -(1 << 96),
+    i128::MAX,
+    i128::MIN,
+];
+
+/// Edge cases for unsigned ranges, including the 64- and 128-bit bounds.
+const WIDE_U128_EDGES: [u128; 8] = [
+    1,
+    127,
+    255,
+    32_767,
+    65_535,
+    u64::MAX as u128,
+    1 << 127,
+    u128::MAX,
+];
+
+/// Draws a boolean with probability p of true (§4.2).
+pub fn draw_bool(src: &mut ChoiceSource, p: f64) -> Result<bool, DrawAbort> {
+    if p <= 0.0 {
+        src.draw_atom(1, 0)?;
+        return Ok(false);
+    }
+    if p >= 1.0 {
+        src.draw_atom(1, 0)?;
+        return Ok(true);
+    }
+    if p == 0.5 || !src.is_exploring() {
+        return Ok(src.draw_atom(2, 0)? == 1);
+    }
+    let rng = src.rng_mut().expect("exploring source has rng");
+    let b = u64::from(rng.chance(p));
+    src.record_explored_atom(b, 2, 0)?;
+    Ok(b == 1)
+}
+
+/// Draws a mathematical integer in [min_val, max_val] with max_val - min_val <= u64::MAX (§4.3).
+pub fn draw_int_i128(
+    src: &mut ChoiceSource,
+    min_val: i128,
+    max_val: i128,
+    origin: Option<i128>,
+    custom_edges: Option<&[i128]>,
+) -> Result<i128, DrawAbort> {
+    assert!(min_val <= max_val, "integer min_val must be <= max_val");
+    let span = (max_val - min_val) as u128;
+    assert!(
+        span <= u128::from(u64::MAX),
+        "integer span exceeds 2^64 - 1"
+    );
+    let orig = checked_origin_i128(min_val, max_val, origin);
+    let z = (orig - min_val) as u64;
+    let cands = i128_edge_candidates(
+        min_val,
+        max_val,
+        orig,
+        custom_edges.unwrap_or(&INT_EDGE_CONSTANTS),
+        &[],
+    );
+    let edges: Vec<u64> = cands.iter().map(|c| (c - min_val) as u64).collect();
+    let offset = draw_narrow_offset(src, narrow_width(span), z, &edges)?;
+    Ok(min_val + i128::from(offset))
+}
+
+/// Draws an `i128` over any range: one atom when the span fits 64 bits, otherwise a
+/// `SpanKind::Custom` span over a high and low atom (§4.3).
+pub fn draw_int_i128_range(
+    src: &mut ChoiceSource,
+    min_val: i128,
+    max_val: i128,
+    origin: Option<i128>,
+) -> Result<i128, DrawAbort> {
+    assert!(min_val <= max_val, "integer min_val must be <= max_val");
+    let span = (max_val as u128).wrapping_sub(min_val as u128);
+    if span <= u128::from(u64::MAX) {
+        return draw_int_i128(src, min_val, max_val, origin, None);
+    }
+    let orig = checked_origin_i128(min_val, max_val, origin);
+    let cands = i128_edge_candidates(
+        min_val,
+        max_val,
+        orig,
+        &INT_EDGE_CONSTANTS,
+        &WIDE_I128_EDGES,
+    );
+    let edges: Vec<u128> = cands
+        .iter()
+        .map(|c| (*c as u128).wrapping_sub(min_val as u128))
+        .collect();
+    let z = (orig as u128).wrapping_sub(min_val as u128);
+    let offset = draw_wide_offset(src, span, z, &edges)?;
+    Ok(min_val.wrapping_add(offset as i128))
+}
+
+/// Draws a `u128` over any range: one atom when the span fits 64 bits, otherwise a
+/// `SpanKind::Custom` span over a high and low atom (§4.3).
+pub fn draw_int_u128_range(
+    src: &mut ChoiceSource,
+    min_val: u128,
+    max_val: u128,
+    origin: Option<u128>,
+) -> Result<u128, DrawAbort> {
+    assert!(min_val <= max_val, "integer min_val must be <= max_val");
+    let span = max_val - min_val;
+    let orig = origin.unwrap_or_else(|| 0u128.clamp(min_val, max_val));
+    assert!(
+        min_val <= orig && orig <= max_val,
+        "integer origin outside [min_val, max_val]"
+    );
+    let origin_offset = orig - min_val;
+    let cands = u128_edge_candidates(min_val, max_val, orig, &WIDE_U128_EDGES);
+    if span <= u128::from(u64::MAX) {
+        let edges: Vec<u64> = cands.iter().map(|c| (c - min_val) as u64).collect();
+        let offset = draw_narrow_offset(src, narrow_width(span), origin_offset as u64, &edges)?;
+        return Ok(min_val + u128::from(offset));
+    }
+    let edges: Vec<u128> = cands.iter().map(|c| c - min_val).collect();
+    let offset = draw_wide_offset(src, span, origin_offset, &edges)?;
+    Ok(min_val + offset)
+}
+
+/// Checks an integer range when its generator is built, so an inverted one fails at the call
+/// site rather than on the first draw. Returns the bounds unchanged.
+pub(crate) fn checked_int_bounds<T: PartialOrd>(min: T, max: T) -> (T, T) {
+    assert!(min <= max, "integer min_val must be <= max_val");
+    (min, max)
+}
+
+/// Checks at construction that an origin sits in the range it was given, before any draw.
+pub(crate) fn checked_int_origin<T: PartialOrd + Copy>(min: T, max: T, orig: T) -> T {
+    assert!(
+        min <= orig && orig <= max,
+        "integer origin outside [min_val, max_val]"
+    );
+    orig
+}
+
+fn checked_origin_i128(min_val: i128, max_val: i128, origin: Option<i128>) -> i128 {
+    let orig = origin.unwrap_or_else(|| 0i128.clamp(min_val, max_val));
+    assert!(
+        min_val <= orig && orig <= max_val,
+        "integer origin outside [min_val, max_val]"
+    );
+    orig
+}
+
+/// `draw_atom`'s width for a span of `span` (0 denotes 2^64).
+fn narrow_width(span: u128) -> u64 {
+    if span == u128::from(u64::MAX) {
+        0
+    } else {
+        (span + 1) as u64
+    }
+}
+
+fn i128_edge_candidates(
+    min_val: i128,
+    max_val: i128,
+    orig: i128,
+    extra: &[i128],
+    wide: &[i128],
+) -> Vec<i128> {
+    let mut out = Vec::with_capacity(5 + extra.len() + wide.len());
+    for c in [
+        Some(orig),
+        Some(min_val),
+        Some(max_val),
+        orig.checked_add(1),
+        orig.checked_sub(1),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(extra.iter().copied())
+    .chain(wide.iter().copied())
+    {
+        if min_val <= c && c <= max_val && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn u128_edge_candidates(min_val: u128, max_val: u128, orig: u128, extra: &[u128]) -> Vec<u128> {
+    let mut out = Vec::with_capacity(5 + extra.len());
+    for c in [
+        Some(orig),
+        Some(min_val),
+        Some(max_val),
+        orig.checked_add(1),
+        orig.checked_sub(1),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(extra.iter().copied())
+    {
+        if min_val <= c && c <= max_val && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn draw_narrow_offset(
+    src: &mut ChoiceSource,
+    width: u64,
+    z: u64,
+    edges: &[u64],
+) -> Result<u64, DrawAbort> {
+    if width == 1 {
+        src.draw_atom(1, 0)?;
+        return Ok(0);
+    }
+    if !edges.is_empty()
+        && src.is_exploring()
+        && src.bias_enabled()
+        && src.rng_mut().unwrap().below(8) == 0
+    {
+        let pick = src.rng_mut().unwrap().below(edges.len() as u64) as usize;
+        let chosen = edges[pick];
+        src.record_explored_atom(chosen, width, z)?;
+        return Ok(chosen);
+    }
+    src.draw_atom(width, z)
+}
+
+fn wide_hi_width(hi_max: u64) -> u64 {
+    if hi_max == u64::MAX {
+        0
+    } else {
+        hi_max + 1
+    }
+}
+
+fn wide_lo_width(hi_max: u64, lo_max: u64, hi: u64) -> u64 {
+    if hi < hi_max {
+        0
+    } else {
+        lo_max.wrapping_add(1)
+    }
+}
+
+/// The low atom's shrink target inside `hi`'s bucket of the offset `hi * 2^64 + lo`.
+///
+/// The origin's bucket (`hi == hi_z`) shrinks its low half toward `lo_z`; a bucket below it
+/// shrinks upward, toward the origin, so its low half stops at `u64::MAX`; a bucket above it
+/// shrinks downward to `0`. Each target is below the atom's width: a bucket below `hi_z` is
+/// necessarily below `hi_max`, where the width is the whole `u64` range.
+fn wide_lo_shrink_toward(hi: u64, hi_z: u64, lo_z: u64) -> u64 {
+    match hi.cmp(&hi_z) {
+        Ordering::Less => u64::MAX,
+        Ordering::Equal => lo_z,
+        Ordering::Greater => 0,
+    }
+}
+
+/// Draws a value in [0, span] where span > u64::MAX as a `SpanKind::Custom` high/low pair.
+fn draw_wide_offset(
+    src: &mut ChoiceSource,
+    span: u128,
+    origin_offset: u128,
+    edges: &[u128],
+) -> Result<u128, DrawAbort> {
+    assert!(
+        span > u128::from(u64::MAX),
+        "wide integer span must exceed 2^64 - 1"
+    );
+    assert!(
+        origin_offset <= span,
+        "integer origin outside [min_val, max_val]"
+    );
+    let sp = src.begin_span(SpanKind::Custom);
+    let res = draw_wide_offset_inner(src, span, origin_offset, edges);
+    src.end_span(sp);
+    res
+}
+
+fn draw_wide_offset_inner(
+    src: &mut ChoiceSource,
+    span: u128,
+    origin_offset: u128,
+    edges: &[u128],
+) -> Result<u128, DrawAbort> {
+    let hi_max = (span >> 64) as u64;
+    let lo_max = span as u64;
+    let hi_z = (origin_offset >> 64) as u64;
+    let lo_z = origin_offset as u64;
+    if !edges.is_empty()
+        && src.is_exploring()
+        && src.bias_enabled()
+        && src.rng_mut().unwrap().below(8) == 0
+    {
+        let pick = src.rng_mut().unwrap().below(edges.len() as u64) as usize;
+        let chosen = edges[pick];
+        record_wide_atoms(src, hi_max, lo_max, chosen, hi_z, lo_z)?;
+        return Ok(chosen);
+    }
+    if src.is_exploring() {
+        // A uniform offset over [0, span]: the top `hi` bucket only holds `0..=lo_max`, so two
+        // independent draws would over-weight it (for `0..=2^64` they would draw the single value
+        // 2^64 on half of all trials). Rejection sampling keeps every offset equally likely; at
+        // least half of the draws are accepted because `span > u64::MAX` leaves `hi_max >= 1`.
+        let hi_width = wide_hi_width(hi_max);
+        let (hi, lo) = {
+            let rng = src.rng_mut().expect("exploring source has rng");
+            loop {
+                let hi = rng.below(hi_width);
+                let lo = rng.next_u64();
+                if hi < hi_max || lo <= lo_max {
+                    break (hi, lo);
+                }
+            }
+        };
+        src.record_explored_atom(hi, hi_width, hi_z)?;
+        src.record_explored_atom(
+            lo,
+            wide_lo_width(hi_max, lo_max, hi),
+            wide_lo_shrink_toward(hi, hi_z, lo_z),
+        )?;
+        return Ok((u128::from(hi) << 64) | u128::from(lo));
+    }
+    let hi = src.draw_atom(wide_hi_width(hi_max), hi_z)?;
+    let lo = src.draw_atom(
+        wide_lo_width(hi_max, lo_max, hi),
+        wide_lo_shrink_toward(hi, hi_z, lo_z),
+    )?;
+    Ok((u128::from(hi) << 64) | u128::from(lo))
+}
+
+fn record_wide_atoms(
+    src: &mut ChoiceSource,
+    hi_max: u64,
+    lo_max: u64,
+    offset: u128,
+    hi_z: u64,
+    lo_z: u64,
+) -> Result<(), DrawAbort> {
+    let hi = (offset >> 64) as u64;
+    let lo = offset as u64;
+    src.record_explored_atom(hi, wide_hi_width(hi_max), hi_z)?;
+    src.record_explored_atom(
+        lo,
+        wide_lo_width(hi_max, lo_max, hi),
+        wide_lo_shrink_toward(hi, hi_z, lo_z),
+    )?;
+    Ok(())
+}
+
+/// Bit layout and value conversions for an IEEE-754 binary float (binary32 or binary64).
+trait FloatFmt: Copy + PartialOrd + Neg<Output = Self> {
+    const MANT_BITS: u32;
+    const EXP_BIAS: u64;
+    const SIGN_SHIFT: u32;
+    const MANT_MASK: u64;
+    const CANONICAL_NAN_BITS: u64;
+    const ZERO: Self;
+    const HALF: Self;
+    const ONE: Self;
+    const NEG_HALF: Self;
+    const NEG_ONE: Self;
+    const MIN_SUBNORMAL: Self;
+    const MIN_NORMAL: Self;
+    const MAX: Self;
+    const INFINITY: Self;
+    const NEG_INFINITY: Self;
+
+    fn to_bits(self) -> u64;
+    fn from_bits(bits: u64) -> Self;
+    fn is_nan(self) -> bool;
+    fn is_finite(self) -> bool;
+}
+
+impl FloatFmt for f64 {
+    const MANT_BITS: u32 = 52;
+    const EXP_BIAS: u64 = 1023;
+    const SIGN_SHIFT: u32 = 63;
+    const MANT_MASK: u64 = (1u64 << Self::MANT_BITS) - 1;
+    const CANONICAL_NAN_BITS: u64 = CANONICAL_NAN64_BITS;
+    const ZERO: Self = 0.0;
+    const HALF: Self = 0.5;
+    const ONE: Self = 1.0;
+    const NEG_HALF: Self = -0.5;
+    const NEG_ONE: Self = -1.0;
+    const MIN_SUBNORMAL: Self = f64::from_bits(1);
+    const MIN_NORMAL: Self = f64::MIN_POSITIVE;
+    const MAX: Self = f64::MAX;
+    const INFINITY: Self = f64::INFINITY;
+    const NEG_INFINITY: Self = f64::NEG_INFINITY;
+
+    fn to_bits(self) -> u64 {
+        f64::to_bits(self)
+    }
+    fn from_bits(bits: u64) -> Self {
+        f64::from_bits(bits)
+    }
+    fn is_nan(self) -> bool {
+        f64::is_nan(self)
+    }
+    fn is_finite(self) -> bool {
+        f64::is_finite(self)
+    }
+}
+
+impl FloatFmt for f32 {
+    const MANT_BITS: u32 = 23;
+    const EXP_BIAS: u64 = 127;
+    const SIGN_SHIFT: u32 = 31;
+    const MANT_MASK: u64 = (1u64 << Self::MANT_BITS) - 1;
+    const CANONICAL_NAN_BITS: u64 = CANONICAL_NAN32_BITS;
+    const ZERO: Self = 0.0;
+    const HALF: Self = 0.5;
+    const ONE: Self = 1.0;
+    const NEG_HALF: Self = -0.5;
+    const NEG_ONE: Self = -1.0;
+    const MIN_SUBNORMAL: Self = f32::from_bits(1);
+    const MIN_NORMAL: Self = f32::MIN_POSITIVE;
+    const MAX: Self = f32::MAX;
+    const INFINITY: Self = f32::INFINITY;
+    const NEG_INFINITY: Self = f32::NEG_INFINITY;
+
+    fn to_bits(self) -> u64 {
+        u64::from(f32::to_bits(self))
+    }
+    fn from_bits(bits: u64) -> Self {
+        f32::from_bits(bits as u32)
+    }
+    fn is_nan(self) -> bool {
+        f32::is_nan(self)
+    }
+    fn is_finite(self) -> bool {
+        f32::is_finite(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExpBucket {
+    is_zero: bool,
+    e: u64,
+    mant_lo: u64,
+    mant_hi: u64,
+}
+
+#[inline]
+pub fn f64_to_u64_canonical(x: f64) -> u64 {
+    canonical_bits(x)
+}
+
+#[inline]
+fn canonical_bits<F: FloatFmt>(x: F) -> u64 {
+    if x.is_nan() {
+        F::CANONICAL_NAN_BITS
+    } else {
+        x.to_bits()
+    }
+}
+
+#[inline]
+fn normalize_pos_zero<F: FloatFmt>(x: F) -> F {
+    if x == F::ZERO {
+        F::ZERO
+    } else {
+        x
+    }
+}
+
+#[inline]
+fn fmax<F: FloatFmt>(a: F, b: F) -> F {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn build_exp_buckets<F: FloatFmt>(mag_lo: F, mag_hi: F) -> Vec<ExpBucket> {
+    let bits_lo = canonical_bits(normalize_pos_zero(mag_lo));
+    let bits_hi = canonical_bits(normalize_pos_zero(mag_hi));
+    let mut buckets = Vec::new();
+    if bits_lo == 0 {
+        buckets.push(ExpBucket {
+            is_zero: true,
+            e: 0,
+            mant_lo: 0,
+            mant_hi: 0,
+        });
+    }
+    if bits_hi > 0 {
+        let pos_lo = bits_lo.max(1);
+        let e_min = pos_lo >> F::MANT_BITS;
+        let e_max = bits_hi >> F::MANT_BITS;
+        let mut exps: Vec<u64> = (e_min.max(1)..=e_max).collect();
+        exps.sort_by_key(|&e| (e.abs_diff(F::EXP_BIAS), u8::from(e < F::EXP_BIAS)));
+        if e_min == 0 {
+            exps.push(0);
+        }
+        for e in exps {
+            let mut m_lo = if e == 0 { 1 } else { 0 };
+            let mut m_hi = F::MANT_MASK;
+            if e == (pos_lo >> F::MANT_BITS) {
+                m_lo = m_lo.max(pos_lo & F::MANT_MASK);
+            }
+            if e == (bits_hi >> F::MANT_BITS) {
+                m_hi = m_hi.min(bits_hi & F::MANT_MASK);
+            }
+            buckets.push(ExpBucket {
+                is_zero: false,
+                e,
+                mant_lo: m_lo,
+                mant_hi: m_hi,
+            });
+        }
+    }
+    buckets
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatClass {
+    Finite,
+    NegZero,
+    PosInf,
+    NegInf,
+    Nan,
+}
+
+/// Bounds and special-value switches for the binary64 generator.
+#[derive(Clone, Copy, Debug)]
+pub struct Float64Spec {
+    pub min: f64,
+    pub max: f64,
+    pub allow_nan: bool,
+    pub allow_infinity: bool,
+    pub allow_neg_zero: bool,
+}
+
+impl Default for Float64Spec {
+    fn default() -> Self {
+        Self {
+            min: -f64::MAX,
+            max: f64::MAX,
+            allow_nan: false,
+            allow_infinity: false,
+            allow_neg_zero: true,
+        }
+    }
+}
+
+/// Bounds and special-value switches for the binary32 generator.
+#[derive(Clone, Copy, Debug)]
+pub struct Float32Spec {
+    pub min: f32,
+    pub max: f32,
+    pub allow_nan: bool,
+    pub allow_infinity: bool,
+    pub allow_neg_zero: bool,
+}
+
+impl Default for Float32Spec {
+    fn default() -> Self {
+        Self {
+            min: -f32::MAX,
+            max: f32::MAX,
+            allow_nan: false,
+            allow_infinity: false,
+            allow_neg_zero: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FloatSpec<F> {
+    min: F,
+    max: F,
+    allow_nan: bool,
+    allow_infinity: bool,
+    allow_neg_zero: bool,
+}
+
+impl From<Float64Spec> for FloatSpec<f64> {
+    fn from(spec: Float64Spec) -> Self {
+        Self {
+            min: spec.min,
+            max: spec.max,
+            allow_nan: spec.allow_nan,
+            allow_infinity: spec.allow_infinity,
+            allow_neg_zero: spec.allow_neg_zero,
+        }
+    }
+}
+
+impl From<Float32Spec> for FloatSpec<f32> {
+    fn from(spec: Float32Spec) -> Self {
+        Self {
+            min: spec.min,
+            max: spec.max,
+            allow_nan: spec.allow_nan,
+            allow_infinity: spec.allow_infinity,
+            allow_neg_zero: spec.allow_neg_zero,
+        }
+    }
+}
+
+/// Draws an IEEE-754 binary64 float via class/sign/exponent/mantissa decomposition (§4.4).
+pub fn draw_float64(src: &mut ChoiceSource, spec: Float64Spec) -> Result<f64, DrawAbort> {
+    draw_float(src, spec.into())
+}
+
+/// Draws an IEEE-754 binary32 float via class/sign/exponent/mantissa decomposition.
+pub fn draw_float32(src: &mut ChoiceSource, spec: Float32Spec) -> Result<f32, DrawAbort> {
+    draw_float(src, spec.into())
+}
+
+fn draw_float<F: FloatFmt>(src: &mut ChoiceSource, spec: FloatSpec<F>) -> Result<F, DrawAbort> {
+    assert!(
+        spec.min.is_finite() && spec.max.is_finite() && spec.min <= spec.max,
+        "float bounds must be finite with min <= max"
+    );
+    let sp = src.begin_span(SpanKind::Custom);
+    let res = draw_float_inner(src, spec);
+    src.end_span(sp);
+    res
+}
+
+fn draw_float_inner<F: FloatFmt>(
+    src: &mut ChoiceSource,
+    spec: FloatSpec<F>,
+) -> Result<F, DrawAbort> {
+    let mut classes = vec![FloatClass::Finite];
+    if spec.allow_neg_zero && spec.min <= F::ZERO && F::ZERO <= spec.max {
+        classes.push(FloatClass::NegZero);
+    }
+    if spec.allow_infinity {
+        classes.push(FloatClass::PosInf);
+        classes.push(FloatClass::NegInf);
+    }
+    if spec.allow_nan {
+        classes.push(FloatClass::Nan);
+    }
+    let classes_len = classes.len() as u64;
+
+    if src.is_exploring() && src.bias_enabled() && src.rng_mut().unwrap().below(8) == 0 {
+        let mut cands: Vec<(FloatClass, F)> = Vec::with_capacity(20);
+        let mut seen_bits: Vec<u64> = Vec::with_capacity(16);
+        for fv in [
+            F::ZERO,
+            F::ONE,
+            F::NEG_ONE,
+            F::HALF,
+            F::NEG_HALF,
+            spec.min,
+            spec.max,
+            F::MIN_SUBNORMAL,
+            -F::MIN_SUBNORMAL,
+            F::MIN_NORMAL,
+            -F::MIN_NORMAL,
+            F::MAX,
+            -F::MAX,
+        ] {
+            if spec.min <= fv && fv <= spec.max {
+                let norm = normalize_pos_zero(fv);
+                let fb = canonical_bits(norm);
+                if !seen_bits.contains(&fb) {
+                    seen_bits.push(fb);
+                    cands.push((FloatClass::Finite, norm));
+                }
+            }
+        }
+        for &c in &classes[1..] {
+            let v = match c {
+                FloatClass::NegZero => -F::ZERO,
+                FloatClass::PosInf => F::INFINITY,
+                FloatClass::NegInf => F::NEG_INFINITY,
+                FloatClass::Nan => F::from_bits(F::CANONICAL_NAN_BITS),
+                FloatClass::Finite => unreachable!(),
+            };
+            cands.push((c, v));
+        }
+        let pick = src.rng_mut().unwrap().below(cands.len() as u64) as usize;
+        let (ckind, cval) = cands[pick];
+        if ckind != FloatClass::Finite {
+            let c_idx = classes.iter().position(|&c| c == ckind).unwrap() as u64;
+            src.record_explored_atom(c_idx, classes_len, 0)?;
+            return Ok(cval);
+        }
+        record_finite_float_atoms(src, cval, spec.min, spec.max, classes_len)?;
+        return Ok(cval);
+    }
+
+    let class_idx = if src.is_exploring() {
+        let rng = src.rng_mut().unwrap();
+        let idx = if classes_len > 1 && rng.below(16) == 0 {
+            1 + rng.below(classes_len - 1)
+        } else {
+            0
+        };
+        src.record_explored_atom(idx, classes_len, 0)?;
+        idx as usize
+    } else {
+        src.draw_atom(classes_len, 0)? as usize
+    };
+
+    match classes[class_idx] {
+        FloatClass::NegZero => return Ok(-F::ZERO),
+        FloatClass::PosInf => return Ok(F::INFINITY),
+        FloatClass::NegInf => return Ok(F::NEG_INFINITY),
+        FloatClass::Nan => return Ok(F::from_bits(F::CANONICAL_NAN_BITS)),
+        FloatClass::Finite => {}
+    }
+
+    let sign = if spec.min < F::ZERO && spec.max >= F::ZERO {
+        src.draw_atom(2, 0)?
+    } else if spec.min >= F::ZERO {
+        src.draw_atom(1, 0)?;
+        0
+    } else {
+        src.draw_atom(1, 0)?;
+        1
+    };
+    let (mag_lo, mag_hi) = if sign == 0 {
+        (fmax(F::ZERO, spec.min), spec.max)
+    } else {
+        (fmax(F::MIN_SUBNORMAL, -spec.max), -spec.min)
+    };
+    let buckets = build_exp_buckets(mag_lo, mag_hi);
+    let b_idx = src.draw_atom(buckets.len() as u64, 0)? as usize;
+    let b = buckets[b_idx];
+    if b.is_zero {
+        src.draw_atom(1, 0)?;
+        return Ok(F::ZERO);
+    }
+    let m_width = b.mant_hi - b.mant_lo + 1;
+    let mc = src.draw_atom(m_width, 0)?;
+    let bits = (sign << F::SIGN_SHIFT) | (b.e << F::MANT_BITS) | (b.mant_lo + mc);
+    Ok(F::from_bits(bits))
+}
+
+fn record_finite_float_atoms<F: FloatFmt>(
+    src: &mut ChoiceSource,
+    val: F,
+    min_v: F,
+    max_v: F,
+    classes_len: u64,
+) -> Result<(), DrawAbort> {
+    src.record_explored_atom(0, classes_len, 0)?;
+    let bits = canonical_bits(val);
+    let sign = (bits >> F::SIGN_SHIFT) & 1;
+    if min_v < F::ZERO && max_v >= F::ZERO {
+        src.record_explored_atom(sign, 2, 0)?;
+    } else {
+        src.record_explored_atom(0, 1, 0)?;
+    }
+    let (mag_lo, mag_hi) = if sign == 0 {
+        (fmax(F::ZERO, min_v), max_v)
+    } else {
+        (fmax(F::MIN_SUBNORMAL, -max_v), -min_v)
+    };
+    let buckets = build_exp_buckets(mag_lo, mag_hi);
+    let abs_bits = bits & ((1u64 << F::SIGN_SHIFT) - 1);
+    if abs_bits == 0 {
+        src.record_explored_atom(0, buckets.len() as u64, 0)?;
+        src.record_explored_atom(0, 1, 0)?;
+        return Ok(());
+    }
+    let e = abs_bits >> F::MANT_BITS;
+    let mant = abs_bits & F::MANT_MASK;
+    let b_idx = buckets.iter().position(|b| !b.is_zero && b.e == e).unwrap();
+    let b = buckets[b_idx];
+    src.record_explored_atom(b_idx as u64, buckets.len() as u64, 0)?;
+    let m_width = b.mant_hi - b.mant_lo + 1;
+    src.record_explored_atom(mant - b.mant_lo, m_width, 0)?;
+    Ok(())
+}

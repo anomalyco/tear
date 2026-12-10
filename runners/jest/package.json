@@ -1,0 +1,41 @@
+{
+  "name": "@tear/jest-runner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Deterministic Simulation Testing (DST) custom runner for Jest powered by tear",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./runner": "./src/runner.ts",
+    "./environment": "./src/environment.ts",
+    "./setup": "./src/setup.ts",
+    "./ts-transform": "./src/ts-transform.cjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/verify.mjs"
+  },
+  "dependencies": {
+    "@tear/host": "workspace:*"
+  },
+  "peerDependencies": {
+    "@jest/globals": ">=29.0.0",
+    "jest": ">=29.0.0",
+    "jest-environment-node": ">=29.0.0",
+    "jest-runner": ">=29.0.0",
+    "typescript": ">=5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@jest/globals": "30.5.2",
+    "@types/node": "24.13.3",
+    "jest": "30.5.2",
+    "jest-environment-node": "30.5.2",
+    "jest-runner": "30.5.2",
+    "typescript": "5.9.3"
+  }
+}

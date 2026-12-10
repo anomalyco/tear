@@ -1,0 +1,143 @@
+---
+title: Property-based testing
+description: What tear's property-based testing libraries are, when to use them instead of model-based testing, and the no-shadow-model rule they follow.
+sidebar:
+  order: 1
+---
+
+import { Aside, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Property-based testing (PBT) checks code against rules that must hold for **every** input, not just the few you thought of. You describe the inputs with generators and the rule as ordinary test code. tear generates hundreds of inputs, finds one that breaks the rule, shrinks it to the smallest version that still breaks it, and gives you a token that replays it exactly.
+
+tear ships this as three native libraries, one per language, that run inside the test runner you already use. This page explains what they are, when to reach for them instead of [model-based testing](/tear-docs/mbt/overview/), and the one rule every property must follow.
+
+<Aside type="tip" title="When to use this">
+Reach for PBT when the code you want to test lives **inside one process, in TypeScript, Rust or Swift**, and you can say what "correct" means without re-implementing it:
+
+- A parser, encoder or serializer: `decode(encode(x))` returns `x` for any `x`.
+- A data structure or algorithm: a sorted list stays sorted, a cache never returns another key's value.
+- A pure function with a rule you can state: a price is never negative, a normalized path has no `..` left.
+
+**When not to:** if the risk is in **sequences of actions against a stateful system** (an HTTP API, a CLI, a job queue, two requests racing) and the right result depends on what happened before, use [`tear test`](/tear-docs/mbt/overview/): it drives the real product through many sequences and checks it at rest after every step. If a property touches real sockets, threads or OS calls, its runs aren't controlled: test that behaviour through a [host](/tear-docs/mbt/hosts/) whose tasks tear schedules, or as a [deterministic system](/tear-docs/mbt/systems/).
+</Aside>
+
+## What a found bug looks like
+
+Here is a run-length encoder (`"aaab"` becomes `"3a1b"`) with a bug: `decode` reads each count as a single digit. The property says that decoding an encoding gives back the original string:
+
+```ts title="rle.test.ts"
+import { expect } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
+import { decode, encode } from "./rle";
+
+const text = gen.stringOf(gen.constantFrom("a", "b"), { maxLength: 40 });
+
+propTest(
+  "decode(encode(s)) returns s",
+  property(text, (s, cx) => {
+    cx.collect(s.length === 0 ? "empty" : "non-empty");
+    expect(decode(encode(s))).toBe(s);
+  }),
+);
+```
+
+`bun test` fails with this report (stack trace and token shortened):
+
+```text
+✗ decode(encode(s)) returns s › default "decode(encode(s)) returns s"
+  Verdict: Defect (seed: 9615599324066800638) — shrunk from 53 atoms to 21 atoms in 64 trials (0.01s)
+  Error:   undefined is not an object (evaluating 's[i + 1].repeat')
+
+  Minimal counterexample:
+    "aaaaaaaaaa"
+
+  Statistics for "decode(encode(s)) returns s" (63 valid runs, 0 rejected):
+    [events]
+      non-empty :  84.1% (53/63 runs, 53 hits)
+      empty     :  15.9% (10/63 runs, 10 hits)
+
+  Saved to: /home/you/rle/.tear-failures/decode_encode_s_returns_s.jsonl
+  Replay natively:  PBT_REPLAY=tpbt1_VFBCVAEAhXF4o7184_4VAQIAAAIAAQIA… bun test -t 'decode\(encode\(s\)\) returns s$'
+```
+
+The random input that first failed took 53 choices to generate. The shrinker cut it down to exactly ten `a`s: the shortest string whose run length has two digits. The failure is saved, so the next `bun test` tries it first, and the token replays it on any machine.
+
+## One design, three libraries
+
+The engine is written once, in Rust (`tear-pbt-core`): the Rust library uses it directly, `@anomaly/tear/pbt` runs it as a WebAssembly module and `TearPBT` links it as a static library, each shipped inside the package, so you need no Rust toolchain and nothing is downloaded. Generators and your property stay in your language. All three are held to one written [specification](/tear-docs/pbt/spec/), and a shared conformance suite checks them case by case. The same seed gives the same values in each, shrinking reaches the same minimum, and replay tokens have one format.
+
+| Language | Package | Test runners |
+|---|---|---|
+| TypeScript | `@anomaly/tear/pbt` | `bun test`, `node:test`, Vitest, Jest |
+| Rust | `tear-pbt` (with `tear-pbt-macros`) | `cargo test` via `#[tear_pbt::test]` |
+| Swift | `TearPBT` | Swift Testing (`TearPBTSwiftTesting`), XCTest (`TearPBTXCTest`) |
+
+Each library does one thing: generate inputs and check a property across them. Everything else supports that:
+
+<CardGrid>
+  <Card title="Properties" icon="pencil">
+    Generated inputs, a call into your code, a rule about the result. Start here: [TypeScript](/tear-docs/pbt/typescript/), [Rust](/tear-docs/pbt/rust/), [Swift](/tear-docs/pbt/swift/).
+  </Card>
+  <Card title="Data generation" icon="list-format">
+    Generators and combinators, labels, coverage requirements and drawing values without a property. See [Data generation](/tear-docs/pbt/data-generation/).
+  </Card>
+  <Card title="Shrinking and replay" icon="random">
+    How failures get small, why they stay replayable, and what the failure database does. See [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/).
+  </Card>
+</CardGrid>
+
+## PBT or model-based testing?
+
+Both generate many cases and shrink failures. They differ in **where** they test and **what** they compare against.
+
+| | Property-based testing | Model-based testing |
+|---|---|---|
+| What you test | Code inside one process, in its own language | A product through its public surface, in any language |
+| What you write | Generators and rules, in your test file | A test that opens the product, chooses actions and checks it |
+| How "correct" is judged | Rules that hold for every input: round-trips, invariants, algebraic laws | Every reply, snapshot and assertion checked against the test's state and checks at quiet |
+| Sequences and concurrency | None: one input, one check | Sequences of actions, concurrent steps, checks at rest |
+| Runs in | `bun test`, `node:test`, Vitest, Jest, `cargo test`, Swift Testing, XCTest | `tear test` |
+| Best for | Parsers, encoders, data structures, pure functions | Anything stateful: APIs, CLIs, job queues, races; apps that call external services |
+
+A rule of thumb: if you can say what's right **for one input, without knowing any history**, write a property. If you need a sequence of actions against something that keeps state, write a tear test; that is model-based testing.
+
+They combine well. One product can have a tear test for its HTTP API and its job queue, and properties for the parser inside it. See [Choosing a layer](/tear-docs/start/choosing-a-layer/) for worked scenarios.
+
+## The no-shadow-model rule
+
+A **shadow model** is a second copy of the logic under test, kept next to the real one so the test can compare them: a `Map` that mirrors the cache, a counter that mirrors the stock level. tear's properties never use one, for two reasons:
+
+- **It shares the bugs.** A shadow written by the same person, from the same understanding, tends to make the same mistakes. When the two agree, nothing is proven.
+- **It grows into a second product.** Every feature added to the code must be added to the shadow, and the test suite becomes the thing you maintain.
+
+Instead, properties state facts that hold without re-running the logic:
+
+- **Round-trips and algebra:** `decode(encode(x))` equals `x`; sorting twice equals sorting once.
+- **Invariants on the result:** a sorted list is ordered and has the same elements; a normalized path has no `..`.
+- **Relations between calls:** `merge(a, b)` contains every key of `a` and of `b`; adding an item never lowers the total.
+
+<Aside type="note">
+A tear test isn't a shadow either: it drives the real product and asserts on what the product itself shows. Its optional state records what the snapshots don't, such as which reply the test has answered; it never re-implements the logic under test. See [Model-based testing](/tear-docs/mbt/overview/).
+</Aside>
+
+## Get started
+
+Scaffold a project with a first property in your language:
+
+```sh
+tear init my-ts-props --lang typescript   # bun test
+tear init my-rust-props --lang rust       # cargo test
+tear init MySwiftProps --lang swift       # Swift Testing
+```
+
+Outside a tear checkout, `tear init` scaffolds a project that depends on the published `@anomaly/tear`; inside one, it points the new project at the library in that checkout. Each language page shows what it generates.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="TypeScript" href="/tear-docs/pbt/typescript/" description="@anomaly/tear/pbt with bun test, node:test, Vitest or Jest." />
+  <LinkCard title="Rust" href="/tear-docs/pbt/rust/" description="tear-pbt with cargo test." />
+  <LinkCard title="Swift" href="/tear-docs/pbt/swift/" description="TearPBT with Swift Testing or XCTest." />
+  <LinkCard title="Model-based testing" href="/tear-docs/mbt/overview/" description="Sequences of actions against a real product, races and replays." />
+</CardGrid>

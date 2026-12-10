@@ -1,0 +1,30 @@
+# The probe app as a standard Cloudflare Worker. The real side (src/workerd.ts)
+# boots it under workerd through Miniflare from this file; the emulated side
+# (@anomaly/tear-cloudflare, src/cloudflare.ts) reads the same file.
+name = "tear-cloudflare-probes"
+main = "probes/worker.ts"
+compatibility_date = "2026-07-30"
+kv_namespaces = [{ binding = "KV", id = "probe-kv" }]
+
+[[durable_objects.bindings]]
+name = "PROBE"
+class_name = "Probe"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Probe"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "probe-db"
+database_id = "probe-db"
+
+[[queues.producers]]
+binding = "JOBS"
+queue = "probe-jobs"
+
+[[queues.consumers]]
+queue = "probe-jobs"
+max_batch_size = 10
+max_batch_timeout = 0
+max_retries = 3

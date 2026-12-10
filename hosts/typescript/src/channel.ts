@@ -1,0 +1,246 @@
+/**
+ * The channel a host process talks to tear on: file descriptors 3 and 4 (`TEAR_CHANNEL_FDS`),
+ * tear's socket (`TEAR_SOCKET`), or stdin and stdout for driving a host by hand.
+ */
+import { createConnection, Socket } from "node:net";
+import { createReadStream, writeSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
+import { SYSTEM_PROTOCOL_VERSION } from "./system/protocol.ts";
+import { raw } from "./system/raw.ts";
+import { thrownMessage } from "./system/thrown.ts";
+
+/** What was thrown, as a message; never throws, whatever the value. */
+function errorMessage(err: unknown): string {
+  try {
+    if (err instanceof Error && typeof err.message === "string") return err.message;
+    if (typeof err === "object" && err !== null && "message" in err && err.message != null) return String(err.message);
+  } catch {
+    // Unreadable: thrownMessage says what it can.
+  }
+  return thrownMessage(err);
+}
+
+/** A connection to tear's socket after the hello: its lines, a frame sink, and `close`. */
+export interface Dialed {
+  lines: AsyncIterable<string>;
+  write(frame: string): void;
+  close(): void;
+}
+
+/** Dials tear's socket (`TEAR_SOCKET`) and says hello as host `name`. */
+export async function dial(path: string, name: string): Promise<Dialed> {
+  const socket = createConnection(path);
+  await new Promise<void>((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+  socket.write(JSON.stringify({ v: SYSTEM_PROTOCOL_VERSION, hello: "host", name }) + "\n");
+  const rl = createInterface({ input: socket, crlfDelay: Infinity });
+  return {
+    lines: rl,
+    write: (frame) => {
+      socket.write(frame);
+    },
+    close: () => {
+      rl.close();
+      socket.end();
+    },
+  };
+}
+
+/** Writes all of `frame` to `fd`: a write to a pipe may take only part of a large frame. */
+function writeAll(fd: number, frame: string): void {
+  const bytes = Buffer.from(frame, "utf8");
+  let offset = 0;
+  while (offset < bytes.length) offset += writeSync(fd, bytes, offset);
+}
+
+/** `TEAR_CHANNEL_FDS` ("3,4"): read requests from the first descriptor, write frames to the second. */
+export function channelFds(value: string | undefined): [number, number] | undefined {
+  const m = value?.match(/^\s*(\d+)\s*,\s*(\d+)\s*$/);
+  return m ? [Number(m[1]), Number(m[2])] : undefined;
+}
+
+/** The channel tear gave this process: its request lines, a frame sink, and `done` to close it. */
+export interface Channel {
+  lines: AsyncIterable<string>;
+  write(frame: string): void;
+  done(): void | Promise<void>;
+}
+
+/**
+ * Opens the channel tear gave this process: `TEAR_CHANNEL_FDS` (consumed and unset, so processes
+ * the app starts don't inherit it), else `TEAR_SOCKET`, else stdin and stdout.
+ */
+export async function openChannel(): Promise<Channel> {
+  let lines: AsyncIterable<string>;
+  let write: (frame: string) => void;
+  let done: () => void | Promise<void>;
+  const fds = channelFds(process.env["TEAR_CHANNEL_FDS"]);
+  // Processes the app starts don't get this channel, so they mustn't be told they have it.
+  delete process.env["TEAR_CHANNEL_FDS"];
+  const channelAddr = process.env["TEAR_CHANNEL_ADDR"];
+  delete process.env["TEAR_CHANNEL_ADDR"];
+  const socketPath = process.env["TEAR_SOCKET"];
+  if (fds) {
+    const [input, output] = fds;
+    const bunGlobal = (
+      globalThis as { Bun?: { file?: (fd: number) => { stream: () => ReadableStream } } }
+    ).Bun;
+    // Use event-loop I/O instead of fs.createReadStream so reading the IPC channel never occupies
+    // the sole worker thread under UV_THREADPOOL_SIZE=1 or libtear_det's "Bun Pool" gate.
+    let inputStream: Readable;
+    let keepAlive: ReturnType<typeof raw.setInterval> | undefined;
+    const releaseKeepAlive = () => {
+      if (keepAlive !== undefined) {
+        raw.clearInterval(keepAlive);
+        keepAlive = undefined;
+      }
+    };
+    if (bunGlobal?.file) {
+      // Bun's Readable.fromWeb(Bun.file(fd).stream()) can drop its event-loop ref after a
+      // multi-pull (>64 KiB) frame; keep an explicit raw ref until the stream closes.
+      keepAlive = raw.setInterval(() => {}, 60_000);
+      inputStream = Readable.fromWeb(
+        bunGlobal.file(input).stream() as unknown as Parameters<typeof Readable.fromWeb>[0],
+      );
+      inputStream.once("end", releaseKeepAlive);
+      inputStream.once("close", releaseKeepAlive);
+      inputStream.once("error", releaseKeepAlive);
+    } else {
+      try {
+        inputStream = new Socket({ fd: input, readable: true, writable: false });
+      } catch {
+        // Fallback when fd is a regular file (net.Socket only accepts pipes/sockets).
+        inputStream = createReadStream("", { fd: input });
+      }
+    }
+    const rl = createInterface({ input: inputStream, crlfDelay: Infinity });
+    lines = rl;
+    write = (frame) => {
+      writeAll(output, frame);
+    };
+    done = () => {
+      releaseKeepAlive();
+      rl.close();
+      inputStream.destroy();
+    };
+  } else if (channelAddr) {
+    const idx = channelAddr.lastIndexOf(":");
+    const host = idx > 0 ? channelAddr.slice(0, idx) : "127.0.0.1";
+    const port = Number(idx > 0 ? channelAddr.slice(idx + 1) : channelAddr);
+    const socket = createConnection({ host, port, allowHalfOpen: true });
+    const releaseKeepAlive = () => {};
+    const queue: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    let ended = false;
+    let buf = "";
+    const pushLine = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queue.push(line);
+      }
+    };
+    const finish = () => {
+      if (ended) return;
+      ended = true;
+      releaseKeepAlive();
+      if (buf.length > 0) {
+        const rem = buf.endsWith("\r") ? buf.slice(0, -1) : buf;
+        buf = "";
+        pushLine(rem);
+      }
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: undefined, done: true });
+      }
+    };
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        let line = buf.slice(0, nl);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        buf = buf.slice(nl + 1);
+        pushLine(line);
+      }
+    });
+    socket.once("end", finish);
+    socket.once("close", finish);
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", () => {
+        socket.setNoDelay(true);
+        resolve();
+      });
+      socket.once("error", reject);
+    });
+    socket.once("error", finish);
+    lines = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queue.length > 0) return Promise.resolve({ value: queue.shift()!, done: false });
+            if (ended) return Promise.resolve({ value: undefined, done: true });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+    write = (frame) => {
+      socket.write(frame);
+    };
+    done = () =>
+      new Promise<void>((resolve) => {
+        finish();
+        if (socket.destroyed || socket.writableEnded) {
+          resolve();
+          return;
+        }
+        const t = raw.setTimeout(resolve, 250);
+        socket.end(() => {
+          raw.clearTimeout(t);
+          resolve();
+        });
+      });
+  } else if (socketPath) {
+    const conn = await dial(socketPath, process.env["TEAR_HOST"] ?? "main");
+    lines = conn.lines;
+    write = conn.write;
+    done = conn.close;
+  } else {
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    lines = rl;
+    write = (frame) => {
+      writeAll(1, frame);
+    };
+    done = () => rl.close();
+  }
+  return { lines, write, done };
+}
+
+/** Runs `loop` on the process's channel, then exits: 0 when the lines end, 1 when it throws. */
+export async function serveChannel(
+  loop: (lines: AsyncIterable<string>, write: (frame: string) => void) => Promise<void>,
+): Promise<void> {
+  const { lines, write, done } = await openChannel();
+  try {
+    await loop(lines, write);
+    await done();
+    raw.exit(0);
+  } catch (err) {
+    await done();
+    process.stderr.write(`${errorMessage(err)}\n`);
+    await new Promise<void>((resolve) => {
+      process.stderr.write("", () => resolve());
+    });
+    raw.exit(1);
+  }
+}

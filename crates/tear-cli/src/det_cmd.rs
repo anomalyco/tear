@@ -1,0 +1,742 @@
+use crate::output::{CliError, CliResult, GlobalFlags, Outcome, Verdict};
+use serde_json::{json, Map, Value};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use tear_det::{
+    detect_engine, libtear_audit_path, libtear_det_path, tear_spawn_path, DetConfig, DetEnv,
+    DetMode, EngineKind, NetPolicy, TearShm, TimerMode, TEAR_DEFAULT_EPOCH_NS, TEAR_DEFAULT_SEED,
+};
+
+const DET_HELP: &str = "\
+tear det — Ring 0-2 determinism environment & in-place launcher
+
+USAGE:
+  tear det env  [--engine <node|bun|native|rust|swift>] [--timer-mode <off|external|auto>] [--seed <u64>] [--net <loopback|strict|inherit>] [--json]
+  tear det exec [--shm <path>] [--home <dir>] [--data-dir <dir>] [--shared-dir <dir>]
+                [--net <loopback|strict|inherit>] [--engine <node|bun|native|rust|swift>]
+                [--timer-mode <off|external|auto>] [--seed <u64>] [--vpid <u64>] [--no-namespaces] -- <prog> [args...]
+
+SUBCOMMANDS:
+  env   Resolve/extract the Ring-1 native shim and print the Ring 0-2 environment & engine flags
+  exec  Apply Ring 0-2 determinism settings and exec <prog> in place (preserving open fds such as Node IPC fd 3)";
+
+const ENV_HELP: &str = "\
+tear det env — print Ring 0-2 determinism environment and library paths
+
+USAGE:
+  tear det env [--engine <node|bun|native|rust|swift>] [--timer-mode <off|external|auto>] [--seed <u64>] [--net <loopback|strict|inherit>] [--json]
+
+OPTIONS:
+  --engine <node|bun|native|rust|swift>  Target runtime engine (default: native)
+  --timer-mode <off|external|auto>       Ring-1 timer virtualization mode (default: engine default)
+  --seed <u64>                           Initial RNG seed (default: TEAR_DEFAULT_SEED)
+  --net <loopback|strict|inherit>        Network policy: loopback (TEAR_NET_STRICT=1),
+                                         strict (TEAR_NET_STRICT=2), inherit (unset) (default: loopback)
+  --json                                 Emit structured JSON to stdout";
+
+const EXEC_HELP: &str = "\
+tear det exec — apply Ring 0-2 determinism and exec a command in place
+
+USAGE:
+  tear det exec [OPTIONS] -- <prog> [args...]
+
+OPTIONS:
+  --shm <path>                           Path to 4 KiB TEAR_SHM backing file
+  --home <dir>                           Isolated HOME (and XDG/Bun cache) directory
+  --data-dir <dir>                       Set TEAR_DATA_DIR (and default TMPDIR/TEMP/TMP) to <dir>
+  --tmp <dir>                            Set TMPDIR, TEMP, and TMP to <dir> (defaults to --data-dir)
+  --shared-dir <dir>                     Set TEAR_SHARED_DIR to <dir>
+  --net <loopback|strict|inherit>        Network policy (default: loopback)
+  --engine <node|bun|native|rust|swift>  Target engine (default: inferred from <prog>)
+  --timer-mode <off|external|auto>       Ring-1 timer virtualization mode (default: auto without --shm, engine default with --shm)
+  --seed <u64>                           Initial RNG seed (default: TEAR_DEFAULT_SEED)
+  --vpid <u64>                           Root virtual PID written to TEAR_SHM (2..=i32::MAX; requires --shm)
+  --no-namespaces                        Skip Linux user/net/uts unshare()";
+
+pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Ok(Outcome::Help(DET_HELP.to_owned()));
+    };
+    match sub.as_str() {
+        "-h" | "--help" | "help" => Ok(Outcome::Help(DET_HELP.to_owned())),
+        "env" => cmd_env(rest),
+        "exec" => cmd_exec(rest),
+        other => Err(CliError::new(format!(
+            "unknown 'tear det' subcommand {other:?}; run 'tear det --help'"
+        ))),
+    }
+}
+
+fn parse_engine(s: &str) -> CliResult<EngineKind> {
+    match s.to_ascii_lowercase().as_str() {
+        "node" | "nodejs" => Ok(EngineKind::Node),
+        "bun" => Ok(EngineKind::Bun),
+        "native" | "generic" => Ok(EngineKind::Generic),
+        "rust" => Ok(EngineKind::Rust),
+        "swift" => Ok(EngineKind::Swift),
+        _ => Err(CliError::new(format!(
+            "invalid --engine {s:?}; expected node, bun, native, rust, or swift"
+        ))),
+    }
+}
+
+/// Maps CLI `--net` flag to `NetPolicy`:
+/// - `loopback` -> `NetPolicy::Strict` (`TEAR_NET_STRICT=1`: external blocked, loopback allowed)
+/// - `strict`   -> `NetPolicy::LoopbackOnly` (`TEAR_NET_STRICT=2`: external + unallowlisted loopback blocked)
+/// - `inherit`  -> `NetPolicy::Inherit` (unset / 0)
+fn parse_net_policy(s: &str) -> CliResult<NetPolicy> {
+    match s.to_ascii_lowercase().as_str() {
+        "loopback" => Ok(NetPolicy::Strict),
+        "strict" => Ok(NetPolicy::LoopbackOnly),
+        "inherit" => Ok(NetPolicy::Inherit),
+        _ => Err(CliError::new(format!(
+            "invalid --net {s:?}; expected loopback, strict, or inherit"
+        ))),
+    }
+}
+
+fn parse_timer_mode(s: &str) -> CliResult<TimerMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "off" => Ok(TimerMode::Off),
+        "external" => Ok(TimerMode::External),
+        "auto" | "idle" => Ok(TimerMode::Auto),
+        _ => Err(CliError::new(format!(
+            "invalid --timer-mode {s:?}; expected off, external, or auto"
+        ))),
+    }
+}
+
+fn parse_u64_flag(flag: &str, s: &str) -> CliResult<u64> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| CliError::new(format!("invalid integer for {flag}: {s:?}")))
+    } else {
+        s.parse::<u64>()
+            .map_err(|_| CliError::new(format!("invalid integer for {flag}: {s:?}")))
+    }
+}
+
+fn take_opt<'a>(args: &'a [String], i: &mut usize, flag: &str) -> CliResult<&'a str> {
+    if let Some(val) = args[*i].strip_prefix(&format!("{flag}=")) {
+        *i += 1;
+        return Ok(val);
+    }
+    let Some(val) = args.get(*i + 1) else {
+        return Err(CliError::new(format!("missing value after {flag}")));
+    };
+    *i += 2;
+    Ok(val.as_str())
+}
+
+fn cmd_env(args: &[String]) -> CliResult<Outcome> {
+    let mut engine = EngineKind::Generic;
+    let mut timer_mode: Option<TimerMode> = None;
+    let mut seed = TEAR_DEFAULT_SEED;
+    let mut net_policy = NetPolicy::Strict; // default: loopback (TEAR_NET_STRICT=1)
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(Outcome::Help(ENV_HELP.to_owned())),
+            "--engine" => {
+                engine = parse_engine(take_opt(args, &mut i, "--engine")?)?;
+            }
+            s if s.starts_with("--engine=") => {
+                engine = parse_engine(take_opt(args, &mut i, "--engine")?)?;
+            }
+            "--timer-mode" => {
+                timer_mode = Some(parse_timer_mode(take_opt(args, &mut i, "--timer-mode")?)?);
+            }
+            s if s.starts_with("--timer-mode=") => {
+                timer_mode = Some(parse_timer_mode(take_opt(args, &mut i, "--timer-mode")?)?);
+            }
+            "--seed" => {
+                seed = parse_u64_flag("--seed", take_opt(args, &mut i, "--seed")?)?;
+            }
+            s if s.starts_with("--seed=") => {
+                seed = parse_u64_flag("--seed", take_opt(args, &mut i, "--seed")?)?;
+            }
+            "--net" => {
+                net_policy = parse_net_policy(take_opt(args, &mut i, "--net")?)?;
+            }
+            s if s.starts_with("--net=") => {
+                net_policy = parse_net_policy(take_opt(args, &mut i, "--net")?)?;
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unexpected argument for 'tear det env': {other:?}"
+                )));
+            }
+        }
+    }
+
+    let mut cfg = DetConfig::for_engine(engine, seed);
+    if let Some(tm) = timer_mode {
+        cfg.timer_mode = tm;
+    }
+    cfg.net_policy = net_policy;
+    let det_env = DetEnv::build(&cfg, None);
+
+    let tear_bin = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let det_lib = libtear_det_path().map(|p| p.to_string_lossy().into_owned());
+    let audit_lib = libtear_audit_path().map(|p| p.to_string_lossy().into_owned());
+    let tear_spawn = tear_spawn_path().map(|p| p.to_string_lossy().into_owned());
+
+    let mut env_obj = Map::new();
+    for (k, v) in &det_env.env {
+        env_obj.insert(k.clone(), Value::String(v.clone()));
+    }
+
+    let mut human = String::new();
+    if let Some(ref b) = tear_bin {
+        human.push_str(&format!("TEAR_BIN={b}\n"));
+    }
+    human.push_str(&format!("PLATFORM={}\n", std::env::consts::OS));
+    if let Some(ref lib) = det_lib {
+        human.push_str(&format!("DET_LIB={lib}\n"));
+    }
+    if let Some(ref alib) = audit_lib {
+        human.push_str(&format!("AUDIT_LIB={alib}\n"));
+    }
+    if let Some(ref sp) = tear_spawn {
+        human.push_str(&format!("TEAR_SPAWN={sp}\n"));
+    }
+    for (k, v) in &det_env.env {
+        human.push_str(&format!("{k}={v}\n"));
+    }
+    if !det_env.prepend_args.is_empty() {
+        human.push_str(&format!(
+            "PREPEND_ARGS={}\n",
+            det_env.prepend_args.join(" ")
+        ));
+    }
+
+    let mut payload = json!({
+        "tearBin": tear_bin,
+        "platform": std::env::consts::OS,
+        "detLib": det_lib,
+        "auditLib": audit_lib,
+        "env": Value::Object(env_obj),
+        "prependArgs": det_env.prepend_args,
+    });
+    if let Some(sp) = tear_spawn {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("tearSpawn".into(), Value::String(sp));
+        }
+    }
+
+    Ok(Outcome::Result {
+        verdict: Verdict::Pass,
+        human,
+        json: payload,
+    })
+}
+
+fn cmd_exec(args: &[String]) -> CliResult<Outcome> {
+    let sep = args.iter().position(|s| s == "--");
+    match sep {
+        Some(idx) => {
+            let tail: Vec<OsString> = args[idx + 1..].iter().map(OsString::from).collect();
+            command_exec_os(&args[..idx], Some(&tail))
+        }
+        None => command_exec_os(args, None),
+    }
+}
+
+pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> CliResult<Outcome> {
+    let Some(prog_and_args) = tail_os else {
+        if opt_args
+            .iter()
+            .any(|s| matches!(s.as_str(), "-h" | "--help"))
+        {
+            return Ok(Outcome::Help(EXEC_HELP.to_owned()));
+        }
+        return Err(CliError::new(
+            "missing '-- <prog> [args...]' for 'tear det exec'; run 'tear det exec --help'",
+        ));
+    };
+
+    let mut shm_path: Option<PathBuf> = None;
+    let mut home_dir: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut tmp_dir: Option<PathBuf> = None;
+    let mut shared_dir: Option<PathBuf> = None;
+    let mut net_policy = NetPolicy::Strict; // default: loopback (TEAR_NET_STRICT=1)
+    let mut engine: Option<EngineKind> = None;
+    let mut timer_mode: Option<TimerMode> = None;
+    let mut seed = TEAR_DEFAULT_SEED;
+    let mut seed_explicit = false;
+    let mut vpid: Option<u64> = None;
+    let mut no_namespaces = false;
+
+    let mut i = 0;
+    while i < opt_args.len() {
+        let arg = opt_args[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(Outcome::Help(EXEC_HELP.to_owned())),
+            "--shm" => shm_path = Some(PathBuf::from(take_opt(opt_args, &mut i, "--shm")?)),
+            s if s.starts_with("--shm=") => {
+                shm_path = Some(PathBuf::from(take_opt(opt_args, &mut i, "--shm")?));
+            }
+            "--home" => home_dir = Some(PathBuf::from(take_opt(opt_args, &mut i, "--home")?)),
+            s if s.starts_with("--home=") => {
+                home_dir = Some(PathBuf::from(take_opt(opt_args, &mut i, "--home")?));
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(take_opt(opt_args, &mut i, "--data-dir")?));
+            }
+            s if s.starts_with("--data-dir=") => {
+                data_dir = Some(PathBuf::from(take_opt(opt_args, &mut i, "--data-dir")?));
+            }
+            "--tmp" => {
+                tmp_dir = Some(PathBuf::from(take_opt(opt_args, &mut i, "--tmp")?));
+            }
+            s if s.starts_with("--tmp=") => {
+                tmp_dir = Some(PathBuf::from(take_opt(opt_args, &mut i, "--tmp")?));
+            }
+            "--shared-dir" => {
+                shared_dir = Some(PathBuf::from(take_opt(opt_args, &mut i, "--shared-dir")?));
+            }
+            s if s.starts_with("--shared-dir=") => {
+                shared_dir = Some(PathBuf::from(take_opt(opt_args, &mut i, "--shared-dir")?));
+            }
+            "--net" => net_policy = parse_net_policy(take_opt(opt_args, &mut i, "--net")?)?,
+            s if s.starts_with("--net=") => {
+                net_policy = parse_net_policy(take_opt(opt_args, &mut i, "--net")?)?;
+            }
+            "--engine" => engine = Some(parse_engine(take_opt(opt_args, &mut i, "--engine")?)?),
+            s if s.starts_with("--engine=") => {
+                engine = Some(parse_engine(take_opt(opt_args, &mut i, "--engine")?)?);
+            }
+            "--timer-mode" => {
+                timer_mode = Some(parse_timer_mode(take_opt(
+                    opt_args,
+                    &mut i,
+                    "--timer-mode",
+                )?)?);
+            }
+            s if s.starts_with("--timer-mode=") => {
+                timer_mode = Some(parse_timer_mode(take_opt(
+                    opt_args,
+                    &mut i,
+                    "--timer-mode",
+                )?)?);
+            }
+            "--seed" => {
+                seed = parse_u64_flag("--seed", take_opt(opt_args, &mut i, "--seed")?)?;
+                seed_explicit = true;
+            }
+            s if s.starts_with("--seed=") => {
+                seed = parse_u64_flag("--seed", take_opt(opt_args, &mut i, "--seed")?)?;
+                seed_explicit = true;
+            }
+            "--vpid" => {
+                vpid = Some(parse_u64_flag(
+                    "--vpid",
+                    take_opt(opt_args, &mut i, "--vpid")?,
+                )?)
+            }
+            s if s.starts_with("--vpid=") => {
+                vpid = Some(parse_u64_flag(
+                    "--vpid",
+                    take_opt(opt_args, &mut i, "--vpid")?,
+                )?);
+            }
+            "--no-namespaces" => {
+                no_namespaces = true;
+                i += 1;
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unexpected argument for 'tear det exec': {other:?}"
+                )));
+            }
+        }
+    }
+
+    let Some((prog, prog_args)) = prog_and_args.split_first() else {
+        return Err(CliError::new(
+            "missing <prog> after '--' in 'tear det exec'",
+        ));
+    };
+
+    let resolved_engine = engine.unwrap_or_else(|| detect_engine(Path::new(prog)));
+    if let Some(vp) = vpid {
+        if vp < 2 || vp > i32::MAX as u64 {
+            return Err(CliError::new(format!(
+                "invalid --vpid {vp}: must be in 2..={}",
+                i32::MAX
+            )));
+        }
+        if shm_path.is_none() {
+            return Err(CliError::new("--vpid requires --shm <path>"));
+        }
+    }
+
+    // Ensure SHM file is valid (initializing it if missing, undersized, or uninitialized)
+    // and keep CLI --seed / --vpid in lockstep with the SHM page.
+    let mut cfg = DetConfig::for_engine(resolved_engine, seed);
+    if let Some(tm) = timer_mode {
+        cfg.timer_mode = tm;
+    } else if shm_path.is_none() {
+        // Standalone `tear det exec` has no external SHM clock driver, so default to idle
+        // auto-advance so native timers (setTimeout, Bun.sleep, nanosleep) fire deterministically
+        // instead of hanging forever on a frozen clock.
+        cfg.timer_mode = TimerMode::Auto;
+    }
+    cfg.net_policy = net_policy;
+    if let Some(ref h) = home_dir {
+        cfg = cfg.with_home_dir(h);
+    }
+    if let Some(vp) = vpid {
+        cfg = cfg.with_vpid(vp as u32);
+    }
+    if no_namespaces {
+        cfg.enable_namespaces = false;
+    }
+
+    if let Some(ref shm_p) = shm_path {
+        match TearShm::open(shm_p) {
+            Ok(shm) => {
+                if seed_explicit {
+                    if shm.seed() != seed {
+                        shm.set_seed(seed);
+                        shm.set_rng_counter(0);
+                        shm.set_priv_rng_counter(0);
+                    }
+                } else {
+                    cfg.seed = shm.seed();
+                }
+                if let Some(vp) = cfg.vpid {
+                    shm.set_vpid(vp);
+                }
+            }
+            Err(_) => {
+                if let Some(parent) = shm_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        CliError::new(format!(
+                            "failed to create directory {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                let shm = TearShm::create(
+                    shm_p,
+                    cfg.seed,
+                    TEAR_DEFAULT_EPOCH_NS,
+                    DetMode::Patch,
+                    cfg.timer_mode,
+                )
+                .map_err(|e| {
+                    CliError::new(format!(
+                        "failed to create TEAR_SHM {}: {e}",
+                        shm_p.display()
+                    ))
+                })?;
+                if let Some(vp) = cfg.vpid {
+                    shm.set_vpid(vp);
+                }
+            }
+        }
+    }
+
+    let det_env = DetEnv::build(&cfg, shm_path.as_deref());
+
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    if let Some(ref dd) = data_dir {
+        extra_env.push(("TEAR_DATA_DIR".into(), dd.to_string_lossy().into_owned()));
+    }
+    if let Some(td) = tmp_dir.as_ref().or(data_dir.as_ref()) {
+        let s = td.to_string_lossy().into_owned();
+        extra_env.push(("TMPDIR".into(), s.clone()));
+        extra_env.push(("TEMP".into(), s.clone()));
+        extra_env.push(("TMP".into(), s));
+    }
+    if let Some(ref sd) = shared_dir {
+        extra_env.push(("TEAR_SHARED_DIR".into(), sd.to_string_lossy().into_owned()));
+    }
+
+    let scrub_tear_seed = shm_path.is_some();
+    exec_in_place(prog, prog_args, &det_env, &extra_env, scrub_tear_seed)
+}
+
+#[cfg(target_os = "linux")]
+fn exec_in_place(
+    prog: &OsStr,
+    prog_args: &[OsString],
+    det_env: &DetEnv,
+    extra_env: &[(String, String)],
+    scrub_tear_seed: bool,
+) -> CliResult<Outcome> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = Command::new(prog);
+    cmd.args(&det_env.prepend_args);
+    cmd.args(prog_args);
+    if scrub_tear_seed {
+        cmd.env_remove("TEAR_SEED");
+    }
+    for (k, v) in &det_env.env {
+        cmd.env(k, v);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    tear_det::sandbox::apply_in_current_process(&det_env.sandbox);
+    let err = cmd.exec();
+    Err(CliError::new(format!("failed to exec {prog:?}: {err}")))
+}
+
+#[cfg(target_os = "macos")]
+fn exec_in_place(
+    prog: &OsStr,
+    prog_args: &[OsString],
+    det_env: &DetEnv,
+    extra_env: &[(String, String)],
+    scrub_tear_seed: bool,
+) -> CliResult<Outcome> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = det_env.build_command_os(prog, prog_args);
+    if scrub_tear_seed {
+        cmd.env_remove("TEAR_SEED");
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let err = cmd.exec();
+    Err(CliError::new(format!("failed to exec {prog:?}: {err}")))
+}
+
+#[cfg(windows)]
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_owned();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn exec_in_place(
+    prog: &OsStr,
+    prog_args: &[OsString],
+    det_env: &DetEnv,
+    extra_env: &[(String, String)],
+    scrub_tear_seed: bool,
+) -> CliResult<Outcome> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    extern "system" {
+        fn GetStartupInfoW(lp_startup_info: *mut StartupInfoW);
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut c_void,
+            lp_thread_attributes: *mut c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let mut full_args: Vec<String> = Vec::new();
+    let det_dll = det_env
+        .env
+        .iter()
+        .find(|(k, _)| k == "TEAR_DET_LIB")
+        .map(|(_, v)| v.as_str());
+    if let Some(dll) = det_dll {
+        if let Some(launch_bin) = tear_det::tear_launch_path() {
+            full_args.push(launch_bin.to_string_lossy().into_owned());
+            full_args.push("--dll".into());
+            full_args.push(dll.to_owned());
+            full_args.push("--".into());
+        }
+    }
+    full_args.push(prog.to_string_lossy().into_owned());
+    full_args.extend(det_env.prepend_args.iter().cloned());
+    full_args.extend(prog_args.iter().map(|a| a.to_string_lossy().into_owned()));
+
+    let cmdline = full_args
+        .iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut cmdline_w: Vec<u16> = std::ffi::OsStr::new(&cmdline)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Merge current environment + det_env + extra_env (case-insensitive key replacement on Windows)
+    let mut merged: Vec<(String, String)> = std::env::vars().collect();
+    if scrub_tear_seed {
+        merged.retain(|(ek, _)| !ek.eq_ignore_ascii_case("TEAR_SEED"));
+    }
+    for (k, v) in det_env.env.iter().chain(extra_env.iter()) {
+        if let Some(slot) = merged.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            slot.1 = v.clone();
+        } else {
+            merged.push((k.clone(), v.clone()));
+        }
+    }
+    let mut env_block: Vec<u16> = Vec::new();
+    for (k, v) in &merged {
+        env_block.extend(std::ffi::OsStr::new(k).encode_wide());
+        env_block.push(b'=' as u16);
+        env_block.extend(std::ffi::OsStr::new(v).encode_wide());
+        env_block.push(0);
+    }
+    env_block.push(0);
+
+    // SAFETY: Win32 CreateProcessW forwarding parent CRT lpReserved2 (NODE_CHANNEL_FD=3) and std handles.
+    unsafe {
+        let mut parent_si: StartupInfoW = std::mem::zeroed();
+        parent_si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        GetStartupInfoW(&mut parent_si);
+
+        let mut si: StartupInfoW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        si.cb_reserved2 = parent_si.cb_reserved2;
+        si.lp_reserved2 = parent_si.lp_reserved2;
+        if (parent_si.dw_flags & STARTF_USESTDHANDLES) != 0 {
+            si.dw_flags |= STARTF_USESTDHANDLES;
+            si.h_std_input = if parent_si.h_std_input.is_null() {
+                GetStdHandle(STD_INPUT_HANDLE)
+            } else {
+                parent_si.h_std_input
+            };
+            si.h_std_output = if parent_si.h_std_output.is_null() {
+                GetStdHandle(STD_OUTPUT_HANDLE)
+            } else {
+                parent_si.h_std_output
+            };
+            si.h_std_error = if parent_si.h_std_error.is_null() {
+                GetStdHandle(STD_ERROR_HANDLE)
+            } else {
+                parent_si.h_std_error
+            };
+        }
+
+        let mut pi: ProcessInformation = std::mem::zeroed();
+        let ok = CreateProcessW(
+            std::ptr::null(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1, // bInheritHandles = TRUE (no PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+            CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_mut_ptr().cast(),
+            std::ptr::null(),
+            &mut si,
+            &mut pi,
+        );
+        if ok == 0 {
+            return Err(CliError::new(format!(
+                "CreateProcessW failed for {prog:?} (win32 error {})",
+                GetLastError()
+            )));
+        }
+        WaitForSingleObject(pi.h_process, INFINITE);
+        let mut code: u32 = 1;
+        GetExitCodeProcess(pi.h_process, &mut code);
+        CloseHandle(pi.h_thread);
+        CloseHandle(pi.h_process);
+        std::process::exit(code as i32);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn exec_in_place(
+    prog: &OsStr,
+    prog_args: &[OsString],
+    det_env: &DetEnv,
+    extra_env: &[(String, String)],
+    scrub_tear_seed: bool,
+) -> CliResult<Outcome> {
+    let mut cmd = det_env.build_command_os(prog, prog_args);
+    if scrub_tear_seed {
+        cmd.env_remove("TEAR_SEED");
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| CliError::new(format!("failed to spawn {prog:?}: {e}")))?;
+    std::process::exit(status.code().unwrap_or(1));
+}

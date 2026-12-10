@@ -1,0 +1,1842 @@
+{
+ "note": "Stateful tpbt1_ token vectors carried over from the property-based testing spec when stateful tapes moved into tear-mbt-core. Byte-for-byte golden: decode, compare, re-encode.",
+ "cases": [
+  {
+   "id": "token_stateful_valid_000",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEBAAAAAAAAAAAArVlVNw",
+   "decoded": {
+    "version": 1,
+    "seed": "0",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 0,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": []
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_001",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEPAAAAAAAAAGUC8PDw8PDw8PACAAEEAAIFEAAAAgABAAACAgEDAAACAAEAAgAAAAEAAQDb3mwx",
+   "decoded": {
+    "version": 1,
+    "seed": "101",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 2,
+      "swarmMask": "17361641481138401520"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "4",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "5",
+          "width": "16",
+          "shrinkToward": "0"
+         },
+         {
+          "value": "0",
+          "width": "2",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 2
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "1",
+         "width": "3",
+         "shrinkToward": "0"
+        },
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "0",
+        "width": "2",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [],
+        "spans": []
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "1",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_002",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEDpNLgig4h8NQAdvkWkQ",
+   "decoded": {
+    "version": 1,
+    "seed": "11876802050876633300",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 0,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": []
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_003",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEN7mJ08pUOyWECclTi3lAnz-UBAQADAAEACgABAAABAQACADWKslI",
+   "decoded": {
+    "version": 1,
+    "seed": "17177420513976174945",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 2,
+      "swarmMask": "8238459062822883301"
+     },
+     "steps": [
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_004",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEHs0e04ZYVD4sDAgAAAwABAAoAAQAAAQEAAgABAQMAAQEKAAEAAAEBAAIAoOHq7A",
+   "decoded": {
+    "version": 1,
+    "seed": "12918492937114161035",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 3,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_005",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEJLidTM1y7aWv7h8rrnL62QwMAAAMAAQAKAAEAAAEBAAIAAAEDAAEBCgABAAABAQACAAECAwABAgoAAQAAAQEAAgCIISSr",
+   "decoded": {
+    "version": 1,
+    "seed": "3325718329900624235",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 0,
+      "swarmMask": "18124678338671720003"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_006",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEHGySWNZFyP5EBBAAAAwABAAoAAQAAAQEAAgAAAQMAAQEKAAEAAAEBAAIAAAIDAAECCgABAAABAQACAAEAAwABAwoAAQAAAQEAAgBcbdgS",
+   "decoded": {
+    "version": 1,
+    "seed": "1955853295003254673",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 1,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "3",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_007",
+   "valid": true,
+   "token": "tpbt1_VFBCVAENjxd1sY0CVCkCcrDdVZNrjvsFAAADAAEACgABAAABAQACAAABAwABAQoAAQAAAQEAAgAAAgMAAQIKAAEAAAEBAAIAAAADAAEDCgABAAABAQACAAEBAwABBAoAAQAAAQEAAgBYz5zd",
+   "decoded": {
+    "version": 1,
+    "seed": "10310839277323441193",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 2,
+      "swarmMask": "8264348675840118523"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "3",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "4",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_008",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEDVclXWf7Y550AjIMHCA",
+   "decoded": {
+    "version": 1,
+    "seed": "6181568007582050205",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 0,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": []
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_009",
+   "valid": true,
+   "token": "tpbt1_VFBCVAENHzKOzsGkrGIEr6frxGVRzGMBAQADAAEACgABAAABAQACABxZLZA",
+   "decoded": {
+    "version": 1,
+    "seed": "2248016182674500706",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 4,
+      "swarmMask": "12657344506494045283"
+     },
+     "steps": [
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_010",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEHA-Lx97tAEHcBAgAAAwABAAoAAQAAAQEAAgABAQMAAQEKAAEAAAEBAAIAkgIPtQ",
+   "decoded": {
+    "version": 1,
+    "seed": "280052173151146103",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 1,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_011",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEJIzVgMZ7FRCI9kWa05yiCMwMAAAMAAQAKAAEAAAEBAAIAAAEDAAEBCgABAAABAQACAAECAwABAgoAAQAAAQEAAgAraq3p",
+   "decoded": {
+    "version": 1,
+    "seed": "2537039731326534690",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 0,
+      "swarmMask": "4436440035094987315"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_012",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEHEZYBRvYgFNkDBAAAAwABAAoAAQAAAQEAAgAAAQMAAQEKAAEAAAEBAAIAAAIDAAECCgABAAABAQACAAEAAwABAwoAAQAAAQEAAgA915kj",
+   "decoded": {
+    "version": 1,
+    "seed": "1267201749440009433",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 3,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "3",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_013",
+   "valid": true,
+   "token": "tpbt1_VFBCVAENQp0Fhm6jwdUEzQ0MLHHRFHMFAAADAAEACgABAAABAQACAAABAwABAQoAAQAAAQEAAgAAAgMAAQIKAAEAAAEBAAIAAAADAAEDCgABAAABAQACAAEBAwABBAoAAQAAAQEAAgClfDtp",
+   "decoded": {
+    "version": 1,
+    "seed": "4799998852786799061",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 4,
+      "swarmMask": "14775479337500087411"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "3",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "4",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_014",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEDSutjhtVSAesADhJLsA",
+   "decoded": {
+    "version": 1,
+    "seed": "5398518009089360363",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 0,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": []
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_015",
+   "valid": true,
+   "token": "tpbt1_VFBCVAENbR0zGAnH3H4Cou4FdLajE9UBAQADAAEACgABAAABAQACALXmZyQ",
+   "decoded": {
+    "version": 1,
+    "seed": "7862496702795078782",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 2,
+      "swarmMask": "11740327277439947733"
+     },
+     "steps": [
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_016",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEHpfTa2dXesnYDAgAAAwABAAoAAQAAAQEAAgABAQMAAQEKAAEAAAEBAAIARqbN9A",
+   "decoded": {
+    "version": 1,
+    "seed": "11958423539706409590",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 3,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_017",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEJ_TJoft6BKxuEAKtXN6LoLwMAAAMAAQAKAAEAAAEBAAIAAAEDAAEBCgABAAABAQACAAECAwABAgoAAQAAAQEAAgD3ltDC",
+   "decoded": {
+    "version": 1,
+    "seed": "18244759934539475739",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 0,
+      "swarmMask": "9511790804090415151"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_018",
+   "valid": true,
+   "token": "tpbt1_VFBCVAEHvUcWuBlKVDABBAAAAwABAAoAAQAAAQEAAgAAAQMAAQEKAAEAAAEBAAIAAAIDAAECCgABAAABAQACAAEAAwABAwoAAQAAAQEAAgCYIhvK",
+   "decoded": {
+    "version": 1,
+    "seed": "13638894976468931632",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "healAndDrain",
+      "faultBudget": 1,
+      "swarmMask": "18446744073709551615"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "3",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_stateful_valid_019",
+   "valid": true,
+   "token": "tpbt1_VFBCVAENsD8oGaaPIhYCu5ngF4-G2nkFAAADAAEACgABAAABAQACAAABAwABAQoAAQAAAQEAAgAAAgMAAQIKAAEAAAEBAAIAAAADAAEDCgABAAABAQACAAEBAwABBAoAAQAAAQEAAgAhG83N",
+   "decoded": {
+    "version": 1,
+    "seed": "12699913564841779734",
+    "tape": {
+     "kind": "stateful",
+     "header": {
+      "endingMode": "stopDead",
+      "faultBudget": 2,
+      "swarmMask": "13518082148326103673"
+     },
+     "steps": [
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "0",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "1",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "2",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "2",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "fuzz",
+       "actionChoice": {
+        "value": "0",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "3",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      },
+      {
+       "phase": "heal",
+       "actionChoice": {
+        "value": "1",
+        "width": "3",
+        "shrinkToward": "0"
+       },
+       "argsTape": {
+        "atoms": [
+         {
+          "value": "4",
+          "width": "10",
+          "shrinkToward": "0"
+         }
+        ],
+        "spans": [
+         {
+          "kind": "arg",
+          "start": 0,
+          "end": 1
+         }
+        ]
+       },
+       "schedTape": [
+        {
+         "value": "0",
+         "width": "2",
+         "shrinkToward": "0"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "token_malformed_stateful_flag_on_plain",
+   "valid": false,
+   "token": "tpbt1_VFBCVAECAAAAAAAAAAAAAAqHSew",
+   "reason": "drained bit set when is_stateful == 0"
+  }
+ ]
+}

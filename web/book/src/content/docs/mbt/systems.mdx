@@ -1,0 +1,377 @@
+---
+title: Deterministic systems
+description: "Test several apps that talk to each other as one deterministic system: one test composes process hosts, and tear decides every message, clock reading and scheduling choice between them."
+sidebar:
+  order: 3
+---
+
+import { Aside, FileTree, Steps } from '@astrojs/starlight/components';
+
+A **system** is several apps tested together by **one test**: a chat client and its server, a Worker and the Durable Objects behind it, a web page and its backend. tear starts each app in a [process host](/tear-docs/mbt/hosts/) of its own and becomes everything between them: every message one app sends another, every clock reading and every scheduling decision goes through tear, which decides and records it. So a race between two apps (the server's response reaching the client after a streamed event it should have followed) is found, replays exactly from its token, and shrinks to the one decision that matters.
+
+The test lives in a `*.system.ts` file. It composes process hosts with `hosts`, declares who may talk to whom with `links`, and reads the real apps: a choice is offered only when the apps allow it, and `check` compares their snapshots at quiet. A test whose hosts are all local (`host({...})`) uses the same hooks in one process; this page is about the process-host case.
+
+<Aside type="tip" title="When to use this">
+- Your bug lives **between** apps: a client and a server disagree after some interleaving of responses, events and WebSocket frames; two requests reach a Durable Object in an order that sells a seat twice.
+- You want a multi-process TypeScript or Cloudflare app to run **deterministically**, natively: the same token, the same run, every time (`--twice` proves it).
+- The apps are plain Bun or Node code, or Effect apps, and you'd rather not change them: tear intercepts their traffic at the runtime ([Adapters](/tear-docs/mbt/adapters/)).
+
+**When not to:** one app and its own concurrency is a local-host test, one `*.tear.ts` file, with [`concurrency`](/tear-docs/mbt/concurrency/) or a scheduler. An app that only calls outside services (an LLM API, payments) needs those as [external services](/tear-docs/mbt/external-services/) or a fake host, not a second real app.
+</Aside>
+
+## One app, or a system
+
+Which shape to pick, lightest first:
+
+| What you're testing | Pick | Why |
+|---|---|---|
+| Pure functions, parsers, codecs, retry math | **`@anomaly/tear/pbt`** (or `tear-pbt`, `TearPBT`) property tests | In-process and fastest, in your own test runner; one input at a time, no history. |
+| One in-process stateful object or library: a cache, a pool, a queue, a state machine | **`*.tear.ts` with `host({...})`** | One file, lightweight: sequences of actions, concurrency and the host's task order against one app. |
+| Several nodes: client and server, a UI and its backend, Cloudflare Workers and Durable Objects, a browser | **`*.system.ts` with process hosts** | A process per host, every message through tear's in-band switch, one global virtual clock `T`, `--record` and `tear view`. |
+
+Both are the same test API and the same [host protocol](/tear-docs/reference/host-protocol/); a local-host test is a system with one node.
+
+## Concepts
+
+| Term | Meaning |
+|---|---|
+| **Node** | What messages address: `client`, `server`, `worker`, `do:Inventory/concert-42`. Static (a host declares it) or dynamic (a host creates it on demand). |
+| **Host** | One process tear starts: a [platform adapter](/tear-docs/mbt/adapters/) (entry points, nodes, all I/O) and a runtime adapter (clock, randomness, task order). A host holds one node or many. |
+| **Link** | A declared permission: node A may open connections to node B, or to fake service S. |
+| **Message** | One unit of traffic between nodes: an HTTP request, response, stream chunk or reset, a WebSocket open, frame or close, a platform call or queue message. |
+| **Switch** | tear's queue of undelivered messages, per connection, and its delivery decisions. |
+| **Turn** | tear delivers one ready item (a message, or "your timers are due") to one node, which runs until it's quiet. |
+| **Quiet** | A node: no runnable task, no timer due now, no queued event or pending I/O. The system: every node quiet and no message ready. |
+| **Choice point** | Two or more ready items (or tasks, or gate events). The stream's strategy picks one, and the pick is recorded. |
+| **`T`** | The global virtual clock: Unix-epoch nanoseconds, starting at 2026-01-01T00:00:00Z. |
+
+## The test file
+
+`examples/two-host-race` is a plain Bun chat server and a plain TypeScript client, with a fake LLM. Nothing in `app/` imports tear.
+
+<FileTree>
+- examples/two-host-race/
+  - app/
+    - server.ts `Bun.serve`: `GET /event` (SSE), `POST /session/:id/message` (streams the LLM reply), `POST /session/:id/abort`
+    - client.ts `fetch` and SSE, a 10 ms UI flush; planted bugs
+  - hosts/
+    - client.ts `js({ … })`
+    - server.ts `js({ … })`
+  - chat.system.ts the test: hosts, links, services, choices, reply, check
+</FileTree>
+
+```ts title="examples/two-host-race/chat.system.ts (trimmed)"
+import { assert, choice, expect, reply, test, type Choice, type ReplyPart, type World } from "@anomaly/tear/mbt";
+import { clientHost } from "./hosts/client.ts";
+import { serverHost } from "./hosts/server.ts";
+
+type Act = { client: { kind: "type"; text: string } | { kind: "esc" } }
+  | { llm: { call: string; part: ReplyPart } }
+  | { env: { kind: "advance"; by: { ms: number } } };
+
+export default test<Act>({
+  id: "two-host-chat",
+  maxSteps: 12,
+  bug: "response-clobbers-sse",
+  hosts: { client: clientHost, server: serverHost },
+  services: ["llm"],
+  links: { client: ["server"], server: ["llm"] },
+  horizonMs: 250,
+  state: () => ({ streaming: [] as string[] }),
+  choices(w) {
+    const { client } = w.snapshots as { client: { busy: boolean } };
+    const out: Choice<Act>[] = [];
+    if (!client.busy) out.push(choice({ client: { kind: "type", text: "hi" } }, 3));
+    for (const call of w.calls) {
+      if (!w.state.streaming.includes(call.id)) out.push(choice({ llm: { call: call.id, part: reply.sseHead() } }));
+      else out.push(choice({ llm: { call: call.id, part: reply.cut() } }));
+    }
+    return out;
+  },
+  act(w, action) {
+    if ("client" in action) w.hosts.client.send(action.client);
+    else if ("llm" in action) w.services.llm.reply(action.llm.call, action.llm.part);
+    else w.env.advance(action.env.by.ms);
+  },
+  reply(w, sent, value) {
+    if ((sent.action as { kind?: string }).kind === "type") {
+      expect(value, "submitted").toEqual({ submitted: true });
+    }
+  },
+  check(w) {
+    const { client, server } = w.snapshots as any;
+    expect(client.busy, "busy-agrees").toEqual(server.sessions.s1?.busy ?? false);
+    assert(!client.busy || server.sessions.s1, "session-exists", "the client is busy with no session");
+  },
+});
+```
+
+- **`hosts`**: each key is one host process. A host made by `js()` or `effectHost()` holds one node named after its key by default; a `cloudflare()` host holds the `worker` node and creates Durable Object nodes as it goes; a [`browser()`](/tear-docs/mbt/browser/) host holds one node, a page in headless Chromium.
+- **`links`**: who may open connections to whom: node names, fake service names, or patterns for dynamic nodes ending in `*` (`do:Inventory/*`), and `a|b` for either. Any other traffic fails the step as `unhooked-traffic`. A response travels back on its request's connection and needs no link of its own.
+- **`services`**: the fake services the system opens stand-ins for (`llm`). A host and a service can't share a name, and `env` is reserved.
+- **`horizonMs`** (optional, default 250): how far time moves by itself per step ([Time](#time)). `0` holds time, so the test decides when it moves.
+- **`concurrency`** is refused: a system runs one action per step. Concurrency is for local-host `*.tear.ts` tests, where one host's actions share a tick.
+
+Every host process imports the whole test file, so host modules must load their app from `start` (by path or a dynamic `import()`), never at the top level: the hooks must be in place first, and each trial gets a fresh app.
+
+The hosts are a few lines each, because the adapters do the work: intercepting `fetch`, capturing `Bun.serve`, patching `Date` and timers. The server is loaded by path, after the hooks, so the app needs no changes:
+
+```ts title="examples/two-host-race/hosts/server.ts"
+import { js } from "@anomaly/tear/host/js";
+import type * as ServerApp from "../app/server.ts";
+
+export const serverHost = js<typeof ServerApp>({
+  // By path, never imported statically: it loads after the hooks, fresh for every trial.
+  main: new URL("../app/server.ts", import.meta.url),
+  env: ({ urls }) => ({ LLM_URL: urls["llm"]! }),
+  observe: (app) => app.snapshot(),
+});
+```
+
+Neither host names a runtime, so both run on `builtins()`, the runtime for plain promises and timers. `ctx.urls` holds every peer's and fake service's address as the switch knows it (`http://server.tear.test`, `http://llm.tear.test`); nothing binds a port. Every option is in [Platform and runtime adapters](/tear-docs/mbt/adapters/).
+
+## The test
+
+### `World`
+
+Every hook receives a `World<S>`:
+
+| Field | Meaning |
+|---|---|
+| `state` | The test's optional state, made by `state()` at open and kept in the driver process. |
+| `step` | 0 at boot, then 1, 2, … for each step. |
+| `seed`, `bug`, `nowNs` | The trial's seed, planted bug and clock. |
+| `snapshots` | Every node's snapshot at global quiet, keyed by node: `{ client: …, server: …, "do:Inventory/concert-42": … }`. |
+| `calls` | The calls the hosts opened at fake services that are still open, in arrival order. |
+| `events` | The events the hosts emitted during this step (`ctx.emit` and `w.emit`). |
+| `deliveries` | The messages the switch delivered during this step (during boot, for the boot check), in delivery order: `{ from, to, label, conn, kind, tNs, payload }`. `label` is the stable switch label (`server>client:chunk GET /event`); `payload` is the message in the host protocol's shape (`{ kind: "chunk", body: { text } }`). |
+| `hosts` | Each host's send handle: `w.hosts.client.send(action)`. |
+| `services` | Each declared service's reply handle: `w.services.llm.reply(call, part)`. |
+| `env` | The environment's commands: `hold`, `release`, `advance`, `cut`, `restart`, `evict`. |
+| `apps` | Empty: a process host's app stays in its own process. |
+
+### `choices(w)`
+
+`choices` returns the actions that are legal now. It is synchronous and read-only: it may read the app's snapshots, the open calls and `w.state`; it may not act on the app or move the clock. An empty list ends the trial early, and a trial that ends this way passes.
+
+An action's outer key is where it goes:
+
+| Key | Goes to | Its tag |
+|---|---|---|
+| a host (`client`, `server`) | that host's `act` | `client/type` |
+| a fake service (`llm`, `payments`) | tear: the step's action delivers a reply part to one open call | `llm/chunk` |
+| `env` | tear: the switch or the clock ([below](#environment-commands)) | `env/advance` |
+
+Tags are route-qualified (`<route>/<kind>`), so `--weight client/esc=0` and failure identities stay per action.
+
+### Sends and replies
+
+A host action is a send. `w.hosts.client.send(action)` returns its `Sent` immediately; the host performs it after `act` returns. When the reply arrives, `reply(w, sent, reply)` runs:
+
+```ts title="examples/seat-booking/booking.system.ts (excerpt)"
+function onReply(_w: World, sent: Sent, value: unknown): void {
+  learnReply(sent.action as Act, value);
+  if ((sent.action as { readonly kind?: unknown }).kind === "redeliver") {
+    const redelivered = (value as { redelivered?: unknown } | undefined)?.redelivered;
+    assert(typeof redelivered === "number" && redelivered > 0, "redelivered", "the queue redelivered nothing");
+  }
+}
+```
+
+If `act` is omitted, an action `{ <host>: x }` is sent by its key, `{ <service>: { call, part } }` answers a call, and `{ env: { kind, … } }` moves the environment. A reply may arrive several steps after its send; `sent.step` records the step it was sent in, and a failure names both: `reply to client/pay (sent in step 2)`.
+
+A send still pending at the trial's end fails as `pending-act:<host>:<tag>`, unless the test sets `allowPending: true`. A send is pending while an open fake-service call, held traffic or a timer explains it; anything else is a bug.
+
+### Open calls and service actions
+
+A call is what a host opened at a stand-in service: `{ id, service, method, path, headers, body, started }`. The engine assigns `id` in arrival order (`llm#1`, `llm#2`, …), deterministically, so an action can address it:
+
+```ts
+{ llm: { call: "llm#1", part: reply.sseJson({ delta: "Hel" }) } }
+```
+
+`started` is false until the first bytes go out. `body` is `null` when empty, the parsed JSON when the content type is JSON and it parses, the UTF-8 string when it's valid text, and `{ bytes: "<base64>" }` otherwise. A call that is answered, ended or cut drops out of `calls`; a request nobody answers stays there, and the test can assert on it.
+
+`reply.*` builds parts: `reply.json`, `reply.sseHead`, `reply.sseJson`, `reply.ndjsonHead`, `reply.ndjson`, `reply.shellExit`, `reply.end` and `reply.cut` among them. [External services](/tear-docs/mbt/external-services/) has the whole list.
+
+### `reply(w, sent, reply)`
+
+`reply` runs once per host reply that arrived during the step, in completion order. Update `w.state` and assert on the reply. A mismatch fails the step with an identity such as `assert:submitted` or `assert:reply@/status`.
+
+### `check(w)`
+
+`check` runs at global quiet after boot and after every step. Read the snapshots and assert. An assertion that fails is a step failure; its identity is the assertion's name, plus the first differing path when it compared two values.
+
+### Optional state
+
+`state()` makes the test's own state at open, in the driver process, and every hook can update it. Leave it out and `w.state` is `undefined`. State is never used to predict a reply: it records what the snapshots don't show (which stream got its head, what the user asked for) and lets `check` compare the two. It must be JSON, and writing to it in `check` throws.
+
+## The driver and the hosts
+
+A system run starts **one process per host** (`TEAR_ROLE=host`, `TEAR_HOST=<name>`) and **one driver process** for the test (`TEAR_ROLE=driver`). The driver imports the `*.system.ts` file normally, in the same runtime as the hosts: there is no purity rule and no bundling of the test, so the test can import app types and helpers. Each host process imports the same file to find its host, and serves the app.
+
+The driver and tear speak the same host protocol, with driver ops: `describe`, `open {seed, bug}`, `choices {world}`, `act {world, actions}` → `{ commands, state }`, `reply {world, sent, reply}` → state, `check {world}` and `close`. `world` carries `{step, snapshots, calls, events, deliveries, nowNs}`; the test's state stays in the driver. The test's metadata (id, description, max steps, bug, services, hosts, allowPending) is read from the file without starting any app; `concurrency` is refused for a system.
+
+## Running a system
+
+```sh
+tear test examples/two-host-race/chat.system.ts --plant-bug --runs 50 --schedule pct
+```
+
+```text
+FAIL test two-host-chat (system chat.system.ts (hosts client, server)): 2 runs, 19 steps
+  failed: assert:busy-agrees (assert)
+    check: expected true, observed false
+    expected: true
+    observed: false
+    at value: expected true, observed false
+    client/type {"client":{"kind":"type","text":"hi"}}   [switch 1]
+       state: {"streaming":[],"cancelled":false}
+  replay: tear test examples/two-host-race/chat.system.ts --test two-host-chat --plant-bug --replay tpbt1_VFBCVAEBqgarYNsGQZEBQAAEAAAAAAEGc3dpdGNoAQABAQIuc2VydmVyPmNsaWVudDpyZXNwb25zZSBQT1NUIC9zZXNzaW9uLyovbWVzc2FnZR5zZXJ2ZXI-Y2xpZW50OmNodW5rIEdFVCAvZXZlbnQ3Hkls
+```
+
+Read it as: the client typed "hi", one switch decision delivered the server's response ahead of its SSE event, and at quiet the client no longer showed busy while the server still did. The failure shrinks to that one action and one decision on the `switch` stream. The replay runs the same steps against the same apps; add `--twice` to run it twice and compare every exchange:
+
+```text
+$ tear test examples/two-host-race/chat.system.ts --test two-host-chat --plant-bug --replay tpbt1_VFBCVAEBqgarYNsGQZEBQ… --twice
+FAIL replay two-host-chat (system chat.system.ts (hosts client, server))
+  failed: assert:busy-agrees (assert)
+    …
+  --twice: both runs made the same 23 exchanges
+
+$ tear test examples/two-host-race/chat.system.ts --test two-host-chat --fixed --replay tpbt1_VFBCVAEBqgarYNsGQZEBQ…
+PASS replay two-host-chat (system chat.system.ts (hosts client, server))
+  replayed 1 steps; no failure
+```
+
+**`--twice`** runs the whole thing twice and compares every request and reply between tear and the hosts (hashed); if anything differs, it names the first exchange that did, which is where to look for a source of nondeterminism the adapters don't cover. It works for exploring runs, `--replay` and `--shrink`.
+
+**`--keep-going`** runs every trial of a batch instead of stopping at the first failure, keeps the first trial of each distinct [failure identity](/tear-docs/mbt/failures/), shrinks it, and reports each with its own replay command. **`--quiet-runs N`** stops after `N` trials with nothing new.
+
+With no file named, `tear test` finds `*.system.ts` files around the current directory and runs them with the other tests.
+
+<Aside type="caution" title="Pass --schedule to explore orderings">
+Without `--schedule`, every stream runs its **default order** (messages delivered oldest first, gate events and fibers in their default order), so only actions vary. `tear test chat.system.ts --bug-name response-clobbers-sse --runs 20` may pass; with `--schedule pct` the switch explores delivery orders and the race appears.
+</Aside>
+
+## How a step runs
+
+<Steps>
+
+1. **Choose one action** from the test's `choices`, and draw this step's streams: the switch's, and each node's platform and runtime streams. A replay uses the recorded decisions instead.
+
+2. **Act.** The driver runs `act` for every drawn action in one tick and returns the commands it recorded: sends, service replies and environment changes, in call order. tear performs them: a send is an `act` on its node, a service reply goes to the call, an `env` change moves the switch or the clock.
+
+3. **Settle globally.** While something is ready (the head of an unheld connection, or a node whose timers are due at `T`), deliver it in a `turn`; when two or more are ready, that's a choice point and the switch's strategy picks. When nothing is ready the system is quiet, and time may move ([below](#time)). A step that takes more than 10,000 turns fails as `no-quiet`.
+
+4. **Observe** every node with `settle`, in declaration order (skipping a node that ran no turn and saw no clock move since it was last observed).
+
+5. **Reply and check.** The test's `reply` runs for each host reply that arrived during the step, then `check` runs at quiet. Assertions compare the real apps; failures carry structured expected and observed values.
+
+6. **Record** each stream's deviations into the step's frame of the token.
+
+</Steps>
+
+## Time
+
+- **One global clock `T`**, owned by tear and sent with every request as `nowNs`. Hosts never move their own clocks; their clocks (`Date`, `performance.now`, timers, Effect's `Clock`) read `T`, and each reply reports every node's earliest timer.
+- **Time moves by itself at quiet.** When the whole system is quiet and some node has a timer due within the **horizon** of the step's starting time (250 ms by default, `horizonMs` in `test()`), tear moves `T` to the earliest one, that node gets a `timers` turn, and settling continues. A ready message or runnable task always goes before a timer, and the clock moves to exactly the earliest due timer, never past it.
+- **Why the horizon is short.** Debounces, batching flushes and short UI timers just happen, and the test never mentions them: its `check` sees the state after they fired. Timers measured in seconds (request timeouts, retry backoffs, heartbeats) wait for the test, so a fake-service call it is holding open doesn't time out on its own.
+- **`w.env.advance(ms)` moves time past the horizon**, and `horizonMs: 0` stops it moving.
+- **Timers set with `.unref()`** don't count toward a node's next timer, so a background interval doesn't keep time moving; they fire when `T` passes them for another reason.
+- **History is stamped in virtual time** (`tNs`), and time-derived IDs (ULIDs, UUIDv7) stay stable while shrinking changes seeds.
+
+## Environment commands
+
+`env` commands are run by tear, between the switch and the clock. Offer them as choices like any other action.
+
+| Action | Effect |
+|---|---|
+| `{ env: { kind: "hold", link: "client>server" } }` | Messages from `client` to `server` aren't ready until released: a slow network, a request in flight while the user acts. (`from` and `to` fields work too.) |
+| `{ env: { kind: "release", link: "client>server" } }` | They're ready again, oldest first. |
+| `{ env: { kind: "cut", between: ["client", "server"] } }` | Resets every open connection between the two: each side sees an aborted request, a stream reset, or a WebSocket close with code 1006. |
+| `{ env: { kind: "advance", by: { ms: N } \| "next" } }` | Moves `T` forward by `N` ms, or to the earliest pending timer. |
+| `{ env: { kind: "evict", node: "do:Inventory/concert-42" } }` | Drops the node's memory and keeps its storage, with no finalizers run. Its connections are reset and its pending actions end. |
+| `{ env: { kind: "restart", host: "edge" } }` | Respawns the host's process (module-level state really starts over), keeps its `dataDir` and the trial's `sharedDir`, resets its connections, and drops its dynamic nodes, which it finds again from their storage when they're next addressed. |
+
+An `env` action names nodes and hosts the system knows; anything else fails as `unknown-route`. The `env.hold(link)`, `env.release(link)`, `env.advance(ms)`, `env.cut(link)`, `env.restart(host)` and `env.evict(node)` builders return the same action objects.
+
+### Files the hosts share
+
+Each host keeps its files in its own `dataDir` (`<trial>/<host>`), and every host of a trial also gets `sharedDir` (`<trial>/shared`, the same path for all of them): for state the hosts share the way processes on one machine do, such as two clients and a server working on one project directory. tear empties it when each trial starts and keeps it across `env.restart`; `js()` hands it to the app as `ctx.sharedDir`, `effectHost` as `ctx.sharedDir` and `tear.sharedDir`, Cloudflare hosts as `ctx.sharedDir`.
+
+## Three levels of choice point
+
+| Level | Owned by | Examples | Stream |
+|---|---|---|---|
+| **Between nodes** | the switch | the HTTP response or the SSE chunk reaches the client first; which of two requests reaches a Durable Object first; a node's due timer against a message | `switch` |
+| **Platform** | the platform adapter | a Durable Object's input gate lets a queued request in while the running one awaits an outbound `fetch`; an alarm against a request; unawaited work after a Worker responds kept or cut | `platform:<node>` |
+| **Inside an invocation** | the runtime adapter | which Effect fiber runs next, or which concurrent local async op or equal-deadline timer completes next | `runtime:<node>` |
+| **Database statements** | [database gates](/tear-docs/mbt/databases/) | which connection's statement reaches the database next | `db:<node>` |
+
+All of them follow the [same ordering rule](/tear-docs/reference/host-protocol/): oldest first by default, with `random` and `pct` strategies, and every pick recorded. `--schedule` takes one strategy for every stream, or per-stream overrides:
+
+```sh
+tear test chat.system.ts --schedule pct
+tear test chat.system.ts --schedule switch=pct,runtime=default,platform=none
+tear test chat.system.ts --schedule random,runtime:server=pct:3
+```
+
+| Value | Meaning |
+|---|---|
+| `random`, `pct`, `pct:<depth>` | Decide with this seeded strategy. |
+| `default` | The default order, still recorded (replays and shrinking work as usual). |
+| `none` | Send no schedule: the host keeps its own order. |
+
+## Tokens and shrinking
+
+Each step's frame in the token stores a list of **streams**, each the deviations from its default order, addressed by label and occurrence. A stream with no deviations is left out. Streams are named `switch`, `platform:<node>`, `runtime:<node>` and `db:<node>`. The system's shipped adapters don't run database gates yet, so `db:<node>` stays empty there; a local host's gates use `db:app`.
+
+Shrinking goes **coarse to fine**: first drop and simplify actions, then switch decisions, then platform decisions, then runtime decisions, then database-statement decisions. A candidate is kept only if it fails with the same [identity](/tear-docs/mbt/failures/). That's why a failure found with hundreds of random decisions usually shrinks to one or two.
+
+## Determinism
+
+tear splits determinism into **four rings** (see `DETERMINISM.md` in the repository for the full 5-gate decision framework): **ambient physics** runs natively around or below the process (Rings 0–2), while **active race control, causal semantics and proven engine walls** live inside the host (Ring 3).
+
+| Layer | Ring | What it owns |
+|---|---|---|
+| **OS sandbox and launch env** | 0 | Kernel isolation and a canonical process environment set by `tear-run` before launch: Linux `unshare` namespaces, ASLR off, macOS Seatbelt, Windows Job Object, `TZ=UTC`, `LC_ALL=C`. |
+| **Native shim (`tear-det`)** | 1 | Default-on across Linux, macOS and Windows (`TEAR_DET=0` to opt out): OS clocks, entropy, `stat`/`readdir` ordering, C SQLite, portable `libm`, threadpool serialization. |
+| **Stock engine flags and browser compositor** | 2 | Built-in determinism flags on unmodified stock runtimes: Node `--predictable`, Bun single-thread JIT/GC, Swift deterministic hashing, Chromium CDP `VirtualTime`, `ffmpeg -threads 1 -bitexact`. |
+| **In-host control and proven walls** | 3 | Inside the host helpers and adapters: `--schedule` exploration, the in-band switch, `.unref()` timers, turn quiescence, the escape watch, minimal shims for proven engine walls. |
+
+Hosts run one at a time and reply only when quiet, so there's no concurrency tear doesn't choose. Code that escapes the hooks (raw sockets, child processes, unvirtualized workers) fails the step as `unhooked-traffic`; `--twice` points at the first differing exchange when something isn't deterministic.
+
+## Recording and viewing runs
+
+`--record <DIR>` records the trial a run ends on (the shrunk failure of a failing run, the trial `--replay` ran, or an exploring run's last trial) so you can watch what the hosts showed:
+
+```sh
+tear test chat.system.ts --plant-bug --schedule pct --record rec
+tear view rec
+```
+
+tear replays that trial once more with every host's `open` naming `rec/<host>` as its `recordDir` (`ctx.recordDir`), then writes `rec/manifest.json` (the steps, each with its action, snapshots, the test's state after it and clock span, and every host's artifacts) and `rec/index.html`, a player that works offline. The player is covered in [Watching runs](/tear-docs/mbt/visualizer/). Recording is replay only: the run's own trials get no `recordDir`, and seeds, tokens and `--twice` are the same with and without it (with `--twice`, the recording is made twice and compared too).
+
+## Cost and parallelism
+
+Each step costs one `act`, one round trip per turn and one `settle` per node that changed, each tens of microseconds on the channel plus the app's own work. One system runs its trials on **one worker** unless you ask for more, so a heavy host (a browser) never starts many copies unasked. `--jobs N` with one system runs a batch's trials on up to `N` workers, each with its own driver, its own hosts and its own data directory; the report is the one a single worker makes.
+
+`TEAR_CALL_TIMEOUT_MS` sets the per-call host timeout (default 10,000 ms) for slow hosts.
+
+## Limits, for now
+
+- Systems are TypeScript: the test in `@anomaly/tear/mbt`, the hosts in `@anomaly/tear/host`, `@anomaly/tear-cloudflare` or `@anomaly/tear-browser`. A `js()` host runs on Bun or Node.js; the test and every other host run on Bun.
+- A message is delivered only to an idle node: no preemption.
+- No raw TCP protocols between nodes (Postgres or Redis wire); use in-process stand-ins such as SQLite.
+- Not yet: `--listen` for systems (a system's hosts are started by tear), or running one node of a system on its own.
+
+## Next
+
+- [Writing tests](/tear-docs/mbt/writing-tests/): the test API this one extends.
+- [Single-file component testing](/tear-docs/mbt/components/): one node, in one `*.tear.tsx` file.
+- [Platform and runtime adapters](/tear-docs/mbt/adapters/): `js()`, `builtins()`, `effect()` and `effectHost()`.
+- [Cloudflare Workers and Durable Objects](/tear-docs/mbt/cloudflare/): dynamic nodes, the input gate, alarms and bindings.
+- [Browser apps](/tear-docs/mbt/browser/): a page in headless Chromium.
+- [External services](/tear-docs/mbt/external-services/): fake services, open calls and reply parts.
+- [Failures](/tear-docs/mbt/failures/): identities, shrinking and replay.

@@ -1,0 +1,71 @@
+---
+title: Roadmap
+description: What's done in tear, what's known to be unreliable, and what has been deliberately left out.
+sidebar:
+  order: 3
+---
+
+This page says where tear is: what's finished and usable today, what's known to be broken or unreliable, and what has been deliberately left out. It's drawn from the project's plans and was last updated on 3 December 2026.
+
+## Done
+
+### One kind of test
+
+tear's tests drive the real app:
+
+- **One test object**, in TypeScript (`test({...})` in a `*.tear.ts` file), Rust (`tear_host::Host` and `Test`) or Swift (`TearHostApp` and `TearTest`). It composes hosts, lists choices for the next step, sends actions, receives each reply, and checks assertions and invariants at quiet. Choices read the real apps; a reference state is optional.
+- **Assertions with identities.** `expect(actual, name).toEqual(...)` / `.toMatch(...)`, `assert`, `fail` and `knownBug` (every name required); failures are named `assert:{name}`, `assert:{name}@{path}`, `error:{phase}` or `known-bug:{name}`.
+- **Concurrency.** A test can act several actions in one step (`concurrency`), with tear drawing them from the same choices; a local host's `round` decides how they overlap.
+- **Deterministic systems** (`*.system.ts`): several process hosts as one system with tear as their only network, clock and scheduler; fake services, held links, cuts, timers, restarts and evictions; the test runs in a driver process and reads every node's snapshots and open calls.
+- **Components** (`*.tear.tsx`): a browser page as a one-host test, with the same test object and a `mount(root, ctx)` entry.
+- **Host protocol version 4:** `describe`, `open`, `choices`, `act`, `turn`, `settle`, `check`, `reply`, `evict` and `close`, structured failures, commands from `act`, the test's state on every reply, and a driver protocol with `act` and `reply`.
+- **`tear test`** runs `*.tear.ts`, `*.system.ts`, `*.tear.tsx`, Rust crates that depend on `tear-host`, and any host command given with `--host`. It finds failures, shrinks them, prints `tpbt1_` replay tokens, and `--replay` reproduces them exactly.
+- **`tear view`** plays a recording (`--record`), summarizes it (`--info`) or exports an MP4; `tear view --explore` serves the live state tree for tests, systems and components.
+- **`tear export`** compiles a token into a standalone Vitest, Jest or Bun regression test that replays the actions through the test itself; **`tear pin`** keeps tokens in `tear.pins.json` and exports them in a batch.
+
+The examples each ship with a planted bug:
+
+```sh
+tear test examples/counter --plant-bug
+tear test examples/stream-race --plant-bug
+tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 20
+tear test examples/two-host-race/chat.system.ts --schedule pct --record ./rec && tear view ./rec
+```
+
+### Property-based testing
+
+Three native libraries (`@anomaly/tear/pbt`, `tear-pbt`, `TearPBT`) over one Rust engine: generators, shrinking, replay tokens, a failure database, health checks, coverage requirements, and adapters for Bun, Vitest, Jest, `cargo test`, Swift Testing and XCTest. All three pass every one of the **1,955** shared conformance cases. Property tests are pure: no stateful suites, scheduler hooks or checks over time.
+
+### One CLI
+
+`tear test`, `tear export`, `tear pin`, `tear view`, `tear det`, `tear pbt verify`, `tear doctor` and `tear init`, with human-readable output or `--json`, and exit codes 0 pass, 1 fail, 2 bounded or inconclusive, 3 usage or infrastructure error.
+
+## Known issues
+
+- **A native host's own threads aren't scheduled by tear.** Concurrency makes the app's actions start together, but the host's runtime decides what happens next unless the host exposes its task order to tear. For wide races on a native host, use a host scheduler (`@anomaly/tear/host/effect`'s `EffectHostScheduler`, `tear_host::StepScheduler`) or a deterministic system, where every delivery order is explored.
+- **What native runs can't see.** A native host only reports traffic that reaches the stand-in URLs; calls the app makes elsewhere go unnoticed. On a `clock: "virtual"` host or in a deterministic system, other traffic fails as `unhooked-traffic`.
+- **Shrinking is bounded.** `--max-trials` and `--max-stalls` cap a shrink; a failure that replays very slowly may stop at a larger step list than its minimum. `--no-shrink` returns the token as found.
+- **Exported regression tests cover TypeScript targets.** `tear export` and `tear pin` compile `*.tear.ts`, `*.system.ts` and `*.tear.tsx` files. Rust and Swift hosts replay through `tear test --replay` and their own suites.
+- **The browser and Cloudflare adapters need their toolchains.** `browser()` needs Chromium through Playwright; `cloudflare()` runs under Bun. `tear doctor` reports what's missing.
+
+## Not planned for now
+
+Ideas that have been considered and set aside, with the reason. Each will be revisited only when a real need comes up.
+
+| Idea | Why not now |
+|---|---|
+| Using an app's own test hooks, such as a built-in simulation mode | Not until there's a generic way to do it: nothing app-specific goes in tear. |
+| Codecs for one provider's wire format | tear ships only generic codecs (HTTP, JSON, text and bytes, server-sent events). |
+| An in-process task hook for a runtime that doesn't expose its ready queue (Tokio, say) | `tear_host::StepScheduler` and `@anomaly/tear/host/effect` cover hosts that schedule their own tasks; bring more back when a native host needs it. |
+
+## Decisions already made
+
+- **One kind of test.** A test opens the real app; there is no separate model process and no in-memory exploration. Reference state is optional.
+- **CI runs a narrow check.** GitHub Actions checks the TypeScript hosts and Rust clippy; the full suite runs locally before each merge. See [Contributing](/tear-docs/project/contributing/#local-checks).
+- **This book is the only user documentation.** The repository's `docs/` folder holds internal docs only: an [architecture overview](https://github.com/anomalyco/tear/blob/dev/docs/architecture/overview.md), design history and research, and the [plans](https://github.com/anomalyco/tear/blob/dev/docs/plans/README.md) this page is drawn from.
+
+## Next
+
+- [Writing tests](/tear-docs/mbt/writing-tests/): start here with the test object.
+- [Contributing](/tear-docs/project/contributing/): how to help.
+- [Principles](/tear-docs/project/principles/): why the "not planned" list looks the way it does.

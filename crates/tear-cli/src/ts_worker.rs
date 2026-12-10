@@ -1,0 +1,305 @@
+//! `*.tear.ts` files for `tear test`: each test file is read through `@tear/mbt/cli describe`,
+//! and its host runs as a warm Bun process (`bun @tear/mbt/cli host <file> <id>`) that tear drives
+//! over the host protocol.
+
+use crate::output::{CliError, CliResult};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tear_mbt_core::test::TestInfo;
+use tear_run::test::SingleTest;
+use tear_run::HostCommand;
+
+#[cfg(windows)]
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if !rest.starts_with("UNC\\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+#[cfg(not(windows))]
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    p
+}
+
+pub(super) fn bun() -> String {
+    std::env::var("TEAR_BUN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "bun".to_owned())
+}
+
+/// The `node` that runs `js({ engine: "node" })` hosts: `TEAR_NODE` when set, else `node` on PATH.
+pub(super) fn node() -> String {
+    std::env::var("TEAR_NODE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "node".to_owned())
+}
+
+/// Bun's (and Node's) flags for export conditions (`tear test --conditions`): one
+/// `--conditions=<C>` each.
+pub(super) fn condition_args(conditions: &[String]) -> Vec<String> {
+    conditions
+        .iter()
+        .map(|c| format!("--conditions={c}"))
+        .collect()
+}
+
+/// `@tear/mbt/cli`, resolved from the test file's directory like the file's own imports.
+pub(crate) fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
+    const SCRIPT: &str = "const cli = (specs, base) => { for (const s of specs) { try { return Bun.resolveSync(s, base); } catch {} } return null; };\
+        const found = cli(['@anomaly/tear/mbt/cli', '@tear/mbt/cli'], process.cwd());\
+        if (!found) throw new Error('cannot resolve @anomaly/tear/mbt/cli or @tear/mbt/cli');\
+        console.log(found);";
+    let out = Command::new(bun())
+        .args(condition_args(conditions))
+        .args(["-e", SCRIPT])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| CliError::new(format!("can't run bun for TypeScript tests: {e}")))?;
+    if !out.status.success() {
+        return Err(CliError::new(format!(
+            "{} needs @anomaly/tear installed (bun add -d @anomaly/tear): {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let cli = text.trim();
+    if cli.is_empty() {
+        return Err(CliError::new(format!(
+            "resolving @tear/mbt from {}: bun printed no path",
+            dir.display()
+        )));
+    }
+    Ok(PathBuf::from(cli))
+}
+
+/// Reads a file's declaration: `{tests}` for a test file, a system's declaration for
+/// `*.system.ts`, a component's for `*.tear.tsx`, or `{error}`.
+pub(super) fn describe_file(file: &Path, conditions: &[String]) -> CliResult<Value> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let cli = mbt_cli(dir, conditions)?;
+    let out = private_temp_dir("describe")
+        .map_err(CliError::new)?
+        .join(format!("{}.json", unique_suffix()));
+    let run = Command::new(bun())
+        .args(condition_args(conditions))
+        .arg(&cli)
+        .arg("describe")
+        .arg(file)
+        .arg(&out)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| CliError::new(format!("bun: {e}")))?;
+    let listed = std::fs::read(&out);
+    let _ = std::fs::remove_file(&out);
+    let listed: Option<Value> = listed.ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let failed = || {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        let stderr = stderr.trim();
+        CliError::new(if stderr.is_empty() {
+            format!("reading {} failed ({})", file.display(), run.status)
+        } else {
+            format!("reading {} failed: {stderr}", file.display())
+        })
+    };
+    let listed = listed.ok_or_else(failed)?;
+    if let Some(error) = listed.get("error").and_then(Value::as_str) {
+        return Err(CliError::new(error));
+    }
+    Ok(listed)
+}
+
+/// A `*.tear.ts` file and the tests it exports.
+pub(crate) struct TsFileWorker {
+    file: PathBuf,
+    /// The file as a replay command names it: relative to the working directory when it's under it.
+    display_file: String,
+    dir: PathBuf,
+    cli: PathBuf,
+    /// Export conditions every Bun process gets (`--conditions`).
+    conditions: Vec<String>,
+    tests: Vec<TestInfo>,
+}
+
+impl TsFileWorker {
+    /// Reads `file`'s tests; a file with none is refused.
+    pub(crate) fn start(file: &Path, conditions: &[String]) -> CliResult<Self> {
+        let named = file;
+        let file = std::fs::canonicalize(file)
+            .map(strip_verbatim)
+            .map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
+        let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let cli = mbt_cli(&dir, conditions)?;
+        let described = describe_file(&file, conditions)?;
+        let tests: Vec<TestInfo> = described
+            .get("tests")
+            .cloned()
+            .ok_or_else(|| {
+                CliError::new(format!(
+                    "{}: not a test file (describe found no tests)",
+                    named.display()
+                ))
+            })
+            .and_then(|v| {
+                serde_json::from_value(v).map_err(|e| {
+                    CliError::new(format!("bad test list from {}: {e}", file.display()))
+                })
+            })?;
+        if tests.is_empty() {
+            return Err(CliError::new(format!(
+                "{}: no tests found (export default test({{...}}))",
+                named.display()
+            )));
+        }
+        Ok(Self {
+            display_file: display_path(&file),
+            file,
+            dir,
+            cli,
+            conditions: conditions.to_vec(),
+            tests,
+        })
+    }
+
+    pub(crate) fn file(&self) -> &Path {
+        &self.file
+    }
+
+    pub(crate) fn display_file(&self) -> &str {
+        &self.display_file
+    }
+
+    pub(crate) fn tests(&self) -> &[TestInfo] {
+        &self.tests
+    }
+
+    /// The host process that serves `test`.
+    pub(crate) fn command(&self, test: &str) -> HostCommand {
+        let mut cmd = HostCommand::new(bun());
+        for c in condition_args(&self.conditions) {
+            cmd = cmd.arg(c);
+        }
+        cmd.arg(self.cli.to_string_lossy())
+            .arg("host")
+            .arg(self.file.to_string_lossy())
+            .arg(test)
+            .cwd(&self.dir)
+    }
+
+    /// A single test over a warm host process of this file.
+    pub(crate) fn single_test(&self, test: &str) -> SingleTest<tear_run::ProcessLink> {
+        SingleTest::process(self.command(test))
+    }
+}
+
+/// `file` relative to the working directory when it's under it (and that isn't `/`), else as
+/// it is.
+pub(super) fn display_path(file: &Path) -> String {
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|d| std::fs::canonicalize(d).ok().map(strip_verbatim))
+        .filter(|d| d.parent().is_some());
+    cwd.and_then(|d| file.strip_prefix(d).ok().map(Path::to_path_buf))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| file.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `<pid>-<n>`, different for every call in every process.
+fn unique_suffix() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// `<temp>/tear-mbt-<uid>/<sub>`: a scratch directory only this user can enter (mode 0700), the
+/// one `@tear/mbt` writes its generated entries into too.
+pub(super) fn private_temp_dir(sub: &str) -> Result<PathBuf, String> {
+    private_dir_in(&std::env::temp_dir(), sub)
+}
+
+/// `private_temp_dir` under `tmp`. One that's there already must be a real directory this user
+/// owns that no one else can write to; anything else is refused rather than used.
+#[cfg(unix)]
+fn private_dir_in(tmp: &Path, sub: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // SAFETY: getuid can't fail.
+    let uid = unsafe { libc::getuid() };
+    let base = tmp.join(format!("tear-mbt-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&base) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", base.display())),
+    }
+    let meta = std::fs::symlink_metadata(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let problem = if meta.file_type().is_symlink() {
+        Some("a symlink".to_owned())
+    } else if !meta.is_dir() {
+        Some("not a directory".to_owned())
+    } else if meta.uid() != uid {
+        Some(format!("owned by uid {}", meta.uid()))
+    } else if meta.mode() & 0o077 != 0 {
+        Some(format!("mode {:o}", meta.mode() & 0o777))
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        return Err(format!(
+            "{} isn't a private directory of yours ({problem}); tear writes generated files there. Remove it, or set TMPDIR to another directory.",
+            base.display()
+        ));
+    }
+    let dir = base.join(sub);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+#[cfg(not(unix))]
+fn private_dir_in(tmp: &Path, sub: &str) -> Result<PathBuf, String> {
+    let base = tmp.join("tear-mbt");
+    let dir = base.join(sub);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+#[cfg(all(test, unix))]
+mod private_dir_tests {
+    use super::private_dir_in;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_scratch_directory_is_private_and_only_ever_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = private_dir_in(tmp.path(), "hosts").unwrap();
+        let base = hosts.parent().unwrap().to_path_buf();
+        let mode = std::fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert_eq!(
+            private_dir_in(tmp.path(), "hosts").unwrap(),
+            hosts,
+            "reused"
+        );
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = private_dir_in(tmp.path(), "hosts").unwrap_err();
+        assert!(err.contains("isn't a private directory"), "{err}");
+    }
+}

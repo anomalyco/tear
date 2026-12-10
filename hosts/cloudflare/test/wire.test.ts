@@ -1,0 +1,91 @@
+/** The wire's crossing messages and `AbortSignal` handling (review B2). */
+import { describe, expect, test } from "bun:test";
+import { SystemFailure, type Message, type WireMessage } from "@tear/host/system";
+import { Wire } from "../src/index.ts";
+
+describe("B2: the wire's crossing messages and AbortSignal", () => {
+  const URLS = { payments: "http://payments.tear.test" };
+  const setup = () => {
+    const sent: Message[] = [];
+    const wire = new Wire({ node: "n", urls: URLS, send: (m) => sent.push(m) });
+    return { sent, wire };
+  };
+  const response = (m: Message, seq = 1n): WireMessage => ({ conn: m.conn, from: "payments", to: "n", kind: "response", status: 200, headers: {}, body: { text: "ok" }, seq });
+
+  /** A signal that counts its abort listeners. */
+  const counted = () => {
+    const c = new AbortController();
+    let live = 0;
+    const add = c.signal.addEventListener.bind(c.signal);
+    const remove = c.signal.removeEventListener.bind(c.signal);
+    c.signal.addEventListener = ((...args: Parameters<typeof add>) => {
+      live += 1;
+      add(...args);
+    }) as typeof c.signal.addEventListener;
+    c.signal.removeEventListener = ((...args: Parameters<typeof remove>) => {
+      live -= 1;
+      remove(...args);
+    }) as typeof c.signal.removeEventListener;
+    return { c, live: () => live };
+  };
+
+  test("a response crossing a local abort is dropped, not a protocol failure", async () => {
+    const { sent, wire } = setup();
+    const c = new AbortController();
+    const res = wire.fetch("http://payments.tear.test/charge", { method: "POST", body: "x", signal: c.signal });
+    const outcome = res.then(() => "resolved", (e: unknown) => `rejected: ${(e as Error).name}`);
+    expect(sent.map((m) => m.kind)).toEqual(["request"]);
+    c.abort();
+    expect(sent.map((m) => m.kind)).toEqual(["request", "reset"]);
+    expect(() => wire.deliver(response(sent[0]!))).not.toThrow();
+    expect(await outcome).toBe("rejected: AbortError");
+    // A connection the node never had is still a protocol error.
+    expect(() => wire.deliver({ ...response(sent[0]!), conn: "n/99" })).toThrow(SystemFailure);
+  });
+
+  test("an already-aborted signal rejects before anything is sent", async () => {
+    const { sent, wire } = setup();
+    const c = new AbortController();
+    c.abort();
+    await expect(wire.fetch("http://payments.tear.test/charge", { signal: c.signal })).rejects.toThrow();
+    expect(sent).toEqual([]);
+  });
+
+  test("an abort while a streamed body is still being read sends nothing", async () => {
+    const { sent, wire } = setup();
+    const c = new AbortController();
+    const body = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        ctl.enqueue(new TextEncoder().encode("late"));
+        ctl.close();
+      },
+    });
+    const res = wire.fetch("http://payments.tear.test/charge", { method: "POST", body, signal: c.signal, duplex: "half" } as RequestInit);
+    c.abort();
+    await expect(res).rejects.toThrow();
+    await wire.settleLocal();
+    expect(sent).toEqual([]);
+  });
+
+  test("the abort listener is detached once the response arrives", async () => {
+    const { sent, wire } = setup();
+    const { c, live } = counted();
+    const res = wire.fetch("http://payments.tear.test/charge", { method: "POST", body: "x", signal: c.signal });
+    expect(live()).toBe(1);
+    wire.deliver(response(sent[0]!));
+    expect((await res).status).toBe(200);
+    expect(live()).toBe(0);
+    c.abort();
+    expect(sent.map((m) => m.kind)).toEqual(["request"]);
+  });
+
+  test("closing a wire clears its pending failures and silences it", () => {
+    const { sent, wire } = setup();
+    void wire.fetch("http://evil.test/").catch(() => {});
+    expect(wire.failures).toHaveLength(1);
+    wire.close(true);
+    expect(wire.failures).toEqual([]);
+    expect(() => wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "response", status: 200, headers: {}, body: { text: "" }, seq: 1n })).not.toThrow();
+    expect(sent).toEqual([]);
+  });
+});

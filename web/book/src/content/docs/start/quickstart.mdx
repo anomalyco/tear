@@ -1,0 +1,290 @@
+---
+title: Quickstart
+description: A ten-minute tour that scaffolds a test, runs it against the real app with a planted bug, reads the failure and replays it.
+sidebar:
+  order: 3
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+
+In ten minutes you'll scaffold a test with `tear init`, run it against a real app, watch tear catch and shrink a planted bug, read the failure and replay it from its token. Then you'll see the same test shape run two apps as one system.
+
+Every output on this page is copied from real runs. Only the directory name has been changed: your paths will differ.
+
+<Aside type="tip" title="When to use this">
+Use this page to get a feel for tear's loop: **open the real app → choose an action → act → check at quiet → shrink → replay**. It uses a local-host test because that's where the whole loop is visible. If you only want property tests in TypeScript, Rust or Swift, skip to the [property-based testing overview](/tear-docs/pbt/overview/).
+</Aside>
+
+**You'll need:** the `tear` CLI, Bun, and a checkout of the tear repository ([Installation](/tear-docs/start/installation/)).
+
+## 1. Scaffold a test
+
+```sh
+tear init my-test
+```
+
+```text
+PASS initialized test (typescript) in /home/you/my-test
+  next: tear test /home/you/my-test/my-test.tear.ts
+```
+
+You now have a small TypeScript project:
+
+```text
+my-test/
+├── my-test.tear.ts   # the app, its host, the choices, the oracle and the assertions
+├── package.json      # depends on @tear/mbt and @tear/host in your checkout
+└── README.md
+```
+
+`tear init` writes a `file:` dependency on `@tear/mbt` and `@tear/host` when it finds a checkout, and `@anomaly/tear` when it doesn't; the test is the same either way, importing `@tear/mbt` or `@anomaly/tear/mbt`.
+
+Install its dependencies and move in:
+
+```sh
+cd my-test
+bun install
+```
+
+## 2. Read the test
+
+Open `my-test.tear.ts`. The app is a counter, declared as a **local host**: it runs in the test's own process. The test keeps a small oracle, `promised`, updated with each action, and compares the app's reply against it.
+
+```ts title="my-test/my-test.tear.ts"
+import { assert, choice, expect, host, test } from "@anomaly/tear/mbt";
+
+type Action = { Add: { n: number } };
+type App = { total: number; bug: boolean };
+type State = { promised: number };
+type Snap = { total: number };
+
+const counterHost = host<App, Action, Snap, Snap>({
+  open: (ctx) => ({ total: 0, bug: ctx.bug === "skip" }),
+  act(app, action) {
+    app.total += action.Add.n;
+    if (app.bug && app.total >= 3) app.total += 1;
+    return { total: app.total };
+  },
+  observe: (app) => ({ total: app.total }),
+});
+
+export default test<Action, State>({
+  id: "my-test",
+  description: "a counter whose planted bug skips a count",
+  maxSteps: 12,
+  bug: "skip",
+  hosts: { counter: counterHost },
+  state: (): State => ({ promised: 0 }),
+  choices: () => [
+    choice({ Add: { n: 1 } }, 3),
+    choice({ Add: { n: 2 } }),
+  ],
+  act(w, action) {
+    w.hosts.counter.send(action);
+    w.state.promised += action.Add.n;
+  },
+  check(w) {
+    expect(w.apps.counter.total, "total").toEqual(w.state.promised);
+  },
+});
+```
+
+The pieces, in the order tear calls them:
+
+| Hook | What it does |
+|---|---|
+| `host.open(ctx)` | Starts the app for one trial. `ctx.bug` is the planted bug's name under `--plant-bug`. |
+| `choices(w)` | Returns the actions a caller can take now. It reads the real app through `w.apps`; anything else it needs is in `w`. |
+| `act(w, action)` | Records what carries the action out. Here it sends to the host and updates the oracle. It returns at once; the reply comes later. |
+| `reply(w, sent, reply)` | Runs once per host reply. This test doesn't need it. |
+| `check(w)` | Runs at quiet after boot and after every step. This is where invariants belong. |
+| `host.observe(app, ctx)` | The snapshot recordings and `tear view` show, at `w.snapshots.counter`. Optional. |
+
+`state` is optional too: without it, `w.state` is `undefined`. A test's state is an oracle, not a copy of the app.
+
+## 3. Run it
+
+```sh
+tear test my-test.tear.ts
+```
+
+```text
+PASS test my-test (my-test.tear.ts) — 50/50 passed, 0 failed (600 steps)
+```
+
+Fifty trials, each from its own seed, up to twelve steps: every reply matches the oracle. That is the fixed app.
+
+## 4. Plant a bug
+
+The test declares `bug: "skip"`. Passing `--plant-bug` makes `ctx.bug` equal to `"skip"` in the host's `open`; the app then adds one extra count once the total reaches 3. Run it:
+
+```sh
+tear test my-test.tear.ts --plant-bug
+```
+
+```text
+FAIL test my-test (my-test.tear.ts) — 0/1 passed, 1 failed (2 steps)
+  failed: assert:total (assert)
+    act assertion total failed at step 2: expected 3, observed 4
+    expected: 3
+    observed: 4
+    at value: expected 3, observed 4
+  steps:
+    1. Add({"n":1})
+       state: {"promised":1}
+    2. Add({"n":2})
+       state: {"promised":3}
+       failure: assert:total (total): expected 3, observed 4
+  replay: tear test my-test.tear.ts --test my-test --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAACAAAAAAABAgAAAACRIAv8
+```
+
+The first failing trial happened to be minimal already, so there is no `shrunk from` line. In the general case tear finds the failure in a longer run and shrinks it before printing this report.
+
+## 5. Read the failure
+
+Line by line:
+
+| Line | What it tells you |
+|---|---|
+| `0/1 passed, 1 failed (2 steps)` | The first trial failed after 2 steps. A batch stops at the first failure unless you pass `--keep-going`. |
+| `failed: assert:total (assert)` | The failure's identity: the assertion named `total`, which threw in `act`. |
+| `act assertion total failed at step 2: expected 3, observed 4` | The phase (`act`), the assertion, and what it required next to what it saw. |
+| `expected: 3` / `observed: 4` | The same comparison, as data. |
+| `steps:` | The minimal sequence, with the optional state after each step; the failing step shows the assertion. |
+| `replay:` | A command that reruns exactly this sequence. |
+
+Add `--json` (or `--out report.json`) to get the same report as structured data.
+
+## 6. Replay the token
+
+The token reproduces the failure exactly:
+
+```sh
+tear test my-test.tear.ts --test my-test --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAACAAAAAAABAgAAAACRIAv8
+```
+
+```text
+FAIL test my-test replay — reproduced the failure (2 steps)
+  failed: assert:total (assert)
+    act assertion total failed at step 2: expected 3, observed 4
+    expected: 3
+    observed: 4
+    at value: expected 3, observed 4
+  steps:
+    1. Add({"n":1})
+       state: {"promised":1}
+    2. Add({"n":2})
+       state: {"promised":3}
+       failure: assert:total (total): expected 3, observed 4
+  replay: tear test my-test.tear.ts --test my-test --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAACAAAAAAABAgAAAACRIAv8
+```
+
+Replay the same token against the fixed variant to confirm the fix:
+
+```sh
+tear test my-test.tear.ts --test my-test --fixed --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAACAAAAAAABAgAAAACRIAv8
+```
+
+```text
+PASS test my-test replay — passed (2 steps)
+  steps:
+    1. Add({"n":1})
+    2. Add({"n":2})
+```
+
+`--fixed` selects the app without the planted bug. Without either flag, tear runs the fixed variant too.
+
+## 7. Fix the app
+
+In this scaffold the app and the test live in the same file. `open` returns `{ total: 0, bug: ctx.bug === "skip" }`, and `act` adds the extra count when `app.bug` is on. Delete this line:
+
+```ts
+if (app.bug && app.total >= 3) app.total += 1;
+```
+
+Then replay the token with no `--plant-bug`:
+
+```sh
+tear test my-test.tear.ts --test my-test --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAACAAAAAAABAgAAAACRIAv8
+```
+
+It passes. In a real project the app lives behind the host's `open` and `act`—a process host, a browser, an HTTP client—and you fix it the same way. The token is what you paste into a bug report, and what you rerun after the fix.
+
+## 8. Several apps, one test
+
+The same test shape runs a system: one process host per app, with tear as their network and clock. This is the WebSocket room example. `choices` reads the client's real view; `check` compares the client and the room at global quiet.
+
+```ts title="examples/ws-race/room.system.ts"
+import { type Choice, assert, choice, expect, test } from "@anomaly/tear/mbt";
+import { USER, clientHost, type ClientAction, type ClientSnap } from "./hosts/client.ts";
+import { serverHost, type ServerSnap } from "./hosts/server.ts";
+
+/** What the test may do: the client's next move. */
+export type Act = { client: ClientAction };
+
+export default test<Act>({
+  id: "ws-room",
+  description: "a chat room over a WebSocket: presence arrives in the join response and the room's updates",
+  maxSteps: 6,
+  bug: "ws-stale-presence",
+  hosts: { client: clientHost, server: serverHost },
+  links: { client: ["server"] },
+
+  choices: (w): Choice<Act>[] => {
+    const client = w.snapshots["client"] as ClientSnap;
+    return [
+      client.members.includes(USER) ? choice({ client: { kind: "leave" } }) : choice({ client: { kind: "join" } }),
+      ...(client.connected ? [choice({ client: { kind: "say", text: "hi" } })] : []),
+    ];
+  },
+
+  reply: (_w, _sent, reply) => {
+    // join, leave and say are sent, never awaited: the client's act returns at once.
+    expect(reply, "sent").toEqual({ sent: true });
+  },
+
+  check: (w) => {
+    const client = w.snapshots["client"] as ClientSnap;
+    const server = w.snapshots["server"] as ServerSnap;
+    assert(client.connected, "connected", "the client's socket closed");
+    expect(client.members, "presence-agrees").toEqual(server.members);
+    expect(client.transcript, "transcript-agrees").toEqual(server.transcript);
+  },
+});
+```
+
+The test's `World` gives it each step's `step`, `snapshots`, open `calls`, `events`, `nowNs` and optional `state` (plus `bug` under `--plant-bug`). The planted bug is a WebSocket race, so the switch needs to deliver the join response and the room update in a particular order. From the root of your tear checkout:
+
+```sh
+tear test examples/ws-race/room.system.ts --plant-bug --schedule pct
+```
+
+```text
+FAIL test ws-room (system room.system.ts (hosts client, server)): 1 runs, 6 steps
+  failed: assert:presence-agrees (assert)
+    check: expected [ 'ann', 'lobby-bot' ], observed [ 'ann' ]
+    expected: ["ann","lobby-bot"]
+    observed: ["ann"]
+    at value: expected ["ann","lobby-bot"], observed ["ann"]
+    client/join {"client":{"kind":"join"}}   [switch 1]
+  replay: tear test examples/ws-race/room.system.ts --test ws-room --plant-bug --replay tpbt1_VFBCVAEBuZ_BvOBXct0BQAACAAAAAAEGc3dpdGNoAQEBAgIhc2VydmVyPmNsaWVudDpyZXNwb25zZSBQT1NUIC9qb2luJHNlcnZlcj5jbGllbnQ6d3MtbWVzc2FnZSBXUyAvd3M_bmFtZRAGOzw
+```
+
+`[switch 1]` says the failure needs the switch's first ordering: the bot's update reached the client before the join response, and the buggy client applied the older response last. Without `--schedule pct`, every stream runs its default order and this race doesn't happen.
+
+## What you've seen
+
+- A **test** composes **hosts**, offers **choices**, sends actions in **act**, receives each **reply**, and checks at quiet.
+- **Choices read the real app**, so the next step follows what the app shows.
+- A **failure** has an identity, is shrunk, and prints a replay token.
+- **Replay** reproduces the exact run, and `--fixed` checks the fix.
+- A **system** is the same shape over several process hosts: snapshots, open calls, events and one clock.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Writing tests" href="/tear-docs/mbt/writing-tests/" description="Hosts, the world, choices, assertions and checks, step by step." />
+  <LinkCard title="Systems" href="/tear-docs/mbt/systems/" description="Several apps, one test, and every message under tear's control." />
+  <LinkCard title="Hosts" href="/tear-docs/mbt/hosts/" description="Drive a product in the test's process, or in one of its own." />
+  <LinkCard title="Concepts" href="/tear-docs/start/concepts/" description="The vocabulary used across the book." />
+</CardGrid>

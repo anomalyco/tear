@@ -1,0 +1,75 @@
+import { describe, expect, test } from "bun:test";
+import { normalizeReplyPart, reply, response, responsePart, streamHead } from "../src/index.ts";
+
+const text = (p: { kind: string; text?: string }) => p.text ?? "";
+
+describe("reply: NDJSON and spawn-service helpers", () => {
+  test("ndjsonHead starts a chunked x-ndjson stream; ndjson sends one line", () => {
+    expect(reply.ndjsonHead()).toEqual({
+      kind: "send",
+      text: "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    });
+    expect(reply.ndjson({ a: 1 })).toEqual({ kind: "send", text: "8\r\n{\"a\":1}\n\r\n" });
+  });
+
+  test("shellExit and shellError are one-shot JSON answers, with only the fields given", () => {
+    const body = (p: ReturnType<typeof reply.shellExit>) => JSON.parse(text(p).split("\r\n\r\n")[1]!);
+    expect(reply.shellExit(0).kind).toBe("respond");
+    expect(text(reply.shellExit(0))).toContain("content-type: application/json");
+    expect(body(reply.shellExit(0))).toEqual({ exitCode: 0 });
+    expect(body(reply.shellExit(2, { stdout: "o", stderr: "e" }))).toEqual({ exitCode: 2, stdout: "o", stderr: "e" });
+    expect(body(reply.shellExit(null, { signal: "SIGKILL" }))).toEqual({ exitCode: null, signal: "SIGKILL" });
+    expect(body(reply.shellError("ENOENT"))).toEqual({ error: "ENOENT" });
+    expect(body(reply.shellError("EACCES", "denied"))).toEqual({ error: "EACCES", message: "denied" });
+  });
+
+  test("the streamed shell parts are NDJSON lines", () => {
+    expect(reply.shellStreamHead()).toEqual(reply.ndjsonHead());
+    expect(reply.shellStdout("hi\n")).toEqual(reply.ndjson({ stdout: "hi\n" }));
+    expect(reply.shellStderr("oops")).toEqual(reply.ndjson({ stderr: "oops" }));
+    expect(reply.shellStreamExit(0)).toEqual(reply.ndjson({ exit: 0 }));
+    expect(reply.shellStreamExit(null, "SIGTERM")).toEqual(reply.ndjson({ exit: null, signal: "SIGTERM" }));
+  });
+});
+
+describe("reply: a plain response", () => {
+  test("json makes a complete JSON response, with the status line and content type", () => {
+    expect(responsePart({ status: 201, json: { ok: true } })).toEqual({
+      kind: "respond",
+      text:
+        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+    });
+  });
+
+  test("text and headers pass through; the transport owns content-length and connection", () => {
+    expect(responsePart({ status: 404, text: "gone", headers: { "x-a": "1", "Content-Length": "9" } })).toEqual({
+      kind: "respond",
+      text: "HTTP/1.1 404 Not Found\r\nx-a: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone",
+    });
+    expect(responsePart({ status: 204 })).toEqual({
+      kind: "respond",
+      text: "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    });
+  });
+
+  test("normalizeReplyPart passes a part through and makes a response spec a part", () => {
+    const end = reply.end();
+    expect(normalizeReplyPart(end)).toBe(end);
+    expect(normalizeReplyPart({ status: 200, text: "hi" }).kind).toBe("respond");
+    expect(() => responsePart({ status: 99 })).toThrow("status must be a whole number in 100..599");
+    expect(() => responsePart({ status: 200, json: 1, text: "x" })).toThrow("'json' or 'text', not both");
+    expect(() => normalizeReplyPart({ kind: "nope" } as never)).toThrow("unknown reply part kind");
+  });
+});
+
+describe("reply: repeated headers (S3-08)", () => {
+  test("a header given several values is one line per value, in order", () => {
+    const headers = { "Set-Cookie": ["a=1; Path=/", "b=2; HttpOnly"], "Content-Type": "text/plain" };
+    expect(response(200, "ok", headers)).toBe(
+      "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    expect(streamHead(200, headers)).toBe(
+      "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+  });
+});

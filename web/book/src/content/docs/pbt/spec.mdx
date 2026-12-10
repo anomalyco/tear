@@ -1,0 +1,164 @@
+---
+title: The spec and conformance suite
+description: The shared specification behind tear's three property-based testing libraries, the conformance fixtures that keep them identical, and tear pbt verify.
+sidebar:
+  order: 9
+---
+
+import { Aside, Steps, FileTree, LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+tear's three libraries share one engine, `tear-pbt-core`: Rust uses it directly, TypeScript runs it as WebAssembly and Swift links it as a static library. What holds them to the same behaviour is a written **specification** and a **conformance suite** of 1,955 language-neutral test cases that every library must pass, value for value and byte for byte. This page is for people who change or extend the libraries: fixing a bug in one of them, changing an algorithm, or adding a language.
+
+<Aside type="tip" title="When to use this">
+Come here when you:
+
+- change any shared behaviour: a generator, the shrinker, the token format, the failure report;
+- fix a bug in one library and need to know whether the others have it too;
+- add a new language implementation, or a new fixture family;
+- see two languages disagree, for example a token from one decoding differently in another.
+
+**When not to:** to *use* the libraries you don't need the spec. Start with the [overview](/tear-docs/pbt/overview/) and your language's page.
+</Aside>
+
+## What's in `pbt/spec/`
+
+<FileTree>
+- pbt/spec/
+  - SPEC.md the index and §1, the conformance model
+  - spec/ the normative chapters (§2, §4–§8, §12, §13)
+  - DECISIONS.md how ambiguities and cross-language differences were resolved
+  - API.md naming across languages: what must match, what's idiomatic
+  - data/char_table.json the simplicity order of Unicode characters
+  - schemas/ JSON Schemas for tapes, tokens and fixtures
+  - fixtures/ the conformance cases, one directory per family
+  - reference/ a Python 3 reference that generates the fixtures
+  - runners.json how to start each language's conformance runner
+  - verify.ts the harness that runs every runner against every fixture
+</FileTree>
+
+When sources disagree, this is the order of authority:
+
+1. **`SPEC.md`, `spec/*.md` and `data/char_table.json`** are normative.
+2. **`schemas/`** formalize the JSON shapes the spec defines.
+3. **`API.md`** governs public names and what may differ per language.
+4. **`reference/`** exists only to generate fixtures and check them. It's deliberately written in Python, which isn't one of the three target languages, so implementations are written from the spec rather than translated from code. If the reference and the spec disagree, the spec wins.
+
+<Aside type="caution">
+`API.md` marks a Swift `@Arbitrary` macro as not provided (Swift uses `Gen.record`). It's explained, with the scheduler hooks that could return as host helpers, in [`docs/plans/unplanned/README.md`](https://github.com/anomalyco/tear/blob/dev/docs/plans/unplanned/README.md).
+</Aside>
+
+## The chapters
+
+| Chapter | Covers |
+|---|---|
+| §2 PRNG and choices | the SplitMix64 generator, unbiased bounded draws, sub-seeds, choice atoms and their simplicity rank, spans |
+| §4 Core generators | exact draw sequences for booleans, integers, floats, strings, collections and combinators, the 1-in-8 edge bias and its per-generator `edges` switch, and `label` |
+| §5 Test loop and profiles | the five phases, the `pr`/`nightly`/`replay` profiles, `assume`, targeting, and `sample` / `regenerate` for drawing values without a property |
+| §6 Shrinking | the shortlex order, the passes in exact candidate order, budgets, failure identity, flaky detection |
+| §7 Replay tokens | the `tpbt1_` binary layout, LEB128 tapes, CRC-32C, validation, and the flag bits reserved to model-based testing |
+| §8 Failure database, health checks, statistics | `.tear-failures/` files, exact health-check thresholds, the `collect` table format, coverage requirements and their statistical rule |
+| §12 Adapter contract | environment variables, the six report sections, how adapters signal failure, the property report `check()` returns |
+| §13 Runner protocol | the JSON-lines protocol and the fixture DSL |
+
+Chapters §3, §9, §10 and §11 described stateful suites, scheduler hooks and temporal properties. They were removed by decision D29, and the remaining chapters kept their numbers. Sequences of actions against a stateful system, and interleavings, are what [`tear test`](/tear-docs/mbt/overview/) covers.
+
+## What must be identical, and what may differ
+
+Given the same seed or token, every implementation must draw the same random numbers, build the same values (including edge-biased ones), encode byte-identical tokens, and shrink every conformance problem to the exact expected minimum. The environment variables and the six report sections are identical too.
+
+Each language is free in how it stores tapes, in ergonomic wrappers for its own types, in macro and derive syntax and in how it pretty-prints a counterexample.
+
+## The conformance suite
+
+The fixtures are grouped into six families:
+
+| Family | Cases | Checks |
+|---|---|---|
+| `prng` | 1,066 | SplitMix64 outputs, bounded draws, sub-seeds, atom ranks |
+| `generators` | 780 | generated values and their tapes, seeded and replayed |
+| `tokens` | 57 | token round-trips, malformed-token rejection (including model-based testing tokens), which seed a failure stores, `sample` tokens |
+| `targeting` | 11 | hill-climbing trajectories for `target(score, label)` |
+| `shrinking` | 24 | shrinking challenges: exact minimal values, tapes and tokens |
+| `loop` | 17 | whole property runs: saved failures replayed, pruned and replaced, `FilterTooMuch`, statistics, `PBT_REPLAY` |
+
+Closures can't live in JSON, so fixtures describe generators, failure predicates and target scores in a small DSL (§13.2). Each language has a test-only **conformance runner** that interprets the DSL with its real library and answers over stdin and stdout.
+
+## Run it: `tear pbt verify`
+
+From anywhere inside a tear checkout (it needs `bun`, and `python3` for the reference runner):
+
+```sh
+tear pbt verify                                        # every runner, every family
+tear pbt verify --runner typescript                    # one runner
+tear pbt verify --runner typescript --family shrinking # one runner, one family
+tear --json pbt verify --runner rust                   # captured output as JSON
+```
+
+| Option | Meaning |
+|---|---|
+| `--runner <id>` | `python-reference`, `typescript`, `rust` or `swift` |
+| `--family <family>` | one of the six families above |
+| `--spec-dir <dir>` | path to `pbt/spec` if it isn't found from the current directory |
+| `--json` | capture output and print `{ operation, runner, family, exitCode, stdout, stderr }` |
+
+It runs `bun pbt/spec/verify.ts` and exits non-zero if any case fails. Without `--runner` it checks the whole suite, so it also exits non-zero if any of the four runners is missing from the checkout or skips a family: a green full run means all four ran and passed. Use `--runner` to check one runner on purpose. A run of the TypeScript runner:
+
+```text
+tear-pbt conformance suite (v1) — 9 schemas validated, 1955 fixture cases loaded
+──────────────────────────────────────────────────────────────────────────────────────────
+✓ typescript         [typescript] 1955/1955 (100.0%) in 0.25s
+    prng: 1066/1066  |  generators: 780/780  |  tokens: 57/57  |  targeting: 11/11  |  shrinking: 24/24  |  loop: 17/17
+──────────────────────────────────────────────────────────────────────────────────────────
+```
+
+The Rust and Swift runners are started with `cargo run` and `swift run`, so the first run builds them. A runner whose entry point doesn't exist yet is reported as `NOT IMPLEMENTED` rather than failed; the Python reference must always pass 100%.
+
+## The runner protocol
+
+`verify.ts` starts each runner listed in `runners.json` once, as a child process, and talks to it in JSON lines:
+
+```json title="pbt/spec/runners.json (one entry)"
+{
+  "id": "typescript",
+  "language": "typescript",
+  "description": "@anomaly/tear/pbt native TypeScript implementation",
+  "entryExistsPath": "pbt/typescript/src/conformance-runner.ts",
+  "command": ["bun", "pbt/typescript/src/conformance-runner.ts"],
+  "cwd": "."
+}
+```
+
+```text
+→ { "op": "hello", "protocolVersion": 1 }
+← { "ok": true, "language": "typescript", "capabilities": ["prng", "generators", "tokens", "targeting", "shrinking", "loop", "int128", "nonzero", "float32", "loop-seed", "loop-profile", "loop-test-ids"] }
+→ { "op": "run_case", "family": "shrinking", "case": { … } }
+← { "id": "<case id>", "ok": true, "result": { "minimalValue": …, "minimalTape": …, "minimalToken": "tpbt1_…", "secondaryMinimalValues": [] } }
+```
+
+Diagnostics go to stderr; stdout carries only protocol lines. §13.1 gives the exact result shape for every family.
+
+## Changing shared behaviour
+
+<Steps>
+
+1. **Change the spec.** Edit the chapter in `pbt/spec/spec/`. If the change resolves an ambiguity or a disagreement between languages, add a row to `DECISIONS.md`: the problem, the options, the decision and why, and which implementations change.
+2. **Update the reference and regenerate fixtures.** Change `pbt/spec/reference/`, then run `python3 -m pbt.spec.reference.gen_fixtures --check` and review the fixture diff. Add fixtures that pin the new behaviour.
+3. **Update all three libraries.** A change that lands in one language only will fail the others' conformance runs.
+4. **Verify.** `tear pbt verify` must pass for every runner, alongside each library's own tests (`bun test`, `cargo test -p tear-pbt`, `swift test -j 2 --package-path pbt/swift`).
+
+</Steps>
+
+`DECISIONS.md` resolves conflicts by three rules, in order: make the spec internally consistent and unambiguous; keep the semantics existing fixtures already encode; prefer what's simplest to implement identically everywhere. Its 32 entries are worth reading before you touch a subtle area. For example, D19 explains why deleting elements from a full collection appends a terminator coin, and D29 records why the stateful layer left the libraries.
+
+## Adding a language
+
+A new implementation needs its library, plus a conformance runner that speaks the protocol above and an entry in `runners.json`. Advertise only the families you've implemented in `capabilities`, plus the optional feature names your runner supports (`int128`, `nonzero`, `float32`, `loop-seed`, `loop-profile`, `loop-test-ids`); `verify.ts` reports the rest clearly, skips a case whose `requires` are not advertised, and marks the full run incomplete rather than green. Then grow it family by family, starting with `prng` and `generators`, until it passes all 1,955 cases.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Shrinking and replay" href="/tear-docs/pbt/shrinking-and-replay/" description="The user-facing view of §5–§8." />
+  <LinkCard title="Data generation" href="/tear-docs/pbt/data-generation/" description="The user-facing view of §4 and §5.5." />
+  <LinkCard title="Contributing" href="/tear-docs/project/contributing/" description="Repository layout and local checks." />
+  <LinkCard title="CLI reference" href="/tear-docs/reference/cli/" description="Every tear command and flag." />
+</CardGrid>

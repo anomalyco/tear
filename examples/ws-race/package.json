@@ -1,0 +1,15 @@
+{
+  "name": "tear-example-ws-race",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "test:tear": "tear test room.system.ts --schedule pct --runs 200",
+    "test:bug": "tear test room.system.ts --plant-bug --schedule pct --runs 200",
+    "typecheck": "../../hosts/typescript/node_modules/.bin/tsc --noEmit"
+  },
+  "dependencies": {
+    "@anomaly/tear": "workspace:*"
+  }
+}

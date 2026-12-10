@@ -1,0 +1,289 @@
+---
+title: Test a TypeScript app
+description: Write one TypeScript test for a TypeScript ledger, drive it in a concurrent step, and let tear find and shrink a lost-update race.
+sidebar:
+  order: 2
+---
+
+import { Aside, FileTree, LinkCard, CardGrid, Steps } from '@astrojs/starlight/components';
+
+Your app is TypeScript, so its test can be TypeScript too, in the same repository and with the same imports your app already uses. The test composes the real app as a **local host**, lists the actions available now by reading the app itself, sends the chosen one, and checks the invariants at quiet. There is no separate model and no process to write: a `*.tear.ts` file is the test, and `tear test` runs it.
+
+This guide follows `examples/ledger`, which runs the same ledger through one test in each of TypeScript, Rust and Swift. The TypeScript test is `examples/ledger/hosts/typescript/ledger.tear.ts`; this page walks through it and finds its lost-update race.
+
+**You'll build:** a TypeScript ledger app (`deposit`, `withdraw`) and a `test()` that drives it, including a concurrent step where two deposits overlap.
+
+**You'll need:** [Bun](https://bun.sh), the `tear` CLI and a checkout of the tear repository ([Installation](/tear-docs/start/installation/)). Run `bun install` at the repository root once.
+
+<Aside type="tip" title="When to use this">
+Use a `*.tear.ts` test with `host({...})` when the product is TypeScript or JavaScript and you can call its real code in the same process: a service, a store, a client, a state machine. Use `concurrency` when callers can overlap in real life: two requests on the same account, a click while a save is in flight, two tabs editing one document.
+
+Don't wrap the app in a process host first. A process host is for an app that must run behind a process boundary, as in the Rust and Swift hosts for this same ledger ([Hosts](/tear-docs/mbt/hosts/)).
+</Aside>
+
+<FileTree>
+- examples/ledger/hosts/typescript/
+  - ledger.ts the app
+  - ledger.tear.ts the test
+  - ledger.test.ts the app's own unit tests
+  - package.json
+</FileTree>
+
+## The app
+
+The ledger keeps a balance and an audit log. `deposit` and `withdraw` return what a caller sees: `Ok` with the new balance, or `Insufficient`. The buggy variant is switched on by name: a `race` deposit reads the balance, waits 10 ms (standing in for a database round trip), then writes `read + n`. Two deposits that overlap both read the same old balance and one update is lost.
+
+```ts title="examples/ledger/hosts/typescript/ledger.ts (excerpt)"
+export type LedgerAction =
+  | { Deposit: { n: number } }
+  | { Withdraw: { n: number } };
+
+export type LedgerReply =
+  | { Ok: { balance: number } }
+  | { Insufficient: { balance: number } };
+
+export class Ledger {
+  private balance = 0;
+  private readonly audit: number[] = [];
+  private events: LedgerEvent[] = [];
+  private readonly bug: string;
+
+  constructor(bug = "") {
+    this.bug = bug;
+  }
+
+  currentBalance(): number {
+    return this.balance;
+  }
+
+  status(): LedgerSnapshot {
+    return { balance: this.balance, auditTotal: this.audit.reduce((sum, n) => sum + n, 0) };
+  }
+
+  takeEvents(): LedgerEvent[] {
+    const events = this.events;
+    this.events = [];
+    return events;
+  }
+
+  apply(raw: unknown): LedgerReply | Promise<LedgerReply> {
+    const action = parseAction(raw);
+    if ("Deposit" in action) return this.deposit(action.Deposit.n);
+    return this.withdraw(action.Withdraw.n);
+  }
+
+  deposit(n: number): LedgerReply | Promise<LedgerReply> {
+    if (this.bug === "race") return this.depositWithRace(n);
+    this.balance += n;
+    this.audit.push(n);
+    this.events.push({ name: "deposited", data: { n } });
+    return { Ok: { balance: this.balance } };
+  }
+
+  private async depositWithRace(n: number): Promise<LedgerReply> {
+    const read = this.balance;
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    this.balance = read + n;
+    this.audit.push(n);
+    this.events.push({ name: "deposited", data: { n } });
+    return { Ok: { balance: this.balance } };
+  }
+
+  withdraw(n: number): LedgerReply {
+    if (n > this.balance) return { Insufficient: { balance: this.balance } };
+    this.balance -= n;
+    this.audit.push(-n);
+    this.events.push({ name: "withdrew", data: { n } });
+    return { Ok: { balance: this.balance } };
+  }
+}
+```
+
+The rest of the file decodes actions; in a real project `Ledger` is your existing class and nothing in it changes for tear.
+
+## The test
+
+<Steps>
+
+1. **Declare the host and the test.**
+
+   A test file exports a `test()` object and the hosts it composes. The ledger's host opens the app, applies an action and returns its reply, and observes its status.
+
+   ```ts title="examples/ledger/hosts/typescript/ledger.tear.ts"
+   import { type Choice, assert, choice, expect, g, generated, host, test } from "@anomaly/tear/mbt";
+   import { Ledger, type LedgerAction, type LedgerReply, type LedgerSnapshot } from "./ledger.ts";
+
+   /** The bug `--plant-bug` turns on; `--bug-name` may plant any of the others. */
+   export const BUG = "race";
+
+   /** The optional oracle: the balance the successful replies add up to. */
+   export interface Ref {
+     balance: number;
+   }
+
+   /** What the app must reply to `action`, given the balance it had before. */
+   export function expectedReply(balance: number, action: LedgerAction): LedgerReply {
+     if ("Deposit" in action) {
+       return { Ok: { balance: balance + action.Deposit.n } };
+     }
+     const n = action.Withdraw.n;
+     return n <= balance ? { Ok: { balance: balance - n } } : { Insufficient: { balance } };
+   }
+
+   /** The ledger as a local host: tear opens, drives and observes it in the test's own process. */
+   export const ledgerHost = host<Ledger, LedgerAction, LedgerReply, LedgerSnapshot>({
+     open: (ctx) => new Ledger(ctx.bug ?? ""),
+     act: (app, action) => app.apply(action),
+     observe: (app) => app.status(),
+   });
+
+   export type Hosts = { ledger: typeof ledgerHost };
+
+   export default test<LedgerAction, Ref, Hosts>({
+     id: "ledger-ts",
+     description: "a ledger app, deposited and withdrawn in concurrent rounds",
+     maxSteps: 10,
+     bug: BUG,
+     concurrency: 2,
+     hosts: { ledger: ledgerHost },
+     state: (): Ref => ({ balance: 0 }),
+   ```
+
+   `concurrency: 2` lets the engine replace a single step with one of up to two actions. `bug: "race"` is the bug `--plant-bug` turns on; `ctx.bug` carries whatever `--plant-bug` or `--bug-name` selected into the host's `open`. `state` is optional: with it, `w.state` is `{ balance: 0 }` at boot and survives the whole trial; without it, `w.state` is `undefined`.
+
+2. **List the choices by reading the app.**
+
+   ```ts title="examples/ledger/hosts/typescript/ledger.tear.ts (continued)"
+     choices(w) {
+       const out: Choice<LedgerAction>[] = [
+         generated("deposit", g.object({ Deposit: g.object({ n: g.int(1, 50) }) }), 2),
+       ];
+       const balance = w.apps.ledger.currentBalance();
+       if (balance > 0) {
+         out.push(choice({ Withdraw: { n: Math.min(balance, 50) } }, 2));
+         out.push(generated("withdraw", g.object({ Withdraw: g.object({ n: g.int(1, 50) }) })));
+       }
+       return out;
+     },
+   ```
+
+   `choices` is synchronous and read-only, and it reads the real app at `w.apps.ledger`: withdrawals are offered only once the balance is positive. `choice` is an exact action with a weight. `generated` draws the action from a `g.*` description, so tear can shrink it later; its first argument names the choice in the tape and in reports. Weights are relative (default 1). Returning an empty list ends the trial early, which passes.
+
+   **What just happened.** You wrote no separate model. "Legal" is whatever the app can do now, decided from the app itself. The generator and weights decide how deeply runs explore without your having to enumerate cases.
+
+3. **Send the action; assert each reply.**
+
+   ```ts title="examples/ledger/hosts/typescript/ledger.tear.ts (continued)"
+     act(w, action) {
+       w.hosts.ledger.send(action);
+     },
+
+     reply(w, sent, reply) {
+       for (const event of w.apps.ledger.takeEvents()) {
+         w.emit(event.name, event.data);
+       }
+       // A withdrawal's reply is judged against the oracle's balance, so a step of two
+       // withdrawals still checks each one in turn; deposits are left to the balance invariant.
+       if ("Withdraw" in sent.action) {
+         expect(reply, "reply").toEqual(expectedReply(w.state.balance, sent.action));
+       }
+       if (typeof reply === "object" && reply !== null && "Ok" in reply) {
+         w.state.balance += "Deposit" in sent.action ? sent.action.Deposit.n : -sent.action.Withdraw.n;
+       }
+     },
+   ```
+
+   `act` sends the action and returns at once. The host applies it, and `reply` runs once with the result. `sent.action` is what was sent; `expect(actual, name).toEqual(expected)` throws a failure whose identity is `assert:name`, with the first differing field's path; `toMatch(pattern)` checks a deep partial instead.
+
+   A concurrent step's replies arrive in completion order, and another action may have changed the balance first, so the test judges a withdrawal against the balance its own send saw. The `check` below is what catches the lost update.
+
+   Events are part of the app's behavior too. `w.emit` records one for the current step; `w.events` holds the events emitted during it, so `check` can assert on them.
+
+4. **Check at quiet.**
+
+   ```ts title="examples/ledger/hosts/typescript/ledger.tear.ts (continued)"
+     check(w) {
+       const snapshot = w.snapshots.ledger;
+       expect(snapshot.balance, "balance-agrees").toEqual(w.state.balance);
+       expect(snapshot.auditTotal, "audit-agrees").toEqual(snapshot.balance);
+       assert(snapshot.balance >= 0, "balance-nonnegative", `balance is ${snapshot.balance}`);
+       assert(
+         !w.events.some((event) => event.name === "overdrawn"),
+         "no-overdrawn",
+         "a withdrawal emitted an overdrawn event",
+       );
+     },
+   });
+   ```
+
+   `check` runs at quiet after boot and after every step, including after a concurrent one. It reads the host's snapshot at `w.snapshots.ledger` and compares it with the oracle; `assert(cond, name, message)` throws a named failure without a diff. The host's `observe` makes that snapshot, for recordings and the viewer too.
+
+   **What just happened.** The reference state is the oracle: it says the balance the successful replies add up to. `check` is where the lost update shows, because each reply alone can look plausible while the balance is wrong.
+
+</Steps>
+
+## Run it
+
+<Steps>
+
+5. **Run the fixed app.**
+
+   From `examples/ledger/hosts/typescript/`:
+
+   ```sh
+   tear test ledger.tear.ts
+   ```
+
+   ```text
+   PASS test ledger-ts (ledger.tear.ts) — 50/50 passed, 0 failed (500 steps)
+   ```
+
+6. **Switch on the race.**
+
+   ```sh
+   tear test ledger.tear.ts --plant-bug
+   ```
+
+   ```text
+   FAIL test ledger-ts (ledger.tear.ts) — 0/1 passed, 1 failed (4 steps)
+     failed: assert:balance-agrees (assert)
+       act assertion balance-agrees failed at step 1: expected 2, observed 1
+       expected: 2
+       observed: 1
+       at value: expected 2, observed 1
+       shrunk from 4 to 1 steps in 12 trials
+     steps:
+       1. [Deposit({"n":1}) | Deposit({"n":1})]
+          state: {"balance":2}
+          failure: assert:balance-agrees (balance-agrees): expected 2, observed 1
+     replay: tear test ledger.tear.ts --test ledger-ts --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMBAAABAAIAMgAAMgACAAABAAEBAgECAAABAMOmiKU
+   ```
+
+   The bracket is one concurrent step of two deposits. Each reply was `Ok` with a balance of 1, and the audit agreed with each; after both, the app's balance is 1 while the oracle says 2. That is the lost update, and `check` names the field that differs.
+
+7. **Replay and fix.**
+
+   ```sh
+   tear test ledger.tear.ts --test ledger-ts --plant-bug --replay tpbt1_...
+   tear test ledger.tear.ts --test ledger-ts --fixed --replay tpbt1_...
+   ```
+
+   The first reproduces the failure; the second runs the same two deposits through the fixed app and passes. Fix `depositWithRace` to write back `this.balance + n` after the wait (or serialize the read and write), and both the replay and the batch pass.
+
+</Steps>
+
+## What the guide shows
+
+- **The app is the model.** Choices read `w.apps.ledger`; the test doesn't keep a copy of its data.
+- **A send is asynchronous.** `act` records the send; `reply` judges the result.
+- **Concurrency is a step property.** `concurrency: 2` lets tear overlap two deposits, and `check` catches what neither reply shows alone.
+- **The oracle is small.** One balance field is enough; the audit and negative-balance rules live in assertions on the app.
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Concurrency" href="/tear-docs/mbt/concurrency/" description="Concurrent steps, a host's round, and schedules that replay." />
+  <LinkCard title="Hosts" href="/tear-docs/mbt/hosts/" description="Local hosts, process hosts and the capabilities each offers." />
+  <LinkCard title="External services" href="/tear-docs/mbt/external-services/" description="Answer an LLM, payments or OAuth call from the test." />
+  <LinkCard title="Reading failures" href="/tear-docs/mbt/failures/" description="Failure identities, field differences, shrinking and replay." />
+</CardGrid>

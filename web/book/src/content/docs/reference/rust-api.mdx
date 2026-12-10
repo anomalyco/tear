@@ -1,0 +1,462 @@
+---
+title: Rust API
+description: "The tear-host API for Rust tests: Host, Test, World, Hosts, assertions, generators and a complete host."
+sidebar:
+  order: 3
+---
+
+A Rust test is a host binary. A `Host` implementation opens, drives and observes one real app; a `Test` implementation composes named hosts, offers choices, sends actions, receives replies and checks invariants. `tear_host::serve_tests` serves them, and `tear test` runs the binary like any other host. There is no in-process Rust test path: `tear-mbt-core` is the engine, driven by tear over the wire.
+
+```toml title="Cargo.toml"
+[dependencies]
+tear-host = { path = "../tear/crates/tear-host" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+| Item | What it is |
+|---|---|
+| [`Host`](#the-host-trait) | One app: `open`, `act`, `round`, `observe`, `settle`, `scheduler`, `next_timer_ns`, `close`. |
+| [`Test`](#the-test-trait) | The test: `info`, `hosts`, `state`, `choices`, `act`, `reply`, `check`. |
+| [`Hosts`](#hosts) | The named hosts a test composes. |
+| [`World`](#world) | What a hook sees: state, step, clock, snapshots, apps, calls, events, sends and environment commands. |
+| [`HostCtx`](#hostctx) | What a host's hooks see: seed, bug, service URLs and directories. |
+| [`Choice<A>`](#choices-and-generators) | One weighted choice: an exact action or a named generator. |
+| [`g`](#choices-and-generators) | Builders for generator descriptions, the same JSON as TypeScript's `g.*`. |
+| [`Failure`](#failures) | A named assertion, a mismatch, or a known bug. |
+| [`expect_eq!`](#failures) | `expect_eq!(name, observed, expected)`, returning `Err(Failure::mismatch(..))` when they differ. |
+| [`parallel_round`](#rounds) | Runs a round's actions on scoped threads. |
+| [`serve_tests`](#serving) | Serves tests over tear's channel. |
+
+Everything below is re-exported at the crate root.
+
+## The `Host` trait
+
+```rust
+pub trait Host: Send + Sync + 'static {
+    type App: Send + 'static;
+    type Action: Serialize + DeserializeOwned + Send;
+    type Reply: Serialize;
+    type Snap: Serialize;
+
+    fn open(&self, ctx: &HostCtx) -> Result<Self::App, Failure>;
+    fn act(
+        &self,
+        app: &mut Self::App,
+        action: Self::Action,
+        ctx: &HostCtx,
+    ) -> Result<Self::Reply, Failure>;
+
+    fn round(
+        &self,
+        app: &mut Self::App,
+        actions: Vec<Self::Action>,
+        ctx: &HostCtx,
+    ) -> Result<Vec<Self::Reply>, Failure> { /* act each, in order */ }
+
+    fn observe(&self, app: &Self::App, ctx: &HostCtx) -> Option<Self::Snap> { None }
+    fn settle(&self, app: &mut Self::App, ctx: &HostCtx) -> Result<(), String> { Ok(()) }
+    fn scheduler<'a>(&'a self, app: &'a Self::App) -> Option<&'a Mutex<StepScheduler>> { None }
+    fn next_timer_ns(&self, app: &Self::App) -> Option<u64> { None }
+    fn close(&self, app: Self::App, ctx: &HostCtx) { drop(app); }
+}
+```
+
+| Hook | When | Rules |
+|---|---|---|
+| `open` | Once per trial | Starts a fresh app. `ctx.bug` is the planted bug's name, or `None` for the fixed variant. |
+| `act` | Once per action sent to this host | Performs the action and returns its reply. May assert. |
+| `round` | Once per concurrent step that names this host | Gets every action of the step. The default calls `act` once per action, in order. Override it to overlap. |
+| `observe` | At quiet, for recordings and the viewer | A bare snapshot; it must not do work. |
+| `settle` | Before the app counts as quiet | Wait for work the helper can't see (a thread, a child process). A `String` is a `no-quiet` failure. |
+| `scheduler` | At open, for an app that runs its own tasks | The `StepScheduler` the runtime asks at each scheduling point. |
+| `next_timer_ns` | With a scheduler or its own clock | The earliest pending virtual timer, in Unix-epoch nanoseconds. |
+| `close` | At the end of a trial | Stops the app. Defaults to dropping it. |
+
+A host's hooks run inside the read-only observation guard when tear is only observing: scheduling work in `observe` fails the trial with `settle-did-work`.
+
+## The `Test` trait
+
+```rust
+pub trait Test: Send + Sync + 'static {
+    type State: Serialize + Send + 'static;
+    type Action: Serialize + DeserializeOwned + Send;
+
+    fn info(&self) -> TestInfo;
+    fn hosts(&self) -> Hosts;
+    fn state(&self) -> Self::State;
+    fn choices(&self, w: &World<'_, Self::State>) -> Vec<Choice<Self::Action>>;
+
+    fn act(&self, w: &mut World<'_, Self::State>, action: Self::Action) -> Result<(), Failure>;
+
+    fn reply(
+        &self,
+        w: &mut World<'_, Self::State>,
+        sent: &Sent,
+        reply: serde_json::Value,
+    ) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn check(&self, w: &World<'_, Self::State>) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+```
+
+| Hook | When | Rules |
+|---|---|---|
+| `info` | At `describe`, before any trial | `id` is required. `description`, `max_steps`, `bug`, `services`, `hosts`, `concurrency` and `allow_pending` are optional. |
+| `hosts` | At open, and at `describe` for the names | `Hosts::new().host(name, host)` for each app. |
+| `state` | Once per trial, at open | A fresh state. There is no `Default` requirement; use `()` when the test keeps none. |
+| `choices` | Before every step | Synchronous and read-only. May read `w.app`, `w.snapshots`, `w.state`, `w.calls` and `w.events()`. An empty list ends the trial and passes. |
+| `act` | Once per step | Required. Records sends with `w.send(host, action)`, service replies with `w.reply_service(service, call, part)` and environment changes with `w.env`; may update `w.state` and assert. There is no default: a step that records nothing sends nothing. |
+| `reply` | Once per host reply that arrived | Decode the reply and assert it; update `w.state`. `sent.id`, `sent.host`, `sent.step` and `sent.action` identify the send. |
+| `check` | At quiet after open and every step | Assertions only; it must not do work. |
+
+The helper calls `choices`, `check` and `observe` inside the same read-only guard.
+
+## `HostCtx`
+
+```rust
+pub struct HostCtx {
+    pub seed: u64,
+    pub bug: Option<String>,
+    pub services: BTreeMap<String, String>,
+    pub data_dir: String,
+    pub shared_dir: Option<String>,
+    pub record_dir: Option<String>,
+}
+```
+
+- `seed` is the trial's seed.
+- `bug` is what `--plant-bug` or `--bug-name` selected, or `None`.
+- `services` maps each fake service's name to its stand-in base URL; configure the app from it.
+- `data_dir`, `shared_dir` and `record_dir` are the trial's directories; `shared_dir` is `None` outside a multi-host test.
+
+## `World`
+
+```rust
+pub struct World<'a, S> {
+    pub state: &'a mut S,
+    pub step: usize,
+    pub seed: u64,
+    pub bug: Option<String>,
+    pub now_ns: u64,
+    pub snapshots: &'a BTreeMap<String, Value>,
+    pub apps: &'a BTreeMap<String, Box<dyn Any + Send>>,
+    pub calls: &'a [OpenCall],
+    pub env: Env<'a>,
+    // …
+}
+
+impl<'a, S> World<'a, S> {
+    pub fn app<A: Any>(&self, host: &str) -> &A;
+    pub fn snapshot(&self, host: &str) -> Option<&Value>;
+    pub fn events(&self) -> std::cell::Ref<'_, Vec<Event>>;
+    pub fn emit<D: Serialize>(&self, name: impl Into<String>, data: D);
+    pub fn send<A: Serialize>(&mut self, host: &str, action: A) -> Sent;
+    pub fn reply_service<P: Serialize>(&mut self, service: &str, call: &str, part: P);
+}
+```
+
+- `state` is the optional oracle: whatever `state()` made at open, then whatever `act` and `reply` leave there. Use `()` when the test keeps none.
+- `step` is 0 at boot, then the step being performed.
+- `snapshots` holds every host's `observe` value by host name; `apps` holds every local app as `Any`, for `w.app::<A>(host)`.
+- `calls` is the stand-in calls tear last reported, each with an engine id (`llm#1`).
+- `events()` holds the events emitted during the current step; `emit` records one at the current step.
+- `now_ns` is tear's clock for the request, in Unix-epoch nanoseconds.
+- `env` records environment changes: `hold(link)`, `release(link)`, `advance(ms)`, `cut(link)`, `restart(host)` and `evict(node)`.
+
+`Event` is `{ name: String, data: serde_json::Value }`. `Sent` is `{ id, step, host, action }`; `sent.decode::<A>()` decodes the action.
+
+## Hosts
+
+```rust
+let hosts = Hosts::new()
+    .host("counter", CounterHost)
+    .host("audit", AuditHost);
+```
+
+`Hosts::names()` returns the names in declaration order. A host is reusable: the same `Host` value can be used in several tests.
+
+## Choices and generators
+
+```rust
+pub struct Choice<A> { /* private */ }
+
+impl<A> Choice<A> {
+    pub fn exact(action: A) -> Self;
+    pub fn generated(name: impl Into<String>, gen: GenDesc) -> Self;
+    #[must_use] pub fn weight(self, weight: u32) -> Self;
+}
+```
+
+`Choice::exact(action)` offers one action; `Choice::generated(name, gen)` offers a named generator the engine draws from its own tape, so every drawn value replays and shrinks. The weight defaults to 1; at least 1.
+
+`tear_host::g` builds `GenDesc` descriptions, matching TypeScript's `g.*` and Swift's `g`:
+
+| Builder | Draws |
+|---|---|
+| `g::constant(value)` | `value` itself. |
+| `g::boolean()` | `true` or `false`. |
+| `g::int(min, max)` | An integer in `min..=max`. |
+| `g::string()`, `g::string_with(charset)` | A Unicode string, or a string over `Charset::{Alphanumeric, AsciiPrintable, Ascii, Unicode}`. |
+| `g::alphanumeric()`, `g::ascii()`, `g::ascii_printable()` | Shorthands for the charsets. |
+| `g::element(values)` | One of `values`. |
+| `g::one_of([a, b])` | One of the generators. |
+| `g::frequency([(2, a), (1, b)])` | One of the generators, by weight. |
+| `g::option(gen)` | The value or `null`. |
+| `g::array(gen)` | An array of the element generator. |
+| `g::tuple([a, b])` | A tuple, one value per part. |
+| `g::object([("n", g::int(1, 4)), ("op", g::constant("Add"))])` | An object drawn field by field. |
+
+`.min_len(n)` and `.max_len(n)` apply to string and array generators.
+
+## Failures
+
+```rust
+pub struct Failure {
+    pub name: Option<String>,
+    pub message: String,
+    pub expected: Option<Box<serde_json::Value>>,
+    pub observed: Option<Box<serde_json::Value>>,
+    pub pattern: Option<Box<serde_json::Value>>,
+    pub known_bug: bool,
+    pub issue: Option<String>,
+}
+
+impl Failure {
+    pub fn assert(name: impl Into<String>, message: impl Into<String>) -> Self;
+    pub fn mismatch(name: impl Into<String>, expected: impl Serialize, observed: impl Serialize) -> Self;
+    pub fn known_bug(name: impl Into<String>) -> Self;
+    pub fn with_issue(self, issue: impl Into<String>) -> Self;
+}
+
+#[macro_export]
+macro_rules! expect_eq { ($name:expr, $observed:expr, $expected:expr $(,)?) => { ... } }
+```
+
+The assertion's `name` becomes the failure identity `assert:{name}`; a `mismatch` also gives `expected` and `observed`, so a difference at a field adds `@{path}`. `known_bug` ends the trial cleanly under `--masks skip` (the default) or `stop`, and fails as `known-bug:{name}` under `--masks run`. `with_issue` adds the issue tracking a known bug, as in `known_bug("abort").with_issue("TICKET-1")`. See [Failure identities](/tear-docs/reference/failure-identities/).
+
+## Rounds
+
+```rust
+pub fn parallel_round<App, A, R, F>(app: &mut App, actions: Vec<A>, f: F) -> Result<Vec<R>, Failure>
+where
+    App: Sync,
+    A: Send,
+    R: Send,
+    F: Fn(&App, A) -> Result<R, Failure> + Sync;
+```
+
+The default `round` runs the actions one at a time. A host that wants a real race starts them together:
+
+```rust
+fn round(
+    &self,
+    app: &mut Ledger,
+    actions: Vec<LedgerAction>,
+    _ctx: &HostCtx,
+) -> Result<Vec<LedgerReply>, Failure> {
+    parallel_round(app, actions, |app, action| Ok(app.apply(action)))
+}
+```
+
+`parallel_round` needs `App: Sync`; put the app's locks inside the closure. The `check` at quiet is what judges a concurrent step.
+
+## Serving
+
+```rust
+pub fn serve_tests(tests: Vec<Box<dyn ErasedTest>>) -> std::io::Result<()>;
+pub fn serve_tests_on(
+    tests: Vec<Box<dyn ErasedTest>>,
+    input: impl std::io::BufRead,
+    output: impl std::io::Write + Send,
+) -> std::io::Result<()>;
+pub fn serve_tests_on_chunked(
+    tests: Vec<Box<dyn ErasedTest>>,
+    input: impl std::io::BufRead,
+    output: impl std::io::Write + Send,
+) -> std::io::Result<()>;
+```
+
+`serve_tests` takes the channel tear gave the process (`TEAR_CHANNEL_FDS`, then `TEAR_CHANNEL_ADDR`, then `TEAR_SOCKET` with a hello, then stdin and stdout for driving it by hand) and serves tests until tear hangs up. `ErasedTest` is implemented for every `Test`, so one binary can serve several tests, with different app, action and state types:
+
+```rust title="src/main.rs"
+use tear_host::{serve_tests, Test};
+
+fn main() {
+    if let Err(err) = serve_tests(vec![Box::new(CounterTest)]) {
+        eprintln!("counter-host: {err}");
+        std::process::exit(1);
+    }
+}
+```
+
+`tear test path/to/Cargo.toml` builds the crate's binary and runs it; `tear test --host '<cmd>'` runs any command. `serve_tests_on` and `serve_tests_on_chunked` serve over any reader and writer, for an embedder or a test.
+
+## A complete test
+
+{/* check: rust-test */}
+```rust title="src/main.rs"
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tear_host::{
+    expect_eq, serve_tests, Choice, Failure, Host, HostCtx, Hosts, Sent, Test, TestInfo, World,
+};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum Action {
+    Increment,
+    Reset,
+}
+
+struct Counter {
+    count: u64,
+    cap: u64,
+    bug: bool,
+}
+
+impl Counter {
+    fn apply(&mut self, action: Action) -> u64 {
+        match action {
+            Action::Increment => self.count = (self.count + 1).min(self.cap),
+            Action::Reset => {
+                if !self.bug || self.count < 2 {
+                    self.count = 0;
+                }
+            }
+        }
+        self.count
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct CounterState {
+    count: u64,
+}
+
+struct CounterHost;
+
+impl Host for CounterHost {
+    type App = Counter;
+    type Action = Action;
+    type Reply = u64;
+    type Snap = Value;
+
+    fn open(&self, ctx: &HostCtx) -> Result<Counter, Failure> {
+        Ok(Counter { count: 0, cap: 4, bug: ctx.bug.as_deref() == Some("stale-reset") })
+    }
+
+    fn act(&self, app: &mut Counter, action: Action, _ctx: &HostCtx) -> Result<u64, Failure> {
+        Ok(app.apply(action))
+    }
+
+    fn observe(&self, app: &Counter, _ctx: &HostCtx) -> Option<Value> {
+        Some(json!({ "count": app.count, "cap": app.cap }))
+    }
+}
+
+struct CounterTest;
+
+impl Test for CounterTest {
+    type State = CounterState;
+    type Action = Action;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "counter".to_owned(),
+            description: Some("a bounded counter".to_owned()),
+            max_steps: Some(12),
+            bug: Some("stale-reset".to_owned()),
+            services: None,
+            hosts: vec!["counter".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host("counter", CounterHost)
+    }
+
+    fn state(&self) -> CounterState {
+        CounterState::default()
+    }
+
+    fn choices(&self, _w: &World<'_, CounterState>) -> Vec<Choice<Action>> {
+        vec![
+            Choice::exact(Action::Increment).weight(3),
+            Choice::exact(Action::Reset),
+        ]
+    }
+
+    fn act(&self, w: &mut World<'_, CounterState>, action: Action) -> Result<(), Failure> {
+        if matches!(action, Action::Increment) {
+            w.state.count = (w.state.count + 1).min(4);
+        } else {
+            w.state.count = 0;
+        }
+        w.send("counter", action);
+        Ok(())
+    }
+
+    fn reply(
+        &self,
+        w: &mut World<'_, CounterState>,
+        _sent: &Sent,
+        reply: Value,
+    ) -> Result<(), Failure> {
+        let count: u64 = serde_json::from_value(reply)
+            .map_err(|e| Failure::assert("reply", format!("the counter's reply isn't a count: {e}")))?;
+        expect_eq!("reply", count, w.state.count);
+        Ok(())
+    }
+
+    fn check(&self, w: &World<'_, CounterState>) -> Result<(), Failure> {
+        let app = w.app::<Counter>("counter");
+        expect_eq!("count-agrees", app.count, w.state.count);
+        Ok(())
+    }
+}
+
+fn main() {
+    if let Err(err) = serve_tests(vec![Box::new(CounterTest)]) {
+        eprintln!("counter-host: {err}");
+        std::process::exit(1);
+    }
+}
+```
+
+The oracle is what catches the planted bug: after two increments, `Reset` must return 0, and the buggy app returns 2. `reply`'s assertion reports `assert:reply`; `check`'s reports `assert:count-agrees` if the reply was not the only symptom.
+
+## Scheduling types
+
+A host that runs its own tasks returns a `StepScheduler` from `Host::scheduler` and exposes the tasks it starts:
+
+```rust
+pub struct Task { pub id: String, pub label: Option<String> }
+impl Task {
+    pub fn new(id: impl Into<String>) -> Self;
+    #[must_use] pub fn labeled(self, label: impl Into<String>) -> Self;
+}
+
+pub struct StepScheduler { /* … */ }
+impl StepScheduler {
+    pub fn new(opts: StepSchedulerOptions) -> Self;
+    pub fn begin(&mut self, schedule: Option<Schedule>);
+    pub fn pick(&mut self, runnable: &[Task]) -> usize; // the index of the runnable task to run
+    pub fn log(&self) -> ScheduleLog;
+}
+```
+
+`StepSchedulerOptions { pct_expected_points, pct_depth }` defaults to 8 points and depth 2. The helper sends the schedule with each step and carries the decisions back to tear. See [Hosts that schedule their own tasks](/tear-docs/mbt/hosts/#schedulers).
+
+## Next
+
+- [Hosts in any language](/tear-docs/mbt/hosts/): a host from scratch, and when to use one.
+- [Failure identities](/tear-docs/reference/failure-identities/): what `assert:reply@/count` means.
+- [Host protocol](/tear-docs/reference/host-protocol/): the frames `serve_tests` speaks.
+- [Examples](/tear-docs/reference/examples/): every Rust test host in the repository.

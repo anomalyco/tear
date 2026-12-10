@@ -1,0 +1,24 @@
+:root { font-family: system-ui, sans-serif; color: #1d2330; background: #f4f5f8; }
+body { margin: 0; }
+.app { display: grid; grid-template-columns: 280px 1fr; gap: 16px; padding: 16px; }
+.card { background: white; border-radius: 10px; padding: 12px 14px; box-shadow: 0 1px 3px #0002; }
+.card h2 { font-size: 14px; margin: 0 0 8px; color: #556; text-transform: uppercase; letter-spacing: .04em; }
+button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid #c8ccd6; background: #fff; cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: #3d6ef5; color: white; border-color: #3d6ef5; }
+input, textarea { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid #c8ccd6; width: 100%; box-sizing: border-box; }
+textarea { min-height: 120px; resize: vertical; }
+.toolbar { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.status { margin-left: auto; font-size: 12px; padding: 2px 8px; border-radius: 99px; }
+.status.dirty { background: #fff1c2; color: #7a5b00; }
+.status.saved { background: #d9f5e1; color: #17652f; }
+.combo { position: relative; }
+.combo ul { list-style: none; margin: 4px 0 0; padding: 4px; border: 1px solid #c8ccd6; border-radius: 6px; }
+.combo li { padding: 4px 6px; border-radius: 4px; }
+.combo li.active { background: #3d6ef5; color: white; }
+.chosen { font-size: 12px; color: #556; margin-top: 6px; }
+.backdrop { position: fixed; inset: 0; background: #0006; display: grid; place-items: center; }
+.modal { background: white; border-radius: 12px; padding: 18px; width: 340px; box-shadow: 0 10px 30px #0004; }
+.modal .error { color: #b3261e; font-size: 12px; min-height: 16px; }
+.modal footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.items li.pending { opacity: .5; font-style: italic; }

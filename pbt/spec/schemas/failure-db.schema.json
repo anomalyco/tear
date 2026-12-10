@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tear.dev/pbt/spec/schemas/failure-db.schema.json",
+  "title": "tear-pbt Failure Database JSONL Entry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "testId",
+    "origin",
+    "token",
+    "flaky",
+    "recordedAt"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "testId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "property",
+        "operator",
+        "verdict"
+      ],
+      "properties": {
+        "property": {
+          "type": "string"
+        },
+        "operator": {
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "violated",
+            "deadlineExceeded",
+            "twice",
+            "unclosed",
+            "assertionFailed",
+            "defect"
+          ]
+        }
+      }
+    },
+    "token": {
+      "type": "string",
+      "pattern": "^tpbt1_[A-Za-z0-9_-]+$"
+    },
+    "flaky": {
+      "type": "boolean"
+    },
+    "recordedAt": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

@@ -1,0 +1,265 @@
+---
+title: Make a flaky race reproducible
+description: Recognize a race that only fails sometimes, put its interleaving under tear's control, and replay it every time from its token.
+sidebar:
+  order: 4
+---
+
+import { Aside, LinkCard, CardGrid, Steps } from '@astrojs/starlight/components';
+
+A flaky test is one whose result depends on something you don't control: which task runs first, how long a write takes, what the clock says. You can't fix what you can't reproduce, and you can't trust a fix you can't re-check. tear makes a race reproducible when it decides the order: in a concurrent step, on a host that schedules its own tasks, or between apps in a deterministic system.
+
+**You'll build:** no new code. You'll use three examples from the tear repository: `examples/stream-race`, whose host polls a concurrent step's actions itself; `examples/fiber-race`, whose host runs Effect fibers on a scheduler tear steers; and `examples/two-host-race`, a chat client and server tested together as a system.
+
+**You'll need:** the `tear` CLI, Bun and a checkout of the tear repository ([Installation](/tear-docs/start/installation/)). Run the commands from the checkout's root. Everything runs natively, on Linux or macOS.
+
+<Aside type="tip" title="When to use this">
+Reach for this when a failure involves concurrency or timing: async tasks or fibers that interleave, two apps whose messages cross, timers. tear makes those repeatable when it decides the order: a host's `round`, a host that runs its tasks on a scheduler tear steers, or a [deterministic system](/tear-docs/mbt/systems/) whose network, clock and scheduler tear owns.
+
+**What it can't do:** real OS threads inside a native host, and processes tear doesn't start, aren't scheduled by tear. Their races can be found with concurrency, but a replay may pass by luck.
+</Aside>
+
+## A race inside one concurrent step
+
+`examples/stream-race` tests an atomic stream cell. A writer `Deliver`s a chunk; a reader `Read`s the text and a `complete` flag. The test's invariant is that a reader sees either nothing yet or the whole chunk with `complete: true`, never text without the flag.
+
+Its host's `round` runs the step's actions as tasks and polls them in a fixed rotation, so the read lands between the bug's two writes. The planted bug publishes the text and sets the flag in two writes, with a yield in between:
+
+```rust title="examples/stream-race/src/main.rs (excerpt)"
+fn round(
+    &self,
+    app: &mut Stream,
+    actions: Vec<StreamAction>,
+    _ctx: &HostCtx,
+) -> Result<Vec<StreamReply>, Failure> {
+    let app = &*app;
+    let mut tasks: Vec<Pin<Box<dyn Future<Output = StreamReply> + '_>>> =
+        Vec::with_capacity(actions.len());
+    for action in actions {
+        match action {
+            StreamAction::Deliver { chunk } => tasks.push(Box::pin(app.publish(chunk))),
+            StreamAction::Read => tasks.push(Box::pin(async move { app.read() })),
+        }
+    }
+    let mut replies: Vec<Option<StreamReply>> = (0..tasks.len()).map(|_| None).collect();
+    let mut live: Vec<usize> = (0..tasks.len()).collect();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut next = 0;
+    for _ in 0..ROUND_QUANTA {
+        if live.is_empty() {
+            break;
+        }
+        let pick = next % live.len();
+        next = pick + 1;
+        let index = live[pick];
+        if let Poll::Ready(reply) = tasks[index].as_mut().poll(&mut cx) {
+            live.remove(pick);
+            replies[index] = Some(reply);
+        }
+    }
+    if !live.is_empty() {
+        return Err(Failure::assert(
+            "round",
+            format!("{} round tasks did not finish", live.len()),
+        ));
+    }
+    let replies: Vec<StreamReply> = replies
+        .into_iter()
+        .map(|reply| reply.expect("every round task settled"))
+        .collect();
+    for reply in &replies {
+        published_atomically(reply)?;
+    }
+    Ok(replies)
+}
+```
+
+The host's `round` is a real interleaving, run in the test's own process; the same step gives the same polls. The default `round` runs each action's `act` in order; a host with its own `round` decides exactly how the actions share the step, and a scheduler adds tear-chosen orders on top.
+
+<Steps>
+
+1. **Find it.**
+
+   ```sh
+   tear test examples/stream-race --plant-bug --runs 100
+   ```
+
+   ```text
+   FAIL test stream-race (Cargo.toml) — 4/5 passed, 1 failed (33 steps)
+     failed: assert:published-atomically@/complete (assert)
+       reply assertion published-atomically failed at step 1: reply to stream/read (sent in step 1): {"complete":false,"kind":"snapshot","text":"a"} != {"complete":true,"kind":"snapshot","text":"a"}
+       expected: {"complete":true,"kind":"snapshot","text":"a"}
+       observed: {"complete":false,"kind":"snapshot","text":"a"}
+       at /complete: expected true, observed false
+     steps:
+       1. [read | deliver {"chunk":"a"}]
+          reply: [...]
+          failure: assert:published-atomically@/complete (published-atomically): ...
+     replay: tear test examples/stream-race --plant-bug --replay tpbt1_VFBCVAEBrRWyGHg5Xm4BAAECAAMAAQAAXwAAAgADAAADAQADAgACAgECAAACABeyL9w
+   ```
+
+   The shrunk run is one concurrent step: a read and a delivery of `"a"`. The read was polled between the delivery's two writes, so it saw text that was not yet complete.
+
+2. **Replay it, twice.**
+
+   ```sh
+   tear test examples/stream-race --plant-bug --twice --replay tpbt1_...
+   ```
+
+   `--twice` replays the token two times and reports `diverged across replays` if the runs differ; with `--json` the report says `"identical": true` when both runs fail the same way. Then check the fix:
+
+   ```sh
+   tear test examples/stream-race --fixed --replay tpbt1_...
+   ```
+
+   The fixed publication writes the text and the flag together, so the same interleaving passes.
+
+</Steps>
+
+## A race between one app's tasks
+
+In `examples/fiber-race`, a wallet's purchase charges the price in one Effect fiber and credits cashback in another. Both read the balance, yield, and write back what they read plus their change. Effect's own scheduler always runs the charge's write before the cashback's read, so no sequence of actions or embedded concurrency ever loses the update: only a different interleaving of the fibers inside one step does.
+
+The TypeScript test opens the wallet on `EffectHostScheduler` from `@anomaly/tear/host/effect`, which follows the schedule tear sends with each step and reports the decisions it made. The Rust host does the same with `tear_host::StepScheduler`.
+
+<Steps>
+
+1. **Search with PCT.**
+
+   ```sh
+   tear test examples/fiber-race/host/wallet.tear.ts --plant-bug --schedule pct --runs 20
+   ```
+
+   ```text
+   FAIL test fiber-race-ts (host/wallet.tear.ts) — 7/8 passed, 1 failed (46 steps)
+     failed: assert:wallet@/frozen (assert)
+       check assertion wallet failed at step 2: expected { balance: 0, deposited: 2, frozen: false }, observed { balance: 0, deposited: 2, frozen: true }
+       expected: {"balance":0,"deposited":2,"frozen":false}
+       observed: {"balance":0,"deposited":2,"frozen":true}
+       at /frozen: expected false, observed true
+       shrunk from 4 to 2 steps in 193 trials
+     steps:
+       1. Deposit({"amount":2})
+          reply: {"balance":2,"frozen":false}
+          state: {"balance":2,"deposited":2}
+       2. Withdraw({"amount":2})
+          reply: {"balance":0,"frozen":true}
+          state: {"balance":0,"deposited":2}
+          failure: assert:wallet@/frozen (wallet): expected { balance: 0, deposited: 2, frozen: false }, observed { balance: 0, deposited: 2, frozen: true }
+     replay: tear test examples/fiber-race/host/wallet.tear.ts --test fiber-race-ts --plant-bug --replay tpbt1_VFBCVAEBzQlIAqJdUVUCAAADAAEBDAABAAABAEACAwABAQwAAQAAAQABC3J1bnRpbWU6YXBwAgYBBwIId2l0aGRyYXcFYXVkaXQIAQkCBWF1ZGl0CHdpdGhkcmF3vlvysA
+   ```
+
+   `--schedule` picks the strategy that explores the interleavings: `random`, `pct`, or `pct:<depth>`. The test declares the scheduler; without `--schedule` it runs its default order, and this bug never shows.
+
+2. **Replay it.** The replay command needs no `--schedule`: the deviations are in the token, so the same interleaving runs again. Add `--twice` to prove it.
+
+3. **Run it without tear, if you like.** `bun run --cwd examples/fiber-race/host test` runs the wallet's own interleaving tests, which drive the same scheduler directly.
+
+</Steps>
+
+## A race inside the database
+
+Some races aren't in a host's tasks at all: two transactions can both read a balance before either writes it, or one can wait on a row lock the other holds. That order belongs to the server unless tear sits between the app and the server. A **MySQL proxy host** from `@anomaly/tear/host/db` does: `mysqlServer()` owns an unmodified `mysqld`, the app connects to `trial.url`, and every statement at the head of a connection becomes a choice point on the `db` stream. Nothing in the app is patched, so the interleaving is found, shrunk and replayed like any other. [Database races](/tear-docs/mbt/databases/) shows the API, the owned server and what it needs.
+
+## A race between apps
+
+`examples/two-host-race` is a plain Bun chat server and a plain TypeScript client, with no tear imports in `app/`. `chat.system.ts` declares them as two hosts, the links between them, and one test. tear runs each app in a process of its own and is their only network, clock and scheduler: every HTTP response, streamed event and timer goes through it, so every ordering can be explored and replayed.
+
+The test's choices read both apps. A prompt is offered only when the client can send one; Esc when it can cancel; a reply part for every open LLM call in `w.calls`, by call id; and `env` actions that hold or release the client-server link or advance the clock. `reply` keeps the small bits the snapshots don't show, and `check` compares both nodes at quiet.
+
+```ts title="examples/two-host-race/chat.system.ts (excerpt)"
+export default test<Act, State>({
+  id: "two-host-chat",
+  description: "a prompt streamed from the fake LLM, raced against the client's UI batch",
+  maxSteps: 12,
+  bug: "response-clobbers-sse",
+  hosts: { client: clientHost, server: serverHost },
+  links: { client: ["server"], server: ["llm"] },
+  services: ["llm"],
+  state: (): State => ({ streaming: [], cancelled: false }),
+
+  choices(w) {
+    const { client } = snapshots(w);
+    const choices: Choice<Act>[] = [];
+    if (!client.busy && !client.sending) {
+      choices.push(choice({ client: { kind: "type", text: "hi" } }, 3));
+      choices.push(choice({ env: { kind: "advance", by: { ms: 5_000 } } }));
+    }
+    if (client.busy || client.sending) choices.push(choice({ client: { kind: "esc" } }));
+    for (const call of w.calls) {
+      if (call.service !== "llm") continue;
+      // ...answer the call by id: head, then a chunk, the end or a cut
+    }
+    choices.push(choice({ env: { kind: "hold", link: "client>server" } }));
+    choices.push(choice({ env: { kind: "release", link: "client>server" } }));
+    return choices;
+  },
+
+  check(w) {
+    const { client, server } = snapshots(w);
+    expect(client.busy, "busy-agrees").toEqual(server.sessions.s1?.busy ?? false);
+    // ...the transcripts and the LLM calls must agree too
+  },
+});
+```
+
+<Steps>
+
+1. **Find the ordering.**
+
+   ```sh
+   tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 5
+   ```
+
+   ```text
+   FAIL test two-host-chat (system chat.system.ts (hosts client, server)): 2 runs, 19 steps
+     failed: assert:busy-agrees (assert)
+       check: expected true, observed false
+       expected: true
+       observed: false
+       at value: expected true, observed false
+       client/type {"client":{"kind":"type","text":"hi"}}   [switch 1]
+          state: {"streaming":[],"cancelled":false}
+     replay: tear test examples/two-host-race/chat.system.ts --test two-host-chat --plant-bug --replay tpbt1_VFBCVAEBqgarYNsGQZEBQAAEAAAAAAEGc3dpdGNoAQABAQIuc2VydmVyPmNsaWVudDpyZXNwb25zZSBQT1NUIC9zZXNzaW9uLyovbWVzc2FnZR5zZXJ2ZXI-Y2xpZW50OmNodW5rIEdFVCAvZXZlbnQ3Hkls
+   ```
+
+   `--schedule pct` explores the order of every stream and every switch. The planted `response-clobbers-sse` bug lets the prompt's HTTP response clear the session's busy flag after the client already saw `busy`. Without `--schedule` the default order happens to stay correct.
+
+2. **Replay it, and prove it twice.**
+
+   ```sh
+   tear test examples/two-host-race/chat.system.ts --plant-bug --twice --replay tpbt1_...
+   ```
+
+   A system's token carries every schedule it chose, so the replay runs the same exchanges in the same order. `--twice` compares them and reports if they diverge.
+
+3. **Watch it.**
+
+   ```sh
+   tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --record rec
+   tear view rec
+   ```
+
+   `--record` keeps the trial the run ends on, with both apps' artifacts and every exchange; `tear view` plays them side by side on one clock.
+
+</Steps>
+
+<Aside type="caution" title="What this promises">
+- **Replay is exact when tear decides the order.** A host's `round`, a host scheduler and a system all put the interleaving in the token, so the same token runs the same steps in the same order.
+- **Finding is not guaranteed.** A seed is one schedule. Sweep enough seeds (`--seeds 1..50`) and make sure the test can overlap work at all: `concurrency`, two fibers in one step, two apps in a system.
+- **Only what tear schedules is replayed.** Real OS threads inside a native host, and a database's own threads and processes tear doesn't start, keep their own timing. Give those a host scheduler, or move the work into a system.
+</Aside>
+
+## Where to go next
+
+- Concurrency, `concurrency` and your own `round`: [Concurrency](/tear-docs/mbt/concurrency/).
+- Hosts that schedule their own tasks: [Hosts](/tear-docs/mbt/hosts/).
+- Several apps, one test: [Deterministic systems](/tear-docs/mbt/systems/).
+- Keeping a race as a static regression test: [Pin regressions](/tear-docs/guides/regression-pins/).
+- A lost update inside the database: [Database races](/tear-docs/mbt/databases/).
+
+<CardGrid>
+  <LinkCard title="Test a TypeScript app" href="/tear-docs/guides/typescript-app/" description="Find a lost-update race in a concurrent round against a TypeScript ledger." />
+  <LinkCard title="Failures and identity" href="/tear-docs/mbt/failures/" description="How tear names a failure and keeps shrinking on it." />
+</CardGrid>

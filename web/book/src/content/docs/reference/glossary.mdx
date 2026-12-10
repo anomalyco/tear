@@ -1,0 +1,120 @@
+---
+title: Glossary
+description: Every term used in the tear book, in alphabetical order, with a link to where it's explained.
+sidebar:
+  order: 6
+---
+
+Short definitions of the terms used across this book, in alphabetical order. Each links to the page that explains it properly.
+
+**Action.** One thing a user, client or environment can do, as a value of the test's action type: `Increment`, `{"Deposit":{"n":5}}`, `{"client":{"kind":"type","text":"hi"}}`. The test offers actions as choices and performs the chosen one. See [Writing a test](/tear-docs/mbt/writing-tests/).
+
+**Action tag.** The name of an action without its arguments: the enum variant, or the `kind`/`op`/`type` field, or the action's one key. In a process-host test an action's tag is qualified by its route (`client/type`, `llm/end`). Used for weights and failure identities.
+
+**Adapter.** Two things. A **platform adapter** (`js()`, `browser()`, `cloudflare()`) and a **runtime adapter** (`builtins()`, `effect()`) are the two halves of a process host: the platform provides the entry points and the switch, the runtime runs the app's tasks. See [Adapters](/tear-docs/mbt/adapters/).
+
+**Assertion.** A check inside `act`, `reply`, `check`, `open` or `choices` that throws a named failure: `expect(value, "reply").toEqual(...)`, `assert(cond, "balance-agrees")`, `fail("stuck")`. Every assertion takes a name. See [Assertions](/tear-docs/mbt/writing-tests/).
+
+**Choice.** One action the test may take now, returned by `choices`: an **exact choice** is one concrete action; a **generated choice** draws its action from a named generator. Choices can be weighted. See [Writing a test](/tear-docs/mbt/writing-tests/).
+
+**Choice point.** A moment where two or more things could happen next: ready messages on the switch, events at a Durable Object's input gate, runnable fibers on a host scheduler. tear picks one and records the pick, so replays shrink and reproduce the same interleaving. See [Deterministic systems](/tear-docs/mbt/systems/).
+
+**Choice tape.** The seeded record of every choice a trial made: which action was drawn from which choice, and every scheduling decision. Shrinking edits the tape; replay follows it. See [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/).
+
+**Component test.** A `*.tear.tsx` file: a `test({ hosts: { ui: browser({...}) }, ... })` plus `mount(root, ctx)`, run as a one-node test in a headless browser. See [Components](/tear-docs/mbt/components/).
+
+**Concurrent step.** A step in which several actions are acted together, declared by the test's `concurrency` and sized by `--concurrency`. The host's `round` decides how they overlap. See [Concurrency](/tear-docs/mbt/concurrency/).
+
+**Conformance suite.** The shared cases in `pbt/spec` that the TypeScript, Rust and Swift property-testing libraries must all pass, run with `tear pbt verify`. See [The shared spec](/tear-docs/pbt/spec/).
+
+**Ctx.** What a host's hooks see of the trial: the seed, the planted bug, the fake services' URLs, the data, shared and record directories, and (for a virtual clock) the clock. The test's own hooks see the [World](/tear-docs/mbt/writing-tests/#the-world-w), not `ctx`. See [Writing a test](/tear-docs/mbt/writing-tests/#the-world-w) and [Rust API](/tear-docs/reference/rust-api/#hostctx).
+
+**Database gate.** A choice point at a statement the app's database client is about to send: `DbGates` from `@anomaly/tear/host/db` holds each statement at the head of its connection until tear picks it, on the `db` decision stream (`db:app` for a local host). A MySQL proxy host (`mysqlServer()`) supplies the gates and the server; `gateMysql2` applies the same gates in a client. See [Database races](/tear-docs/mbt/databases/).
+
+**Deterministic system.** Several process hosts run as one program on one clock, one seed and one switch: a `*.system.ts` test. See [Deterministic systems](/tear-docs/mbt/systems/).
+
+**Driver.** The process that runs a process-host test's hooks: its `state`, `choices`, `act`, `reply` and `check` need the whole system, not one host. tear sends it the world at each step over the [driver protocol](/tear-docs/reference/host-protocol/#the-driver).
+
+**Environment action.** An action routed to `env` and run by tear, not a node: `hold` and `release` a link, `cut` connections, `evict` a node, `restart` a host, `advance` the clock. See [Environment actions](/tear-docs/mbt/systems/).
+
+**Epoch.** The clock's start: `1767225600000000000` Unix-epoch nanoseconds, 2026-01-01T00:00:00Z. Every test starts there. See [The clock](/tear-docs/mbt/systems/#time).
+
+**Escape.** App code that reaches the network, a process, the clock or randomness around tear's hooks. It fails the step as `unhooked-traffic` or `unhooked-time`, naming the call site. See [Adapters](/tear-docs/mbt/adapters/).
+
+**Event.** A history entry the app or the test recorded during a step: a host's `ctx.emit(name, data)`, or the test's `w.emit(name, data)`. Events appear in the step's recording and in `w.events`. See [Writing a test](/tear-docs/mbt/writing-tests/#the-world-w).
+
+**Failure database.** The `.tear-failures/` directory where the property-testing libraries save minimal failing tokens per failure identity and replay them first on the next run. See [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/).
+
+**Failure identity.** The short string that says what a failure is, such as `assert:reply@/committed` or `known-bug:abort_drops_commit`, with a verdict. It's a shrink target and a triage bucket: different symptoms get different identities, but it doesn't prove two failures have different root causes, or the same one. See [Failure identities](/tear-docs/reference/failure-identities/).
+
+**Fake service.** A stand-in for an external HTTP service (an LLM provider, payments, email) that the test answers by call id. Declared in `services` on a test. See [External services](/tear-docs/mbt/external-services/).
+
+**Horizon.** How far time advances by itself at quiet, per step, in a process-host test: `horizonMs`, 250 ms by default. `0` holds time. See [The clock](/tear-docs/mbt/systems/#time).
+
+**Host.** One real app for a test. A **local host** (`host({...})`) runs it in the test's process; a **process host** (`js()`, `effectHost()`, `browser()`, `cloudflare()`) runs it in its own and speaks the [host protocol](/tear-docs/reference/host-protocol/). See [Hosts](/tear-docs/mbt/hosts/).
+
+**Host protocol.** The JSON-lines protocol, version 4, between tear and a host or driver: `describe`, `open`, `choices`, `act`, `check`, `turn`, `settle`, `evict` and `close`, with driver ops `act` and `reply`. See [Host protocol](/tear-docs/reference/host-protocol/).
+
+**Keep-going.** The `--keep-going` mode: continue after a failure and report every distinct failure identity, rather than stopping at the first. See [Runs](/tear-docs/mbt/guided-runs/).
+
+**Known bug.** A failure a test already knows about, raised with `knownBug(name)` (Rust `Failure::known_bug`, Swift `TestFailure.knownBug`). Under the default `--masks skip` it ends the trial cleanly, the run says `PASS (masked)`, and the bug is counted; under `--masks run` it fails as `known-bug:{name}`. See [Known bugs](/tear-docs/mbt/failures/).
+
+**Links.** Who may talk to whom in a system: each node or node pattern to the nodes, patterns and fake services it may reach. Any other traffic fails as `unhooked-traffic`. See [Links](/tear-docs/mbt/systems/).
+
+**Masking.** What `--masks` does to a known bug: `skip` (the default), `stop` (end the batch too), or `run` (fail and shrink it). See [Known bugs](/tear-docs/mbt/failures/).
+
+**Model-based testing.** The technique tear implements: a test drives the real product through many action sequences, checks it at rest, and keeps only the failures it can reproduce and shrink. There is no separate state machine to write: the test opens and reads the real app, and keeps optional state only as an oracle when one is needed. See [Overview](/tear-docs/mbt/overview/).
+
+**MySQL proxy host.** `mysqlServer()` from `@anomaly/tear/host/db`: a host that owns an unmodified `mysqld` and runs a MySQL wire proxy in the host process, so the app connects to `trial.url` and every statement on every connection becomes a `db` choice point. The app's client is not patched. See [Database races](/tear-docs/mbt/databases/).
+
+**Node.** One app inside a system, such as `client`, `server` or `do:Inventory/concert-42`. A host holds one or more nodes. See [Nodes and hosts](/tear-docs/mbt/systems/).
+
+**Observation guard.** The read-only context `choices`, `check` and `observe` run in: a virtual clock only reads the trial's time, and scheduling work there fails with `settle-did-work`. See [Quiet and observation](/tear-docs/mbt/systems/).
+
+**Observe.** A test hook returning the app's bare snapshot at quiet, for recordings and the viewer. It must not do work. In a system, the engine observes every node at global quiet.
+
+**Open call.** One request an app made to a fake service and hasn't finished: `{ id, service, method, path, headers, body, started }`. The test answers it by `id` (`llm#1`). See [External services](/tear-docs/mbt/external-services/).
+
+**Optional state.** The reference state a test may keep, `w.state` (Rust `World::state`, Swift `World.state`): made by `state()` at open, updated by `act` and `reply`, compared in `check`. Omit it when the app itself is oracle enough. See [Optional state](/tear-docs/mbt/writing-tests/#optional-state).
+
+**Owned server.** The unmodified `mysqld` a MySQL proxy host starts for its host process: found through `TEAR_MYSQLD` or on `PATH`, 8.4.3 or newer, on tmpfs, one database per trial reset at `open`, and an ungated admin URL for seeding and observation. See [The owned server](/tear-docs/mbt/databases/#the-owned-server).
+
+**PCT.** Probabilistic concurrency testing: a schedule that deviates at a bounded number of choice points drawn early in a step. `--schedule pct` or `pct:<depth>`. See [Schedules](/tear-docs/mbt/hosts/).
+
+**Property test.** A single-input test of the form "for all generated inputs, this holds", from `@anomaly/tear/pbt`, `tear-pbt` or `TearPBT`. No app, no scheduler, no stateful sequence. See [Property-based testing](/tear-docs/pbt/overview/).
+
+**Quiet.** The state in which no work is runnable, no timer is due and no message is in flight. tear checks the test and observes the app at quiet. See [Quiet and observation](/tear-docs/mbt/systems/).
+
+**Replay token.** The `tpbt1_` string that encodes a trial's seed, action choices and scheduling decisions, enough to reproduce it exactly with `tear test --replay`. Property tests use the same token format. See [Replay](/tear-docs/mbt/guided-runs/).
+
+**Round.** A host's runner for a concurrent step: `round(app, actions, ctx)` returns one reply per action. The default acts each action in order; a host may overlap them (Rust `parallel_round`, Swift its own queues). The test declares `concurrency`; `--concurrency` sizes a run. See [Concurrency](/tear-docs/mbt/concurrency/).
+
+**Run.** One batch of trials of one test, with one seed or a range, until the first failure or the run limit. A **trial** is one sequence of actions from `open` to `close`; the words are used interchangeably where the distinction doesn't matter. See [Runs](/tear-docs/mbt/guided-runs/).
+
+**Schedule.** What a host that runs its own tasks is told to do at each choice point: a strategy (`random`, `pct`) or a recorded replay. Its decisions come back with every reply. See [Hosts that schedule their own tasks](/tear-docs/mbt/hosts/).
+
+**Seed.** A 64-bit number that fixes every draw, schedule and generated value in a trial. `--seed N`, `--seeds A..B`, or a test's own `ctx.seed`.
+
+**Secondary failure.** A distinct failure met while shrinking a case, reported under `also found:` with its own identity and token.
+
+**Shrinking.** Reducing a failing trial to the shortest choice tape that still fails with the same primary identity, by trying smaller and simpler tapes. See [Shrinking](/tear-docs/mbt/guided-runs/).
+
+**Snapshot.** A bare JSON value a host or test reports at quiet for one node: what the viewer and the recording show, and what a system's `choices` and `check` read from `w.snapshots`. See [Snapshots](/tear-docs/mbt/systems/).
+
+**Switch.** tear's message switch inside a system: it carries every message between nodes, numbers them, decides their order at each choice point, and enforces `links`. See [The switch](/tear-docs/mbt/systems/).
+
+**System host.** One host of a deterministic system: a platform adapter and a runtime adapter, serving one or more nodes. See [Adapters](/tear-docs/mbt/adapters/).
+
+**Test.** The one object a `*.tear.ts` file exports: `{ id, hosts, choices, act, reply, check, ... }` with optional state. It composes hosts, lists what they may do, sends actions, receives replies and checks them. See [Writing a test](/tear-docs/mbt/writing-tests/).
+
+**Trial.** See *Run*.
+
+**Virtual clock.** tear's clock, starting at the epoch and moved only by tear (a process-host test's `horizonMs` or `env.advance`, or a local host's `clock: "virtual"` and `env.advance`). Timers fire on it, and replays reproduce the same times. See [The virtual clock](/tear-docs/mbt/hosts/#the-virtual-clock).
+
+**World.** What a test's hooks see at one step: `w.state`, `w.step`, `w.seed`, `w.bug`, `w.nowNs`, `w.snapshots`, `w.apps`, `w.calls`, `w.events`, `w.deliveries`, `w.hosts`, `w.services`, `w.env` and `w.emit`. See [The world](/tear-docs/mbt/writing-tests/#the-world-w).
+
+## Next
+
+- [Writing a test](/tear-docs/mbt/writing-tests/): the vocabulary in use.
+- [CLI reference](/tear-docs/reference/cli/): every flag.
+- [Failure identities](/tear-docs/reference/failure-identities/): every failure kind.

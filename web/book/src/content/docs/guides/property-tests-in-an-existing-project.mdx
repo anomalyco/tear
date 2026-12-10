@@ -1,0 +1,328 @@
+---
+title: Add property tests to an existing project
+description: Add tear-pbt to a TypeScript or Rust project you already have, write a first property in your usual test runner, and find, shrink, replay and fix a real bug.
+sidebar:
+  order: 6
+---
+
+import { Aside, FileTree, LinkCard, CardGrid, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+You don't need a new project, a model or a host to start with tear. tear-pbt is a property-testing library that runs inside the test runner you already use: `bun test`, `node:test`, Vitest or Jest for TypeScript, `cargo test` for Rust. You describe a rule that should hold for *every* input, and tear generates inputs, finds one that breaks the rule, shrinks it to the simplest one, and saves it so it runs first next time.
+
+**You'll build:** a property test for an existing price-formatting module, which finds a bug with negative amounts. Then the fix, a replay of the failure, and a pinned example so it never comes back.
+
+**You'll need:** an existing TypeScript project with Bun (Vitest and Jest work too), or a Rust crate and a checkout of the tear repository ([Installation](/tear-docs/start/installation/)). The TypeScript library is published on npm, so it needs no checkout.
+
+<Aside type="tip" title="When to use this">
+Use property tests for code with a rule you can state without listing cases: a parser and its printer round-trip, a sort keeps every element, a discount never makes a price negative, an encoder never produces invalid UTF-8. They live next to your unit tests and run in milliseconds.
+
+Reach for [model-based testing](/tear-docs/mbt/overview/) instead when the bugs live in *sequences* of calls against something that keeps state: an API, a CLI, a UI, or many concurrent operations racing in one process.
+</Aside>
+
+## TypeScript
+
+The TypeScript output on this page is copied from real runs with Bun 1.4.5.
+
+<Steps>
+
+1. **Start from the project you have.**
+
+   Here, a small shop with a money module and a unit test:
+
+   <FileTree>
+   - shop/
+     - package.json
+     - src/
+       - money.ts
+     - test/
+       - money.test.ts
+   </FileTree>
+
+   ```ts title="shop/src/money.ts"
+   export function formatCents(cents: number): string {
+     const whole = Math.floor(cents / 100);
+     const rest = cents % 100;
+     return `${whole}.${String(rest).padStart(2, "0")}`;
+   }
+
+   export function parseCents(text: string): number {
+     const match = /^(-?)(\d+)\.(\d{2})$/.exec(text);
+     if (!match) throw new Error(`not a price: ${text}`);
+     const [, sign, whole, rest] = match;
+     const cents = Number(whole) * 100 + Number(rest);
+     return sign === "-" ? -cents : cents;
+   }
+   ```
+
+   ```ts title="shop/test/money.test.ts"
+   import { expect, test } from "bun:test";
+   import { formatCents } from "../src/money.ts";
+
+   test("formats whole prices", () => {
+     expect(formatCents(1250)).toBe("12.50");
+   });
+   ```
+
+   The unit test passes. The bug it misses is the one you didn't think to write a case for.
+
+2. **Add the package.**
+
+   ```sh
+   bun add -d @anomaly/tear
+   ```
+
+   ```text
+   installed @anomaly/tear@0.3.1
+   ```
+
+   This adds `"@anomaly/tear": "^0.3.1"` to `devDependencies`; the property-testing library is its `/pbt` subpath. The package has no runtime dependencies; `vitest` and `@jest/globals` are optional peers, used only if you import their adapters (`effect` belongs to `@anomaly/tear/host/effect`, not to property testing). (To start a fresh project instead, `tear init my-props --lang typescript` scaffolds one with this dependency and an example property.)
+
+3. **Write a property.**
+
+   The rule: parsing what you formatted gives back the same amount, for any amount.
+
+   ```ts title="shop/test/money.prop.test.ts"
+   import { expect } from "bun:test";
+   import { gen, property } from "@anomaly/tear/pbt";
+   import { propTest } from "@anomaly/tear/pbt/bun";
+   import { formatCents, parseCents } from "../src/money.ts";
+
+   propTest(
+     "parseCents undoes formatCents",
+     property(gen.int({ min: -1_000_000, max: 1_000_000 }), (cents) => {
+       expect(parseCents(formatCents(cents))).toBe(cents);
+     }),
+   );
+   ```
+
+   `propTest` registers one ordinary test with your runner. `property(generator, check)` pairs a generator with the check; the check uses your runner's own assertions. If your project uses `node:test`, Vitest or Jest, only the `propTest` import changes:
+
+   <Tabs>
+     <TabItem label="bun test">
+       ```ts
+       import { propTest } from "@anomaly/tear/pbt/bun";
+       ```
+       Run with `bun test`.
+     </TabItem>
+     <TabItem label="Vitest">
+       ```ts
+       import { expect } from "vitest";
+       import { propTest } from "@anomaly/tear/pbt/vitest";
+       ```
+       Run with `npx vitest run`.
+     </TabItem>
+     <TabItem label="Jest">
+       ```ts
+       import { expect } from "@jest/globals";
+       import { propTest } from "@anomaly/tear/pbt/jest";
+       ```
+       The published package is compiled ESM, so Jest needs ESM (`NODE_OPTIONS=--experimental-vm-modules npx jest`) and a transform only for your own `.ts` tests. The repository's own smoke setup, `pbt/typescript/smoke/jest.config.mjs`, maps the workspace's TypeScript sources.
+     </TabItem>
+     <TabItem label="node:test">
+       ```ts
+       import assert from "node:assert/strict";
+       import { propTest } from "@anomaly/tear/pbt/node";
+       ```
+       Run with `node --test --experimental-transform-types` (Node.js 22.7 or later) or with your own TypeScript loader.
+     </TabItem>
+   </Tabs>
+
+4. **Run it.**
+
+   ```sh
+   bun test
+   ```
+
+   ```text
+   PropertyFailureError: ✗ parseCents undoes formatCents › default "parseCents undoes formatCents"
+     Verdict: AssertionFailed (seed: 18367211330730947044) — shrunk from 1 atoms to 1 atoms in 21 trials (0.00s)
+     Error:   not a price: -1.-1
+
+     Minimal counterexample:
+       -1
+
+     Saved to: /home/you/shop/.tear-failures/parseCents_undoes_formatCents.jsonl
+     Replay natively:  PBT_REPLAY=tpbt1_VFBCVAEARX46FHggzHIBv4Q9gYl6wIQ9AQAAAWCVyfI bun test -t 'parseCents undoes formatCents$'
+   ...
+   (fail) parseCents undoes formatCents [8.25ms]
+
+    1 pass
+    1 fail
+   ```
+
+   **What just happened.** tear generated amounts, found one that failed, and shrank it to `-1`: the simplest amount with this bug. `formatCents(-1)` returns `"-1.-1"`, because `Math.floor(-0.01)` is `-1` and `-1 % 100` is `-1`. Every negative amount that isn't a whole number of units fails, and the shrinker found the smallest one.
+
+   Three more things happened:
+
+   - **The failure was saved** to `.tear-failures/`, keyed by test name. On the next run, tear replays saved failures *before* generating anything new, so a known bug fails fast. Once the test passes, the entry is removed.
+   - **You got a replay token.** `PBT_REPLAY=tpbt1_... bun test -t 'parseCents undoes formatCents$'` runs exactly this case once, with no search and no shrinking. The printed command's `-t` filter keeps other tests in the suite from replaying the token.
+   - **The seed is printed**, so `PBT_SEED=18367211330730947044 bun test -t 'parseCents undoes formatCents$'` repeats the whole search.
+
+5. **Replay it.**
+
+   ```sh
+   PBT_REPLAY=tpbt1_VFBCVAEARX46FHggzHIBv4Q9gYl6wIQ9AQAAAWCVyfI bun test -t 'parseCents undoes formatCents$' test/money.prop.test.ts
+   ```
+
+   ```text
+   PropertyFailureError: ✗ parseCents undoes formatCents › default "parseCents undoes formatCents"
+     Verdict: AssertionFailed (seed: 5007503695271742578)
+     Error:   not a price: -1.-1
+
+     Minimal counterexample:
+       -1
+   ```
+
+   Replaying prints the token's own seed, the failing trial's (`5007503695271742578`), which differs from the campaign's master seed in the first report. `PBT_SEED=18367211330730947044` reruns the whole campaign from that master seed instead.
+
+   The token is portable: the same token format works in the Rust and Swift libraries.
+
+6. **Fix the bug.**
+
+   Format the sign separately from the magnitude:
+
+   ```ts title="shop/src/money.ts"
+   export function formatCents(cents: number): string {
+     const sign = cents < 0 ? "-" : "";
+     const abs = Math.abs(cents);
+     return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
+   }
+   ```
+
+   ```sh
+   bun test
+   ```
+
+   ```text
+    2 pass
+    0 fail
+    102 expect() calls
+   Ran 2 tests across 2 files. [35.00ms]
+   ```
+
+   The saved failure ran first and passed, then tear tried 100 fresh amounts (the default `pr` profile), and `.tear-failures/` is empty again.
+
+7. **Pin the case you found.**
+
+   The failure database is local. To keep the bug's input in the test forever, add it as an explicit example, which runs before any generated input:
+
+   ```ts title="shop/test/money.prop.test.ts"
+   propTest(
+     "parseCents undoes formatCents",
+     property(gen.int({ min: -1_000_000, max: 1_000_000 }), (cents) => {
+       expect(parseCents(formatCents(cents))).toBe(cents);
+     }).example([-1]),
+   );
+   ```
+
+   `.example(...)` takes the property's arguments as an array: one generator, one value.
+
+</Steps>
+
+## Rust
+
+The same steps with `cargo test`. Your crate keeps its structure; tear-pbt is a dev-dependency.
+
+<Steps>
+
+8. **Add the dependency.**
+
+   ```toml title="shop/Cargo.toml"
+   [dev-dependencies]
+   tear-pbt = { path = "../tear/crates/tear-pbt" }
+   ```
+
+   `tear init my-props --kind pbt --lang rust` scaffolds the same thing in a new crate: a `[dev-dependencies]` entry and a `tests/props.rs`.
+
+9. **Write the property.**
+
+   Here's a Rust version of the money module, with the analogous bug: `-5 / 100` is `0` and `-5 % 100` is `-5`, so `format_cents(-5)` is `"0.-5"`.
+
+   {/* check: shop-lib */}
+   ```rust title="shop/src/lib.rs"
+   pub fn format_cents(cents: i64) -> String {
+       format!("{}.{:02}", cents / 100, cents % 100)
+   }
+
+   pub fn parse_cents(text: &str) -> Result<i64, String> {
+       let (sign, digits) = match text.strip_prefix('-') {
+           Some(rest) => (-1, rest),
+           None => (1, text),
+       };
+       let (whole, rest) = digits
+           .split_once('.')
+           .ok_or_else(|| format!("not a price: {text}"))?;
+       if rest.len() != 2 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+           return Err(format!("not a price: {text}"));
+       }
+       let whole: i64 = whole.parse().map_err(|_| format!("not a price: {text}"))?;
+       let rest: i64 = rest.parse().map_err(|_| format!("not a price: {text}"))?;
+       Ok(sign * (whole * 100 + rest))
+   }
+   ```
+
+   {/* check: shop-test */}
+   ```rust title="shop/tests/money_props.rs"
+   use shop::{format_cents, parse_cents};
+   use tear_pbt::prelude::*;
+
+   #[tear_pbt::test]
+   fn parse_undoes_format() {
+       property(gen::i64_range(-1_000_000..=1_000_000), |_cx, cents| {
+           assert_eq!(parse_cents(&format_cents(cents)), Ok(cents));
+       })
+       .check();
+   }
+   ```
+
+   `#[tear_pbt::test]` turns the function into a normal `#[test]`. `property(gen, |cx, value| ...)` works like the TypeScript version. The property's id names the failure file and goes into the replay command. It defaults to the test's name (here `parse_undoes_format`), so the printed `cargo test parse_undoes_format` runs exactly this test; set `.id("…")` only if you want a different name. `cx` is a `PropCx` for `cx.collect(...)` statistics and `cx.target(...)` guidance.
+
+10. **Run it.**
+
+    ```sh
+    cargo test --test money_props
+    ```
+
+    ```text
+    test parse_undoes_format ... FAILED
+    ...
+    ✗ parse_undoes_format › default
+      Verdict: AssertionFailed (seed = 13662679570372141592) — shrunk from 1 atoms to 1 atoms in 20 trials (0.00s)
+      Minimal counterexample:
+        -1
+      Saved to: /home/you/shop/.tear-failures/parse_undoes_format.jsonl (will run first on next cargo test)
+      Replay natively:   PBT_REPLAY=tpbt1_VFBCVAEAwYfFZxalZJMBv4Q9gYl6wIQ9AQAAATC62-Q cargo test parse_undoes_format
+    ```
+
+    The seed is random on each run, so yours will differ. Running the printed `PBT_REPLAY=… cargo test parse_undoes_format` fails the same way and reports the token's trial seed, `13945331817728271507`, not this campaign's master seed; `PBT_SEED=13662679570372141592 cargo test parse_undoes_format` reruns the whole campaign from the start.
+
+    Above the report, the standard panic output shows each shrinking attempt's `assert_eq!` failure, ending at `format_cents(-1)`, which is `"0.-1"`. Fix `format_cents` the same way (format the sign, then the absolute value) and the test passes:
+
+    ```rust title="shop/src/lib.rs"
+    pub fn format_cents(cents: i64) -> String {
+        let sign = if cents < 0 { "-" } else { "" };
+        let abs = cents.unsigned_abs();
+        format!("{sign}{}.{:02}", abs / 100, abs % 100)
+    }
+    ```
+
+    For richer inputs, derive generators with `#[derive(Arbitrary)]` and take them as test arguments, for example `#[tear_pbt::test(runs = 100)] fn name(cx: &mut PropCx, case: MyCase)`. See [Rust](/tear-docs/pbt/rust/).
+
+</Steps>
+
+## In CI
+
+- **Profiles.** `PBT_PROFILE=pr` is the default (100 runs per property, as above). Use `PBT_PROFILE=nightly` for a longer search on a schedule.
+- **The failure database.** In throwaway CI containers, `PBT_FAILURE_DIR=none` turns persistence off. Locally, keep `.tear-failures/` so known failures run first.
+- **Flaky failures.** If a failure doesn't reproduce on its immediate replay, tear reports `FlakyFailure` instead of shrinking it, and still prints the `PBT_REPLAY` command for its token. [Make a flaky race reproducible](/tear-docs/guides/flaky-race/) shows what to do next.
+
+## Where to go next
+
+- Generators, statistics and targeting in each language: [TypeScript](/tear-docs/pbt/typescript/), [Rust](/tear-docs/pbt/rust/), [Swift](/tear-docs/pbt/swift/).
+- Sequences of operations, or many at once racing: [Model-based testing](/tear-docs/mbt/overview/) and [Concurrency](/tear-docs/mbt/concurrency/).
+- How shrinking, tokens, the failure database and health checks work: [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/).
+
+<CardGrid>
+  <LinkCard title="Property-based testing overview" href="/tear-docs/pbt/overview/" description="When to use PBT instead of MBT, and the one design behind three native libraries." />
+  <LinkCard title="Choosing a layer" href="/tear-docs/start/choosing-a-layer/" description="Which tear tool fits the thing you want to test." />
+</CardGrid>

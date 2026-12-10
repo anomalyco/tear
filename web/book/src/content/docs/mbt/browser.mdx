@@ -1,0 +1,154 @@
+---
+title: Browser apps
+description: Test a web app, a single-page GUI or an Electron or Tauri frontend deterministically with @anomaly/tear-browser, in headless Chromium, with tear's clock, seeded randomness and in-band fetch, EventSource and WebSocket, and record its screens.
+sidebar:
+  order: 12
+---
+
+import { Aside, FileTree } from '@astrojs/starlight/components';
+
+`@anomaly/tear-browser` is a [platform adapter](/tear-docs/mbt/adapters/) for any app whose UI runs in a browser: a web app, a single-page GUI, the frontend of an Electron or Tauri app. Its page runs in a real headless Chromium as one node of a [deterministic system](/tear-docs/mbt/systems/), but nothing in it moves on its own: its clock and timers are tear's, its randomness is seeded, and every request it makes to the system's other nodes is a message through tear's switch. So a race between a `fetch` response and a server-sent event, which a real browser shows once in a hundred loads, is found, shrinks to the one delivery order that causes it, and replays from its token, screenshots included.
+
+<Aside type="tip" title="When to use this">
+- Your product has a browser UI that talks to your servers over `fetch`, `XMLHttpRequest`, `EventSource` or `WebSocket`, and the bugs you fear are about **order**: a response and a push update arriving the other way round, a timer firing between two requests.
+- You want those tests to drive the real page (real DOM, real event handlers, real CSS) through Playwright, and to fail the same way every time.
+
+**When not to:** if you only want to test a single UI component (debounces, async search, modals) without a separate backend host, use a [single-file component test](/tear-docs/mbt/components/) (`*.tear.tsx`). Checking how a page looks, or a sequence of clicks with no concurrency in it, is ordinary end-to-end testing: use Playwright directly. A UI that's plain code with no DOM (a terminal UI, a state machine) is cheaper as a [`js()`](/tear-docs/mbt/adapters/) node.
+</Aside>
+
+## The browser-chat example
+
+`examples/browser-chat` is a chat page (plain HTML and JavaScript, no tear imports) and a plain Bun chat server. The page follows the room over an `EventSource`, posts with `fetch`, flashes "sent" with `setTimeout` and tags each post with a `Math.random()` nonce.
+
+<FileTree>
+- examples/browser-chat/
+  - app/
+    - server.ts `Bun.serve`: `GET /events` (server-sent events), `POST /messages`
+    - web/ the page: `index.html`, `app.js`, `style.css`
+  - hosts/
+    - server.ts `js({ main })`
+    - web.ts `browser({ dir, url, act, observe })`
+  - chat.system.ts the system and its test, alongside the hosts
+</FileTree>
+
+The page's host is a few lines: where its files are, how to drive it, what to read back.
+
+```ts title="examples/browser-chat/hosts/web.ts (trimmed)"
+import { browser } from "@anomaly/tear-browser";
+
+export interface WebAction { kind: "say"; text: string }
+export interface WebSnapshot { connected: boolean; messages: string[]; pending: number }
+
+export const webHost = browser<void, WebAction, WebSnapshot>({
+  dir: new URL("../app/web/", import.meta.url),
+  url: (ctx) => `/?server=${encodeURIComponent(ctx.urls["server"]!)}${ctx.bug === null ? "" : `&bug=${ctx.bug}`}`,
+  viewport: { width: 640, height: 480 },
+  act: async (page, a) => {
+    await page.fill("#text", a.text);
+    await page.click("#send");
+    return { sent: true };
+  },
+  observe: (page) => page.evaluate(() => /* connection, messages and pending posts */ readChat()),
+});
+```
+
+```text
+$ tear test examples/browser-chat/chat.system.ts --schedule pct --runs 4 --twice
+PASS test browser-chat (system chat.system.ts (hosts web, server)): 4 runs, 12 steps
+  --twice: both runs made the same 108 exchanges
+
+$ tear test examples/browser-chat/chat.system.ts --bug-name sse-duplicate --schedule pct --runs 20
+FAIL test browser-chat (system chat.system.ts (hosts web, server)): 1 runs, 3 steps
+  failed: assert:web-messages (assert)
+    check: expected [ 'hi' ], observed [ 'hi', 'hi' ]
+    expected: ["hi"]
+    observed: ["hi","hi"]
+    web/say {"web":{"kind":"say","text":"hi"}}   [switch 1]
+       state: {"said":["hi"]}
+```
+
+The planted bug adds the message from the `POST` response without checking whether its server-sent event already arrived. The server publishes the event before it answers, but the two travel on different connections; the one switch decision in the shrunk failure delivers the event first, and the page shows the message twice.
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `html`, `dir`, `files` | What to serve at `http://<node>.tear.localhost/` (a native W3C Secure Context over plain HTTP with zero TLS certificates, so `crypto.subtle` and other secure-context APIs work out of the box): an inline document, a directory on disk (a `string` path or a `URL`), or an in-memory map (`{ "index.html": "…", "app.js": "…" }`). At least one; an inline `html` answers `/` and `/index.html`. |
+| `spa` | Serve `index.html` for unknown paths without an extension (client-side routing). Default `false`: an unknown path is a 404. |
+| `url` | The page to open, relative to `http://<node>.tear.localhost/`: a string or `(ctx) => string` (default `"/"`). Pass the peers' addresses here (`?server=…`) or in `initScript`. |
+| `viewport` | The page's size (default `{ width: 1280, height: 800 }`), also the size of its screenshots. |
+| `initScript` | Extra JavaScript (a string, or `(ctx) => string`) run in every document after tear's shim and before the app's scripts: configuration globals, a stub for something the page expects from its shell. |
+| `start(page, ctx)` | Runs once the page has loaded and gone quiet: seed data, log in. Its result is the `app` the other hooks get. |
+| `act(page, action, ctx, app)` | Performs one action with Playwright (`page.click`, `page.fill`, `page.evaluate`, …); its return value is the action's result. |
+| `observe(page, ctx, app)` | The node's snapshot, read from the settled page. Observe only: if it runs app code (its timers, network or events change), the step fails as `settle-did-work`. |
+| `stop(page, ctx, app)` | Runs before the trial's browser context closes. |
+| `record` | Take screenshots under `tear test --record` (default `true`). |
+| `maxTrials` | Trials one host process serves before tear starts a fresh one, as for [`js()`](/tear-docs/mbt/adapters/). |
+| `failOnPageError` | An uncaught exception or unhandled rejection in the page fails the request as a `defect` (default `true`). |
+
+`ctx` has `node`, `appUrl` (`http://<node>.tear.localhost/`), `urls` (the peers' and fake services' base URLs), `dataDir`, `sharedDir`, `recordDir`, `bug`, `seed`, `restart`, `nowNs()` (tear's clock), `emit(name, data)` (a history event) and `frame(label)` (a screenshot into the recording now).
+
+<Aside type="caution" title="Acts don't wait on the network">
+An act starts work and returns: `page.click("#send")`, not `page.evaluate(() => send())` that awaits the server's reply. tear delivers that reply only after the act returns, so an act still running while the page stays completely still for 1.5 s, with a request or WebSocket the act opened waiting on tear, fails, saying so (a stream open since before the act, an `EventSource` from boot, doesn't count). Read results in `observe`, after the switch has delivered them. While an act runs, tear only watches the page: no timer fires and nothing settles until it returns, so a slow act and a fast one make the same history.
+</Aside>
+
+## Determinism in the page
+
+Ambient clocks, timers, animation frames and V8 GC/hashing run natively through **Ring-2** CDP controls (`Emulation.setVirtualTimePolicy`, `HeadlessExperimental.beginFrame`, V8 `--predictable` flags and SwiftShader software rendering). Before any app script runs, `context.addInitScript` adds a minimal **Ring-3** shim only for proven engine walls (Blink's C++ `TimeClamper` ±0.1 ms Spectre jitter and Chromium BoringSSL's raw `rdrand` instructions), deterministic worker realms, and the in-band switch bridge:
+
+| The page uses | How tear makes it deterministic |
+|---|---|
+| `Date`, `performance.now`, `performance.timeOrigin`, `Event.timeStamp`, `File.lastModified` | Driven natively by CDP `Emulation.setVirtualTimePolicy` paused at tear's clock `T`, with a minimal Ring-3 pin removing Blink `TimeClamper` jitter; real time passing changes nothing |
+| `setTimeout`, `setInterval`, `AbortSignal.timeout`, `scheduler.postTask`, `requestAnimationFrame`, `requestIdleCallback`, CSS/Web animations | Driven natively on CDP `VirtualTime`. Compositor frames tick explicitly via `HeadlessExperimental.beginFrame` on Linux and Windows, or `__tearFlushFrame` on macOS (where Chromium rejects `BeginFrameControl`). The earliest pending timer or frame is reported as the node's `nextTimerNs` |
+| `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle` (AES, Ed25519, ECDSA P-256) | Seeded per trial and node (bypassing BoringSSL `rdrand`): identical across runs of the same seed, `--twice` included, and distinct per node |
+| `Worker`, `SharedWorker` | Virtualized in Ring 3 as `DetWorker` / `DetSharedWorker` inside hidden same-origin iframe realms: deterministic single-threaded message ordering (no OS-thread race), tracking the page's virtual clock `T` and `nextTimerNs`, with peer `fetch` routed through tear's switch |
+| `ServiceWorker` | **Gate-4 refusal**: blocked at the `BrowserContext` level (`serviceWorkers: "block"`) and `navigator.serviceWorker.register` fails loudly as `unhooked-traffic`, because service workers run on an unvirtualized OS thread |
+
+A document the app navigates to (as well as subframes and `window.open` popups) starts at the current `T`, not at the trial's start, and `observe` reads the page at its request's `T` without firing anything. Each `act` and `turn` advances CDP `VirtualTime` to the request's `nowNs`, steps any due timers and compositor frames, runs the action or delivery, and drains macrotasks and in-flight native work until quiet. Only then does the node reply, with every message the page sent, in the order it sent them. The browser context is fixed too: timezone `UTC`, locale `en-US`, `hardwareConcurrency: 2`, light color scheme, `reducedMotion: "no-preference"`, `serviceWorkers: "block"`, device scale 1.
+
+## The network, in band
+
+Nothing is listening anywhere: no port is bound and nothing reaches the internet. Playwright's `context.route` answers the page's own origin, and the shim turns its requests to the system's nodes into switch messages:
+
+| The page uses | Becomes |
+|---|---|
+| a request to `http://<node>.tear.localhost/…` (documents, scripts, styles, images, its own `fetch`) | answered from `html`, `dir` or `files`, with the file's MIME type; outside the switch |
+| `fetch` or `XMLHttpRequest` of a `data:` or `blob:` URL | read in memory, outside the switch |
+| `fetch` to a peer or fake service in `ctx.urls` | a `request` message; the response arrives as `response`, and a streamed one as `response` then `chunk`s and `end`, each `chunk` reaching `res.body.getReader()` in the turn tear delivers it. `AbortSignal` sends a `reset` |
+| `XMLHttpRequest` | the same, with `readystatechange`, `progress`, `load`, `error`, `abort` and `loadend` |
+| `EventSource` | a streamed `GET` with `accept: text/event-stream`, parsed chunk by chunk: `id`, `event`, `data`, `retry`, comments. When the stream ends it reconnects on tear's clock (after `retry`, default 3 s) with `Last-Event-ID` |
+| `WebSocket` | `ws-open`, `ws-accept`, `ws-message` (text, or `Blob`/`ArrayBuffer` per `binaryType`), `ws-close` with the closing handshake, and `reset`. Frames and the close go out in call order, a `Blob` holding what follows it until it's read; `close()` refuses codes other than 1000 and 3000–4999 (`InvalidAccessError`) and reasons over 123 bytes (`SyntaxError`) |
+| `Worker`, `SharedWorker` | run in deterministic hidden-iframe realms (`DetWorker` / `DetSharedWorker`) on the same virtual clock `T` and switch; any external fetch from inside a worker fails as `unhooked-traffic` |
+| `ServiceWorker` (`navigator.serviceWorker.register`), `RTCPeerConnection`, `WebTransport` | refused loudly as `unhooked-traffic` (Gate 4) |
+| a request anywhere else, by any of these or natively (an `<img>` or `<script>` from another host, `navigator.sendBeacon`, a native WebSocket) | fails the step as `unhooked-traffic`, naming the API and destination: refused both in the page and by a `context.route("**/*")` block behind it |
+
+The page is a client: a `request` or `ws-open` delivered to a browser node fails as `protocol`. Cross-origin rules don't get in the way of the bridged calls, since the switch, not the network, carries them.
+
+## Recording its screens
+
+Under `tear test --record <DIR>`, `browser()` records the page as a `frame-series` in `<DIR>/<host>` with no code of yours: a deterministic PNG screenshot—captured via `HeadlessExperimental.beginFrame` on Linux/Windows or `__tearFlushFrame` on macOS—after boot, after every act and at every observe, each tagged with `T`, with identical consecutive frames dropped. It writes `frames/NNNN.png`, `frames.jsonl` and `artifacts.json` when the trial closes, continues the series across `env.restart`, and takes no screenshot at all when tear isn't recording. Exporting with `tear view <DIR> --video <OUT.mp4>` runs `ffmpeg` single-threaded with `-bitexact` and `threads=1:deterministic=1` so the resulting H.264 MP4 is byte-identical across runs.
+
+```sh
+tear test examples/browser-chat/chat.system.ts --bug-name sse-duplicate --schedule pct --record rec
+tear view rec --info                 # frame-series web: 6 frames
+tear view rec --video chat.mp4       # an H.264 video of the page's screens
+```
+
+`ctx.frame("label")` adds a screenshot of your own (in `start`, say); `record: false` turns recording off. See [Recording and viewing runs](/tear-docs/mbt/systems/#recording-and-viewing-runs) for the format and the player.
+
+## One browser per host process
+
+A `browser()` host process launches **one** headless Chromium (Playwright's `chromium-headless-shell`, talking over a pipe, so no debugging port is bound) on its first trial, and reuses it for every trial after, each in a fresh `BrowserContext` and `Page`: `localStorage`, cookies, caches and the DOM never carry from one trial to the next. The context closes when the trial does; Chromium closes when tear stops the host (the channel ends), on `SIGINT` and `SIGTERM`, and with the process. A `tear test` run leaves no Chromium behind.
+
+`@anomaly/tear-browser` depends on `playwright-core`, which downloads nothing: install the browser once with `bunx playwright-core install chromium-headless-shell` if `~/.cache/ms-playwright` doesn't have it (`PLAYWRIGHT_BROWSERS_PATH` points elsewhere). Importing `@anomaly/tear-browser` loads no Playwright and starts nothing, so host files stay cheap to read and never reach the test's bundle.
+
+## How it's verified
+
+`hosts/browser/test` checks each guarantee against real Chromium, and each was seen to fail first against a shim without it: CDP `VirtualTime` (`Date`, `performance.now`, `File.lastModified`, `scheduler.postTask`, `AbortSignal.timeout`, timers, intervals and `BeginFrame`/`__tearFlushFrame` frames on `T`, with `nextTimerNs`), `http://<node>.tear.localhost/` native Secure Context and deterministic `SubtleCrypto` (AES, Ed25519, ECDSA P-256), `DetWorker` and `DetSharedWorker` message ordering and clock tracking, ServiceWorker refusal, `fetch` (one-shot and streamed), `XMLHttpRequest`, `EventSource` turn by turn and `WebSocket` through a hand-driven switch, `unhooked-traffic` from the shim and from the route block, recording (frames, deduplication, `env.restart`, nothing without a `recordDir`), and the lifecycle (three trials on one Chromium, isolated, none left after). `examples/browser-chat` runs the whole system under the real `tear test`.
+
+## Next
+
+- [Single-file component testing](/tear-docs/mbt/components/): test one UI component in a single `*.tear.tsx` file with `mount()`, `browser({ build })` and the test's `horizonMs`.
+- [Platform and runtime adapters](/tear-docs/mbt/adapters/): `js()`, `builtins()`, `effect()` and the contract.
+- [Deterministic systems](/tear-docs/mbt/systems/): the test, the switch, time and shrinking.
+- [Examples](/tear-docs/reference/examples/#systems): `browser-chat` and the other systems.

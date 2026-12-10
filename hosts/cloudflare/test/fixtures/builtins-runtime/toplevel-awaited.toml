@@ -1,0 +1,4 @@
+# A Worker whose top level awaits a fetch outside the system.
+name = "toplevel-awaited"
+main = "toplevel-awaited.ts"
+compatibility_date = "2026-07-30"

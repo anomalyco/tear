@@ -1,0 +1,155 @@
+---
+title: Introduction
+description: What tear is, the three layers it gives you, and what a bug found by tear looks like.
+sidebar:
+  order: 1
+---
+
+import { Aside, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+tear is a toolkit for finding the bugs that ordinary tests miss: races, lost updates, state that goes wrong only after a particular sequence of steps, replies that break when a stream is cut halfway, crashes that leave data half-written. It opens your real app, offers it the actions a caller could take next, performs one, and checks what the app actually did. Repeat that thousands of times, with concurrent actions, virtual time, cut connections and stand-in external services, and the bugs surface. Every failure is shrunk to the smallest sequence that still shows it and printed with a token that replays it exactly.
+
+This page explains what tear is made of, what a found bug looks like, and the few principles behind it.
+
+<Aside type="tip" title="When to use this">
+Read this page first if you're new to tear. If you already know what you want to test, go straight to [Choosing a layer](/tear-docs/start/choosing-a-layer/). If you'd rather see it work, the [Quickstart](/tear-docs/start/quickstart/) finds, shrinks and replays a bug in ten minutes.
+</Aside>
+
+## Why tear exists
+
+A unit test checks one example you thought of. Most serious bugs live in the examples you didn't think of: two requests at the same moment, a withdrawal of exactly the whole balance, a reset after the counter reached two, a connection cut in the middle of a streamed reply. You can't write all of those by hand. And when one of them does fail in CI or production, you often can't make it happen again.
+
+tear works on both halves of that problem:
+
+- **Finding the bug.** tear generates sequences of operations, concurrent steps, task and message schedules, virtual time, cut connections and the replies of external services. After every step it checks what the app actually did.
+- **Keeping the bug.** Every failure is shrunk to a minimal case and printed with a `tpbt1_…` replay token. The token reproduces the failure on your machine.
+
+## One test object
+
+A tear test is one object. It composes **hosts** that run real apps, lists the actions available now, sends the chosen one, receives each reply, and checks the apps at quiet. Choices may read the apps, so the next step depends on what they really show, not on a copy of them.
+
+```ts title="stack.tear.ts"
+import { assert, choice, expect, host, test } from "@anomaly/tear/mbt";
+
+type Stack = { items: number[] };
+type Action = { push: number } | { pop: true };
+type Snap = { size: number };
+
+const stackHost = host<Stack, Action, Snap, Snap>({
+  open: () => ({ items: [] }),
+  act(stack, action) {
+    if ("push" in action) stack.items.push(action.push);
+    else stack.items.pop();
+    return { size: stack.items.length };
+  },
+  observe: (stack) => ({ size: stack.items.length }),
+});
+
+export default test<Action, { size: number }>({
+  id: "stack",
+  maxSteps: 10,
+  hosts: { stack: stackHost },
+  state: () => ({ size: 0 }),
+  choices: (w) => [
+    choice({ push: 1 }, 3),
+    ...(w.apps.stack.items.length > 0 ? [choice({ pop: true })] : []),
+  ],
+  act(w, action) {
+    if ("push" in action) w.state.size += 1;
+    else w.state.size -= 1;
+    w.hosts.stack.send(action);
+  },
+  reply(w, _sent, reply) {
+    expect(reply, "size").toEqual({ size: w.state.size });
+  },
+  check(w) {
+    assert(w.apps.stack.items.length === w.state.size, "size-agrees");
+  },
+});
+```
+
+The pieces:
+
+- **`hosts`** names the real apps. `open` starts one for a trial; `act` performs an action and returns its reply; `observe` reports its snapshot.
+- **`choices`** returns what a caller can do next. Here it reads the stack at `w.apps.stack`; it may also read `w.state`, `w.calls` and `w.events`.
+- **`state`** is optional. It is a small oracle the test updates and compares against, not a second implementation of the app. Without it, `w.state` is `undefined`.
+- **`act`** sends the action and updates the oracle. A send returns at once; the reply comes later.
+- **`reply`** receives each host reply and asserts on it.
+- **`check`** runs at quiet after boot and after every step. Invariants belong here.
+
+The same shape runs several apps as a [deterministic system](/tear-docs/mbt/systems/) (process hosts in a `*.system.ts`) or one page as a [component](/tear-docs/mbt/components/) (`*.tear.tsx` with a `browser()` host). In Rust and Swift the app and the test are two traits you implement; the test runs as a host binary.
+
+## The three layers
+
+tear organises testing into three kinds of test. Each has one job, and choosing the right one for the job is most of the skill.
+
+<CardGrid>
+  <Card title="1. Model-based testing" icon="seti:rust">
+    **`@anomaly/tear/mbt` (TypeScript), `tear-host` (Rust) or `TearHost` (Swift), run by `tear test`.** A test composes hosts, lists the actions they can take next, sends them, and checks each reply and the apps at quiet. Run several apps as one [deterministic system](/tear-docs/mbt/systems/) (`*.system.ts`), or one page as a [component](/tear-docs/mbt/components/) (`*.tear.tsx`).
+  </Card>
+  <Card title="2. Property-based testing" icon="puzzle">
+    **`@anomaly/tear/pbt`, `tear-pbt`, `TearPBT`.** Pure properties in TypeScript, Rust or Swift, inside the test runner you already use: generate inputs, check a rule across them, shrink a failure to the smallest input. For parsers, encoders, data structures and pure functions.
+  </Card>
+  <Card title="3. Unit tests" icon="approve-check">
+    **Your own framework.** Sequential CRUD, input validation and single-example regressions stay plain unit tests in `bun test`, `cargo test` or `swift test`. tear adds nothing here, on purpose.
+  </Card>
+</CardGrid>
+
+The layers combine:
+
+- A race inside one app replays exactly when its host schedules its own tasks on the schedule tear sends (`tear test fiber-race --plant-bug --schedule pct`); a race between apps replays exactly as a [deterministic system](/tear-docs/mbt/systems/).
+- A bug that a property test finds in one function can be confirmed at the product's public surface with a test.
+
+## What a found bug looks like
+
+Here is tear finding a planted bug in the counter example. The test's oracle says `Reset` always brings the counter back to 0. The app has a bug: once the count reaches 2, `Reset` does nothing. tear drove real sequences of steps against the app, caught a wrong reply, and shrank the sequence:
+
+```text
+FAIL test counter (examples/counter/Cargo.toml) — 0/1 passed, 1 failed (12 steps)
+  failed: assert:reply (assert)
+    act assertion reply failed at step 3: 2 != 0
+    expected: 0
+    observed: 2
+    at value: expected 0, observed 2
+    shrunk from 12 to 3 steps in 16 trials
+  replay: tear test examples/counter/Cargo.toml --test counter --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMDAAACAAAAAAAAAwAAAAAAAQMAAAAArQxPXg
+```
+
+Four things make this useful:
+
+1. **It's shrunk.** The random run that first hit the bug took 12 steps. tear cut it down to the 3 steps that matter.
+2. **It says exactly what differed.** The assertion is named `reply`; the app returned `2` where the oracle required `0`. For structured replies, tear names each differing field by its JSON Pointer, such as `/committed`.
+3. **It has an identity.** `assert:reply` names this failure. Failures with different identities are never merged into one report. An identity names a symptom, not a root cause: two bugs that break the same assertion share one.
+4. **It replays.** The `tpbt1_…` token reruns those exact steps. Run it again after your fix and it passes.
+
+<Aside type="note">
+This output is copied from a real run. The [Quickstart](/tear-docs/start/quickstart/) walks you through producing one yourself.
+</Aside>
+
+## Principles, in plain words
+
+tear follows a short list of rules. They explain most of its design, and following them is how you get value from it.
+
+- **Run real code, not mocks.** Test your composed application, with real storage and real parsers. Only things outside your system (an LLM provider, OAuth, payments, upstream services) get a stand-in, and only at the network boundary. Your test decides each reply.
+- **Test at the surface where the behaviour lives.** Behaviour that crosses a public surface is checked there: HTTP, a CLI, IPC. Rules about single inputs (a parser, an encoder) are checked as properties in the code's own language and test runner.
+- **A small oracle, not a shadow model.** A test may keep optional state: a few fields you update yourself and compare with the app. That is an oracle, not a second implementation. If the state starts mirroring the app, delete it and put the rule in `check` instead.
+- **Nothing app-specific in tear.** tear ships generic transports and codecs: HTTP, JSON, text and bytes, and server-sent events. A format specific to one service is written by whoever needs it.
+- **Every source of nondeterminism is an explicit input.** Clocks, timers, random bytes, schedules and external replies are controlled in process, by tear's host helpers and runtime adapters. That's what makes replay exact.
+- **Distinct failures stay distinct.** Shrinking stays on the failure it started from. Failures with other identities met along the way are shrunk and reported separately.
+- **Every check must be seen to fail.** A property or harness that has never failed might be checking nothing. tear's own examples plant bugs and show each check catching them. Do the same in your project.
+- **Repeatability is measured, not assumed.** Where replay isn't perfect yet, these docs say so, with numbers.
+
+<Aside type="caution" title="Honest limits">
+- Tests are written in TypeScript (`@anomaly/tear/mbt`), Rust (`tear-host`) or Swift (`TearHost`). The product under test can be in any language a host process can drive.
+- Runs are sampled from seeds, not tried one by one. A passing run is strong evidence, not proof.
+- tear controls the interleavings it schedules: a host's own tasks, or the messages between a system's apps. A race between OS threads inside an app tear doesn't schedule can still vary from run to run.
+</Aside>
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Installation" href="/tear-docs/start/installation/" description="What you need for each layer, and how to build the tear CLI." />
+  <LinkCard title="Quickstart" href="/tear-docs/start/quickstart/" description="Find, shrink and replay a real bug in ten minutes." />
+  <LinkCard title="Choosing a layer" href="/tear-docs/start/choosing-a-layer/" description="Which tool to reach for, with worked scenarios." />
+  <LinkCard title="Concepts" href="/tear-docs/start/concepts/" description="The vocabulary used across the book, on one page." />
+</CardGrid>

@@ -1,0 +1,194 @@
+//! The driver process of a system or component test: the test's own hooks in a process of
+//! their own, speaking the driver protocol (protocol v4) over a channel like a host.
+
+use crate::host_link::{default_call_timeout, HostCommand, HostLink, ProcessLink};
+use std::time::Duration;
+use tear_mbt_core::system::{SystemAnswer, SystemNeed, SystemReply};
+use tear_protocol::{
+    decode_describe_result, decode_reassembled_driver_reply, encode_chunked_frame,
+    encode_driver_request, DriverReply, DriverRequest, Limits, TestInfo,
+};
+
+/// One driver exchange: the request frame sent, and the reply line with its decoded form, or
+/// why there is no reply.
+pub struct DriverExchange {
+    pub frame: Vec<u8>,
+    pub reply: Result<(Vec<u8>, DriverReply), String>,
+}
+
+/// The driver of one system trial: a warm process that holds the test's state, choices and
+/// checks, and is told the world the engine observed after every step.
+pub struct DriverProcess {
+    link: ProcessLink,
+    next_id: u64,
+    call_timeout: Duration,
+    limits: Limits,
+}
+
+impl DriverProcess {
+    /// Starts the driver command as the trial's driver (TEAR_ROLE=driver is set for it).
+    pub fn new(command: HostCommand) -> Self {
+        let mut link = ProcessLink::new(command.env("TEAR_ROLE", "driver"));
+        link.set_default_ring1(true);
+        Self {
+            link,
+            next_id: 1,
+            call_timeout: default_call_timeout(),
+            limits: Limits::default(),
+        }
+    }
+
+    /// How long to wait for each reply (default 10 s).
+    #[must_use]
+    pub fn with_call_timeout(mut self, d: Duration) -> Self {
+        self.call_timeout = d;
+        self
+    }
+
+    pub fn set_call_timeout(&mut self, d: Duration) {
+        self.call_timeout = d;
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Configures Ring 0-2 native determinism for the driver process.
+    pub fn set_det(&mut self, det: Option<tear_det::DetConfig>) {
+        self.link.set_det(det);
+    }
+
+    /// The running driver's process id.
+    pub fn pid(&self) -> Option<u32> {
+        self.link.pid()
+    }
+
+    /// How many driver processes this link has started.
+    pub const fn spawns(&self) -> usize {
+        self.link.spawns()
+    }
+
+    /// The driver's recent output, for errors.
+    pub fn stderr_tail(&self) -> String {
+        self.link.stderr_tail()
+    }
+
+    /// Makes sure a warm driver is running for this trial. A driver that exited is started
+    /// again; the next request is open.
+    pub fn start(&mut self, seed: u64, bug: Option<&str>) -> Result<(), String> {
+        self.link.start(seed, bug)
+    }
+
+    /// Lists the tests the driver serves.
+    pub fn describe(&mut self) -> Result<Vec<TestInfo>, String> {
+        self.start(0, None)?;
+        let exchange = self.exchange(&DriverRequest::Describe);
+        let (_, reply) = exchange.reply?;
+        let raw = reply
+            .result()
+            .ok_or_else(|| "the driver's describe reply has no result".to_owned())?;
+        decode_describe_result(raw)
+            .map(|r| r.tests)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Answers one driver need.
+    pub fn answer(&mut self, need: SystemNeed) -> SystemReply {
+        let exchange = self.exchange_need(need)?;
+        match exchange.reply {
+            Ok((_, reply)) => Ok(SystemAnswer::Driver(reply)),
+            Err(message) => Err(message),
+        }
+    }
+
+    /// One driver need as an exchange, for transcripts and for answer.
+    pub fn exchange_need(&mut self, need: SystemNeed) -> Result<DriverExchange, String> {
+        let request = match need {
+            SystemNeed::DriverOpen { seed, bug } => {
+                self.start(seed, bug.as_deref())?;
+                DriverRequest::Open { seed, bug }
+            }
+            SystemNeed::DriverChoices { world } => DriverRequest::Choices { world },
+            SystemNeed::DriverAct { world, actions } => DriverRequest::Act {
+                world,
+                actions: actions
+                    .iter()
+                    .map(serde_json::value::to_raw_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("act: invalid action: {e}"))?,
+            },
+            SystemNeed::DriverReply { world, sent, reply } => DriverRequest::Reply {
+                world,
+                sent,
+                reply: serde_json::value::to_raw_value(&reply)
+                    .map_err(|e| format!("reply: invalid reply: {e}"))?,
+            },
+            SystemNeed::DriverCheck { world } => DriverRequest::Check { world },
+            SystemNeed::DriverClose => DriverRequest::Close,
+            other => return Err(format!("a host need ({other:?}) reached the driver")),
+        };
+        Ok(self.exchange(&request))
+    }
+
+    /// One request and its reply: the frame sent, and the reply line with its decoded form.
+    fn exchange(&mut self, request: &DriverRequest) -> DriverExchange {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = match encode_driver_request(id, request) {
+            Ok(frame) => frame,
+            Err(e) => {
+                return DriverExchange {
+                    frame: Vec::new(),
+                    reply: Err(self.with_output(&e.to_string())),
+                }
+            }
+        };
+        let chunks = match encode_chunked_frame(&frame, id, self.limits) {
+            Ok(chunks) => chunks,
+            Err(e) => {
+                return DriverExchange {
+                    frame,
+                    reply: Err(self.with_output(&e.to_string())),
+                }
+            }
+        };
+        let mut sent = Ok(());
+        for chunk in &chunks {
+            if let Err(e) = self.link.send(chunk) {
+                sent = Err(e);
+                break;
+            }
+        }
+        let reply = sent.and_then(|()| {
+            let line = self.link.recv(self.call_timeout)?;
+            let decoded = decode_reassembled_driver_reply(&line, self.limits)
+                .map_err(|e| self.with_output(&e.to_string()))?;
+            if decoded.id != id {
+                self.link.fault(true);
+                return Err(
+                    self.with_output(&format!("a reply for id {} instead of {id}", decoded.id))
+                );
+            }
+            Ok((line, decoded))
+        });
+        if let Ok((_, decoded)) = &reply {
+            if matches!(request, DriverRequest::Close) && decoded.ok() {
+                let _ = self.link.finish();
+            }
+        }
+        DriverExchange { frame, reply }
+    }
+
+    fn with_output(&self, problem: &str) -> String {
+        let tail = self.link.stderr_tail();
+        if tail.trim().is_empty() {
+            format!("driver: {problem}")
+        } else {
+            format!(
+                "driver: {problem}\ndriver output (last {} bytes):\n{tail}",
+                tail.len()
+            )
+        }
+    }
+}

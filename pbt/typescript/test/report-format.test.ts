@@ -1,0 +1,96 @@
+import { describe, expect, test } from "bun:test";
+import {
+  DEFAULT_MAX_VALUE_CHARS,
+  PropertyFailureError,
+  formatValue,
+  gen,
+  parseMaxValueChars,
+  property,
+  truncateValueText,
+} from "../src/index.ts";
+
+const failure = (run: () => void): PropertyFailureError => {
+  try {
+    run();
+  } catch (err) {
+    if (err instanceof PropertyFailureError) return err;
+    throw err;
+  }
+  throw new Error("expected the property to fail");
+};
+
+describe("counterexample printing (§12.2)", () => {
+  test("prints nested values at full depth", () => {
+    const deep = { a: [{ b: [{ c: [{ d: [["leaf"]] }] }] }] };
+    expect(formatValue(deep)).toBe('{ a: [{ b: [{ c: [{ d: [["leaf"]] }] }] }] }');
+    expect(formatValue(deep)).not.toContain("[Object]");
+  });
+
+  test("prints cycles as [Circular] instead of recursing forever", () => {
+    const node: { name: string; self?: unknown } = { name: "n" };
+    node.self = node;
+    expect(formatValue(node)).toBe('{ name: "n", self: [Circular] }');
+    const shared = { x: 1 };
+    expect(formatValue([shared, shared])).toBe("[{ x: 1 }, { x: 1 }]");
+  });
+
+  test("truncates long values with a count of what was cut", () => {
+    expect(truncateValueText("abcdef", 4)).toBe("abcd… (2 more characters)");
+    expect(truncateValueText("abcde", 4)).toBe("abcd… (1 more character)");
+    expect(truncateValueText("abcd", 4)).toBe("abcd");
+    expect(truncateValueText("abcdef", 0)).toBe("abcdef");
+    expect(truncateValueText("😀😀😀", 2)).toBe("😀😀… (1 more character)");
+  });
+
+  test("parses PBT_MAX_VALUE_CHARS", () => {
+    expect(parseMaxValueChars(undefined)).toBeUndefined();
+    expect(parseMaxValueChars("  ")).toBeUndefined();
+    expect(parseMaxValueChars(" 250 ")).toBe(250);
+    expect(parseMaxValueChars("0")).toBe(0);
+    expect(() => parseMaxValueChars("-1")).toThrow("PBT_MAX_VALUE_CHARS");
+    expect(() => parseMaxValueChars("1e3")).toThrow("PBT_MAX_VALUE_CHARS");
+  });
+
+  test("prints Dates, URLs, RegExps and Errors as readable values", () => {
+    expect(formatValue(new Date("2020-01-01T00:00:00.000Z"))).toBe("2020-01-01T00:00:00.000Z");
+    expect(formatValue(new Date(NaN))).toBe("Invalid Date");
+    expect(formatValue(new URL("https://example.com/a?b=c"))).toBe('URL("https://example.com/a?b=c")');
+    expect(formatValue(new RegExp("a/b", "gi"))).toBe("/a\\/b/gi");
+    expect(formatValue(new TypeError("boom"))).toBe("TypeError: boom");
+  });
+
+  test("prints every TypedArray and DataView", () => {
+    expect(formatValue(new Int32Array([1, -2]))).toBe("Int32Array [1, -2]");
+    expect(formatValue(new Float64Array([1.5, -0, NaN]))).toBe("Float64Array [1.5, -0.0, NaN]");
+    expect(formatValue(new BigInt64Array([1n, -2n]))).toBe("BigInt64Array [1n, -2n]");
+    expect(formatValue(new Uint8ClampedArray([0, 255]))).toBe("Uint8ClampedArray [0, 255]");
+    expect(formatValue(new DataView(Uint8Array.from([0, 255]).buffer))).toBe("DataView [0x00, 0xff]");
+  });
+
+  test("the failure report shows Dates and URLs instead of {}", () => {
+    const prop = property(
+      gen.constant(new Date("2020-01-01T00:00:00.000Z")),
+      gen.constant(new URL("https://example.com/a")),
+      () => {
+        throw new Error("always fails");
+      },
+    );
+    const err = failure(() => prop.check({ seed: 1n, failureDir: "none" }));
+    expect(err.message).toContain("2020-01-01T00:00:00.000Z");
+    expect(err.message).toContain('URL("https://example.com/a")');
+    expect(err.message).not.toContain("{}");
+  });
+
+  test("the failure report shows nested data and honours maxValueChars", () => {
+    const nested = gen.record({ hunks: gen.array(gen.record({ ops: gen.array(gen.tuple(gen.constant("+"), gen.string({ minLength: 1, maxLength: 3 })), { minLength: 1, maxLength: 2 }) }), { minLength: 1, maxLength: 2 }) });
+    const prop = property(nested, () => {
+      throw new Error("always fails");
+    });
+    const full = failure(() => prop.check({ seed: 3n, failureDir: "none" }));
+    expect(full.message).toContain('{ hunks: [{ ops: [["+", "a"]] }] }');
+    expect(full.message).not.toContain("[Object]");
+    const cut = failure(() => prop.check({ seed: 3n, failureDir: "none", maxValueChars: 10 }));
+    expect(cut.message).toContain("{ hunks: [… (24 more characters)");
+    expect(DEFAULT_MAX_VALUE_CHARS).toBe(10_000);
+  });
+});

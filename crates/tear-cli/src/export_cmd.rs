@@ -1,0 +1,2314 @@
+//! tear export: compiles a tpbt1_ replay token from a *.tear.ts test into a standalone
+//! static Vitest (@tear/vitest-pool), Jest (@tear/jest-runner), or Bun (@tear/bun-runner)
+//! regression test that replays the recorded actions through the test itself.
+
+use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
+use crate::ts_worker::TsFileWorker;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+use tear_mbt_core::guided::GuidedStep;
+use tear_mbt_core::schedule::{decisions_from_log, ReplayDecision};
+use tear_mbt_core::tape::{decode_token, Tape};
+use tear_mbt_core::tape_walk::TraceStep;
+use tear_mbt_core::test::{route_of, ReplyPart, TestInfo};
+use tear_run::test::BatchConfig;
+use tear_run::ServiceStepRecord;
+
+const TICK: char = '\u{60}';
+
+pub const EXPORT_HELP: &str = "\
+tear export - compile a tpbt1_ replay token into a standalone Vitest, Jest, or Bun regression test
+
+USAGE:
+  tear export <FILE> [TEST] --replay <TOKEN> [OPTIONS]
+  tear export --from-record <DIR> [OPTIONS]
+  tear export --pins [<PATH>] [--out-dir <DIR>] [--runner vitest|jest|bun] [--check] [--prune]
+  tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
+
+SUPPORTED FILES:
+  *.tear.ts                  Single-host tests (emits openTest)
+  *.system.ts                Multi-host systems (emits openSystem)
+  *.tear.tsx / *.tear.jsx    Single-file component tests (emits openComponent)
+
+OPTIONS:
+  --replay <TOKEN>           tpbt1_ replay token to compile into a static test
+  --from-record <DIR>        Read file, token, test, bug, and conditions from <DIR>/manifest.json
+  --runner <vitest|jest|bun> Target test framework (default: vitest)
+  --out <FILE>               Write generated test to FILE (default: stdout; not with --pins)
+  --pins [<PATH>]            Batch-export all entries from tear.pins.json (or PATH)
+  --out-dir <DIR>            Output directory for --pins (overrides tear.pins.json outDir)
+  --check                    With --pins: exit 1 with a diff if any generated file is missing or stale
+  --prune                    With --pins: delete stale tear-exported files in --out-dir not in manifest
+  --name <TITLE>             Custom test title (default: \"<testId>: <origin> (<token-prefix>)\")
+  --plant-bug                Replay with the planted-bug test variant (required when capturing a bug repro!)
+  --bug-name <NAME>          Replay with a specific named planted bug (implies --plant-bug)
+  --include-bug              Emit { bug: ... } in openTest/openSystem/openComponent (omitted by default)
+  --concurrency [LEN]         Concurrent-step setting the token was found with (*.tear.ts only)
+  --conditions <C>           Bun export conditions (comma-separated or repeated, matching tear test)
+  --no-build                 Reuse latest cached component build without rebuilding (*.tear.tsx)
+  --prepare-component        Build/resolve component cache and emit { outDir, hostEntryPath, hash }
+  --json                     Emit JSON metadata to stdout
+  -h, --help                 Print human-readable help
+
+EXIT CODES:
+  0  generated test emitted
+  3  usage, discovery, or replay error
+
+EXAMPLES:
+  tear export examples/query-cache-ts/gc.tear.ts --plant-bug --replay tpbt1_... --out gc.dst.test.ts
+  tear export examples/two-host-race/chat.system.ts --plant-bug --replay tpbt1_... --runner jest
+  tear export examples/component-app/tests/combobox.tear.tsx --plant-bug --replay tpbt1_...
+  tear export --from-record ./rec --out regression.dst.test.ts";
+
+const JS_RESERVED: &[&str] = &[
+    "abstract",
+    "arguments",
+    "as",
+    "async",
+    "await",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "from",
+    "function",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "int",
+    "interface",
+    "let",
+    "long",
+    "native",
+    "new",
+    "null",
+    "of",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "true",
+    "try",
+    "type",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "volatile",
+    "while",
+    "with",
+    "yield",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Runner {
+    Vitest,
+    Jest,
+    Bun,
+}
+
+impl Runner {
+    pub(crate) fn parse(s: &str) -> CliResult<Self> {
+        match s {
+            "vitest" => Ok(Self::Vitest),
+            "jest" => Ok(Self::Jest),
+            "bun" => Ok(Self::Bun),
+            other => Err(CliError::new(format!(
+                "unknown --runner {other:?}; expected vitest, jest, or bun"
+            ))),
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vitest => "vitest",
+            Self::Jest => "jest",
+            Self::Bun => "bun",
+        }
+    }
+
+    pub(crate) const fn test_import(self) -> &'static str {
+        match self {
+            Self::Vitest => "vitest",
+            Self::Jest => "@jest/globals",
+            Self::Bun => "bun:test",
+        }
+    }
+}
+
+pub(crate) struct ExportGenerated {
+    pub(crate) code: String,
+    pub(crate) test_id: String,
+    pub(crate) origin: String,
+    pub(crate) steps: usize,
+    pub(crate) reproduced_failure: bool,
+    pub(crate) kind_label: &'static str,
+}
+
+pub(crate) struct ExportOpts {
+    pub(crate) file: PathBuf,
+    pub(crate) display_file: Option<String>,
+    pub(crate) test: Option<String>,
+    pub(crate) token: String,
+    pub(crate) runner: Runner,
+    pub(crate) name: Option<String>,
+    pub(crate) plant_bug: bool,
+    pub(crate) bug_name: Option<String>,
+    pub(crate) include_bug: bool,
+    pub(crate) rounds: bool,
+    pub(crate) round_max_len: Option<usize>,
+    pub(crate) conditions: Vec<String>,
+    pub(crate) no_build: bool,
+    pub(crate) prepare_component: bool,
+}
+
+fn take_value(args: &[String], i: usize, flag: &str) -> CliResult<String> {
+    args.get(i + 1)
+        .cloned()
+        .ok_or_else(|| CliError::new(format!("missing value after {flag}")))
+}
+
+fn push_conditions(dst: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !dst.iter().any(|c| c == part) {
+            dst.push(part.to_owned());
+        }
+    }
+}
+
+fn parse_opts(args: &[String]) -> CliResult<ExportOpts> {
+    let mut file: Option<PathBuf> = None;
+    let mut test: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut runner = Runner::Vitest;
+    let mut name: Option<String> = None;
+    let mut plant_bug = false;
+    let mut bug_name: Option<String> = None;
+    let mut include_bug = false;
+    let mut rounds = false;
+    let mut round_max_len: Option<usize> = None;
+    let mut conditions: Vec<String> = Vec::new();
+    let mut no_build = false;
+    let mut prepare_component = false;
+    let mut from_record: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--replay" => {
+                let v = take_value(args, i, "--replay")?.trim().to_owned();
+                if v.is_empty() {
+                    return Err(CliError::new("missing token after --replay"));
+                }
+                token = Some(v);
+                i += 2;
+            }
+            s if s.starts_with("--replay=") => {
+                let v = s.strip_prefix("--replay=").unwrap_or("").trim();
+                if v.is_empty() {
+                    return Err(CliError::new("missing token in --replay=TOKEN"));
+                }
+                token = Some(v.to_owned());
+                i += 1;
+            }
+            "--runner" => {
+                runner = Runner::parse(&take_value(args, i, "--runner")?)?;
+                i += 2;
+            }
+            s if s.starts_with("--runner=") => {
+                runner = Runner::parse(s.strip_prefix("--runner=").unwrap_or(""))?;
+                i += 1;
+            }
+            "--name" => {
+                let v = take_value(args, i, "--name")?;
+                if v.trim().is_empty() {
+                    return Err(CliError::new("--name requires a non-empty title"));
+                }
+                name = Some(v);
+                i += 2;
+            }
+            s if s.starts_with("--name=") => {
+                let v = s.strip_prefix("--name=").unwrap_or("");
+                if v.trim().is_empty() {
+                    return Err(CliError::new("--name=TITLE requires a non-empty title"));
+                }
+                name = Some(v.to_owned());
+                i += 1;
+            }
+            "--plant-bug" => {
+                plant_bug = true;
+                i += 1;
+            }
+            "--bug-name" => {
+                let v = take_value(args, i, "--bug-name")?;
+                if v.trim().is_empty() {
+                    return Err(CliError::new("--bug-name requires a non-empty bug name"));
+                }
+                bug_name = Some(v);
+                plant_bug = true;
+                i += 2;
+            }
+            s if s.starts_with("--bug-name=") => {
+                let v = s.strip_prefix("--bug-name=").unwrap_or("");
+                if v.trim().is_empty() {
+                    return Err(CliError::new(
+                        "--bug-name=NAME requires a non-empty bug name",
+                    ));
+                }
+                bug_name = Some(v.to_owned());
+                plant_bug = true;
+                i += 1;
+            }
+            "--include-bug" => {
+                include_bug = true;
+                i += 1;
+            }
+            "--concurrency" => {
+                rounds = true;
+                if let Some(next) = args.get(i + 1) {
+                    if let Ok(n) = next.parse::<usize>() {
+                        if n < 2 {
+                            return Err(CliError::new("--concurrency LEN must be at least 2"));
+                        }
+                        round_max_len = Some(n);
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            s if s.starts_with("--concurrency=") => {
+                let v = s.strip_prefix("--concurrency=").unwrap_or("");
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| CliError::new("--concurrency=LEN expects a whole number >= 2"))?;
+                if n < 2 {
+                    return Err(CliError::new("--concurrency LEN must be at least 2"));
+                }
+                rounds = true;
+                round_max_len = Some(n);
+                i += 1;
+            }
+            "--conditions" => {
+                let v = take_value(args, i, "--conditions")?;
+                push_conditions(&mut conditions, &v);
+                i += 2;
+            }
+            s if s.starts_with("--conditions=") => {
+                let v = s.strip_prefix("--conditions=").unwrap_or("");
+                push_conditions(&mut conditions, v);
+                i += 1;
+            }
+            "--no-build" => {
+                no_build = true;
+                i += 1;
+            }
+            "--prepare-component" => {
+                prepare_component = true;
+                i += 1;
+            }
+            "--from-record" => {
+                let v = take_value(args, i, "--from-record")?;
+                if v.trim().is_empty() {
+                    return Err(CliError::new("--from-record requires a directory path"));
+                }
+                from_record = Some(PathBuf::from(v));
+                i += 2;
+            }
+            s if s.starts_with("--from-record=") => {
+                let v = s.strip_prefix("--from-record=").unwrap_or("");
+                if v.trim().is_empty() {
+                    return Err(CliError::new("--from-record=DIR requires a directory path"));
+                }
+                from_record = Some(PathBuf::from(v));
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::new(format!(
+                    "unknown option {other:?} for 'tear export'; run 'tear export --help'"
+                )));
+            }
+            pos => {
+                if file.is_none() {
+                    file = Some(PathBuf::from(pos));
+                } else if test.is_none() {
+                    test = Some(pos.to_owned());
+                } else {
+                    return Err(CliError::new(format!(
+                        "unexpected argument {pos:?} for 'tear export'; run 'tear export --help'"
+                    )));
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if let Some(ref rec_dir) = from_record {
+        let manifest_path = rec_dir.join("manifest.json");
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            CliError::new(format!(
+                "failed reading recording manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        let manifest: Value = serde_json::from_str(&raw).map_err(|e| {
+            CliError::new(format!(
+                "invalid JSON in recording manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        if file.is_none() {
+            if let Some(s) = manifest.get("system").and_then(Value::as_str) {
+                file = Some(PathBuf::from(s));
+            }
+        }
+        if token.is_none() {
+            if let Some(t) = manifest.get("replayToken").and_then(Value::as_str) {
+                token = Some(t.to_owned());
+            }
+        }
+        if test.is_none() {
+            if let Some(t) = manifest.get("testId").and_then(Value::as_str) {
+                test = Some(t.to_owned());
+            }
+        }
+        if !plant_bug && bug_name.is_none() {
+            if let Some(b) = manifest
+                .get("bug")
+                .and_then(Value::as_str)
+                .filter(|b| !b.is_empty())
+            {
+                plant_bug = true;
+                bug_name = Some(b.to_owned());
+            }
+        }
+        if conditions.is_empty() {
+            if let Some(arr) = manifest.get("conditions").and_then(Value::as_array) {
+                for c in arr.iter().filter_map(Value::as_str) {
+                    push_conditions(&mut conditions, c);
+                }
+            }
+        }
+    }
+
+    let file = file.ok_or_else(|| {
+        CliError::new(
+            "expected <FILE> for 'tear export'; usage: tear export <FILE> [TEST] --replay <TOKEN>",
+        )
+    })?;
+    let token = if prepare_component {
+        token.unwrap_or_default()
+    } else {
+        token.ok_or_else(|| {
+            CliError::new(
+                "missing required --replay <TOKEN> for 'tear export'; run 'tear export --help'",
+            )
+        })?
+    };
+
+    Ok(ExportOpts {
+        file,
+        display_file: None,
+        test,
+        token,
+        runner,
+        name,
+        plant_bug,
+        bug_name,
+        include_bug,
+        rounds,
+        round_max_len,
+        conditions,
+        no_build,
+        prepare_component,
+    })
+}
+
+pub(crate) fn is_system_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.ends_with(".system.ts") || name.ends_with(".tear.tsx") || name.ends_with(".tear.jsx")
+}
+
+fn unsupported_target_message(command: &str, replay: &str) -> String {
+    format!(
+        "tear {command} generates TypeScript tests (Vitest, Jest, bun test) and doesn't support Rust or Swift tests yet; keep the failure with its replay command: {replay}"
+    )
+}
+
+fn replay_command(target: &str) -> String {
+    format!("tear test {target} --replay <token>")
+}
+
+fn is_host_target(target: &str) -> bool {
+    target == "--host" || target.starts_with("--host ") || target.starts_with("--host=")
+}
+
+/// A recording keeps its host command as the target, so `--from-record` and `--from` hand us
+/// the `--host '...'` string as if it were a file.
+fn reject_host_target_text(command: &str, target: &str) -> CliResult<()> {
+    if is_host_target(target) {
+        return Err(CliError::new(unsupported_target_message(
+            command,
+            &replay_command(target),
+        )));
+    }
+    Ok(())
+}
+
+/// `tear export` and `tear pin` compile a target into a TypeScript test; a Rust crate or a
+/// Swift package has none to compile.
+pub(crate) fn reject_native_target(command: &str, path: &Path) -> CliResult<()> {
+    let raw = path.to_string_lossy();
+    reject_host_target_text(command, &raw)?;
+    let name = path.file_name().and_then(|n| n.to_str());
+    let rust = name == Some("Cargo.toml") || (path.is_dir() && path.join("Cargo.toml").is_file());
+    let swift =
+        name == Some("Package.swift") || (path.is_dir() && path.join("Package.swift").is_file());
+    if rust || swift {
+        let replay = if swift {
+            // A Swift host is a built binary that `tear test` runs with --host, not the package.
+            "tear test --host '<swift-host-bin>' --replay <token>".to_owned()
+        } else {
+            replay_command(&shell_word(&path.to_string_lossy()))
+        };
+        return Err(CliError::new(unsupported_target_message(command, &replay)));
+    }
+    Ok(())
+}
+
+/// A `--host` command is a Rust or Swift host started by `tear test`, not a TypeScript target.
+pub(crate) fn reject_host_target(command: &str, args: &[String]) -> CliResult<()> {
+    let Some(i) = args
+        .iter()
+        .position(|a| a == "--host" || a.starts_with("--host="))
+    else {
+        return Ok(());
+    };
+    let target = if args[i] == "--host" {
+        args.get(i + 1).map_or_else(
+            || "--host <cmd>".to_owned(),
+            |cmd| format!("--host {}", shell_word(cmd)),
+        )
+    } else {
+        format!(
+            "--host {}",
+            shell_word(args[i].strip_prefix("--host=").unwrap_or_default())
+        )
+    };
+    Err(CliError::new(unsupported_target_message(
+        command,
+        &replay_command(&target),
+    )))
+}
+
+/// The positional target, found without parsing the whole command line: a native target must
+/// be rejected before a missing `--replay` or an unknown option can hide it.
+fn target_positional(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !arg.starts_with('-') {
+            return Some(arg);
+        }
+        let takes_value = if arg.contains('=') {
+            false
+        } else {
+            match arg {
+                "--replay" | "--runner" | "--name" | "--bug-name" | "--conditions"
+                | "--from-record" => true,
+                "--concurrency" => args.get(i + 1).is_some_and(|v| v.parse::<usize>().is_ok()),
+                "--plant-bug" | "--include-bug" | "--no-build" | "--prepare-component" => false,
+                _ => return None,
+            }
+        };
+        i += if takes_value { 2 } else { 1 };
+    }
+    None
+}
+
+pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return Ok(Outcome::Help(EXPORT_HELP.to_owned()));
+    }
+    if args
+        .iter()
+        .any(|a| a == "--pins" || a.starts_with("--pins="))
+    {
+        return run_pins_export(args, flags);
+    }
+    reject_host_target("export", args)?;
+    if let Some(target) = target_positional(args) {
+        reject_native_target("export", Path::new(target))?;
+    }
+    let opts = parse_opts(args)?;
+    reject_native_target("export", &opts.file)?;
+
+    if opts.prepare_component {
+        return crate::export_system::prepare_component_cmd(&opts, flags);
+    }
+
+    let seed = decode_stateful_seed(&opts.token)?;
+
+    if is_system_file(&opts.file) {
+        return crate::export_system::export_system(&opts, flags, seed);
+    }
+
+    run_export(&opts, flags, seed)
+}
+
+fn decode_stateful_seed(token: &str) -> CliResult<u64> {
+    let decoded =
+        decode_token(token).map_err(|e| CliError::new(format!("invalid --replay token: {e}")))?;
+    if matches!(decoded.tape, Tape::Plain(_)) {
+        return Err(CliError::new(
+            "plain PBT tokens cannot be exported with 'tear export'; pass a test token from 'tear test'",
+        ));
+    }
+    Ok(decoded.seed)
+}
+
+pub(crate) fn generate_export(
+    opts: &ExportOpts,
+    out_path: Option<&Path>,
+) -> CliResult<ExportGenerated> {
+    reject_native_target("export", &opts.file)?;
+    let seed = decode_stateful_seed(&opts.token)?;
+    if is_system_file(&opts.file) {
+        crate::export_system::generate_system_export(opts, out_path, seed)
+    } else {
+        generate_single_host_export(opts, out_path, seed)
+    }
+}
+
+fn resolve_test_id(tests: &[TestInfo], requested: Option<&str>, file: &Path) -> CliResult<String> {
+    if let Some(id) = requested {
+        if tests.iter().any(|t| t.id == id) {
+            return Ok(id.to_owned());
+        }
+        let available: Vec<&str> = tests.iter().map(|t| t.id.as_str()).collect();
+        return Err(CliError::new(format!(
+            "test {id:?} not found in {} (available: {})",
+            file.display(),
+            available.join(", ")
+        )));
+    }
+    match tests {
+        [one] => Ok(one.id.clone()),
+        [] => Err(CliError::new(format!(
+            "no tests found in {}",
+            file.display()
+        ))),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|t| t.id.as_str()).collect();
+            Err(CliError::new(format!(
+                "{} exports {} tests ({}); specify one: tear export {} <TEST> --replay <TOKEN>",
+                file.display(),
+                ids.len(),
+                ids.join(", "),
+                shell_word(&file.to_string_lossy())
+            )))
+        }
+    }
+}
+
+fn generate_single_host_export(
+    opts: &ExportOpts,
+    out_path: Option<&Path>,
+    seed: u64,
+) -> CliResult<ExportGenerated> {
+    let worker = TsFileWorker::start(&opts.file, &opts.conditions)?;
+    let file = worker.file().to_path_buf();
+    let tests = worker.tests();
+    let test_id = resolve_test_id(tests, opts.test.as_deref(), &opts.file)?;
+    let info = tests
+        .iter()
+        .find(|t| t.id == test_id)
+        .ok_or_else(|| CliError::new(format!("test {test_id:?} not found")))?;
+
+    let bug = if let Some(name) = opts.bug_name.as_deref() {
+        Some(name.to_owned())
+    } else if opts.plant_bug {
+        Some(info.bug.clone().unwrap_or_else(|| "planted".to_owned()))
+    } else {
+        None
+    };
+    let rounds = if opts.rounds {
+        opts.round_max_len
+            .or_else(|| info.concurrency.map(|n| n as usize))
+            .unwrap_or(2)
+            .max(2)
+    } else {
+        0
+    };
+
+    let data_dir = tempfile::tempdir()
+        .map_err(|e| CliError::new(format!("a data directory for the replay: {e}")))?;
+    let mut test = worker.single_test(&test_id).with_data_dir(data_dir.path());
+
+    let cfg = BatchConfig {
+        test: Some(test_id.clone()),
+        seed,
+        concurrency: rounds,
+        bug: bug.clone(),
+        ..BatchConfig::default()
+    };
+    let report = test
+        .replay(&cfg, &opts.token, false)
+        .map_err(|e| CliError::new(format!("invalid --replay token: {e}")))?
+        .report;
+
+    let reproduced_failure = report.failure.is_some();
+    let origin = report
+        .failure
+        .as_ref()
+        .map(|f| {
+            if f.origin.operator.is_empty() {
+                f.origin.verdict.clone()
+            } else {
+                f.origin.operator.clone()
+            }
+        })
+        .unwrap_or_else(|| "pass".to_owned());
+    let steps = &report.steps;
+    let service_steps = test.service_steps();
+
+    let declared_services: Vec<String> = info.services.clone().unwrap_or_default();
+    let rel_import = relative_import_path(&file, out_path)?;
+    let title = opts
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("{}: {} ({})", test_id, origin, token_prefix(&opts.token)));
+
+    let disp = opts
+        .display_file
+        .clone()
+        .unwrap_or_else(|| worker.display_file().to_owned());
+    let multiple = tests.len() > 1 || opts.test.is_some();
+    let export_cmd_comment = build_export_comment(opts, &disp, &test_id, multiple);
+    let debug_cmd_comment = build_debug_comment(opts, &disp, &test_id, multiple);
+
+    let code = render_test(&SingleHostRenderInput {
+        runner: opts.runner,
+        rel_import: &rel_import,
+        title: &title,
+        seed,
+        test_id: test_id.as_str(),
+        export_cmd_comment: &export_cmd_comment,
+        debug_cmd_comment: &debug_cmd_comment,
+        include_bug: opts.include_bug,
+        resolved_bug: bug.as_deref(),
+        declared_services: &declared_services,
+        steps,
+        service_steps,
+    })?;
+
+    Ok(ExportGenerated {
+        code,
+        test_id,
+        origin,
+        steps: steps.len(),
+        reproduced_failure,
+        kind_label: "host",
+    })
+}
+
+fn run_export(opts: &ExportOpts, flags: &GlobalFlags, seed: u64) -> CliResult<Outcome> {
+    let gen = generate_single_host_export(opts, flags.out_path.as_deref(), seed)?;
+
+    if let Some(ref out_path) = flags.out_path {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| CliError::new(format!("failed creating {}: {e}", parent.display())))?;
+        }
+        fs::write(out_path, gen.code.as_bytes())
+            .map_err(|e| CliError::new(format!("failed writing {}: {e}", out_path.display())))?;
+    }
+
+    if flags.json {
+        let meta = json!({
+            "runner": opts.runner.as_str(),
+            "testId": gen.test_id,
+            "origin": gen.origin,
+            "seed": seed.to_string(),
+            "steps": gen.steps,
+            "reproducedFailure": gen.reproduced_failure,
+            "code": gen.code,
+            "outPath": flags.out_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        });
+        let line = serde_json::to_string(&meta).map_err(|e| CliError::new(e.to_string()))?;
+        write_stdout(&format!("{line}\n"))?;
+    } else if let Some(ref out_path) = flags.out_path {
+        write_stdout(&format!(
+            "wrote {} ({} steps, {})\n",
+            out_path.display(),
+            gen.steps,
+            opts.runner.as_str()
+        ))?;
+    } else {
+        write_stdout(&gen.code)?;
+    }
+
+    Ok(Outcome::Passthrough {
+        verdict: Verdict::Pass,
+    })
+}
+
+fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
+    if flags.out_path.is_some() {
+        return Err(CliError::new(
+            "cannot combine --out <FILE> with --pins; use --out-dir <DIR> instead",
+        ));
+    }
+
+    let mut pins_path = PathBuf::from(crate::pin_cmd::DEFAULT_PINS_FILE);
+    let mut out_dir_override: Option<PathBuf> = None;
+    let mut runner_override: Option<Runner> = None;
+    let mut check_only = false;
+    let mut prune = false;
+    let mut include_bug = false;
+    let mut no_build = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--pins" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        pins_path = PathBuf::from(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            s if s.starts_with("--pins=") => {
+                let v = s.strip_prefix("--pins=").unwrap_or("");
+                if v.trim().is_empty() {
+                    return Err(CliError::new("--pins=PATH requires a file path"));
+                }
+                pins_path = PathBuf::from(v);
+                i += 1;
+            }
+            "--out-dir" => {
+                let v = take_value(args, i, "--out-dir")?;
+                if v.trim().is_empty() {
+                    return Err(CliError::new("--out-dir requires a directory path"));
+                }
+                out_dir_override = Some(PathBuf::from(v));
+                i += 2;
+            }
+            s if s.starts_with("--out-dir=") => {
+                let v = s.strip_prefix("--out-dir=").unwrap_or("");
+                if v.trim().is_empty() {
+                    return Err(CliError::new("--out-dir=DIR requires a directory path"));
+                }
+                out_dir_override = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--runner" => {
+                runner_override = Some(Runner::parse(&take_value(args, i, "--runner")?)?);
+                i += 2;
+            }
+            s if s.starts_with("--runner=") => {
+                runner_override = Some(Runner::parse(s.strip_prefix("--runner=").unwrap_or(""))?);
+                i += 1;
+            }
+            "--check" => {
+                check_only = true;
+                i += 1;
+            }
+            "--prune" => {
+                prune = true;
+                i += 1;
+            }
+            "--include-bug" => {
+                include_bug = true;
+                i += 1;
+            }
+            "--no-build" => {
+                no_build = true;
+                i += 1;
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unexpected option/argument {other:?} with 'tear export --pins'; run 'tear export --help'"
+                )));
+            }
+        }
+    }
+
+    let mut manifest = crate::pin_cmd::PinsManifest::load(&pins_path)?;
+    manifest.pins.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let cwd = std::env::current_dir()
+        .map_err(|e| CliError::new(format!("failed reading current directory: {e}")))?;
+    let abs_pins = if pins_path.is_absolute() {
+        pins_path.clone()
+    } else {
+        cwd.join(&pins_path)
+    };
+    let manifest_dir = abs_pins.parent().unwrap_or(cwd.as_path()).to_path_buf();
+    let manifest_dir = canonicalize_best_effort(&manifest_dir);
+
+    let runner = match runner_override {
+        Some(r) => r,
+        None => Runner::parse(&manifest.runner)?,
+    };
+    let out_dir = match out_dir_override {
+        Some(d) => {
+            if d.is_absolute() {
+                d
+            } else {
+                normalize_path(&cwd.join(d))
+            }
+        }
+        None => crate::pin_cmd::resolve_manifest_rel(&manifest_dir, &manifest.out_dir),
+    };
+
+    let mut expected_paths: HashSet<PathBuf> = HashSet::new();
+    let mut exported_items: Vec<Value> = Vec::with_capacity(manifest.pins.len());
+    let mut drifted: Vec<Value> = Vec::new();
+    let mut drift_lines: Vec<String> = Vec::new();
+    let mut written_count = 0usize;
+    let mut unchanged_count = 0usize;
+
+    for pin in &manifest.pins {
+        reject_host_target_text("export", &pin.file)?;
+        let target_file = crate::pin_cmd::resolve_manifest_rel(&manifest_dir, &pin.file);
+        let out_file = match &pin.out {
+            Some(explicit) => crate::pin_cmd::resolve_manifest_rel(&manifest_dir, explicit),
+            None => out_dir.join(format!("{}.dst.test.ts", pin.id)),
+        };
+        expected_paths.insert(canonicalize_best_effort(&out_file));
+
+        let (plant_bug, bug_name) = match &pin.bug {
+            Some(b) => (b.is_planted(), b.name().map(str::to_owned)),
+            None => (false, None),
+        };
+
+        let pin_opts = ExportOpts {
+            file: target_file,
+            display_file: Some(pin.file.clone()),
+            test: pin.test.clone(),
+            token: pin.token.clone(),
+            runner,
+            name: pin.title.clone(),
+            plant_bug,
+            bug_name,
+            include_bug,
+            rounds: pin.rounds.unwrap_or(false),
+            round_max_len: pin.round_max_len,
+            conditions: pin.conditions.clone(),
+            no_build,
+            prepare_component: false,
+        };
+
+        let gen = generate_export(&pin_opts, Some(&out_file)).map_err(|e| {
+            CliError::new(format!("pin {:?} ({}): {}", pin.id, pin.file, e.message))
+        })?;
+
+        match pin.kind {
+            crate::pin_cmd::PinKind::Bug if !gen.reproduced_failure => {
+                return Err(CliError::new(format!(
+                    "pin {:?} ({}) has kind \"bug\" but replay passed instead of reproducing a failure (check its \"bug\" field or re-pin with 'tear pin')",
+                    pin.id, pin.file
+                )));
+            }
+            crate::pin_cmd::PinKind::Property if gen.reproduced_failure => {
+                return Err(CliError::new(format!(
+                    "pin {:?} ({}) has kind \"property\" but replay reproduced a failure instead of passing (regression detected or wrong pin kind)",
+                    pin.id, pin.file
+                )));
+            }
+            _ => {}
+        }
+
+        let existing = fs::read_to_string(&out_file).ok();
+        let matches_disk = existing.as_deref() == Some(gen.code.as_str());
+
+        if check_only {
+            if !matches_disk {
+                let status = if existing.is_none() {
+                    "missing"
+                } else {
+                    "out-of-date"
+                };
+                let diff = match existing.as_deref() {
+                    None => format!("  MISSING: {}", out_file.display()),
+                    Some(disk) => format_first_diff(&out_file, disk, &gen.code),
+                };
+                drift_lines.push(diff.clone());
+                drifted.push(json!({
+                    "id": pin.id,
+                    "outPath": out_file.to_string_lossy(),
+                    "status": status,
+                    "diff": diff,
+                }));
+            }
+        } else if matches_disk {
+            unchanged_count += 1;
+        } else {
+            if let Some(parent) = out_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CliError::new(format!("failed creating {}: {e}", parent.display()))
+                })?;
+            }
+            fs::write(&out_file, gen.code.as_bytes()).map_err(|e| {
+                CliError::new(format!("failed writing {}: {e}", out_file.display()))
+            })?;
+            written_count += 1;
+        }
+
+        exported_items.push(json!({
+            "id": pin.id,
+            "kind": pin.kind.as_str(),
+            "file": pin.file,
+            "testId": gen.test_id,
+            "steps": gen.steps,
+            "outPath": out_file.to_string_lossy(),
+            "upToDate": matches_disk,
+        }));
+    }
+
+    let mut pruned: Vec<PathBuf> = Vec::new();
+    if prune && out_dir.exists() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&out_dir)
+            .map_err(|e| CliError::new(format!("failed reading {}: {e}", out_dir.display())))?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if !path.is_file() {
+                continue;
+            }
+            let canon = canonicalize_best_effort(&path);
+            if expected_paths.contains(&canon) {
+                continue;
+            }
+            if is_tear_exported_file(&path) {
+                if check_only {
+                    let msg = format!("  STALE:   {}", path.display());
+                    drift_lines.push(msg.clone());
+                    drifted.push(json!({
+                        "outPath": path.to_string_lossy(),
+                        "status": "stale",
+                        "diff": msg,
+                    }));
+                } else {
+                    fs::remove_file(&path).map_err(|e| {
+                        CliError::new(format!("failed pruning {}: {e}", path.display()))
+                    })?;
+                    pruned.push(path);
+                }
+            }
+        }
+    }
+
+    let pruned_strs: Vec<String> = pruned
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+
+    if check_only {
+        if !drifted.is_empty() {
+            let human = format!(
+                "pins export drift detected ({} issue(s) across {} pin(s); run 'tear export --pins{}'):\n{}",
+                drifted.len(),
+                manifest.pins.len(),
+                if prune { " --prune" } else { "" },
+                drift_lines.join("\n")
+            );
+            return Ok(Outcome::Result {
+                verdict: Verdict::Fail,
+                human,
+                json: json!({
+                    "pinsPath": pins_path.to_string_lossy(),
+                    "outDir": out_dir.to_string_lossy(),
+                    "runner": runner.as_str(),
+                    "check": true,
+                    "count": manifest.pins.len(),
+                    "drifted": drifted,
+                    "items": exported_items,
+                }),
+            });
+        }
+        let human = format!(
+            "pins export up-to-date ({} pin(s), {})",
+            manifest.pins.len(),
+            runner.as_str()
+        );
+        return Ok(Outcome::Result {
+            verdict: Verdict::Pass,
+            human,
+            json: json!({
+                "pinsPath": pins_path.to_string_lossy(),
+                "outDir": out_dir.to_string_lossy(),
+                "runner": runner.as_str(),
+                "check": true,
+                "count": manifest.pins.len(),
+                "drifted": [],
+                "items": exported_items,
+            }),
+        });
+    }
+
+    let mut human = format!(
+        "exported {} pin(s) to {} ({} written, {} unchanged, {})",
+        manifest.pins.len(),
+        out_dir.display(),
+        written_count,
+        unchanged_count,
+        runner.as_str()
+    );
+    if !pruned.is_empty() {
+        human.push_str(&format!(", pruned {} stale file(s)", pruned.len()));
+    }
+    Ok(Outcome::Result {
+        verdict: Verdict::Pass,
+        human,
+        json: json!({
+            "pinsPath": pins_path.to_string_lossy(),
+            "outDir": out_dir.to_string_lossy(),
+            "runner": runner.as_str(),
+            "check": false,
+            "count": manifest.pins.len(),
+            "written": written_count,
+            "unchanged": unchanged_count,
+            "pruned": pruned_strs,
+            "items": exported_items,
+        }),
+    })
+}
+
+fn is_tear_exported_file(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    raw.lines()
+        .next()
+        .is_some_and(|line| line.starts_with(crate::pin_cmd::GENERATED_HEADER_PREFIX))
+}
+
+fn format_first_diff(path: &Path, disk: &str, expected: &str) -> String {
+    let disk_lines: Vec<&str> = disk.lines().collect();
+    let exp_lines: Vec<&str> = expected.lines().collect();
+    let max_len = disk_lines.len().max(exp_lines.len());
+    for idx in 0..max_len {
+        let d = disk_lines.get(idx).copied();
+        let e = exp_lines.get(idx).copied();
+        if d != e {
+            return format!(
+                "  DRIFT:   {} (line {}):\n    - disk:     {}\n    + expected: {}",
+                path.display(),
+                idx + 1,
+                d.unwrap_or("<EOF>"),
+                e.unwrap_or("<EOF>")
+            );
+        }
+    }
+    format!(
+        "  DRIFT:   {} (trailing newline/whitespace mismatch)",
+        path.display()
+    )
+}
+
+pub(crate) fn write_stdout(s: &str) -> CliResult<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(s.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(CliError::new(format!("failed writing stdout: {e}"))),
+    }
+}
+
+pub(crate) fn token_prefix(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.len() > 12 {
+        format!("{}...", &trimmed[..12])
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn sanitize_line_comment(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn build_export_comment(
+    opts: &ExportOpts,
+    display_file: &str,
+    test_id: &str,
+    include_test: bool,
+) -> String {
+    let mut parts = vec![
+        "tear".to_owned(),
+        "export".to_owned(),
+        shell_word(display_file),
+    ];
+    if include_test {
+        parts.push(shell_word(test_id));
+    }
+    if let Some(ref bn) = opts.bug_name {
+        parts.push("--bug-name".to_owned());
+        parts.push(shell_word(bn));
+    } else if opts.plant_bug {
+        parts.push("--plant-bug".to_owned());
+    }
+    if opts.include_bug {
+        parts.push("--include-bug".to_owned());
+    }
+    parts.push("--replay".to_owned());
+    parts.push(shell_word(&opts.token));
+    if opts.runner != Runner::Vitest {
+        parts.push("--runner".to_owned());
+        parts.push(opts.runner.as_str().to_owned());
+    }
+    if let Some(ref title) = opts.name {
+        parts.push("--name".to_owned());
+        parts.push(shell_word(title));
+    }
+    if opts.rounds {
+        parts.push("--concurrency".to_owned());
+        if let Some(len) = opts.round_max_len {
+            parts.push(len.to_string());
+        }
+    }
+    if !opts.conditions.is_empty() {
+        parts.push("--conditions".to_owned());
+        parts.push(shell_word(&opts.conditions.join(",")));
+    }
+    sanitize_line_comment(&parts.join(" "))
+}
+
+fn build_debug_comment(
+    opts: &ExportOpts,
+    display_file: &str,
+    test_id: &str,
+    include_test: bool,
+) -> String {
+    let mut parts = vec![
+        "tear".to_owned(),
+        "test".to_owned(),
+        shell_word(display_file),
+    ];
+    if include_test {
+        parts.push("--test".to_owned());
+        parts.push(shell_word(test_id));
+    }
+    if let Some(ref bn) = opts.bug_name {
+        parts.push("--bug-name".to_owned());
+        parts.push(shell_word(bn));
+    } else if opts.plant_bug {
+        parts.push("--plant-bug".to_owned());
+    }
+    if opts.rounds {
+        parts.push("--concurrency".to_owned());
+        if let Some(len) = opts.round_max_len {
+            parts.push(len.to_string());
+        }
+    }
+    if !opts.conditions.is_empty() {
+        parts.push("--conditions".to_owned());
+        parts.push(shell_word(&opts.conditions.join(",")));
+    }
+    parts.push("--replay".to_owned());
+    parts.push(shell_word(&opts.token));
+    sanitize_line_comment(&parts.join(" "))
+}
+
+/// Computes the POSIX relative import path from dirname(out_path) (or cwd when out_path is
+/// None) to target_file, always starting with ./ or ../ when on the same root/drive.
+pub(crate) fn relative_import_path(
+    target_file: &Path,
+    out_path: Option<&Path>,
+) -> CliResult<String> {
+    let cwd = std::env::current_dir()
+        .and_then(fs::canonicalize)
+        .map_err(|e| CliError::new(format!("failed resolving current directory: {e}")))?;
+    let target = fs::canonicalize(target_file).unwrap_or_else(|_| normalize_path(target_file));
+
+    let base_dir = match out_path {
+        Some(out) => {
+            let abs_out = if out.is_absolute() {
+                out.to_path_buf()
+            } else {
+                cwd.join(out)
+            };
+            let parent = abs_out.parent().unwrap_or(Path::new("/"));
+            canonicalize_best_effort(parent)
+        }
+        None => cwd,
+    };
+
+    Ok(posix_relative(&base_dir, &target))
+}
+
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let norm = normalize_path(path);
+    let mut tail = Vec::new();
+    let mut cur = norm.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return norm;
+        };
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => return norm,
+        }
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn posix_relative(from_dir: &Path, to_file: &Path) -> String {
+    let from_comps: Vec<_> = from_dir.components().collect();
+    let to_comps: Vec<_> = to_file.components().collect();
+
+    // If roots or Windows drive prefixes differ, emit a file:/// URL instead of broken '..'
+    // segments.
+    let same_root = match (from_comps.first(), to_comps.first()) {
+        (Some(Component::Prefix(a)), Some(Component::Prefix(b))) => a == b,
+        (Some(Component::Prefix(_)), _) | (_, Some(Component::Prefix(_))) => false,
+        (Some(Component::RootDir), Some(Component::RootDir)) => true,
+        (Some(Component::RootDir), _) | (_, Some(Component::RootDir)) => false,
+        _ => true,
+    };
+    if !same_root {
+        let raw = to_file.to_string_lossy().replace('\\', "/");
+        let posix = raw
+            .strip_prefix("//?/UNC/")
+            .map(|rest| format!("//{rest}"))
+            .or_else(|| raw.strip_prefix("//?/").map(str::to_owned))
+            .unwrap_or(raw);
+        return if posix.starts_with("//") {
+            format!("file:{posix}")
+        } else if posix.starts_with('/') {
+            format!("file://{posix}")
+        } else {
+            format!("file:///{posix}")
+        };
+    }
+
+    let mut common = 0;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &from_comps[common..] {
+        if !matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            parts.push("..".to_owned());
+        }
+    }
+    for comp in &to_comps[common..] {
+        if !matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            parts.push(comp.as_os_str().to_string_lossy().into_owned());
+        }
+    }
+
+    let joined = parts.join("/");
+    if joined.starts_with("./") || joined.starts_with("../") {
+        joined
+    } else {
+        format!("./{joined}")
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ParsedHttpReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: ParsedHttpBody,
+}
+
+#[derive(Clone, Debug)]
+enum ParsedHttpBody {
+    Empty,
+    Json(Value),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+/// Parses a raw HTTP/1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
+/// headers, and body for the dst stand-in's reply spec.
+fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
+    let sep = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&bytes[..sep]).ok()?;
+    let body_bytes = &bytes[sep + 4..];
+
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next()?;
+    let mut parts = status_line.split_whitespace();
+    let _http_ver = parts.next()?;
+    let status: u16 = parts.next()?.parse().ok()?;
+
+    let mut headers = Vec::new();
+    let mut is_json_ct = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let name = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if name == "content-type" && val.to_ascii_lowercase().contains("application/json") {
+                is_json_ct = true;
+            }
+            if matches!(name.as_str(), "content-length" | "connection") {
+                continue;
+            }
+            headers.push((name, val));
+        }
+    }
+
+    let body = if body_bytes.is_empty() {
+        ParsedHttpBody::Empty
+    } else if is_json_ct {
+        if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
+            headers.retain(|(k, _)| k != "content-type");
+            ParsedHttpBody::Json(v)
+        } else if let Ok(s) = std::str::from_utf8(body_bytes) {
+            ParsedHttpBody::Text(s.to_owned())
+        } else {
+            ParsedHttpBody::Bytes(body_bytes.to_vec())
+        }
+    } else if let Ok(s) = std::str::from_utf8(body_bytes) {
+        ParsedHttpBody::Text(s.to_owned())
+    } else {
+        ParsedHttpBody::Bytes(body_bytes.to_vec())
+    };
+
+    Some(ParsedHttpReply {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn format_standin_reply_fields(reply: &ParsedHttpReply) -> String {
+    let mut fields = vec![format!("status: {}", reply.status)];
+    if !reply.headers.is_empty() {
+        let hdrs: Vec<String> = reply
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}: {}",
+                    format_ts_key(k),
+                    serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
+                )
+            })
+            .collect();
+        fields.push(format!("headers: {{ {} }}", hdrs.join(", ")));
+    }
+    match &reply.body {
+        ParsedHttpBody::Empty => {}
+        ParsedHttpBody::Json(v) => fields.push(format!("json: {}", format_ts_value(v))),
+        ParsedHttpBody::Text(s) => fields.push(format!(
+            "body: {}",
+            serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
+        )),
+        ParsedHttpBody::Bytes(b) => {
+            let nums: Vec<String> = b.iter().map(u8::to_string).collect();
+            fields.push(format!("body: new Uint8Array([{}])", nums.join(", ")));
+        }
+    }
+    format!("{{ {} }}", fields.join(", "))
+}
+
+struct ServiceSpec {
+    service: String,
+    ident: String,
+}
+
+struct ServicePlan {
+    services: Vec<ServiceSpec>,
+    idents: HashMap<String, String>,
+}
+
+impl ServicePlan {
+    fn ident_for(&self, service: &str) -> &str {
+        self.idents
+            .get(service)
+            .map(String::as_str)
+            .or_else(|| self.services.first().map(|s| s.ident.as_str()))
+            .unwrap_or("svc")
+    }
+}
+
+fn build_service_plan(
+    declared: &[String],
+    records: &[ServiceStepRecord],
+    steps: &[GuidedStep],
+    reserved: &HashSet<&str>,
+) -> ServicePlan {
+    let mut used: HashSet<String> = reserved.iter().map(|s| (*s).to_owned()).collect();
+    let mut services: Vec<ServiceSpec> = Vec::new();
+    let mut idents: HashMap<String, String> = HashMap::new();
+
+    let mut ensure =
+        |name: &str, services: &mut Vec<ServiceSpec>, idents: &mut HashMap<String, String>| {
+            if idents.contains_key(name) {
+                return;
+            }
+            let ident = unique_ts_ident(name, &mut used);
+            idents.insert(name.to_owned(), ident.clone());
+            services.push(ServiceSpec {
+                service: name.to_owned(),
+                ident,
+            });
+        };
+
+    for svc in declared {
+        ensure(svc, &mut services, &mut idents);
+    }
+    for record in records {
+        if !record.service.is_empty() {
+            ensure(&record.service, &mut services, &mut idents);
+        }
+    }
+    for step in steps {
+        if let TraceStep::Action(action) = &step.step {
+            if let Some(route) = route_of(action) {
+                if idents.contains_key(route) {
+                    ensure(route, &mut services, &mut idents);
+                }
+            }
+        }
+    }
+
+    ServicePlan { services, idents }
+}
+
+fn unique_ts_ident(raw: &str, used: &mut HashSet<String>) -> String {
+    let mut base = String::new();
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx == 0 && !(ch.is_ascii_alphabetic() || ch == '_' || ch == '$') {
+            base.push('_');
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+            base.push(ch);
+        } else {
+            base.push('_');
+        }
+    }
+    if base.is_empty()
+        || JS_RESERVED.contains(&base.as_str())
+        || base.starts_with("res_")
+        || base.starts_with("req_")
+        || base.starts_with("svc_")
+    {
+        base = format!("svc_{base}");
+    }
+    if !used.contains(&base) {
+        used.insert(base.clone());
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base}_{n}");
+        if !used.contains(&cand) {
+            used.insert(cand.clone());
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn call_var_ident(call_key: &str, used: &mut HashSet<String>) -> String {
+    let mut slug = String::new();
+    for ch in call_key.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            slug.push(ch);
+        } else {
+            slug.push('_');
+        }
+    }
+    if slug.is_empty() {
+        slug.push_str("call");
+    }
+    let base = format!("req_{slug}");
+    if !used.contains(&base) {
+        used.insert(base.clone());
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base}_{n}");
+        if !used.contains(&cand) {
+            used.insert(cand.clone());
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+struct SingleHostRenderInput<'a> {
+    runner: Runner,
+    rel_import: &'a str,
+    title: &'a str,
+    seed: u64,
+    test_id: &'a str,
+    export_cmd_comment: &'a str,
+    debug_cmd_comment: &'a str,
+    include_bug: bool,
+    resolved_bug: Option<&'a str>,
+    declared_services: &'a [String],
+    steps: &'a [GuidedStep],
+    service_steps: &'a [ServiceStepRecord],
+}
+
+fn step_decisions(step: &GuidedStep) -> Vec<ReplayDecision> {
+    step.schedules
+        .get(tear_mbt_core::tape::HOST_STREAM)
+        .map(decisions_from_log)
+        .unwrap_or_default()
+}
+
+fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
+    let mut reserved: HashSet<&str> = HashSet::from([
+        "dst",
+        "openTest",
+        "test",
+        "targetModule",
+        "targetTest",
+        "process",
+        "_ctrl",
+        "_realTime",
+        "h",
+        "expect",
+    ]);
+    reserved.insert("svc");
+    let plan = build_service_plan(
+        input.declared_services,
+        input.service_steps,
+        input.steps,
+        &reserved,
+    );
+    let mut out = String::new();
+    out.push_str(&format!(
+        "// Generated by {TICK}{}{TICK}\n",
+        sanitize_line_comment(input.export_cmd_comment)
+    ));
+    out.push_str(&format!(
+        "// Debug with: {TICK}{}{TICK}\n",
+        sanitize_line_comment(input.debug_cmd_comment)
+    ));
+    out.push_str(&format!(
+        "import {{ test }} from \"{}\";\n",
+        input.runner.test_import()
+    ));
+    out.push_str("import { dst, openTest } from \"@anomaly/tear/dst\";\n");
+    out.push_str(&format!(
+        "import * as targetModule from {};\n",
+        serde_json::to_string(input.rel_import)
+            .unwrap_or_else(|_| format!("\"{}\"", input.rel_import))
+    ));
+    out.push('\n');
+
+    let quoted_title =
+        serde_json::to_string(input.title).unwrap_or_else(|_| format!("\"{}\"", input.title));
+    let test_id_lit =
+        serde_json::to_string(input.test_id).unwrap_or_else(|_| format!("\"{}\"", input.test_id));
+    out.push_str(&format!("test({quoted_title}, async () => {{\n"));
+    out.push_str(
+        "  const targetTest: any = Object.values(targetModule as Record<string, unknown>).find(\n",
+    );
+    out.push_str(&format!(
+        "    (value: any) => value?.kind === \"tear-test\" && value.id === {test_id_lit},\n"
+    ));
+    out.push_str("  );\n");
+    out.push_str("  if (targetTest === undefined) {\n");
+    let missing = format!("test {} not found in {}", input.test_id, input.rel_import);
+    out.push_str(&format!(
+        "    throw new Error({});\n",
+        serde_json::to_string(&missing).unwrap_or_else(|_| "\"test not found\"".to_owned())
+    ));
+    out.push_str("  }\n");
+    out.push_str(
+        "  const _ctrl = (process as any)[Symbol.for(\"@tear/host/dst/active-controller\")];\n",
+    );
+    out.push_str(
+        "  const _realTime = !Object.values(targetTest.hosts as Record<string, any>).some((host) => host.clock === \"virtual\" || typeof host.scheduler === \"function\");\n",
+    );
+    out.push_str(&format!("  dst.configure({{ seed: {}n }});\n", input.seed));
+
+    for spec in &plan.services {
+        let svc_q = serde_json::to_string(&spec.service)
+            .unwrap_or_else(|_| format!("\"{}\"", spec.service));
+        out.push_str(&format!(
+            "  const {} = await dst.standin({svc_q});\n",
+            spec.ident
+        ));
+    }
+    out.push_str("  if (_realTime) {\n");
+    out.push_str("    _ctrl?.activeTest?.runtime?.uninstall();\n");
+    out.push_str("    _ctrl?.shm?.writeMode(0);\n");
+    out.push_str("  }\n");
+
+    let mut open_opts: Vec<String> = Vec::new();
+    if !plan.services.is_empty() {
+        let entries: Vec<String> = plan
+            .services
+            .iter()
+            .map(|s| format!("{}: {}.url", format_ts_key(&s.service), s.ident))
+            .collect();
+        open_opts.push(format!("services: {{ {} }}", entries.join(", ")));
+    }
+    if input.include_bug {
+        if let Some(bn) = input.resolved_bug {
+            let q = serde_json::to_string(bn).unwrap_or_else(|_| format!("\"{bn}\""));
+            open_opts.push(format!("bug: {q}"));
+        }
+    }
+    if open_opts.is_empty() {
+        out.push_str("  const h = await openTest(targetTest);\n");
+    } else {
+        out.push_str(&format!(
+            "  const h = await openTest(targetTest, {{ {} }});\n",
+            open_opts.join(", ")
+        ));
+    }
+
+    out.push_str("  try {\n");
+    let mut used_call_vars: HashSet<String> = HashSet::new();
+    let mut cursor = 0usize;
+    for (idx, step) in input.steps.iter().enumerate() {
+        let decisions = step_decisions(step);
+        let indent = if decisions.is_empty() {
+            "    "
+        } else {
+            let replay_val =
+                serde_json::to_value(&decisions).unwrap_or_else(|_| Value::Array(vec![]));
+            out.push_str(&format!(
+                "    await dst.withSchedule({{ replay: {} }}, async () => {{\n",
+                format_ts_value(&replay_val)
+            ));
+            "      "
+        };
+
+        render_step(
+            &mut out,
+            indent,
+            idx,
+            step,
+            input,
+            &plan,
+            &mut used_call_vars,
+            &mut cursor,
+        )?;
+
+        if !decisions.is_empty() {
+            out.push_str("    });\n");
+        }
+    }
+    out.push_str("  } finally {\n");
+    out.push_str("    await h.close();\n");
+    for spec in &plan.services {
+        out.push_str(&format!("    await {}.close();\n", spec.ident));
+    }
+    out.push_str("    if (_realTime) _ctrl?.shm?.writeMode(1);\n");
+    out.push_str("  }\n");
+    out.push_str("});\n");
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_step(
+    out: &mut String,
+    indent: &str,
+    idx: usize,
+    step: &GuidedStep,
+    input: &SingleHostRenderInput<'_>,
+    plan: &ServicePlan,
+    used_call_vars: &mut HashSet<String>,
+    cursor: &mut usize,
+) -> CliResult<()> {
+    match &step.step {
+        TraceStep::Round { round } => {
+            out.push_str(&format!(
+                "{indent}await h.round({}); // step {idx}\n",
+                format_ts_value(&Value::Array(round.clone()))
+            ));
+        }
+        TraceStep::Action(action) => {
+            if let Some(route) = route_of(action) {
+                if plan.idents.contains_key(route) {
+                    let record = input.service_steps.get(*cursor).ok_or_else(|| {
+                        CliError::new(format!(
+                            "step {idx} has a {route} service action with no recorded delivery"
+                        ))
+                    })?;
+                    *cursor += 1;
+                    if !record.service.is_empty() && record.service != route {
+                        return Err(CliError::new(format!(
+                            "step {idx} delivers to {route} but the replay recorded a delivery to {}",
+                            record.service
+                        )));
+                    }
+                    let action_call = action
+                        .get(route)
+                        .and_then(|v| v.get("call"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !record.call.is_empty()
+                        && !action_call.is_empty()
+                        && record.call != action_call
+                    {
+                        return Err(CliError::new(format!(
+                            "step {idx} answers call {action_call} but the replay recorded {}",
+                            record.call
+                        )));
+                    }
+                    render_service_step(
+                        out,
+                        indent,
+                        idx,
+                        action,
+                        route,
+                        record,
+                        plan,
+                        used_call_vars,
+                    )?;
+                    return Ok(());
+                }
+            }
+            out.push_str(&format!(
+                "{indent}await h.act({}); // step {idx}\n",
+                format_ts_value(action)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_service_step(
+    out: &mut String,
+    indent: &str,
+    idx: usize,
+    action: &Value,
+    route: &str,
+    record: &ServiceStepRecord,
+    plan: &ServicePlan,
+    used_call_vars: &mut HashSet<String>,
+) -> CliResult<()> {
+    let call = action
+        .get(route)
+        .and_then(|v| v.get("call"))
+        .and_then(Value::as_str)
+        .unwrap_or(record.call.as_str());
+    let ident = plan.ident_for(route);
+    let var = call_var_ident(call, used_call_vars);
+    out.push_str(&format!(
+        "{indent}// step {idx}: {} {} -> {}\n",
+        sanitize_line_comment(&record.method),
+        sanitize_line_comment(&record.path),
+        match record.part {
+            ReplyPart::Respond { .. } => "respond",
+            ReplyPart::Send { .. } => "send",
+            ReplyPart::End => "end",
+            ReplyPart::Cut => "cut",
+        }
+    ));
+    out.push_str(&format!(
+        "{indent}const {var} = await {ident}.nextRequest();\n"
+    ));
+    match &record.part {
+        ReplyPart::Respond { bytes } => {
+            let parsed = parse_http_response(bytes).unwrap_or(ParsedHttpReply {
+                status: 200,
+                headers: Vec::new(),
+                body: ParsedHttpBody::Empty,
+            });
+            out.push_str(&format!(
+                "{indent}{var}.reply({});\n",
+                format_standin_reply_fields(&parsed)
+            ));
+        }
+        ReplyPart::Cut => {
+            out.push_str(&format!("{indent}{var}.abort();\n"));
+        }
+        ReplyPart::Send { .. } | ReplyPart::End => {
+            return Err(CliError::new(format!(
+                "step {idx} uses streamed service delivery ({}) on service {route:?}, which cannot be compiled into a static standin exchange",
+                match record.part {
+                    ReplyPart::Send { .. } => "send",
+                    _ => "end",
+                }
+            )));
+        }
+    }
+    out.push_str(&format!(
+        "{indent}await h.act({});\n",
+        format_ts_value(action)
+    ));
+    Ok(())
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_valid_ts_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && is_ident_start(bytes[0])
+        && bytes[1..].iter().all(|&b| is_ident_continue(b))
+}
+
+pub(crate) fn format_ts_key(key: &str) -> String {
+    if key == "__proto__" {
+        "[\"__proto__\"]".to_owned()
+    } else if is_valid_ts_ident(key) {
+        key.to_owned()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""))
+    }
+}
+
+pub(crate) fn format_ts_value(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(_) => serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_owned()),
+        Value::Array(items) => {
+            if items.is_empty() {
+                "[]".to_owned()
+            } else {
+                let inner: Vec<String> = items.iter().map(format_ts_value).collect();
+                format!("[{}]", inner.join(", "))
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                "{}".to_owned()
+            } else {
+                let inner: Vec<String> = map
+                    .iter()
+                    .map(|(k, val)| format!("{}: {}", format_ts_key(k), format_ts_value(val)))
+                    .collect();
+                format!("{{ {} }}", inner.join(", "))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tear_mbt_core::schedule::{ScheduleDecision, ScheduleLog};
+    use tear_mbt_core::tape_walk::TraceStep;
+
+    fn step(index: usize, step: TraceStep<Value>) -> GuidedStep {
+        GuidedStep {
+            index,
+            step,
+            reply: None,
+            state: None,
+            events: Vec::new(),
+            snapshot: None,
+            failures: Vec::new(),
+            schedules: Default::default(),
+        }
+    }
+
+    fn record(
+        service: &str,
+        call: &str,
+        method: &str,
+        path: &str,
+        part: ReplyPart,
+    ) -> ServiceStepRecord {
+        ServiceStepRecord {
+            call: call.to_owned(),
+            service: service.to_owned(),
+            method: method.to_owned(),
+            path: path.to_owned(),
+            part,
+        }
+    }
+
+    fn render(steps: &[GuidedStep], records: &[ServiceStepRecord]) -> String {
+        render_test(&SingleHostRenderInput {
+            runner: Runner::Vitest,
+            rel_import: "../app.tear.ts",
+            title: "app: pass (tpbt1_abc)",
+            seed: 42,
+            test_id: "app",
+            export_cmd_comment: "tear export app.tear.ts --replay tpbt1_abc",
+            debug_cmd_comment: "tear test app.tear.ts --replay tpbt1_abc",
+            include_bug: false,
+            resolved_bug: None,
+            declared_services: &["llm".to_owned()],
+            steps,
+            service_steps: records,
+        })
+        .expect("render")
+    }
+
+    #[test]
+    fn computes_posix_relative_import_paths() {
+        assert_eq!(
+            posix_relative(
+                Path::new("/repo/tests"),
+                Path::new("/repo/examples/query-cache-ts/gc.tear.ts")
+            ),
+            "../examples/query-cache-ts/gc.tear.ts"
+        );
+        assert_eq!(
+            posix_relative(
+                Path::new("/repo"),
+                Path::new("/repo/examples/query-cache-ts/gc.tear.ts")
+            ),
+            "./examples/query-cache-ts/gc.tear.ts"
+        );
+        assert!(
+            posix_relative(Path::new("rel/dir"), Path::new("/abs/app.tear.ts"))
+                .starts_with("file://")
+        );
+        assert_eq!(
+            posix_relative(Path::new("rel/dir"), Path::new("//?/D:/repo/app.tear.ts")),
+            "file:///D:/repo/app.tear.ts"
+        );
+        assert_eq!(
+            posix_relative(
+                Path::new("rel/dir"),
+                Path::new("//?/UNC/srv/share/app.tear.ts")
+            ),
+            "file://srv/share/app.tear.ts"
+        );
+    }
+
+    #[test]
+    fn formats_idiomatic_ts_values_and_proto_safety() {
+        assert_eq!(
+            format_ts_value(&json!({ "op": "Wait", "ms": 300000 })),
+            "{ op: \"Wait\", ms: 300000 }"
+        );
+        assert_eq!(
+            format_ts_value(&json!({ "content-type": "application/json" })),
+            "{ \"content-type\": \"application/json\" }"
+        );
+        assert_eq!(
+            format_ts_value(&json!({ "__proto__": { "admin": true } })),
+            "{ [\"__proto__\"]: { admin: true } }"
+        );
+    }
+
+    #[test]
+    fn sanitizes_line_comments_and_parses_http_response() {
+        assert_eq!(
+            sanitize_line_comment("bad\n// injected\u{2028}code\r\n"),
+            "bad // injected code  "
+        );
+        let raw = b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Req: abc\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let parsed = parse_http_response(raw).expect("valid HTTP/1.1");
+        assert_eq!(parsed.status, 201);
+        assert_eq!(parsed.headers, vec![("x-req".to_owned(), "abc".to_owned())]);
+        assert!(matches!(parsed.body, ParsedHttpBody::Json(ref v) if v["ok"] == true));
+    }
+
+    #[test]
+    fn names_service_standins_around_reserved_identifiers() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_ts_ident("default", &mut used), "svc_default");
+        assert_eq!(unique_ts_ident("res_1", &mut used), "svc_res_1");
+        assert_eq!(unique_ts_ident("llm", &mut used), "llm");
+        assert_eq!(unique_ts_ident("llm", &mut used), "llm_2");
+    }
+
+    #[test]
+    fn renders_a_single_host_replay_through_open_host() {
+        let mut s0 = step(0, TraceStep::Action(json!({ "op": "Begin" })));
+        s0.reply = Some(json!({ "ok": true }));
+        let s1 = step(
+            1,
+            TraceStep::Action(
+                json!({ "llm": { "call": "llm#1", "part": { "kind": "respond", "bytes": [1] } } }),
+            ),
+        );
+        let mut s2 = step(
+            2,
+            TraceStep::round(vec![json!({ "op": "Inc" }), json!({ "op": "Inc" })]),
+        );
+        s2.schedules.insert(
+            tear_mbt_core::tape::HOST_STREAM.to_owned(),
+            ScheduleLog {
+                decisions: vec![ScheduleDecision {
+                    pick: 1,
+                    runnable: vec!["a".to_owned(), "b".to_owned()],
+                }],
+                labels: Default::default(),
+                forced: 0,
+            },
+        );
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"charged\":true}";
+        let records = vec![record(
+            "llm",
+            "llm#1",
+            "POST",
+            "/v1/chat",
+            ReplyPart::Respond {
+                bytes: raw.to_vec(),
+            },
+        )];
+        let code = render(&[s0, s1, s2], &records);
+
+        assert!(code.contains("import { test } from \"vitest\";"), "{code}");
+        assert!(
+            code.contains("import { dst, openTest } from \"@anomaly/tear/dst\";"),
+            "{code}"
+        );
+        assert!(
+            code.contains("import * as targetModule from \"../app.tear.ts\";"),
+            "{code}"
+        );
+        assert!(
+            code.contains("value?.kind === \"tear-test\" && value.id === \"app\""),
+            "{code}"
+        );
+        assert!(code.contains("dst.configure({ seed: 42n });"), "{code}");
+        assert!(
+            code.contains("host.clock === \"virtual\" || typeof host.scheduler === \"function\""),
+            "{code}"
+        );
+        assert!(
+            code.contains("const llm = await dst.standin(\"llm\");"),
+            "{code}"
+        );
+        assert!(
+            code.contains("const h = await openTest(targetTest, { services: { llm: llm.url } });"),
+            "{code}"
+        );
+        assert!(
+            code.contains("await h.act({ op: \"Begin\" }); // step 0"),
+            "{code}"
+        );
+        assert!(
+            code.contains("const req_llm_1 = await llm.nextRequest();"),
+            "{code}"
+        );
+        assert!(
+            code.contains("req_llm_1.reply({ status: 200, json: { charged: true } });"),
+            "{code}"
+        );
+        assert!(
+            code.contains("await h.act({ llm: { call: \"llm#1\", part: { kind: \"respond\", bytes: [1] } } });"),
+            "{code}"
+        );
+        assert!(
+            code.contains("await h.round([{ op: \"Inc\" }, { op: \"Inc\" }]);"),
+            "{code}"
+        );
+        assert!(
+            code.contains("await dst.withSchedule({ replay: [{ at: 0, pick: 1, among: [\"a\", \"b\"], nth: 1 }] }, async () => {"),
+            "{code}"
+        );
+        assert!(!code.contains("expect("), "{code}");
+        assert!(code.contains("await h.close();"), "{code}");
+        assert!(code.contains("await llm.close();"), "{code}");
+    }
+
+    #[test]
+    fn rejects_streamed_service_delivery() {
+        let s0 = step(
+            0,
+            TraceStep::Action(
+                json!({ "llm": { "call": "llm#1", "part": { "kind": "send", "bytes": [1] } } }),
+            ),
+        );
+        let records = vec![record(
+            "llm",
+            "llm#1",
+            "POST",
+            "/v1/chat",
+            ReplyPart::Send { bytes: vec![1] },
+        )];
+        let mut plan_reserved: HashSet<&str> = HashSet::new();
+        plan_reserved.insert("h");
+        let plan = build_service_plan(
+            &["llm".to_owned()],
+            &records,
+            std::slice::from_ref(&s0),
+            &plan_reserved,
+        );
+        let mut out = String::new();
+        let mut vars = HashSet::new();
+        let action =
+            json!({ "llm": { "call": "llm#1", "part": { "kind": "send", "bytes": [1] } } });
+        let err = render_service_step(
+            &mut out,
+            "    ",
+            0,
+            &action,
+            "llm",
+            &records[0],
+            &plan,
+            &mut vars,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("cannot be compiled"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn accepts_system_and_component_files_and_rejects_empty_name_or_bug_name() {
+        let sys_opts = parse_opts(&["app.system.ts".into(), "--replay".into(), "tpbt1_x".into()])
+            .expect("system file accepted");
+        assert_eq!(sys_opts.file, PathBuf::from("app.system.ts"));
+
+        let comp_opts = parse_opts(&[
+            "combobox.tear.tsx".into(),
+            "--prepare-component".into(),
+            "--no-build".into(),
+        ])
+        .expect("prepare-component accepted without --replay");
+        assert!(comp_opts.prepare_component);
+        assert!(comp_opts.no_build);
+        assert!(parse_opts(&[
+            "app.tear.ts".into(),
+            "--replay".into(),
+            "tpbt1_x".into(),
+            "--name".into(),
+            "".into()
+        ])
+        .is_err());
+        assert!(parse_opts(&[
+            "app.tear.ts".into(),
+            "--replay".into(),
+            "tpbt1_x".into(),
+            "--bug-name".into(),
+            "  ".into()
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn renders_single_host_bun_runner_and_parses_cli_flag() {
+        assert_eq!(Runner::parse("bun").expect("bun runner"), Runner::Bun);
+        assert_eq!(Runner::Bun.as_str(), "bun");
+        assert_eq!(Runner::Bun.test_import(), "bun:test");
+        let err = Runner::parse("mocha").unwrap_err();
+        assert!(
+            err.message.contains("vitest, jest, or bun"),
+            "{}",
+            err.message
+        );
+
+        let opts = parse_opts(&[
+            "app.tear.ts".into(),
+            "--replay".into(),
+            "tpbt1_abc".into(),
+            "--runner".into(),
+            "bun".into(),
+        ])
+        .expect("parse --runner bun");
+        assert_eq!(opts.runner, Runner::Bun);
+
+        let s0 = step(0, TraceStep::Action(json!({ "op": "Ping" })));
+        let code = render_test(&SingleHostRenderInput {
+            runner: Runner::Bun,
+            rel_import: "./app.tear.ts",
+            title: "app: pass (tpbt1_abc)",
+            seed: 42,
+            test_id: "app",
+            export_cmd_comment: "tear export app.tear.ts --replay tpbt1_abc --runner bun",
+            debug_cmd_comment: "tear test app.tear.ts --replay tpbt1_abc",
+            include_bug: false,
+            resolved_bug: None,
+            declared_services: &[],
+            steps: &[s0],
+            service_steps: &[],
+        })
+        .expect("render bun single-host test");
+        assert!(
+            code.contains("import { test } from \"bun:test\";"),
+            "{code}"
+        );
+        assert!(
+            code.contains("import { dst, openTest } from \"@anomaly/tear/dst\";"),
+            "{code}"
+        );
+        assert!(
+            code.contains("tear export app.tear.ts --replay tpbt1_abc --runner bun"),
+            "{code}"
+        );
+        assert!(code.contains("dst.configure({ seed: 42n });"), "{code}");
+        assert!(code.contains("await h.act({ op: \"Ping\" });"), "{code}");
+    }
+}

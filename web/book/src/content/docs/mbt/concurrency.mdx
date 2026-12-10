@@ -1,0 +1,210 @@
+---
+title: Concurrency
+description: "Run overlapping actions without linearizability checking, read a race, and make it replay with a host round, a task scheduler or a deterministic system."
+sidebar:
+  order: 7
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Real clients don't wait for each other. Two requests arrive together, a reader polls while a writer publishes, and one interleaving loses an update or shows a half-written value. A **concurrent step** is a step that performs several actions together. tear draws the step's actions from the test's choices, sends them to the host, and checks the app at quiet.
+
+<Aside type="tip" title="When to use this">
+Turn on `concurrency` when the app handles overlapping calls and the contract says its state must still make sense afterwards: lost updates, duplicate ids, torn reads, double-spends, check-then-act races.
+
+**When not to:** an app that serializes every call gets nothing from concurrency. A race inside one call, between the app's own tasks or fibers, needs a [scheduler](/tear-docs/mbt/hosts/#schedulers) instead. A race between separate apps needs a [deterministic system](/tear-docs/mbt/systems/).
+</Aside>
+
+## Declaring concurrency
+
+A test declares how many actions one step may draw:
+
+```ts
+export default test({
+  id: "ledger",
+  concurrency: 2, // at least 2; omit it for one action per step
+  hosts: { ledger: ledgerHost },
+  // …
+});
+```
+
+A step is then drawn as either one action or up to `concurrency` actions. The engine takes the first action from the test's `choices` and draws the others from the same list, excluding actions routed to a fake service or `env`. A concurrent step is one step: its actions run together, the engine waits for quiet, `reply` gets each host reply that arrived, and `check` runs once after all of them.
+
+`tear test --concurrency <N>` chooses the width for a run; `--concurrency` with no value means 3, and 0 or 1 means no concurrency. Keep the width at or below the test's `concurrency`: a wider step than the test declares is refused. Leave `--concurrency` off to use the test's own setting.
+
+The step's width is recorded with the step, so shrinking can narrow a step of three to two, or to a single action, as long as the failure stays.
+
+## The default round
+
+For a local host, `round(app, actions, ctx)` runs the step's actions and returns one reply per action. The default calls `act` for each action, in order. In TypeScript, the default starts every callback in the same tick: no microtask runs between two of them. That is where a JavaScript race lives: a call that defers work by one microtask (`Promise.resolve().then(…)`) and a call right after it in the same tick see each other's half-done state.
+
+A host that wants real overlap provides `round`. This one starts all the actions together:
+
+```ts
+export const ledgerHost = host<Ledger, Action, Reply, Snap>({
+  // …
+  round(app, actions) {
+    return Promise.all(actions.map((a) => app.apply(a)));
+  },
+});
+```
+
+In a concurrent step, another action may change the app before this one's reply arrives. Assert on what the step as a whole must preserve in `check`, not on one action's reply, unless the host's `round` guarantees an order.
+
+Rust's default `round` runs the actions one at a time, in order, in the same step. A Rust host that wants a real race overrides `round`. `tear_host::parallel_round` runs them on scoped threads when the app is `Sync`:
+
+```rust
+fn round(
+    &self,
+    app: &mut Self::App,
+    actions: Vec<Self::Action>,
+    _ctx: &HostCtx,
+) -> Result<Vec<Self::Reply>, Failure> {
+    tear_host::parallel_round(app, actions, |app, action| self.apply(app, action))
+}
+```
+
+`parallel_round` needs `App: Sync`; put the app's locks inside `apply`.
+
+Swift's default is sequential too; a host overrides `round` with a dispatch group, one thread per action:
+
+```swift title="examples/ledger/hosts/swift/Sources/LedgerCore/LedgerTest.swift (excerpt)"
+func round(_ actions: [LedgerAction], ctx: HostCtx) throws -> [LedgerReply] {
+    let replies = RoundReplies(count: actions.count)
+    let group = DispatchGroup()
+    for (index, action) in actions.enumerated() {
+        DispatchQueue.global().async(group: group) {
+            replies.set(index, Result { try act(action, ctx: ctx) })
+        }
+    }
+    group.wait()
+    return try replies.collect()
+}
+```
+
+The replica-push example goes further: it holds a link and runs a scheduler, so a write's push and a release race inside the app. Only the overlap has to be real; the order can come from anywhere deterministic.
+
+## What a step checks, and what it doesn't
+
+There is no linearizability check. tear does not search for a sequential order of the step's actions that explains the replies, and it does not keep several possible states afterwards. It runs the actions as one step, reads the replies and the snapshot, and asks your hooks:
+
+<Steps>
+
+1. **The host's `act`/`round`.** Its assertions judge the replies it got. A single reply that contradicts itself or the app's own state should fail here.
+2. **`reply`.** Each host reply that arrived is checked against the oracle, in completion order.
+3. **`check` at quiet.** Its invariants judge the state after every action has finished. A lost update, a torn value or a duplicated id shows here even when each reply looked fine.
+4. **Nothing else.** The next step starts from the app's real state, not from a set of possible ones.
+
+</Steps>
+
+This is simpler than linearizability, and weaker: an outcome that no sequential order could produce passes if your `check` doesn't notice it. Write `check` as an invariant that holds after any interleaving, not as a restatement of one reply.
+
+State changes in a concurrent step need the same care. In TypeScript, every action's `act` may update `w.state`; when several orders are legal and end in different states, update the state only with what the step as a whole guarantees, and let `check` compare the rest.
+
+## Reading a race
+
+The stream-race example publishes a stream atomically: a reader sees either nothing or the whole text with `complete: true`. The planted bug writes the text, yields, then marks it complete, so a read polled in between sees text that isn't complete. Run it with a concurrent step:
+
+```text
+$ tear test examples/stream-race --plant-bug --concurrency 2 --runs 20
+FAIL test stream-race (examples/stream-race/Cargo.toml) — 2/3 passed, 1 failed (17 steps)
+  failed: assert:published-atomically@/complete (assert)
+    reply assertion published-atomically failed at step 1: reply to stream/read (sent in step 1): {"complete":false,"kind":"snapshot","text":"a"} != {"complete":true,"kind":"snapshot","text":"a"}
+    expected: {"complete":true,"kind":"snapshot","text":"a"}
+    observed: {"complete":false,"kind":"snapshot","text":"a"}
+    at /complete: expected true, observed false
+  steps:
+    1. [deliver {"chunk":"a"} | read]
+       failure: assert:published-atomically@/complete (published-atomically): …
+  replay: tear test examples/stream-race/Cargo.toml --test stream-race --plant-bug --concurrency 2 --replay tpbt1_VFBCVAEB1vbgYTnIFL8BAAACAAMAAQAAXwAAAgADAAADAQADAgACAgECAAECAOrg6SI
+```
+
+- **`[deliver {"chunk":"a"} | read]`** is one step of two actions. The pipe separates them; a single-action step has no brackets.
+- **`assert:published-atomically@/complete`** is the identity: the assertion called `published-atomically` differed at `/complete`. The chunk shrunk to the shortest value that still tears.
+- **`replay:`** repeats the exact step and the exact schedule decisions. Without a scheduler, the round's real thread order may vary; here the round is polled from the trial's seed, so it doesn't.
+
+## Reproducing a race: schedules
+
+Overlapping calls are only half of a race; the other half is the order inside each call. An app that runs its own tasks can hand that order to tear with a [scheduler](/tear-docs/mbt/hosts/#schedulers). tear then picks which task runs at each choice point, records the decisions in the token, and replays them.
+
+`--schedule` picks the strategy:
+
+```sh
+tear test examples/fiber-race --plant-bug --schedule pct --runs 100
+tear test examples/replica-push-ts/replica.tear.ts --plant-bug --schedule random --runs 300
+tear test examples/fiber-race --plant-bug --schedule pct:3 --runs 100
+```
+
+| Strategy | What it does | When it helps |
+|---|---|---|
+| `pct` | Runs the default order except at one change point, drawn among the first choice points of the step. | Bugs that need one ordering change: it finds them in a few runs. |
+| `pct:<depth>` | Allows `depth - 1` change points. | Bugs that need a couple of changes, when the estimate of choice points is adequate. |
+| `random` | Deviates at each choice point with probability 1/2. | Reaches any interleaving, including deep ones, each with low probability. |
+
+Start with `pct`; add `random` runs when the bug needs several deviations late in a step. Whichever finds it, shrinking keeps the decisions the failure needs and drops the rest.
+
+`--twice` replays a token twice (or, for a system, runs twice) and compares every exchange. It's the quickest way to prove the race is deterministic before pinning it.
+
+Without a scheduler, a native race depends on how the OS scheduled threads that time, and may not return on replay. Then make the app's order deterministic with a scheduler, or move the race between apps into a [deterministic system](/tear-docs/mbt/systems/).
+
+## Races between apps: systems
+
+Concurrency overlaps calls to one host. When the race is between apps (a client and its server, a Worker and its Durable Objects), test them as a [deterministic system](/tear-docs/mbt/systems/): each app is a process host, tear is their only network, and every message, timer and scheduling decision goes through it. The system's test draws actions one step at a time, and the interleaving lives in the order the messages are delivered and in each host's task schedule.
+
+```ts title="examples/two-host-race/chat.system.ts (excerpt)"
+choices: (w) => {
+  const { client } = snapshots(w);
+  const choices: Choice<Act>[] = [];
+  if (!client.busy && !client.sending) {
+    choices.push(choice({ client: { kind: "type", text: "hi" } }, 3));
+    choices.push(choice({ env: { kind: "advance", by: { ms: 5_000 } } }));
+  }
+  // `abort()` accepts exactly when the app is busy or its prompt is still on its way.
+  if (client.busy || client.sending) choices.push(choice({ client: { kind: "esc" } }));
+  for (const call of w.calls) {
+    if (call.service !== "llm") continue;
+    if (!w.state.streaming.includes(call.id)) {
+      choices.push(choice({ llm: { call: call.id, part: reply.sseHead() } }));
+    } else {
+      choices.push(choice({ llm: { call: call.id, part: reply.sseJson({ delta: "Hel" }) } }, 3));
+      choices.push(choice({ llm: { call: call.id, part: reply.end() } }));
+    }
+    choices.push(choice({ llm: { call: call.id, part: reply.cut() } }));
+  }
+  choices.push(choice({ env: { kind: "hold", link: "client>server" } }));
+  choices.push(choice({ env: { kind: "release", link: "client>server" } }));
+  return choices;
+},
+```
+
+- **Actions carry a route**: `{ client: … }`, `{ llm: … }`, `{ env: … }`. The route picks the host or fake service the action goes to.
+- **`env` actions** hold and release a link, advance the clock, cut a connection, restart a host or evict a node. They are how a test puts a message on either side of a clock jump or a disconnection.
+- **`w.snapshots`** holds every node's snapshot at global quiet. Choices read it, and `check` compares nodes with each other.
+- **A system's schedules** are chosen per stream: `--schedule random` for every stream, or `--schedule switch=random,runtime:server=pct` for one each. Streams are `switch`, `platform:<node>`, `runtime:<node>` and `db:<node>`.
+
+The [systems page](/tear-docs/mbt/systems/) covers the hosts, links, the clock and the environment commands; the [flaky race guide](/tear-docs/guides/flaky-race/) walks through making a real failure reproducible.
+
+## Races at the database
+
+A race can also live in the order two transactions' statements reach the server: two withdrawals that both read the balance before either debits it, or a transaction whose next statement waits on a row lock another holds. That order is neither a host's task order nor a `round`; tear schedules it on a **`db`** stream, one statement at a time per connection. On a single-host test, `--schedule` applies to both of the test's streams, `runtime:app` and `db:app`.
+
+Put a MySQL proxy host from `@anomaly/tear/host/db` between the app and the server: `mysqlServer()` owns the `mysqld`, the app connects to `trial.url`, and `trial.gates` orders its statements. A statement the server blocks on a lock is noticed through `performance_schema` and another connection's statement is released; when everything left waits on a lock, tear ends one statement as a lock-wait timeout instead of hanging the trial. The app's client is not patched. The [database races page](/tear-docs/mbt/databases/) covers the API, the labels, the trace events and the requirements.
+
+```sh
+tear test examples/mysql-host-ts/bank.tear.ts --plant-bug --schedule random --runs 100
+```
+
+## Limits and tips
+
+- **Keep `concurrency` at 2 or 3.** Most races need two; wider steps make shrinking and reading harder.
+- **Service actions never join a concurrent step.** Answer a fake service's call in its own step.
+- **A concurrent step is one step**, so it counts once against `maxSteps` and shrinks as a unit.
+- **Assert locally in the host, globally in `check`.** A reply assertion should hold for the reply it sees; an invariant about the world after the step belongs in `check`.
+- **`--twice` before you trust replay.** If two replays differ, the race isn't deterministic yet.
+
+## Next
+
+- [Hosts](/tear-docs/mbt/hosts/): the scheduler hooks and the virtual clock.
+- [Deterministic systems](/tear-docs/mbt/systems/): several apps under one clock.
+- [Failures and identity](/tear-docs/mbt/failures/): how a race's identity is built and shrunk.
+- [Flaky race guide](/tear-docs/guides/flaky-race/): from a native flake to a replayable failure.

@@ -1,0 +1,315 @@
+---
+title: Host protocol
+description: The JSON-lines protocol between tear and a host or driver process, version 4, frame by frame.
+sidebar:
+  order: 2
+---
+
+A **host** is a process that runs your apps for a test: the local hosts of a test served in one host process, one node of a deterministic test (a process host), or a component. tear starts it (or waits for it to dial in), sends it one request at a time, and the host replies once the node it was asked about is **quiet**. A **driver** is the process that runs a test's own hooks when its hosts are process hosts: it speaks the same framing with the test's own needs.
+
+There is one protocol, version 4, for every host:
+
+- a **local-host host** serves one or more `test({...})` objects whose hosts are all `host({...})`; the test runtime opens every local host, sends their actions, receives their replies and checks them inside that one process;
+- a **process host** holds one or more nodes (`client`, `server`, `do:Inventory/concert-42`) served by an adapter, and ignores the test a trial names;
+- a **driver** holds a process-host test's hooks and its optional state.
+
+One connection serves every trial of a run (`open → steps → close → open → …`), so the host stays warm.
+
+This page is the full specification. You only need it to write a host without one of the helpers, or to debug one; with a helper you never write these frames yourself. How to write hosts is in [Hosts in any language](/tear-docs/mbt/hosts/).
+
+| Language | Helper | Where |
+|---|---|---|
+| Rust | `tear_host::serve_tests` with a `Host` and a `Test` | `crates/tear-host` |
+| TypeScript | `serveTests` and `host()` from `@anomaly/tear/host`; `js()`, `effectHost()`, `browser()`, `cloudflare()` process hosts | `hosts/typescript`, `hosts/browser`, `hosts/cloudflare` |
+| Swift | `serveTests` from `TearHost`, with a `TearHostApp` and a `TearTest` | `hosts/swift` |
+
+The frame types and strict codecs are `tear_protocol::wire` and `tear_protocol::driver` in `crates/tear-protocol` on tear's side, `hosts/typescript/src/system/protocol.ts` on the TypeScript side, and `Protocol.swift` on the Swift side. Cross-language tests hold them to the same bytes.
+
+## Channels
+
+| Channel | Direction | Contents |
+|---|---|---|
+| fd 3 (`TEAR_CHANNEL_FDS`, first) | tear → host | Requests, one JSON object per line, UTF-8, ending in `\n`. |
+| fd 4 (`TEAR_CHANNEL_FDS`, second) | host → tear | Replies only, one JSON object per line. Any other line fails the run as stray output. |
+| `TEAR_CHANNEL_ADDR` | both | A loopback TCP address (`host:port`), used where descriptors can't be passed (Windows); same framing. |
+| `TEAR_SOCKET` | both | A Unix socket a host started elsewhere dials; same framing after a hello. |
+| stdout and stderr | host → tear | The app's own output. tear keeps the last 64 KiB of the trial's log and appends it to a failure. |
+| stdin | | `/dev/null` when tear starts the host; the channel when driving a host by hand. |
+
+tear names the two descriptors in `TEAR_CHANNEL_FDS=3,4`: read requests from the first, write replies to the second. Because the channel isn't stdout, nothing the app prints can reach it, whether it writes before the helper starts serving, through a logger on fd 1, or from a child process. Hosts remove `TEAR_CHANNEL_FDS` from the environment before starting the app, so children don't inherit descriptors they don't have.
+
+A host that **dials in** connects to `TEAR_SOCKET` and sends one hello line before any request:
+
+```json
+{"v":4,"hello":"host","name":"server"}
+```
+
+`name` is the host's name (`TEAR_HOST`, default `main`); tear checks it when a run names the host. Without `TEAR_CHANNEL_FDS`, `TEAR_CHANNEL_ADDR` or `TEAR_SOCKET`, the helpers serve on stdin and stdout, for driving a host by hand.
+
+A test's process hosts are started with `TEAR_ROLE=host`, `TEAR_HOST=<name>`, `TZ=UTC` and `LC_ALL=C`; its driver gets `TEAR_ROLE=driver`. (`TZ` and `LC_ALL` are also pinned for a `*.tear.ts` host by `@anomaly/tear/mbt`.)
+
+### Timeouts and failure
+
+Each request has a timeout: 10 seconds by default (`TEAR_CALL_TIMEOUT_MS` overrides it, capped at 24 hours), and for `open` 30 seconds once the host process is running. A fresh host process gets 120 seconds for its first `open`, its startup included (`TEAR_OPEN_TIMEOUT_MS` overrides it, capped at 24 hours). A host tear starts again (its process exited, or its planted bug changed) is fresh too, and its `open` gets that time. A reply that doesn't arrive, an exit, or a malformed frame ends the trial as `node:{node}` or `error:{phase}` with the host's stderr attached.
+
+## Conventions
+
+- Every frame is a JSON object with `"v": 4` and an `id`. tear numbers requests `1, 2, 3, …` on a connection: `describe` comes first, and each trial starts with `open`. A reply carries its request's id. Ids stay below 2^53 so a JavaScript host reads them exactly.
+- **Clock and sequence values are decimal strings:** `seed`, `nowNs`, `tNs`, `nextTimerNs`, `timers` values and a message's `seq` are u64 values written as strings (`"1767225600000000000"`), because a JSON number loses precision past 2^53 in JavaScript. Digits only, no sign, no leading zeros.
+- **Time is tear's.** `nowNs` is tear's clock, Unix-epoch nanoseconds, starting at `1767225600000000000` (2026-01-01T00:00:00Z). A host reads it; it never moves its own clock past it, and it never goes backwards. A host that runs its own clock slightly ahead may report the node's `nowNs` in a reply, and tear catches up to it.
+- **App values travel as raw JSON:** an action, a result, a snapshot, an event's data, a request body. tear passes them on byte for byte.
+- **Decoding is strict** on both sides: an unknown field, a missing one, a number where a decimal string belongs, a duplicate JSON key, `-0` or `__proto__` is a malformed frame. Lines may end in `\r\n`; leading and trailing ASCII whitespace is ignored.
+- **Frames are capped** at 1 MiB and 64 levels of nesting. A larger frame may be split into `{"v":4,"chunk":{"id":"…","seq":0,"total":2,"data":"<base64>"}}` lines by either side; the helper reassembles them. A line that isn't a JSON object is stray output.
+
+## Requests (tear → host)
+
+| `op` | Fields besides `v`, `id`, `op` | Meaning |
+|---|---|---|
+| `describe` | none | List the tests the host serves. Allowed before `open`, and needs no node or clock. |
+| `open` | `seed`, `nowNs`, `nodes`, `urls`, `dataDir`, optional `sharedDir`, `recordDir`, `test`, `bug`, `restart` | Start a trial: the host's static `nodes` (one node for a single-node host), every peer's and fake service's address in `urls` by name, a directory the app may keep files in, the trial's shared directory, where to write a recording, which test to open, the planted bug (`bug`: a string or `null`), and whether this is a respawned host (`restart: true`: keep `dataDir`, reset connections). |
+| `choices` | `nowNs`, `calls` | Ask the test what it offers for the next step, given the open stand-in calls. |
+| `act` | `node`, `nowNs`, `action`, `schedules` | Run one action on `node` and reply once it is quiet: with its `result` and the `commands` the test recorded, or `pending: true` when it waits on something only tear can deliver (its result comes later in a `done` entry). |
+| `check` | `nowNs`, `calls` | Run the test's `check`. A passing reply is plain `ok: true`; an assertion fails it. |
+| `reply` | `node`, `nowNs`, `calls` | Run the test's `reply` hooks for the sends the last `act` made, after tear settled and observed. A passing reply is plain `ok: true`; an assertion fails it at the step the reply arrived. |
+| `turn` | `node`, `nowNs`, `deliver` **or** `timers: true`, `schedules` | Deliver one item to `node`, or say its timers are due, and run it until quiet. |
+| `settle` | `node`, `nowNs` | Observe only: the reply's `result` is the node's snapshot. Doing work here is `settle-did-work`. |
+| `evict` | `node`, `nowNs` | Drop `node`'s memory and keep its storage, with no finalizers run (a Durable Object evicted). |
+| `close` | none | End the trial. The host waits for the next `open`; at end of input it exits with status 0. |
+
+`open`'s `test` names which of a local-host host's tests to open; a process host ignores it. `urls` maps every fake service and every peer node this host may reach to its address, and `dataDir` is empty when tear gives none. `sharedDir` is the directory every host of a trial shares; it's absent for a one-host test. `recordDir` is where a host may write its recording (`<record dir>/<host>`), and is absent when tear isn't recording.
+
+`choices` and `check` carry the calls the stand-in services hold open, each as an `OpenCall`:
+
+```json
+{
+  "id": "llm#1",
+  "service": "llm",
+  "method": "POST",
+  "path": "/v1/chat",
+  "headers": { "content-type": "application/json", "x-tag": ["a", "b"] },
+  "body": { "prompt": "hi" },
+  "started": true
+}
+```
+
+`id` is tear's name for the call, assigned in arrival order (`llm#1`, `llm#2`, …), so it is stable under the switch. `started` is true once the app has sent something; a connection may be open before its request arrives. A header with one value is a string, with several an array of two or more. `body` follows one rule everywhere:
+
+| Body bytes | `body` |
+|---|---|
+| empty | `null` |
+| content type contains `json`, and the bytes parse | the parsed JSON value |
+| valid UTF-8 | the string |
+| anything else | `{"bytes": "<base64>"}` |
+
+## Replies (host → tear)
+
+Every reply carries the same envelope:
+
+```json
+{
+  "v": 4,
+  "id": 2,
+  "ok": true,
+  "result": { "choices": [] },
+  "idle": true,
+  "out": [],
+  "nextTimerNs": null,
+  "timers": { "app": null },
+  "events": [],
+  "done": [],
+  "decisions": { "platform": { "decisions": [] }, "runtime": { "decisions": [] } },
+  "nodes": [],
+  "commands": [],
+  "state": { "count": 1 }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `ok` | Whether the request succeeded. |
+| `result` | The request's result, for `describe`, `choices`, `act` and `settle`. Absent on a plain `ok`. |
+| `pending` | On `act`: `true` when the action hasn't returned; its result comes in `done`. |
+| `error` | On `ok: false`: `{ kind, message, stack?, failure? }` (below). |
+| `idle` | Always `true`: the node is quiet. |
+| `out` | Messages the node sent, in send order, each a raw JSON body. |
+| `nextTimerNs` | The addressed node's earliest timer, or `null`. |
+| `timers` | Every live node and its earliest timer, in the host's order; values are decimal strings or `null`. |
+| `events` | History entries recorded during the request: `{ node, name, tNs, data? }`. |
+| `done` | Pending acts that finished: `{ id, result }` or `{ id, error, stack? }`; `id` is the original `act`'s request id. |
+| `decisions` | Scheduling decisions made during the request, by stream (`platform`, `runtime`, and `db` when the host made a database decision). |
+| `nodes` | Nodes the host created during the request: `[{ "name": "do:Inventory/concert-42" }]`. |
+| `commands` | On `act`: the service replies and environment changes the test recorded, in call order, for tear to perform before it settles. A local-host host performs its own sends and returns none of those. |
+| `nowNs` | Optional: the node's own clock when it runs ahead of the request's `nowNs`. |
+| `state` | Optional, on pass or fail: the test's state after the request, when it keeps one. |
+
+A command is exactly one of:
+
+```json
+{ "send": { "host": "client", "action": { "kind": "pay" }, "id": "client#1" } }
+{ "serviceReply": { "service": "payments", "call": "payments#1", "part": { "kind": "respond", "text": "HTTP/1.1 200 OK\r\n…" } } }
+{ "env": { "kind": "advance", "by": { "ms": 5000 } } }
+```
+
+A local-host host's `act` reply carries only `serviceReply` and `env` commands; its sends run inside the host process. A driver's `act` result carries every kind, because every host lives elsewhere.
+
+What `result` holds by op:
+
+| Op | `result` |
+|---|---|
+| `describe` | `{ "tests": [TestInfo] }`; see below. |
+| `choices` | `{ "choices": [ChoiceWire] }`. |
+| `act` | The action's reply as raw JSON (or `pending: true`). |
+| `check` | none: a passing reply is plain `ok: true`; an assertion fails it as `ok: false` with `error.kind: "assert"` and `error.failure`. |
+| `reply` | none: a passing reply is plain `ok: true`; an assertion fails it the same way. |
+| `settle` | The node's snapshot as raw JSON (or `null`). |
+| `open`, `turn`, `evict`, `close` | none (`ok: true`). |
+
+`TestInfo` is `{ id, description?, maxSteps?, bug?, services?: string[], hosts: string[], concurrency?, allowPending?, processes? }`. `id` is required and unique in a `describe`; `hosts` names every host the test composes, in declaration order; `maxSteps` is at least 1; `concurrency` is 2 or more when present; `processes` is at least 1 and says how many processes a run holds: the host process plus anything it declares beside itself, such as a `mysqlServer()` host's owned `mysqld` (absent is 1). `tear test --jobs` counts a test as that many processes.
+
+`ChoiceWire` is one of:
+
+```json
+{ "weight": 3, "action": { "op": "Commit" } }
+{ "weight": 1, "name": "note", "gen": { "kind": "string", "charset": "alphanumeric" } }
+```
+
+`weight` is optional (default 1, at least 1). A generated choice's `name` is non-empty and its `gen` is a generator description, the same JSON `g.*` builds in TypeScript, Rust and Swift.
+
+## Failures
+
+Every op can fail with an assertion. The encoding is the same for hosts and drivers:
+
+```json
+{
+  "v": 4,
+  "id": 4,
+  "ok": false,
+  "error": {
+    "kind": "assert",
+    "message": "expected 2, observed 4",
+    "stack": "at act (wallet.ts:41:9)\n…",
+    "failure": {
+      "name": "reply",
+      "message": "expected 2, observed 4",
+      "expected": 2,
+      "observed": 4
+    }
+  },
+  "idle": true,
+  "out": [],
+  "nextTimerNs": null,
+  "timers": {},
+  "events": [],
+  "done": [],
+  "decisions": { "platform": { "decisions": [] }, "runtime": { "decisions": [] } },
+  "nodes": [],
+  "commands": [],
+  "state": { "count": 4 }
+}
+```
+
+`FailureWire` is `{ name?, message, expected?, observed?, pattern?, knownBug?: true, issue? }`. `knownBug: true` marks a `knownBug(name)`; under `--masks skip` or `stop` the trial ends cleanly and counts it, under `--masks run` it fails. `issue` is the known bug's tracking link. `expected`/`observed` are compared structurally, and `pattern` is a partial value.
+
+`error.kind` is one of:
+
+| Kind | Meaning |
+|---|---|
+| `assert` | A test assertion failed; `failure` is present. |
+| `defect` | The app threw, or a handler crashed; `stack` names where. It becomes `error:{phase}` at the test. |
+| `settle-did-work` | The node did work while only being observed. |
+| `no-quiet` | The node didn't go quiet. |
+| `unknown-node` | The request names a node this host doesn't hold. |
+| `not-open` | A request other than `describe` or `open` arrived outside a trial. |
+| `unhooked-traffic` | The app reached the network around the switch. |
+| `unhooked-time` | The app read a clock or set a timer around the virtual clock. |
+| `protocol` | A malformed frame or an impossible request. |
+
+The TypeScript helper replaces a reply it can't encode with `kind: "protocol"` naming why, rather than killing the host.
+
+## Schedules
+
+A host that runs its own tasks (an Effect scheduler, a cooperative runtime) is sent a schedule with the request that starts a step: an `act`, a round's first `act`, or the `turn` of a step with neither. `schedules` is `{ "platform": <Schedule>, "runtime": <Schedule>, "db": <Schedule> }`; a missing stream runs its default order, and a host without that scheduler ignores it. `db` orders the statements the app's database client sends (see [Database races](/tear-docs/mbt/databases/)); a host with no database gates receives none.
+
+```json
+{ "strategy": "pct", "seed": "11400714819323198485", "depth": 2, "points": 8, "calls": 2 }
+{ "replay": [{ "at": 0, "pick": 1, "among": ["charge", "cashback"], "nth": 1 }], "calls": 2 }
+```
+
+A `strategy` is `random` or `pct`; `seed` is a decimal string; `depth` (PCT's change points + 1), `points` (PCT's expected choice points) and `calls` (a round's size) are optional. A `replay` lists the deviations to follow: at choice point `at`, run the task at index `pick` of the default order; `among` addresses it by the runnable tasks' names instead, and `nth` picks the occurrence of that set.
+
+Each reply reports what the host decided:
+
+```json
+{
+  "decisions": [
+    { "pick": 1, "runnable": ["charge", "cashback"] }
+  ],
+  "labels": { "1": "cashback" },
+  "forced": 3
+}
+```
+
+`pick` is the index of the task that ran (0 is the default order); `runnable` is the default order. `labels` names task ids, and `forced` counts scheduling points with only one runnable task. The engine compares replays label by label, so a replay survives a task getting a new id.
+
+`decisions` carries one log per stream under `platform`, `runtime` and `db`. A reply **omits `db` when it made no database decision** (no gates, no choice points, or forced picks only), so a host without gates writes exactly the frame it wrote before the stream existed, and the protocol stays version 4. A decoder reads a missing `db` as an empty log.
+
+## The driver
+
+A process-host test runs its hooks in its own **driver** process, because its `state`, `choices`, `act`, `reply` and `check` need the whole system's snapshots and calls, not one host's. The driver speaks the same framing and strict codecs as a host, with these ops:
+
+| `op` | Request | `result` on `ok: true` |
+|---|---|---|
+| `describe` | `{ "op": "describe" }` | `{ "tests": [TestInfo] }` |
+| `open` | `{ "op": "open", "seed", "bug" }` | none |
+| `choices` | `{ "op": "choices", "world" }` | `{ "choices": [ChoiceWire] }` |
+| `act` | `{ "op": "act", "world", "actions": [...] }` | `{ "commands": [Command] }`; the driver's state travels in the reply's `state` |
+| `reply` | `{ "op": "reply", "world", "sent", "reply" }` | none: the test's `reply` ran; a failure is `ok: false` |
+| `check` | `{ "op": "check", "world" }` | none: a passing reply is plain `ok: true`; an assertion fails it as `ok: false` with `error.kind: "assert"` and `error.failure`. |
+| `close` | `{ "op": "close" }` | none |
+
+`seed` is a decimal string; `bug` is a string or `null` and is present on `open`. `world` is what tear observed at global quiet:
+
+```json
+{
+  "step": 3,
+  "snapshots": { "client": { "busy": false }, "server": { "sessions": {} } },
+  "calls": [],
+  "events": [ { "node": "llm", "name": "request", "tNs": "1767225600010000000", "data": { "call": "llm#1" } } ],
+  "deliveries": [
+    {
+      "from": "server",
+      "to": "client",
+      "label": "server>client:chunk GET /event",
+      "conn": "client/0",
+      "kind": "chunk",
+      "tNs": "1767225600010000000",
+      "payload": { "kind": "chunk", "body": { "text": "data: {\"type\":\"session.idle\"}\n\n" } }
+    }
+  ],
+  "nowNs": "1767225600010000000"
+}
+```
+
+`snapshots` has every live node's snapshot by node name. `calls` is the same `OpenCall` list a host's `choices` and `check` carry. `deliveries` is every message the switch delivered during the step, in delivery order (during boot, for the boot check): `from`, `to`, the stable `label` (`<from>><to>:<kind> <METHOD> <path pattern>`), its `conn`, its `kind`, the delivery time `tNs` (a decimal string), and the message's `payload` in the same shape as a message on this protocol (`{ kind: "chunk", body: { text } }`, `{ kind: "request", method, url, headers, body }`, and so on).
+
+`sent` on a `reply` is the send the host answered:
+
+```json
+{ "id": "client#1", "step": 2, "host": "client", "action": { "op": "pay" } }
+```
+
+`step` is the step the send was made in, which may be earlier than the step whose reply arrived. The driver's reply is `{ v, id, ok, result?, error?, state? }`, with the same `FailureWire` encoding as a host. A driver has no `nodes`, `done`, `timers` or schedules: it never runs the app.
+
+## Recording
+
+With `tear test --record <DIR>`, every host's `open` carries `recordDir`, a fresh directory for that host inside the recording. A host may write anything there: frames, screenshots, terminal spans. Nothing in it is part of the trial. tear's own `manifest.json` records the steps, actions, replies, the test's optional `state`, every failure and the replay token; `tear view` reads both.
+
+## Protocol tests
+
+The Rust codecs and the TypeScript codecs are held to the same bytes: `crates/tear-protocol/tests/v4.rs` has round-trip and rejection tests for every frame and field, and `hosts/typescript/test/system/protocol.test.ts` checks the TypeScript side against the same fixtures.
+
+## Next
+
+- [Hosts in any language](/tear-docs/mbt/hosts/): the helpers, and a host from scratch.
+- [Rust API](/tear-docs/reference/rust-api/): `tear_host::Host`, `Test` and `serve_tests`.
+- [Failure identities](/tear-docs/reference/failure-identities/): what tear makes of a `FailureWire`.

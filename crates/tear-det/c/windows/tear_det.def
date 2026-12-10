@@ -1,0 +1,6 @@
+LIBRARY tear_det
+EXPORTS
+    DetourFinishHelperProcess @1 NONAME
+    tear_det_advance_ns
+    tear_sort_and_rewrite_dir_buffer
+    sqlite3_tearsqlite_init

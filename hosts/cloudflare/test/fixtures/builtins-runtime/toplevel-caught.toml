@@ -1,0 +1,4 @@
+# A Worker whose top level fetches outside the system and swallows the error.
+name = "toplevel-caught"
+main = "toplevel-caught.ts"
+compatibility_date = "2026-07-30"

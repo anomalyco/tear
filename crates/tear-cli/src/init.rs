@@ -1,0 +1,438 @@
+#[path = "init_templates.rs"]
+mod templates;
+use crate::output::{badge, err, CliError, CliResult, Outcome, Verdict};
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+use templates::{
+    scaffold_host_rust, scaffold_host_swift, scaffold_host_ts, scaffold_pbt_rust,
+    scaffold_pbt_swift, scaffold_pbt_ts, scaffold_test,
+};
+
+const INIT_HELP: &str = "\
+tear init — scaffold a TypeScript test, a language-native tear-pbt setup, or a host process
+
+USAGE:
+  tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift] [--tear-path <DIR>]
+
+OPTIONS:
+  --kind <test|pbt|host>           Scaffold type (default: test, or pbt when --lang is given)
+  --lang <typescript|rust|swift>   Language for pbt or host scaffolds (aliases: ts, rs)
+  --tear-path <DIR>                Path to the tear repository checkout (auto-detected when omitted)
+  -h, --help                       Print human-readable help
+
+EXAMPLES:
+  tear init my-test
+  tear init my-ts-props --lang typescript
+  tear init my-rust-props --kind pbt --lang rust
+  tear init MySwiftProps --lang swift
+  tear init my-ts-host --kind host --lang typescript
+  tear init my-rust-host --kind host --lang rust
+  tear init my-swift-host --kind host --lang swift";
+
+pub fn command(args: &[String]) -> CliResult<Outcome> {
+    if args.is_empty() || args.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
+        if args.is_empty() {
+            return Err(CliError::new(
+                "expected destination directory; run 'tear init --help'",
+            ));
+        }
+        return Ok(Outcome::Help(INIT_HELP.to_owned()));
+    }
+
+    let mut dir_arg: Option<&str> = None;
+    let mut kind: Option<&str> = None;
+    let mut lang: Option<&str> = None;
+    let mut tear_path_arg: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kind" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::new("missing value after --kind"))?;
+                kind = Some(v.as_str());
+                i += 2;
+            }
+            "--lang" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::new("missing value after --lang"))?;
+                lang = Some(v.as_str());
+                i += 2;
+            }
+            "--tear-path" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::new("missing value after --tear-path"))?;
+                tear_path_arg = Some(v.as_str());
+                i += 2;
+            }
+            s if !s.starts_with('-') && dir_arg.is_none() => {
+                dir_arg = Some(s);
+                i += 1;
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unexpected argument {other:?} for 'tear init'; run 'tear init --help'"
+                )));
+            }
+        }
+    }
+
+    let raw_dir = dir_arg.ok_or_else(|| CliError::new("missing <DIR> for 'tear init'"))?;
+    let dest = std::path::absolute(raw_dir).map_err(err)?;
+    let name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| valid_ident(s))
+        .ok_or_else(|| {
+            CliError::new("directory basename must start with an ASCII letter/digit and contain only [A-Za-z0-9_-]")
+        })?
+        .to_owned();
+
+    if dest.exists() && (!dest.is_dir() || fs::read_dir(&dest).map_err(err)?.next().is_some()) {
+        return Err(CliError::new(format!(
+            "{}: destination must be a new or empty directory",
+            dest.display()
+        )));
+    }
+
+    let resolved_kind = match (kind, lang) {
+        (Some("test"), None | Some("typescript" | "ts")) => "test",
+        (Some("test"), Some(l)) => {
+            return Err(CliError::new(format!(
+                "tests are written in TypeScript (got --lang {l:?}); use --kind pbt or --kind host for {l}"
+            )))
+        }
+        (Some("mbt"), _) => {
+            return Err(CliError::new(
+                "'--kind mbt' is gone; scaffold a test with --kind test (a *.tear.ts file)",
+            ))
+        }
+        (Some("pbt"), _) | (None, Some(_)) => "pbt",
+        (Some("host"), _) => "host",
+        (None, None) => "test",
+        (Some(other), _) => {
+            return Err(CliError::new(format!(
+                "unknown --kind {other:?}; expected 'test', 'pbt', or 'host'"
+            )))
+        }
+    };
+
+    let repo_root = match tear_path_arg {
+        Some(raw) => {
+            let p = std::path::absolute(raw).map_err(err)?;
+            if !p.is_dir() {
+                return Err(CliError::new(format!(
+                    "--tear-path {}: directory does not exist",
+                    p.display()
+                )));
+            }
+            Some(p)
+        }
+        None => discover_tear_repo_root(),
+    };
+
+    let (language_label, next_cmd) = match resolved_kind {
+        "test" => {
+            fs::create_dir_all(&dest).map_err(err)?;
+            scaffold_test(&dest, &name, repo_root.as_deref())?;
+            (
+                "typescript",
+                format!("tear test {}/{name}.tear.ts", dest.display()),
+            )
+        }
+        "pbt" => match lang.unwrap_or("typescript") {
+            "typescript" | "ts" => {
+                fs::create_dir_all(&dest).map_err(err)?;
+                scaffold_pbt_ts(&dest, &name, repo_root.as_deref())?;
+                ("typescript", format!("bun test --cwd {}", dest.display()))
+            }
+            "rust" | "rs" => {
+                fs::create_dir_all(&dest).map_err(err)?;
+                scaffold_pbt_rust(&dest, &name, repo_root.as_deref())?;
+                (
+                    "rust",
+                    format!("cargo test --manifest-path {}/Cargo.toml", dest.display()),
+                )
+            }
+            "swift" => {
+                fs::create_dir_all(&dest).map_err(err)?;
+                scaffold_pbt_swift(&dest, &name, repo_root.as_deref())?;
+                (
+                    "swift",
+                    format!("swift test --package-path {}", dest.display()),
+                )
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unknown --lang {other:?}; expected 'typescript', 'rust', or 'swift'"
+                )))
+            }
+        },
+        "host" => {
+            let require_repo = |subpath: &str| -> CliResult<&Path> {
+                let Some(root) = repo_root.as_deref() else {
+                    return Err(CliError::new(
+                        "could not locate the tear repository checkout; pass --tear-path <DIR>",
+                    ));
+                };
+                if !root.join(subpath).is_dir() {
+                    return Err(CliError::new(format!(
+                        "tear checkout at {} does not contain {subpath}; pass --tear-path <DIR>",
+                        root.display()
+                    )));
+                }
+                Ok(root)
+            };
+            match lang.unwrap_or("typescript") {
+                "typescript" | "ts" => {
+                    fs::create_dir_all(&dest).map_err(err)?;
+                    scaffold_host_ts(&dest, &name, repo_root.as_deref())?;
+                    (
+                        "typescript",
+                        format!("cd {} && bun install && bun host.ts", dest.display()),
+                    )
+                }
+                "rust" | "rs" => {
+                    let root = require_repo("crates/tear-host")?;
+                    fs::create_dir_all(&dest).map_err(err)?;
+                    scaffold_host_rust(&dest, &name, root)?;
+                    ("rust", format!("cd {} && cargo run", dest.display()))
+                }
+                "swift" => {
+                    let root = require_repo("hosts/swift")?;
+                    fs::create_dir_all(&dest).map_err(err)?;
+                    scaffold_host_swift(&dest, &name, root)?;
+                    ("swift", format!("cd {} && swift run", dest.display()))
+                }
+                other => {
+                    return Err(CliError::new(format!(
+                        "unknown --lang {other:?}; expected 'typescript', 'rust', or 'swift'"
+                    )))
+                }
+            }
+        }
+        _ => unreachable!(),
+    };
+
+    let human = if resolved_kind == "host" {
+        format!(
+            "{} initialized {} ({}) in {}\n  next: {}\n  protocol: https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx",
+            badge(Verdict::Pass),
+            resolved_kind,
+            language_label,
+            dest.display(),
+            next_cmd
+        )
+    } else {
+        format!(
+            "{} initialized {} ({}) in {}\n  next: {}",
+            badge(Verdict::Pass),
+            resolved_kind,
+            language_label,
+            dest.display(),
+            next_cmd
+        )
+    };
+    Ok(Outcome::Result {
+        verdict: Verdict::Pass,
+        human,
+        json: json!({
+            "operation": "init",
+            "name": name,
+            "kind": resolved_kind,
+            "language": language_label,
+            "directory": dest,
+            "nextCommand": next_cmd,
+        }),
+    })
+}
+
+fn valid_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn discover_tear_repo_root() -> Option<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors() {
+            if anc.join("crates/tear-mbt-core/Cargo.toml").is_file()
+                && anc.join("crates/tear-pbt/Cargo.toml").is_file()
+            {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    let built = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)?;
+    if built.join("crates/tear-mbt-core/Cargo.toml").is_file() {
+        return Some(built.to_path_buf());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::templates::{
+        scaffold_host_ts, scaffold_pbt_rust, scaffold_pbt_swift, scaffold_pbt_ts, scaffold_test,
+        RELEASE_VERSION,
+    };
+    use crate::output::CliResult;
+    use std::fs;
+    use std::path::Path;
+
+    type Scaffold = fn(&Path, &str, Option<&Path>) -> CliResult<()>;
+
+    fn npm_pin() -> String {
+        format!("\"@anomaly/tear\": \"^{RELEASE_VERSION}\"")
+    }
+
+    #[test]
+    fn scaffold_test_without_checkout_uses_anomaly_tear() {
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_test(dir.path(), "my-test", None).unwrap();
+        let pkg = fs::read_to_string(dir.path().join("package.json")).unwrap();
+        let test_ts = fs::read_to_string(dir.path().join("my-test.tear.ts")).unwrap();
+        assert!(pkg.contains(&npm_pin()), "{pkg}");
+        assert!(!pkg.contains("@tear/mbt"), "{pkg}");
+        assert!(test_ts.contains("from \"@anomaly/tear/mbt\""), "{test_ts}");
+        assert!(test_ts.contains("export default test<"), "{test_ts}");
+        assert!(test_ts.contains("choices: () =>"), "{test_ts}");
+    }
+
+    #[test]
+    fn scaffold_pbt_ts_without_checkout_uses_anomaly_tear() {
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_pbt_ts(dir.path(), "my-props", None).unwrap();
+        let pkg = fs::read_to_string(dir.path().join("package.json")).unwrap();
+        let test_ts = fs::read_to_string(dir.path().join("example.prop.test.ts")).unwrap();
+        assert!(pkg.contains(&npm_pin()), "{pkg}");
+        assert!(!pkg.contains("@tear/pbt"), "{pkg}");
+        assert!(test_ts.contains("from \"@anomaly/tear/pbt\""), "{test_ts}");
+        assert!(
+            test_ts.contains("from \"@anomaly/tear/pbt/bun\""),
+            "{test_ts}"
+        );
+    }
+
+    #[test]
+    fn scaffold_pbt_rust_without_checkout_pins_the_release_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_pbt_rust(dir.path(), "my-props", None).unwrap();
+        let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+        assert!(
+            manifest.contains(&format!(
+                "tear-pbt = {{ git = \"https://github.com/anomalyco/tear\", tag = \"v{RELEASE_VERSION}\" }}"
+            )),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("branch"), "{manifest}");
+    }
+
+    #[test]
+    fn scaffold_host_ts_without_checkout_uses_anomaly_tear() {
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_host_ts(dir.path(), "my-host", None).unwrap();
+        let pkg = fs::read_to_string(dir.path().join("package.json")).unwrap();
+        let host_ts = fs::read_to_string(dir.path().join("host.ts")).unwrap();
+        assert!(pkg.contains(&npm_pin()), "{pkg}");
+        assert!(!pkg.contains("@tear/host"), "{pkg}");
+        assert!(
+            host_ts.contains("import { assert, choice, host, test } from \"@anomaly/tear/mbt\";"),
+            "{host_ts}"
+        );
+        assert!(
+            host_ts.contains("import { serveTests } from \"@anomaly/tear/host\";"),
+            "{host_ts}"
+        );
+        assert!(
+            host_ts.contains("hosts: { counter: counterHost }"),
+            "{host_ts}"
+        );
+    }
+
+    #[test]
+    fn scaffold_pbt_swift_without_checkout_uses_the_release_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_pbt_swift(dir.path(), "MyProps", None).unwrap();
+        let manifest = fs::read_to_string(dir.path().join("Package.swift")).unwrap();
+        assert!(
+            manifest.contains(&format!(
+                ".package(url: \"https://github.com/anomalyco/tear\", from: \"{RELEASE_VERSION}\")"
+            )),
+            "{manifest}"
+        );
+        // SwiftPM's identity for a URL dependency is the repository name, lowercased.
+        assert!(
+            manifest.contains(".product(name: \"TearPBT\", package: \"tear\")"),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("branch:"), "{manifest}");
+    }
+
+    #[test]
+    fn scaffold_pbt_swift_with_checkout_uses_a_local_package() {
+        let checkout = tempfile::tempdir().unwrap();
+        fs::write(checkout.path().join("Package.swift"), "").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_pbt_swift(dir.path(), "MyProps", Some(checkout.path())).unwrap();
+        let manifest = fs::read_to_string(dir.path().join("Package.swift")).unwrap();
+        assert!(
+            manifest.contains(".package(name: \"tear\", path:"),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(".product(name: \"TearPBT\", package: \"tear\")"),
+            "{manifest}"
+        );
+        assert!(!manifest.contains(".package(url:"), "{manifest}");
+    }
+
+    // The guard property: whatever directory name `tear init` is given, every scaffold pins the
+    // version it is released as, and the Swift one names a version tag rather than a branch.
+    #[tear_pbt::test(failure_dir = "none")]
+    fn prop_scaffolds_pin_the_release_version_and_tag(name: String) {
+        let name = format!(
+            "p{}",
+            name.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(12)
+                .collect::<String>()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        for (sub, scaffold) in [
+            ("test", scaffold_test as Scaffold),
+            ("pbt", scaffold_pbt_ts),
+            ("host", scaffold_host_ts),
+        ] {
+            let dest = dir.path().join(sub);
+            fs::create_dir_all(&dest).unwrap();
+            scaffold(&dest, &name, None).unwrap();
+            let pkg = fs::read_to_string(dest.join("package.json")).unwrap();
+            assert!(pkg.contains(&npm_pin()), "{name}: {pkg}");
+        }
+        let dest = dir.path().join("pbt-rust");
+        fs::create_dir_all(&dest).unwrap();
+        scaffold_pbt_rust(&dest, &name, None).unwrap();
+        let manifest = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+        assert!(
+            manifest.contains(&format!("tag = \"v{RELEASE_VERSION}\"")),
+            "{name}: {manifest}"
+        );
+        assert!(!manifest.contains("branch"), "{name}: {manifest}");
+        let dest = dir.path().join("swift");
+        fs::create_dir_all(&dest).unwrap();
+        scaffold_pbt_swift(&dest, &name, None).unwrap();
+        let manifest = fs::read_to_string(dest.join("Package.swift")).unwrap();
+        assert!(
+            manifest.contains(&format!("from: \"{RELEASE_VERSION}\"")),
+            "{name}: {manifest}"
+        );
+        assert!(!manifest.contains("branch:"), "{name}: {manifest}");
+    }
+}

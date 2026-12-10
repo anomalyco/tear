@@ -1,0 +1,210 @@
+{
+  "name": "@anomaly/tear",
+  "version": "0.3.1",
+  "description": "Deterministic simulation testing, model-based testing, property-based testing, and CLI for TypeScript",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anomalyco/tear.git",
+    "directory": "npm/tear"
+  },
+  "homepage": "https://github.com/anomalyco/tear#readme",
+  "bugs": {
+    "url": "https://github.com/anomalyco/tear/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "tear": "bin/tear.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    },
+    "./pbt": {
+      "types": "./dist/pbt/index.d.ts",
+      "default": "./dist/pbt/index.js"
+    },
+    "./pbt/bun": {
+      "types": "./dist/pbt/adapters/bun/index.d.ts",
+      "default": "./dist/pbt/adapters/bun/index.js"
+    },
+    "./pbt/vitest": {
+      "types": "./dist/pbt/adapters/vitest/index.d.ts",
+      "default": "./dist/pbt/adapters/vitest/index.js"
+    },
+    "./pbt/jest": {
+      "types": "./dist/pbt/adapters/jest/index.d.ts",
+      "default": "./dist/pbt/adapters/jest/index.js"
+    },
+    "./pbt/node": {
+      "types": "./dist/pbt/adapters/node/index.d.ts",
+      "default": "./dist/pbt/adapters/node/index.js"
+    },
+    "./mbt": {
+      "types": "./dist/mbt/index.d.ts",
+      "default": "./dist/mbt/index.js"
+    },
+    "./mbt/cli": {
+      "types": "./dist/mbt/cli.d.ts",
+      "default": "./dist/mbt/cli.js"
+    },
+    "./host": {
+      "types": "./dist/host/index.d.ts",
+      "default": "./dist/host/index.js"
+    },
+    "./host/test": {
+      "types": "./dist/host/test.d.ts",
+      "default": "./dist/host/test.js"
+    },
+    "./host/gen": {
+      "types": "./dist/host/gen.d.ts",
+      "default": "./dist/host/gen.js"
+    },
+    "./host/schedule": {
+      "types": "./dist/host/schedule.d.ts",
+      "default": "./dist/host/schedule.js"
+    },
+    "./host/db": {
+      "types": "./dist/host/db/index.d.ts",
+      "default": "./dist/host/db/index.js"
+    },
+    "./host/effect": {
+      "types": "./dist/host/effect/index.d.ts",
+      "default": "./dist/host/effect/index.js"
+    },
+    "./host/system": {
+      "types": "./dist/host/system/index.d.ts",
+      "default": "./dist/host/system/index.js"
+    },
+    "./host/preload": {
+      "types": "./dist/host/system/preload.d.ts",
+      "default": "./dist/host/system/preload.js"
+    },
+    "./host/preload-builtins": {
+      "types": "./dist/host/system/preload-builtins.d.ts",
+      "default": "./dist/host/system/preload-builtins.js"
+    },
+    "./host/node-loader": "./dist/host/system/node-loader.mjs",
+    "./host/builtins": {
+      "types": "./dist/host/builtins/index.d.ts",
+      "default": "./dist/host/builtins/index.js"
+    },
+    "./host/js": {
+      "types": "./dist/host/js/index.d.ts",
+      "default": "./dist/host/js/index.js"
+    },
+    "./host/record": {
+      "types": "./dist/host/record/index.d.ts",
+      "default": "./dist/host/record/index.js"
+    },
+    "./dst": {
+      "types": "./dist/host/dst/index.d.ts",
+      "default": "./dist/host/dst/index.js"
+    },
+    "./dst/launcher": {
+      "types": "./dist/host/dst/launcher.d.ts",
+      "default": "./dist/host/dst/launcher.js"
+    },
+    "./bun": {
+      "types": "./dist/runners/bun/index.d.ts",
+      "default": "./dist/runners/bun/index.js"
+    },
+    "./bun/preload": {
+      "types": "./dist/runners/bun/preload.d.ts",
+      "default": "./dist/runners/bun/preload.js"
+    },
+    "./bun/worker-preload": {
+      "types": "./dist/runners/bun/worker-preload.d.ts",
+      "default": "./dist/runners/bun/worker-preload.js"
+    },
+    "./vitest": {
+      "types": "./dist/runners/vitest/index.d.ts",
+      "default": "./dist/runners/vitest/index.js"
+    },
+    "./vitest/pool": {
+      "types": "./dist/runners/vitest/pool.d.ts",
+      "default": "./dist/runners/vitest/pool.js"
+    },
+    "./vitest/preload": {
+      "types": "./dist/runners/vitest/preload.d.ts",
+      "default": "./dist/runners/vitest/preload.js"
+    },
+    "./vitest/setup": {
+      "types": "./dist/runners/vitest/setup.d.ts",
+      "default": "./dist/runners/vitest/setup.js"
+    },
+    "./jest": {
+      "types": "./dist/runners/jest/index.d.ts",
+      "default": "./dist/runners/jest/index.js"
+    },
+    "./jest/runner": {
+      "types": "./dist/runners/jest/runner.d.ts",
+      "default": "./dist/runners/jest/runner.js"
+    },
+    "./jest/environment": {
+      "types": "./dist/runners/jest/environment.d.ts",
+      "default": "./dist/runners/jest/environment.js"
+    },
+    "./jest/setup": {
+      "types": "./dist/runners/jest/setup.d.ts",
+      "default": "./dist/runners/jest/setup.js"
+    },
+    "./jest/ts-transform": "./dist/runners/jest/ts-transform.cjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "index.mjs",
+    "index.d.ts",
+    "dist",
+    "skills",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@anomaly/tear-cli-linux-x64": "0.3.1",
+    "@anomaly/tear-cli-linux-arm64": "0.3.1",
+    "@anomaly/tear-cli-darwin-arm64": "0.3.1",
+    "@anomaly/tear-cli-darwin-x64": "0.3.1",
+    "@anomaly/tear-cli-win32-x64": "0.3.1",
+    "@anomaly/tear-cli-win32-arm64": "0.3.1"
+  },
+  "peerDependencies": {
+    "@jest/globals": ">=29.0.0",
+    "effect": "^4.0.0",
+    "jest": ">=29.0.0",
+    "jest-environment-node": ">=29.0.0",
+    "jest-runner": ">=29.0.0",
+    "typescript": ">=5.0.0",
+    "vitest": ">=1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@jest/globals": {
+      "optional": true
+    },
+    "effect": {
+      "optional": true
+    },
+    "jest": {
+      "optional": true
+    },
+    "jest-environment-node": {
+      "optional": true
+    },
+    "jest-runner": {
+      "optional": true
+    },
+    "typescript": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    }
+  }
+}

@@ -1,0 +1,4 @@
+# A Worker that statically imports Node's built-in modules.
+name = "builtins"
+main = "worker.ts"
+compatibility_date = "2026-07-30"

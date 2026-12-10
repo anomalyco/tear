@@ -1,0 +1,2620 @@
+//! `*.system.ts` systems and `*.tear.tsx` components for `tear test`: one process per host
+//! plus one driver process for the test.
+//!
+//! `@tear/mbt/cli describe` reads a file's declaration: its test, hosts, nodes, links, services
+//! and clock. Each host then runs in a process of its own (`TEAR_ROLE=host`, `TEAR_HOST=<name>`,
+//! speaking the system protocol) and the test in a driver process (`describe`, `open`,
+//! `choices`, `act`, `reply`, `check`, `close`); the engine drives them all: explore, `--replay`,
+//! `--shrink`, each with `--twice` comparing every exchange of two runs. An exploring run with
+//! `--jobs N` runs its trials on up to N workers, each with its own driver and hosts, and takes
+//! them back in trial order (see [`Trials`]): the report is the one a single worker makes.
+//!
+//! With `--record <DIR>`, the trial a run ends on (the replayed one, the shrunk failure, or an
+//! exploring batch's last trial) is replayed once more with every host given `<DIR>/<host>` as
+//! its `recordDir`, and `<DIR>` gets the trial's `manifest.json` and a player (`tear view`).
+
+use super::component_build::{build_component, ComponentRef};
+use super::ts_worker::{bun, condition_args, describe_file, display_path, node};
+use crate::output::{badge, badge_with_masked, shell_word, CliError, CliResult, Outcome, Verdict};
+use crate::recording;
+use crate::time_budget::{self, Budget};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+use tear_mbt_core::guided::{ActionWeight, BatchProgress, Masks, ProgressCallback};
+use tear_mbt_core::schedule::ScheduleSpec;
+use tear_mbt_core::system::{
+    explore_system, explore_system_trial, finish_system_batch, replay_system, replay_system_traced,
+    shrink_system, BatchPoints, BatchTrial, Links, SystemBatch, SystemConfig, SystemFailure,
+    SystemReport, SystemRunConfig, SystemStep, SystemTrialReport,
+};
+use tear_mbt_core::test::TestInfo;
+use tear_pbt_core::shrink::ShrinkConfig;
+use tear_run::system::{drive, DriverProcess, SystemHostSpec, SystemHosts, Transcript};
+use tear_run::HostCommand;
+
+/// The JavaScript engine a host process runs on (`js({ engine })`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum HostEngine {
+    #[default]
+    Bun,
+    Node,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostRef {
+    name: String,
+    #[serde(default)]
+    engine: HostEngine,
+    /// `@tear/host/node-loader`, for a Node host: its first `--import`.
+    #[serde(default)]
+    node_loader: Option<PathBuf>,
+    nodes: Vec<String>,
+    #[serde(default)]
+    dynamic: Vec<String>,
+    #[serde(default)]
+    preload: Vec<PathBuf>,
+    /// Trials one process serves before a fresh one starts (a whole number >= 1).
+    #[serde(default)]
+    max_trials: Option<u64>,
+    /// Whether this host retains its module cache across trials (forbidden with `--jobs > 1`).
+    #[serde(default)]
+    keep_modules: bool,
+    /// Whether this host stays on Ring-2-only determinism even under `TEAR_DET=1`.
+    #[serde(default)]
+    ring2_only: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Declaration {
+    test: TestInfo,
+    hosts: Vec<HostRef>,
+    #[serde(default)]
+    services: Vec<String>,
+    #[serde(default)]
+    links: BTreeMap<String, Vec<String>>,
+    /// Single-file component test (`*.tear.tsx` / `*.tear.jsx`) build metadata.
+    #[serde(default)]
+    component: Option<ComponentRef>,
+    horizon_ms: u64,
+    epoch_ns: String,
+}
+
+/// Output of `tear export --prepare-component <FILE>`: canonical build cache location and
+/// metadata consumed by `@tear/host/dst` (`component-cache.ts`).
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedComponent {
+    pub out_dir: PathBuf,
+    pub host_entry: PathBuf,
+    pub hash: String,
+    pub node: String,
+    pub services: Vec<String>,
+    pub horizon_ms: u64,
+    pub epoch_ns: String,
+    pub cached: bool,
+}
+
+/// Parameters for `SystemFile::replay_for_export`.
+#[derive(Clone, Debug)]
+pub(crate) struct SystemExportReplayRequest<'a> {
+    pub token: &'a str,
+    pub plant_bug: bool,
+    pub bug_name: Option<&'a str>,
+    pub masks: Masks,
+    pub no_build: bool,
+}
+
+/// Full replay data captured by `SystemFile::replay_for_export` for static test codegen.
+#[derive(Clone, Debug)]
+pub(crate) struct SystemExportData {
+    pub resolved_bug: Option<String>,
+    pub report: SystemTrialReport,
+}
+
+/// A `*.system.ts` file or `*.tear.tsx` component, its declaration read.
+pub struct SystemFile {
+    file: PathBuf,
+    dir: PathBuf,
+    cli: PathBuf,
+    decl: Declaration,
+    /// Export conditions every Bun process gets (`--conditions`).
+    conditions: Vec<String>,
+}
+
+impl SystemFile {
+    /// Reads `file`'s declaration (`@tear/mbt/cli describe`), with Bun's export `conditions`.
+    pub fn load(file: &Path, conditions: &[String]) -> CliResult<Self> {
+        let file = std::fs::canonicalize(file)
+            .map(strip_verbatim)
+            .map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
+        let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let cli = super::ts_worker::mbt_cli(&dir, conditions)?;
+        let described = describe_file(&file, conditions)?;
+        let decl = decode_declaration(described).map_err(|e| {
+            CliError::new(format!(
+                "bad system declaration from {}: {e}",
+                file.display()
+            ))
+        })?;
+        if decl.hosts.is_empty() {
+            return Err(CliError::new(format!("{}: no hosts", file.display())));
+        }
+        if decl.hosts.iter().any(|h| h.engine == HostEngine::Node) {
+            check_node().map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
+        }
+        Ok(Self {
+            file,
+            dir,
+            cli,
+            decl,
+            conditions: conditions.to_vec(),
+        })
+    }
+
+    /// The test's metadata.
+    pub fn test_info(&self) -> &TestInfo {
+        &self.decl.test
+    }
+
+    /// The test's id.
+    pub fn id(&self) -> &str {
+        &self.decl.test.id
+    }
+
+    /// Processes it runs: one per host, and the driver's.
+    pub fn processes(&self) -> usize {
+        self.decl.hosts.len() + 1
+    }
+
+    pub fn describe(&self) -> String {
+        let fname = self
+            .file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("?");
+        if self.decl.component.is_some() {
+            let nodes: Vec<&str> = self
+                .decl
+                .hosts
+                .iter()
+                .flat_map(|h| h.nodes.iter().map(String::as_str))
+                .collect();
+            return format!("component {fname} (node {})", nodes.join(", "));
+        }
+        let hosts: Vec<&str> = self.decl.hosts.iter().map(|h| h.name.as_str()).collect();
+        format!("system {fname} (hosts {})", hosts.join(", "))
+    }
+
+    pub(crate) fn file(&self) -> &Path {
+        &self.file
+    }
+
+    pub(crate) fn is_component(&self) -> bool {
+        self.decl.component.is_some()
+    }
+
+    pub(crate) fn component_node(&self) -> Option<&str> {
+        self.decl.component.as_ref()?;
+        self.decl
+            .hosts
+            .first()
+            .and_then(|h| h.nodes.first())
+            .map(String::as_str)
+    }
+
+    /// Builds (or resolves from cache) a single-file component test and returns its canonical
+    /// build directory, `host-entry.ts` path, cache hash, and system metadata.
+    pub(crate) fn prepare_component(&self, no_build: bool) -> CliResult<PreparedComponent> {
+        let comp = self.decl.component.as_ref().ok_or_else(|| {
+            CliError::new(format!(
+                "{}: --prepare-component requires a *.tear.tsx / *.tear.jsx component file",
+                self.file.display()
+            ))
+        })?;
+        let built = build_component(&self.file, comp, no_build)?;
+        let hash = built
+            .out_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_owned();
+        let node = self.component_node().unwrap_or("ui").to_owned();
+        let host_entry = if !comp.host_entry.as_os_str().is_empty() {
+            comp.host_entry.clone()
+        } else {
+            comp.mount_entry
+                .parent()
+                .map(|p| p.join("host-entry.ts"))
+                .unwrap_or_default()
+        };
+        Ok(PreparedComponent {
+            out_dir: built.out_dir,
+            host_entry,
+            hash,
+            node,
+            services: self.decl.services.clone(),
+            horizon_ms: self.decl.horizon_ms,
+            epoch_ns: self.decl.epoch_ns.clone(),
+            cached: built.cached,
+        })
+    }
+
+    /// Replays a `tpbt1_` token against this system or component, capturing full
+    /// `SystemExportStep` metadata for `tear export`.
+    pub(crate) fn replay_for_export(
+        &self,
+        req: &SystemExportReplayRequest<'_>,
+    ) -> CliResult<SystemExportData> {
+        let component_out = match &self.decl.component {
+            Some(c) => Some(build_component(&self.file, c, req.no_build)?.out_dir),
+            None => None,
+        };
+        let sys = self.config()?;
+        let info = self.test_info();
+        let resolved_bug = if let Some(b) = req.bug_name {
+            Some(b.to_owned())
+        } else if req.plant_bug {
+            Some(info.bug.clone().unwrap_or_else(|| "planted".to_owned()))
+        } else {
+            None
+        };
+        let rc = SystemRunConfig {
+            runs: 1,
+            seed: 0,
+            max_steps: info.max_steps.map_or(12, |n| n as usize),
+            schedule: ScheduleSpec::default(),
+            shrink: ShrinkConfig::default(),
+            bug: resolved_bug.clone(),
+            action_weights: &[],
+            masks: req.masks,
+            keep_going: false,
+            allow_pending: info.allow_pending.unwrap_or(false),
+            test_id: self.id().to_owned(),
+            should_stop: None,
+            progress: None,
+        };
+        let data = data_dir().map_err(|e| CliError::new(format!("a data directory: {e}")))?;
+        let names = self.names(&sys);
+        let mut hosts = self.hosts_without_record(&names, data.path(), component_out.as_deref());
+        let run = replay_system(&sys, &rc, req.token).map_err(|e| CliError::new(e.to_string()))?;
+        let report = drive(run, &mut hosts).map_err(|d| CliError::new(d.describe()))?;
+        Ok(SystemExportData {
+            resolved_bug,
+            report,
+        })
+    }
+
+    /// Deterministic environment/engine fingerprint recorded in report metadata.
+    fn runtime_fingerprint(&self) -> Value {
+        let mut engines = serde_json::Map::new();
+        engines.insert(
+            "bun".to_owned(),
+            json!(cached_engine_version(HostEngine::Bun)),
+        );
+        if self.decl.hosts.iter().any(|h| h.engine == HostEngine::Node) {
+            engines.insert(
+                "node".to_owned(),
+                json!(cached_engine_version(HostEngine::Node)),
+            );
+        }
+        json!({
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "engines": engines,
+        })
+    }
+
+    pub(crate) fn host_names(&self) -> Vec<String> {
+        self.decl.hosts.iter().map(|h| h.name.clone()).collect()
+    }
+
+    pub(crate) fn build_component_out(&self) -> CliResult<Option<PathBuf>> {
+        match &self.decl.component {
+            Some(c) => Ok(Some(build_component(&self.file, c, false)?.out_dir)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn config(&self) -> CliResult<SystemConfig> {
+        let mut sys = SystemConfig::new(
+            self.decl
+                .hosts
+                .iter()
+                .map(|h| (h.name.clone(), h.nodes.clone())),
+            self.decl.services.iter().cloned(),
+        )
+        .links(Links(
+            self.decl
+                .links
+                .iter()
+                .map(|(f, t)| (f.clone(), t.clone()))
+                .collect(),
+        ))
+        .horizon_ms(self.decl.horizon_ms);
+        sys.epoch_ns = self.decl.epoch_ns.parse().map_err(|_| {
+            CliError::new(format!("{}: epochNs must be a u64", self.file.display()))
+        })?;
+        for h in &self.decl.hosts {
+            for p in &h.dynamic {
+                sys = sys.dynamic(h.name.clone(), p.clone());
+            }
+        }
+        sys.validate()
+            .map_err(|e| CliError::new(format!("{}: {e}", self.file.display())))?;
+        Ok(sys)
+    }
+
+    /// The node and service names the switch knows.
+    fn names(&self, sys: &SystemConfig) -> Vec<String> {
+        sys.static_nodes()
+            .map(str::to_owned)
+            .chain(sys.services.iter().cloned())
+            .collect()
+    }
+
+    pub(crate) fn host_specs(&self, component_out: Option<&Path>) -> Vec<SystemHostSpec> {
+        self.decl
+            .hosts
+            .iter()
+            .map(|h| {
+                let mut cmd = match h.engine {
+                    HostEngine::Bun => {
+                        let mut cmd = HostCommand::new(bun());
+                        for c in condition_args(&self.conditions) {
+                            cmd = cmd.arg(c);
+                        }
+                        for p in &h.preload {
+                            cmd = cmd.arg("--preload").arg(p.to_string_lossy());
+                        }
+                        cmd
+                    }
+                    HostEngine::Node => node_host_command(h, &self.conditions),
+                };
+                if h.ring2_only {
+                    cmd = cmd.ring2_only();
+                }
+                if let Some(out) = component_out {
+                    cmd = cmd.env("TEAR_COMPONENT_OUT", out.to_string_lossy());
+                }
+                SystemHostSpec {
+                    name: h.name.clone(),
+                    nodes: h.nodes.clone(),
+                    command: cmd
+                        .arg(self.cli.to_string_lossy())
+                        .arg("system-host")
+                        .arg(self.file.to_string_lossy())
+                        .arg(&h.name)
+                        .cwd(&self.dir),
+                    max_trials: h
+                        .max_trials
+                        .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                }
+            })
+            .collect()
+    }
+
+    /// The driver process serving this system's test.
+    pub(crate) fn driver_command(&self) -> HostCommand {
+        let mut cmd = HostCommand::new(bun());
+        for c in condition_args(&self.conditions) {
+            cmd = cmd.arg(c);
+        }
+        cmd.arg(self.cli.to_string_lossy())
+            .arg("driver")
+            .arg(self.file.to_string_lossy())
+            .cwd(&self.dir)
+    }
+
+    /// The system's hosts and driver, keeping their data under `data_root`.
+    fn hosts(
+        &self,
+        opts: &SystemOpts,
+        names: &[String],
+        data_root: &Path,
+        record_root: Option<&Path>,
+        component_out: Option<&Path>,
+    ) -> SystemHosts {
+        let mut hosts = SystemHosts::new(
+            self.host_specs(component_out),
+            names.iter().map(String::as_str),
+            data_root,
+        )
+        .with_driver(DriverProcess::new(self.driver_command()))
+        .with_host_stderr(opts.host_stderr);
+        if let Some(root) = record_root {
+            hosts = hosts.with_record_dir(root);
+        }
+        hosts
+    }
+
+    fn hosts_without_record(
+        &self,
+        names: &[String],
+        data_root: &Path,
+        component_out: Option<&Path>,
+    ) -> SystemHosts {
+        SystemHosts::new(
+            self.host_specs(component_out),
+            names.iter().map(String::as_str),
+            data_root,
+        )
+        .with_driver(DriverProcess::new(self.driver_command()))
+    }
+
+    /// Runs `opts` on this system.
+    pub fn run(&self, opts: &SystemOpts) -> Outcome {
+        let started = Instant::now();
+        let result = panic::catch_unwind(AssertUnwindSafe(|| self.try_run(opts)))
+            .unwrap_or_else(|p| Err(CliError::new(panic_message(&*p))));
+        match result {
+            Ok((verdict, mut report)) => {
+                report["elapsedMs"] = json!(started.elapsed().as_millis());
+                let human = human(self, opts, &report, verdict);
+                Outcome::Result {
+                    verdict,
+                    human,
+                    json: report,
+                }
+            }
+            Err(e) => Outcome::Result {
+                verdict: Verdict::Error,
+                human: format!(
+                    "{} test {}: {}",
+                    badge(Verdict::Error),
+                    self.id(),
+                    e.message
+                ),
+                json: json!({
+                    "testId": self.id(),
+                    "target": self.file,
+                    "status": "error",
+                    "error": e.message,
+                }),
+            },
+        }
+    }
+
+    fn try_run(&self, opts: &SystemOpts) -> CliResult<(Verdict, Value)> {
+        if opts.trial_workers() > 1 {
+            if let Some(h) = self.decl.hosts.iter().find(|h| h.keep_modules) {
+                return Err(CliError::new(format!(
+                    "host {:?} sets keepModules: true, which is forbidden with --jobs > 1 (use --jobs 1 or disable keepModules for deterministic parallel trials)",
+                    h.name
+                )));
+            }
+        }
+        let component_out = match &self.decl.component {
+            Some(c) => Some(build_component(&self.file, c, opts.no_build)?.out_dir),
+            None => None,
+        };
+        let sys = self.config()?;
+        let info = self.test_info();
+        let bug = opts.bug.resolve(info);
+        let max_steps = opts
+            .max_steps
+            .unwrap_or(info.max_steps.map_or(12, |n| n as usize));
+        let rc = opts.run_config(self, bug.clone(), max_steps);
+        let data = data_dir().map_err(|e| CliError::new(format!("a data directory: {e}")))?;
+        let names = self.names(&sys);
+        let host_names = self.host_names();
+        let record_dir = opts
+            .record
+            .as_deref()
+            .map(|d| recording::prepare_dir(d, &host_names))
+            .transpose()
+            .map_err(CliError::new)?;
+        let reported_seed = match &opts.mode {
+            SystemMode::Replay(token) | SystemMode::Shrink(token) => {
+                tear_mbt_core::tape::decode_token(token)
+                    .map(|t| t.seed)
+                    .unwrap_or(opts.seed)
+            }
+            SystemMode::Explore => opts.seed,
+        };
+        let base = json!({
+            "testId": self.id(),
+            "target": self.file,
+            "hosts": host_names,
+            "schedule": opts.schedule_text,
+            "bug": bug,
+            "seed": reported_seed,
+            "fingerprint": self.runtime_fingerprint(),
+        });
+        let workers = opts.trial_workers();
+        let (mut report, twice) = match &opts.mode {
+            SystemMode::Explore if opts.seeds.is_some() => {
+                if opts.twice {
+                    return Err(CliError::new(
+                        "--twice takes one trial: use --seed with --twice, not --seeds",
+                    ));
+                }
+                let (first, last) = opts.seeds.expect("checked");
+                let total = usize::try_from(last.saturating_sub(first).saturating_add(1))
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(rc.runs.max(1));
+                let mut hosts =
+                    self.hosts(opts, &names, data.path(), None, component_out.as_deref());
+                let mut seeds = Vec::new();
+                let mut failure: Option<Value> = None;
+                let mut budget_reached = false;
+                let (mut runs_so_far, mut failures_so_far) = (0usize, 0usize);
+                for seed in first..=last {
+                    if rc.should_stop.as_ref().is_some_and(|stop| stop.reached()) {
+                        budget_reached = true;
+                        break;
+                    }
+                    let progress = rc.progress.clone().map(|progress| {
+                        ProgressCallback::new(move |p| {
+                            progress.report(BatchProgress {
+                                runs: runs_so_far + p.runs,
+                                total,
+                                failures: failures_so_far + p.failures,
+                            });
+                        })
+                    });
+                    let one = SystemRunConfig {
+                        runs: rc.runs.max(1),
+                        seed,
+                        max_steps: rc.max_steps,
+                        schedule: rc.schedule.clone(),
+                        shrink: rc.shrink,
+                        bug: rc.bug.clone(),
+                        action_weights: rc.action_weights,
+                        masks: rc.masks,
+                        keep_going: rc.keep_going,
+                        allow_pending: rc.allow_pending,
+                        test_id: rc.test_id.clone(),
+                        should_stop: rc.should_stop.clone(),
+                        progress,
+                    };
+                    let rep = drive(explore_system(&sys, &one), &mut hosts)
+                        .map_err(|d| CliError::new(d.describe()))?;
+                    runs_so_far += rep.runs_executed;
+                    failures_so_far += rep.failed_runs;
+                    let mut seed_json = explore_json(&rep, opts.keep_going);
+                    seed_json["seed"] = json!(seed);
+                    if failure.is_none() && !seed_json["failure"].is_null() {
+                        failure = Some(seed_json["failure"].clone());
+                    }
+                    budget_reached |= rep.stopped_early;
+                    seeds.push(seed_json);
+                    if rep.stopped_early {
+                        break;
+                    }
+                }
+                let masked_bugs = merged_masked(&seeds);
+                let masked_issues = merged_issues(&seeds);
+                let mut out = json!({
+                    "operation": "test",
+                    "runs": seeds.iter().filter_map(|s| s["runs"].as_u64()).sum::<u64>(),
+                    "totalSteps": seeds.iter().filter_map(|s| s["totalSteps"].as_u64()).sum::<u64>(),
+                    "masked": masked_bugs.as_object().is_some_and(|m| !m.is_empty()),
+                    "maskedBugs": masked_bugs,
+                    "maskedIssues": masked_issues,
+                    "failure": failure,
+                    "timeBudgetReached": budget_reached,
+                    "seeds": seeds,
+                });
+                out["jobs"] = json!(1);
+                (out, None)
+            }
+            SystemMode::Explore if workers > 1 => {
+                let trials = Trials {
+                    file: self,
+                    opts,
+                    sys: &sys,
+                    rc: &rc,
+                    names: &names,
+                    component_out: component_out.as_deref(),
+                };
+                let (batch, trials_twice) = trials.run(workers, SystemBatch::new(&rc))?;
+                let (mut report, finish_twice) = self.twice_run(
+                    opts,
+                    &sys,
+                    &rc,
+                    &names,
+                    data.path(),
+                    component_out.as_deref(),
+                    &|h| {
+                        h.set_next_trial(batch.taken() + 1);
+                        let rep = drive(finish_system_batch(&sys, &rc, &batch), h)
+                            .map_err(|d| CliError::new(d.describe()))?;
+                        Ok(explore_json(&rep, opts.keep_going))
+                    },
+                )?;
+                report["jobs"] = json!(workers);
+                (report, both_twice(trials_twice, finish_twice))
+            }
+            SystemMode::Explore => {
+                let (mut report, twice) = self.twice_run(
+                    opts,
+                    &sys,
+                    &rc,
+                    &names,
+                    data.path(),
+                    component_out.as_deref(),
+                    &|h| {
+                        let rep = drive(explore_system(&sys, &rc), h)
+                            .map_err(|d| CliError::new(d.describe()))?;
+                        Ok(explore_json(&rep, opts.keep_going))
+                    },
+                )?;
+                report["jobs"] = json!(1);
+                (report, twice)
+            }
+            SystemMode::Replay(token) => {
+                replay_system(&sys, &rc, token).map_err(|e| CliError::new(e.to_string()))?;
+                self.twice_run(
+                    opts,
+                    &sys,
+                    &rc,
+                    &names,
+                    data.path(),
+                    component_out.as_deref(),
+                    &|h| {
+                        let run = replay_system(&sys, &rc, token).expect("decoded above");
+                        let rep = drive(run, h).map_err(|d| CliError::new(d.describe()))?;
+                        Ok(replay_json(&rep))
+                    },
+                )?
+            }
+            SystemMode::Shrink(token) => {
+                shrink_system(&sys, &rc, token).map_err(|e| CliError::new(e.to_string()))?;
+                self.twice_run(
+                    opts,
+                    &sys,
+                    &rc,
+                    &names,
+                    data.path(),
+                    component_out.as_deref(),
+                    &|h| {
+                        let run = shrink_system(&sys, &rc, token).expect("decoded above");
+                        let f = drive(run, h).map_err(|d| CliError::new(d.describe()))?;
+                        Ok(json!({
+                            "operation": "shrink",
+                            "failure": f.as_ref().map(failure_json),
+                        }))
+                    },
+                )?
+            }
+        };
+        let failed = !report["failure"].is_null();
+        let same = twice.as_ref().is_none_or(|t| t["same"] == json!(true));
+        if let Some(t) = twice {
+            report["twice"] = t;
+        }
+        if let (Value::Object(r), Value::Object(b)) = (&mut report, base) {
+            for (k, v) in b {
+                r.entry(k).or_insert(v);
+            }
+        }
+        let mut verdict = if !same || failed {
+            Verdict::Fail
+        } else {
+            Verdict::Pass
+        };
+        if let Some(dir) = &record_dir {
+            let rec = self.record(
+                dir,
+                opts,
+                &sys,
+                &rc,
+                &report,
+                verdict,
+                reported_seed,
+                data.path(),
+                &names,
+                component_out.as_deref(),
+            )?;
+            if rec["twice"]["same"] == json!(false) {
+                verdict = Verdict::Fail;
+            }
+            report["recording"] = rec;
+        }
+        let tear_root = tear_install_root(&self.cli);
+        normalize_report(&mut report, data.path(), &self.dir, tear_root.as_deref());
+        report["status"] = json!(verdict.as_str());
+        Ok((verdict, report))
+    }
+
+    /// Runs `go` once, or with `--twice` twice on fresh hosts, comparing every exchange.
+    #[allow(clippy::too_many_arguments)]
+    fn twice_run(
+        &self,
+        opts: &SystemOpts,
+        _sys: &SystemConfig,
+        _rc: &SystemRunConfig<'_>,
+        names: &[String],
+        data_root: &Path,
+        component_out: Option<&Path>,
+        go: &dyn Fn(&mut SystemHosts) -> CliResult<Value>,
+    ) -> CliResult<(Value, Option<Value>)> {
+        let mut first = self.hosts(opts, names, data_root, None, component_out);
+        if opts.twice {
+            first = first.with_transcript(Transcript::Record(Vec::new()));
+        }
+        let out = go(&mut first)?;
+        if !opts.twice {
+            return Ok((out, None));
+        }
+        let exchanges = first.take_transcript().into_exchanges();
+        let n = exchanges.len();
+        drop(first);
+        let mut second = self
+            .hosts(opts, names, data_root, None, component_out)
+            .with_transcript(Transcript::compare(exchanges));
+        let twice = match go(&mut second) {
+            Ok(again) if again == out => json!({ "same": true, "exchanges": n }),
+            Ok(_) => json!({
+                "same": false,
+                "reason": "the two runs reported differently",
+            }),
+            Err(d) => json!({
+                "same": false,
+                "reason": "the two runs diverged",
+                "divergence": d.message,
+            }),
+        };
+        Ok((out, Some(twice)))
+    }
+
+    /// Records the trial `report` ends on into `dir`: replays it with every host recording
+    /// (twice, compared exchange by exchange, with `--twice`), then writes `manifest.json` and
+    /// the player.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn record(
+        &self,
+        dir: &Path,
+        opts: &SystemOpts,
+        sys: &SystemConfig,
+        rc: &SystemRunConfig<'_>,
+        report: &Value,
+        verdict: Verdict,
+        reported_seed: u64,
+        data_root: &Path,
+        names: &[String],
+        component_out: Option<&Path>,
+    ) -> CliResult<Value> {
+        let token = kept_token(&opts.mode, report).ok_or_else(|| {
+            CliError::new("--record: the run has no trial to record (it ran none)")
+        })?;
+        let replay = |token: &str, h: &mut SystemHosts| {
+            let run =
+                replay_system_traced(sys, rc, token).map_err(|e| CliError::new(e.to_string()))?;
+            drive(run, h).map_err(|d| CliError::new(d.describe()))
+        };
+        let mut first = self.hosts(opts, names, data_root, Some(dir), component_out);
+        if opts.twice {
+            first = first.with_transcript(Transcript::Record(Vec::new()));
+        }
+        let trial = replay(&token, &mut first)?;
+        let mut twice = Value::Null;
+        if opts.twice {
+            let exchanges = first.take_transcript().into_exchanges();
+            let n = exchanges.len();
+            drop(first);
+            let mut second = self
+                .hosts(opts, names, data_root, Some(dir), component_out)
+                .with_transcript(Transcript::compare(exchanges));
+            twice = match replay(&token, &mut second) {
+                Ok(again) if again.token == trial.token => json!({ "same": true, "exchanges": n }),
+                Ok(_) => json!({
+                    "same": false,
+                    "reason": "the recorded trial ran differently the second time",
+                }),
+                Err(d) => json!({
+                    "same": false,
+                    "reason": "the second run diverged",
+                    "divergence": d.message,
+                }),
+            };
+            drop(second);
+        } else {
+            drop(first);
+        }
+        let verdict = if twice["same"] == json!(false) {
+            Verdict::Fail
+        } else {
+            verdict
+        };
+        let hosts: Vec<String> = self.host_names();
+        let artifacts = recording::collect_artifacts(dir, &hosts);
+        let mut steps: Vec<Value> = trial.steps.iter().map(recording::manifest_step).collect();
+        let mut boot = recording::add_backend(&mut steps, &trial.trace);
+        if let Some(state) = &trial.boot_state {
+            if let Value::Object(b) = &mut boot {
+                b.insert("state".to_owned(), state.clone());
+            }
+        }
+        let services = sys.services.clone();
+        let mut manifest = json!({
+            "version": recording::MANIFEST_VERSION,
+            "system": display_path(&self.file),
+            "testId": self.id(),
+            "operation": report["operation"],
+            "status": verdict.as_str(),
+            "verdict": if trial.failure.is_some() { "fail" } else { "pass" },
+            "seed": reported_seed,
+            "schedule": opts.schedule_text,
+            "bug": report["bug"],
+            "replayToken": token,
+            "epochNs": self.decl.epoch_ns,
+            "hosts": hosts,
+            "failure": manifest_failure(&trial, report, verdict, &twice),
+            "steps": steps,
+            "artifacts": artifacts,
+            "pacing": recording::pacing(),
+        });
+        if !services.is_empty() {
+            manifest["services"] = json!(services);
+        }
+        if boot.as_object().is_some_and(|b| !b.is_empty()) {
+            manifest["boot"] = boot;
+        }
+        if opts.masks != Masks::Skip {
+            manifest["masks"] = json!(opts.masks.as_str());
+        }
+        if !self.conditions.is_empty() {
+            manifest["conditions"] = json!(self.conditions);
+        }
+        let tear_root = tear_install_root(&self.cli);
+        normalize_report(&mut manifest, data_root, &self.dir, tear_root.as_deref());
+        recording::write_manifest(dir, &manifest).map_err(CliError::new)?;
+        let frames: u64 = artifacts
+            .iter()
+            .filter_map(|a| a["meta"]["frames"].as_u64())
+            .sum();
+        let mut out = json!({
+            "dir": dir,
+            "manifest": dir.join("manifest.json"),
+            "index": dir.join("index.html"),
+            "replayToken": token,
+            "steps": trial.steps.len(),
+            "frames": frames,
+            "artifacts": artifacts,
+        });
+        if !twice.is_null() {
+            out["twice"] = twice;
+        }
+        Ok(out)
+    }
+}
+
+/// A declaration as `@tear/mbt/cli describe` wrote it, its hosts' names checked.
+fn decode_declaration(v: Value) -> Result<Declaration, String> {
+    let decl: Declaration = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    if let Some(h) = decl
+        .hosts
+        .iter()
+        .find(|h| h.name == tear_run::system::SHARED_DIR)
+    {
+        return Err(format!(
+            "host {:?}: the name is taken: every host's sharedDir is <trial>/{}",
+            h.name,
+            tear_run::system::SHARED_DIR
+        ));
+    }
+    if let Some(h) = decl.hosts.iter().find(|h| h.max_trials == Some(0)) {
+        return Err(format!(
+            "host {:?}: maxTrials must be a whole number >= 1, got 0",
+            h.name
+        ));
+    }
+    if let Some(h) = decl
+        .hosts
+        .iter()
+        .find(|h| h.engine == HostEngine::Node && h.node_loader.is_none())
+    {
+        return Err(format!(
+            "host {:?}: engine \"node\" needs @tear/host/node-loader, and it doesn't resolve",
+            h.name
+        ));
+    }
+    Ok(decl)
+}
+
+/// A Node host's command, before `@tear/mbt/cli system-host`: the node loader first, then the
+/// export conditions and the host's preloads, in order (Node's `--import` for Bun's `--preload`).
+fn node_host_command(h: &HostRef, conditions: &[String]) -> HostCommand {
+    let mut cmd = HostCommand::new(node()).arg("--no-warnings=ExperimentalWarning");
+    if let Some(loader) = &h.node_loader {
+        cmd = cmd.arg("--import").arg(file_url(loader));
+    }
+    for c in condition_args(conditions) {
+        cmd = cmd.arg(c);
+    }
+    for p in &h.preload {
+        cmd = cmd.arg("--import").arg(file_url(p));
+    }
+    cmd
+}
+
+/// `path` as a `file:` URL: Node reads an `--import` as a URL, where `#`, `%` and `?` mean
+/// something.
+fn file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = if cfg!(windows) {
+        let s = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
+        if s.starts_with('/') {
+            s
+        } else {
+            format!("/{s}")
+        }
+    } else {
+        raw.into_owned()
+    };
+    let mut url = String::from("file://");
+    let bytes = normalized.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_drive_colon = cfg!(windows)
+            && i == 2
+            && b == b':'
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic();
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) || is_drive_colon {
+            url.push(char::from(b));
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+/// That `node` runs, for a system with a Node host: a missing one says how to point tear at one.
+fn check_node() -> Result<(), String> {
+    let program = node();
+    match Command::new(&program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("a js({{ engine: \"node\" }}) host needs node, and `{program} --version` failed ({s}); install Node.js or set TEAR_NODE")),
+        Err(e) => Err(format!("a js({{ engine: \"node\" }}) host needs node, and {program:?} can't run ({e}); install Node.js or set TEAR_NODE to its path")),
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if !rest.starts_with("UNC\\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+#[cfg(not(windows))]
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    p
+}
+
+/// An exploring run's report; with `--keep-going`, every distinct failure (`failure` is the
+/// first), the failing trials counted and each listed.
+fn explore_json(rep: &SystemReport, keep_going: bool) -> Value {
+    let mut out = json!({
+        "operation": "test",
+        "runs": rep.runs_executed,
+        "totalSteps": rep.total_steps,
+        "totalTurns": rep.total_turns,
+        "masked": !rep.masked.is_empty(),
+        "maskedBugs": rep.masked,
+        "maskedIssues": rep.masked_issues,
+        "failure": rep.failure.as_ref().map(failure_json),
+        "lastToken": (!rep.last_token.is_empty()).then_some(&rep.last_token),
+        "timeBudgetReached": rep.stopped_early,
+    });
+    if keep_going {
+        out["keepGoing"] = json!(true);
+        out["failures"] = rep
+            .failures
+            .iter()
+            .map(failure_json)
+            .collect::<Vec<_>>()
+            .into();
+        out["failedRuns"] = json!(rep.failed_runs);
+        out["occurrences"] = rep
+            .occurrences
+            .iter()
+            .map(|o| {
+                json!({
+                    "origin": origin_json(&o.origin),
+                    "runIndex": o.run_index,
+                    "seed": o.seed,
+                    "step": o.step,
+                    "replayToken": o.replay_token,
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+    }
+    out
+}
+
+fn replay_json(rep: &SystemTrialReport) -> Value {
+    // A token the test's choices no longer fit stops the replay without reproducing anything.
+    let stale = matches!(
+        &rep.failure,
+        Some((_, tear_mbt_core::system::SystemFailureKind::Error { phase, message, .. })) if tear_mbt_core::is_stale_token(phase, message)
+    );
+    json!({
+        "operation": "replay",
+        "token": rep.token,
+        "reproducedFailure": rep.failure.is_some() && !stale,
+        "staleToken": stale,
+        "totalTurns": rep.turns,
+        "masked": !rep.masked.is_empty(),
+        "maskedBugs": rep.masked,
+        "maskedIssues": rep.masked_issues,
+        "failure": rep.failure.as_ref().map(|(o, k)| json!({
+            "origin": origin_json(o), "kind": k, "replayToken": rep.token,
+        })),
+        "steps": rep.steps.iter().map(step_json).collect::<Vec<_>>(),
+    })
+}
+
+fn merged_masked(seeds: &[Value]) -> Value {
+    let mut out = serde_json::Map::new();
+    for s in seeds {
+        if let Some(map) = s["maskedBugs"].as_object() {
+            for (k, v) in map {
+                let entry = out.entry(k.clone()).or_insert_with(|| json!(0));
+                let n = entry.as_u64().unwrap_or(0) + v.as_u64().unwrap_or(0);
+                *entry = json!(n);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// The issues the seeds' masked bugs carry, by name.
+fn merged_issues(seeds: &[Value]) -> Value {
+    let mut out = serde_json::Map::new();
+    for s in seeds {
+        if let Some(map) = s["maskedIssues"].as_object() {
+            for (k, v) in map {
+                out.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// `--twice` over the trials, each run twice by its worker, and over the batch's end (its
+/// shrinking): the same only if both are.
+fn both_twice(trials: Option<Value>, finish: Option<Value>) -> Option<Value> {
+    let (trials, finish) = (trials?, finish?);
+    for t in [&trials, &finish] {
+        if t["same"] != json!(true) {
+            return Some(t.clone());
+        }
+    }
+    let n = trials["exchanges"].as_u64().unwrap_or(0) + finish["exchanges"].as_u64().unwrap_or(0);
+    Some(json!({ "same": true, "exchanges": n }))
+}
+
+/// An exploring batch's trials on several workers.
+struct Trials<'a> {
+    file: &'a SystemFile,
+    opts: &'a SystemOpts,
+    sys: &'a SystemConfig,
+    rc: &'a SystemRunConfig<'a>,
+    names: &'a [String],
+    component_out: Option<&'a Path>,
+}
+
+/// One run of trial `run` on a worker, from `carried`: the trial, or what broke its hosts;
+/// with `--twice`, the exchanges its second run compared equal, or how it differed.
+struct Attempt {
+    run: usize,
+    carried: BatchPoints,
+    trial: Ran,
+    twice: Twice,
+}
+
+type Ran = Result<BatchTrial, CliError>;
+
+type Twice = Option<Result<usize, Value>>;
+
+/// What the workers share: the batch, the attempts run but not yet taken, and the trials to run
+/// again (run ahead from points the batch didn't end up with). An attempt counts (its trial, its
+/// `--twice` exchanges, its error) only when the batch takes it, in trial order.
+struct Pool {
+    batch: SystemBatch,
+    done: BTreeMap<usize, Attempt>,
+    again: VecDeque<usize>,
+    next_for_worker: Vec<usize>,
+    total_workers: usize,
+    error: Option<CliError>,
+    exchanges: usize,
+    diverged: Option<Value>,
+    workers: usize,
+}
+
+impl Pool {
+    fn new(batch: SystemBatch, workers: usize) -> Self {
+        let total_workers = workers.max(1);
+        Self {
+            batch,
+            done: BTreeMap::new(),
+            again: VecDeque::new(),
+            next_for_worker: (0..total_workers).collect(),
+            total_workers,
+            error: None,
+            exchanges: 0,
+            diverged: None,
+            workers: total_workers,
+        }
+    }
+
+    /// The next trial assigned to `worker_id` and the points it starts from. `Err` to wait;
+    /// `Ok(None)` when the batch needs no more.
+    fn pick(&mut self, worker_id: usize) -> Result<Option<(usize, BatchPoints)>, ()> {
+        if self.error.is_some() || self.batch.next_run().is_none() || self.batch.should_stop() {
+            return Ok(None);
+        }
+        if let Some(pos) = self
+            .again
+            .iter()
+            .position(|&r| r % self.total_workers == worker_id)
+        {
+            let run = self.again.remove(pos).expect("positioned");
+            return Ok(Some((run, self.batch.points())));
+        }
+        let keep_going = self.batch.keeps_going();
+        let stop = self
+            .done
+            .values()
+            .find(|a| a.trial.as_ref().map_or(true, |t| !keep_going && t.failed()))
+            .map(|a| a.run);
+        let next = self.next_for_worker[worker_id];
+        if next < self.batch.runs() && stop.is_none_or(|s| next < s) {
+            self.next_for_worker[worker_id] = next + self.total_workers;
+            return Ok(Some((next, self.batch.points())));
+        }
+        Err(())
+    }
+
+    fn put(&mut self, attempt: Attempt) {
+        self.done.insert(attempt.run, attempt);
+        while let Some(next) = self.batch.next_run() {
+            let Some(a) = self.done.remove(&next) else {
+                break;
+            };
+            if !self.batch.takes_run(a.run, &a.carried) {
+                self.again.push_back(next);
+                break;
+            }
+            match a.trial {
+                Err(e) => {
+                    self.error = Some(e);
+                    break;
+                }
+                Ok(t) => {
+                    match a.twice {
+                        Some(Ok(n)) => self.exchanges += n,
+                        Some(Err(d)) => {
+                            self.diverged.get_or_insert(d);
+                        }
+                        None => {}
+                    }
+                    self.batch.commit(t);
+                }
+            }
+        }
+        if self.error.is_some() || self.batch.next_run().is_none() {
+            self.done.clear();
+        }
+    }
+
+    fn leave(&mut self, why: CliError) {
+        self.workers = self.workers.saturating_sub(1);
+        if self.batch.next_run().is_some() {
+            self.error.get_or_insert(why);
+        }
+    }
+}
+
+/// Why a worker's hosts stopped serving trials.
+enum Served {
+    Done,
+    Broke,
+}
+
+impl Trials<'_> {
+    /// Runs `batch`'s trials on `workers` workers until it needs no more. With `--twice`, each
+    /// worker runs every trial twice, on two sets of hosts, comparing every exchange.
+    fn run(&self, workers: usize, batch: SystemBatch) -> CliResult<(SystemBatch, Option<Value>)> {
+        let pool = Mutex::new(Pool::new(batch, workers));
+        let wake = Condvar::new();
+        let (pool_ref, wake_ref) = (&pool, &wake);
+        std::thread::scope(|scope| {
+            for worker_id in 0..workers {
+                scope.spawn(move || self.work(worker_id, pool_ref, wake_ref));
+            }
+        });
+        let pool = pool.into_inner().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = pool.error {
+            return Err(e);
+        }
+        let twice = self.opts.twice.then(|| {
+            pool.diverged
+                .unwrap_or_else(|| json!({ "same": true, "exchanges": pool.exchanges }))
+        });
+        Ok((pool.batch, twice))
+    }
+
+    fn work(&self, worker_id: usize, pool: &Mutex<Pool>, wake: &Condvar) {
+        let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let served =
+                panic::catch_unwind(AssertUnwindSafe(|| self.serve(worker_id, pool, wake)))
+                    .unwrap_or_else(|p| Err(CliError::new(panic_message(&*p))));
+            match served {
+                Ok(Served::Done) => break,
+                Ok(Served::Broke) => {}
+                Err(e) => {
+                    lock().leave(e);
+                    break;
+                }
+            }
+        }
+        wake.notify_all();
+    }
+
+    fn serve(&self, worker_id: usize, pool: &Mutex<Pool>, wake: &Condvar) -> CliResult<Served> {
+        let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
+        let data = data_dir().map_err(|e| CliError::new(format!("a data directory: {e}")))?;
+        let mut twin = if self.opts.twice {
+            Some(Twin::new(data.path())?)
+        } else {
+            None
+        };
+        let mut first =
+            self.file
+                .hosts(self.opts, self.names, data.path(), None, self.component_out);
+        let mut second = twin.as_ref().map(|_| {
+            self.file
+                .hosts(self.opts, self.names, data.path(), None, self.component_out)
+        });
+        loop {
+            let job = {
+                let mut p = lock();
+                loop {
+                    match p.pick(worker_id) {
+                        Ok(job) => break job,
+                        Err(()) => p = wake.wait(p).unwrap_or_else(|e| e.into_inner()),
+                    }
+                }
+            };
+            let Some((run, carried)) = job else {
+                return Ok(Served::Done);
+            };
+            let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+                let second = second.as_mut().zip(twin.as_mut());
+                self.attempt(&mut first, second, run, &carried)
+            }));
+            let (trial, twice, broke) = match ran {
+                Ok((trial, twice)) => {
+                    if matches!(&twice, Some(Err(d)) if !d["divergence"].is_null()) {
+                        if let Some(s) = second.as_mut() {
+                            *s = self.file.hosts(
+                                self.opts,
+                                self.names,
+                                data.path(),
+                                None,
+                                self.component_out,
+                            );
+                        }
+                    }
+                    let broke = trial.is_err();
+                    (trial, twice, broke)
+                }
+                Err(p) => (Err(CliError::new(panic_message(&*p))), None, true),
+            };
+            lock().put(Attempt {
+                run,
+                carried,
+                trial,
+                twice,
+            });
+            wake.notify_all();
+            if broke {
+                return Ok(Served::Broke);
+            }
+        }
+    }
+
+    fn attempt(
+        &self,
+        first: &mut SystemHosts,
+        second: Option<(&mut SystemHosts, &mut Twin)>,
+        run: usize,
+        carried: &BatchPoints,
+    ) -> (Ran, Twice) {
+        let trial = |hosts: &mut SystemHosts| {
+            hosts.set_next_trial(run + 1);
+            drive(
+                explore_system_trial(self.sys, self.rc, run, carried.clone()),
+                hosts,
+            )
+        };
+        let Some((second, twin)) = second else {
+            return (trial(first).map_err(|d| CliError::new(d.describe())), None);
+        };
+        if let Err(e) = twin.hold(false) {
+            return (Err(e), None);
+        }
+        first.set_transcript(Transcript::Record(Vec::new()));
+        let t = match trial(first) {
+            Ok(t) => t,
+            Err(d) => return (Err(CliError::new(d.describe())), None),
+        };
+        let exchanges = first.take_transcript().into_exchanges();
+        let n = exchanges.len();
+        if let Err(e) = twin.hold(true) {
+            return (Err(e), None);
+        }
+        second.set_transcript(Transcript::compare(exchanges));
+        let twice = match trial(second) {
+            Ok(b) if b.token() == t.token() && b.failed() == t.failed() => Ok(n),
+            Ok(_) => Err(json!({
+                "same": false,
+                "reason": format!("trial {} ran differently the second time", run + 1),
+            })),
+            Err(d) => Err(json!({ "same": false, "divergence": d, "reason": d.describe() })),
+        };
+        second.set_transcript(Transcript::Off);
+        (Ok(t), Some(twice))
+    }
+}
+
+/// With `--twice` on a worker, the second hosts' data directory: kept aside while the first hosts
+/// run, and swapped in at the first hosts' path for the second's.
+struct Twin {
+    at: PathBuf,
+    aside: tempfile::TempDir,
+    second_in: bool,
+}
+
+impl Twin {
+    fn new(at: &Path) -> CliResult<Self> {
+        Ok(Self {
+            at: at.to_owned(),
+            aside: data_dir().map_err(|e| CliError::new(format!("a data directory: {e}")))?,
+            second_in: false,
+        })
+    }
+
+    fn hold(&mut self, second: bool) -> CliResult<()> {
+        if self.second_in == second {
+            return Ok(());
+        }
+        let mut swap = self.at.clone().into_os_string();
+        swap.push(".swap");
+        let swap = PathBuf::from(swap);
+        let aside = self.aside.path();
+        rename_with_retry(&self.at, &swap)
+            .and_then(|()| rename_with_retry(aside, &self.at))
+            .and_then(|()| rename_with_retry(&swap, aside))
+            .map_err(|e| {
+                CliError::new(format!(
+                    "--twice: swapping data directories at {}: {e}",
+                    self.at.display()
+                ))
+            })?;
+        self.second_in = second;
+        Ok(())
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..20 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < 19 =>
+            {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+/// Cached engine version string (plus ICU version when available) for report fingerprints.
+fn cached_engine_version(engine: HostEngine) -> Value {
+    use std::sync::OnceLock;
+    static BUN_FP: OnceLock<Value> = OnceLock::new();
+    static NODE_FP: OnceLock<Value> = OnceLock::new();
+    match engine {
+        HostEngine::Bun => BUN_FP
+            .get_or_init(|| probe_engine_fingerprint(&bun(), false))
+            .clone(),
+        HostEngine::Node => NODE_FP
+            .get_or_init(|| probe_engine_fingerprint(&node(), true))
+            .clone(),
+    }
+}
+
+fn probe_engine_fingerprint(bin: &str, is_node: bool) -> Value {
+    let script = if is_node {
+        "console.log(JSON.stringify({version:process.version,icu:process.versions.icu||null}))"
+    } else {
+        "console.log(JSON.stringify({version:Bun.version,icu:process.versions?.icu||null}))"
+    };
+    let out = Command::new(bin)
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            if let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) {
+                return v;
+            }
+        }
+    }
+    json!({ "version": "unknown", "icu": Value::Null })
+}
+
+/// Derives the root covering both `@tear/mbt` and `@tear/host` from the CLI path.
+fn tear_install_root(cli: &Path) -> Option<PathBuf> {
+    let mut cur = cli.parent();
+    while let Some(p) = cur {
+        if matches!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("@tear" | "@anomaly")
+        ) {
+            return Some(p.to_path_buf());
+        }
+        if p.join("hosts/typescript").is_dir() && p.join("mbt/typescript").is_dir() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    cli.parent().and_then(Path::parent).map(Path::to_path_buf)
+}
+
+fn normalize_report(
+    report: &mut Value,
+    data_root: &Path,
+    project_root: &Path,
+    tear_root: Option<&Path>,
+) {
+    let mut replacements: Vec<(String, &'static str)> = Vec::new();
+    let mut add = |key: String, placeholder: &'static str| {
+        if !key.is_empty() && !replacements.iter().any(|(k, _)| k == &key) {
+            replacements.push((key, placeholder));
+        }
+    };
+    let mut push_path = |p: &Path, placeholder: &'static str| {
+        let raw = p.to_string_lossy().into_owned();
+        if !raw.is_empty() {
+            add(file_url(p), placeholder);
+            add(format!("file://{raw}"), placeholder);
+            add(raw.replace('\\', "/"), placeholder);
+            add(raw, placeholder);
+        }
+        if let Ok(canon) = std::fs::canonicalize(p).map(strip_verbatim) {
+            let cs = canon.to_string_lossy().into_owned();
+            if !cs.is_empty() {
+                add(file_url(&canon), placeholder);
+                add(format!("file://{cs}"), placeholder);
+                add(cs.replace('\\', "/"), placeholder);
+                add(cs, placeholder);
+            }
+        }
+    };
+    push_path(data_root, "<dataRoot>");
+    push_path(project_root, "<projectRoot>");
+    if let Some(tr) = tear_root {
+        push_path(tr, "<tearRoot>");
+    }
+    replacements.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    let Some(obj) = report.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "steps",
+        "failure",
+        "failures",
+        "occurrences",
+        "twice",
+        "error",
+    ] {
+        if let Some(v) = obj.get_mut(key) {
+            normalize_value(v, &replacements);
+        }
+    }
+    if let Some(rec_twice) = obj
+        .get_mut("recording")
+        .and_then(Value::as_object_mut)
+        .and_then(|rec| rec.get_mut("twice"))
+    {
+        normalize_value(rec_twice, &replacements);
+    }
+}
+
+fn normalize_value(v: &mut Value, replacements: &[(String, &str)]) {
+    match v {
+        Value::String(s) => {
+            for (from, to) in replacements {
+                if s.contains(from.as_str()) {
+                    *s = s.replace(from.as_str(), to);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_value(item, replacements);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                normalize_value(val, replacements);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Why the recording failed, for its player: the recorded trial's failure, else (it passed) what
+/// failed the run: `--twice` finding two runs, or two recordings, different.
+fn manifest_failure(
+    trial: &SystemTrialReport,
+    report: &Value,
+    verdict: Verdict,
+    recorded_twice: &Value,
+) -> Value {
+    if let Some((o, k)) = &trial.failure {
+        return json!({ "origin": origin_json(o), "kind": k });
+    }
+    if verdict != Verdict::Fail {
+        return Value::Null;
+    }
+    let f = &report["failure"];
+    if !f.is_null() {
+        return json!({
+            "origin": f["origin"],
+            "kind": f["kind"],
+            "scope": "batch",
+            "note": "the run failed as a batch; the recorded trial (its last) passed",
+        });
+    }
+    for t in [&report["twice"], recorded_twice] {
+        if t["same"] == json!(false) {
+            return json!({
+                "kind": { "kind": "notDeterministic" },
+                "reason": t["reason"],
+                "divergence": t["divergence"],
+                "scope": "twice",
+            });
+        }
+    }
+    json!({ "kind": { "kind": "failed" }, "reason": "the run failed" })
+}
+
+/// The token of the trial a run ends on: the one replayed, the shrunk failure, or an exploring
+/// batch's last trial.
+fn kept_token(mode: &SystemMode, report: &Value) -> Option<String> {
+    let s = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    match mode {
+        SystemMode::Replay(t) => s(&report["token"]).or_else(|| Some(t.clone())),
+        SystemMode::Shrink(t) => s(&report["failure"]["replayToken"]).or_else(|| Some(t.clone())),
+        SystemMode::Explore => {
+            s(&report["failure"]["replayToken"]).or_else(|| s(&report["lastToken"]))
+        }
+    }
+}
+
+fn origin_json(o: &tear_pbt_core::FailureOrigin) -> Value {
+    json!({ "property": o.property, "operator": o.operator, "verdict": o.verdict })
+}
+
+fn step_json(s: &SystemStep) -> Value {
+    serde_json::to_value(s).unwrap_or(Value::Null)
+}
+
+fn failure_json(f: &SystemFailure) -> Value {
+    json!({
+        "origin": origin_json(&f.origin),
+        "kind": f.kind,
+        "runIndex": f.run_index,
+        "seed": f.seed,
+        "replayToken": (!f.replay_token.is_empty()).then_some(&f.replay_token),
+        "unshrunkToken": (!f.unshrunk_token.is_empty()).then_some(&f.unshrunk_token),
+        "unshrunkSteps": f.unshrunk_steps,
+        "shrinkTrials": f.shrink_trials,
+        "deviations": f.deviations(),
+        "steps": f.steps.iter().map(step_json).collect::<Vec<_>>(),
+    })
+}
+
+fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> String {
+    let mut lines = Vec::new();
+    let what = match r["operation"].as_str() {
+        Some("replay") => "replay",
+        Some("shrink") => "shrink",
+        _ => "test",
+    };
+    let masked = r["maskedBugs"].as_object().is_some_and(|m| !m.is_empty());
+    let mut head = format!(
+        "{} {what} {} ({})",
+        badge_with_masked(verdict, masked),
+        sys.id(),
+        sys.describe()
+    );
+    if let Some(n) = r["runs"].as_u64() {
+        head.push_str(&format!(": {n} runs, {} steps", r["totalSteps"]));
+    }
+    if r["timeBudgetReached"] == json!(true) {
+        head.push_str(" (time budget reached)");
+    }
+    if r["staleToken"] == json!(true) {
+        head.push_str(
+            " — stale token: the test's choices changed, so it can't replay; run tear test for a new one",
+        );
+    }
+    lines.push(head);
+    let f = &r["failure"];
+    let failures = r["failures"].as_array().map_or(&[][..], Vec::as_slice);
+    if r["keepGoing"] == json!(true) && !failures.is_empty() {
+        let failed = r["failedRuns"].as_u64().unwrap_or(0);
+        let distinct = format!(
+            "{} distinct {}",
+            failures.len(),
+            if failures.len() == 1 {
+                "failure"
+            } else {
+                "failures"
+            }
+        );
+        lines.push(format!(
+            "  {distinct} in {failed} failing trials (--keep-going):"
+        ));
+        let occurrences = r["occurrences"].as_array().map_or(&[][..], Vec::as_slice);
+        for (i, f) in failures.iter().enumerate() {
+            let n = occurrences
+                .iter()
+                .filter(|o| o["origin"] == f["origin"])
+                .count();
+            lines.push(format!("  [{}/{}] in {n} trials:", i + 1, failures.len()));
+            lines.extend(failure_lines(sys, opts, f, None));
+        }
+    } else if !f.is_null() {
+        lines.extend(failure_lines(sys, opts, f, r["steps"].as_array()));
+    } else if let Some(steps) = r["steps"].as_array() {
+        lines.push(format!("  replayed {} steps; no failure", steps.len()));
+    }
+    if let Some(seeds) = r["seeds"].as_array() {
+        for seed in seeds {
+            lines.push(format!(
+                "  seed {}: {} ({} runs, {} steps)",
+                seed["seed"],
+                if seed["failure"].is_null() {
+                    "pass"
+                } else {
+                    "FAIL"
+                },
+                seed["runs"],
+                seed["totalSteps"]
+            ));
+        }
+    }
+    if let Some(masked) = r["maskedBugs"].as_object().filter(|m| !m.is_empty()) {
+        let issues = r["maskedIssues"].as_object();
+        let parts: Vec<String> = masked
+            .iter()
+            .map(
+                |(bug, n)| match issues.and_then(|i| i.get(bug)).and_then(Value::as_str) {
+                    Some(issue) => format!("{bug} x{n} ({issue})"),
+                    None => format!("{bug} x{n}"),
+                },
+            )
+            .collect();
+        let what = if opts.masks == Masks::Stop {
+            "known bugs hit and skipped, and the batch stopped there; --masks run fails on them"
+        } else {
+            "known bugs hit and skipped; --masks run fails on them"
+        };
+        lines.push(format!("  masked: {} ({what})", parts.join(", ")));
+    }
+    if let Some(dir) = r["recording"]["dir"].as_str() {
+        let dir = shell_word(dir);
+        lines.push(format!(
+            "  recording: {dir}  (view: tear view {dir}  |  video: tear view {dir} --video out.mp4)"
+        ));
+        if r["recording"]["frames"] == json!(0) {
+            lines.push(
+                "    no frames: no host recorded any (see @anomaly/tear/host/record's recorders)"
+                    .to_owned(),
+            );
+        }
+        if r["recording"]["twice"]["same"] == json!(false) {
+            lines.push(format!(
+                "    --twice: recording the trial again ran differently: {}",
+                r["recording"]["twice"]["reason"]
+                    .as_str()
+                    .unwrap_or("the runs differ")
+            ));
+        }
+    }
+    match &r["twice"] {
+        Value::Null => {}
+        t if t["same"] == json!(true) => lines.push(format!(
+            "  --twice: both runs made the same {} exchanges",
+            t["exchanges"]
+        )),
+        t => lines.push(format!(
+            "  --twice: not deterministic: {}",
+            t["reason"].as_str().unwrap_or("the runs differ")
+        )),
+    }
+    lines.join("\n")
+}
+
+/// One failure: its head, its steps (`steps` when it has none of its own: a replay's) and the
+/// command that replays it.
+fn failure_lines(
+    sys: &SystemFile,
+    opts: &SystemOpts,
+    f: &Value,
+    steps: Option<&Vec<Value>>,
+) -> Vec<String> {
+    let mut lines = failure_head(f);
+    let steps = f["steps"].as_array().or(steps);
+    for s in steps.into_iter().flatten() {
+        let devs: Vec<String> = s["streams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|st| {
+                format!(
+                    "{} {}",
+                    st["stream"].as_str().unwrap_or("?"),
+                    st["decisions"].as_array().map_or(0, Vec::len)
+                )
+            })
+            .collect();
+        let devs = if devs.is_empty() {
+            String::new()
+        } else {
+            format!("   [{}]", devs.join(", "))
+        };
+        lines.push(format!(
+            "    {} {}{devs}",
+            s["tag"].as_str().unwrap_or("?"),
+            s["action"]
+        ));
+        if let Some(reply) = s.get("reply").filter(|r| !r.is_null()) {
+            lines.push(format!("       reply: {reply}"));
+        }
+        if let Some(state) = s.get("state").filter(|r| !r.is_null()) {
+            lines.push(format!("       state: {state}"));
+        }
+    }
+    if let Some(t) = f["replayToken"].as_str() {
+        lines.push(format!(
+            "  replay: {}",
+            replay_command(&display_path(&sys.file), sys.id(), &sys.conditions, opts, t)
+        ));
+    }
+    lines
+}
+
+/// The failure's identity and kind, then what the kind says about it.
+fn failure_head(f: &Value) -> Vec<String> {
+    let k = &f["kind"];
+    let kind = k["kind"].as_str().unwrap_or("?");
+    let verdict = f["origin"]["verdict"].as_str().unwrap_or("");
+    let kind = if verdict.is_empty() || verdict == kind {
+        kind.to_owned()
+    } else {
+        format!("{kind}: {verdict}")
+    };
+    let mut lines = vec![format!(
+        "  failed: {} ({kind})",
+        f["origin"]["operator"].as_str().unwrap_or("?")
+    )];
+    match k["kind"].as_str() {
+        Some("assert") => {
+            if let Some(message) = k["message"].as_str().filter(|m| !m.is_empty()) {
+                lines.push(format!(
+                    "    {}: {message}",
+                    k["phase"].as_str().unwrap_or("assertion")
+                ));
+            }
+            for key in ["expected", "observed", "pattern"] {
+                if let Some(v) = k.get(key).filter(|v| !v.is_null()) {
+                    lines.push(format!("    {key}: {v}"));
+                }
+            }
+            for d in k["diffs"].as_array().into_iter().flatten() {
+                let path = d["path"].as_str().unwrap_or("");
+                let path = if path.is_empty() { "value" } else { path };
+                let variant = d["variant"]
+                    .as_array()
+                    .filter(|v| v.len() == 2)
+                    .map(|v| format!(" (variant {} -> {})", v[0], v[1]))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "    at {path}: expected {}, observed {}{variant}",
+                    d["expected"], d["observed"]
+                ));
+            }
+        }
+        Some("knownBug") => {
+            if let Some(name) = k["name"].as_str() {
+                match k["issue"].as_str() {
+                    Some(issue) => lines.push(format!("    known bug {name} ({issue})")),
+                    None => lines.push(format!("    known bug {name}")),
+                }
+            }
+        }
+        Some("error") => {
+            if let Some(message) = k["message"].as_str().filter(|m| !m.is_empty()) {
+                lines.push(format!("    {message}"));
+            }
+        }
+        Some("unhookedTraffic") => {
+            lines.push(format!(
+                "    {} -> {}: {}",
+                k["from"].as_str().unwrap_or("?"),
+                k["to"].as_str().unwrap_or("?"),
+                k["reason"].as_str().unwrap_or("")
+            ));
+        }
+        Some("noQuiet") => {
+            for l in k["last"].as_array().into_iter().flatten() {
+                lines.push(format!("    {}", l.as_str().unwrap_or("?")));
+            }
+        }
+        Some("timerStorm") => {
+            lines.push(format!(
+                "    timer storm: fired {} timers (limit {}) advancing to {}ns",
+                k["firings"].as_u64().unwrap_or(0),
+                k["limit"].as_u64().unwrap_or(0),
+                k["target_ns"].as_u64().unwrap_or(0)
+            ));
+        }
+        Some("nodeFailed") => {
+            let node = k["node"].as_str().unwrap_or("?");
+            let error = k["error"].as_str().unwrap_or("");
+            let mut said = error.lines();
+            lines.push(format!("    {node}: {}", said.next().unwrap_or("")));
+            lines.extend(said.map(|l| format!("      {l}")));
+            if let Some(stack) = k["stack"].as_str() {
+                lines.extend(stack.lines().map(|l| format!("      {}", l.trim())));
+            }
+        }
+        Some("pendingAct") => {
+            lines.push(format!(
+                "    {} on {} at step {}",
+                k["action"].as_str().unwrap_or("?"),
+                k["node"].as_str().unwrap_or("?"),
+                k["step"].as_u64().unwrap_or(0) + 1
+            ));
+        }
+        Some("unhookedTime" | "settleDidWork") => {
+            if let Some(node) = k["node"].as_str() {
+                lines.push(format!("    {node}"));
+            }
+            if let Some(reason) = k["reason"].as_str().filter(|r| !r.is_empty()) {
+                lines.push(format!("    {reason}"));
+            }
+        }
+        Some("unknownRoute") => {
+            if let Some(action) = k["action"].as_str() {
+                lines.push(format!("    {action}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
+/// The command that replays `token` as it was found: the same export conditions, planted bug and
+/// masks.
+fn replay_command(
+    file: &str,
+    test: &str,
+    conditions: &[String],
+    opts: &SystemOpts,
+    token: &str,
+) -> String {
+    let masks = if opts.masks == Masks::Skip {
+        String::new()
+    } else {
+        format!(" --masks {}", opts.masks.as_str())
+    };
+    let conditions = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" --conditions {}", shell_word(&conditions.join(",")))
+    };
+    format!(
+        "tear test {} --test {}{conditions}{}{masks} --replay {token}",
+        shell_word(file),
+        shell_word(test),
+        opts.bug.flag()
+    )
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "the engine panicked".to_owned())
+}
+
+/// What a system run does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemMode {
+    Explore,
+    Replay(String),
+    Shrink(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BugChoice {
+    None,
+    /// The test's declared bug.
+    Declared,
+    Named(String),
+}
+
+impl BugChoice {
+    fn resolve(&self, info: &TestInfo) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Declared => Some(info.bug.clone().unwrap_or_else(|| "planted".to_owned())),
+            Self::Named(name) => Some(name.clone()),
+        }
+    }
+
+    /// The flag that plants the same bug again (for the printed replay command).
+    fn flag(&self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Declared => " --plant-bug".to_owned(),
+            Self::Named(name) => format!(" --bug-name {}", shell_word(name)),
+        }
+    }
+}
+
+/// `tear test`'s flags for systems.
+#[derive(Clone, Debug)]
+pub struct SystemOpts {
+    pub mode: SystemMode,
+    runs: usize,
+    seed: u64,
+    seeds: Option<(u64, u64)>,
+    max_steps: Option<usize>,
+    schedule: ScheduleSpec,
+    schedule_text: Option<String>,
+    bug: BugChoice,
+    twice: bool,
+    host_stderr: bool,
+    shrink: ShrinkConfig,
+    weights: Vec<ActionWeight>,
+    masks: Masks,
+    /// `--record <DIR>`: where the trial the run ends on is recorded.
+    record: Option<PathBuf>,
+    /// `--jobs`, when given for this one system: its trial workers.
+    jobs: Option<usize>,
+    /// `--keep-going`: an exploring run runs every trial and reports each distinct failure.
+    keep_going: bool,
+    /// `--no-build`: reuse the cached component build instead of rebuilding.
+    no_build: bool,
+    /// `--time`: stop starting new trials once this much time has passed.
+    time: Option<Duration>,
+    /// `--progress`: print progress lines to stderr.
+    progress: bool,
+    /// The dispatcher's one budget for the whole `tear test` command, when it has one.
+    budget: Option<Budget>,
+}
+
+impl SystemOpts {
+    /// Runs an exploring batch's trials on up to `jobs` workers (`--jobs` given for one system).
+    #[must_use]
+    pub const fn with_jobs(mut self, jobs: Option<usize>) -> Self {
+        self.jobs = jobs;
+        self
+    }
+
+    /// Whether progress prints (the dispatcher knows the --json and terminal rules).
+    #[must_use]
+    pub const fn with_progress(mut self, progress: bool) -> Self {
+        self.progress = progress;
+        self
+    }
+
+    /// Uses the dispatcher's budget, shared with the other tests of the same command.
+    #[must_use]
+    pub fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// The workers an exploring run's trials take: `--jobs`, at most one per trial, and one
+    /// without `--jobs` (a host may be heavy: a browser) or when replaying or shrinking.
+    fn trial_workers(&self) -> usize {
+        match (&self.mode, self.jobs) {
+            (SystemMode::Explore, Some(n)) => n.clamp(1, self.runs.max(1)),
+            _ => 1,
+        }
+    }
+
+    fn run_config<'a>(
+        &'a self,
+        file: &'a SystemFile,
+        bug: Option<String>,
+        max_steps: usize,
+    ) -> SystemRunConfig<'a> {
+        let budget = self
+            .budget
+            .clone()
+            .unwrap_or_else(|| Budget::new(self.time, self.progress));
+        SystemRunConfig {
+            runs: self.runs,
+            seed: self.seed,
+            max_steps,
+            schedule: self.schedule.clone(),
+            shrink: self.shrink,
+            bug,
+            action_weights: &self.weights,
+            masks: self.masks,
+            keep_going: self.keep_going,
+            allow_pending: file.test_info().allow_pending.unwrap_or(false),
+            test_id: file.id().to_owned(),
+            should_stop: budget.should_stop(),
+            progress: budget.progress(),
+        }
+    }
+
+    /// Parses the flags `tear test <file.system.ts>` takes.
+    pub fn parse(mode: SystemMode, flags: &[String]) -> CliResult<Self> {
+        let mut o = Self {
+            mode,
+            runs: 50,
+            seed: 0,
+            seeds: None,
+            max_steps: None,
+            schedule: ScheduleSpec::default(),
+            schedule_text: None,
+            bug: BugChoice::None,
+            twice: false,
+            host_stderr: false,
+            shrink: ShrinkConfig::default(),
+            weights: Vec::new(),
+            masks: Masks::Skip,
+            record: None,
+            jobs: None,
+            keep_going: false,
+            no_build: false,
+            time: None,
+            progress: false,
+            budget: None,
+        };
+        let mut i = 0;
+        while i < flags.len() {
+            let flag = flags[i].as_str();
+            let value = || {
+                flags
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .ok_or_else(|| CliError::new(format!("missing value after {flag}")))
+            };
+            let number = |what: &str| -> CliResult<u64> {
+                value()?
+                    .parse()
+                    .map_err(|_| CliError::new(format!("{flag} takes {what}")))
+            };
+            let explore_only = |flag: &str| -> CliResult<()> {
+                if o.mode != SystemMode::Explore {
+                    return Err(CliError::new(format!(
+                        "{flag} is for exploring runs: a --replay or --shrink token already holds its seed, steps and schedule"
+                    )));
+                }
+                Ok(())
+            };
+            match flag {
+                "--runs" => {
+                    explore_only(flag)?;
+                    o.runs = number("a number of runs")?.max(1) as usize;
+                }
+                "--seed" => {
+                    explore_only(flag)?;
+                    o.seed = number("a u64 seed")?;
+                }
+                "--seeds" => {
+                    explore_only(flag)?;
+                    let raw = value()?;
+                    let (a, b) = raw.split_once("..").ok_or_else(|| {
+                        CliError::new("--seeds expects an inclusive range A..B (e.g. 1..5)")
+                    })?;
+                    let first: u64 = a.parse().map_err(|_| {
+                        CliError::new(format!("--seeds {raw:?}: A must be a whole number"))
+                    })?;
+                    let last: u64 = b.parse().map_err(|_| {
+                        CliError::new(format!("--seeds {raw:?}: B must be a whole number"))
+                    })?;
+                    if first > last {
+                        return Err(CliError::new("--seeds requires first <= last"));
+                    }
+                    o.seeds = Some((first, last));
+                }
+                "--max-steps" => {
+                    explore_only(flag)?;
+                    o.max_steps = Some(number("a number of steps")? as usize);
+                }
+                "--max-trials" => {
+                    o.shrink.max_trials = number("a number of shrink trials")? as usize;
+                }
+                "--max-stalls" => {
+                    o.shrink.max_stalls = number("a number of shrink trials")? as usize;
+                }
+                "--time" => {
+                    if matches!(o.mode, SystemMode::Replay(_) | SystemMode::Shrink(_)) {
+                        return Err(CliError::new(
+                            "--time is for exploring runs: a --replay or --shrink token already holds its seed and steps",
+                        ));
+                    }
+                    o.time = Some(time_budget::parse_duration(value()?)?);
+                }
+                "--progress" => {
+                    o.progress = true;
+                    i += 1;
+                    continue;
+                }
+                "--weight" => {
+                    explore_only(flag)?;
+                    let raw = value()?;
+                    let (key, n) = raw
+                        .rsplit_once('=')
+                        .filter(|(k, _)| !k.is_empty())
+                        .ok_or_else(|| {
+                            CliError::new(format!(
+                                "--weight expects TAG=N (e.g. tui/esc=0), got {raw:?}"
+                            ))
+                        })?;
+                    let n: u32 = n.parse().map_err(|_| {
+                        CliError::new(format!("--weight {raw:?}: N must be a whole number"))
+                    })?;
+                    o.weights.retain(|w| w.key != key);
+                    o.weights.push(ActionWeight::new(key, n));
+                }
+                "--schedule" => {
+                    explore_only(flag)?;
+                    let text = value()?;
+                    o.schedule = ScheduleSpec::parse(text).map_err(|e| {
+                        CliError::new(format!(
+                            "--schedule {text:?}: {e} (a strategy for every stream, or stream=strategy pairs: --schedule switch=pct,runtime=default,platform=none)"
+                        ))
+                    })?;
+                    o.schedule_text = Some(text.to_owned());
+                }
+                "--masks" => {
+                    o.masks = Masks::parse(value()?)
+                        .ok_or_else(|| CliError::new("--masks takes skip, stop or run"))?;
+                }
+                "--bug-name" => o.bug = BugChoice::Named(value()?.to_owned()),
+                "--record" => {
+                    let dir = PathBuf::from(value()?);
+                    if dir.is_file() {
+                        return Err(CliError::new(format!(
+                            "--record {}: that's a file; a system's recording is a directory (created if it's missing)",
+                            dir.display()
+                        )));
+                    }
+                    o.record = Some(dir);
+                }
+                "--plant-bug" => {
+                    if o.bug == BugChoice::None {
+                        o.bug = BugChoice::Declared;
+                    }
+                    i += 1;
+                    continue;
+                }
+                "--fixed" => {
+                    o.bug = BugChoice::None;
+                    i += 1;
+                    continue;
+                }
+                "--twice" => {
+                    o.twice = true;
+                    i += 1;
+                    continue;
+                }
+                "--keep-going" => {
+                    if o.mode != SystemMode::Explore {
+                        return Err(CliError::new(
+                            "--keep-going is for exploring runs: a --replay or --shrink token is one trial",
+                        ));
+                    }
+                    o.keep_going = true;
+                    i += 1;
+                    continue;
+                }
+                "--host-stderr" => {
+                    o.host_stderr = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-build" => {
+                    o.no_build = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-shrink" => {
+                    o.shrink = ShrinkConfig {
+                        max_trials: 0,
+                        max_stalls: 0,
+                    };
+                    i += 1;
+                    continue;
+                }
+                other => {
+                    return Err(CliError::new(format!(
+                        "'tear test' doesn't take {other} for a system; it takes --runs, --time, --progress, --seed, --seeds, --max-steps, --schedule, --weight, --masks, --plant-bug, --bug-name, --fixed, --twice, --keep-going, --host-stderr, --record, --no-build, --no-shrink, --max-trials, --max-stalls, --replay and --shrink"
+                    )))
+                }
+            }
+            i += 2;
+        }
+        if o.seeds.is_some() && flags.iter().any(|f| f == "--seed") {
+            return Err(CliError::new("choose either --seed N or --seeds A..B"));
+        }
+        if o.time.is_some() && o.twice {
+            return Err(CliError::new(
+                "--time cannot be combined with --twice, which runs twice and compares",
+            ));
+        }
+        if o.record.is_some() && matches!(o.mode, SystemMode::Shrink(_)) {
+            return Err(CliError::new(
+                "--record records an exploring or replayed trial, not a --shrink",
+            ));
+        }
+        if o.record.is_some() && o.seeds.is_some() {
+            return Err(CliError::new(
+                "--record records one trial: use --seed N, not --seeds",
+            ));
+        }
+        Ok(o)
+    }
+}
+
+pub(crate) fn data_dir() -> std::io::Result<tempfile::TempDir> {
+    remove_stale_data_dirs(&std::env::temp_dir());
+    tempfile::Builder::new()
+        .prefix(&format!("{DATA_PREFIX}{}-", std::process::id()))
+        .tempdir()
+}
+
+const DATA_PREFIX: &str = "tear-test-";
+
+#[cfg(unix)]
+fn remove_stale_data_dirs(tmp: &Path) {
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return;
+    };
+    // SAFETY: geteuid can't fail.
+    let me = unsafe { libc::geteuid() };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(DATA_PREFIX))
+            .and_then(|rest| rest.split_once('-'))
+            .map(|(pid, _)| pid)
+            .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok());
+        if !pid.is_some_and(|p| p > 0 && !process_alive(p)) {
+            continue;
+        }
+        let ours = std::fs::symlink_metadata(e.path()).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.file_type().is_dir() && m.uid() == me
+        });
+        if ours {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 sends nothing; it only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn remove_stale_data_dirs(_tmp: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    fn decl(hosts: Vec<Value>) -> Result<Declaration, String> {
+        decode_declaration(json!({
+            "test": { "id": "t", "hosts": ["app"] },
+            "hosts": hosts,
+            "horizonMs": 250,
+            "epochNs": "0",
+        }))
+    }
+
+    #[test]
+    fn a_hosts_max_trials_is_a_whole_number_of_at_least_one() {
+        let host = |max: Value| {
+            let mut h = json!({ "name": "app", "nodes": ["app"] });
+            if !max.is_null() {
+                h["maxTrials"] = max;
+            }
+            decl(vec![h])
+        };
+        assert_eq!(host(Value::Null).unwrap().hosts[0].max_trials, None);
+        assert_eq!(host(json!(1)).unwrap().hosts[0].max_trials, Some(1));
+        assert_eq!(
+            host(json!(0)).unwrap_err(),
+            "host \"app\": maxTrials must be a whole number >= 1, got 0"
+        );
+        for bad in [json!(-1), json!(1.5), json!("2")] {
+            assert!(host(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_hosts_engine_is_bun_by_default_and_a_node_host_needs_the_node_loader() {
+        let host = |engine: Value| {
+            let mut h = json!({ "name": "app", "nodes": ["app"] });
+            if engine == json!("node-with-loader") {
+                h["engine"] = json!("node");
+                h["nodeLoader"] = json!("/p/node-loader.mjs");
+            } else if !engine.is_null() {
+                h["engine"] = engine;
+            }
+            decl(vec![h])
+        };
+        assert_eq!(host(Value::Null).unwrap().hosts[0].engine, HostEngine::Bun);
+        assert_eq!(host(json!("bun")).unwrap().hosts[0].engine, HostEngine::Bun);
+        let node = host(json!("node-with-loader")).unwrap();
+        assert_eq!(node.hosts[0].engine, HostEngine::Node);
+        assert_eq!(
+            host(json!("node")).unwrap_err(),
+            "host \"app\": engine \"node\" needs @tear/host/node-loader, and it doesn't resolve"
+        );
+        for bad in [json!("deno"), json!(1)] {
+            assert!(host(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_node_host_imports_the_node_loader_then_its_preloads_in_order() {
+        let decl: Declaration = serde_json::from_value(json!({
+            "test": { "id": "t", "hosts": ["app"] },
+            "hosts": [{
+                "name": "app",
+                "engine": "node",
+                "nodeLoader": "/p/node-loader.mjs",
+                "nodes": ["app"],
+                "preload": ["/u/my #1 50%.ts", "/p/preload.ts", "/p/js/index.ts"],
+            }],
+            "horizonMs": 250,
+            "epochNs": "0",
+        }))
+        .unwrap();
+        let cmd = node_host_command(&decl.hosts[0], &s(&["dev"]));
+        assert_eq!(cmd.program, PathBuf::from(node()));
+        assert_eq!(
+            cmd.args,
+            s(&[
+                "--no-warnings=ExperimentalWarning",
+                "--import",
+                "file:///p/node-loader.mjs",
+                "--conditions=dev",
+                "--import",
+                "file:///u/my%20%231%2050%25.ts",
+                "--import",
+                "file:///p/preload.ts",
+                "--import",
+                "file:///p/js/index.ts",
+            ])
+        );
+    }
+
+    #[test]
+    fn no_host_takes_the_shared_directorys_name() {
+        let e = decl(vec![
+            json!({ "name": "app", "nodes": ["app"] }),
+            json!({ "name": "shared", "nodes": ["s"] }),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "host \"shared\": the name is taken: every host's sharedDir is <trial>/shared"
+        );
+    }
+
+    #[test]
+    fn t52_replay_and_shrink_reject_exploring_flags() {
+        for mode in [
+            SystemMode::Replay("tpbt1_demo".into()),
+            SystemMode::Shrink("tpbt1_demo".into()),
+        ] {
+            for bad in [
+                vec!["--seed", "7"],
+                vec!["--runs", "10"],
+                vec!["--max-steps", "5"],
+                vec!["--weight", "a=2"],
+                vec!["--schedule", "pct"],
+                vec!["--seeds", "1..2"],
+                vec!["--time", "1s"],
+            ] {
+                let err = SystemOpts::parse(mode.clone(), &s(&bad))
+                    .expect_err("exploring flag must be rejected with replay/shrink");
+                assert!(
+                    err.message.contains("exploring runs"),
+                    "unexpected error for {bad:?}: {}",
+                    err.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn per_stream_schedules_parse_and_bad_ones_are_refused() {
+        let o = SystemOpts::parse(
+            SystemMode::Explore,
+            &s(&["--schedule", "switch=pct,runtime=default,platform=none"]),
+        )
+        .unwrap();
+        assert_eq!(
+            o.schedule,
+            ScheduleSpec::parse("switch=pct,runtime=default,platform=none").unwrap()
+        );
+        for bad in ["switch=sometimes", "fibers=pct", "pct:x"] {
+            let e = SystemOpts::parse(SystemMode::Explore, &s(&["--schedule", bad])).unwrap_err();
+            assert!(e.message.contains("--schedule"), "{}", e.message);
+        }
+        assert!(SystemOpts::parse(SystemMode::Explore, &s(&["--novelty"])).is_err());
+    }
+
+    #[test]
+    fn trials_take_one_worker_unless_jobs_are_given_when_exploring() {
+        let parse = |mode: SystemMode, flags: &[&str], jobs: Option<usize>| {
+            SystemOpts::parse(mode, &s(flags))
+                .unwrap()
+                .with_jobs(jobs)
+                .trial_workers()
+        };
+        assert_eq!(parse(SystemMode::Explore, &["--runs", "20"], None), 1);
+        assert_eq!(parse(SystemMode::Explore, &["--runs", "20"], Some(4)), 4);
+        assert_eq!(parse(SystemMode::Explore, &["--runs", "3"], Some(8)), 3);
+        assert_eq!(parse(SystemMode::Explore, &["--runs", "1"], Some(8)), 1);
+        assert_eq!(parse(SystemMode::Replay("t".into()), &[], Some(8)), 1);
+        assert_eq!(parse(SystemMode::Shrink("t".into()), &[], Some(8)), 1);
+    }
+
+    #[test]
+    fn masks_parse_like_a_single_test() {
+        let o = SystemOpts::parse(SystemMode::Explore, &[]).unwrap();
+        assert_eq!(o.masks, Masks::Skip);
+        for (v, m) in [
+            ("skip", Masks::Skip),
+            ("stop", Masks::Stop),
+            ("run", Masks::Run),
+        ] {
+            let o = SystemOpts::parse(SystemMode::Explore, &s(&["--masks", v])).unwrap();
+            assert_eq!(o.masks, m);
+        }
+        let e = SystemOpts::parse(SystemMode::Explore, &s(&["--masks", "apply"])).unwrap_err();
+        assert_eq!(e.message, "--masks takes skip, stop or run");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_dirs_of_runs_that_are_gone_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mine = tmp
+            .path()
+            .join(format!("{DATA_PREFIX}{}-abc", std::process::id()));
+        let gone = tmp.path().join(format!("{DATA_PREFIX}99999999-abc"));
+        let other = tmp.path().join(format!("{DATA_PREFIX}xyz"));
+        for d in [&mine, &gone, &other] {
+            std::fs::create_dir_all(d.join("host")).unwrap();
+        }
+        remove_stale_data_dirs(tmp.path());
+        assert!(mine.exists() && other.exists());
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn the_replay_command_keeps_non_default_masks() {
+        let opts = |flags: &[&str]| SystemOpts::parse(SystemMode::Explore, &s(flags)).unwrap();
+        assert_eq!(
+            replay_command("a.system.ts", "chat", &[], &opts(&[]), "T"),
+            "tear test a.system.ts --test chat --replay T"
+        );
+        assert_eq!(
+            replay_command(
+                "a.system.ts",
+                "chat",
+                &[],
+                &opts(&["--masks", "run", "--plant-bug"]),
+                "T"
+            ),
+            "tear test a.system.ts --test chat --plant-bug --masks run --replay T"
+        );
+        assert_eq!(
+            replay_command(
+                "a.system.ts",
+                "chat",
+                &["@org/source".to_owned()],
+                &opts(&["--plant-bug"]),
+                "T"
+            ),
+            "tear test a.system.ts --test chat --conditions @org/source --plant-bug --replay T"
+        );
+    }
+
+    #[test]
+    fn t49_t57_normalize_report_replaces_data_project_and_tear_roots() {
+        let data = Path::new("/tmp/tear-test-12345-AbCdEf");
+        let proj = Path::new("/home/dev/work/checkout-a");
+        let tear = Path::new("/opt/tear/node_modules/@tear");
+        let mut rep = json!({
+            "steps": [{
+                "snapshot": {
+                    "app": {
+                        "dataDir": "/tmp/tear-test-12345-AbCdEf/app",
+                        "moduleUrl": "file:///home/dev/work/checkout-a/app/main.ts"
+                    }
+                }
+            }],
+            "failure": {
+                "kind": {
+                    "kind": "nodeFailed",
+                    "node": "app",
+                    "error": "boom in /tmp/tear-test-12345-AbCdEf/app",
+                    "stack": "at foo (/home/dev/work/checkout-a/app/main.ts:12:3)\nat bar (/opt/tear/node_modules/@tear/host/src/x.ts:4:1)"
+                }
+            }
+        });
+        normalize_report(&mut rep, data, proj, Some(tear));
+        assert_eq!(
+            rep["steps"][0]["snapshot"]["app"]["dataDir"],
+            "<dataRoot>/app"
+        );
+        assert_eq!(
+            rep["steps"][0]["snapshot"]["app"]["moduleUrl"],
+            "<projectRoot>/app/main.ts"
+        );
+        let stack = rep["failure"]["kind"]["stack"].as_str().unwrap();
+        assert!(stack.contains("<projectRoot>/app/main.ts:12:3"), "{stack}");
+        assert!(stack.contains("<tearRoot>/host/src/x.ts:4:1"), "{stack}");
+        assert!(!stack.contains("checkout-a"), "{stack}");
+    }
+}

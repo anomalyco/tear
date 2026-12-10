@@ -1,0 +1,442 @@
+---
+title: TypeScript
+description: Write property-based tests in TypeScript with @anomaly/tear/pbt and run them in bun test, node:test, Vitest or Jest.
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem, LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+`@anomaly/tear/pbt` is tear's property-based testing library for TypeScript. It's plain ESM with no runtime dependencies, and it plugs into `bun test`, Node.js's `node:test`, Vitest or Jest. Any other runner can be wrapped with `createPropTest`. This page covers installing it, writing your first property, the generators, what you can do inside a property, the test-runner adapters and configuration.
+
+The [Rust](/tear-docs/pbt/rust/) and [Swift](/tear-docs/pbt/swift/) pages have the same sections in the same order.
+
+Scripts that only need values, or a property's results as data, don't need a test runner: see [Generating data and scripts](/tear-docs/pbt/data-generation/) for `sample`, the report (`check()` returns a `PropertyReport`), labels, coverage requirements and per-generator edge cases.
+
+<Aside type="tip" title="When to use this">
+Use `@anomaly/tear/pbt` for TypeScript code you can call from a test: parsers, formatters, reducers, data structures and other functions you can state a rule about, sync or [async](#async-properties).
+
+**When not to:** to test a stateful TypeScript app with sequences of actions (through its HTTP or CLI surface, or a job queue with racing requests), that is model-based testing: write a [model](/tear-docs/mbt/overview/) and a [TypeScript host](/tear-docs/mbt/hosts/). Timers and async tasks are controlled through a host too: `clock: "virtual"` runs an app's timers on a clock the host moves, and several apps that talk to each other run as a [deterministic system](/tear-docs/mbt/systems/).
+</Aside>
+
+## Install
+
+```sh
+npm install --save-dev @anomaly/tear     # or: bun add -d / pnpm add -D / yarn add -D @anomaly/tear
+```
+
+`@anomaly/tear` also ships the `tear` CLI and the model-based testing packages; the property-testing library is its `/pbt` subpath. The quickest start is to let `tear init` create a project that depends on it:
+
+```sh
+tear init my-ts-props --lang typescript
+cd my-ts-props
+bun install
+bun test
+```
+
+It writes three files:
+
+```json title="package.json"
+{
+  "name": "my-ts-props",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@anomaly/tear": "^0.3.1"
+  }
+}
+```
+
+To add it to an existing project instead, run the install command above.
+
+`@anomaly/tear/pbt` is compiled ESM with type declarations, so Bun, Node.js, Vitest and Jest run it without a TypeScript transform. Vitest and Jest are optional peer dependencies (`vitest`, `@jest/globals`), used only when you import their adapters; `effect` is not a peer of the PBT library. For Jest's ESM requirement, see the Jest tab under [Test-runner adapters](#test-runner-adapters).
+
+| Import | What it gives you |
+|---|---|
+| `@anomaly/tear/pbt` | Generators (`gen`), `property`, `sample` / `regenerate`, `assume` / `collect` / `target`, replay tokens |
+| `@anomaly/tear/pbt/bun` | `propTest` for `bun test` |
+| `@anomaly/tear/pbt/vitest` | `propTest` and `createVitestPropTest` for Vitest |
+| `@anomaly/tear/pbt/jest` | `propTest` and `createJestPropTest` for Jest |
+| `@anomaly/tear/pbt/node` | `propTest` and `createNodePropTest` for Node.js's `node:test` |
+
+## Your first property
+
+This is the test `tear init` generates:
+
+```ts title="example.prop.test.ts"
+import { expect } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
+
+propTest("reversing an array twice restores the original", () =>
+  property(gen.array(gen.int({ min: -100, max: 100 })), (xs) => {
+    expect([...xs].reverse().reverse()).toEqual(xs);
+  }),
+);
+```
+
+- `property(gen1, gen2, …, fn)` takes one or more generators and a function. The function gets one value per generator, then a context `cx`.
+- `propTest(name, prop)` registers one test case with `bun test`. Inside that one test, tear runs pinned examples, saved failures, 100 random cases and, if one fails, the shrinker.
+- Assert with whatever you already use: `expect`, `node:assert`, or a thrown `Error`. Any exception fails the case. A thrown `TypeError`, `ReferenceError`, `RangeError` or `SyntaxError` (including subclasses) is a **defect**: the code under test crashed. Any other thrown value -- a plain `Error`, a string, or a failed `expect`/`assert` -- is an **assertion failure**. Shrinking keeps the kind, so an assertion failure never shrinks into a crash, or the other way round.
+
+## Finding a bug
+
+Properties earn their keep when they fail. Here is a run-length encoder with a planted bug, `decode` reads each count as one digit:
+
+```ts title="rle.ts"
+export function encode(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; ) {
+    let j = i;
+    while (j < s.length && s[j] === s[i]) j++;
+    out += String(j - i) + s[i];
+    i = j;
+  }
+  return out;
+}
+
+export function decode(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i += 2) {
+    out += s[i + 1]!.repeat(Number(s[i]));
+  }
+  return out;
+}
+```
+
+```ts title="rle.test.ts"
+import { expect } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
+import { decode, encode } from "./rle";
+
+// Mostly "a", with some "b", so long runs are likely.
+const text = gen.stringOf(gen.frequency([[4, gen.constant("a")], [1, gen.constant("b")]]), {
+  maxLength: 40,
+});
+
+propTest(
+  "decode(encode(s)) returns s",
+  property(text, (s, cx) => {
+    cx.collect(s.length === 0 ? "empty" : "non-empty");
+    expect(decode(encode(s))).toBe(s);
+  }),
+);
+```
+
+`bun test rle.test.ts` prints (stack trace removed, token shortened):
+
+```text
+✗ decode(encode(s)) returns s › default "decode(encode(s)) returns s"
+  Verdict: Defect (seed: 16036031269906535038) — shrunk from 57 atoms to 21 atoms in 63 trials (0.01s)
+  Error:   undefined is not an object (evaluating 's[i + 1].repeat')
+
+  Minimal counterexample:
+    "aaaaaaaaaa"
+
+  Statistics for "decode(encode(s)) returns s" (7 valid runs, 0 rejected):
+    [events]
+      non-empty :  85.7% (6/7 runs, 6 hits)
+      empty     :  14.3% (1/7 runs, 1 hits)
+
+  Saved to: /home/you/rle/.tear-failures/decode_encode_s_returns_s.jsonl
+  Replay natively:  PBT_REPLAY=tpbt1_VFBCVAEA3ottejnV0n4VAQIAAAIAAQIA… bun test -t 'decode\(encode\(s\)\) returns s$'
+```
+
+Ten `a`s is the smallest input with a two-digit run. Copy the `PBT_REPLAY=…` line to rerun exactly this case; its `-t` filter runs only this property, so other tests in the suite don't try to replay the token. Run `bun test` again without it and the saved failure is tried first. [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) explains each line.
+
+<Aside type="caution">
+Plain string generators rarely produce ten equal characters in a row: the same test with `gen.string({ charset: "alphanumeric" })` passed 100 runs, and even an even mix of `"a"` and `"b"` (`gen.oneOf`) found the bug in only 2 of 15 runs. Weighting `"a"` 4 to 1 finds it every time. Shape your generators toward the cases that matter, and use `cx.collect` to check what you're really generating.
+</Aside>
+
+## Generators
+
+A `Gen<T>` describes how to build a value of type `T` from random choices. tear records every choice, which is what lets it [shrink](/tear-docs/pbt/shrinking-and-replay/) any value you build, however you combine generators. Everything is on the `gen` object:
+
+| Generator | Produces | Shrinks toward |
+|---|---|---|
+| `gen.constant(v)` | always `v`, with its literal type (`gen.constant("small")` is `Gen<"small">`) | |
+| `gen.bool(p?)` | `true` with probability `p` (default 0.5) | `false` |
+| `gen.int({ min, max, origin })`, `gen.int(min, max, origin?)` | safe JS integers (`number`) | `origin`, else 0 or the bound nearest it |
+| `gen.int64(…)`, `gen.uint64(…)` | full 64-bit range as `bigint` | same |
+| `gen.float64({ min, max, allowNan, allowInfinity, allowNegZero })` | doubles | simple values like 0 and 1 |
+| `gen.date({ min, max, allowInvalid })` | `Date` from millisecond timestamps (default: the whole valid Date range); `allowInvalid` also draws `new Date(NaN)` | the epoch, or the nearest bound |
+| `gen.string({ minLength, maxLength, charset })` | strings of Unicode scalar values; charset `"unicode"` (default), `"ascii"`, `"ascii_printable"`, `"alphanumeric"` | shorter, simpler characters |
+| `gen.char({ charset })` | one Unicode scalar value as a string, with the same charsets, edge bias and shrink target as a string's characters | `"a"` |
+| `gen.stringOf(unit, { minLength, maxLength })` | a string joining drawn `unit` strings (default max 32 units) | fewer, simpler units |
+| `gen.url()` | `URL` on `https://example.com/` with a generated alphanumeric path | the bare origin |
+| `gen.bytes({ minLength, maxLength })` | `Uint8Array` | shorter, zero bytes |
+| `gen.array(g, { minLength, maxLength })` | arrays (default max 32) | fewer, simpler elements |
+| `gen.set(g, opts)`, `gen.map(k, v, opts)` | `Set` and `Map` with distinct keys | fewer entries |
+| `gen.uniqueArray(g, { minLength, maxLength, by })` | an ordered array whose items are distinct by `by(item)` (or by the item itself) | fewer, simpler elements |
+| `gen.dictionary(k, v, opts)` | a `Record<string, V>` with distinct string keys | fewer entries |
+| `gen.tuple(g1, g2, …)` | fixed-length tuples | each element |
+| `gen.record({ key: g, … })` | objects, with every field an own enumerable property (including `"__proto__"`) | each field |
+| `gen.oneOf(g1, g2, …)` | a value from one branch | the first branch |
+| `gen.constantFrom(v1, v2, …)` | one of these values, typed as their literal union (`gen.constantFrom("add", "delete")` is `Gen<"add" \| "delete">`) | the first value |
+| `gen.frequency([[w, g], …])` | a weighted choice, typed as the union of the branches | the first branch |
+| `gen.option(g, { nil })` | `null` once in five, otherwise a value from `g` (`{ nil: undefined }` makes the empty value `undefined`) | the empty value |
+| `gen.recursive(base, extend, { maxDepth })` | trees (default depth 5) | `base` leaves |
+| `gen.wtf16String(…)`, `gen.utf16CodeUnits(…)` | strings that may contain lone surrogates (TypeScript only) | `'a'`, then the minimum length |
+| `gen.label(name, g)`, `g.label(name)` | the same values as `g`, counting `name` like `collect(name)` each time `g` is drawn | as `g` |
+| `gen.edges(g, on)`, `g.edges(on)` | the same values as `g`, with the 1-in-8 edge-case bias switched on or off inside it (on by default) | as `g` |
+
+Integer ranges are inclusive: `gen.int(0, 3)` (or `gen.int({ min: 0, max: 3 })`) returns 0, 1, 2 or 3. `gen.int(5)` is a type error because it is ambiguous: pass both bounds or an options object. Strings count length in Unicode scalar values, not UTF-16 code units, so `maxLength: 16` means 16 characters in every language. `gen.date` bounds accept a `Date` or milliseconds and are inclusive. `gen.float64({ allowInfinity: true })` also draws `+Infinity` and `-Infinity` however the finite bounds are set: infinity is a class of its own, not a value to clamp into `[min, max]`. Rust and Swift draw it the same way. `gen.record` defines each field as an own enumerable property, so a `"__proto__"` field stays data rather than changing the object's prototype; write it as a computed key, `gen.record({ ["__proto__"]: gen.string() })`, because a literal `"__proto__":` key sets the prototype of the shape instead.
+
+A `minLength` above a collection's default cap raises the cap, so `gen.array(g, { minLength: 40 })` needs no `maxLength` (the defaults are 32 for `array`, `set`, `map` and `stringOf`, and 64 for `string` and `bytes`). `gen.stringOf` counts its bounds in units, not characters. An explicit `maxLength` below `minLength` still throws.
+
+Counterexample reports read domain values as you'd expect: Dates print as ISO strings (`Invalid Date` when invalid), URLs as `URL("…")`, RegExps as `/source/flags`, Errors as `Name: message`, and every TypedArray or `DataView` element by element. `gen.set` and `gen.map` compare them by value, so distinct Dates and URLs are not treated as duplicates.
+
+Every generator also has `.map(fn)`, `.filter(pred)` and `.flatMap(fn)`:
+
+```ts
+import { gen, type Gen } from "@anomaly/tear/pbt";
+
+const email = gen
+  .string({ minLength: 1, maxLength: 12, charset: "alphanumeric" })
+  .map((name) => name + "@example.com");
+
+const user = gen.record({ id: gen.int({ min: 1, max: 10_000 }), email, admin: gen.bool(0.1) });
+
+// Mostly small sizes, sometimes large ones.
+const size = gen.frequency([
+  [9, gen.int({ min: 0, max: 9 })],
+  [1, gen.int({ min: 1_000, max: 9_999 })],
+]);
+
+const evenNumber = gen.int({ min: 0, max: 100 }).filter((n) => n % 2 === 0);
+
+// A length first, then a list of exactly that length.
+const sizedList = gen.int({ min: 0, max: 5 }).flatMap((n) => gen.array(gen.bool(), { minLength: n, maxLength: n }));
+
+type Tree = number | Tree[];
+const tree: Gen<Tree> = gen.recursive<Tree>(gen.int({ min: 0, max: 9 }), (self) => gen.array(self, { maxLength: 3 }));
+```
+
+Prefer building values directly over `.filter`: a filter that rejects most values makes tear give up with a [`FilterTooMuch` health check](/tear-docs/pbt/shrinking-and-replay/#health-checks).
+
+## Inside a property
+
+The context `cx`, passed after the generated values, has four methods. Each is also exported as a standalone function (`assume`, `collect`, `target`), which works across `await`.
+
+| Call | What it does |
+|---|---|
+| `cx.assume(cond)` | Discards this case if `cond` is false. Use it for rare preconditions. |
+| `cx.collect(tag, category?)` | Counts how often a tag appears, so you can see what you're testing. |
+| `cx.target(score, label?)` | Asks tear to search for inputs that maximize `score` after the random phase. |
+| `cx.fail(message)` | Fails the case with a message. |
+
+Pin cases you always want to run with `.example(args)`. They run first, before random cases. `.xfailExample(args)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`.
+
+```ts title="percent.test.ts"
+import { expect } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
+import { toPercentages } from "./percent";
+
+propTest(
+  "percentages always add up to 100",
+  property(gen.array(gen.int({ min: 0, max: 1_000 }), { minLength: 1, maxLength: 8 }), (counts, cx) => {
+    cx.assume(counts.some((n) => n > 0));
+    cx.collect(counts.length === 1 ? "one bucket" : "several buckets");
+    cx.target(counts.length, "buckets");
+    const total = toPercentages(counts).reduce((a, b) => a + b, 0);
+    expect(total).toBe(100);
+  })
+    .example([[1, 1, 1]]) // the classic rounding trap: 33 + 33 + 33
+    .example([[0, 5]]),
+);
+```
+
+With `PBT_STATS=1`, a passing run prints what it generated:
+
+```text
+Statistics for "percentages always add up to 100" (100 valid runs, 0 rejected):
+  [events]
+    several buckets :  84.0% (84/100 runs, 84 hits)
+    one bucket      :  16.0% (16/100 runs, 16 hits)
+```
+
+## Test-runner adapters
+
+Each runner has its own import. The call is the same: `propTest(name, options?, prop)`, where `prop` is a property or a function returning one.
+
+<Tabs syncKey="ts-runner">
+  <TabItem label="bun test">
+
+```ts
+import { expect } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
+
+propTest("addition commutes", property(gen.int(), gen.int(), (a, b) => {
+  expect(a + b).toBe(b + a);
+}));
+```
+
+Run with `bun test`.
+
+  </TabItem>
+  <TabItem label="Vitest">
+
+```ts
+import { expect } from "vitest";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/vitest";
+
+propTest("addition commutes", property(gen.int(), gen.int(), (a, b) => {
+  expect(a + b).toBe(b + a);
+}));
+```
+
+Run with `npx vitest run`.
+
+  </TabItem>
+  <TabItem label="Jest">
+
+```ts
+import { expect } from "@jest/globals";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/jest";
+
+propTest("addition commutes", property(gen.int(), gen.int(), (a, b) => {
+  expect(a + b).toBe(b + a);
+}));
+```
+
+Run with `NODE_OPTIONS=--experimental-vm-modules npx jest`.
+
+  </TabItem>
+  <TabItem label="node:test">
+
+```ts
+import assert from "node:assert/strict";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/node";
+
+propTest("addition commutes", property(gen.int(), gen.int(), (a, b) => {
+  assert.equal(a + b, b + a);
+}));
+```
+
+Run with `node --test --experimental-transform-types` (Node.js 22.7 or later, or any TypeScript loader) for your `.ts` test files: the published package is compiled JavaScript, so it needs no loader.
+
+  </TabItem>
+</Tabs>
+
+All four support `propTest.skip`, `propTest.only` and `propTest.todo`. A failure throws an error whose message is the full report, so your runner shows it like any failed assertion.
+
+For Mocha, AVA, Deno or a runner without an adapter module, bind its test function with `createPropTest` from `@anomaly/tear/pbt`, passing the command to print in the replay line: a string, or a `(testName) => string` builder that scopes the command to the failing test (as the built-in adapters do).
+
+```ts
+import { createPropTest } from "@anomaly/tear/pbt";
+import { it } from "mocha";
+
+const propTest = createPropTest(() => it, "npx mocha"); // it(name, fn, timeout?)
+```
+
+### Expected failures
+
+To keep a property that fails today, for a known bug you haven't fixed, pass your runner's expected-failure function to the adapter's `create…PropTest`. The test passes while the property fails, and fails the day the bug is fixed, telling you to make it a plain `propTest`:
+
+```ts
+import { test } from "bun:test";
+import { createBunPropTest } from "@anomaly/tear/pbt/bun";
+
+// KNOWN BUG #123: derive drops a trailing blank line.
+createBunPropTest(test.failing)("derive keeps a trailing blank line", { failureDir: "none" }, deriveKeepsBlank);
+```
+
+Use `createVitestPropTest(test.fails)` in Vitest and `createJestPropTest(test.failing)` in Jest. The property still runs its full search and shrink on every run; pass `failureDir: "none"` so the known failure isn't saved to `.tear-failures/`, and lower `maxShrinkTrials` if the shrink is slow. To pin one known-bad *input* instead of the whole property, use `.xfailExample(args)`.
+
+You can also run a property without a test runner, for a script or a REPL:
+
+{/* check: ts */}
+```ts
+import { gen, property } from "@anomaly/tear/pbt";
+
+await property(gen.array(gen.int({ min: -1000, max: 1000 }), { maxLength: 16 }), (xs) => {
+  if (JSON.stringify([...xs].reverse().reverse()) !== JSON.stringify(xs)) {
+    throw new Error("reverse round-trip diverged");
+  }
+}).run({ seed: 42n, maxRuns: 50, failureDir: "none" });
+```
+
+`.run(opts)` returns a promise; `.check(opts)` runs synchronously when the property function is synchronous. `checkProperty(opts, gen, fn)` is the one-call form: it takes the same options first, then the generators and callback, and returns the report.
+
+## Configuration
+
+Options go in the second argument of `propTest` (or to `.run` and `.check`):
+
+```ts
+propTest("parser round-trips", { profile: "nightly", seed: 42n, timeout: 60_000 }, prop);
+```
+
+| Option | Meaning |
+|---|---|
+| `profile` | `"pr"` (default), `"nightly"`, `"replay"` or a custom name |
+| `seed` | Fix the random seed (`bigint` or a non-negative `number`) |
+| `maxRuns`, `targetSteps`, `maxShrinkTrials`, `maxShrinkStalls` | Override the profile's budgets |
+| `replay` | A `tpbt1_…` token to rerun exactly that case, once, without shrinking (the same as `PBT_REPLAY`) |
+| `slowCaseMs` | The `TooSlow` limit for one case: the third case slower than this fails the run. `null` turns the check off, and leaving it out keeps the profile's limit |
+| `failureDir` | Where saved failures go; `"none"` turns saving off |
+| `showStats` | Print the `collect` table on passing runs |
+| `cover` | Coverage requirements, `{ label: minPercent }`; also `.cover(label, minPercent)` on the property ([details](/tear-docs/pbt/data-generation/#requiring-coverage)) |
+| `suppressHealthChecks` | e.g. `["TooSlow"]`; only `FilterTooMuch`, `DataTooLarge` and `TooSlow` (the `SuppressibleHealthCheckCode` type) are accepted, and another code throws a `RangeError` |
+| `timeout` | Per-test timeout passed to the test runner (adapters only) |
+
+The built-in profiles:
+
+| Profile | Runs | Shrink trials | Use it for |
+|---|---|---|---|
+| `pr` | 100 | 1,000 | Every commit and pull request |
+| `nightly` | 1,000 | 5,000 | Scheduled deep runs |
+| `replay` | 1 | 0 | Rerunning one token |
+
+Add your own with `registerProfile("fast-ci", { maxRuns: 12, targetSteps: 0 })`, then select it with `profile: "fast-ci"` or `PBT_PROFILE=fast-ci`. To change only the number of cases for one run, set `PBT_MAX_RUNS`, as in `PBT_MAX_RUNS=10000 bun test`.
+
+Environment variables override code, so you can change a run without editing tests:
+
+| Variable | Effect |
+|---|---|
+| `PBT_PROFILE` | Use this profile for every property |
+| `PBT_SEED` | Pin the seed (decimal or `0x` hex) |
+| `PBT_REPLAY` | Run only this `tpbt1_…` token, once, without shrinking |
+| `PBT_FAILURE_DIR` | Move `.tear-failures/`, or `none` to turn saving off |
+| `PBT_STATS` | `1` or `true` prints the `collect` table on passing runs |
+| `PBT_MAX_RUNS` | Run this many cases per property, over the profile and over `runs`/`maxRuns` in code; ignored when replaying |
+| `PBT_MAX_VALUE_CHARS` | Characters printed per counterexample value before `… (N more characters)` (default 10,000; `0` for no limit). Also the `maxValueChars` option |
+
+For throwaway runs, such as running the suite against each mutant in mutation testing, set `PBT_FAILURE_DIR=none` so one run's saved failure isn't replayed first in the next: `MUTANT=$m PBT_FAILURE_DIR=none bun test`. See [The failure database](/tear-docs/pbt/shrinking-and-replay/#the-failure-database).
+
+## Async properties
+
+A property function can be `async`; tear awaits each case before starting the next, and `assume`, `collect` and `target` keep working across `await`s. That covers code that awaits I/O you've stubbed:
+
+```ts
+property(gen.string({ maxLength: 20 }), async (name) => {
+  const saved = await store.put(name);
+  expect(await store.get(saved.id)).toBe(name);
+});
+```
+
+tear doesn't control how the awaited work interleaves. Two requests racing, a timeout firing mid-write or a job that must finish within a second are sequences against a stateful system: test them with [model-based testing](/tear-docs/mbt/concurrency/). A TypeScript host that runs Effect code can use `@anomaly/tear/host/effect` for a seeded, replayable scheduler and virtual clock (see [Hosts](/tear-docs/mbt/hosts/)).
+
+## Runnable examples
+
+In the tear repository, from `pbt/typescript`:
+
+```sh
+bun test                                               # the library's own tests
+bun run test:vitest                                    # the Vitest adapter smoke test
+bun run test:jest                                      # the Jest adapter smoke test
+bun run test:node                                      # the node:test adapter smoke test
+```
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Data generation" href="/tear-docs/pbt/data-generation/" description="sample, labels, coverage requirements and reports." />
+  <LinkCard title="Shrinking and replay" href="/tear-docs/pbt/shrinking-and-replay/" description="Tokens, the failure database and health checks." />
+  <LinkCard title="Add PBT to an existing project" href="/tear-docs/guides/property-tests-in-an-existing-project/" description="A step-by-step guide." />
+</CardGrid>

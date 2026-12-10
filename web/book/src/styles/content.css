@@ -1,0 +1,475 @@
+/* tear book: page content. Every stock Starlight component gets a tear look here. */
+
+/* ---------- Page title ---------- */
+
+.content-panel {
+  padding-top: 1.75rem;
+}
+.content-panel + .content-panel {
+  border-top: 0;
+  padding-top: 0;
+}
+
+h1#_top {
+  font-size: clamp(1.9rem, 1.4rem + 1.6vw, var(--sl-text-h1));
+  font-weight: 680;
+  letter-spacing: -0.032em;
+  line-height: 1.12;
+  color: var(--sl-color-white);
+  text-wrap: balance;
+}
+
+/* The frontmatter description, shown under the title as a lede when Starlight renders it. */
+.sl-container > p.description {
+  color: var(--tear-muted);
+}
+
+/* ---------- Prose ---------- */
+
+.sl-markdown-content {
+  color: var(--sl-color-text);
+}
+
+.sl-markdown-content :is(h2, h3, h4, h5) {
+  color: var(--sl-color-white);
+  font-weight: 640;
+  text-wrap: balance;
+}
+.sl-markdown-content h2 {
+  letter-spacing: -0.022em;
+  margin-top: 2.75rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--tear-line);
+}
+.sl-markdown-content > h2:first-child,
+.sl-markdown-content > .sl-heading-wrapper.level-h2:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.sl-markdown-content .sl-heading-wrapper.level-h2 {
+  margin-top: 2.75rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--tear-line);
+}
+.sl-markdown-content .sl-heading-wrapper.level-h2 h2 {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.sl-markdown-content h3 {
+  letter-spacing: -0.014em;
+  margin-top: 2rem;
+}
+.sl-markdown-content h4 {
+  letter-spacing: -0.01em;
+}
+
+.sl-markdown-content :is(h1, h2, h3, h4) + * {
+  margin-top: 0.6rem;
+}
+
+.sl-markdown-content strong {
+  color: var(--sl-color-white);
+  font-weight: 620;
+}
+
+.sl-markdown-content a:not(:where(.not-content *)) {
+  color: var(--sl-color-white);
+  text-decoration: underline;
+  text-decoration-color: var(--tear-cyan-edge);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition: text-decoration-color 0.12s, color 0.12s;
+}
+.sl-markdown-content a:not(:where(.not-content *)):hover {
+  color: var(--tear-cyan);
+  text-decoration-color: var(--tear-cyan);
+}
+
+.sl-markdown-content :is(ul, ol):not(:where(.not-content *, .sl-steps)) {
+  padding-inline-start: 1.25rem;
+}
+.sl-markdown-content ul:not(:where(.not-content *)) > li::marker {
+  color: var(--tear-dim);
+}
+.sl-markdown-content ol:not(:where(.not-content *, .sl-steps)) > li::marker {
+  color: var(--tear-dim);
+  font: 600 0.8125em var(--__sl-font-mono);
+}
+.sl-markdown-content li + li {
+  margin-top: 0.3rem;
+}
+
+.sl-markdown-content hr {
+  border: 0;
+  height: 1px;
+  background: var(--tear-line-strong);
+  margin-block: 2.5rem;
+}
+
+.sl-markdown-content blockquote:not(:where(.not-content *)) {
+  border-inline-start: 2px solid var(--tear-line-strong);
+  padding-inline-start: 1rem;
+  color: var(--tear-muted);
+  font-style: normal;
+}
+
+/* Inline code */
+.sl-markdown-content :not(pre) > code:not(:where(.not-content *)) {
+  padding: 0.14em 0.38em;
+  border: 1px solid var(--tear-line);
+  border-radius: 5px;
+  background: var(--tear-surface-2);
+  color: var(--sl-color-gray-1);
+  font-size: 0.84em;
+  white-space: break-spaces;
+  overflow-wrap: break-word;
+}
+.sl-markdown-content td:first-child code:not(:where(.not-content *)) {
+  white-space: nowrap;
+}
+.sl-markdown-content a > code:not(:where(.not-content *)) {
+  color: inherit;
+}
+
+/* ---------- Tables ---------- */
+
+.sl-markdown-content table:not(:where(.not-content *)) {
+  display: table;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  border: 1px solid var(--tear-line);
+  border-radius: 12px;
+}
+.sl-markdown-content :is(th, td):not(:where(.not-content *)) {
+  padding: 0.6rem 0.9rem;
+  border: 0;
+  border-bottom: 1px solid var(--tear-line);
+  vertical-align: top;
+  text-align: start;
+}
+.sl-markdown-content tr:last-child > td:not(:where(.not-content *)) {
+  border-bottom: 0;
+}
+.sl-markdown-content th:not(:where(.not-content *)) {
+  background: var(--tear-surface);
+  color: var(--tear-muted);
+  font: 600 0.6875rem/1.4 var(--__sl-font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.sl-markdown-content tbody tr:not(:where(.not-content *)):hover > td {
+  background: color-mix(in oklab, var(--tear-surface) 60%, transparent);
+}
+.sl-markdown-content td:first-child:not(:where(.not-content *)) {
+  color: var(--sl-color-white);
+}
+
+/* ---------- Asides ---------- */
+
+.starlight-aside {
+  --tear-aside: var(--sl-color-blue);
+  position: relative;
+  padding: 0.95rem 1.15rem 1rem;
+  border: 1px solid color-mix(in oklab, var(--tear-aside) 26%, transparent);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--tear-aside) 6%, var(--tear-bg));
+  color: var(--sl-color-text);
+  font-size: 0.9375rem;
+}
+.starlight-aside--note { --tear-aside: var(--sl-color-blue); }
+.starlight-aside--tip { --tear-aside: var(--tear-cyan); }
+.starlight-aside--caution { --tear-aside: var(--tear-amber); }
+.starlight-aside--danger { --tear-aside: var(--tear-red); }
+
+.starlight-aside__title {
+  gap: 0.5rem;
+  font: 650 0.6875rem/1.3 var(--__sl-font-mono);
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+  color: var(--tear-aside);
+}
+.starlight-aside__icon {
+  font-size: 1.15rem;
+}
+.starlight-aside__title + .starlight-aside__content {
+  margin-top: 0.55rem;
+}
+.starlight-aside__content a {
+  color: var(--sl-color-white);
+  text-decoration-color: color-mix(in oklab, var(--tear-aside) 50%, transparent);
+}
+.starlight-aside__content a:hover {
+  color: var(--tear-aside);
+}
+.starlight-aside__content :is(ul, ol) {
+  padding-inline-start: 1.1rem;
+}
+.starlight-aside__content li::marker {
+  color: color-mix(in oklab, var(--tear-aside) 70%, transparent);
+}
+
+/* The tip aside is the "When to use this" box on nearly every page: a strip of
+   fanfold paper, sprocket holes down the left edge. */
+.starlight-aside--tip {
+  padding-inline-start: 2.6rem;
+  background:
+    linear-gradient(90deg, color-mix(in oklab, var(--tear-cyan) 9%, transparent), transparent 55%),
+    color-mix(in oklab, var(--tear-cyan) 3.5%, var(--tear-bg));
+  border-color: var(--tear-cyan-edge);
+}
+.starlight-aside--tip::before {
+  content: "";
+  position: absolute;
+  inset-block: 0.85rem;
+  inset-inline-start: 0.85rem;
+  width: 7px;
+  background: radial-gradient(circle at 3.5px 3.5px, color-mix(in oklab, var(--tear-cyan) 45%, transparent) 2.4px, transparent 2.9px) 0 0 / 7px 14px repeat-y;
+}
+.starlight-aside--tip::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 1.85rem;
+  border-inline-start: 1px dashed color-mix(in oklab, var(--tear-cyan) 22%, transparent);
+}
+.starlight-aside--tip .starlight-aside__content > ul {
+  list-style: none;
+  padding-inline-start: 0;
+}
+.starlight-aside--tip .starlight-aside__content > ul > li {
+  position: relative;
+  padding-inline-start: 1.1rem;
+}
+.starlight-aside--tip .starlight-aside__content > ul > li::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0.1rem;
+  top: 0.68em;
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+  background: var(--tear-cyan);
+  opacity: 0.8;
+}
+
+/* ---------- Code blocks (Expressive Code) ---------- */
+
+.expressive-code {
+  margin-top: 1.25rem;
+}
+.sl-markdown-content .expressive-code .frame {
+  --code-background: var(--tear-code-bg);
+  border-radius: 12px;
+}
+.expressive-code .frame pre {
+  background: var(--tear-code-bg) !important;
+}
+.expressive-code .frame.has-title .header,
+.expressive-code .frame.is-terminal .header {
+  background: var(--tear-surface) !important;
+}
+.expressive-code .frame.is-terminal:not(.has-title) .header {
+  display: none;
+}
+.expressive-code .frame.is-terminal:not(.has-title) pre {
+  border-top: var(--ec-brdWd) solid var(--ec-brdCol);
+  border-radius: calc(var(--ec-brdRad) + var(--ec-brdWd));
+}
+.expressive-code .frame .header .title {
+  font-family: var(--__sl-font-mono);
+  font-size: 0.75rem;
+  color: var(--tear-muted);
+}
+.expressive-code .frame.has-title:not(.is-terminal) .header .title {
+  background: var(--tear-code-bg) !important;
+  color: var(--sl-color-gray-1);
+}
+.expressive-code .copy button {
+  border-radius: 7px;
+}
+
+/* ---------- Cards ---------- */
+
+.card {
+  border: 1px solid var(--tear-line-strong);
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--tear-surface), color-mix(in oklab, var(--tear-surface) 40%, var(--tear-bg)));
+  padding: 1.25rem 1.3rem 1.2rem;
+  gap: 0.55rem;
+  box-shadow: inset 0 1px 0 color-mix(in oklab, white 4%, transparent);
+}
+.card .title {
+  gap: 0.7rem;
+  align-items: center;
+  font-size: 1.0625rem;
+  font-weight: 640;
+  letter-spacing: -0.012em;
+  color: var(--sl-color-white);
+}
+.card .icon {
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  padding: 0.42rem;
+  border-radius: 9px;
+  border: 1px solid var(--tear-cyan-edge) !important;
+  background: var(--tear-cyan-tint) !important;
+  color: var(--tear-cyan) !important;
+  font-size: 1.15rem;
+}
+.card .body {
+  font-size: 0.9375rem;
+  line-height: 1.62;
+  color: var(--sl-color-text);
+}
+.card .body > :first-child {
+  margin-top: 0;
+}
+
+.sl-link-card {
+  border: 1px solid var(--tear-line-strong);
+  border-radius: 12px;
+  background: var(--tear-surface);
+  box-shadow: none;
+  padding: 0.95rem 1.1rem;
+  transition: border-color 0.15s, background 0.15s;
+}
+.sl-link-card:hover {
+  border-color: var(--tear-cyan-edge);
+  background: color-mix(in oklab, var(--tear-cyan) 4%, var(--tear-surface));
+}
+.sl-markdown-content .sl-link-card a {
+  text-decoration: none;
+}
+.sl-markdown-content .sl-link-card:hover a {
+  color: var(--sl-color-white);
+}
+.sl-link-card a {
+  font-weight: 620;
+  letter-spacing: -0.01em;
+  color: var(--sl-color-white);
+}
+.sl-link-card .description {
+  color: var(--tear-muted);
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+.sl-link-card .icon {
+  color: var(--tear-dim);
+  transition: color 0.15s, transform 0.15s;
+}
+.sl-link-card:hover .icon {
+  color: var(--tear-cyan);
+  transform: translateX(2px);
+}
+
+/* ---------- Tabs: a segmented control, like the visualizer's model switcher ---------- */
+
+starlight-tabs .tablist-wrapper {
+  margin-bottom: 0.2rem;
+}
+starlight-tabs [role="tablist"] {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--tear-line);
+  border-radius: 10px;
+  background: var(--tear-surface);
+  box-shadow: none;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+starlight-tabs [role="tablist"] li {
+  margin: 0;
+}
+starlight-tabs [role="tab"] {
+  margin: 0 !important;
+  padding: 0.32rem 0.8rem !important;
+  border: 0 !important;
+  border-radius: 7px;
+  font: 560 0.8125rem/1.3 var(--__sl-font-mono) !important;
+  color: var(--tear-muted) !important;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+starlight-tabs [role="tab"]:hover {
+  color: var(--sl-color-white) !important;
+}
+starlight-tabs [role="tab"][aria-selected="true"] {
+  background: var(--tear-cyan-tint);
+  color: var(--tear-cyan) !important;
+  box-shadow: inset 0 0 0 1px var(--tear-cyan-edge);
+}
+starlight-tabs [role="tabpanel"] {
+  margin-top: 0.85rem;
+}
+
+/* ---------- Steps ---------- */
+
+.sl-steps {
+  --bullet-size: 1.75rem;
+  --bullet-margin: 0.5rem;
+}
+.sl-steps > li::before {
+  border: 1px solid var(--tear-cyan-edge) !important;
+  border-radius: 8px !important;
+  background: var(--tear-cyan-tint) !important;
+  color: var(--tear-cyan) !important;
+  font: 650 0.75rem/calc(var(--bullet-size) - 2px) var(--__sl-font-mono) !important;
+  box-shadow: none !important;
+}
+.sl-steps > li::after {
+  background: linear-gradient(var(--tear-cyan-edge), var(--tear-line)) !important;
+  width: 1px !important;
+}
+
+/* ---------- Badges ---------- */
+
+.sl-badge {
+  border-radius: 6px;
+  font-family: var(--__sl-font-mono);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* ---------- File tree ---------- */
+
+starlight-file-tree {
+  border: 1px solid var(--tear-line-strong);
+  border-radius: 12px;
+  background: var(--tear-code-bg) !important;
+  font-family: var(--__sl-font-mono);
+  font-size: 0.8125rem;
+}
+starlight-file-tree .highlight {
+  background: var(--tear-cyan-tint) !important;
+  color: var(--tear-cyan) !important;
+}
+
+/* ---------- Small screens ---------- */
+
+@media (max-width: 50rem) {
+  :root {
+    --sl-content-pad-x: 1.15rem;
+  }
+  .sl-markdown-content table:not(:where(.not-content *)) {
+    display: block;
+    overflow-x: auto;
+  }
+  .sl-markdown-content h2,
+  .sl-markdown-content .sl-heading-wrapper.level-h2 {
+    margin-top: 2.25rem;
+    padding-top: 1.4rem;
+  }
+  .starlight-aside--tip {
+    padding-inline-start: 2.35rem;
+  }
+  .starlight-aside--tip::before { inset-inline-start: 0.7rem; }
+  .starlight-aside--tip::after { inset-inline-start: 1.6rem; }
+}

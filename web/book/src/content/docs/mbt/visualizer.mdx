@@ -1,0 +1,138 @@
+---
+title: Watching runs
+description: Record a trial with tear test --record, play it with tear view, and walk a live state tree of the real app with tear view --explore.
+sidebar:
+  order: 10
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A run is over in milliseconds; the bug it found is easier to understand if you can watch it. `tear view` plays a **recording** of one trial: every host's screens, the traffic between them, and the test's optional state, on one timeline. `tear view --explore` goes the other way: it runs the test live and lets you walk the tree of states it can reach from where you are, one real step at a time.
+
+<Aside type="tip" title="When to use this">
+- **A failure you don't understand yet.** Record the shrunk trial and step through it: what the app showed, which message landed when, what the test expected.
+- **A test you're writing.** `--explore` shows the choices the test offers at each state, and what each one really does, before you trust the checks.
+- **A demo or a bug report.** A recording is a folder you can share; the player works offline, and `--video` makes an MP4.
+</Aside>
+
+## Record a trial
+
+```sh
+tear test examples/two-host-race/chat.system.ts --plant-bug --runs 50 --schedule pct --record rec
+tear view rec
+```
+
+`--record <DIR>` records the trial the run ends on: the shrunk failure of a failing run, the trial `--replay` ran, or an exploring run's last trial. tear replays that trial once more, with every host's `open` naming `rec/<host>` as its `recordDir` (`ctx.recordDir` in `js()`, `effectHost` and Cloudflare hosts, `tear.recordDir` in Effect layers; `undefined` when tear isn't recording), then writes:
+
+- `rec/manifest.json`: the steps (each with its action, snapshots, the test's state after it and clock span), every host's artifacts, and the pacing;
+- `rec/index.html`: a self-contained player that works offline;
+- `rec/<host>/`: each host's own files, such as a `frame-series` (`frames.jsonl` and PNG/WebP images tagged with tear's virtual clock).
+
+A local-host test records too: its one host process gets `<DIR>/host`, which each host's `open` sees as `ctx.recordDir` (or `record_dir` in Rust and Swift), so a `*.tear.ts` test, a Rust crate and `--host` can write the same frame series. The recorded steps get their clock from those frames: the first frame is the epoch, and step `i` runs from frame `i` to frame `i + 1` (or the last frame). Without frames, the recording still plays every step and the test's state.
+
+Recording is replay only, and out of band: the run's own trials get no `recordDir`, and nothing a host writes there is part of a trial, so seeds, tokens and `--twice` are the same with and without it (with `--twice`, the recording is made twice and compared too).
+
+### Frames
+
+A host records what its node shows with `@anomaly/tear/host/record`:
+
+- `createTerminalSpanRecorder(ctx.recordDir, { node })` for a terminal UI: `rec.capture(tNs, { cols, rows, lines: [{ spans: [{ text, fg, bg, attributes }] }] }, label)` keeps the screen in memory (no I/O; an unchanged screen is skipped), and `await rec.finish()` in the host's `stop` draws each one as a PNG with an embedded 8×16 bitmap font, or with your own `render` function.
+- `createFrameSeriesRecorder(ctx.recordDir, { node })` for images a host already has: `rec.pushPng(tNs, png, { label })`, or `pushImage` for WebP and JPEG, then `await rec.finish()`.
+- [`browser()`](/tear-docs/mbt/browser/) records a screenshot after boot, after every act and at every observe, with no code of yours.
+
+Both recorders do nothing without a `recordDir`. A capture's `tNs` is tear's clock: inside a trial `BigInt(Date.now()) * 1_000_000n` reads it in a `js()` host. Steps that don't move the clock share one instant, so the player spreads that instant's frames over them in order.
+
+```text
+$ tear view rec --info
+recording rec — two-host-chat fail (test), 1 steps
+  frame-series client: 2 frames (client/frames.jsonl)
+  failed at step 1: client/type (assert)
+  playback: 0.4s
+  replay token: tpbt1_VFBCVAEBqgarYNsGQZEBQAAEAAAAAAEGc3dpdGNoAQABAQIuc2VydmVyPmNsaWVudDpyZXNwb25zZSBQT1NUIC9zZXNzaW9uLyovbWVzc2FnZR5zZXJ2ZXI-Y2xpZW50OmNodW5rIEdFVCAvZXZlbnQ3Hkls
+```
+
+`tear view <DIR> --info --json` prints the same summary as JSON, for agents and dashboards.
+
+## The player
+
+The stage shows the present step. Over it, a **pill** picks what to show:
+
+| Pill | Shows |
+| --- | --- |
+| **Frames** | Each host's recorded screens side by side, in step. |
+| **Frames + State** | The frames beside the Sequence (the traffic between hosts, turn by turn) and each host's Snapshot. |
+| **Model** | The test's **optional state** before and after the action, with the failures the step reported underneath. |
+
+The **Model** view is there only when a step kept state (`state()` in the test); without it, the pill has no Model entry. It opens on **Before / After**, or switch to **Inline diff** to see one list with the changes marked in place, and choose **Changed** or **All** fields. A failing assertion shows its identity, message, expected and observed values under the state.
+
+Playback is fast, each frame 200 ms, and pauses where the virtual clock jumps: a frame after a jump of 500 ms or more stays 600 ms longer under a `⏩ +2.0s` badge, so a two-minute timeout reads as a moment, not a wait. Several hosts' frame series play side by side on the one clock.
+
+| Key | Does |
+| --- | --- |
+| Space | Play or pause. |
+| ← / → | Previous / next step. |
+| `[` / `]` | Previous / next frame. |
+| `V` | Next view on the pill. |
+| `D` | Current frame, or a pixel diff against the frame before. |
+| `B` | Before / After, or Inline diff, in the Model view. |
+| `I` | Hide or show the sidebar. |
+
+Drag the scrubber at the bottom edge to move through the steps; its marks are steps and clock jumps. The sidebar lists the steps and, for a failed trial, the failure.
+
+## Export a video
+
+```sh
+tear view rec --video race.mp4
+tear view rec --video race.mp4 --node client --frame-ms 300
+```
+
+`--video <OUT.mp4>` renders the same pacing to an H.264 MP4 with ffmpeg, using single-threaded `-bitexact` flags so repeated exports are byte-identical. `--node NAME` keeps only one host's frames; `--frame-ms` and `--jump-pause-ms` change the pacing. `--port N` serves the player on a fixed port, and `--no-open` prints the URL without opening a browser (the default without a display).
+
+## The live tree: `--explore`
+
+```sh
+tear view --explore examples/two-host-race/chat.system.ts
+tear view --explore examples/rare-path-ts/rare-path.tear.ts
+tear view --explore examples/component-app/tests/combobox.tear.tsx --depth 12 --branches 3
+tear view --explore --host 'bun run my-host.ts'
+```
+
+`tear view --explore <FILE> [TEST]` starts the test's host (or hosts and their driver) and serves a live page over HTTP and SSE. Every node in its tree is a **real state of the real app**: expanding a choice steps the parked trial and records the result; jumping to a branch closes the trial and replays the path to the node's parent on the same warm host. It works for local-host tests (`*.tear.ts`, Rust crates, `--host`), process-host tests (`*.system.ts`) and components (`*.tear.tsx`).
+
+The page opens where the test is now:
+
+- **Behind you** is the path you walked, step by step: the past. Walk back to any state and choose differently; every branch off the path stays in the tree.
+- **Ahead** is the spine the server has explored from here: the future on the current path. A way on that hasn't been explored is marked with a dashed `+`; click it (or press → on it) and the server steps the real app, then keeps going.
+- **Under the pointer**, the stage shows that state instead of the present one, with its snapshots and each host's latest frame, so you can compare a future step or a side branch before walking to it. Hovering a branch previews it without stepping the app.
+
+| Control | Does |
+| --- | --- |
+| ↑ / ↓ | Aim at the previous or next way on from the present state. |
+| → / Enter | Walk one step along the spine; on an unexplored way on, explore it and stay where you are. |
+| ← | Walk one step back. |
+| Click a node | Walk to it; the stage shows it. |
+| **extend** | Ask the server for steps past the deepest state on the spine. |
+| **explore** | Ask for a state off the path: it grows where its `+` was, as a branch. |
+
+A state that fails shows its identity and message on the stage, and a state that replays to a different one than first seen is marked **diverged**: something a host does isn't under tear's control, which `--twice` would catch in a run too. A local-host test has no separate frames, so the stage is its Model view: the test's state at that step.
+
+Options:
+
+| Option | Meaning |
+| --- | --- |
+| `--depth N` | How deep the first exploration goes (default 20). |
+| `--branches B` | Side branches sampled off the spine (default 2). |
+| `--seed S` | Seed for the deterministic walks (default 1). |
+| `--cache DIR` | Persistent cache (default: a temp directory cleaned on exit). |
+| `--host CMD` | Drive any host command instead of a file. |
+| `--conditions C` | Bun export conditions for a TypeScript test, system or component. |
+| `--port N`, `--no-open` | As for a recording. |
+
+`--explore` is for looking, not for finding: it explores only the paths you ask for. To search thousands of trials, shrink and get a token, use [`tear test`](/tear-docs/mbt/guided-runs/).
+
+## Next
+
+- [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/): find and shrink the trial you record.
+- [Failures and identity](/tear-docs/mbt/failures/): what the failure under the state means.
+- [Browser apps](/tear-docs/mbt/browser/): screenshots in a recording, with no code of yours.
+- [Host protocol: recording](/tear-docs/reference/host-protocol/): the artifact and frame-series format.

@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tear.dev/pbt/spec/schemas/tape.schema.json",
+  "title": "tear-pbt ChoiceTape (PlainTape)",
+  "$defs": {
+    "u64String": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$",
+      "description": "Unsigned 64-bit integer serialized as base-10 string (0..=18446744073709551615)."
+    },
+    "choiceAtom": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "width",
+        "shrinkToward"
+      ],
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/u64String"
+        },
+        "width": {
+          "$ref": "#/$defs/u64String"
+        },
+        "shrinkToward": {
+          "$ref": "#/$defs/u64String"
+        }
+      }
+    },
+    "spanKind": {
+      "type": "string",
+      "enum": [
+        "arg",
+        "collection",
+        "elem",
+        "alt",
+        "custom"
+      ]
+    },
+    "span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "start",
+        "end"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/spanKind"
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "plainTape": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "atoms",
+        "spans"
+      ],
+      "properties": {
+        "kind": {
+          "const": "plain"
+        },
+        "atoms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/choiceAtom"
+          }
+        },
+        "spans": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/span"
+          }
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/plainTape"
+}

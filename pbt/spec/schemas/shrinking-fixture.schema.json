@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tear.dev/pbt/spec/schemas/shrinking-fixture.schema.json",
+  "title": "tear-pbt Shrinking Challenge Conformance Fixture File",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "family",
+    "version",
+    "cases"
+  ],
+  "properties": {
+    "family": {
+      "const": "shrinking"
+    },
+    "version": {
+      "const": 1
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 15,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "description",
+          "seed",
+          "maxRuns",
+          "maxShrinkTrials",
+          "generator",
+          "failurePredicate",
+          "requireExactTape",
+          "expectedMinimalValue",
+          "expectedMinimalTape",
+          "expectedMinimalToken"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "seed": {
+            "$ref": "tape.schema.json#/$defs/u64String"
+          },
+          "maxRuns": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxShrinkTrials": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "generator": {
+            "type": "object"
+          },
+          "failurePredicate": {
+            "type": "object"
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Runner capabilities this case needs (for example \"int128\"). A runner that does not advertise one skips the case as unsupported (§13.1)."
+          },
+          "requireExactTape": {
+            "type": "boolean"
+          },
+          "expectedMinimalValue": {},
+          "expectedMinimalTape": {
+            "$ref": "tape.schema.json#/$defs/plainTape"
+          },
+          "expectedMinimalToken": {
+            "type": "string",
+            "pattern": "^tpbt1_[A-Za-z0-9_-]+$"
+          },
+          "expectedSecondaryMinimalValues": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  }
+}

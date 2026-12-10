@@ -1,0 +1,13 @@
+[package]
+name = "tear-pbt-conformance"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The JSON-Lines conformance runner for tear-pbt: the Rust implementation's entry point for pbt/spec"
+publish = false
+
+[dependencies]
+tempfile = "3"
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+tear-pbt = { path = "../tear-pbt", version = "0.1.0" }
+tear-pbt-core = { path = "../tear-pbt-core", version = "0.1.0" }

@@ -1,0 +1,1842 @@
+//! Deterministic systems: several nodes driven by one test, with every message between them,
+//! every clock reading and every scheduling decision decided and recorded by the engine.
+//!
+//! A system is hosts (each with static nodes, and nodes it may create on demand), the test's fake
+//! services, and the links that say who may talk to whom ([SystemConfig]). The engine runs it as
+//! a [SystemRun] its caller drives, one [SystemNeed] at a time:
+//!
+//! - **The switch** holds every message nodes send, per connection and in order, and delivers one
+//!   ready item at a time.
+//! - **One clock** T (Unix-epoch nanoseconds from 2026-01-01): at global quiet, time advances to the
+//!   earliest timer within the step's horizon, unless the test holds it.
+//! - **Actions are route-keyed**: {"tui": ...} goes to node tui, {"llm": ...} to fake service
+//!   llm, {"env": ...} to the environment (hold, release, cut, restart, evict, advance).
+//! - **The driver** holds the test: it lists choices for a [World] of snapshots, open calls and
+//!   events, records the commands its act sends, receives each send's reply, and checks its
+//!   invariants at global quiet.
+//! - **Boot**: after open, the system settles in the default order before step 1.
+//! - **Pending sends** may stay pending across steps while an open fake-service call, held
+//!   traffic or a timer explains them; at the end of a trial any other fails as PendingAct
+//!   unless the test allows pending sends.
+//! - **Tokens and shrinking**: each step records its streams (switch, platform:<node>,
+//!   runtime:<node>, db:<node>); a failure shrinks its actions and then its streams, coarse to
+//!   fine.
+
+pub mod config;
+mod fabric;
+pub mod label;
+pub mod message;
+pub mod run;
+mod trial;
+
+pub use config::{HostDecl, Links, SystemConfig, DEFAULT_HORIZON_NS, DEFAULT_TURN_LIMIT, EPOCH_NS};
+pub use label::{message_label, path_pattern, timers_label};
+pub use message::{
+    Body, DoneAct, HeaderValue, Headers, HostError, HostErrorKind, HostEvent, HostReply, Message,
+    MessageKind, NodeInfo,
+};
+pub use run::{
+    drive_system, SystemAdapter, SystemAnswer, SystemNeed, SystemNext, SystemReply, SystemRun,
+    TurnItem,
+};
+pub use trial::{BootOutcome, StepCommand, StepNext, StepOutcome, SystemStepper};
+
+use crate::assert_diff::FieldDiff;
+use crate::guided::{ActionWeight, BatchProgress, Masks, ProgressCallback, StopCallback};
+use crate::schedule::{shrink_lists, ScheduleKind, ScheduleSpec, StreamStrategy, PCT_POINTS_FLOOR};
+use crate::tape::{decode_token, encode_token, stream_level, StatefulTape, StreamDecisions, Tape};
+use crate::test::{assert_operators, error_origin, known_bug_origin, Name};
+use run::SysPort;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use tear_pbt_core::shrink::{CandidateOutcome, ShrinkConfig};
+use tear_pbt_core::{FailureOrigin, SplitMix64, TokenDecodeError};
+use tear_protocol::{Event, ReplayDecision};
+use trial::{run_trial, Capture, Source, StepPoints, TrialOut};
+
+/// How a system run explores.
+pub struct SystemRunConfig<'a> {
+    /// Trials in the batch. One trial uses `seed` literally; more derive each trial's seed from
+    /// it by run index.
+    pub runs: usize,
+    pub seed: u64,
+    pub max_steps: usize,
+    /// Every stream's strategy, with per-stream overrides.
+    pub schedule: ScheduleSpec,
+    pub shrink: ShrinkConfig,
+    /// The planted bug sent to every host's open.
+    pub bug: Option<String>,
+    pub action_weights: &'a [ActionWeight],
+    pub masks: Masks,
+    /// Run every trial of an exploring batch instead of stopping at the first failure.
+    pub keep_going: bool,
+    /// Sends still pending at trial end are OK.
+    pub allow_pending: bool,
+    /// The test's id, kept in failure identities.
+    pub test_id: String,
+    /// Stops starting new trials once it returns true (the caller's time budget).
+    pub should_stop: Option<StopCallback>,
+    /// Called after each trial with the batch's counts so far.
+    pub progress: Option<ProgressCallback>,
+}
+
+impl Default for SystemRunConfig<'_> {
+    fn default() -> Self {
+        Self {
+            runs: 100,
+            seed: 0,
+            max_steps: 12,
+            schedule: ScheduleSpec::default(),
+            shrink: ShrinkConfig::default(),
+            bug: None,
+            action_weights: &[],
+            masks: Masks::Skip,
+            keep_going: false,
+            allow_pending: false,
+            test_id: String::new(),
+            should_stop: None,
+            progress: None,
+        }
+    }
+}
+
+/// One step of a system trial, for reports.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStep {
+    pub index: usize,
+    /// The route-keyed action.
+    pub action: Value,
+    /// Its route-qualified tag (tui/type).
+    pub tag: String,
+    /// The route it was sent to.
+    pub route: String,
+    /// The action's reply, when it replied in its own step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Value>,
+    /// The test's state after the step, when it keeps any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    /// Every node's snapshot at quiet, keyed by node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<Event>,
+    /// The failures this step reported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+    /// The step's decisions, stream by stream (deviations only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<StreamDecisions>,
+    /// Recorded switch decisions whose labels matched nothing and that applied by index.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fallbacks: usize,
+    /// Turns the step's settling took.
+    pub turns: usize,
+    /// The clock when the step started.
+    pub start_ns: u64,
+    /// The clock at the end of the step.
+    pub now_ns: u64,
+}
+
+const fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Why a system trial failed.
+#[derive(Clone, Debug, Serialize)]
+#[allow(clippy::large_enum_variant)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SystemFailureKind {
+    Assert {
+        step: Option<usize>,
+        phase: String,
+        name: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        observed: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pattern: Option<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        diffs: Vec<FieldDiff>,
+    },
+    KnownBug {
+        step: Option<usize>,
+        name: String,
+        /// The issue tracking it, when the test gave one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<String>,
+    },
+    Error {
+        step: Option<usize>,
+        phase: String,
+        message: String,
+    },
+    /// Traffic the system doesn't allow.
+    UnhookedTraffic {
+        step: Option<usize>,
+        from: String,
+        to: String,
+        reason: String,
+    },
+    /// The step took more turns than the limit; the last ones, oldest first.
+    NoQuiet {
+        step: Option<usize>,
+        turns: usize,
+        last: Vec<String>,
+    },
+    /// An env.advance jump exceeded its catch-up timer firing budget.
+    TimerStorm {
+        step: Option<usize>,
+        firings: usize,
+        limit: usize,
+        target_ns: u64,
+    },
+    /// A host failed a request, or its link broke.
+    NodeFailed {
+        step: Option<usize>,
+        node: String,
+        error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stack: Option<String>,
+    },
+    /// A send never got its reply and nothing left could produce it.
+    PendingAct {
+        step: usize,
+        host: String,
+        tag: String,
+    },
+    /// A node read a clock or set a timer around the virtual clock.
+    UnhookedTime {
+        step: Option<usize>,
+        node: String,
+        reason: String,
+    },
+    /// A node did work while being observed.
+    SettleDidWork { step: Option<usize>, node: String },
+    /// An action whose route is no node, fake service or env action.
+    UnknownRoute { step: usize, action: String },
+}
+
+impl SystemFailureKind {
+    /// The failure's identities, primary first.
+    pub fn origins(&self, test_id: &str) -> Vec<FailureOrigin> {
+        let o = |op: String, verdict: &str| FailureOrigin::new(test_id, op, verdict);
+        match self {
+            Self::Assert { name, diffs, .. } => assert_operators(name, diffs)
+                .into_iter()
+                .map(|op| o(op, "assert"))
+                .collect(),
+            Self::KnownBug { name, .. } => vec![known_bug_origin(test_id, name)],
+            Self::Error { phase, .. } => vec![error_origin(test_id, phase)],
+            Self::UnhookedTraffic { from, to, .. } => {
+                vec![o(
+                    format!("unhooked-traffic:{from}>{to}"),
+                    "unhookedTraffic",
+                )]
+            }
+            Self::NoQuiet { .. } => vec![o("no-quiet".to_owned(), "noQuiet")],
+            Self::TimerStorm { .. } => vec![o("timer-storm".to_owned(), "timerStorm")],
+            Self::UnhookedTime { node, .. } => {
+                vec![o(format!("unhooked-time:{node}"), "unhookedTime")]
+            }
+            Self::NodeFailed { node, .. } => vec![o(format!("node:{node}"), "nodeFailed")],
+            Self::PendingAct { host, tag, .. } => {
+                vec![o(format!("pending-act:{host}:{tag}"), "pendingAct")]
+            }
+            Self::SettleDidWork { node, .. } => {
+                vec![o(format!("settle-did-work:{node}"), "settleDidWork")]
+            }
+            Self::UnknownRoute { .. } => vec![o("unknown-route".to_owned(), "unknownRoute")],
+        }
+    }
+
+    /// The primary identity.
+    pub fn origin(&self, test_id: &str) -> FailureOrigin {
+        self.origins(test_id)
+            .into_iter()
+            .next()
+            .expect("an identity")
+    }
+
+    /// The step it fired at, if any.
+    pub fn step(&self) -> Option<usize> {
+        match self {
+            Self::Assert { step, .. }
+            | Self::KnownBug { step, .. }
+            | Self::Error { step, .. }
+            | Self::UnhookedTraffic { step, .. }
+            | Self::NoQuiet { step, .. }
+            | Self::TimerStorm { step, .. }
+            | Self::NodeFailed { step, .. }
+            | Self::UnhookedTime { step, .. }
+            | Self::SettleDidWork { step, .. } => *step,
+            Self::PendingAct { step, .. } | Self::UnknownRoute { step, .. } => Some(*step),
+        }
+    }
+
+    /// A one-line description.
+    pub fn message(&self) -> String {
+        let at = |step: Option<usize>| {
+            step.map_or_else(
+                || "at the start".to_owned(),
+                |s| format!("at step {}", s + 1),
+            )
+        };
+        match self {
+            Self::Assert {
+                step,
+                phase,
+                name,
+                message,
+                ..
+            } => format!("{phase} assertion {name} failed {}: {message}", at(*step)),
+            Self::KnownBug { step, name, .. } => format!("known bug {name} {}", at(*step)),
+            Self::Error {
+                step,
+                phase,
+                message,
+            } => format!("{phase} error {}: {message}", at(*step)),
+            Self::UnhookedTraffic {
+                step,
+                from,
+                to,
+                reason,
+            } => format!("unhooked traffic {from}>{to} {}: {reason}", at(*step)),
+            Self::NoQuiet { step, turns, .. } => {
+                format!("no quiet after {turns} turns {}", at(*step))
+            }
+            Self::TimerStorm {
+                step,
+                firings,
+                limit,
+                ..
+            } => format!("timer storm {firings} > {limit} {}", at(*step)),
+            Self::NodeFailed {
+                step, node, error, ..
+            } => format!("node {node} failed {}: {error}", at(*step)),
+            Self::PendingAct { step, host, tag } => {
+                format!("pending act {tag} on {host} at step {}", step + 1)
+            }
+            Self::UnhookedTime { step, node, reason } => {
+                format!("unhooked time on {node} {}: {reason}", at(*step))
+            }
+            Self::SettleDidWork { step, node } => {
+                format!("node {node} did work while observed {}", at(*step))
+            }
+            Self::UnknownRoute { step, action } => {
+                format!("unknown route for {action} at step {}", step + 1)
+            }
+        }
+    }
+}
+
+/// A failure found in a system, shrunk.
+#[derive(Clone, Debug)]
+pub struct SystemFailure {
+    pub seed: u64,
+    pub run_index: usize,
+    pub origin: FailureOrigin,
+    pub kind: SystemFailureKind,
+    pub steps: Vec<SystemStep>,
+    pub replay_token: String,
+    /// The trial as found, before shrinking.
+    pub unshrunk_token: String,
+    pub unshrunk_steps: usize,
+    pub shrink_trials: usize,
+}
+
+impl SystemFailure {
+    /// Deviations per stream in the shrunk case.
+    pub fn deviations(&self) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        for s in &self.steps {
+            for st in &s.streams {
+                *out.entry(st.stream.clone()).or_insert(0) += st.decisions.len();
+            }
+        }
+        out
+    }
+}
+
+/// A failing trial of an exploring batch, as found (unshrunk).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemOccurrence {
+    pub origin: FailureOrigin,
+    pub run_index: usize,
+    pub seed: u64,
+    pub step: Option<usize>,
+    pub replay_token: String,
+}
+
+/// What an exploring system run found.
+#[derive(Clone, Debug)]
+pub struct SystemReport {
+    pub runs_executed: usize,
+    pub total_steps: usize,
+    pub total_turns: usize,
+    pub failure: Option<SystemFailure>,
+    pub failures: Vec<SystemFailure>,
+    pub failed_runs: usize,
+    pub occurrences: Vec<SystemOccurrence>,
+    pub masked: BTreeMap<Name, usize>,
+    /// The issue tracking each masked bug, when its test gave one.
+    pub masked_issues: BTreeMap<Name, String>,
+    pub last_token: String,
+    /// The batch stopped for its stop callback before it ran every trial.
+    pub stopped_early: bool,
+}
+
+/// One de-framed wire part produced by a fake-service delivery step, for static test export.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportServiceFrame {
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Headers::is_empty")]
+    pub headers: Headers,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<Body>,
+}
+
+/// Fake-service delivery details captured for a single step during export replay.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportServiceStep {
+    pub service: String,
+    /// The open call's engine id (llm#1).
+    pub call: String,
+    pub method: String,
+    pub path: String,
+    pub part: crate::test::ReplyPart,
+    pub frames: Vec<ExportServiceFrame>,
+}
+
+/// Export-ready metadata for one step of a replayed system trial.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemExportStep {
+    pub index: usize,
+    pub route: String,
+    pub inner: Value,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_step: Option<ExportServiceStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switch_decisions: Vec<ReplayDecision>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platform_decisions: BTreeMap<String, Vec<ReplayDecision>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_decisions: BTreeMap<String, Vec<ReplayDecision>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub db_decisions: BTreeMap<String, Vec<ReplayDecision>>,
+}
+
+/// What one replayed trial did.
+#[derive(Clone, Debug)]
+pub struct SystemTrialReport {
+    pub failure: Option<(FailureOrigin, SystemFailureKind)>,
+    pub steps: Vec<SystemStep>,
+    pub export_steps: Vec<SystemExportStep>,
+    /// The test's state at boot.
+    pub boot_state: Option<Value>,
+    pub token: String,
+    /// What the switch did with every message, and the trial's events, each entry stamped with
+    /// its step: kept only by [replay_system_traced].
+    pub trace: Vec<Value>,
+    pub masked: BTreeMap<Name, usize>,
+    /// The issue tracking each masked bug, when its test gave one.
+    pub masked_issues: BTreeMap<Name, String>,
+    pub turns: usize,
+}
+
+type Payload = (SystemFailureKind, Vec<SystemStep>);
+
+/// Explores sys with the test behind the driver: up to rc.runs trials; the first failure is
+/// shrunk (with [SystemRunConfig::keep_going], every distinct failure is shrunk).
+pub fn explore_system<'a>(
+    sys: &'a SystemConfig,
+    rc: &'a SystemRunConfig<'a>,
+) -> SystemRun<'a, SystemReport> {
+    SystemRun::new(sys.routes(), async move |port| {
+        explore(&port, sys, rc).await
+    })
+}
+
+/// Replays the trial token records.
+pub fn replay_system<'a>(
+    sys: &'a SystemConfig,
+    rc: &'a SystemRunConfig<'a>,
+    token: &str,
+) -> Result<SystemRun<'a, SystemTrialReport>, TokenDecodeError> {
+    replay_with(sys, rc, token, Capture::from(true))
+}
+
+/// Replays the trial token records, keeping the switch's trace too.
+pub fn replay_system_traced<'a>(
+    sys: &'a SystemConfig,
+    rc: &'a SystemRunConfig<'a>,
+    token: &str,
+) -> Result<SystemRun<'a, SystemTrialReport>, TokenDecodeError> {
+    replay_with(
+        sys,
+        rc,
+        token,
+        Capture {
+            export: true,
+            trace: true,
+        },
+    )
+}
+
+fn replay_with<'a>(
+    sys: &'a SystemConfig,
+    rc: &'a SystemRunConfig<'a>,
+    token: &str,
+    capture: Capture,
+) -> Result<SystemRun<'a, SystemTrialReport>, TokenDecodeError> {
+    let (seed, tape) = stateful(token)?;
+    Ok(SystemRun::new(sys.routes(), async move |port| {
+        let out = replay_trial(&port, sys, rc, seed, &tape, None, capture).await;
+        SystemTrialReport {
+            failure: out.failure.map(|k| (k.origin(&rc.test_id), k)),
+            token: encode_token(seed, &Tape::Stateful(out.tape)),
+            steps: out.steps,
+            export_steps: out.export_steps,
+            boot_state: out.boot_state,
+            trace: out.trace,
+            masked: out.masked,
+            masked_issues: out.masked_issues,
+            turns: out.turns,
+        }
+    }))
+}
+
+/// Replays the trial token records and, if it fails, shrinks it.
+pub fn shrink_system<'a>(
+    sys: &'a SystemConfig,
+    rc: &'a SystemRunConfig<'a>,
+    token: &str,
+) -> Result<SystemRun<'a, Option<SystemFailure>>, TokenDecodeError> {
+    let (seed, tape) = stateful(token)?;
+    Ok(SystemRun::new(sys.routes(), async move |port| {
+        let out = replay_trial(&port, sys, rc, seed, &tape, None, false).await;
+        let kind = out.failure.clone()?;
+        Some(shrunk(&port, sys, rc, seed, 0, out, kind).await)
+    }))
+}
+
+/// A replay of a token as given (`--replay` or `--shrink`), or a shrink candidate, whose
+/// steps were cut and so may offer fewer choices than their frames recorded.
+fn replay_source(tape: &StatefulTape, explicit: bool) -> Source<'_> {
+    if explicit {
+        Source::Replay { tape }
+    } else {
+        Source::Candidate { tape }
+    }
+}
+
+async fn replay_trial(
+    port: &SysPort,
+    sys: &SystemConfig,
+    rc: &SystemRunConfig<'_>,
+    seed: u64,
+    tape: &StatefulTape,
+    target: Option<&FailureOrigin>,
+    capture: impl Into<Capture>,
+) -> TrialOut {
+    let capture: Capture = capture.into();
+    let explicit = target.is_none();
+    let out = run_trial(port, sys, rc, seed, replay_source(tape, explicit), capture).await;
+    if out.unmatched.is_empty() {
+        return out;
+    }
+    if let (Some(target), Some(k)) = (target, &out.failure) {
+        if &k.origin(&rc.test_id) == target {
+            return out;
+        }
+    }
+    let mut by_index = tape.clone();
+    let mut flagged: BTreeMap<usize, usize> = BTreeMap::new();
+    for (i, step, ds) in &out.unmatched {
+        let Some(frame) = by_index.steps.get_mut(*i) else {
+            continue;
+        };
+        let list: Vec<ReplayDecision> = frame
+            .stream("switch")
+            .iter()
+            .map(|d| {
+                if ds.contains(d) {
+                    ReplayDecision {
+                        among: None,
+                        nth: None,
+                        ..d.clone()
+                    }
+                } else {
+                    d.clone()
+                }
+            })
+            .collect();
+        frame.set_stream("switch", list);
+        flagged.insert(*step, ds.len());
+    }
+    let mut again = run_trial(
+        port,
+        sys,
+        rc,
+        seed,
+        replay_source(&by_index, explicit),
+        capture,
+    )
+    .await;
+    for (i, n) in flagged {
+        if let Some(s) = again.steps.get_mut(i) {
+            s.fallbacks = n;
+        }
+    }
+    again
+}
+
+fn stateful(token: &str) -> Result<(u64, StatefulTape), TokenDecodeError> {
+    let decoded = decode_token(token)?;
+    match decoded.tape {
+        Tape::Stateful(t) => Ok((decoded.seed, t)),
+        Tape::Plain(_) => Err(TokenDecodeError(
+            "a system needs a stateful token".to_owned(),
+        )),
+    }
+}
+
+async fn explore(port: &SysPort, sys: &SystemConfig, rc: &SystemRunConfig<'_>) -> SystemReport {
+    if let Err(e) = sys.validate() {
+        panic!("invalid system: {e}");
+    }
+    let mut batch = SystemBatch::new(rc);
+    loop {
+        if batch.should_stop() {
+            break;
+        }
+        let Some(run) = batch.next_run() else {
+            break;
+        };
+        let trial = batch_trial(port, sys, rc, run, batch.points()).await;
+        batch.commit(trial);
+    }
+    conclude(port, sys, rc, &batch).await
+}
+
+/// The choice points the earlier trials of a batch made, by stream and action tag.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchPoints(StepPoints);
+
+/// One trial of an exploring batch, run on its own by [explore_system_trial].
+#[derive(Clone)]
+pub struct BatchTrial {
+    run: usize,
+    seed: u64,
+    carried: BatchPoints,
+    out: TrialOut,
+}
+
+impl BatchTrial {
+    pub const fn run(&self) -> usize {
+        self.run
+    }
+
+    pub const fn failed(&self) -> bool {
+        self.out.failure.is_some()
+    }
+
+    pub fn token(&self) -> String {
+        encode_token(self.seed, &Tape::Stateful(self.out.tape.clone()))
+    }
+}
+
+/// An exploring batch, its trials taken in order.
+#[derive(Clone)]
+pub struct SystemBatch {
+    runs: usize,
+    next: usize,
+    keep_going: bool,
+    schedule: ScheduleSpec,
+    points: BatchPoints,
+    report: SystemReport,
+    found: Vec<BatchTrial>,
+    stopped: bool,
+    test_id: String,
+    should_stop: Option<StopCallback>,
+    progress: Option<ProgressCallback>,
+}
+
+impl SystemBatch {
+    pub fn new(rc: &SystemRunConfig<'_>) -> Self {
+        Self {
+            runs: rc.runs.max(1),
+            next: 0,
+            keep_going: rc.keep_going,
+            schedule: rc.schedule.clone(),
+            points: BatchPoints::default(),
+            report: SystemReport {
+                runs_executed: 0,
+                total_steps: 0,
+                total_turns: 0,
+                failure: None,
+                failures: Vec::new(),
+                failed_runs: 0,
+                occurrences: Vec::new(),
+                masked: BTreeMap::new(),
+                masked_issues: BTreeMap::new(),
+                last_token: String::new(),
+                stopped_early: false,
+            },
+            found: Vec::new(),
+            stopped: false,
+            test_id: rc.test_id.clone(),
+            should_stop: rc.should_stop.clone(),
+            progress: rc.progress.clone(),
+        }
+    }
+
+    pub const fn runs(&self) -> usize {
+        self.runs
+    }
+
+    pub const fn taken(&self) -> usize {
+        self.report.runs_executed
+    }
+
+    pub fn next_run(&self) -> Option<usize> {
+        if self.stopped || (!self.keep_going && !self.found.is_empty()) || self.next >= self.runs {
+            None
+        } else {
+            Some(self.next)
+        }
+    }
+
+    /// Whether the stop callback says to start no more trials.
+    pub fn should_stop(&self) -> bool {
+        self.should_stop.as_ref().is_some_and(StopCallback::reached)
+    }
+
+    /// Whether the stop callback ended the batch before its last trial (rather than a failure).
+    pub fn stopped_early(&self) -> bool {
+        let failure_stop = !self.keep_going && !self.found.is_empty();
+        self.next < self.runs && !self.stopped && !failure_stop && self.should_stop()
+    }
+
+    pub fn points(&self) -> BatchPoints {
+        self.points.clone()
+    }
+
+    pub const fn keeps_going(&self) -> bool {
+        self.keep_going
+    }
+
+    pub fn takes(&self, trial: &BatchTrial) -> bool {
+        self.next_run() == Some(trial.run) && trial.carried == self.points
+    }
+
+    pub fn takes_run(&self, run: usize, carried: &BatchPoints) -> bool {
+        self.next_run() == Some(run) && *carried == self.points
+    }
+
+    pub fn commit(&mut self, trial: BatchTrial) {
+        assert!(self.takes(&trial), "trial {} is not the next", trial.run);
+        let out = &trial.out;
+        for ((stream, tag), n) in &out.points {
+            let pct = matches!(
+                self.schedule.for_stream(stream),
+                StreamStrategy::Strategy(s) if s.kind == ScheduleKind::Pct
+            );
+            if pct && *n > PCT_POINTS_FLOOR {
+                let most = self
+                    .points
+                    .0
+                    .entry((stream.clone(), tag.clone()))
+                    .or_insert(0);
+                *most = (*most).max(*n);
+            }
+        }
+        let r = &mut self.report;
+        r.runs_executed += 1;
+        let last = trial.run + 1 == self.runs;
+        if (self.keep_going && last)
+            || (!self.keep_going && self.found.is_empty() && (last || out.failure.is_some()))
+        {
+            r.last_token = trial.token();
+        }
+        r.total_steps += out.steps.len();
+        r.total_turns += out.turns;
+        for (bug, n) in &out.masked {
+            *r.masked.entry(bug.clone()).or_insert(0) += n;
+        }
+        for (bug, issue) in &out.masked_issues {
+            r.masked_issues
+                .entry(bug.clone())
+                .or_insert_with(|| issue.clone());
+        }
+        self.next += 1;
+        if out.stop_batch {
+            self.stopped = true;
+        }
+        if let Some(kind) = &out.failure {
+            let origin = kind.origin(&self.test_id);
+            r.failed_runs += 1;
+            r.occurrences.push(SystemOccurrence {
+                origin: origin.clone(),
+                run_index: trial.run,
+                seed: trial.seed,
+                step: kind.step(),
+                replay_token: trial.token(),
+            });
+            let seen = self.found.iter().any(|t| {
+                t.out
+                    .failure
+                    .as_ref()
+                    .is_some_and(|k| k.origin(&self.test_id) == origin)
+            });
+            if !seen {
+                self.found.push(trial);
+            }
+        }
+        if let Some(progress) = &self.progress {
+            progress.report(BatchProgress {
+                runs: self.report.runs_executed,
+                total: self.runs,
+                failures: self.report.failed_runs,
+            });
+        }
+    }
+}
+
+/// Runs trial run of the batch rc explores, from carried, on hosts of its own.
+pub fn explore_system_trial<'a>(
+    sys: &'a SystemConfig,
+    rc: &'a SystemRunConfig<'a>,
+    run: usize,
+    carried: BatchPoints,
+) -> SystemRun<'a, BatchTrial> {
+    if let Err(e) = sys.validate() {
+        panic!("invalid system: {e}");
+    }
+    SystemRun::new(sys.routes(), async move |port| {
+        batch_trial(&port, sys, rc, run, carried).await
+    })
+}
+
+/// The report of a batch whose trials are all taken.
+pub fn finish_system_batch<'a>(
+    sys: &'a SystemConfig,
+    rc: &'a SystemRunConfig<'a>,
+    batch: &'a SystemBatch,
+) -> SystemRun<'a, SystemReport> {
+    if let Err(e) = sys.validate() {
+        panic!("invalid system: {e}");
+    }
+    assert!(
+        batch.next_run().is_none() || batch.should_stop(),
+        "the batch still has trial {:?} to take",
+        batch.next_run()
+    );
+    SystemRun::new(sys.routes(), async move |port| {
+        conclude(&port, sys, rc, batch).await
+    })
+}
+
+async fn batch_trial(
+    port: &SysPort,
+    sys: &SystemConfig,
+    rc: &SystemRunConfig<'_>,
+    run: usize,
+    carried: BatchPoints,
+) -> BatchTrial {
+    let seed = if rc.runs == 1 {
+        rc.seed
+    } else {
+        crate::guided::run_seed(rc.seed, run)
+    };
+    let out = run_trial(
+        port,
+        sys,
+        rc,
+        seed,
+        Source::Explore {
+            rng: SplitMix64::new(seed),
+            max_steps: rc.max_steps,
+            points: carried.0.clone(),
+        },
+        false,
+    )
+    .await;
+    BatchTrial {
+        run,
+        seed,
+        carried,
+        out,
+    }
+}
+
+async fn conclude(
+    port: &SysPort,
+    _sys: &SystemConfig,
+    rc: &SystemRunConfig<'_>,
+    batch: &SystemBatch,
+) -> SystemReport {
+    let mut report = batch.report.clone();
+    report.stopped_early = batch.stopped_early();
+    if !batch.found.is_empty() {
+        for t in &batch.found {
+            let kind = t.out.failure.clone().expect("a failing trial");
+            let f = shrunk(port, _sys, rc, t.seed, t.run, t.out.clone(), kind).await;
+            report.failures.push(f);
+        }
+        report.failure = report.failures.first().cloned();
+    }
+    report
+}
+
+async fn shrunk(
+    port: &SysPort,
+    sys: &SystemConfig,
+    rc: &SystemRunConfig<'_>,
+    seed: u64,
+    run_index: usize,
+    found: TrialOut,
+    kind: SystemFailureKind,
+) -> SystemFailure {
+    let origin = kind.origin(&rc.test_id);
+    let unshrunk_token = encode_token(seed, &Tape::Stateful(found.tape.clone()));
+    let unshrunk_steps = found.steps.len();
+    let (tape, (kind, steps), trials) = shrink_trial(
+        port,
+        sys,
+        rc,
+        seed,
+        &origin,
+        found.tape,
+        (kind, found.steps),
+    )
+    .await;
+    SystemFailure {
+        seed,
+        run_index,
+        origin,
+        kind,
+        steps,
+        replay_token: encode_token(seed, &Tape::Stateful(tape)),
+        unshrunk_token,
+        unshrunk_steps,
+        shrink_trials: trials,
+    }
+}
+
+async fn candidate(
+    port: &SysPort,
+    sys: &SystemConfig,
+    rc: &SystemRunConfig<'_>,
+    seed: u64,
+    target: &FailureOrigin,
+    tape: &StatefulTape,
+) -> CandidateOutcome<StatefulTape, Payload> {
+    let out = replay_trial(port, sys, rc, seed, tape, Some(target), false).await;
+    match out.failure {
+        None => CandidateOutcome::NonFailing {
+            effective_tape: out.tape,
+        },
+        Some(k) => {
+            let origins = k.origins(&rc.test_id);
+            let origin = if origins.contains(target) {
+                target.clone()
+            } else {
+                origins[0].clone()
+            };
+            CandidateOutcome::Failed {
+                origin,
+                effective_tape: out.tape,
+                value: (k, out.steps),
+            }
+        }
+    }
+}
+
+async fn shrink_trial(
+    port: &SysPort,
+    sys: &SystemConfig,
+    rc: &SystemRunConfig<'_>,
+    seed: u64,
+    target: &FailureOrigin,
+    tape: StatefulTape,
+    value: Payload,
+) -> (StatefulTape, Payload, usize) {
+    let same = async |cand: &StatefulTape| match candidate(port, sys, rc, seed, target, cand).await
+    {
+        CandidateOutcome::Failed {
+            origin,
+            effective_tape,
+            value,
+        } if &origin == target => Some((effective_tape, value)),
+        _ => None,
+    };
+    let (tape, value, coarse) = shrink_steps_coarse(
+        tape,
+        value,
+        rc.shrink,
+        |v: &Payload| v.1.iter().map(|s| s.tag.clone()).collect(),
+        same,
+    )
+    .await;
+    let rest = ShrinkConfig {
+        max_trials: rc.shrink.max_trials.saturating_sub(coarse),
+        ..rc.shrink
+    };
+    let primary = crate::shrink::shrink_stateful_async(
+        tape,
+        value,
+        target,
+        rest,
+        async |cand: &StatefulTape| candidate(port, sys, rc, seed, target, cand).await,
+    )
+    .await;
+    let mut trials = coarse + primary.trials;
+    let (mut tape, mut value) = (primary.best_tape, primary.best_value);
+    'windows: loop {
+        let len = tape.steps.len();
+        for size in (2..len).rev() {
+            for start in 0..=len - size {
+                if trials >= rc.shrink.max_trials {
+                    break 'windows;
+                }
+                let mut cand = tape.clone();
+                cand.steps.drain(start..start + size);
+                trials += 1;
+                if let CandidateOutcome::Failed {
+                    origin,
+                    effective_tape,
+                    value: v,
+                } = candidate(port, sys, rc, seed, target, &cand).await
+                {
+                    if &origin == target && effective_tape.steps.len() < len {
+                        tape = effective_tape;
+                        value = v;
+                        continue 'windows;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    if rc.shrink.max_trials == 0 {
+        return (tape, value, trials);
+    }
+    let budget = rc.shrink.max_trials.saturating_sub(trials);
+    let (tape, value, more) =
+        shrink_streams(
+            tape,
+            value,
+            budget,
+            async |cand: &StatefulTape| match candidate(port, sys, rc, seed, target, cand).await {
+                CandidateOutcome::Failed {
+                    origin,
+                    effective_tape,
+                    value,
+                } if &origin == target => Some((effective_tape, value)),
+                _ => None,
+            },
+        )
+        .await;
+    trials += more;
+    (tape, value, trials)
+}
+
+/// Steps a failing tape needs at least for the coarse step passes.
+const COARSE_MIN_STEPS: usize = 6;
+
+/// Coarse step deletion, before the per-step search.
+pub(crate) async fn shrink_steps_coarse<T>(
+    mut best: StatefulTape,
+    mut value: T,
+    cfg: ShrinkConfig,
+    tags: impl Fn(&T) -> Vec<String>,
+    mut run: impl AsyncFnMut(&StatefulTape) -> Option<(StatefulTape, T)>,
+) -> (StatefulTape, T, usize) {
+    let (mut trials, mut stalls) = (0usize, 0usize);
+    let budget_ok =
+        |trials: usize, stalls: usize| trials < cfg.max_trials && stalls < cfg.max_stalls;
+    macro_rules! attempt {
+        ($cand:expr) => {{
+            trials += 1;
+            match run(&$cand).await {
+                Some((t, v)) if t.steps.len() < best.steps.len() => {
+                    best = t;
+                    value = v;
+                    stalls = 0;
+                    true
+                }
+                _ => {
+                    stalls += 1;
+                    false
+                }
+            }
+        }};
+    }
+    let order = {
+        let tags = tags(&value);
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for t in &tags {
+            match counts.iter_mut().find(|(c, _)| c == t) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((t.clone(), 1)),
+            }
+        }
+        if tags.len() != best.steps.len() || counts.len() < 2 {
+            Vec::new()
+        } else {
+            counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+            counts
+                .into_iter()
+                .filter(|(_, n)| *n >= 2)
+                .map(|(t, _)| t)
+                .collect()
+        }
+    };
+    for tag in order {
+        if best.steps.len() < COARSE_MIN_STEPS || !budget_ok(trials, stalls) {
+            break;
+        }
+        let now = tags(&value);
+        if now.len() != best.steps.len() || now.iter().filter(|t| **t == tag).count() < 2 {
+            continue;
+        }
+        let mut cand = best.clone();
+        cand.steps = best
+            .steps
+            .iter()
+            .zip(&now)
+            .filter(|(_, t)| **t != tag)
+            .map(|(f, _)| f.clone())
+            .collect();
+        if cand.steps.is_empty() {
+            continue;
+        }
+        attempt!(cand);
+    }
+    let mut n = 2usize;
+    while best.steps.len() >= COARSE_MIN_STEPS && budget_ok(trials, stalls) {
+        let len = best.steps.len();
+        let size = len.div_ceil(n.min(len));
+        if size < 2 {
+            break;
+        }
+        let mut dropped = false;
+        let mut start = 0;
+        while start < len && budget_ok(trials, stalls) {
+            let end = (start + size).min(len);
+            if end - start >= 2 {
+                let mut cand = best.clone();
+                cand.steps.drain(start..end);
+                if attempt!(cand) {
+                    dropped = true;
+                    break;
+                }
+            }
+            start = end;
+        }
+        if dropped {
+            n = (n - 1).max(2);
+        } else if size <= 2 {
+            break;
+        } else {
+            n *= 2;
+        }
+    }
+    (best, value, trials)
+}
+
+fn stream_names(tape: &StatefulTape) -> Vec<String> {
+    let mut names: Vec<String> = tape
+        .steps
+        .iter()
+        .flat_map(|f| f.streams.iter().map(|s| s.stream.clone()))
+        .collect();
+    names.sort_by(|a, b| crate::tape::stream_order(a, b));
+    names.dedup();
+    names
+}
+
+/// Shrinks a failing tape's decision streams (its actions stay).
+pub async fn shrink_streams<T>(
+    mut best: StatefulTape,
+    mut value: T,
+    max_trials: usize,
+    mut run: impl AsyncFnMut(&StatefulTape) -> Option<(StatefulTape, T)>,
+) -> (StatefulTape, T, usize) {
+    let mut trials = 0usize;
+    if stream_names(&best).len() >= 2 && trials < max_trials {
+        let mut cand = best.clone();
+        for f in &mut cand.steps {
+            f.streams.clear();
+        }
+        trials += 1;
+        if let Some((t, v)) = run(&cand).await {
+            best = t;
+            value = v;
+        }
+    }
+    for name in stream_names(&best) {
+        if trials >= max_trials {
+            break;
+        }
+        let mut cand = best.clone();
+        for f in &mut cand.steps {
+            f.set_stream(&name, Vec::new());
+        }
+        if cand == best {
+            continue;
+        }
+        trials += 1;
+        if let Some((t, v)) = run(&cand).await {
+            best = t;
+            value = v;
+        }
+    }
+    let mut level = 0u8;
+    while level <= crate::tape::MAX_STREAM_LEVEL {
+        let layout: Vec<(usize, String)> = best
+            .steps
+            .iter()
+            .enumerate()
+            .flat_map(|(i, f)| {
+                f.streams
+                    .iter()
+                    .filter(|s| stream_level(&s.stream) == level)
+                    .map(move |s| (i, s.stream.clone()))
+            })
+            .collect();
+        if layout.is_empty() || trials >= max_trials {
+            level += 1;
+            continue;
+        }
+        let lists: Vec<Vec<ReplayDecision>> = layout
+            .iter()
+            .map(|(i, s)| best.steps[*i].stream(s).to_vec())
+            .collect();
+        let read = |t: &StatefulTape| -> Vec<Vec<ReplayDecision>> {
+            layout
+                .iter()
+                .map(|(i, s)| {
+                    t.steps
+                        .get(*i)
+                        .map_or_else(Vec::new, |f| f.stream(s).to_vec())
+                })
+                .collect()
+        };
+        let mut truncated = false;
+        let (_, spent) = shrink_lists(
+            lists,
+            max_trials - trials,
+            async |cand: &[Vec<ReplayDecision>]| {
+                if truncated {
+                    return None;
+                }
+                let mut t = best.clone();
+                for ((i, s), l) in layout.iter().zip(cand) {
+                    if let Some(f) = t.steps.get_mut(*i) {
+                        f.set_stream(s, l.clone());
+                    }
+                }
+                let (eff, v) = run(&t).await?;
+                truncated = eff.steps.len() < best.steps.len();
+                let lists = read(&eff);
+                best = eff;
+                value = v;
+                Some(lists)
+            },
+        )
+        .await;
+        trials += spent;
+        if !truncated {
+            level += 1;
+        }
+    }
+    (best, value, trials)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::message::{Message, MessageKind};
+    use crate::system::run::{SystemAnswer, SystemReply};
+    use crate::test::ChoiceWire;
+    use serde_json::json;
+    use tear_protocol::{DriverReply, DriverReplyOutcome, FailureWire};
+
+    #[derive(Default)]
+    struct FakeSystem {
+        bug_planted: bool,
+        a_flag: bool,
+        b_flag: bool,
+        a_sent: bool,
+        sends: u32,
+        closed: bool,
+    }
+
+    fn quiet_driver() -> SystemReply {
+        Ok(SystemAnswer::Driver(DriverReply {
+            id: 0,
+            outcome: DriverReplyOutcome::Plain,
+            state: None,
+        }))
+    }
+
+    fn quiet_host() -> SystemReply {
+        Ok(SystemAnswer::Host(HostReply::quiet()))
+    }
+
+    fn raw(value: Value) -> Box<serde_json::value::RawValue> {
+        serde_json::value::to_raw_value(&value).unwrap()
+    }
+
+    /// The default act of these fake drivers: every drawn action goes to its route as a send.
+    fn send_all(actions: &[Value], sends: &mut u32) -> SystemReply {
+        let mut commands = Vec::new();
+        for action in actions {
+            let Some(route) = action.as_object().and_then(|o| o.keys().next()) else {
+                continue;
+            };
+            *sends += 1;
+            commands.push(json!({
+                "send": {
+                    "host": route,
+                    "action": action[route],
+                    "id": format!("{route}#{sends}"),
+                }
+            }));
+        }
+        Ok(SystemAnswer::Driver(DriverReply {
+            id: 0,
+            outcome: DriverReplyOutcome::Result(raw(json!({ "commands": commands }))),
+            state: None,
+        }))
+    }
+
+    impl SystemAdapter for FakeSystem {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::Open { host, bug, .. } => {
+                    self.bug_planted = bug.as_deref() == Some("drop");
+                    if host == "a" {
+                        self.a_flag = false;
+                        self.a_sent = false;
+                    } else {
+                        self.b_flag = false;
+                    }
+                    quiet_host()
+                }
+                SystemNeed::Act { node, .. } => {
+                    if node == "a" {
+                        self.a_flag = true;
+                        self.a_sent = true;
+                        let mut reply = HostReply::quiet();
+                        reply.result = Some(json!({ "ok": true }));
+                        reply.out.push(Message {
+                            seq: 0,
+                            conn: "a/1".to_owned(),
+                            from: "a".to_owned(),
+                            to: "b".to_owned(),
+                            kind: MessageKind::Request {
+                                method: "POST".to_owned(),
+                                url: "http://b.tear.test/x".to_owned(),
+                                headers: Headers::new(),
+                                body: None,
+                            },
+                        });
+                        Ok(SystemAnswer::Host(reply))
+                    } else {
+                        let mut reply = HostReply::quiet();
+                        reply.result = Some(json!({}));
+                        Ok(SystemAnswer::Host(reply))
+                    }
+                }
+                SystemNeed::Turn { item, .. } => {
+                    if let TurnItem::Deliver(m) = item {
+                        if m.to == "b" && !self.bug_planted {
+                            self.b_flag = true;
+                        }
+                    }
+                    quiet_host()
+                }
+                SystemNeed::Settle { node, .. } => {
+                    let flag = if node == "a" {
+                        self.a_flag
+                    } else {
+                        self.b_flag
+                    };
+                    let mut reply = HostReply::quiet();
+                    reply.result = Some(json!({ "flag": flag }));
+                    Ok(SystemAnswer::Host(reply))
+                }
+                SystemNeed::Close { .. } => {
+                    self.closed = true;
+                    quiet_host()
+                }
+                SystemNeed::DriverOpen { bug, .. } => {
+                    self.bug_planted = bug.is_some();
+                    Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Plain,
+                        state: Some(raw(json!({ "open": true }))),
+                    }))
+                }
+                SystemNeed::DriverChoices { world } => {
+                    let choices = if world.step == 1 && !self.a_sent {
+                        vec![ChoiceWire::Exact {
+                            weight: None,
+                            action: raw(json!({ "a": { "kind": "go" } })),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Result(raw(json!({ "choices": choices }))),
+                        state: None,
+                    }))
+                }
+                SystemNeed::DriverAct { actions, .. } => send_all(&actions, &mut self.sends),
+                SystemNeed::DriverReply { .. } => quiet_driver(),
+                SystemNeed::DriverCheck { world } => {
+                    let a = world.snapshots.get("a").map(|v| v.get()).unwrap_or("");
+                    let b = world.snapshots.get("b").map(|v| v.get()).unwrap_or("");
+                    let flags_differ = a.contains("\"flag\":true") && b.contains("\"flag\":false");
+                    if flags_differ {
+                        let failure = FailureWire {
+                            name: Some("flags-agree".to_owned()),
+                            message: "true != false".to_owned(),
+                            expected: Some(raw(json!({ "flag": true }))),
+                            observed: Some(raw(json!({ "flag": false }))),
+                            pattern: None,
+                            known_bug: false,
+                            issue: None,
+                        };
+                        Ok(SystemAnswer::Driver(DriverReply {
+                            id: 0,
+                            outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                                kind: tear_protocol::ErrorKind::Assert,
+                                message: "flags-agree: true != false".to_owned(),
+                                stack: None,
+                                failure: Some(failure),
+                                phase: None,
+                            }),
+                            state: None,
+                        }))
+                    } else {
+                        quiet_driver()
+                    }
+                }
+                SystemNeed::DriverClose => quiet_driver(),
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+
+    fn sys() -> SystemConfig {
+        SystemConfig::new([("a", vec!["a"]), ("b", vec!["b"])], Vec::<String>::new())
+            .links(Links::default().allow("a", ["b"]))
+    }
+
+    fn rc() -> SystemRunConfig<'static> {
+        SystemRunConfig {
+            runs: 1,
+            seed: 1,
+            max_steps: 3,
+            bug: Some("drop".to_owned()),
+            shrink: ShrinkConfig {
+                max_trials: 20,
+                max_stalls: 10,
+            },
+            keep_going: false,
+            ..SystemRunConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_system_trial_finds_a_bug_with_a_fake_driver_and_hosts() {
+        let mut hosts = FakeSystem::default();
+        let report = drive_system(explore_system(&sys(), &rc()), &mut hosts);
+        let failure = report.failure.expect("the planted bug is found");
+        assert_eq!(failure.origin.operator, "assert:flags-agree@/flag");
+        assert!(hosts.closed, "the hosts were closed");
+        assert!(!failure.replay_token.is_empty());
+
+        let mut replay = FakeSystem::default();
+        let replayed = drive_system(
+            replay_system(&sys(), &rc(), &failure.replay_token).expect("a token"),
+            &mut replay,
+        );
+        assert_eq!(
+            replayed.failure.map(|(o, _)| o),
+            Some(failure.origin.clone())
+        );
+    }
+
+    #[test]
+    fn a_step_that_fails_its_check_keeps_the_snapshot_it_checked() {
+        let sys = sys();
+        let rc = rc();
+        let mut stepper = SystemStepper::new(&sys, &rc, 1);
+        let mut hosts = FakeSystem::default();
+        let booted = loop {
+            match stepper.next() {
+                StepNext::Need(need) => stepper.report(hosts.answer(need)),
+                StepNext::Booted(boot) => break boot,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert!(booted.failure.is_none(), "{:?}", booted.failure);
+        stepper.send(StepCommand::Step {
+            choice: 0,
+            frame: None,
+        });
+        let stepped = loop {
+            match stepper.next() {
+                StepNext::Need(need) => stepper.report(hosts.answer(need)),
+                StepNext::Stepped(step) => break step,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let failure = stepped.failure.expect("the check fails");
+        assert_eq!(failure.origin("test").operator, "assert:flags-agree@/flag");
+        let snapshot = stepped
+            .step
+            .snapshot
+            .expect("the failing step keeps a snapshot");
+        assert_eq!(
+            snapshot,
+            json!({ "a": { "flag": true }, "b": { "flag": false } }),
+            "the snapshot the failing check saw, not the boot's"
+        );
+    }
+
+    #[test]
+    fn the_same_system_passes_fixed() {
+        let mut hosts = FakeSystem::default();
+        let report = drive_system(
+            explore_system(&sys(), &SystemRunConfig { bug: None, ..rc() }),
+            &mut hosts,
+        );
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+    }
+
+    /// Fails the check on two paths once the app saw "late".
+    #[derive(Default)]
+    struct TwoPaths {
+        late: bool,
+        sends: u32,
+    }
+
+    impl SystemAdapter for TwoPaths {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::Open { .. } | SystemNeed::Turn { .. } | SystemNeed::Close { .. } => {
+                    quiet_host()
+                }
+                SystemNeed::Act { action, .. } => {
+                    if action["kind"] == json!("late") {
+                        self.late = true;
+                    }
+                    let mut r = HostReply::quiet();
+                    r.result = Some(json!({}));
+                    Ok(SystemAnswer::Host(r))
+                }
+                SystemNeed::Settle { .. } => {
+                    let mut r = HostReply::quiet();
+                    r.result = Some(json!({ "late": self.late }));
+                    Ok(SystemAnswer::Host(r))
+                }
+                SystemNeed::DriverOpen { .. } => quiet_driver(),
+                SystemNeed::DriverAct { actions, .. } => send_all(&actions, &mut self.sends),
+                SystemNeed::DriverReply { .. } => quiet_driver(),
+                SystemNeed::DriverChoices { .. } => Ok(SystemAnswer::Driver(DriverReply {
+                    id: 0,
+                    outcome: DriverReplyOutcome::Result(raw(json!({
+                        "choices": [{ "action": { "app": { "kind": "late" } } }]
+                    }))),
+                    state: None,
+                })),
+                SystemNeed::DriverCheck { .. } => {
+                    if !self.late {
+                        return quiet_driver();
+                    }
+                    let failure = FailureWire {
+                        name: Some("late".to_owned()),
+                        message: "1 != 0".to_owned(),
+                        expected: Some(raw(json!({ "early": 0, "late": false }))),
+                        observed: Some(raw(json!({ "early": 1, "late": true }))),
+                        pattern: None,
+                        known_bug: false,
+                        issue: None,
+                    };
+                    Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                            kind: tear_protocol::ErrorKind::Assert,
+                            message: "late: 1 != 0".to_owned(),
+                            stack: None,
+                            failure: Some(failure),
+                            phase: None,
+                        }),
+                        state: None,
+                    }))
+                }
+                SystemNeed::DriverClose => quiet_driver(),
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct BadChoices {
+        invalid: bool,
+        throw: bool,
+        sends: u32,
+    }
+
+    impl SystemAdapter for BadChoices {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::Open { .. } | SystemNeed::Turn { .. } | SystemNeed::Close { .. } => {
+                    quiet_host()
+                }
+                SystemNeed::Act { .. } | SystemNeed::Settle { .. } => {
+                    let mut r = HostReply::quiet();
+                    r.result = Some(json!({}));
+                    Ok(SystemAnswer::Host(r))
+                }
+                SystemNeed::DriverOpen { .. }
+                | SystemNeed::DriverCheck { .. }
+                | SystemNeed::DriverClose => quiet_driver(),
+                SystemNeed::DriverAct { actions, .. } => send_all(&actions, &mut self.sends),
+                SystemNeed::DriverReply { .. } => quiet_driver(),
+                SystemNeed::DriverChoices { .. } => {
+                    if self.throw {
+                        return Ok(SystemAnswer::Driver(DriverReply {
+                            id: 0,
+                            outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                                kind: tear_protocol::ErrorKind::Assert,
+                                message: "choices broke".to_owned(),
+                                stack: None,
+                                failure: Some(FailureWire {
+                                    message: "choices broke".to_owned(),
+                                    ..FailureWire::default()
+                                }),
+                                phase: None,
+                            }),
+                            state: None,
+                        }));
+                    }
+                    let choices = if self.invalid {
+                        json!([{ "name": "bad", "gen": { "kind": "nope" } }])
+                    } else {
+                        json!([])
+                    };
+                    Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Result(raw(json!({ "choices": choices }))),
+                        state: None,
+                    }))
+                }
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+
+    /// Fails an act with a non-JSON state, the way the driver reports it.
+    #[derive(Default)]
+    struct StatePhase;
+
+    impl SystemAdapter for StatePhase {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::DriverOpen { .. }
+                | SystemNeed::DriverReply { .. }
+                | SystemNeed::DriverCheck { .. }
+                | SystemNeed::DriverClose => quiet_driver(),
+                SystemNeed::Open { .. }
+                | SystemNeed::Act { .. }
+                | SystemNeed::Turn { .. }
+                | SystemNeed::Close { .. } => quiet_host(),
+                SystemNeed::Settle { .. } => {
+                    let mut r = HostReply::quiet();
+                    r.result = Some(json!({}));
+                    Ok(SystemAnswer::Host(r))
+                }
+                SystemNeed::DriverChoices { world } => {
+                    let choices = if world.step == 1 {
+                        vec![json!({ "action": { "app": { "kind": "go" } } })]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Result(raw(json!({ "choices": choices }))),
+                        state: None,
+                    }))
+                }
+                SystemNeed::DriverAct { .. } => Ok(SystemAnswer::Driver(DriverReply {
+                    id: 0,
+                    outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                        kind: tear_protocol::ErrorKind::Defect,
+                        message: "state.n is a bigint; convert it first".to_owned(),
+                        stack: None,
+                        phase: Some("state".to_owned()),
+                        failure: None,
+                    }),
+                    state: None,
+                })),
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_state_error_keeps_its_phase() {
+        let sys = SystemConfig::new([("app", vec!["app"])], Vec::<String>::new());
+        let report = drive_system(explore_system(&sys, &rc()), &mut StatePhase);
+        let failure = report.failure.expect("the state report fails the trial");
+        assert_eq!(failure.origin.operator, "error:state");
+        assert!(
+            failure.kind.message().starts_with("state error"),
+            "{}",
+            failure.kind.message()
+        );
+    }
+
+    #[test]
+    fn an_invalid_system_choice_fails_the_choices_phase() {
+        let sys = SystemConfig::new([("app", vec!["app"])], Vec::<String>::new());
+        let mut hosts = BadChoices {
+            invalid: true,
+            ..BadChoices::default()
+        };
+        let report = drive_system(explore_system(&sys, &rc()), &mut hosts);
+        match report.failure.map(|f| f.kind) {
+            Some(SystemFailureKind::Error { phase, message, .. }) => {
+                assert_eq!(phase, "choices");
+                assert!(message.contains("generator"), "{message}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_choices_failure_at_system_boot_is_reported() {
+        let sys = SystemConfig::new([("app", vec!["app"])], Vec::<String>::new());
+        let rc = rc();
+        let mut stepper = SystemStepper::new(&sys, &rc, 1);
+        let mut hosts = BadChoices {
+            throw: true,
+            ..BadChoices::default()
+        };
+        let booted = loop {
+            match stepper.next() {
+                StepNext::Need(need) => stepper.report(hosts.answer(need)),
+                StepNext::Booted(boot) => break boot,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let failure = booted.failure.expect("choices() failed");
+        assert_eq!(failure.origin("test").operator, "assert:choices");
+        assert!(booted.choices.is_empty());
+    }
+
+    #[test]
+    fn a_shrink_candidate_keeps_a_target_that_is_one_of_its_origins() {
+        let sys = SystemConfig::new([("app", vec!["app"])], Vec::<String>::new());
+        let rc = SystemRunConfig {
+            runs: 1,
+            seed: 1,
+            max_steps: 2,
+            test_id: "two-paths".to_owned(),
+            ..SystemRunConfig::default()
+        };
+        let frame = crate::tape::StepFrame::new(
+            crate::tape::StepPhase::Fuzz,
+            tear_pbt_core::ChoiceAtom::new(0, 1, 0),
+            tear_pbt_core::PlainTape::default(),
+            Vec::new(),
+        );
+        let tape = StatefulTape {
+            header: Default::default(),
+            steps: vec![frame.clone(), frame],
+        };
+        let target = FailureOrigin::new("two-paths", "assert:late@/late", "assert");
+        let sys_ref = &sys;
+        let rc_ref = &rc;
+        let tape_ref = &tape;
+        let target_ref = &target;
+        let run = SystemRun::new(sys.routes(), async move |port| {
+            candidate(&port, sys_ref, rc_ref, 1, target_ref, tape_ref).await
+        });
+        let out = drive_system(run, &mut TwoPaths::default());
+        match out {
+            CandidateOutcome::Failed { origin, .. } => {
+                assert_eq!(
+                    origin, target,
+                    "the candidate's second identity is still the target"
+                );
+            }
+            CandidateOutcome::NonFailing { .. } => panic!("the candidate fails"),
+        }
+    }
+
+    /// Cutting steps shortens the driver's `choices()`, so a candidate's recorded position can
+    /// be past the list it is offered. That clamps, as it did before stale replays were an error.
+    #[test]
+    fn a_shrink_candidate_whose_choice_is_no_longer_offered_clamps_instead_of_erroring() {
+        let sys = sys();
+        let rc = SystemRunConfig {
+            test_id: "clamped".to_owned(),
+            ..rc()
+        };
+        let tape = StatefulTape {
+            header: Default::default(),
+            steps: vec![crate::tape::StepFrame::new(
+                crate::tape::StepPhase::Fuzz,
+                tear_pbt_core::ChoiceAtom::new(5, 8, 0),
+                tear_pbt_core::PlainTape::default(),
+                Vec::new(),
+            )],
+        };
+        let target = FailureOrigin::new("clamped", "assert:flags-agree@/flag", "assert");
+        let sys_ref = &sys;
+        let rc_ref = &rc;
+        let tape_ref = &tape;
+        let target_ref = &target;
+        let run = SystemRun::new(sys.routes(), async move |port| {
+            candidate(&port, sys_ref, rc_ref, 1, target_ref, tape_ref).await
+        });
+        let out = drive_system(run, &mut FakeSystem::default());
+        match out {
+            CandidateOutcome::Failed { origin, .. } => {
+                assert_eq!(
+                    origin, target,
+                    "the clamped candidate runs the planted failure, not error:choices"
+                );
+            }
+            CandidateOutcome::NonFailing { .. } => {
+                panic!("the clamped candidate runs the planted failure");
+            }
+        }
+    }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "tear-example-rare-path-ts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "test:tear": "tear test rare-path.tear.ts --runs 300 && tear test rare-path-triaged.tear.ts --runs 100 --plant-bug",
+    "typecheck": "tsc --noEmit",
+    "measure": "bun bench/measure.ts"
+  },
+  "dependencies": {
+    "@anomaly/tear": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3"
+  }
+}

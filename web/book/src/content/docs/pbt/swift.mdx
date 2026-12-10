@@ -1,0 +1,450 @@
+---
+title: Swift
+description: Write property-based tests in Swift with TearPBT and run them in Swift Testing or XCTest.
+sidebar:
+  order: 4
+---
+
+import { Aside, Tabs, TabItem, LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+`TearPBT` is tear's property-based testing library for Swift 6. It has no external dependencies and comes with adapters for Swift Testing (`TearPBTSwiftTesting`) and XCTest (`TearPBTXCTest`). This page covers installing it, writing your first property, the generators, what you can do inside a property, the test-framework adapters and configuration.
+
+The [TypeScript](/tear-docs/pbt/typescript/) and [Rust](/tear-docs/pbt/rust/) pages have the same sections in the same order.
+
+Scripts that only need values, or a property's results as data, don't need a test runner: see [Generating data and scripts](/tear-docs/pbt/data-generation/) for `sample`, the report (`checkProperty` returns a `PropertyReport`), labels, coverage requirements and per-generator edge cases.
+
+<Aside type="tip" title="When to use this">
+Use `TearPBT` for Swift code you can call from a test: parsers, formatters, value types, reducers and other functions you can state a rule about.
+
+**When not to:** to test something stateful with sequences of actions (a Swift app through its public surface, an actor with racing calls), that is model-based testing: write a [model](/tear-docs/mbt/overview/) and a [Swift host](/tear-docs/mbt/hosts/).
+</Aside>
+
+## Install
+
+`TearPBT` needs Swift 6.2 on Linux (tested with 6.2.3 on x86-64) and targets macOS 15 and iOS 18. Its engine is tear's Rust core, shipped prebuilt inside the package, so you need no Rust toolchain: a static-library artifact bundle on Linux (x86-64 and arm64, which is why Linux needs 6.2) and an XCFramework on Apple platforms (arm64 Macs, iOS devices and the arm64 iOS simulator). The Apple libraries are built but **not yet tested on Apple hardware**, and Intel Macs and the x86-64 simulator aren't included yet. It's built from the tear repository's root `Package.swift`. The quickest start is to let `tear init` create a package that depends on it:
+
+```sh
+tear init MySwiftProps --lang swift
+cd MySwiftProps
+swift test
+```
+
+It writes a library target, a test target and this manifest:
+
+```swift title="Package.swift"
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "MySwiftProps",
+    platforms: [.macOS(.v15), .iOS(.v18)],
+    dependencies: [
+        .package(name: "TearPBT", path: "/path/to/tear"),
+    ],
+    targets: [
+        .target(name: "MySwiftProps"),
+        .testTarget(
+            name: "MySwiftPropsTests",
+            dependencies: [
+                .byName(name: "MySwiftProps"),
+                .product(name: "TearPBT", package: "TearPBT"),
+                .product(name: "TearPBTSwiftTesting", package: "TearPBT"),
+            ]
+        ),
+    ]
+)
+```
+
+Run outside a checkout, `tear init` uses `.package(url: "https://github.com/anomalyco/tear", from: "0.3.1")` instead. Releases are tagged `v<version>`, which SwiftPM reads as the same semantic version, and a URL dependency's identity is the repository name, so name the products with `package: "tear"`: `.product(name: "TearPBT", package: "tear")` (a local package keeps its `name: "TearPBT"`). For XCTest, depend on the `TearPBTXCTest` product instead of (or as well as) `TearPBTSwiftTesting`.
+
+| Product | What it gives you |
+|---|---|
+| `TearPBT` | Generators (`Gen`), `checkProperty`, `sample` / `regenerate`, `assume` / `collect` / `target`, replay tokens |
+| `TearPBTSwiftTesting` | The `.tearProperty(…)` trait for `@Test` and `@Suite` |
+| `TearPBTXCTest` | `assertProperty` and `assertPropertyAsync` for `XCTestCase` |
+
+## Your first property
+
+```swift title="Tests/MySwiftPropsTests/MySwiftPropsTests.swift"
+import Testing
+import TearPBT
+import TearPBTSwiftTesting
+
+@Test(.tearProperty())
+func reverseTwice() throws {
+    try checkProperty(.array(.int(in: -100...100), maxLength: 16)) { cx, xs in
+        try cx.assert(Array(xs.reversed().reversed()) == xs)
+    }
+}
+```
+
+- `checkProperty(gen) { cx, value in … }` takes one generator and a closure. The closure gets a context `cx`, then the generated value. To generate several values, combine up to eight with `Gen.tuple`, or use `Gen.record`.
+- It runs pinned examples, saved failures, 100 random cases and, if one fails, the shrinker. Then it throws the failure report.
+- `.tearProperty()` makes Swift Testing show that report as an issue and attach the replay token.
+
+<Aside type="caution" title="Fail by throwing">
+tear only sees a failure that's thrown out of the closure. Use `try cx.assert(…)`, `try #require(…)` or any thrown error. `#expect(…)` records an issue but doesn't throw, so tear can't shrink it. The test that `tear init` generates is the one above, with `try cx.assert`.
+</Aside>
+
+## Finding a bug
+
+Here is a run-length encoder with a planted bug: `decode` reads each count as one digit.
+
+```swift title="Tests/MySwiftPropsTests/RLETests.swift"
+import Testing
+import TearPBT
+import TearPBTSwiftTesting
+
+func encode(_ s: String) -> String {
+    var out = ""
+    var rest = Substring(s)
+    while let first = rest.first {
+        let run = rest.prefix { $0 == first }
+        out += "\(run.count)\(first)"
+        rest = rest.dropFirst(run.count)
+    }
+    return out
+}
+
+func decode(_ s: String) -> String {
+    let chars = Array(s)
+    var out = ""
+    var i = 0
+    while i + 1 < chars.count {
+        let n = Int(String(chars[i])) ?? 0
+        out += String(repeating: chars[i + 1], count: n)
+        i += 2
+    }
+    return out
+}
+
+@Test(.tearProperty())
+func rleRoundTrip() throws {
+    // Mostly "a", with some "b", so long runs are likely.
+    let text = Gen.string(of: Gen.frequency([(weight: 4, gen: Gen.constant("a")), (weight: 1, gen: Gen.constant("b"))]), maxLength: 40)
+
+    try checkProperty(text) { cx, s in
+        cx.collect(s.isEmpty ? "empty" : "non-empty")
+        try cx.assert(decode(encode(s)) == s, "round trip changed \(s.debugDescription)")
+    }
+}
+```
+
+`swift test` fails and records an issue with the same report sections as every tear library: the verdict and shrink summary, the minimal counterexample (ten `"a"`s, the shortest input with a two-digit run), the `collect` table, where the failure was saved, and the replay command:
+
+```text
+  Replay natively:  PBT_REPLAY=tpbt1_… swift test --filter …
+```
+
+When the failure has no token, such as a `FilterTooMuch` or `InsufficientCoverage` health check, the last line is `Replay seed:      PBT_SEED=<seed> swift test --filter …` instead.
+
+The token is also attached to the test as `replay-token.txt`. See the [TypeScript page](/tear-docs/pbt/typescript/#finding-a-bug) for this report in full, and [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) for what each line means.
+
+## Generators
+
+A `Gen<Value>` describes how to build a value from random choices. tear records every choice, which is what lets it [shrink](/tear-docs/pbt/shrinking-and-replay/) any value you build. The constructors are static members of `Gen`, so you can write them with a leading dot where the type is known:
+
+| Generator | Produces | Shrinks toward |
+|---|---|---|
+| `Gen.constant(v)` | always `v` | |
+| `.bool(p:)` | `Bool`, true with probability `p` in `0.0...1.0` (default 0.5) | `false` |
+| `.int(in: a...b, origin:)`, `.int(min:max:origin:)` | `Int` | `origin`, else 0 or the bound nearest it |
+| `.int8(in:origin:)`, `.int16(…)`, `.int32(…)` | fixed-width signed integers, full type range by default | `origin`, else 0 or the bound nearest it |
+| `.int64(in:origin:)`, `.uint64(in:origin:)` | full 64-bit ranges | same |
+| `.uint(in:origin:)`, `.uint8(…)`, `.uint16(…)`, `.uint32(…)` | fixed-width unsigned integers, full type range by default | `origin`, else the lower bound |
+| `.float32(in:allowNaN:allowInfinity:allowNegativeZero:)` | `Float` | simple values like 0 and 1 |
+| `.float64(in:allowNaN:allowInfinity:allowNegativeZero:)` | `Double` | simple values like 0 and 1 |
+| `.string(minLength:maxLength:charset:)` | `String` of Unicode scalars (default max 64); charset `.unicode` (default), `.ascii`, `.asciiPrintable`, `.alphanumeric` | shorter, simpler characters |
+| `.string(of: g, minLength:maxLength:)` | `String` of Characters drawn from `g` (default max 64), for your own alphabet | fewer, simpler characters |
+| `.character(charset:)` | one `Character` holding a single Unicode scalar from the charset (default `.unicode`) | `"a"`, the charset's simplest scalar |
+| `.unicodeScalar(charset:)` | the same scalar as `.character(charset:)`, typed `Unicode.Scalar` | `"a"` |
+| `.bytes(minLength:maxLength:)` | `Data` | shorter, zero bytes |
+| `.array(g, minLength:maxLength:)` | arrays (default max 32) | fewer, simpler elements |
+| `.set(g, …)`, `.uniqueArray(g, …)`, `.uniqueArray(g, …, by: key)`, `.dictionary(k, v, …)` | sets, arrays with unique elements (or unique keys, for elements that aren't `Hashable`), dictionaries | fewer entries |
+| `Gen.tuple(g1, …, gn)` (2 to 8) | tuples | each element |
+| `Gen.record { d in … }` | your own types, field by field with `try d.draw(g)` | each field |
+| `Gen.oneOf([g1, g2, …])` | a value from one branch | the first branch |
+| `Gen.constantFrom(v1, v2, …)` | one of these values | the first value |
+| `Gen.frequency([(w, g), …])` | a weighted choice | the first branch |
+| `Gen.option(g)` | `nil` once in five, otherwise a value from `g` | `nil` |
+| `Gen.recursive(maxDepth:base:extend:)` | trees (default depth 5) | `base` leaves |
+| `Gen.label(name, g)`, `g.label(name)` | the same values as `g`, counting `name` like `cx.collect(name)` each time `g` is drawn | as `g` |
+| `Gen.edges(g, on)`, `g.edges(on)` | the same values as `g`, with the 1-in-8 edge-case bias switched on or off inside it (on by default) | as `g` |
+
+Probabilities are checked when the generator is built: `.bool(p:)` traps unless `p` is in `0.0...1.0`, `NaN` included, rather than silently clamping.
+
+Ranges are inclusive (`.int(in: 0...3)` returns 0 to 3). Strings count length in Unicode scalars (`unicodeScalars.count`), not grapheme clusters, the same as the other languages. `.string(of:)` instead counts the Characters it draws from your generator; because a `String` joins adjacent grapheme clusters (writing `"a"` then a combining accent gives one Character), its own `count` can be smaller than the number drawn. `Gen.set`, `Gen.dictionary` and `Gen.uniqueArray` deduplicate with the spec's canonical floating-point equality: every `NaN` counts as one element or key and `-0.0` equals `+0.0`, even though Swift's own `Double.nan == Double.nan` is false. The key recurses into arrays, sets and dictionaries, so a `NaN` inside a composite element or key is canonical too. Every generator also has `.map`, `.filter(maxTries:_:)` (16 tries by default) and `.flatMap`. Types conforming to `Arbitrary` (`Bool`, `Int`, the fixed-width integers `Int8`–`Int64` and `UInt`–`UInt64` including `UInt` itself, `Float`, `Double`, `String`, `Character`, `Unicode.Scalar`, `Data`, and arrays, sets, dictionaries and optionals of them) have a default generator, `Int.arbitrary`. `Int.arbitrary` draws the whole `Int` range from origin 0: the same draws as `Gen.int(in: Int.min...Int.max)`, so failures shrink toward 0.
+
+```swift
+import TearPBT
+
+struct User: Sendable {
+    let id: Int
+    let email: String
+    let admin: Bool
+
+    static let gen = Gen.record { d in
+        User(
+            id: try d.draw(.int(in: 1...10_000)),
+            email: try d.draw(.string(minLength: 1, maxLength: 12, charset: .alphanumeric)) + "@example.com",
+            admin: try d.draw(.bool(p: 0.1))
+        )
+    }
+}
+
+// Mostly small sizes, sometimes large ones.
+let size = Gen.frequency([
+    (weight: 9, gen: Gen.int(in: 0...9)),
+    (weight: 1, gen: Gen.int(in: 1_000...9_999)),
+])
+
+let even = Gen.int(in: 0...100).filter { $0 % 2 == 0 }
+```
+
+Swift has no derive macro for generators: a `swift-syntax` macro made clean builds about 6.6 times slower, so it was left out. Use `Gen.record`, which shrinks each field on its own.
+
+## Inside a property
+
+The context `cx` comes first in the closure:
+
+| Call | What it does |
+|---|---|
+| `try cx.assume(cond)` or `try assume(cond)` | Discards this case if `cond` is false. Use it for rare preconditions. |
+| `cx.collect(tag, category:)` | Counts how often a tag appears, so you can see what you're testing. |
+| `try cx.target(score, label:)` | Asks tear to search for inputs that maximize `score` after the random phase. |
+| `try cx.assert(cond, message)`, `try cx.fail(message)` | Fail the case. |
+
+The same calls exist as `PBT.assume`, `PBT.collect` and `PBT.target` for code that doesn't have `cx` at hand.
+
+Pin cases with `examples:`. They run first. `.xfail(value)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`.
+
+```swift title="Tests/MySwiftPropsTests/PercentTests.swift"
+@Test(.tearProperty())
+func percentagesAddUpTo100() throws {
+    try checkProperty(
+        .array(.int(in: 0...1_000), minLength: 1, maxLength: 8),
+        examples: [.case([1, 1, 1]), .case([0, 5])]  // [1, 1, 1] is the classic rounding trap
+    ) { cx, counts in
+        try cx.assume(counts.contains { $0 > 0 })
+        cx.collect(counts.count == 1 ? "one bucket" : "several buckets")
+        try cx.target(Double(counts.count), label: "buckets")
+        try cx.assert(toPercentages(counts).reduce(0, +) == 100)
+    }
+}
+```
+
+With `showStats: true` or `PBT_STATS=1`, a passing run prints the `collect` table.
+
+## Test-framework adapters
+
+<Tabs syncKey="swift-runner">
+  <TabItem label="Swift Testing">
+
+Attach `.tearProperty(profile:seed:maxRuns:showStats:)` to a `@Test` or a whole `@Suite`, and call `checkProperty` inside:
+
+```swift
+import Testing
+import TearPBT
+import TearPBTSwiftTesting
+
+@Test(.tearProperty(profile: .nightly, seed: 42))
+func additionCommutes() throws {
+    try checkProperty(Gen.tuple(Gen.int(in: -1_000...1_000), Gen.int(in: -1_000...1_000))) { cx, pair in
+        try cx.assert(pair.0 + pair.1 == pair.1 + pair.0)
+    }
+}
+```
+
+On failure the trait records the report with `Issue.record` and attaches `replay-token.txt`.
+
+  </TabItem>
+  <TabItem label="XCTest">
+
+In an `XCTestCase`, call `assertProperty`. It reports failures with `XCTFail` at the call site:
+
+```swift
+import XCTest
+import TearPBT
+import TearPBTXCTest
+
+final class MathTests: XCTestCase {
+    func testAdditionCommutes() {
+        assertProperty(
+            Gen.tuple(Gen.int(in: -1_000...1_000), Gen.int(in: -1_000...1_000)),
+            in: self,
+            profile: .pr,
+            seed: 42
+        ) { cx, pair in
+            try cx.assert(pair.0 + pair.1 == pair.1 + pair.0)
+        }
+    }
+}
+```
+
+On Apple platforms the token is attached as an `XCTAttachment`. On Linux, pass `failureInterceptor:` to receive it yourself.
+
+`assertProperty` takes the same `coverage:` requirements as `checkProperty`, or a whole `config: PropertyConfig`, and returns the passing `PropertyReport` (`nil` when it recorded a failure):
+
+```swift
+let config = PropertyConfig(seed: 42, failureDir: "none").cover("small", 20)
+let report = assertProperty(Gen.int(in: 0...100), in: self, config: config) { cx, n in
+    cx.collect(n <= 50 ? "small" : "large")
+    try cx.assert(n >= 0)
+}
+XCTAssertEqual(report?.status, .passed)
+```
+
+For an `async` body, call `assertPropertyAsync` with the same options:
+
+```swift
+func testEchoesWhatItStored() async {
+    let report = await assertPropertyAsync(Gen.string(maxLength: 20), in: self) { cx, key in
+        let store = Store()
+        await store.put(key, "v")
+        try cx.assert(await store.get(key) == "v")
+    }
+    XCTAssertEqual(report?.status, .passed)
+}
+```
+
+  </TabItem>
+</Tabs>
+
+### Expected failures
+
+To keep a property that fails today, for a known bug you haven't fixed, wrap it in Swift Testing's `withKnownIssue`. The test passes with a known issue while the property fails, and reports that the known issue is gone once the bug is fixed:
+
+```swift
+@Test func knownBugSumsPast100() {
+    withKnownIssue("#123: sums past 100 are rejected") {
+        try checkProperty(
+            Gen.tuple(Gen.int(in: 0...100), Gen.int(in: 0...100)),
+            config: PropertyConfig(failureDir: "none")
+        ) { cx, pair in
+            try cx.assert(pair.0 + pair.1 <= 100)
+        }
+    }
+}
+```
+
+In XCTest, wrap `assertProperty` in `XCTExpectFailure` (Apple platforms). The property still runs its full search and shrink each time; turning off the failure database keeps the known failure out of `.tear-failures/`. To pin one known-bad *input* instead, use `examples: [.xfail(value)]`.
+
+You can also run a property without a test framework, from an executable target or a script:
+
+{/* check: swift */}
+```swift
+import TearPBT
+
+try checkProperty(
+    .array(.int(in: -1000...1000), maxLength: 16),
+    config: PropertyConfig(seed: 42, failureDir: "none")
+) { cx, xs in
+    try cx.assert(Array(xs.reversed().reversed()) == xs)
+}
+```
+
+Outside a test framework, `checkProperty` throws the failure report.
+
+A boolean predicate can stand in for the body, with the options below or a `config:`. Returning `false` fails with `AssertionFailed`; the minimal counterexample gets its own report section, so the `Detail:` line stays `predicate returned false`, and `PBT_MAX_VALUE_CHARS` caps both.
+
+## Configuration
+
+`checkProperty` takes options as parameters, or as one `PropertyConfig`:
+
+```swift
+try checkProperty(
+    .string(maxLength: 32),
+    testId: "parser-round-trip",
+    profile: .nightly,
+    seed: 42,
+    maxRuns: 250,
+    suppressHealthChecks: [.tooSlow],
+    showStats: true
+) { cx, s in
+    try cx.assert(parse(format(s)) == s)
+}
+
+// The same, plus a failure directory and a coverage requirement, as a PropertyConfig:
+let config = PropertyConfig(
+    testId: "parser-round-trip",
+    seed: 42,
+    failureDir: "none",
+    maxRuns: 250,
+    targetSteps: 10,
+    maxShrinkTrials: 500,
+    maxShrinkStalls: 100,
+    slowCaseMs: 500,
+    maxValueChars: 2_000
+)
+    .cover("non-empty", 50)
+// checkProperty returns a PropertyReport (@discardableResult).
+```
+
+`failureDir` chooses where failures are saved (`"none"` turns saving off), and `PBT_FAILURE_DIR` in the process environment still wins over it. `environment` replaces the process environment for the run: leave it unset so the shell's `PBT_*` variables keep overriding code, and pass it only when the property should be isolated from them.
+
+Only `.filterTooMuch`, `.dataTooLarge` and `.tooSlow` can be suppressed. The built-in profiles are `.pr`, `.nightly` and `.replay`:
+
+| Profile | Runs | Shrink trials | Use it for |
+|---|---|---|---|
+| `.pr` | 100 | 1,000 | Every commit and pull request |
+| `.nightly` | 1,000 | 5,000 | Scheduled deep runs |
+| `.replay` | 1 | 0 | Rerunning one token |
+
+Make your own with `Profile(name: "fast-ci", maxRuns: 20, targetSteps: 0)`.
+
+To change one property's budget instead of making a profile, pass `maxRuns:` to `checkProperty`, `checkPropertyAsync`, `.tearProperty(maxRuns:)` or `assertProperty`, or set `maxRuns`, `targetSteps`, `maxShrinkTrials`, `maxShrinkStalls`, `slowCaseMs` (with `.some(nil)` to remove the limit) or `maxValueChars` on `PropertyConfig`. Each overrides the configured profile for that property; `PBT_PROFILE` picks a profile whose budgets they don't touch, and `PBT_MAX_RUNS` and `PBT_MAX_VALUE_CHARS` still win.
+
+Environment variables override code:
+
+| Variable | Effect |
+|---|---|
+| `PBT_PROFILE` | Use this profile for every property |
+| `PBT_SEED` | Pin the seed (decimal or `0x` hex) |
+| `PBT_REPLAY` | Run only this `tpbt1_…` token, once, without shrinking |
+| `PBT_FAILURE_DIR` | Move `.tear-failures/`, or `none` to turn saving off |
+| `PBT_STATS` | `1` or `true` prints the `collect` table on passing runs |
+| `PBT_MAX_RUNS` | Run this many cases per property, over the profile and over `maxRuns` in code; ignored when replaying |
+| `PBT_MAX_VALUE_CHARS` | Characters printed per counterexample value and failure detail before `… (N more characters)` (default 10,000; `0` for no limit) |
+
+For throwaway runs, such as running the suite against each mutant in mutation testing, set `PBT_FAILURE_DIR=none` (or `failureDir: "none"` in code) so one run's saved failure isn't replayed first in the next: `MUTANT=$m PBT_FAILURE_DIR=none swift test`. See [The failure database](/tear-docs/pbt/shrinking-and-replay/#the-failure-database).
+
+## Concurrency
+
+`checkProperty` runs a synchronous body; `checkPropertyAsync` takes the same options and an `async` body, awaiting it on every trial:
+
+```swift
+@Test func fetchesWhatItStored() async throws {
+    try await checkPropertyAsync(Gen.string(maxLength: 20)) { cx, key in
+        let store = Store()
+        await store.put(key, "v")
+        try cx.assert(await store.get(key) == "v")
+    }
+}
+```
+
+The run may resume on another thread after any `await`, and child tasks may call `cx.collect` and `cx.target`. Cancelling the task that runs it — with `Task.cancel()` or under Swift Testing's `.timeLimit(...)` — stops the run before its next trial and rethrows `CancellationError`; it isn't reported as a property failure and nothing is shrunk. Awaiting doesn't make the body deterministic: tear doesn't schedule tasks. Races between actors or tasks, timeouts and rules over time are sequences against a stateful system: test them with [model-based testing](/tear-docs/mbt/concurrency/) through a [Swift host](/tear-docs/mbt/hosts/). If a failure doesn't reproduce on its immediate replay, tear reports `FlakyFailure` and prints the `PBT_REPLAY` command for the token.
+
+## Changes with the shared engine
+
+Since `TearPBT` moved onto tear's Rust core (23 Nov 2026), a few things changed for code that used more than `checkProperty`:
+
+- `TokenDecodeError` is a struct with a `message` (the core's), not an enum.
+- Report verdicts are the core's labels, the same in every language: `AssertionFailed`, `Defect`, `FlakyFailure`, `ReplayRejected`, `FilterTooMuch`, and so on. (A saved failure's origin keeps its own verdict, such as `assertionFailed`.)
+- Engine helpers left the public API: `HistoryValue` (a leftover from before stateful suites were removed), `FloatConstants`, `ChoiceSource.recordExploredAtom`, `crc32c`, `atomRank`, `rankToValue`, `shrinkPlain`, `PlainKey`, `StatisticsCollector`, `TargetArchive`, `FailureDatabase.upsert` and `prune` (`FailureDatabase.save` writes what the core decided) and `Coverage`'s math.
+- `Profile` has `totalGenerationTimeoutMs` (30 s for `.pr`), the time budget for generating cases.
+
+## Runnable examples
+
+In the tear repository (always pass `-j 2` on shared machines):
+
+```sh
+swift test -j 2 --package-path pbt/swift   # the library's own tests
+```
+
+## Next
+
+<CardGrid>
+  <LinkCard title="Data generation" href="/tear-docs/pbt/data-generation/" description="sample, labels, coverage requirements and reports." />
+  <LinkCard title="Shrinking and replay" href="/tear-docs/pbt/shrinking-and-replay/" description="Tokens, the failure database and health checks." />
+  <LinkCard title="Swift hosts for MBT" href="/tear-docs/mbt/hosts/" description="Drive a Swift app from a model instead." />
+</CardGrid>

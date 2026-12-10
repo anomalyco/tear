@@ -1,0 +1,42 @@
+{
+  "name": "@tear/host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./schedule": "./src/schedule.ts",
+    "./effect": "./src/effect/index.ts",
+    "./system": "./src/system/index.ts",
+    "./preload": "./src/system/preload.ts",
+    "./preload-builtins": "./src/system/preload-builtins.ts",
+    "./node-loader": "./src/system/node-loader.mjs",
+    "./builtins": "./src/builtins/index.ts",
+    "./js": "./src/js/index.ts",
+    "./record": "./src/record/index.ts",
+    "./dst": "./src/dst/index.ts",
+    "./dst/launcher": "./src/dst/launcher.ts",
+    "./test": "./src/test.ts",
+    "./gen": "./src/gen.ts",
+    "./db": "./src/db/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "drizzle-orm": "0.45.4",
+    "effect": "4.1.0",
+    "mysql2": "3.26.1",
+    "typescript": "5.9.3"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "effect": {
+      "optional": true
+    }
+  }
+}
