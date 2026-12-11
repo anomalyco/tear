@@ -5,21 +5,23 @@ use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use templates::{
-    scaffold_host_rust, scaffold_host_swift, scaffold_host_ts, scaffold_pbt_rust,
-    scaffold_pbt_swift, scaffold_pbt_ts, scaffold_test,
+    kotlin_has_wrapper, scaffold_host_kotlin, scaffold_host_rust, scaffold_host_swift,
+    scaffold_host_ts, scaffold_pbt_rust, scaffold_pbt_swift, scaffold_pbt_ts, scaffold_test,
+    swift_target,
 };
 
 const INIT_HELP: &str = "\
 tear init — scaffold a TypeScript test, a language-native tear-pbt setup, or a host process
 
 USAGE:
-  tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift] [--tear-path <DIR>]
+  tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift|kotlin] [--tear-path <DIR>]
 
 OPTIONS:
-  --kind <test|pbt|host>           Scaffold type (default: test, or pbt when --lang is given)
-  --lang <typescript|rust|swift>   Language for pbt or host scaffolds (aliases: ts, rs)
-  --tear-path <DIR>                Path to the tear repository checkout (auto-detected when omitted)
-  -h, --help                       Print human-readable help
+  --kind <test|pbt|host>                     Scaffold type (default: test, or pbt when --lang is given)
+  --lang <typescript|rust|swift|kotlin>      Language for pbt or host scaffolds
+                                             (aliases: ts, rs, kt; kotlin is host-only)
+  --tear-path <DIR>                          Path to the tear repository checkout (auto-detected when omitted)
+  -h, --help                                 Print human-readable help
 
 EXAMPLES:
   tear init my-test
@@ -28,7 +30,8 @@ EXAMPLES:
   tear init MySwiftProps --lang swift
   tear init my-ts-host --kind host --lang typescript
   tear init my-rust-host --kind host --lang rust
-  tear init my-swift-host --kind host --lang swift";
+  tear init my-swift-host --kind host --lang swift
+  tear init my-kotlin-host --kind host --lang kotlin";
 
 pub fn command(args: &[String]) -> CliResult<Outcome> {
     if args.is_empty() || args.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
@@ -100,6 +103,11 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
 
     let resolved_kind = match (kind, lang) {
         (Some("test"), None | Some("typescript" | "ts")) => "test",
+        (Some("test"), Some("kotlin" | "kt")) => {
+            return Err(CliError::new(
+                "tests are written in TypeScript; Kotlin hosts use --kind host --lang kotlin",
+            ))
+        }
         (Some("test"), Some(l)) => {
             return Err(CliError::new(format!(
                 "tests are written in TypeScript (got --lang {l:?}); use --kind pbt or --kind host for {l}"
@@ -119,6 +127,14 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
             )))
         }
     };
+
+    // Kotlin is a host language only: --lang kotlin without --kind would otherwise resolve to
+    // pbt and fail with a message implying a Kotlin PBT scaffold exists.
+    if resolved_kind == "pbt" && kind.is_none() && matches!(lang, Some("kotlin" | "kt")) {
+        return Err(CliError::new(
+            "--lang kotlin is only for host scaffolds; pass --kind host",
+        ));
+    }
 
     let repo_root = match tear_path_arg {
         Some(raw) => {
@@ -167,7 +183,7 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
             }
             other => {
                 return Err(CliError::new(format!(
-                    "unknown --lang {other:?}; expected 'typescript', 'rust', or 'swift'"
+                    "unknown --lang {other:?}; expected 'typescript', 'rust', or 'swift' (pbt has no kotlin scaffold)"
                 )))
             }
         },
@@ -209,11 +225,41 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
                     })?;
                     fs::create_dir_all(&dest).map_err(err)?;
                     scaffold_host_swift(&dest, &name, root)?;
-                    ("swift", format!("cd {} && swift run", dest.display()))
+                    (
+                        "swift",
+                        format!(
+                            "cd {} && swift build -j 2 && tear test --host '{}/.build/debug/{}'",
+                            dest.display(),
+                            dest.display(),
+                            swift_target(&name)
+                        ),
+                    )
+                }
+                "kotlin" | "kt" => {
+                    let root = find_repo("hosts/kotlin")?.ok_or_else(|| {
+                        CliError::new(
+                            "could not locate the tear repository checkout; pass --tear-path <DIR>",
+                        )
+                    })?;
+                    let gradlew = if kotlin_has_wrapper(root) {
+                        "./gradlew"
+                    } else {
+                        "gradle"
+                    };
+                    fs::create_dir_all(&dest).map_err(err)?;
+                    scaffold_host_kotlin(&dest, &name, root)?;
+                    (
+                        "kotlin",
+                        format!(
+                            "cd {} && {gradlew} installDist -q && tear test --host '{}/build/install/{name}/bin/{name}'",
+                            dest.display(),
+                            dest.display()
+                        ),
+                    )
                 }
                 other => {
                     return Err(CliError::new(format!(
-                        "unknown --lang {other:?}; expected 'typescript', 'rust', or 'swift'"
+                        "unknown --lang {other:?}; expected 'typescript', 'rust', 'swift', or 'kotlin' for --kind host"
                     )))
                 }
             }
@@ -317,8 +363,9 @@ fn cargo_source_cache() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::templates::{
-        scaffold_host_rust, scaffold_host_ts, scaffold_pbt_rust, scaffold_pbt_swift,
-        scaffold_pbt_ts, scaffold_test, RELEASE_VERSION,
+        kotlin_package, scaffold_host_kotlin, scaffold_host_rust, scaffold_host_swift,
+        scaffold_host_ts, scaffold_pbt_rust, scaffold_pbt_swift, scaffold_pbt_ts, scaffold_test,
+        swift_target, RELEASE_VERSION,
     };
     use crate::output::CliResult;
     use std::fs;
@@ -499,6 +546,92 @@ mod tests {
             ),
             Some(checkout.clone()),
         );
+    }
+
+    #[test]
+    fn scaffold_host_kotlin_writes_a_gradle_project() {
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join("hosts/kotlin")).unwrap();
+        fs::write(repo.path().join("hosts/kotlin/gradlew"), "#!/bin/sh\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_host_kotlin(dir.path(), "my-kotlin-host", repo.path()).unwrap();
+
+        let settings = fs::read_to_string(dir.path().join("settings.gradle.kts")).unwrap();
+        let build = fs::read_to_string(dir.path().join("build.gradle.kts")).unwrap();
+        let main =
+            fs::read_to_string(dir.path().join("src/main/kotlin/my_kotlin_host/Main.kt")).unwrap();
+        let readme = fs::read_to_string(dir.path().join("README.md")).unwrap();
+
+        assert!(
+            settings.contains("rootProject.name = \"my-kotlin-host\""),
+            "{settings}"
+        );
+        let include = repo.path().join("hosts/kotlin");
+        assert!(
+            settings.contains(&format!("includeBuild({:?})", include.to_string_lossy())),
+            "{settings}"
+        );
+        assert!(build.contains("kotlin(\"jvm\")"), "{build}");
+        assert!(build.contains("jvmToolchain(17)"), "{build}");
+        assert!(dir.path().join("gradlew").is_file(), "wrapper copied");
+        assert!(
+            build.contains("implementation(\"dev.tear:tear-host:0.1.0\")"),
+            "{build}"
+        );
+        assert!(
+            build.contains("mainClass.set(\"my_kotlin_host.MainKt\")"),
+            "{build}"
+        );
+
+        assert!(main.contains("package my_kotlin_host"), "{main}");
+        assert!(
+            main.contains("class CounterHost(private val ctx: HostCtx) : TearHostApp"),
+            "{main}"
+        );
+        assert!(main.contains("class CounterTest : TearTest"), "{main}");
+        assert!(
+            main.contains("ctx.bug") && main.contains("\"skip\""),
+            "{main}"
+        );
+        assert!(main.contains("serveTests(CounterTest())"), "{main}");
+
+        assert!(readme.contains("./gradlew installDist"), "{readme}");
+        assert!(readme.contains("tear test --host"), "{readme}");
+        assert!(
+            readme.contains("tear test --listen 127.0.0.1:9000"),
+            "{readme}"
+        );
+        assert!(readme.contains("TEAR_SOCKET=127.0.0.1:9000"), "{readme}");
+
+        // A leading digit cannot start a package segment.
+        assert_eq!(kotlin_package("9lives"), "p_9lives");
+        assert_eq!(kotlin_package("my-app"), "my_app");
+    }
+
+    #[test]
+    fn scaffold_host_swift_uses_the_current_api_and_a_sanitised_module() {
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join("hosts/swift")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_host_swift(dir.path(), "my-swift-host", repo.path()).unwrap();
+
+        let manifest = fs::read_to_string(dir.path().join("Package.swift")).unwrap();
+        let main = fs::read_to_string(dir.path().join("Sources/myswifthost/main.swift")).unwrap();
+        assert!(manifest.contains("name: \"myswifthost\""), "{manifest}");
+        assert!(manifest.contains("Sources/myswifthost"), "{manifest}");
+        assert!(manifest.contains(".swiftLanguageMode(.v6)"), "{manifest}");
+        assert!(main.contains("struct CounterTest: TearTest"), "{main}");
+        assert!(
+            main.contains("func hosts() -> [String: AnyTearHost]"),
+            "{main}"
+        );
+        assert!(main.contains("World<CounterState>"), "{main}");
+        assert!(main.contains("AnyTearHost(Counter.self)"), "{main}");
+        assert!(main.contains("serveTests(CounterTest())"), "{main}");
+        assert!(!main.contains("Ctx<"), "{main}");
+        assert!(!main.contains("open(ctx:"), "{main}");
+        assert!(!main.contains("func observe(app:"), "{main}");
+        assert_eq!(swift_target("9lives"), "h9lives");
     }
 
     // The guard property: whatever directory name `tear init` is given, every scaffold pins the

@@ -575,11 +575,15 @@ private func strings(_ value: JSONValue?, _ field: String, id: Int) throws -> [S
     }
 }
 
-/// Decodes one request line: the fields each op takes, and no others.
+/// Decodes one request line: the fields each op takes, and no others. The line is checked by
+/// `validateStrictJSON` first: Foundation's parser would accept depth, duplicate keys and
+/// negative zero that tear itself refuses.
 func decodeRequest(_ line: String) throws -> (id: Int, request: Request) {
+    let bytes = Array(line.utf8)
+    try validateStrictJSON(bytes)
     let value: JSONValue
     do {
-        value = try JSONDecoder().decode(JSONValue.self, from: Data(line.utf8))
+        value = try JSONDecoder().decode(JSONValue.self, from: Data(bytes))
     } catch {
         throw ProtocolError("invalid JSON: \(error)")
     }
@@ -804,6 +808,43 @@ func decodeRequest(_ line: String) throws -> (id: Int, request: Request) {
     }
 }
 
+/// A host's hello: the first line it sends after dialing tear's `TEAR_SOCKET`.
+public struct TearHello: Sendable, Equatable {
+    public var name: String
+
+    public init(name: String) {
+        self.name = name
+    }
+}
+
+/// Decodes a host hello line (`{"v":4,"hello":"host","name":"..."}`), strictly.
+public func decodeHello(_ line: String) throws -> TearHello {
+    let bytes = Array(line.utf8)
+    try validateStrictJSON(bytes)
+    let value: JSONValue
+    do {
+        value = try JSONDecoder().decode(JSONValue.self, from: Data(bytes))
+    } catch {
+        throw ProtocolError("invalid JSON: \(error)")
+    }
+    guard case .object(let obj) = value else {
+        throw ProtocolError("hello must be a JSON object")
+    }
+    for key in obj.keys where !["v", "hello", "name"].contains(key) {
+        throw ProtocolError("hello: unknown field '\(key)'")
+    }
+    guard obj["v"]?.intValue == protocolVersion else {
+        throw ProtocolError("hello: unsupported protocol version (expected \(protocolVersion))")
+    }
+    guard case .string(let hello)? = obj["hello"], hello == "host" else {
+        throw ProtocolError("hello: 'hello' must be \"host\"")
+    }
+    guard case .string(let name)? = obj["name"], !name.isEmpty else {
+        throw ProtocolError("hello: 'name' must be a non-empty string")
+    }
+    return TearHello(name: name)
+}
+
 /// What a test's act recorded for tear to perform before it settles.
 public enum Command: Sendable, Equatable {
     case send(host: String, action: JSONValue, id: String)
@@ -949,17 +990,18 @@ public func encodeChunkedFrame(
     streamId: UInt64,
     maxFrameBytes limit: Int = maxFrameBytes
 ) throws -> [String] {
-    let raw = Array(frame.utf8)
-    if raw.count <= limit {
+    let byteCount = frame.utf8.count
+    guard byteCount > limit else {
         return [frame]
     }
+    let raw = Array(frame.utf8)
     guard limit > chunkEnvelopeOverhead + 4 else {
-        throw ProtocolError("frame too large: \(raw.count) bytes exceeds limit \(limit)")
+        throw ProtocolError("frame too large: \(byteCount) bytes exceeds limit \(limit)")
     }
     let maxB64 = limit - chunkEnvelopeOverhead
     let rawPerChunk = (maxB64 / 4) * 3
     guard rawPerChunk > 0 else {
-        throw ProtocolError("frame too large: \(raw.count) bytes exceeds limit \(limit)")
+        throw ProtocolError("frame too large: \(byteCount) bytes exceeds limit \(limit)")
     }
     let total = (raw.count + rawPerChunk - 1) / rawPerChunk
     guard total <= Int(UInt32.max) else {

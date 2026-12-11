@@ -7,7 +7,7 @@ description: Add tear tests to a project and read their failures. Property-based
 
 tear finds bugs by generating inputs (property tests) or sequences of actions (model tests) against **your real code**, then **shrinks** any failure to a minimal case and prints a **replay token** (`tpbt1_…`) that reproduces it exactly. Nothing is mocked except external services, which tear stands in for at the network boundary.
 
-The examples below are TypeScript. For Rust and Swift, follow the linked pages and examples. Docs (the book): https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs — start with `start/choosing-a-layer.mdx`.
+The examples below are TypeScript. For Rust, Swift and Kotlin (including iOS and Android apps), follow the linked pages and examples. Docs (the book): https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs — start with `start/choosing-a-layer.mdx`.
 
 ## Work in passes
 
@@ -91,8 +91,8 @@ A model test never calls your code directly: it talks to **hosts**. A host wraps
 | `browser()` from `@anomaly/tear-browser` | A UI component or page in real Chromium (`*.tear.tsx`) | [browser.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/browser.mdx), [components.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/components.mdx) |
 | `cloudflare()` from `@anomaly/tear-cloudflare` | Workers, Durable Objects, D1 and KV in `workerd` | [cloudflare.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/cloudflare.mdx) |
 | `mysqlServer()` from `@anomaly/tear/host/db` | Real MySQL, with each statement a choice point | [databases.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/databases.mdx) |
-| Rust `tear-host`, Swift `TearHost` | A host written in Rust or Swift | [rust-api.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/rust-api.mdx), [hosts.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/hosts.mdx), example [counter](https://github.com/anomalyco/tear/tree/dev/examples/counter), [ledger](https://github.com/anomalyco/tear/tree/dev/examples/ledger) |
-| Any process, via `tear test --host 'cmd'` | Anything that speaks tear's JSON-lines host protocol | [host-protocol.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx) |
+| Rust `tear-host`, Swift `TearHost`, Kotlin `tear-host` | A host written in Rust, Swift or Kotlin (including iOS Simulator and Android/Compose via `--listen`) | [rust-api.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/rust-api.mdx), [hosts.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/hosts.mdx), [mobile.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/mobile.mdx), example [counter](https://github.com/anomalyco/tear/tree/dev/examples/counter), [ledger](https://github.com/anomalyco/tear/tree/dev/examples/ledger) |
+| Any process, via `tear test --host 'cmd'` or `--listen ADDR` | Anything that speaks tear's JSON-lines host protocol (spawned or dialing in over Unix socket / loopback TCP) | [host-protocol.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx) |
 | Fake services (`services: ["llm"]`) | Stand-ins for external APIs the app calls, answered by the test | [external-services.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/external-services.mdx), example [llm-chat](https://github.com/anomalyco/tear/tree/dev/examples/llm-chat) |
 
 Use a local host until you need more: one app in one process covers most first tests. Reach for process hosts and a system (`*.system.ts`, several hosts plus `links`) when the bug lives between processes.
@@ -196,7 +196,7 @@ This is the real output of the example above against a queue whose `claimNext` a
 ## CLI essentials
 
 ```sh
-tear test [FILE|--host 'cmd'] [--test ID] [--runs N] [--seed S] [--max-steps N] [--time 5m --progress]
+tear test [FILE|--host 'cmd'|--listen PATH|127.0.0.1:PORT] [--test ID] [--runs N] [--seed S] [--max-steps N] [--time 5m --progress]
           [--schedule random|pct] [--concurrency N] [--plant-bug | --fixed]
           [--replay TOKEN [--twice]] [--record DIR] [--json]
 tear view DIR | tear view --explore FILE
@@ -218,3 +218,4 @@ tear doctor | tear skill
 | Browser component | [component-app](https://github.com/anomalyco/tear/tree/dev/examples/component-app) |
 | Rust host | [counter](https://github.com/anomalyco/tear/tree/dev/examples/counter) |
 | Swift host | [ledger/hosts/swift](https://github.com/anomalyco/tear/tree/dev/examples/ledger/hosts/swift) |
+| Kotlin host | [ledger/hosts/kotlin](https://github.com/anomalyco/tear/tree/dev/examples/ledger/hosts/kotlin) |

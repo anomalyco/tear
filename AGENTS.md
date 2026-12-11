@@ -48,9 +48,9 @@ Read these first, in order:
 - `crates/tear-det/`: Ring 0–2 natively deterministic execution: the shared clock and seed page, sandbox and network policy, embedded native shims, and the `tear det env|exec` launcher.
 - `crates/tear-cli/`: the `tear` command (`test`, `export`, `pin`, `view`, `det`, `pbt`, `doctor`, `init`); human-readable output by default, `--json` for scripts. `tear test` is the runner for tests; property-based testing stays a library in each language's own runner.
 - `pbt/spec/`: the property-testing spec, schemas, conformance fixtures, Python reference and `verify.ts`: the contract all three libraries are held to.
-- `pbt/typescript/`, `crates/tear-pbt*/` and `pbt/swift/`: the three property-testing libraries, held to `pbt/spec`. `tear-pbt-core` is the engine with no I/O (one Phase 1–5 loop; a run asks its `RunEnv`, or its caller drives it as a `PropertyRun`) and `tear-pbt` is the one crate a Rust user adds: the core plus `#[tear_pbt::test]`, saved failures and `PBT_*` settings under `cargo test`. `@anomaly/tear/pbt` is a TypeScript binding over the same core: `tear-pbt-ffi` compiled to `pbt/typescript/src/core/tear_pbt.wasm` (see `docs/architecture/pbt-bindings.md`). `TearPBT` (Swift) is a binding over the same core: `tear-pbt-ffi` linked as a static library from `pbt/swift/Artifacts`. The test engine's host helpers (TypeScript, Swift and Rust) live apart from `pbt/`.
+- `pbt/typescript/`, `crates/tear-pbt*/` and `pbt/swift/`: the three property-testing libraries, held to `pbt/spec`. `tear-pbt-core` is the engine with no I/O (one Phase 1–5 loop; a run asks its `RunEnv`, or its caller drives it as a `PropertyRun`) and `tear-pbt` is the one crate a Rust user adds: the core plus `#[tear_pbt::test]`, saved failures and `PBT_*` settings under `cargo test`. `@anomaly/tear/pbt` is a TypeScript binding over the same core: `tear-pbt-ffi` compiled to `pbt/typescript/src/core/tear_pbt.wasm` (see `docs/architecture/pbt-bindings.md`). `TearPBT` (Swift) is a binding over the same core: `tear-pbt-ffi` linked as a static library from `pbt/swift/Artifacts`. The test engine's host helpers (TypeScript, Swift, Kotlin and Rust) live apart from `pbt/`.
 - `mbt/typescript/` (`@tear/mbt`): the TypeScript declaration `test`, the process-host `driver`, `reply.*` builders for fake services, the `*.tear.tsx` AST splitter, and `cli.ts`, which `tear test` runs for `describe`, `host`, `driver` and `system-host`.
-- `crates/tear-host/`, `hosts/typescript/`, `hosts/browser/`, `hosts/cloudflare/`, `hosts/swift/`: host-protocol helpers and platform adapters for Rust, TypeScript, the browser, Cloudflare and Swift ([the host protocol](web/book/src/content/docs/reference/host-protocol.mdx)). They're part of the test engine, not property testing.
+- `crates/tear-host/`, `hosts/typescript/`, `hosts/browser/`, `hosts/cloudflare/`, `hosts/swift/`, `hosts/kotlin/`: host-protocol helpers and platform adapters for Rust, TypeScript, the browser, Cloudflare, Swift and Kotlin (`hosts/kotlin`: `tear-host`, a pure JVM library, and `tear-host-android`, the Compose/instrumentation adapter built only when an Android SDK is present) ([the host protocol](web/book/src/content/docs/reference/host-protocol.mdx)). They're part of the test engine, not property testing.
 - `examples/`: standalone reference hosts and tests (`counter`, `git-index`, `stream-race`, `ledger`, `llm-chat`, `retry-backoff`, `fiber-race`, `rare-path-ts`, `query-cache-ts`, `replica-push-ts`, `db-gates-ts` (needs MySQL), `mysql-host-ts` (needs an unmodified mysqld via TEAR_MYSQLD), the systems `two-host-race`, `two-host-race-effect`, `browser-chat`, `node-http-race`, `ws-race`, `seat-booking`, `shell-runner`, and the component `component-app`), excluded from the root Cargo workspace and found by `tear test`. Keep new examples standalone; don't add them to the root `Cargo.toml`.
 - `web/book/`: the book, the only user documentation, with `web/book/scripts/check-docs.sh` checking its code and commands.
 - `docs/`: internal docs only. `docs/architecture/` has the internal overview; `docs/plans/` has active plans, `STATUS.md`, `done/`, `unplanned/` and `reviews/`.
@@ -80,7 +80,9 @@ bun run typecheck:pbt-ts && bun run test:pbt-ts && bun run test:vitest && bun ru
 swift test -j 2 --package-path pbt/swift
 
 # 4. Every standalone example and the book's checked code and commands
-#    (examples/ledger drives the Rust, TypeScript and Swift hosts; set TEAR_SKIP_SWIFT_HOST=1 only where Swift isn't installed)
+#    (examples/ledger drives the Rust, TypeScript, Swift and Kotlin hosts; set TEAR_SKIP_SWIFT_HOST=1
+#     only where Swift isn't installed, and TEAR_SKIP_KOTLIN_HOST=1 where Java or a Gradle cache isn't
+#     available — a Gradle build that can't run offline skips the Kotlin tests by itself)
 for manifest in examples/*/Cargo.toml; do
   cargo test --manifest-path "$manifest"
 done
@@ -95,12 +97,15 @@ bun run typecheck:db-gates-ts && bun run test:db-gates-ts
 bun run typecheck:mysql-host-ts && bun run test:mysql-host-ts
 swift test -j 2 --package-path hosts/swift
 swift test -j 2 --package-path examples/ledger/hosts/swift
+# The Kotlin helper's JUnit suite (needs a JDK 17+ and a warm Gradle cache; the Android module
+# builds only with an Android SDK, so it is off here)
+(cd hosts/kotlin && ./gradlew -Ptear.android=false check)
 
 # The test API and the TypeScript tests: the library's suite, and the examples through tear test
 bun run typecheck:mbt-ts && bun run test:mbt-ts
 bun run typecheck:rare-path-ts && bun run test:rare-path-ts
 bun run typecheck:retry-backoff-ts && bun run typecheck:fiber-race-ts && bun run test:fiber-race-ts
-cargo test -p tear-cli --test test_cmd --test ts_examples --test system_runner
+cargo test -p tear-cli --test test_cmd --test tcp_listen --test init_host --test ts_examples --test system_runner
 ```
 
 Every kept test example's planted bug is found, shrunk and replayed by `tear test`, and its fixed variant passes:

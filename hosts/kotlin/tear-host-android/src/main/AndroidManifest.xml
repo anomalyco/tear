@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+      The Android host adapter: a Compose test clock bridge, an instrumentation runner and a
+      screenshot hook. It declares no components and no permissions of its own; the app under
+      test supplies them.
+    -->
+</manifest>
