@@ -58,6 +58,8 @@ fn async_body_with_the_builder() {
 
 `#[derive(Arbitrary)]` supports structs and enums with `#[arbitrary(with = <gen>)]`, `#[arbitrary(default)]`, enum `#[arbitrary(skip)]` and `#[arbitrary(weight = N)]`, and container-level `#[arbitrary(filter = <pred>)]`. The standard integer types, `i128` and `u128` included, implement `Arbitrary`; `gen::i128_range` and `gen::u128_range` take the same `.origin(x)` as every other range constructor.
 
+`cx.collect(tag)`, `cx.collect_in(category, tag)` and `cx.target(score, label)` take any string-like label (`impl AsRef<str>`), so a tag built at runtime works without a borrow: `cx.collect(share.clone())`, `cx.collect(&name)` and `cx.collect("literal")` all compile.
+
 Inside a property, `prop_assert!`, `prop_assert_eq!` and `prop_assert_ne!` fail the case quietly, without the panic hook printing once per shrink attempt. Each records the assertion's `file:line` in the failure's `Reason`, `prop_assert_eq!` and `prop_assert_ne!` also print both values, and all three accept a format message: `prop_assert_eq!(got, want, "case {i}")`.
 
 `#[tear_pbt::test]` accepts `profile`, `runs`, `seed`, `id`, `failure_dir`, `show_stats`, `target_steps` and `max_shrink_trials` in every shape, including generated parameters. Generic parameters, `where` clauses, `unsafe fn` and `extern fn` are rejected with a compile error rather than silently dropped, and so is a `PropCx` that isn't the first `&mut PropCx<'_>` parameter (an owned one gets a clear error instead of "PropCx doesn't implement Arbitrary").
