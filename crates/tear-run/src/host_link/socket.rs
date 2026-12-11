@@ -8,7 +8,9 @@
 //! loopback-only: both [`parse_listen_target`] and [`SocketLink::listen_addr`] refuse any other
 //! address, so there is no caller that can bind one.
 
-use super::{format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins};
+use super::{
+    format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins, DEFAULT_CALL_TIMEOUT,
+};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -202,6 +204,14 @@ impl Stream {
         }
     }
 
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.set_write_timeout(timeout),
+            Self::Tcp(stream) => stream.set_write_timeout(timeout),
+        }
+    }
+
     /// Nagle does not exist on a Unix socket, so that arm is a no-op.
     fn set_nodelay(&self, on: bool) -> io::Result<()> {
         match self {
@@ -262,6 +272,9 @@ pub struct SocketLink {
     /// Only a host that says this name in its hello (`TEAR_HOST`) is taken.
     expect: Option<String>,
     accept_timeout: Duration,
+    /// How long a write to the connected host may block before it counts as a hang-up.
+    /// Refreshed by each trial's open.
+    call_timeout: Duration,
     conn: Option<Connection>,
     /// Whether the connected host has answered an open since it dialed in.
     opened: bool,
@@ -281,6 +294,7 @@ impl SocketLink {
             bound,
             expect: None,
             accept_timeout: Duration::from_secs(30),
+            call_timeout: DEFAULT_CALL_TIMEOUT,
             conn: None,
             opened: false,
             accepted: 0,
@@ -467,6 +481,11 @@ impl SocketLink {
             }
         }
         stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+        // A host that stops reading must not wedge the run: a write that can't finish in a
+        // call's time is a hang-up, the same as one refused.
+        stream
+            .set_write_timeout(Some(self.call_timeout))
+            .map_err(|e| e.to_string())?;
         if !reader.buffer().is_empty() {
             return Err("frames sent before the hello was answered".to_owned());
         }
@@ -561,8 +580,20 @@ impl HostLink for SocketLink {
             .write_all(frame)
             .and_then(|()| conn.stream.flush())
         {
+            let timed_out = matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            );
+            let timeout = self.call_timeout;
             self.hang_up();
-            return Err(format!("{name} hung up: {e}"));
+            return Err(if timed_out {
+                format!(
+                    "{name} hung up: no write for {:.1}s (it stopped reading)",
+                    timeout.as_secs_f64()
+                )
+            } else {
+                format!("{name} hung up: {e}")
+            });
         }
         Ok(())
     }
@@ -622,7 +653,13 @@ impl HostLink for SocketLink {
         self.conn.is_some()
     }
 
-    fn opened(&mut self, _call_timeout: Duration) -> Result<(), String> {
+    fn opened(&mut self, call_timeout: Duration) -> Result<(), String> {
+        self.call_timeout = call_timeout;
+        if let Some(conn) = self.conn.as_ref() {
+            conn.stream
+                .set_write_timeout(Some(call_timeout))
+                .map_err(|e| e.to_string())?;
+        }
         self.opened = true;
         Ok(())
     }
@@ -717,5 +754,89 @@ mod tests {
         assert_eq!(link.display_addr(), addr.to_string());
         #[cfg(unix)]
         assert_eq!(link.path(), None, "a TCP listener has no path");
+    }
+
+    /// A host that dialed in and then stopped reading must not block the run forever: a write
+    /// that can't finish within the call timeout is the same hang-up as a closed connection.
+    /// `dial` connects to `link` and returns the host's end, which it then never reads from.
+    fn assert_a_stopped_host_times_out<S: Write + Send + 'static>(
+        mut link: SocketLink,
+        dial: impl FnOnce() -> S + Send + 'static,
+        shutdown: impl Fn(&S),
+    ) {
+        let host = thread::spawn(move || {
+            let mut stream = dial();
+            stream
+                .write_all(&encode_hello(&Hello::host("main")))
+                .expect("it says hello");
+            stream // and never reads again
+        });
+        link.start(0, None).expect("describe takes the host");
+        link.opened(Duration::from_millis(200))
+            .expect("its open answered");
+        let host = host.join().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            // Larger than either socket buffer, so a write has to wait for the host to read.
+            let frame = vec![b'x'; 256 * 1024];
+            let started = Instant::now();
+            let problem = (0..256)
+                .find_map(|_| link.send(&frame).err())
+                .unwrap_or_else(|| "the frames never filled the socket".to_owned());
+            let _ = tx.send((problem, started.elapsed()));
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok((problem, waited)) => {
+                assert!(
+                    problem.contains("hung up"),
+                    "a write that timed out is a hang-up, got {problem:?}"
+                );
+                assert!(
+                    waited < Duration::from_secs(2),
+                    "the write gave up within its timeout, took {waited:?}"
+                );
+            }
+            Err(_) => {
+                // Unblock the writer so it doesn't outlive the test, then report.
+                shutdown(&host);
+                panic!("send blocked on a host that stopped reading instead of timing out");
+            }
+        }
+        sender.join().unwrap();
+        shutdown(&host);
+    }
+
+    #[test]
+    fn a_send_to_a_unix_host_that_stopped_reading_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.sock");
+        let link = SocketLink::listen(&path)
+            .unwrap()
+            .accept_timeout(Duration::from_secs(5));
+        let dial = path.clone();
+        assert_a_stopped_host_times_out(
+            link,
+            move || UnixStream::connect(&dial).expect("the host dials tear"),
+            |stream| {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            },
+        );
+    }
+
+    /// The same over TCP: a phone that stops reading must not wedge the run either.
+    #[test]
+    fn a_send_to_a_tcp_host_that_stopped_reading_times_out() {
+        let link = SocketLink::listen_addr("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .accept_timeout(Duration::from_secs(5));
+        let addr = link.local_addr().expect("a TCP listener has an address");
+        assert_a_stopped_host_times_out(
+            link,
+            move || TcpStream::connect(addr).expect("the host dials tear"),
+            |stream| {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            },
+        );
     }
 }
