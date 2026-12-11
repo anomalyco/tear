@@ -20,7 +20,7 @@ pub use drive::{
     verdict_label, Case, FailureKind, Outcome, RunConfig, RunFailure, RunResult, SecondaryFailure,
     Source, Trial,
 };
-pub use env::{FailureStore, NoEnv, RunEnv};
+pub use env::{FailureStore, NoEnv, RunEnv, ShrinkPanicGuard};
 pub use profile::{
     current_attr_defaults, derive_test_id, lookup_profile, register_profile, with_attr_defaults,
     AttrDefaults, EnvOverrides, Profile,
@@ -711,6 +711,10 @@ where
 
     async fn print(&mut self, text: String) {
         self.env.print(&text);
+    }
+
+    fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
+        self.env.quiet_shrink_panics()
     }
 }
 

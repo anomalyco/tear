@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tear_pbt_core::failure_db::{sanitize_test_id, sort_entries};
 use tear_pbt_core::runner::profile::{parse_max_runs, parse_seed_str, EnvOverrides};
 use tear_pbt_core::runner::report::parse_max_value_chars;
+use tear_pbt_core::runner::ShrinkPanicGuard;
 use tear_pbt_core::{FailureDbEntry, FailureStore, RunEnv};
 
 /// The environment for `cargo test` (see the module comment).
@@ -89,6 +90,10 @@ impl RunEnv for StdEnv {
 
     fn warn(&mut self, text: &str) {
         eprintln!("{text}");
+    }
+
+    fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
+        Some(Box::new(crate::quiet::quiet()))
     }
 
     fn identity(&mut self, caller: &Location<'static>) -> Option<(String, String)> {

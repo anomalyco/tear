@@ -25,7 +25,8 @@ pub use prng::{derive_subseed, mix64, SplitMix64, TAG_RUN_INDEX, TAG_TARGET};
 pub use runner::{
     lookup_profile, property, property_async, register_profile, AssumeRejected, AsyncProperty,
     CoverageResult, CoverageStatus, FailureReport, FailureStore, FailureSummary, NoEnv, Profile,
-    PropCx, Property, PropertyReport, ReportStatus, RunEnv, StatisticsEntry, TargetBest,
+    PropCx, Property, PropertyReport, ReportStatus, RunEnv, ShrinkPanicGuard, StatisticsEntry,
+    TargetBest,
 };
 pub use sample::{regenerate, sample, Sample, SampleError};
 pub use source::ChoiceSource;

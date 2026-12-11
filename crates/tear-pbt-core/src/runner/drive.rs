@@ -16,6 +16,7 @@ use crate::runner::coverage::{
     coverage_needs_more_runs, evaluate_coverage, format_coverage_failure, CoverageResult,
     CoverageStatus, COVERAGE_BATCH, COVERAGE_CAP_FACTOR,
 };
+use crate::runner::env::ShrinkPanicGuard;
 use crate::runner::profile::Profile;
 use crate::runner::run_report::{StatisticsEntry, TargetBest};
 use crate::runner::target::{MutationStep, TargetArchive};
@@ -185,6 +186,11 @@ pub(crate) trait Driver {
     async fn timestamp(&mut self) -> String;
     async fn warn(&mut self, text: String);
     async fn print(&mut self, text: String);
+    /// Silences panic messages on the shrinking thread (the `cargo test` environment installs a
+    /// hook); `None` when there is no panic output to silence.
+    fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -752,7 +758,12 @@ async fn confirm_and_shrink<D: Driver>(
 ) -> Failed<D::Value> {
     let initial_atoms = init.tape.atoms.len();
 
-    // Confirmation replay (§6.5)
+    // Confirmation replay (§6.5) and the shrinker below re-run the same failure many times,
+    // and each attempt panics. Silencing the panic hook while they run keeps those expected
+    // panics from printing one `thread … panicked at …` line per attempt, which buries the
+    // report. The guard restores the previous hook when it drops, on an early return and on
+    // unwind.
+    let quiet = d.quiet_shrink_panics();
     let confirmed = trial(d, acc, replay(init.tape.clone())).await;
     let (conf_value, conf_message) = match confirmed.outcome {
         Outcome::Failed {
@@ -791,6 +802,7 @@ async fn confirm_and_shrink<D: Driver>(
     };
 
     // The shrinker and secondary failures (§6.2–§6.4)
+    let confirmed_tape = confirmed.tape.clone();
     let started = acc.clock;
     let mut replays = Replays {
         d,
@@ -808,6 +820,19 @@ async fn confirm_and_shrink<D: Driver>(
     )
     .await;
     acc.clock = replays.clock;
+
+    // Every attempt's panic was silenced, the minimal case's included. Run that case once more
+    // now that the previous hook is back, so the output keeps the message, location and (with
+    // RUST_BACKTRACE set) backtrace of the case the report names. Only an environment that
+    // silenced the hook shows it again: a binding that runs the property itself has no hook and
+    // must not run the case an extra time.
+    let show_final_panic = quiet.is_some();
+    drop(quiet);
+    if show_final_panic && primary.best_tape != confirmed_tape {
+        let shrunk_until = acc.clock;
+        let _ = trial(d, acc, replay(primary.best_tape.clone())).await;
+        acc.clock = shrunk_until;
+    }
 
     let token = encode_token(init.trial_seed, &primary.best_tape);
     let (min_value, min_message) = primary.best_value;

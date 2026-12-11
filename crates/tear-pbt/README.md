@@ -60,6 +60,8 @@ fn async_body_with_the_builder() {
 
 Inside a property, `prop_assert!`, `prop_assert_eq!` and `prop_assert_ne!` fail the case quietly, without the panic hook printing once per shrink attempt. Each records the assertion's `file:line` in the failure's `Reason`, `prop_assert_eq!` and `prop_assert_ne!` also print both values, and all three accept a format message: `prop_assert_eq!(got, want, "case {i}")`.
 
+Plain `assert!`, `assert_eq!`, `assert_ne!` and a panic in the code under test work too, and are quiet for the same reason: the `cargo test` environment silences the panic hook while the confirmation replay and the shrinker re-run the failure, restores it, then runs the minimal case once more so its panic (message, location and, with `RUST_BACKTRACE=1`, its backtrace) prints once. Only the shrinking thread is silenced, so a panic in another `cargo test` thread still prints.
+
 `#[tear_pbt::test]` accepts `profile`, `runs`, `seed`, `id`, `failure_dir`, `show_stats`, `target_steps` and `max_shrink_trials` in every shape, including generated parameters. Generic parameters, `where` clauses, `unsafe fn` and `extern fn` are rejected with a compile error rather than silently dropped, and so is a `PropCx` that isn't the first `&mut PropCx<'_>` parameter (an owned one gets a clear error instead of "PropCx doesn't implement Arbitrary").
 
 For a self-referential or mutually recursive type, build the generator with `gen::lazy(|| …)`: it defers building the generator to its first draw, so the closure can name the generator it returns.

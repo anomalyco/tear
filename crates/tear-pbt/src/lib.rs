@@ -15,6 +15,7 @@ pub use tear_pbt_core::{assume, prop_assert, prop_assert_eq, prop_assert_ne};
 pub use tear_pbt_macros::{test, Arbitrary};
 
 mod block_on;
+mod quiet;
 mod std_env;
 
 pub use block_on::block_on;
