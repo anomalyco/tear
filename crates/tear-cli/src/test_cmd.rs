@@ -1349,6 +1349,23 @@ mod tests {
         );
     }
 
+    fn result(verdict: Verdict) -> Outcome {
+        Outcome::Result {
+            verdict,
+            human: format!("{} outcome", verdict.as_str()),
+            json: json!({ "status": verdict.as_str() }),
+        }
+    }
+
+    fn combined_verdict(verdicts: &[Verdict]) -> Verdict {
+        let ids: Vec<String> = (0..verdicts.len()).map(|i| format!("t{i}")).collect();
+        let outcomes = verdicts.iter().map(|v| result(*v)).collect();
+        match combine(&ids, outcomes, 1) {
+            Outcome::Result { verdict, .. } => verdict,
+            _ => panic!("combine returns a result"),
+        }
+    }
+
     #[test]
     fn combining_passes_that_masked_a_known_bug_says_so() {
         let outcomes = vec![
@@ -1376,5 +1393,49 @@ mod tests {
             }
             _ => panic!("combine returns a result"),
         }
+    }
+
+    #[test]
+    fn combining_pass_and_unknown_is_unknown() {
+        assert_eq!(
+            combined_verdict(&[Verdict::Pass, Verdict::Unknown]),
+            Verdict::Unknown
+        );
+        assert_eq!(
+            combined_verdict(&[Verdict::Unknown, Verdict::Pass]),
+            Verdict::Unknown
+        );
+    }
+
+    #[test]
+    fn combining_fail_and_unknown_stays_fail() {
+        assert_eq!(
+            combined_verdict(&[Verdict::Fail, Verdict::Unknown]),
+            Verdict::Fail
+        );
+        assert_eq!(
+            combined_verdict(&[Verdict::Unknown, Verdict::Fail]),
+            Verdict::Fail
+        );
+    }
+
+    #[test]
+    fn combining_error_and_unknown_stays_error() {
+        assert_eq!(
+            combined_verdict(&[Verdict::Error, Verdict::Unknown]),
+            Verdict::Error
+        );
+        assert_eq!(
+            combined_verdict(&[Verdict::Unknown, Verdict::Error]),
+            Verdict::Error
+        );
+    }
+
+    #[test]
+    fn combining_all_pass_stays_pass() {
+        assert_eq!(
+            combined_verdict(&[Verdict::Pass, Verdict::Pass, Verdict::Pass]),
+            Verdict::Pass
+        );
     }
 }

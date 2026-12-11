@@ -686,7 +686,6 @@ impl SystemFile {
                 )?
             }
         };
-        let failed = !report["failure"].is_null();
         let same = twice.as_ref().is_none_or(|t| t["same"] == json!(true));
         if let Some(t) = twice {
             report["twice"] = t;
@@ -696,11 +695,7 @@ impl SystemFile {
                 r.entry(k).or_insert(v);
             }
         }
-        let mut verdict = if !same || failed {
-            Verdict::Fail
-        } else {
-            Verdict::Pass
-        };
+        let mut verdict = system_verdict(&opts.mode, &report, same);
         if let Some(dir) = &record_dir {
             let rec = self.record(
                 dir,
@@ -885,6 +880,22 @@ impl SystemFile {
             out["twice"] = twice;
         }
         Ok(out)
+    }
+}
+
+/// The verdict for a system run. Failure (or a `--twice` divergence) always fails first. An
+/// exploring run that executed no runs is bounded rather than passed, as is a shrink whose
+/// token produced no failure. The exploring check needs both the typed mode and a present
+/// `runs` of zero: replay reports carry no `runs`, so they stay pass untouched.
+fn system_verdict(mode: &SystemMode, report: &Value, same: bool) -> Verdict {
+    if !same || !report["failure"].is_null() {
+        Verdict::Fail
+    } else if (matches!(mode, SystemMode::Explore) && report["runs"].as_u64() == Some(0))
+        || matches!(mode, SystemMode::Shrink(_))
+    {
+        Verdict::Unknown
+    } else {
+        Verdict::Pass
     }
 }
 
@@ -1699,6 +1710,8 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
         }
     } else if !f.is_null() {
         lines.extend(failure_lines(sys, opts, f, r["steps"].as_array()));
+    } else if what == "shrink" && verdict == Verdict::Unknown {
+        lines.push("  the token passes; nothing to shrink".to_owned());
     } else if let Some(steps) = r["steps"].as_array() {
         lines.push(format!("  replayed {} steps; no failure", steps.len()));
     }
@@ -1707,10 +1720,12 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
             lines.push(format!(
                 "  seed {}: {} ({} runs, {} steps)",
                 seed["seed"],
-                if seed["failure"].is_null() {
-                    "pass"
-                } else {
+                if !seed["failure"].is_null() {
                     "FAIL"
+                } else if seed["runs"].as_u64() == Some(0) {
+                    "unknown"
+                } else {
+                    "pass"
                 },
                 seed["runs"],
                 seed["totalSteps"]
@@ -2616,5 +2631,82 @@ mod tests {
         assert!(stack.contains("<projectRoot>/app/main.ts:12:3"), "{stack}");
         assert!(stack.contains("<tearRoot>/host/src/x.ts:4:1"), "{stack}");
         assert!(!stack.contains("checkout-a"), "{stack}");
+    }
+
+    #[test]
+    fn system_verdict_fails_first_then_bounds_zero_run_explores_and_passing_shrinks() {
+        let explore_zero = json!({ "operation": "test", "runs": 0, "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_zero, true),
+            Verdict::Unknown
+        );
+        // A boot-only trial executed a run (with no steps), so it still passes.
+        let explore_boot_only = json!({
+            "operation": "test", "runs": 1, "totalSteps": 0, "failure": null,
+        });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_boot_only, true),
+            Verdict::Pass
+        );
+        let explore_some = json!({ "operation": "test", "runs": 3, "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_some, true),
+            Verdict::Pass
+        );
+        // No runs field at all: the exploring check needs a present runs value.
+        let explore_without_runs = json!({ "operation": "test", "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_without_runs, true),
+            Verdict::Pass
+        );
+
+        let shrink_passing = json!({ "operation": "shrink", "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Shrink("t".into()), &shrink_passing, true),
+            Verdict::Unknown
+        );
+        // A shrunk failure is a failure first, never bounded.
+        let shrink_failure = json!({ "operation": "shrink", "failure": { "kind": "x" } });
+        assert_eq!(
+            system_verdict(&SystemMode::Shrink("t".into()), &shrink_failure, true),
+            Verdict::Fail
+        );
+
+        // Replay reports carry no runs field and stay pass untouched; the typed
+        // mode, not a stray runs value, gates the exploring check.
+        let replay_passing = json!({ "operation": "replay", "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Replay("t".into()), &replay_passing, true),
+            Verdict::Pass
+        );
+        let replay_with_zero_runs = json!({ "operation": "replay", "runs": 0, "failure": null });
+        assert_eq!(
+            system_verdict(
+                &SystemMode::Replay("t".into()),
+                &replay_with_zero_runs,
+                true
+            ),
+            Verdict::Pass
+        );
+        let replay_failure = json!({ "operation": "replay", "failure": { "kind": "x" } });
+        assert_eq!(
+            system_verdict(&SystemMode::Replay("t".into()), &replay_failure, true),
+            Verdict::Fail
+        );
+
+        // Fail takes precedence over bounded in every mode.
+        let explore_zero_failure = json!({ "runs": 0, "failure": { "kind": "x" } });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_zero_failure, true),
+            Verdict::Fail
+        );
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_some, false),
+            Verdict::Fail
+        );
+        assert_eq!(
+            system_verdict(&SystemMode::Shrink("t".into()), &shrink_passing, false),
+            Verdict::Fail
+        );
     }
 }
