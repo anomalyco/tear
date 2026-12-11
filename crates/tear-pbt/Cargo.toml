@@ -6,6 +6,6 @@ license = "MIT"
 description = "Property-based testing for Rust under cargo test: tear-pbt-core with #[tear_pbt::test], saved failures and PBT_* settings"
 
 [dependencies]
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+serde_json = "1.0.154"
 tear-pbt-core = { path = "../tear-pbt-core", version = "0.1.0" }
 tear-pbt-macros = { path = "../tear-pbt-macros", version = "0.1.0" }
