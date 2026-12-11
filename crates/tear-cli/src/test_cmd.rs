@@ -171,8 +171,10 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         ));
     }
     // `tear test --listen <ADDR>` with nothing else: the host dials in, so there is no target to
-    // find and nothing to discover.
+    // find and nothing to discover. A dialed-in run is one host and one test, so the flag rules
+    // are the targeted single-test ones: refuse them before binding, not silently ignore them.
     if targets.is_empty() && opts.listen.is_some() {
+        check_mode_flags(&opts, false)?;
         return run_dialed_in(&selection.tests, &opts, &budget);
     }
     if targets.is_empty() {
@@ -203,24 +205,12 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     if opts.listen.is_some() && plans.len() != 1 {
         return Err(CliError::new("--listen takes one test"));
     }
-    if opts.record.is_some() && matches!(opts.mode, Mode::Shrink(_)) {
-        return Err(CliError::new(
-            "--record records an exploring or replayed trial, not a --shrink",
-        ));
-    }
+    check_mode_flags(&opts, matches!(plans[0].kind, PlanKind::System(_)))?;
     if opts.record.is_some() && plans.len() != 1 {
         return Err(CliError::new(format!(
             "--record records one trial, but {} tests matched: name one with --test (--runs picks its trials, not the test)",
             plans.len()
         )));
-    }
-    if opts.twice
-        && !matches!(opts.mode, Mode::Replay(_))
-        && !matches!(plans[0].kind, PlanKind::System(_))
-    {
-        return Err(CliError::new(
-            "--twice compares a replayed trial or a system run; for a single-host test replay the token",
-        ));
     }
     let started = Instant::now();
     if plans.len() == 1 {
@@ -753,6 +743,23 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
         }
     }
     Ok(plans)
+}
+
+/// Flags that only make sense with a mode, refused before a listener binds or a host starts:
+/// `--record` records an exploring or a replayed trial (never a shrink), and `--twice` compares a
+/// replay or a system run. A dialed-in run is a single test, so it takes the single-test rules.
+fn check_mode_flags(opts: &Opts, is_system: bool) -> CliResult<()> {
+    if opts.record.is_some() && matches!(opts.mode, Mode::Shrink(_)) {
+        return Err(CliError::new(
+            "--record records an exploring or replayed trial, not a --shrink",
+        ));
+    }
+    if opts.twice && !matches!(opts.mode, Mode::Replay(_)) && !is_system {
+        return Err(CliError::new(
+            "--twice compares a replayed trial or a system run; for a single-host test replay the token",
+        ));
+    }
+    Ok(())
 }
 
 fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<Outcome> {

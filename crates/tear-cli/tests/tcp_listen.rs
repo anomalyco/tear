@@ -318,3 +318,50 @@ fn a_non_loopback_listen_address_is_refused() {
     assert!(err.contains("loopback"), "{err}");
     assert!(err.contains("0.0.0.0:9999"), "{err}");
 }
+
+/// The targetless form takes its test from the dialing host, but it is still one single-test
+/// run: flags it can't honour are refused before anything binds, not silently ignored. A listener
+/// that had bound would have printed its banner and then waited for a host.
+#[test]
+fn a_targetless_listen_refuses_flags_it_cannot_honour() {
+    let root = repo_root();
+    let record = std::env::temp_dir().join("tear-tcp-listen-record");
+    let record = record.to_string_lossy().into_owned();
+    for (args, named) in [
+        (
+            vec!["test", "--listen", "127.0.0.1:0", "--twice"],
+            "--twice",
+        ),
+        (
+            vec![
+                "test",
+                "--listen",
+                "127.0.0.1:0",
+                "--record",
+                &record,
+                "--shrink",
+                "tpbt1_abc",
+            ],
+            "--record",
+        ),
+    ] {
+        let out = Command::new(tear_bin())
+            .arg("--json")
+            .args(&args)
+            .current_dir(&root)
+            .output()
+            .expect("run tear");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {stderr}");
+        assert!(
+            out.stdout.is_empty(),
+            "a usage error keeps stdout clean: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(stderr.contains(named), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("tear: listening on"),
+            "{args:?} was refused before it bound: {stderr}"
+        );
+    }
+}
