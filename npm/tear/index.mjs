@@ -107,7 +107,9 @@ export function resolveTearBinaryPath(opts = {}) {
         `tear: TEAR_BIN is set to "${trimmed}", but no executable file exists at that path.`,
       );
     }
-    return trimmed;
+    // stat checked a file in the current directory. A bare name passed to spawn
+    // would search PATH instead and could even select the npm wrapper again.
+    return path.basename(trimmed) === trimmed ? path.resolve(trimmed) : trimmed;
   }
 
   const platform = opts.platform ?? process.platform;
