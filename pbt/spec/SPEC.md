@@ -40,11 +40,12 @@
   - §6.3 Termination, Fixpoint Detection, and Trial/Stall Budgets
   - §6.4 Failure Identity (`FailureOrigin`) and Multi-Bug Harvesting
   - §6.5 Confirmation Replay and Flaky-Failure Detection
-- **[§7. Replay Token Format (`tpbt1_`)](spec/07-replay-tokens.md)**
-  - §7.1 Prefix, Binary Header, Flags, and Versioning
+- **[§7. Replay Token Format (`tpbt2_`, `tpbt1_` accepted)](spec/07-replay-tokens.md)**
+  - §7.1 Prefix, Binary Header, Flags, and Versioning (and §7.1.1 the identity block)
   - §7.2 Unsigned LEB128 Tape Encoding
   - §7.3 CRC-32C (Castagnoli) Checksum and `base64url` Encoding
   - §7.4 Validation and Rejection of Malformed Tokens
+  - §7.5 Replay Identity and Shape Checks
 - **[§8. Failure Database, Health Checks, and Statistics](spec/08-failure-db-health-stats.md)**
   - §8.1 Failure Database Layout (`.tear-failures/<test-id>.jsonl`) and Lifecycle
   - §8.2 Health Checks and Exact Thresholds
@@ -89,8 +90,8 @@ To prevent cross-language drift:
 
 ### §1.4 Determinism & Bit-for-Bit Conformance Guarantees
 
-Given the same seed (or `tpbt1_` replay token) and an equivalent composition of core generators, all three implementations:
+Given the same seed (or a replay token) and an equivalent composition of core generators, all three implementations:
 1. **MUST** draw identical `SplitMix64` outputs and `ChoiceAtom` sequences;
 2. **MUST** materialize identical generated values (including edge-biased exploration draws);
-3. **MUST** encode and decode byte-identical `tpbt1_` replay tokens;
+3. **MUST** encode and decode byte-identical `tpbt2_` replay tokens (and decode `tpbt1_` tokens);
 4. **MUST** shrink every deterministic conformance problem to the exact expected minimal value (and, where mandated in §13.3, the exact canonical minimal tape).

@@ -5,7 +5,7 @@ description: Add tear tests to a project and read their failures. Property-based
 
 # tear
 
-tear finds bugs by generating inputs (property tests) or sequences of actions (model tests) against **your real code**, then **shrinks** any failure to a minimal case and prints a **replay token** (`tpbt1_…`) that reproduces it exactly. Nothing is mocked except external services, which tear stands in for at the network boundary.
+tear finds bugs by generating inputs (property tests) or sequences of actions (model tests) against **your real code**, then **shrinks** any failure to a minimal case and prints a **replay token** (`tpbt2_…` for property tests, `tpbt1_…` for model tests) that reproduces it exactly. Nothing is mocked except external services, which tear stands in for at the network boundary.
 
 The examples below are TypeScript. For Rust, Swift and Kotlin (including iOS and Android apps), follow the linked pages and examples. Docs (the book): https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs — start with `start/choosing-a-layer.mdx`.
 
@@ -77,7 +77,7 @@ Rust (`tear-pbt`, `#[tear_pbt::test]` under `cargo test`): [pbt/rust.mdx](https:
 
 ### Reading a property failure
 
-The runner shows `Verdict`, the seed, `Minimal counterexample`, `Saved to: .tear-failures/<test>.jsonl` and `Replay natively: PBT_REPLAY=tpbt1_… <runner command> -t '<name>$'`. Rerun that line to reproduce the one failing input; `PBT_SEED=<seed>` reruns the whole search. Add `.tear-failures/` to `.gitignore`; once a bug is fixed, pin its minimal input with `.example([...])`. `PBT_PROFILE=nightly` runs 1,000 cases.
+The runner shows `Verdict`, the seed, `Minimal counterexample`, `Saved to: .tear-failures/<test>.jsonl` and `Replay natively: PBT_REPLAY=tpbt2_… <runner command> -t '<name>$'`. Rerun that line to reproduce the one failing input; a token carries the property's identity and is refused by another property, so replay one property per process; `PBT_SEED=<seed>` reruns the whole search. Add `.tear-failures/` to `.gitignore`; once a bug is fixed, pin its minimal input with `.example([...])`. `PBT_PROFILE=nightly` runs 1,000 cases.
 
 ## Hosts
 

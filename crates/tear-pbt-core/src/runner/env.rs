@@ -83,6 +83,14 @@ pub trait RunEnv {
     fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
         None
     }
+
+    /// Claims `PBT_REPLAY` for `test_id` in this process (§7.5): only one property may replay
+    /// a process-wide token. The default accepts every claim; an environment that runs many
+    /// properties keeps a registry and rejects a second, different one.
+    fn claim_replay(&mut self, token: &str, test_id: &str) -> Result<(), String> {
+        let _ = (token, test_id);
+        Ok(())
+    }
 }
 
 /// An environment with nothing in it: see the module comment.

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { MASK64, assertU64 } from "../core/prng.ts";
+import { normalizeIdentityFile } from "./identity.ts";
 import { type SuppressibleHealthCheckCode, parseMaxValueChars } from "./report.ts";
 
 export type BuiltinProfileName = "pr" | "nightly" | "replay";
@@ -110,6 +111,8 @@ export function randomSeed64(): bigint {
 export interface PropertyOptions {
   readonly name?: string;
   readonly testId?: string;
+  /** The test file, used in the replay token's identity (§7.1.1); adapters pass the runner's. */
+  readonly testFile?: string;
   readonly propertyId?: string;
   readonly title?: string;
   readonly profile?: ProfileName;
@@ -137,6 +140,8 @@ export interface PropertyOptions {
 export interface ResolvedRunConfig {
   readonly testName: string;
   readonly testId: string;
+  /** The normalized test file, or `null` when the host does not know it. */
+  readonly testFile: string | null;
   readonly propertyId: string;
   readonly propertyTitle: string;
   readonly profileName: string;
@@ -148,6 +153,8 @@ export interface ResolvedRunConfig {
   readonly totalGenerationTimeoutMs: number | null;
   readonly seed: bigint;
   readonly replayToken: string | null;
+  /** Whether the token came from PBT_REPLAY (process-wide) rather than a per-call option. */
+  readonly replayFromEnv: boolean;
   readonly failureDir: string | undefined;
   readonly envFailureDir: string | undefined;
   readonly showStats: boolean;
@@ -267,6 +274,7 @@ export function resolveRunConfig(opts: PropertyOptions = {}): ResolvedRunConfig 
   return {
     testName,
     testId,
+    testFile: opts.testFile === undefined ? null : normalizeIdentityFile(opts.testFile),
     propertyId,
     propertyTitle,
     profileName: baseProfile.name,
@@ -278,6 +286,7 @@ export function resolveRunConfig(opts: PropertyOptions = {}): ResolvedRunConfig 
     totalGenerationTimeoutMs: limitMs("totalGenerationTimeoutMs", baseProfile.totalGenerationTimeoutMs),
     seed,
     replayToken,
+    replayFromEnv: envReplay !== undefined,
     failureDir: opts.failureDir,
     envFailureDir,
     showStats: envStats || Boolean(opts.showStats),

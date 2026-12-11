@@ -13,6 +13,7 @@ import { type PropertyOptions, type ResolvedRunConfig, resolveRunConfig } from "
 import { type HealthCheckCode, HealthCheckError, PropertyFailureError } from "./report.ts";
 import { type PropertyReport, failureSummary } from "./run-report.ts";
 import { ChoiceSource, FilterRejectedError, OverrunAbortError } from "./source.ts";
+import { claimReplayToken } from "./replay-scope.ts";
 import { ChoiceRng } from "../core/prng.ts";
 import { TokenDecodeError } from "../core/token.ts";
 import { type CoreFailure, type CoreResult, CoreRun, type Need, type TrialCase, type TrialOutcome } from "../core/run.ts";
@@ -94,6 +95,7 @@ class PropertyDriver<Args extends unknown[]> {
     this.file = new FailureFile(cfg.testId, resolveFailureDir(cfg.failureDir, cfg.envFailureDir));
     this.run = new CoreRun({
       testId: cfg.testId,
+      testFile: cfg.testFile,
       profile: {
         name: cfg.profileName,
         maxRuns: cfg.maxRuns,
@@ -312,6 +314,9 @@ export function executePlainProperty<Args extends unknown[]>(
   opts?: PropertyOptions,
 ): PropertyReport | Promise<PropertyReport> {
   const cfg = resolveRunConfig({ ...spec.baseOptions, ...opts });
+  if (cfg.replayToken !== null && cfg.replayFromEnv) {
+    claimReplayToken(cfg.replayToken, cfg.testId, cfg.testFile);
+  }
   const coverage = validateCoverage({ ...spec.baseOptions.cover, ...opts?.cover });
   return new PropertyDriver(spec, cfg, coverage).start();
 }

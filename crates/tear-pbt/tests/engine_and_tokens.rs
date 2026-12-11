@@ -133,10 +133,38 @@ fn crc32c_and_token_roundtrip_and_rejections() {
         }],
     );
     let tok = encode_token(123456789, &pt);
+    assert!(tok.starts_with("tpbt2_"));
     let dec = decode_token(&tok).expect("valid plain token");
+    assert_eq!(dec.version, 2);
     assert_eq!(dec.seed, 123456789);
     assert_eq!(dec.tape, pt);
-    assert_eq!(encode_token(dec.seed, &dec.tape), tok);
+    assert!(dec.identity.is_none());
+    assert_eq!(tear_pbt::reencode_token(&dec), tok);
+
+    // A property identity round-trips, and its hash is stable cross-language (§7.1.1).
+    let identity = tear_pbt::PropertyIdentity::new(
+        "first int property",
+        Some("pbt/typescript/test/props.test.ts"),
+    );
+    let bound = tear_pbt::encode_token_with_identity(7, &pt, &identity);
+    let dec = decode_token(&bound).expect("valid identity token");
+    let got = dec.identity.expect("identity block");
+    assert_eq!(got.name, "first int property");
+    assert_eq!(
+        got.file.as_deref(),
+        Some("pbt/typescript/test/props.test.ts")
+    );
+    assert_eq!(got.id, identity.id());
+    assert_eq!(
+        tear_pbt::token::identity_id(
+            "first int property",
+            Some("pbt/typescript/test/props.test.ts")
+        ),
+        [
+            0x6a, 0xc5, 0xa2, 0xfc, 0x07, 0x02, 0xf0, 0x69, 0x5f, 0x6c, 0x32, 0x78, 0x16, 0x99,
+            0x4c, 0xb7
+        ]
+    );
 
     // A token whose flags mark a model-based testing tape is not a property token.
     let model_tok = tear_pbt::token::encode_frame(0x01, 5, &[0]);
@@ -158,7 +186,7 @@ fn crc32c_and_token_roundtrip_and_rejections() {
     let err = decode_token(cut).expect_err("truncated token").0;
     assert!(
         err.starts_with(&format!(
-            "CRC-32C checksum mismatch: the token is probably truncated or corrupted ({} characters after tpbt1_",
+            "CRC-32C checksum mismatch: the token is probably truncated or corrupted ({} characters after the prefix",
             cut.len() - 6
         )),
         "{err}"
@@ -171,4 +199,19 @@ fn crc32c_and_token_roundtrip_and_rejections() {
         .expect_err("too short")
         .0
         .contains("probably truncated"));
+}
+
+#[test]
+fn tpbt1_tokens_still_decode_and_reencode_byte_for_byte() {
+    let pt = PlainTape::new(vec![ChoiceAtom::new(1, 3, 0)], vec![]);
+    let mut body = Vec::new();
+    tear_pbt::token::write_plain_tape(&mut body, &pt);
+    let tok = tear_pbt::token::encode_frame(0, 42, &body);
+    assert!(tok.starts_with("tpbt1_"));
+    let dec = decode_token(&tok).expect("a v1 token still decodes");
+    assert_eq!(dec.version, 1);
+    assert_eq!(dec.seed, 42);
+    assert_eq!(dec.tape, pt);
+    assert!(dec.identity.is_none());
+    assert_eq!(tear_pbt::reencode_token(&dec), tok);
 }

@@ -262,7 +262,8 @@ func handleCampaignTokenCase(_ campaign: JSONValue) throws -> JSONValue {
     )
 
     do {
-        try checkProperty(gen, config: cfg) { cx, val in
+        // No test file: the conformance token is the same in every host (§7.1.1).
+        try checkProperty(gen, config: cfg, fileID: "") { cx, val in
             for t in targetsArr {
                 let label = try requireString(t, "label")
                 guard let fnSpec = t["fn"] else { throw RunnerError("missing target fn") }

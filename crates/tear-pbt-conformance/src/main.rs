@@ -11,7 +11,7 @@ use std::io::{self, BufRead, Write};
 use tear_pbt::prng::{derive_subseed, SplitMix64};
 use tear_pbt::source::ChoiceSource;
 use tear_pbt::tape::{atom_rank, rank_to_value, DrawAbort, PlainTape};
-use tear_pbt::token::{decode_token, encode_token};
+use tear_pbt::token::{decode_token, encode_token_with_identity, reencode_token, PropertyIdentity};
 
 use dsl_gen::eval_gen_spec;
 use dsl_pred::handle_shrinking_case;
@@ -168,19 +168,34 @@ fn handle_token_case(c: &Value) -> Result<Value, String> {
     if c.get("mode").and_then(Value::as_str) == Some("sample") {
         return handle_sample_token_case(c.get("sample").ok_or("missing sample")?);
     }
+    if c.get("mode").and_then(Value::as_str) == Some("identity") {
+        let seed = c
+            .get("seed")
+            .and_then(Value::as_str)
+            .ok_or("missing identity seed")?
+            .parse::<u64>()
+            .map_err(|e| e.to_string())?;
+        let tape = PlainTape::from_json(c.get("tape").ok_or("missing identity tape")?)?;
+        let identity = c.get("identity").ok_or("missing identity")?;
+        let name = identity
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("missing identity name")?;
+        let file = identity.get("file").and_then(Value::as_str);
+        let prop = PropertyIdentity::new(name, file);
+        let token = encode_token_with_identity(seed, &tape, &prop);
+        return Ok(json!({ "valid": true, "token": token, "reencoded": token }));
+    }
     let tok = c
         .get("token")
         .and_then(Value::as_str)
         .ok_or("missing token")?;
     match decode_token(tok) {
-        Ok(dec) => {
-            let reenc = encode_token(dec.seed, &dec.tape);
-            Ok(json!({
-                "valid": true,
-                "decoded": dec.to_json(),
-                "reencoded": reenc,
-            }))
-        }
+        Ok(dec) => Ok(json!({
+            "valid": true,
+            "decoded": dec.to_json(),
+            "reencoded": reencode_token(&dec),
+        })),
         Err(_) => Ok(json!({ "valid": false })),
     }
 }

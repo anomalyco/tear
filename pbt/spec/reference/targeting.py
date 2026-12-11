@@ -243,6 +243,10 @@ def run_campaign_token_case(campaign: Dict[str, Any]) -> Dict[str, Any]:
     res = run_targeting_case(synthetic_case)
     assert res["status"] == "failed", f"expected campaign token case to fail, got {res['status']}"
     tok = str(res["minimalToken"])
+    # The other hosts run this campaign as a property with this test id, so its token carries
+    # that identity (§7.1.1); re-encode the reference's identity-less token the same way.
+    dec = decode_token(tok)
+    tok = encode_token(dec.seed, dec.tape, {"name": "campaign-token", "file": None})
     dec = decode_token(tok)
     return {
         "valid": True,

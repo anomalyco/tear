@@ -111,6 +111,8 @@ pub fn lookup_profile(name: &str) -> Option<Profile> {
 pub struct AttrDefaults {
     pub test_id: Option<String>,
     pub test_filter: Option<String>,
+    /// The macro's `file!()`, for the replay token's identity (§7.1.1).
+    pub test_file: Option<String>,
     pub profile: Option<String>,
     pub runs: Option<usize>,
     pub seed: Option<u64>,

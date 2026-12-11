@@ -154,7 +154,7 @@ describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/je
     const vitestFail = vitestResults[1]!.error as PropertyFailureError;
     expect(vitestFail.minimalArgs).toEqual([25]);
     expect(vitestFail.message).toContain("npx vitest run");
-    expect(vitestFail.message).toContain("PBT_REPLAY=tpbt1_");
+    expect(vitestFail.message).toContain("PBT_REPLAY=tpbt2_");
     expect(vitestResults[2]!.error).toBeInstanceOf(HealthCheckError);
     expect((vitestResults[2]!.error as HealthCheckError).code).toBe("InsufficientCoverage");
 

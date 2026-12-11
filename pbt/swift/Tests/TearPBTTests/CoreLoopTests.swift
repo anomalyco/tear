@@ -105,7 +105,7 @@ struct CoreLoopTests {
 
     @Test("5. a failing replay reports the token of the choices it used")
     func failingReplayToken() {
-        let input = token([7, 3], width: 101)
+        let input = token([7], width: 101)
         let err = failure {
             try checkProperty(Gen.int(in: 0...100), config: PropertyConfig(environment: ["PBT_FAILURE_DIR": "none", "PBT_REPLAY": input])) { cx, _ in
                 try cx.fail("always")

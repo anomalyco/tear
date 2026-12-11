@@ -101,6 +101,7 @@ where
     };
     let mut prop = Property {
         test_id,
+        test_file: None,
         named,
         caller,
         replay_cmd: Some(replay_cmd),
@@ -122,6 +123,9 @@ where
         kind: std::marker::PhantomData,
     };
     if let Some(defs) = current_attr_defaults() {
+        if let Some(file) = &defs.test_file {
+            prop = prop.file(file.as_str());
+        }
         if let Some(pname) = &defs.profile {
             prop = prop.profile_name(pname);
         }
@@ -191,6 +195,8 @@ impl ProfileOverrides {
 /// [`property_async`] ([`AsyncProperty`]). The builder is the same for both.
 pub struct Property<G: PropInput, F, E = NoEnv, K = SyncBody> {
     test_id: String,
+    /// The test file's relative path, when the host knows it (§7.1.1).
+    test_file: Option<String>,
     /// Whether `test_id` was given (`id`, `#[tear_pbt::test]`) rather than made from `caller`.
     named: bool,
     caller: &'static std::panic::Location<'static>,
@@ -228,6 +234,12 @@ where
 
     pub fn replay_command(mut self, cmd: impl Into<String>) -> Self {
         self.replay_cmd = Some(cmd.into());
+        self
+    }
+
+    /// The test file this property lives in, used in the replay token's identity (§7.1.1).
+    pub fn file(mut self, file: impl Into<String>) -> Self {
+        self.test_file = Some(crate::token::normalize_identity_file(&file.into()));
         self
     }
 
@@ -376,6 +388,7 @@ where
     pub fn in_env<E2>(self) -> Property<G, F, E2, K> {
         Property {
             test_id: self.test_id,
+            test_file: self.test_file,
             named: self.named,
             caller: self.caller,
             replay_cmd: self.replay_cmd,
@@ -571,8 +584,12 @@ where
         if env_cfg.replay_token.is_none() && profile.name == "replay" {
             return Err((
                 "MissingReplayToken",
-                "profile 'replay' requires PBT_REPLAY=tpbt1_... to be set".to_owned(),
+                "profile 'replay' requires PBT_REPLAY=tpbt2_... to be set".to_owned(),
             ));
+        }
+        if let Some(token) = &env_cfg.replay_token {
+            env.claim_replay(token, &self.test_id)
+                .map_err(|message| ("ReplayMismatch", message))?;
         }
         let seed = match (&env_cfg.replay_token, env_cfg.seed.or(self.seed)) {
             (Some(_), _) => 0,
@@ -581,6 +598,7 @@ where
         };
         Ok(RunConfig {
             test_id: self.test_id.clone(),
+            test_file: self.test_file.clone(),
             profile,
             seed,
             replay: env_cfg.replay_token,

@@ -37,4 +37,7 @@ pub use stats::{HealthCheck, StatsCollector};
 pub use tape::{
     atom_rank, rank_to_value, ChoiceAtom, DrawAbort, PlainTape, Span, SpanKind, MAX_TAPE_ATOMS,
 };
-pub use token::{decode_token, encode_token, DecodedToken, TokenDecodeError};
+pub use token::{
+    decode_token, encode_token, encode_token_with_identity, identity_id, reencode_token,
+    DecodedToken, PropertyIdentity, TokenDecodeError, TokenIdentity,
+};

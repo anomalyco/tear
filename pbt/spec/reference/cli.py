@@ -18,7 +18,14 @@ from .tape import (
 )
 from .sample import run_sample_token_case
 from .targeting import run_campaign_token_case, run_targeting_case
-from .token import TokenDecodeError, decode_token, encode_token
+from .token import (
+    TokenDecodeError,
+    decode_token,
+    encode_token,
+    encode_token_v1,
+    reencode_token,
+)
+from .tape import PlainTape as _PlainTape
 
 
 def handle_case(family: str, case: Dict[str, Any]) -> Dict[str, Any]:
@@ -76,11 +83,21 @@ def handle_case(family: str, case: Dict[str, Any]) -> Dict[str, Any]:
             return run_campaign_token_case(case["campaign"])
         if case.get("mode") == "sample":
             return run_sample_token_case(case["sample"])
+        if case.get("mode") == "identity":
+            tape = _PlainTape.from_json(case["tape"])
+            ident = case["identity"]
+            token = encode_token(
+                int(case["seed"]),
+                tape,
+                {"name": str(ident["name"]), "file": ident.get("file")},
+            )
+            if case.get("version") == 1:
+                token = encode_token_v1(int(case["seed"]), tape)
+            return {"valid": True, "token": token, "reencoded": token}
         tok = str(case["token"])
         try:
             dec = decode_token(tok)
-            reenc = encode_token(dec.seed, dec.tape)
-            return {"valid": True, "decoded": dec.to_json(), "reencoded": reenc}
+            return {"valid": True, "decoded": dec.to_json(), "reencoded": reencode_token(dec)}
         except TokenDecodeError:
             return {"valid": False}
 

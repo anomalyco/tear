@@ -389,6 +389,7 @@ pub fn handle_campaign_token_case(campaign: &Value) -> Result<Value, String> {
             cx.fail_with_origin(orig, "planted campaign failure");
         }
     })
+    .id("campaign-token")
     .seed(seed)
     .runs(max_runs)
     .target_steps(target_steps)

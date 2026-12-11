@@ -75,7 +75,7 @@
           },
           "expectedMinimalToken": {
             "type": "string",
-            "pattern": "^tpbt1_[A-Za-z0-9_-]+$"
+            "pattern": "^tpbt[12]_[A-Za-z0-9_-]+$"
           },
           "expectedSecondaryMinimalValues": {
             "type": "array"

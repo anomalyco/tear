@@ -142,7 +142,7 @@ The TypeScript output on this page is copied from real runs with Bun 1.4.5.
        -1
 
      Saved to: /home/you/shop/.tear-failures/parseCents_undoes_formatCents.jsonl
-     Replay natively:  PBT_REPLAY=tpbt1_VFBCVAEARX46FHggzHIBv4Q9gYl6wIQ9AQAAAWCVyfI bun test -t 'parseCents undoes formatCents$'
+     Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEARX46FHggzHIBv4Q9gYl6wIQ9AQAAAWCVyfI bun test -t 'parseCents undoes formatCents$'
    ...
    (fail) parseCents undoes formatCents [8.25ms]
 
@@ -155,13 +155,13 @@ The TypeScript output on this page is copied from real runs with Bun 1.4.5.
    Three more things happened:
 
    - **The failure was saved** to `.tear-failures/`, keyed by test name. On the next run, tear replays saved failures *before* generating anything new, so a known bug fails fast. Once the test passes, the entry is removed.
-   - **You got a replay token.** `PBT_REPLAY=tpbt1_... bun test -t 'parseCents undoes formatCents$'` runs exactly this case once, with no search and no shrinking. The printed command's `-t` filter keeps other tests in the suite from replaying the token.
+   - **You got a replay token.** `PBT_REPLAY=tpbt2_... bun test -t 'parseCents undoes formatCents$'` runs exactly this case once, with no search and no shrinking. The printed command's `-t` filter keeps other tests in the suite from replaying the token.
    - **The seed is printed**, so `PBT_SEED=18367211330730947044 bun test -t 'parseCents undoes formatCents$'` repeats the whole search.
 
 5. **Replay it.**
 
    ```sh
-   PBT_REPLAY=tpbt1_VFBCVAEARX46FHggzHIBv4Q9gYl6wIQ9AQAAAWCVyfI bun test -t 'parseCents undoes formatCents$' test/money.prop.test.ts
+   PBT_REPLAY=tpbt2_VFBCVAEARX46FHggzHIBv4Q9gYl6wIQ9AQAAAWCVyfI bun test -t 'parseCents undoes formatCents$' test/money.prop.test.ts
    ```
 
    ```text
@@ -291,7 +291,7 @@ The same steps with `cargo test`. Your crate keeps its structure; tear-pbt is a 
       Minimal counterexample:
         -1
       Saved to: /home/you/shop/.tear-failures/parse_undoes_format.jsonl (will run first on next cargo test)
-      Replay natively:   PBT_REPLAY=tpbt1_VFBCVAEAwYfFZxalZJMBv4Q9gYl6wIQ9AQAAATC62-Q cargo test parse_undoes_format
+      Replay natively:   PBT_REPLAY=tpbt2_VFBCVAEAwYfFZxalZJMBv4Q9gYl6wIQ9AQAAATC62-Q cargo test parse_undoes_format
     ```
 
     The seed is random on each run, so yours will differ. Running the printed `PBT_REPLAY=… cargo test parse_undoes_format` fails the same way and reports the token's trial seed, `13945331817728271507`, not this campaign's master seed; `PBT_SEED=13662679570372141592 cargo test parse_undoes_format` reruns the whole campaign from the start.

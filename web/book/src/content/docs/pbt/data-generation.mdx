@@ -32,7 +32,7 @@ const tool = gen.oneOf(
 const drawn = sample(tool, { seed: 20261120, count: 600 });
 for (const { value, token, labels } of drawn) {
   // value: { tool: "read"; lines: number } | { tool: "shell"; exit: number }
-  // token: "tpbt1_…", labels: ["tool:read"] or ["tool:shell"]
+  // token: "tpbt2_…", labels: ["tool:read"] or ["tool:shell"]
 }
 const again = regenerate(tool, drawn[0]!.token); // equal to drawn[0].value
 ```
@@ -64,7 +64,7 @@ let again = try tool.regenerate(drawn[0].token)
 </Tabs>
 
 - **Same seed, same values, every language.** Value `i` is exactly what the `i`-th case of `property(g, …)` sees with the same seed, so a corpus and the property that checks it agree. Values a `.filter` rejects are skipped.
-- **Tokens** are ordinary `tpbt1_` tokens. Save one next to each generated file; `regenerate` rebuilds the value, and `PBT_REPLAY=<token>` replays it through a one-argument property. `regenerate` refuses a token from a different (or changed) generator instead of returning some other value.
+- **Tokens** are ordinary `tpbt2_` tokens. Save one next to each generated file; `regenerate` rebuilds the value, and `PBT_REPLAY=<token>` replays it through a one-argument property. `regenerate` refuses a token from a different (or changed) generator instead of returning some other value.
 - **Seeds** are any 64-bit unsigned number. In TypeScript pass a `number` (a non-negative safe integer) or a `bigint`.
 
 ## Running a property from a script

@@ -252,7 +252,7 @@ The user documentation: Astro and Starlight, pages in `src/content/docs/`, publi
 
 | What | Where | Written by |
 |---|---|---|
-| Replay tokens | `tpbt1_…` strings: a versioned encoding of the seed and choice tape (`pbt/spec/spec/07-replay-tokens.md`), the same format in all three PBT libraries and in the test engine. They're printed and stored, never files of their own. | `tear-pbt-core` `token/` and its ports |
+| Replay tokens | `tpbt2_…` strings for property tests: a versioned encoding of the seed, choice tape and the property's identity (`pbt/spec/spec/07-replay-tokens.md`), the same format in all three PBT libraries. The test engine's stateful tapes keep `tpbt1_…`; older property `tpbt1_` tokens still decode. They're printed and stored, never files of their own. | `tear-pbt-core` `token/` and its ports |
 | Property-test failure database | `.tear-failures/<test-id>.jsonl` at the nearest ancestor with `.git`, `Cargo.toml`, `package.json` or `Package.swift`; `PBT_FAILURE_DIR` overrides it and `none` disables it. Replayed before random cases, pruned once fixed. | each PBT library's failure database (`tear-pbt`'s `std_env.rs` `FileStore`, `engine/failure-db.ts`, `FailureDatabase.swift`) |
 | Pinned tokens | `tear.pins.json` beside the project, with the test file, token, bug, runner and output directory for each pin. | `tear pin` |
 | Recordings | The directory given to `tear test --record <DIR>`: `manifest.json` (the trial's steps, state, failures, artifacts and pacing), `index.html` (a self-contained player), each host's files under `<DIR>/<host>/`. | `tear-cli` `recording.rs` and the hosts' recorders |

@@ -1,6 +1,6 @@
 # tear-pbt (Rust)
 
-Native Rust property-based testing engine: generate inputs, check a property across them, and shrink a failure to a minimal input, with Hypothesis-style choice-tape shrinking and portable `tpbt1_` replay tokens.
+Native Rust property-based testing engine: generate inputs, check a property across them, and shrink a failure to a minimal input, with Hypothesis-style choice-tape shrinking and portable `tpbt2_` replay tokens.
 
 It is pure property-based testing. Sequences of actions against a stateful system, interleavings and temporal properties are model-based testing: `crates/tear-mbt-core` owns temporal properties (`tear_mbt_core::temporal`), the stateful choice tape and its shrinker, and reuses this crate's PRNG, choice source, plain tapes and token framing.
 
@@ -11,7 +11,7 @@ It is pure property-based testing. Sequences of actions against a stateful syste
 | Crate | Path | Purpose |
 |---|---|---|
 | `tear-pbt` | `crates/tear-pbt` | The crate a Rust user adds: `tear-pbt-core` re-exported with `#[tear_pbt::test]`, saved failures in `.tear-failures/` and `PBT_*` settings |
-| `tear-pbt-core` | `crates/tear-pbt-core` | The engine with no I/O: generators, choice tapes, the shrinker, `tpbt1_` tokens, the failure store and `sample` / `regenerate` |
+| `tear-pbt-core` | `crates/tear-pbt-core` | The engine with no I/O: generators, choice tapes, the shrinker, `tpbt2_` tokens, the failure store and `sample` / `regenerate` |
 | `tear-pbt-ffi` | `crates/tear-pbt-ffi` | The C ABI the TypeScript and Swift bindings call, as WebAssembly and as a static library |
 | `tear-pbt-macros` | `crates/tear-pbt-macros` | Procedural macros `#[derive(Arbitrary)]` and `#[tear_pbt::test]` (re-exported by `tear-pbt`) |
 | `tear-pbt-conformance` | `crates/tear-pbt-conformance` | The JSON-Lines conformance runner behind `bun pbt/spec/verify.ts --runner rust` |
@@ -84,7 +84,7 @@ let tool = gens::one_of(vec![
     gens::i64_range(100..=230).edges(false).label("tool:shell"),  // no 1-in-8 edge bias inside
 ]);
 
-// Each value comes with its tpbt1_ token and labels; the same seed draws the same values in every language.
+// Each value comes with its tpbt2_ token and labels; the same seed draws the same values in every language.
 let drawn = sample(&tool, 20261120, 600)?;
 assert_eq!(regenerate(&tool, &drawn[0].token)?, drawn[0].value);
 
@@ -101,7 +101,7 @@ println!("{} runs, {:?}, never hit: {:?}", report.runs, report.statistics, repor
 - `sample(&g, seed, count)` returns `Vec<Sample<T>>` (`value`, `token`, `labels`): exactly the values Phase 3 of `property(g, …)` sees with that seed. `regenerate(&g, token)` rebuilds one, and returns `SampleError::Mismatch` for another generator's token.
 - `Property::check()` returns `PropertyReport` (`status`, `seed`, `runs`, `rejected`, `statistics`, `targets`, `coverage`, `never_hit`, `failure`); `run()` returns `Result<PropertyReport, Box<FailureReport>>`, and the failure's `property_report` has the counterexample and token. `property_async`'s `AsyncProperty` reports the same: `check()` / `run()` block, `check_async().await` / `run_async().await` do not.
 - `PropertyReport` is in `tear_pbt::prelude::*`; it and its parts (`ReportStatus`, `StatisticsEntry`, `TargetBest`, `FailureSummary`, `CoverageResult`, `CoverageStatus`) are exported at the crate root too.
-- `FailureReport::master_seed` is the campaign's master seed, the same value as `property_report.seed`: `PBT_SEED=<master_seed>` reruns the campaign and reaches the same failure. The `tpbt1_` token keeps the failing trial's own seed.
+- `FailureReport::master_seed` is the campaign's master seed, the same value as `property_report.seed`: `PBT_SEED=<master_seed>` reruns the campaign and reaches the same failure. The `tpbt2_` token keeps the failing trial's own seed.
 - No builder call is required; for scripts use `.seed(…)`, `.runs(…)` and `.failure_dir("none")`.
 - Use `.profile_name("nightly")` for a built-in profile, or register your own with `register_profile(Profile { name: "fast-ci".into(), max_runs: 12, ..Profile::pr_plain() })` and select it by name in code or with `PBT_PROFILE=fast-ci`. `.max_shrink_stalls(n)`, `.slow_case_ms(Some(ms))`, `.total_generation_timeout_ms(Some(ms))` and `.max_value_chars(n)` override one property's budgets; an unknown profile name fails the run with a usage error (`InvalidProfile`), as `PBT_PROFILE` does.
 - The `pr` profile's Phase 3 time budget grows with the run count: `PHASE3_BUDGET_PER_RUN_MS` (300 ms) per run, and never below the profile's own 30 s. Raising the runs with `PBT_MAX_RUNS` or `.runs(n)` raises the budget with it, so a longer search isn't failed by a budget sized for 100 runs; a `TooSlow` budget failure names `PBT_MAX_RUNS` and `total_generation_timeout_ms`. A budget chosen by the property (`.total_generation_timeout_ms(Some(ms))`) or by another profile (`nightly`, a custom one, `PBT_PROFILE`) stands as given.
@@ -117,14 +117,14 @@ println!("{} runs, {:?}, never hit: {:?}", report.runs, report.statistics, repor
 
 ## Concurrency and Tokio
 
-`tear-pbt` doesn't schedule tasks. Races, timeouts and rules over time are model-based testing (`tear-mbt-core`, with concurrent rounds and temporal properties, on a host whose tasks tear schedules). If a failure doesn't reproduce on its immediate confirmation replay, `tear-pbt` flags `HealthCheck::FlakyFailure`, saves the `tpbt1_` token, and prints its `PBT_REPLAY=tpbt1_...` command.
+`tear-pbt` doesn't schedule tasks. Races, timeouts and rules over time are model-based testing (`tear-mbt-core`, with concurrent rounds and temporal properties, on a host whose tasks tear schedules). If a failure doesn't reproduce on its immediate confirmation replay, `tear-pbt` flags `HealthCheck::FlakyFailure`, saves the `tpbt2_` token, and prints its `PBT_REPLAY=tpbt2_...` command.
 
 ## Environment Variables
 
 | Variable | Values | Effect |
 |---|---|---|
 | `PBT_PROFILE` | `pr`, `nightly`, `replay`, or a registered custom name | Overrides the configured profile |
-| `PBT_REPLAY` | `tpbt1_<base64url>` | Replays only the decoded tape once (model-based testing tokens are rejected) |
+| `PBT_REPLAY` | `tpbt2_<base64url>` | Replays only the decoded tape once (model-based testing tokens are rejected) |
 | `PBT_SEED` | Decimal (`42`) or hex (`0x2a`) `u64` | Pins the master seed |
 | `PBT_FAILURE_DIR` | Path or `none` | Overrides or disables `.tear-failures/` JSONL persistence |
 | `PBT_STATS` | `1` | `true` | Prints `collect()` statistics tables on passing runs |

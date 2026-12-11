@@ -501,7 +501,7 @@ fn health_checks_filter_too_much_and_flaky_detection() {
     .expect_err("transient failure must trigger FlakyFailure");
     assert_eq!(flaky_err.health_check, Some(HealthCheck::FlakyFailure));
     let formatted = flaky_err.format_canonical();
-    assert!(formatted.contains("PBT_REPLAY=tpbt1_"));
+    assert!(formatted.contains("PBT_REPLAY=tpbt2_"));
     let entries = load_entries(&fdir, "flaky-prop").unwrap();
     assert_eq!(entries.len(), 1);
     assert!(entries[0].flaky);

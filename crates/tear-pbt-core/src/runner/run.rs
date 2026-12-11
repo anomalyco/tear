@@ -11,6 +11,7 @@
 //!
 //! let cfg = RunConfig {
 //!     test_id: "always-passes".into(),
+//!     test_file: None,
 //!     profile: Profile::pr_plain(),
 //!     seed: 7,
 //!     replay: None,
