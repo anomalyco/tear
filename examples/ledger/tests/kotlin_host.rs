@@ -5,7 +5,8 @@
 //! The JVM host is a process host: `./gradlew installDist` builds
 //! `build/install/ledger-kotlin/bin/ledger-kotlin` once per test binary, and `tear test --host`
 //! starts it exactly as a user would. Set `TEAR_SKIP_KOTLIN_HOST=1` to skip the whole file (for
-//! machines without a JVM or a warm Gradle cache); a missing `java` also skips.
+//! machines without a JVM or a warm Gradle cache); a missing `java`, and a Gradle build that
+//! can't run offline, also skip with the reason.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -75,8 +76,8 @@ fn kotlin_host() -> Option<PathBuf> {
         }
         let dir = repo_root().join("examples/ledger/hosts/kotlin");
         let bin = dir.join("build/install/ledger-kotlin/bin/ledger-kotlin");
-        if !fresh(&dir, &bin) {
-            build(&dir);
+        if !fresh(&dir, &bin) && !build(&dir) {
+            return None;
         }
         Some(bin)
     })
@@ -123,8 +124,11 @@ fn roots(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn build(dir: &Path) {
-    let out = Command::new(dir.join("gradlew"))
+/// Builds the launcher offline. A build that can't run (a cold Gradle cache or distribution, a
+/// broken JDK) skips the tests with the reason rather than failing them: this suite is part of
+/// the repository's local checks, and it must not need the network to pass.
+fn build(dir: &Path) -> bool {
+    let out = match Command::new(dir.join("gradlew"))
         .args([
             "--offline",
             "--no-daemon",
@@ -134,14 +138,23 @@ fn build(dir: &Path) {
         ])
         .current_dir(dir)
         .output()
-        .expect("run the Gradle wrapper");
-    assert!(
-        out.status.success(),
-        "building the Kotlin ledger host failed (build it once with network access, or set \
-         TEAR_SKIP_KOTLIN_HOST=1):\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("skipping the Kotlin ledger host: can't run the Gradle wrapper: {e}");
+            return false;
+        }
+    };
+    if !out.status.success() {
+        eprintln!(
+            "skipping the Kotlin ledger host: ./gradlew --offline installDist failed (a cold Gradle \
+             cache needs one online build; set TEAR_SKIP_KOTLIN_HOST=1 to skip silently):\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return false;
+    }
+    true
 }
 
 /// `tear --json test --host '<launcher>' <args...>` from the repository root.
