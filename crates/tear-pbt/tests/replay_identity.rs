@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use tear_pbt::prelude::*;
 use tear_pbt::runner::EnvOverrides;
-use tear_pbt::{encode_token, gen, property, sample, ChoiceAtom, PlainTape, RunEnv, StdEnv};
+use tear_pbt::{encode_token, gen, property, sample, ChoiceAtom, NoEnv, PlainTape, RunEnv, StdEnv};
 
 struct ReplayEnv {
     overrides: EnvOverrides,
@@ -167,4 +167,41 @@ fn a_process_replays_one_property_at_a_time() {
         err.contains("replay one property at a time; use -t/--filter"),
         "{err}"
     );
+}
+
+/// A tear property test: for every name, a token from one property is refused by another.
+#[test]
+fn a_token_only_ever_replays_on_its_own_property() {
+    property(gen::u8_range(0..=255), move |cx, n| {
+        let first_id = format!("identity-first-{n}");
+        let token = property(gen::bool(), |_cx, _v| {
+            prop_assert!(false, "the first property always fails");
+        })
+        .id(&first_id)
+        .seed(1)
+        .runs(1)
+        .run_in(&mut NoEnv)
+        .expect_err("the planted failure must fail")
+        .token
+        .expect("a failing run has a token");
+
+        let second_id = format!("identity-second-{n}");
+        let (mut env, _) = ReplayEnv::new(&token);
+        let err = property(gen::bool(), |_cx, _v| {})
+            .id(&second_id)
+            .run_in(&mut env)
+            .expect_err("a token must not replay on another property");
+        cx.collect(err.outcome_label.as_str());
+        prop_assert_eq!(err.outcome_label.as_str(), "ReplayMismatch");
+        prop_assert!(
+            err.message
+                .contains(&format!("this token belongs to '{first_id}'")),
+            "{}",
+            err.message
+        );
+    })
+    .id("token-replays-only-on-its-own-property")
+    .runs(20)
+    .failure_dir("none")
+    .check();
 }
