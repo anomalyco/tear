@@ -244,7 +244,7 @@ public func parseTearTarget(_ raw: String) throws -> TearTarget {
 private func configureTCPSocket(_ fd: Int32, _ target: String) throws {
     var one: Int32 = 1
     let size = socklen_t(MemoryLayout<Int32>.size)
-    guard setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, size) == 0 else {
+    guard setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &one, size) == 0 else {
         let err = errno
         close(fd)
         throw HostError("TCP_NODELAY on \(target): errno \(err)")
@@ -265,7 +265,7 @@ public func dialTearTCP(host: String, port: UInt16) throws -> Int32 {
     var hints = addrinfo()
     hints.ai_family = AF_UNSPEC
     hints.ai_socktype = streamType
-    hints.ai_protocol = IPPROTO_TCP
+    hints.ai_protocol = Int32(IPPROTO_TCP)
     var resolved: UnsafeMutablePointer<addrinfo>?
     let status = getaddrinfo(host, String(port), &hints, &resolved)
     guard status == 0, let first = resolved else {

@@ -38,13 +38,22 @@ private func waitOnMainQueue<T: Sendable>(_ box: Box<T>, timeout: TimeInterval =
     return box.get()
 }
 
+/// `SOCK_STREAM` is a C enum on Linux but an `Int32` on Darwin; `socket` takes an `Int32` on both.
+private let loopbackStreamType: Int32 = {
+    #if os(Linux)
+    return Int32(SOCK_STREAM.rawValue)
+    #else
+    return SOCK_STREAM
+    #endif
+}()
+
 /// A loopback TCP listener on an ephemeral POSIX fd.
 private final class LoopbackServer: @unchecked Sendable {
     private let fd: Int32
     let port: UInt16
 
     init() throws {
-        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        let listener = socket(AF_INET, loopbackStreamType, 0)
         guard listener >= 0 else { throw HostError("socket: errno \(errno)") }
         var reuse: Int32 = 1
         _ = setsockopt(
@@ -431,7 +440,7 @@ final class MobileHostTests: XCTestCase {
         defer { close(fd) }
         var noDelay: Int32 = 0
         var size = socklen_t(MemoryLayout<Int32>.size)
-        XCTAssertEqual(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, &size), 0)
+        XCTAssertEqual(getsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &noDelay, &size), 0)
         // Darwin answers any non-zero value as 4; only zero means Nagle is still on.
         XCTAssertNotEqual(noDelay, 0, "dialTearTCP must turn Nagle off")
 
@@ -501,7 +510,7 @@ final class MobileHostTests: XCTestCase {
 
     func testFDLineReaderRefusesAnOversizedLine() throws {
         var fds: [Int32] = [0, 0]
-        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        XCTAssertEqual(socketpair(AF_UNIX, loopbackStreamType, 0, &fds), 0)
         defer {
             close(fds[0])
             close(fds[1])
