@@ -768,6 +768,35 @@ fn shrinking_a_passing_token_is_unknown_and_a_failing_one_stays_fail() {
     assert_eq!((code, s["status"].as_str()), (0, Some("pass")), "{s}");
 }
 
+/// A system batch that executed no trials is unknown, not a pass: one worker, a --seeds sweep,
+/// and --jobs 2 all report runs 0. With --record it stays an error (exit 3): there is no trial
+/// to record.
+#[test]
+fn a_system_batch_that_executes_no_trials_is_unknown_and_recording_it_is_an_error() {
+    let p = project();
+    let file = "chat/chat.system.ts";
+    for extra in [
+        &["--time", "0s"][..],
+        &["--seeds", "1..3", "--time", "0s"][..],
+        &["--time", "0s", "--jobs", "2"][..],
+    ] {
+        let mut args = vec!["test", file];
+        args.extend_from_slice(extra);
+        let (code, r) = tear(p.path(), &args);
+        assert_eq!(
+            (code, r["status"].as_str()),
+            (2, Some("unknown")),
+            "{extra:?}: {r}"
+        );
+        assert_eq!(r["runs"], 0u64, "{extra:?}: {r}");
+        assert!(r["failure"].is_null(), "{extra:?}: {r}");
+    }
+
+    let (code, out, err) = tear_out(p.path(), &["test", file, "--time", "0s", "--record", "rec"]);
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(format!("{out}{err}").contains("--record"), "{out}{err}");
+}
+
 /// A failure found under --masks run prints a replay command that runs the masked step again, and
 /// a batch that stopped at masked steps says so.
 #[test]

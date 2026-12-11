@@ -272,7 +272,7 @@ fn a_time_budget_stops_a_long_batch_and_says_so() {
     project.install("counter.tear.ts", fixtures::COUNTER);
 
     let started = std::time::Instant::now();
-    let out = project.tear_human(&[
+    let out = project.tear(&[
         "test",
         "counter.tear.ts",
         "--runs",
@@ -281,17 +281,80 @@ fn a_time_budget_stops_a_long_batch_and_says_so() {
         "2s",
         "--progress",
     ]);
-    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
     assert!(
         started.elapsed() < std::time::Duration::from_secs(10),
         "the budget ended the batch: {}",
         said(&out)
     );
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("time budget reached"), "{text}");
-    let progress = String::from_utf8_lossy(&out.stderr);
-    assert!(progress.contains("tear: "), "{progress}");
-    assert!(progress.contains("/100000 runs"), "{progress}");
+    // Whether the budget expired before the first trial or after some ran is timing, so the
+    // exit code follows the runs the report actually counted: none executed is unknown (2),
+    // a partial batch that ran at least one trial and failed none is pass (0).
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let runs = rep["runs"].as_u64().expect("a runs count");
+    let (code, status) = if runs == 0 {
+        (2, "unknown")
+    } else {
+        (0, "pass")
+    };
+    assert_eq!(out.status.code(), Some(code), "runs={runs}: {rep}");
+    assert_eq!(rep["status"], status, "{rep}");
+    assert_eq!(rep["verdict"], status, "{rep}");
+    assert_eq!(rep["timeBudgetReached"], true, "{rep}");
+    if runs > 0 {
+        let progress = String::from_utf8_lossy(&out.stderr);
+        assert!(progress.contains("tear: "), "{progress}");
+        assert!(progress.contains("/100000 runs"), "{progress}");
+    }
+}
+
+#[test]
+fn a_zero_time_budget_runs_no_trials_and_is_unknown_not_pass() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let rep = json(
+        &project.tear(&["test", "counter.tear.ts", "--time", "0s"]),
+        2,
+    );
+    assert_eq!(rep["status"], "unknown", "{rep}");
+    assert_eq!(rep["verdict"], "unknown", "{rep}");
+    assert_eq!(rep["runs"], 0, "{rep}");
+    assert_eq!(rep["timeBudgetReached"], true, "{rep}");
+}
+
+#[test]
+fn a_zero_time_budget_over_seeds_is_unknown_when_no_seed_ran() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let rep = json(
+        &project.tear(&["test", "counter.tear.ts", "--seeds", "1..3", "--time", "0s"]),
+        2,
+    );
+    assert_eq!(rep["status"], "unknown", "{rep}");
+    assert_eq!(rep["verdict"], "unknown", "{rep}");
+    assert_eq!(rep["runs"], 0, "{rep}");
+    assert_eq!(rep["timeBudgetReached"], true, "{rep}");
+}
+
+#[test]
+fn recording_a_zero_run_batch_errors_because_there_is_no_trial_to_record() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let out = project.tear(&["test", "counter.tear.ts", "--time", "0s", "--record", "rec"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("--record: the run has no trial to record (it ran none)"),
+        "{text}"
+    );
 }
 
 #[test]

@@ -27,7 +27,9 @@ and run as the host.
 OPTIONS:
   --runs <N>          Trials in a batch; with --seeds, trials for each seed (default: 50)
   --time <DURATION>   Stop starting new trials once this much time has passed: 30s, 5m, 1h
-                      (a trial in progress finishes and shrinking still completes)
+                      (a trial in progress finishes and shrinking still completes).
+                      If the budget ends before a test's first trial, that test
+                      executed no trials and is inconclusive (exit 2)
   --progress          Print progress to stderr at most once a second (also on when stderr is
                       a terminal and output isn't --json)
   --seed <N>          64-bit seed (mutually exclusive with --seeds)
@@ -70,7 +72,7 @@ OPTIONS:
 EXIT CODES:
   0  every test passed
   1  a test failed
-  2  inconclusive (a shrink of a token that passes, a broken run)
+  2  inconclusive (a shrink of a token that passes, a broken run, a test that executed no trials)
   3  usage, build or infrastructure error
 
 EXAMPLES:
@@ -260,6 +262,10 @@ fn seed_line(seed: &tear_run::test::SeedReport) -> String {
             "  seed {}: FAIL ({} runs, {steps} steps) token={t}",
             seed.seed, seed.runs
         ),
+        None if seed.runs == 0 || report.runs_executed == 0 => format!(
+            "  seed {}: unknown ({} runs, {steps} steps)",
+            seed.seed, seed.runs
+        ),
         None => format!(
             "  seed {}: pass ({} runs, {steps} steps)",
             seed.seed, seed.runs
@@ -272,7 +278,13 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
     let passed = rep.runs_executed.saturating_sub(rep.failed_runs);
     let failed = rep.failure.is_some() || rep.failed_runs > 0;
     let masked = !rep.masked_bugs.is_empty();
-    let verdict = if failed { Verdict::Fail } else { Verdict::Pass };
+    let verdict = if failed {
+        Verdict::Fail
+    } else if rep.runs_executed == 0 {
+        Verdict::Unknown
+    } else {
+        Verdict::Pass
+    };
     let id = if rep.test_id.is_empty() {
         "?"
     } else {

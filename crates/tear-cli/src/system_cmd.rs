@@ -883,13 +883,16 @@ impl SystemFile {
     }
 }
 
-/// The verdict for a system run. Failure (or a `--twice` divergence) always fails first. A
-/// shrink whose token produced no failure is unknown rather than passed, matching the
-/// single-host shrink verdict: nothing was shrunk.
+/// The verdict for a system run. Failure (or a `--twice` divergence) always fails first. An
+/// exploring run that executed no runs is bounded rather than passed, as is a shrink whose
+/// token produced no failure. The exploring check needs both the typed mode and a present
+/// `runs` of zero: replay reports carry no `runs`, so they stay pass untouched.
 fn system_verdict(mode: &SystemMode, report: &Value, same: bool) -> Verdict {
     if !same || !report["failure"].is_null() {
         Verdict::Fail
-    } else if matches!(mode, SystemMode::Shrink(_)) && report["failure"].is_null() {
+    } else if (matches!(mode, SystemMode::Explore) && report["runs"].as_u64() == Some(0))
+        || (matches!(mode, SystemMode::Shrink(_)) && report["failure"].is_null())
+    {
         Verdict::Unknown
     } else {
         Verdict::Pass
@@ -1717,10 +1720,12 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
             lines.push(format!(
                 "  seed {}: {} ({} runs, {} steps)",
                 seed["seed"],
-                if seed["failure"].is_null() {
-                    "pass"
-                } else {
+                if !seed["failure"].is_null() {
                     "FAIL"
+                } else if seed["runs"].as_u64() == Some(0) {
+                    "BOUNDED"
+                } else {
+                    "pass"
                 },
                 seed["runs"],
                 seed["totalSteps"]
@@ -2629,31 +2634,79 @@ mod tests {
     }
 
     #[test]
-    fn system_verdict_bounds_a_passing_shrink_and_fails_first() {
+    fn system_verdict_fails_first_then_bounds_zero_run_explores_and_passing_shrinks() {
+        let explore_zero = json!({ "operation": "test", "runs": 0, "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_zero, true),
+            Verdict::Unknown
+        );
+        // A boot-only trial executed a run (with no steps), so it still passes.
+        let explore_boot_only = json!({
+            "operation": "test", "runs": 1, "totalSteps": 0, "failure": null,
+        });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_boot_only, true),
+            Verdict::Pass
+        );
+        let explore_some = json!({ "operation": "test", "runs": 3, "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_some, true),
+            Verdict::Pass
+        );
+        // No runs field at all: the exploring check needs a present runs value.
+        let explore_without_runs = json!({ "operation": "test", "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_without_runs, true),
+            Verdict::Pass
+        );
+
         let shrink_passing = json!({ "operation": "shrink", "failure": null });
         assert_eq!(
             system_verdict(&SystemMode::Shrink("t".into()), &shrink_passing, true),
             Verdict::Unknown
         );
+        // A shrunk failure is a failure first, never bounded.
         let shrink_failure = json!({ "operation": "shrink", "failure": { "kind": "x" } });
         assert_eq!(
             system_verdict(&SystemMode::Shrink("t".into()), &shrink_failure, true),
             Verdict::Fail
         );
-        assert_eq!(
-            system_verdict(&SystemMode::Shrink("t".into()), &shrink_passing, false),
-            Verdict::Fail
-        );
-        // Exploring and replaying a passing token still pass.
-        let explore_passing = json!({ "operation": "test", "runs": 3, "failure": null });
-        assert_eq!(
-            system_verdict(&SystemMode::Explore, &explore_passing, true),
-            Verdict::Pass
-        );
+
+        // Replay reports carry no runs field and stay pass untouched; the typed
+        // mode, not a stray runs value, gates the exploring check.
         let replay_passing = json!({ "operation": "replay", "failure": null });
         assert_eq!(
             system_verdict(&SystemMode::Replay("t".into()), &replay_passing, true),
             Verdict::Pass
+        );
+        let replay_with_zero_runs = json!({ "operation": "replay", "runs": 0, "failure": null });
+        assert_eq!(
+            system_verdict(
+                &SystemMode::Replay("t".into()),
+                &replay_with_zero_runs,
+                true
+            ),
+            Verdict::Pass
+        );
+        let replay_failure = json!({ "operation": "replay", "failure": { "kind": "x" } });
+        assert_eq!(
+            system_verdict(&SystemMode::Replay("t".into()), &replay_failure, true),
+            Verdict::Fail
+        );
+
+        // Fail takes precedence over bounded in every mode.
+        let explore_zero_failure = json!({ "runs": 0, "failure": { "kind": "x" } });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_zero_failure, true),
+            Verdict::Fail
+        );
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_some, false),
+            Verdict::Fail
+        );
+        assert_eq!(
+            system_verdict(&SystemMode::Shrink("t".into()), &shrink_passing, false),
+            Verdict::Fail
         );
     }
 }

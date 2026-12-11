@@ -88,7 +88,7 @@ EXAMPLES:
 |---|---|---|
 | `0` | `pass` | Every test passed. Help also exits 0. |
 | `1` | `fail` | A test failed, a replay reproduced a failure, or an assertion did not hold. |
-| `2` | `unknown` | Inconclusive: a `--shrink` was given a token that passes, or `tear doctor` ran on an untested OS. |
+| `2` | `unknown` | Inconclusive: a `--shrink` was given a token that passes, a test executed no trials, or `tear doctor` ran on an untested OS. |
 | `3` | `error` | A usage, build or infrastructure error. |
 
 A command rejects any flag it doesn't take, with exit code 3:
@@ -123,7 +123,7 @@ A `*.tear.ts` file may export several tests by name; its default export is the f
 | Flag | Default | Meaning |
 |---|---|---|
 | `--runs <N>` | `50` | Trials in a batch, and per seed with `--seeds`. |
-| `--time <DURATION>` | — | Stop starting new trials once this much time has passed: `30s`, `5m`, `1h` or plain seconds. One budget covers the whole command, however many tests it runs. A trial in progress finishes and shrinking still completes. The summary says how many runs executed, with `(time budget reached)` when the budget cut the run short. Cannot be combined with `--replay`, `--shrink` or `--twice`. |
+| `--time <DURATION>` | — | Stop starting new trials once this much time has passed: `30s`, `5m`, `1h` or plain seconds. One budget covers the whole command, however many tests it runs. A trial in progress finishes and shrinking still completes. The summary says how many runs executed, with `(time budget reached)` when the budget cut the run short. Cannot be combined with `--replay`, `--shrink` or `--twice`. A cut-short run with at least one trial keeps its pass or fail verdict. If no trial of a test started, the test is inconclusive (exit 2): nothing ran, so nothing passed. |
 | `--progress` | on when stderr is a terminal and output isn't `--json` | Print a progress line to stderr at most once a second, such as `tear: 120/1000 runs, 0 failures, 41s`. |
 | `--seed <N>` | `1` | A 64-bit seed. With `--runs 1`, the trial runs on exactly this seed. |
 | `--seeds <A..B>` | — | Every seed in the inclusive range, each with `--runs` trials (default `50`). Cannot be combined with `--seed`. |
@@ -146,7 +146,7 @@ A `*.tear.ts` file may export several tests by name; its default export is the f
 | `--twice` | off | Replay twice and compare every exchange, or run a system twice. |
 | `--host-stderr` | off | Print the hosts' output as they write it, each line behind `[host <name>]`. |
 | `--no-build` | off | Components and Rust crates: reuse the last build. Bypass the component cache with `TEAR_NO_BUILD_CACHE=1`. |
-| `--record <DIR>` | — | Record the trial the run ends on into `DIR`: `manifest.json` and a self-contained player. A local-host test records its frames under `DIR/host`, a process-host test under `DIR/<host>`. One target and one test. |
+| `--record <DIR>` | — | Record the trial the run ends on into `DIR`: `manifest.json` and a self-contained player. A local-host test records its frames under `DIR/host`, a process-host test under `DIR/<host>`. One target and one test. A zero-trial run with `--record` still errors with exit 3 because there is no trial to record. |
 | `--jobs <N>` | the number of CPUs | Tests run at once, counted in processes. A test is one host process plus anything it declares it owns: a MySQL host counts as two (its host and the `mysqld` it starts), so the default runs at most half as many MySQL tests as there are CPUs. `N` is the total process budget, not a test count: `--jobs 4` runs two MySQL tests or four others. A single test larger than `N` still runs on its own. One system alone runs its trials on up to `N` workers. |
 | `--listen <PATH>` | — | Don't start the host: wait for one started elsewhere to dial this Unix socket (`TEAR_SOCKET=<PATH>`). One test. |
 | `--conditions <C>` | — | Bun `--conditions` for every Bun process of a `*.tear.ts`, `*.system.ts` or `*.tear.tsx` file. Comma-separated or repeated. |
