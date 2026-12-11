@@ -18,6 +18,63 @@ fn capture_token(project: &Project) -> String {
 }
 
 #[test]
+fn exported_system_replays_the_schedule_of_the_failing_step() {
+    let project = Project::new();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/systems");
+    for file in [
+        "chat.system.ts",
+        "hosts/kit.ts",
+        "hosts/tui.ts",
+        "hosts/server.ts",
+    ] {
+        project.copy(file, &fixture.join(file));
+    }
+    // The last check only fails when the switch lets the SSE event overtake the response.
+    let run = json(
+        &project.tear(&[
+            "test",
+            "chat.system.ts",
+            "--plant-bug",
+            "--schedule",
+            "pct",
+            "--runs",
+            "200",
+            "--seed",
+            "1",
+        ]),
+        1,
+    );
+    assert_eq!(
+        run["failure"]["origin"]["operator"], "assert:busy-agrees",
+        "{run}"
+    );
+    let token = run["failure"]["replayToken"].as_str().unwrap();
+    let export = json(
+        &project.tear(&[
+            "export",
+            "chat.system.ts",
+            "--plant-bug",
+            "--include-bug",
+            "--replay",
+            token,
+            "--out",
+            "race.test.ts",
+        ]),
+        0,
+    );
+    assert_eq!(export["reproducedFailure"], true, "{export}");
+    let result = project.bun("race.test.ts");
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "{}\n{}",
+        export["code"],
+        said(&result)
+    );
+    assert!(said(&result).contains("busy-agrees"), "{}", said(&result));
+}
+
+#[test]
 fn the_generated_system_test_fails_on_the_bug_and_passes_when_fixed() {
     let project = Project::new();
     project.install("explore.system.ts", fixtures::SYSTEM);
