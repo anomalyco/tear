@@ -13,6 +13,12 @@ use tear_pbt_core::runner::profile::{parse_max_runs, parse_seed_str, EnvOverride
 use tear_pbt_core::runner::report::parse_max_value_chars;
 use tear_pbt_core::{FailureDbEntry, FailureStore, RunEnv};
 
+/// The Phase 3 wall-clock budget the `cargo test` environment gives a run, per run of the
+/// `pr` profile: 300 ms, its 30s budget spread over its 100 runs. A raised run count
+/// (`PBT_MAX_RUNS`, `.runs(n)`) raises the budget with it (§8.2), so a longer search isn't
+/// failed by a budget sized for the profile's own count.
+pub const PHASE3_BUDGET_PER_RUN_MS: u64 = 300;
+
 /// The environment for `cargo test` (see the module comment).
 pub struct StdEnv {
     started: Instant,
@@ -63,6 +69,7 @@ impl RunEnv for StdEnv {
             show_stats,
             max_value_chars,
             max_runs,
+            phase3_budget_per_run_ms: Some(PHASE3_BUDGET_PER_RUN_MS),
         })
     }
 
@@ -289,6 +296,20 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_phase3_budget_is_sized_per_run() {
+        let mut env = StdEnv::new();
+        let overrides = env.overrides().expect("valid settings");
+        assert_eq!(
+            overrides.phase3_budget_per_run_ms,
+            Some(PHASE3_BUDGET_PER_RUN_MS)
+        );
+        assert_eq!(
+            PHASE3_BUDGET_PER_RUN_MS, 300,
+            "300 ms per run is the pr profile's 30s spread over its 100 runs"
+        );
     }
 
     #[test]
