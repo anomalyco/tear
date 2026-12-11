@@ -147,15 +147,15 @@ public struct FailureDatabase: Sendable {
 
     public func loadEntries(testId: String) -> [FailureDBEntry] {
         guard let url = fileURL(for: testId),
-              let content = try? String(contentsOf: url, encoding: .utf8) else {
+              let content = try? Data(contentsOf: url) else {
             return []
         }
         let decoder = JSONDecoder()
         var entries: [FailureDBEntry] = []
-        for line in content.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            if let entry = try? decoder.decode(FailureDBEntry.self, from: Data(trimmed.utf8)),
+        // Split JSONL bytes before decoding: CRLF is a single Swift Character, and an
+        // incomplete UTF-8 sequence in one row must not invalidate other saved failures.
+        for line in content.split(separator: 0x0A) {
+            if let entry = try? decoder.decode(FailureDBEntry.self, from: line),
                entry.v == 1 {
                 entries.append(entry)
             }
