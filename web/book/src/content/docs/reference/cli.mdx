@@ -260,7 +260,7 @@ tear test examples/counter --listen 127.0.0.1:9000     # builds and describes ex
 tear test --listen 127.0.0.1:9000                      # the host that dials in supplies the test
 ```
 
-A crate target must depend on `tear-host`; tear builds its binary and runs it as the host, reusing the build unless `--no-build` is given. `--host` takes any command, split like a shell would.
+A crate target must depend on `tear-host`; tear builds its binary and runs it as the host, reusing the build unless `--no-build` is given. It reuses the binary only while every file the last build read is older than it, path dependencies and `#[path]` modules included, so an edit next to the crate is picked up on the next run. `--host` takes any command, split like a shell would.
 
 `--listen` is for a host that dials in on `TEAR_SOCKET`: a Unix socket path, or a loopback TCP address (`127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT`, or port `0` for a free one), which the host dials exactly as printed — the printed form is a bare `127.0.0.1:PORT`, and a `tcp://` prefix is accepted but not printed. tear prints the address it bound on stderr (the real port when you asked for `0`) and gives the host 30 seconds to connect and send its hello. It is the only way in for a host on a simulator or a phone; [Mobile apps](/tear-docs/mbt/mobile/) has the device side.
 

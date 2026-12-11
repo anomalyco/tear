@@ -22,9 +22,10 @@ fn failure_file_path(dir: &std::path::Path, test_id: &str) -> std::path::PathBuf
     .path(test_id)
 }
 use tear_pbt::prelude::*;
+use tear_pbt::runner::EnvOverrides;
 use tear_pbt::{
     decode_token, derive_subseed, encode_token, ChoiceAtom, FailureDbEntry, FailureOrigin,
-    PlainTape, TAG_RUN_INDEX, TAG_TARGET,
+    PlainTape, RunEnv, StdEnv, TAG_RUN_INDEX, TAG_TARGET,
 };
 
 fn temp_failure_dir(label: &str) -> std::path::PathBuf {
@@ -764,6 +765,71 @@ fn slow_case_and_generation_budget_builders_raise_too_slow() {
     assert_eq!(err.health_check, Some(HealthCheck::TooSlow));
     assert!(
         err.message.contains("Phase 3 exploration"),
+        "{}",
+        err.message
+    );
+}
+
+/// A [`StdEnv`] whose clock advances `step_ms` on every read: Phase 3 spends fake time, so a
+/// run sized past the default budget finishes at once. The settings are `StdEnv`'s own — these
+/// tests are about what it derives for a run count.
+struct FastClock {
+    inner: StdEnv,
+    now_ms: u64,
+    step_ms: u64,
+}
+
+impl FastClock {
+    fn new(step_ms: u64) -> Self {
+        Self {
+            inner: StdEnv::new(),
+            now_ms: 0,
+            step_ms,
+        }
+    }
+}
+
+impl RunEnv for FastClock {
+    fn overrides(&mut self) -> Result<EnvOverrides, String> {
+        self.inner.overrides()
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        let now = self.now_ms;
+        self.now_ms += self.step_ms;
+        now
+    }
+
+    fn timestamp(&mut self) -> String {
+        "2026-01-01T00:00:00Z".to_owned()
+    }
+}
+
+#[test]
+fn raising_the_run_count_scales_the_default_phase3_budget() {
+    // Two clock reads a trial: 1,000 runs spend 50s in Phase 3, past the `pr` profile's fixed
+    // 30s budget, but inside the 300ms-per-run budget the std environment derives for 1,000.
+    let mut env = FastClock::new(25);
+    let report = property(gen::u8_range(0..=10), |_cx, _n| {})
+        .failure_dir("none")
+        .runs(1_000)
+        .run_in(&mut env)
+        .expect("raising the run count must not fail on a budget sized for 100 runs");
+    assert_eq!(report.runs, 1_000);
+}
+
+#[test]
+fn the_phase3_budget_too_slow_message_names_its_settings() {
+    let mut env = FastClock::new(1);
+    let err = property(gen::u8_range(0..=10), |_cx, _n| {})
+        .failure_dir("none")
+        .total_generation_timeout_ms(Some(0))
+        .run_in(&mut env)
+        .expect_err("a zero Phase 3 budget is TooSlow");
+    assert_eq!(err.health_check, Some(HealthCheck::TooSlow));
+    assert!(err.message.contains("PBT_MAX_RUNS"), "{}", err.message);
+    assert!(
+        err.message.contains("total_generation_timeout_ms"),
         "{}",
         err.message
     );

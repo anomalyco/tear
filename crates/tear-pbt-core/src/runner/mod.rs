@@ -20,7 +20,7 @@ pub use drive::{
     verdict_label, Case, FailureKind, Outcome, RunConfig, RunFailure, RunResult, SecondaryFailure,
     Source, Trial,
 };
-pub use env::{FailureStore, NoEnv, RunEnv};
+pub use env::{FailureStore, NoEnv, RunEnv, ShrinkPanicGuard};
 pub use profile::{
     current_attr_defaults, derive_test_id, lookup_profile, register_profile, with_attr_defaults,
     AttrDefaults, EnvOverrides, Profile,
@@ -556,6 +556,18 @@ where
         if let Some(runs) = env_cfg.max_runs {
             profile.max_runs = runs;
         }
+        // An environment may size the default Phase 3 budget by the run count (§8.2). Only the
+        // `pr` profile's own budget is replaced: one chosen by the property, or by another
+        // profile (`nightly` has none, a custom or `PBT_PROFILE` one has its own), stands.
+        if let Some(per_run_ms) = env_cfg.phase3_budget_per_run_ms {
+            if profile.name == "pr" && self.profile_overrides.total_generation_timeout_ms.is_none()
+            {
+                let runs = u64::try_from(profile.max_runs).unwrap_or(u64::MAX);
+                let floor = Profile::pr_plain().total_generation_timeout_ms.unwrap_or(0);
+                profile.total_generation_timeout_ms =
+                    Some(per_run_ms.saturating_mul(runs).max(floor));
+            }
+        }
         if env_cfg.replay_token.is_none() && profile.name == "replay" {
             return Err((
                 "MissingReplayToken",
@@ -711,6 +723,10 @@ where
 
     async fn print(&mut self, text: String) {
         self.env.print(&text);
+    }
+
+    fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
+        self.env.quiet_shrink_panics()
     }
 }
 
@@ -953,6 +969,111 @@ mod profile_budget_tests {
             }))
             .expect("the env profile runs");
         assert_eq!(report.runs, 4, "PBT_PROFILE outranks per-property runs");
+    }
+
+    #[test]
+    fn an_env_per_run_allowance_grows_the_pr_budget_with_the_runs() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-500")
+            .seed(1)
+            .runs(500);
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(cfg.profile.total_generation_timeout_ms, Some(150_000));
+    }
+
+    #[test]
+    fn an_env_per_run_allowance_never_shrinks_the_pr_budget() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-floor")
+            .seed(1)
+            .runs(10);
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(
+            cfg.profile.total_generation_timeout_ms,
+            Some(30_000),
+            "below the pr profile's own 100 runs, the 30s floor stands"
+        );
+    }
+
+    #[test]
+    fn an_env_per_run_allowance_leaves_a_chosen_budget_alone() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-chosen")
+            .seed(1)
+            .runs(500)
+            .total_generation_timeout_ms(Some(5_000));
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(cfg.profile.total_generation_timeout_ms, Some(5_000));
+    }
+
+    #[test]
+    fn an_env_per_run_allowance_leaves_another_profile_alone() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-nightly")
+            .seed(1)
+            .runs(500)
+            .profile_name("nightly");
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(
+            cfg.profile.total_generation_timeout_ms, None,
+            "nightly has no Phase 3 budget; another profile's choice stands"
+        );
+    }
+
+    #[test]
+    fn pbt_max_runs_drives_the_env_per_run_allowance() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-env-runs")
+            .seed(1)
+            .runs(7);
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    max_runs: Some(1_000),
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(cfg.profile.total_generation_timeout_ms, Some(300_000));
     }
 
     #[test]
