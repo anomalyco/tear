@@ -3147,14 +3147,15 @@ mod tests {
         assert!(!wire[..wire.len() - 1].contains(&b'\n'));
         assert!(decode_request(&wire, Limits::default()).is_ok());
 
-        // Protocol-forbidden JSON (duplicate keys, __proto__, -0.0) falls back to a JSON string
-        // so encode_request never rejects an HTTP body observed from a real app.
-        for bad in [
-            br#"{"a":1,"a":2}"#.as_slice(),
-            br#"{"__proto__":1}"#.as_slice(),
-            br#"-0.0"#.as_slice(),
+        // Protocol-forbidden JSON (duplicate keys, __proto__, -0.0) falls back to the UTF-8
+        // string so encode_request never rejects an HTTP body observed from a real app.
+        for (bad, want) in [
+            (br#"{"a":1,"a":2}"#.as_slice(), r#""{\"a\":1,\"a\":2}""#),
+            (br#"{"__proto__":1}"#.as_slice(), r#""{\"__proto__\":1}""#),
+            (br#"-0.0"#.as_slice(), r#""-0.0""#),
         ] {
             let body = decode_open_call_body(Some("application/json"), bad);
+            assert_eq!(body.get(), want);
             let req = Request::Choices {
                 now_ns: 0,
                 calls: vec![OpenCall {
