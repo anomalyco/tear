@@ -710,16 +710,18 @@ and serves the test compiled into this app.
 
 ## Drive it through a socket
 
-Start the host yourself so it dials tear instead of using inherited file descriptors:
-
-```sh
-TEAR_SOCKET=127.0.0.1:9000 __DIR__/build/install/__NAME__/bin/__NAME__
-```
-
-Then, in another terminal:
+Start tear first: it binds the address and waits up to 30 seconds for a host to dial it.
 
 ```sh
 tear test --listen 127.0.0.1:9000
+```
+
+Then start the host, in another terminal, so it dials tear instead of using inherited file
+descriptors. The order matters: a host that dials first is refused, and tear then waits for a
+host that has already exited.
+
+```sh
+TEAR_SOCKET=127.0.0.1:9000 __DIR__/build/install/__NAME__/bin/__NAME__
 ```
 
 This is the path Android and iOS devices use through `adb reverse` or a simulator bridge.

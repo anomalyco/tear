@@ -173,9 +173,9 @@ tear init my-swift-host --kind host --lang swift
 tear init my-kotlin-host --kind host --lang kotlin
 ```
 
-A TypeScript host runs with `tear test --host 'bun host.ts'`; a Rust crate is found and built by `tear test path/to/Cargo.toml`; a Swift host is a binary you build and pass to `tear test --host`; a Kotlin host is a Gradle project whose `main` serves from `TEAR_SOCKET`, so it runs the same way, or you start it yourself and pass `--listen`. Each scaffold implements the same `Test` / `TearTest` hooks: `open`, `choices`, `act`, `check`.
+A TypeScript host runs with `tear test --host 'bun host.ts'`; a Rust crate is found and built by `tear test path/to/Cargo.toml`; a Swift host is a binary you build and pass to `tear test --host`; a Kotlin host is a Gradle project whose `main` serves on whichever channel tear gives it — `TEAR_CHANNEL_FDS` under `--host`, or `TEAR_SOCKET` when you start it yourself and pass `--listen`. Each scaffold implements the same `Test` / `TearTest` hooks: `open`, `choices`, `act`, `check`.
 
-`--lang kotlin` is for hosts only: tests are written in TypeScript, whatever the app's language.
+`--lang kotlin` is for hosts only: `tear init --kind test` writes a TypeScript test, while a host serves a test written in the host's own language (`Test` in Rust, `TearTest` in Swift and Kotlin).
 
 ### Property tests
 
@@ -217,17 +217,18 @@ An app on a phone or in a simulator can't be started by tear: the platform owns 
 **Run one.** Start tear first; it waits up to 30 seconds for the dial:
 
 ```sh
-tear test tests/counter.tear.ts --listen 127.0.0.1:9000
+tear test --listen 127.0.0.1:9000
 ```
 
-Then start the app's host. On Android, forward the port and run the instrumented test:
+With no file, the test is the `TearTest` compiled into the app, which the dialing host describes. Then start the app's host. On Android, forward the port and run the instrumented test, telling the runner the port:
 
 ```sh
 adb reverse tcp:9000 tcp:9000
-./gradlew :app:connectedDebugAndroidTest
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.tear.port=9000
 ```
 
-On iOS, run the app or its test target from Xcode, or with `xcodebuild test`, and let the host dial `127.0.0.1:9000`. A physical iPhone or iPad has no shared loopback: forward a port from the Mac (usbmuxd's `iproxy`) or use the simulator.
+On iOS, run the app or its test target from Xcode, or with `xcodebuild test`, and let the host dial `127.0.0.1:9000`. A physical iPhone or iPad has no shared loopback and needs a reverse forward to the Mac; this repository has no tested command for one yet (see the [roadmap](/tear-docs/project/roadmap/)), so use the Simulator.
 
 **What doesn't change.** The test file, the choices, the assertions, shrinking, replay and recording are all the same. What doesn't run on a device is native determinism: there is no Ring 0–2 sandbox inside an app, so determinism is what the host provides (a virtual clock, a task scheduler), and the rest is the app's real threads and I/O.
 
@@ -263,7 +264,7 @@ PASS tear doctor
   swift: swift-driver version: ...
   java: openjdk version "21.0.5" ...
   adb: Android Debug Bridge version ...
-  simctl: (installed)
+  simctl: xcrun simctl (installed)
   ffmpeg: ffmpeg version ...
 ```
 

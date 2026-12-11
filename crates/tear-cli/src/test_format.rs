@@ -61,8 +61,9 @@ OPTIONS:
                       on up to N workers
   --listen <ADDR>     Don't start the host: wait for one started elsewhere to dial in. ADDR is a
                       Unix socket path or a loopback TCP address (127.0.0.1:PORT, localhost:PORT,
-                      [::1]:PORT; port 0 picks one and is printed); the host gets TEAR_SOCKET.
-                      One test: with no target, the one the dialing host serves (--test picks it)
+                      [::1]:PORT; port 0 picks one and is printed); start the host with
+                      TEAR_SOCKET=<the printed address>. One test: with no target, the one the
+                      dialing host serves (--test picks it)
   --conditions <C>    Export conditions for every Bun process of a *.tear.ts, *.system.ts or
                       *.tear.tsx file (comma-separated or repeated)
   --json              Emit structured JSON on stdout

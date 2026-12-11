@@ -387,10 +387,10 @@ tear init my-swift-host --kind host --lang swift
 tear init my-kotlin-host --kind host --lang kotlin
 ```
 
-Each writes a small counter test and its run instructions. `tear test <dir>/Cargo.toml` runs the Rust one; the TypeScript and Swift ones run with `--host`; the Kotlin one is a Gradle project with a `main` that serves from `TEAR_SOCKET`, so it runs with `--host` too, or you start it yourself and pass `--listen`:
+Each writes a small counter test and its run instructions. `tear test <dir>/Cargo.toml` runs the Rust one; the TypeScript and Swift ones run with `--host`; the Kotlin one is a Gradle project with a `main` that serves on whatever channel tear gives it (`TEAR_CHANNEL_FDS` under `--host`), so it runs with `--host` too, or you start it yourself with `TEAR_SOCKET` set and pass `--listen`:
 
 ```sh
-tear test my-host.tests.tear.ts --listen 127.0.0.1:9000
+tear test --listen 127.0.0.1:9000
 ```
 
 ## Next

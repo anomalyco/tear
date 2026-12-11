@@ -104,7 +104,7 @@ tear test --host my-test/.build/debug/mytest --replay <token>
 
 ### Kotlin
 
-**Install.** Add the `hosts/kotlin` build to your project, or depend on it by path: `:tear-host` is a pure Kotlin/JVM library (JDK 17 or later, Gradle 8.11+, zero third-party runtime dependencies), and `:tear-host-android` adds the Android/Compose adapter when an Android SDK is present.
+**Install.** Add the checkout's `hosts/kotlin` build to your project with `includeBuild("<path to a tear checkout>/hosts/kotlin")` — it is not published, so a tear source checkout is required (`tear init --kind host --lang kotlin` writes this for you). `:tear-host` is a pure Kotlin/JVM library (JDK 17 or later, Gradle 8.11+, zero third-party runtime dependencies), and `:tear-host-android` adds the Android/Compose adapter when an Android SDK is present.
 
 A Kotlin test is a `TearHostApp` and a `TearTest` served by `tear-host`'s `serveTests`:
 
@@ -134,12 +134,15 @@ An app inside a simulator, emulator or phone can't be started by tear, and it in
 # Start tear first: it binds loopback and waits up to 30 seconds for the host to dial in.
 tear test --listen 127.0.0.1:9000
 
-# Android, in another terminal: forward the port, then run the instrumented host test.
+# Android, in another terminal: forward the port, then run the instrumented host test with
+# the port the runner dials.
 adb reverse tcp:9000 tcp:9000
-./gradlew :app:connectedDebugAndroidTest
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.tear.port=9000
 
 # iOS: run the app or its test target from Xcode. The simulator shares the Mac's loopback,
-# so its host dials 127.0.0.1:9000 directly; a device needs a USB port forward.
+# so its host dials 127.0.0.1:9000 directly. A physical device needs a reverse tunnel to the
+# Mac, which this repository has no tested command for yet, so use the Simulator.
 ```
 
 The iOS host is a Swift `TearHostApp` with `connectAndServe` (non-exiting, for an app or an `XCTest` bundle) and `MainActorTearHostApp` plus `MainActorHostBox` for a `@MainActor` model. The Android host is a Kotlin `TearHostApp`: `TearAndroidHostRunner` runs it from an instrumented test and `ComposeClockBridge` parks Compose's `MainTestClock`. The book's [mobile page](web/book/src/content/docs/mbt/mobile.mdx) has the full guide.

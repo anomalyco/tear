@@ -56,11 +56,14 @@ A host that never shows up ends the run with `no host dialed 127.0.0.1:37421 wit
 | `--listen` value | Listener | Host dials |
 |---|---|---|
 | `/tmp/my-host.sock` | A Unix socket (a stale socket at that path is replaced; a file or directory is refused) | `TEAR_SOCKET=/tmp/my-host.sock` |
-| `127.0.0.1:9000` | A loopback TCP listener on port 9000 | `TEAR_SOCKET=tcp://127.0.0.1:9000` |
-| `localhost:9000` or `[::1]:9000` | The first loopback family that binds | The literal address tear prints |
-| `127.0.0.1:0` | A loopback TCP listener on a free port | The `tcp://` address tear prints |
+| `127.0.0.1:9000` | A loopback TCP listener on port 9000 | `TEAR_SOCKET=127.0.0.1:9000` |
+| `localhost:9000` | A loopback TCP listener on `127.0.0.1` (`localhost` is IPv4 here) | `TEAR_SOCKET=127.0.0.1:9000` |
+| `[::1]:9000` | A loopback TCP listener on `[::1]`, bound as written | `TEAR_SOCKET=[::1]:9000` |
+| `127.0.0.1:0` | A loopback TCP listener on a free port | The bare `127.0.0.1:PORT` tear prints |
 
-TCP listening is **loopback only**: `127.0.0.1`, `localhost` and `[::1]` are accepted, and `0.0.0.0`, `::` or any name that resolves off this machine are refused before binding. The channel has no authentication, so keep it on the loopback interface and forward a port from a device (`adb reverse`, `adb forward`, usbmuxd) rather than listening on a network. tear sets `TCP_NODELAY` on an accepted connection before it reads the hello, so a request and its reply aren't held back by Nagle's algorithm, and it binds the resolved literal rather than the name, so DNS can't move the listener between the check and the bind.
+A value is a path, never an address, when it has a path separator or starts with `.` or `~`: `/tmp/tear:1` is a socket file named `tear:1`. Only a value with no path in it is read as `HOST:PORT`, and the `tcp://` prefix is accepted on the way out but never printed.
+
+TCP listening is **loopback only**: `127.0.0.1`, `localhost` and `[::1]` are accepted, and `0.0.0.0`, `::`, any other address or any other name is refused before binding. A path is bound as the path it names. The channel has no authentication, so keep it on the loopback interface and reach a device through a reverse forward it controls (`adb reverse`) rather than listening on a network; any process on the same machine that finds the port can dial in first and own the session. tear sets `TCP_NODELAY` on an accepted connection before it reads the hello, so a request and its reply aren't held back by Nagle's algorithm, and it binds the resolved literal rather than the name, so DNS can't move the listener between the check and the bind.
 
 A host that **dials in** connects to the address in `TEAR_SOCKET` and sends one hello line before any request, identical over a Unix socket and over TCP:
 
@@ -68,7 +71,7 @@ A host that **dials in** connects to the address in `TEAR_SOCKET` and sends one 
 {"v":4,"hello":"host","name":"server"}
 ```
 
-`name` is the host's name (`TEAR_HOST`, default `main`); tear checks it when a run names the host. A `tcp://` value is the same dial as a path; the `TEAR_CHANNEL_ADDR` form skips the hello, because the connection there is tear's own channel. Without any of them, the helpers serve on stdin and stdout, for driving a host by hand.
+`name` is the host's name (`TEAR_HOST`, default `main`); tear records it, and checks it when a run names the host. A `--listen` run takes the first host that dials in, whatever name it gives. A `tcp://` value is the same dial as a path; the `TEAR_CHANNEL_ADDR` form skips the hello, because the connection there is tear's own channel. Without any of them, the helpers serve on stdin and stdout, for driving a host by hand.
 
 A test's process hosts are started with `TEAR_ROLE=host`, `TEAR_HOST=<name>`, `TZ=UTC` and `LC_ALL=C`; its driver gets `TEAR_ROLE=driver`. (`TZ` and `LC_ALL` are also pinned for a `*.tear.ts` host by `@anomaly/tear/mbt`.)
 
@@ -332,7 +335,7 @@ With `tear test --record <DIR>`, every host's `open` carries `recordDir`, a fres
 
 ## Protocol tests
 
-The Rust, TypeScript and Kotlin codecs are held to the same bytes: `crates/tear-protocol/tests/v4.rs` has round-trip and rejection tests for every frame and field, `hosts/typescript/test/system/protocol.test.ts` checks the TypeScript side against the same fixtures, and `hosts/kotlin/tear-host/src/test/resources/wire/` holds the Kotlin helper's golden frames, copied from the Rust fixtures. Swift has its own protocol tests over the same frames.
+The Rust, TypeScript and Kotlin codecs are held to the same bytes: `crates/tear-protocol/tests/v4.rs` has round-trip and rejection tests for every frame and field, `hosts/typescript/test/system/protocol.test.ts` checks the TypeScript side against the same fixtures, and `hosts/kotlin/tear-host/src/test/kotlin/dev/tear/host/WireConformanceTest.kt` transcribes the same frames by hand, so it pins them without a shared file. Swift has its own protocol tests over the same frames.
 
 ## Next
 

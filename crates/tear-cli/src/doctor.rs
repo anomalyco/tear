@@ -12,9 +12,10 @@ java, adb and simctl are available (bun from TEAR_BUN, node from TEAR_NODE, ffmp
 TEAR_FFMPEG, java from TEAR_JAVA, adb from TEAR_ADB and xcrun from TEAR_XCRUN when set).
 cargo, rustc and bun run Rust and TypeScript tests, hosts and property tests; node runs
 js({ engine: \"node\" }) hosts; swift runs Swift hosts and TearPBT; ffmpeg lets tear view write
---video; java runs Kotlin/JVM hosts; adb installs and drives Android apps on devices and
-emulators; simctl drives iOS simulators (macOS only, via xcrun simctl). A missing toolchain is
-reported, never a failure.
+--video; java runs Kotlin/JVM hosts; adb is the tool you drive Android devices and emulators
+with (its `adb reverse` is the device's way back to tear's listener); simctl is the tool you
+drive iOS simulators with (macOS only, via xcrun simctl). tear itself invokes neither adb nor
+simctl; it reports whether they are there. A missing toolchain is reported, never a failure.
 
 USAGE:
   tear doctor [--json] [--out FILE]
@@ -156,13 +157,13 @@ fn tools() -> Vec<Tool> {
             name: "adb",
             args: probe_args("adb", "adb"),
             programs: adb_programs(),
-            role: "installs and drives Android apps on devices and emulators",
+            role: "for Android devices and emulators (`adb reverse`, instrumentation); tear never runs it",
             optional: true,
         },
         tool(
             "simctl",
             from_env("TEAR_XCRUN", "xcrun"),
-            "drives iOS simulators (`xcrun simctl`; macOS only)",
+            "for iOS Simulators (`xcrun simctl`; macOS only); tear never runs it",
             true,
         ),
     ]

@@ -94,7 +94,19 @@ non-finite numbers, negative zero and `__proto__` instead of emitting a frame te
 
 ## Status
 
-This stage delivers the build, the wrapper, the version catalog and the complete JSON layer.
-The wire codec (`dev.tear.host.wire`), the scheduler (`dev.tear.host.schedule`) and the host runtime
-(`dev.tear.host`, `dev.tear.host.serve`) land in sibling packages of the same module; the JSON layer
-is their only shared foundation.
+The JSON layer (`dev.tear.host.json`), the wire codec (`dev.tear.host.wire`), the scheduler
+(`dev.tear.host.schedule`) and the host runtime (`dev.tear.host`: `Serve.kt`, `Test.kt`,
+`Transport.kt`, `Clock.kt`, `Failure.kt`) are all present. `tear-host-android` adds the Android
+adapter (Compose clock, instrumentation runner, screenshot hook) and is built only when an
+Android SDK is present. Run the checks with:
+
+```sh
+cd hosts/kotlin && ./gradlew -Ptear.android=false check
+```
+
+`examples/ledger/hosts/kotlin` is a working host; `tear init --kind host --lang kotlin`
+scaffolds one, and `tear test --listen 127.0.0.1:9000` runs it from an app.
+See the book's [mobile page](../../../web/book/src/content/docs/mbt/mobile.mdx).
+
+Known gaps: the trial clock a host gets is not advanced from the protocol's `nowNs` yet, and the
+screenshot hook writes frames without the `artifacts.json` that `tear view` reads.

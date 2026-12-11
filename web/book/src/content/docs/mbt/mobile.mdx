@@ -21,32 +21,34 @@ Reach for this page when the real app only exists on a phone or a simulator:
 
 ## The shape
 
-A mobile test keeps the usual division of labour:
+A mobile test is written in the app, in the app's own language, and compiled into it:
 
 | Piece | Where it runs | Written with |
 |---|---|---|
-| The test: `id`, `choices`, `act`, `reply`, `check` | The machine running `tear test` | A `*.tear.ts` file (TypeScript) |
-| The host: `open`, `act`, `observe`, `settle`, `close` | The app's process, in the simulator, emulator or device | `tear-host` (Kotlin) or `TearHost` (Swift) |
-| The channel | Between the two | A Unix socket or a loopback TCP connection |
+| The test: `id`, `choices`, `act`, `reply`, `check`, and the host's hooks | The app's process, in the simulator, emulator or device | A `TearTest` over a `TearHostApp` (`tear-host` in Kotlin, `TearHost` in Swift) |
+| The channel | Between the app and the machine | A Unix socket or a loopback TCP connection |
+| The run | The machine | `tear test --listen <ADDR>`, with no file |
 
-The test never imports the app; it reaches it through the host, exactly as a desktop [process host](/tear-docs/mbt/hosts/) does. The difference is only who starts whom: on a phone the app is started by the platform, so tear waits instead:
+The connection a dialed-in host opens is the one that answers `describe`, `choices`, `act` and `check`, so the host that dials in serves the test: the test objects are part of the app's build. There is no test file on the machine to name. (A split where a `*.tear.ts` test on the machine drives an app in a simulator is not something the protocol does yet.)
+
+The command binds, prints where it listens, and waits:
 
 ```sh
-tear test tests/counter.tear.ts --listen 127.0.0.1:9000
+tear test --listen 127.0.0.1:9000
 ```
 
-`--listen` takes one host and one test, and it never starts anything. It binds the address, prints it, and waits for a host to dial in. Then start the app's host, which connects to the same address and identifies itself in the hello frame:
+With no file, tear asks the host that dials in which tests it serves and runs the one test it finds; `--test <ID>` picks one when the host serves several, and `--runs`, `--seed`, `--plant-bug`, `--record` and the rest work as they do for any other host. Then start the app's host, which connects to the same address and identifies itself in the hello frame:
 
 ```text
 {"v":4,"hello":"host","name":"main"}
 ```
 
-A host that names itself with `TEAR_HOST` must match the host the test composes; `main` is the default.
+The hello's name is `TEAR_HOST`, defaulting to `main`. tear takes the first host that dials in, whatever name it gives: the name is recorded for the report, not a credential. A targeted `tear test <FILE> --listen <ADDR>` is a different thing — it builds and describes the file's test and runs that against the dialed host, which is never asked for `describe` — so a phone app is always run with no file.
 
 | Platform | Channel to use | Host dials |
 |---|---|---|
 | iOS Simulator | Loopback TCP, shared with the Mac | `127.0.0.1:PORT` |
-| iPhone or iPad | Loopback TCP through a USB port forward | `127.0.0.1:PORT` |
+| iPhone or iPad | Loopback TCP through a reverse USB forward (unverified; see below) | `127.0.0.1:PORT` |
 | Android emulator | Loopback TCP through `adb reverse` | `127.0.0.1:PORT` |
 | Android device | The same, over USB | `127.0.0.1:PORT` |
 | Any platform, same process tree | A Unix socket path both sides can reach | The socket path |
@@ -102,7 +104,7 @@ try connectAndServe(
 
 `connectAndServe` dials the target itself: `127.0.0.1:9000`, `localhost:9000`, `[::1]:9000` or `tcp://127.0.0.1:9000` is TCP (with Nagle off before the first byte), and a path or `unix://` value is a Unix socket. `serveOnTCP([AnyTearTest(CounterTest())], port: 9000)` is the same for the common loopback case.
 
-The host owns no process life cycle: it leaves the app running, leaves stdout and stderr to the app, and doesn't change the environment for other code in the process.
+The host owns no process life cycle: it leaves the app running, leaves stdout and stderr to the app, and doesn't change the environment for other code in the process. Kotlin's `serveTests` and `TearAndroidHostRunner` behave the same way — they return when the run ends, they never call `exitProcess`.
 
 ### MainActor dispatch
 
@@ -123,7 +125,7 @@ struct CounterTest: TearTest {
 }
 ```
 
-`MainActorTearHostApp` has the same hooks as `TearHostApp`, and `MainActorHostBox` wraps it back into a `TearHostApp` whose every call hops to the main actor with `onMainActorSync` (inline when already on the main thread, `DispatchQueue.main.sync` otherwise) while the serve loop waits. That keeps app state on its own actor without blocking the UI: the loop runs off the main thread, and only the hooks run on it. Two rules follow from that:
+`MainActorTearHostApp` has the same hooks as `TearHostApp`, and `MainActorHostBox` wraps it back into a `TearHostApp` whose every call hops to the main actor with `onMainActorSync` (inline when already on the main thread, `DispatchQueue.main.sync` otherwise) while the serve loop waits. That keeps app state on its own actor. The serve loop itself is blocking and runs on the thread you call it from, so call `connectAndServe` from a background thread (or from the test's own thread) rather than from the app's main thread, which would freeze the UI for the whole session; only the hooks hop to the main actor. Two rules follow from that:
 
 - **Don't call back into the session from a hook.** The loop is blocked while the hook runs, so a hook that waits on the session deadlocks. Return a value instead.
 - **Keep the app in the foreground on a device.** iOS suspends a backgrounded app, and a suspended host stops answering; the trial then fails at the request timeout. Simulator runs don't suspend.
@@ -132,7 +134,7 @@ struct CounterTest: TearTest {
 
 The simulator shares the Mac's network stack, so loopback TCP is the simplest channel: `tear test … --listen 127.0.0.1:9000` and `.tcp(host: "127.0.0.1", port: 9000)`.
 
-A Unix socket works too, but the path must be reachable from the app's sandbox. A socket in `/tmp` created by tear is outside the simulator app's container and is refused by the sandbox, so a Unix-socket run puts the socket inside the app's own container and passes that path to both sides. On a physical device there is no shared file system at all: use loopback TCP and forward a port from the Mac (for example with usbmuxd's `iproxy`), or run the host in the simulator.
+A Unix socket works too, but the path must be reachable from the app's sandbox. A socket in `/tmp` created by tear is outside the simulator app's container and is refused by the sandbox, so a Unix-socket run puts the socket inside the app's own container and passes that path to both sides. On a physical device there is no shared file system at all, and the app can't reach the Mac's loopback: it needs a **reverse** forward, from a port on the device to the Mac. `adb reverse` does that for Android; usbmuxd's `iproxy` forwards the other way (Mac to device), so for an iPhone this repository has no tested command yet and the [roadmap](/tear-docs/project/roadmap/) lists the device path as unverified. Use the Simulator, which shares the Mac's loopback.
 
 ## Android
 
@@ -149,21 +151,22 @@ import dev.tear.host.android.TearAndroidHostRunner
 @RunWith(AndroidJUnit4::class)
 class CounterHostTest {
     @Test fun servesEveryTrial() {
-        val runner = TearAndroidHostRunner(listOf(CounterTest())).startFromArguments()
-        runner.await()          // until tear closes the batch
+        val runner = TearAndroidHostRunner(listOf(CounterTest()))
+            .start("127.0.0.1:9000")     // or .startFromArguments(), with tear.port passed to Gradle
+        runner.await()                   // until tear closes the batch
     }
 }
 ```
 
-`startFromArguments` reads the instrumentation arguments: `tear.port` dials `127.0.0.1:<port>` on the device, `tear.addr` takes an explicit `host:port` (an emulator reaching a bridge at `10.0.2.2`), and `tear_socket` takes a host-and-port or a socket path. `start(target)` takes the address directly. `stop()` closes the connection and unblocks the thread, for a runner that must end early.
+`startFromArguments` reads the instrumentation arguments: `tear.port` dials `127.0.0.1:<port>` on the device, `tear.addr` takes an explicit `host:port` (an emulator reaching a bridge at `10.0.2.2`), and `tear_socket` takes a host-and-port or a socket path. With none of them it starts nothing, and `await()` then waits forever: pass the argument in the Gradle command (`-Pandroid.testInstrumentationRunnerArguments.tear.port=9000`) or call `start(target)` directly. `stop()` closes the connection and unblocks the thread, for a runner that must end early.
 
 ### Loopback TCP and `adb reverse`
 
 An Android emulator or device can't reach the machine's loopback directly, and it can't inherit descriptors. `adb reverse` maps a port on the device to the same port on the machine, which turns tear's loopback listener into something the app can dial:
 
 ```sh
-# Terminal 1: tear listens and waits for the host (one host, one test).
-tear test tests/counter.tear.ts --listen 127.0.0.1:9000
+# Terminal 1: tear listens and waits for the host, which serves the one test it has.
+tear test --listen 127.0.0.1:9000
 
 # Terminal 2: forward the port, then run the host.
 adb reverse tcp:9000 tcp:9000
@@ -174,6 +177,10 @@ adb reverse tcp:9000 tcp:9000
 Order matters. Start `tear test --listen` first: the listener is what the forward points at, and tear waits up to 30 seconds for the dial. Then `adb reverse` (it survives until the device is unplugged or `adb reverse --remove-all` runs), then the Gradle task. The runner reads `tear.port`, dials `127.0.0.1:9000` on the device, and the bytes arrive at tear. `tear.addr=host:port` takes an explicit address, and `tear_socket=<host:port|path>` names the target directly.
 
 The helper's transports are chosen in the protocol's order: `TEAR_CHANNEL_FDS` (a host tear starts on a desktop), `TEAR_CHANNEL_ADDR` (a connected loopback TCP socket, no hello), `TEAR_SOCKET` (a path or a `tcp://` address, with a hello as `TEAR_HOST`) and stdio. On a device only the TCP and socket paths are available, and `adb reverse` is the simplest way to reach them.
+
+### The clock
+
+`HostCtx.clock` is a `HostClock`; `VirtualHostClock` is the one a trial gets. Advancing it from the protocol's `nowNs`, and draining the timers due on a turn, is not wired up in the Kotlin helper yet (a follow-up), so a timer scheduled on it does not fire by itself today: the Compose bridge below is how time moves. The Swift and Rust helpers leave the clock to the app the same way, and an app that reads the real clock reports real time.
 
 ### The Compose clock
 
@@ -200,10 +207,10 @@ The bridge is [AutoCloseable](https://developer.android.com/reference/java/lang/
 
 - **Every app access runs on the main thread.** `TearAndroidHostRunner.runOnMainSync` posts to the main looper and waits (and runs inline when already there), so Compose state is never touched off-thread.
 - **Time moves only when the test moves it.** `clock.advanceTimeBy(ms)` jumps exactly and waits for the composition to settle; `clock.advance(ms)` jumps and then draws one frame; `clock.advanceTimeByFrame()` draws one frame at the current time.
-- **Milliseconds, not nanoseconds.** `MainTestClock` has 1 ms resolution, so `nowNs` is `currentTime * 1_000_000` on top of tear's epoch, and frames are 16 ms apart by default. The protocol's decimal-string fields are unchanged.
+- **Milliseconds, not nanoseconds.** `MainTestClock` has 1 ms resolution, so `ComposeClockBridge.nowNs` is `currentTime * 1_000_000` measured from the Compose clock's own zero, not from tear's epoch: a host that reports it to tear adds the trial's epoch (`ctx.nowNs` at open), or tear sees timestamps near zero. Frames are 16 ms apart by default, and the protocol's decimal-string fields are unchanged.
 - **A never-idle UI fails fast.** `clock.advanceUntil(timeoutMs) { condition }` returns `false` when the condition never holds, so the host can fail the step as `no-quiet` instead of hanging to the request timeout.
 
-A host that doesn't drive Compose reports real looper time and refuses to be advanced: an app on the real main looper fails `no-quiet` rather than pretending to be virtual. `AndroidScreenshotHook` writes a PNG per recorded step under the trial's `recordDir`, in the shape `tear view` reads, when `--record` is on.
+A host that doesn't drive Compose reports real looper time and refuses to be advanced: an app on the real main looper fails `no-quiet` rather than pretending to be virtual. `AndroidScreenshotHook` writes a PNG and a `frames.jsonl` line per recorded step under the trial's `recordDir` when `--record` is on. `tear view` does not show them yet: it finds frames through the `artifacts.json` a host declares, which the hook does not write (a follow-up).
 
 ## What tear sees, and what it doesn't
 
@@ -211,7 +218,7 @@ A host that doesn't drive Compose reports real looper time and refuses to be adv
 - **Determinism is the host's, not the device's.** The virtual clock, the task scheduler and the database gates are host-side. A device runs its real threads and its real I/O, so a race that the app's own scheduler reports shrinks and replays; a race in code that ignores the host's clock and scheduler doesn't. There is no native ring 0–2 determinism on a phone, by design.
 - **One host, one test, one connection.** `--listen` serves a single host and a single test; a system's hosts are still started by tear, and components still run in a browser on the machine. A test that needs several apps on a device runs them as one host that composes them.
 - **The dial-in wait is 30 seconds.** tear accepts the connection, sets `TCP_NODELAY`, and reads the hello under an absolute deadline of 30 seconds. A device that never connects ends the run with an error naming the address and how to start the host; a connection that sends a frame before its hello is dropped.
-- **No authentication, loopback only.** The channel is a plain socket with no credentials. tear refuses to bind anything that isn't loopback, and the supported device path is a port forward you control (`adb reverse`, `adb forward`, usbmuxd) — never a listener on a shared network.
+- **No authentication, loopback only.** The channel is a plain socket with no credentials. tear refuses to bind anything that isn't loopback, so nothing on the network can reach it — but any process on this machine that finds the port can dial in first and own the session, with the name of its choice. Keep the port private and the run short; the supported device path is a reverse forward you control (`adb reverse`), never a listener on a shared network.
 
 ## Next
 
