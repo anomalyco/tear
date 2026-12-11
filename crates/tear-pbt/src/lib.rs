@@ -10,6 +10,10 @@
 
 use std::future::Future;
 
+/// The generator module under a name that is not a keyword: `gen` is reserved in the Rust 2024
+/// edition, where this is the module to reach for (`gen` still works in edition 2021, or as
+/// `r#gen`).
+pub use tear_pbt_core::gen as gens;
 pub use tear_pbt_core::*;
 pub use tear_pbt_core::{assume, prop_assert, prop_assert_eq, prop_assert_ne};
 pub use tear_pbt_macros::{test, Arbitrary};
@@ -112,7 +116,8 @@ where
 }
 
 /// The common types, generators and macros, with [`property`] and [`property_async`] running in
-/// [`StdEnv`].
+/// [`StdEnv`]. Generators are reachable as [`gens`], a name that is not a keyword in the Rust
+/// 2024 edition; the prelude re-exports both [`gens`] and, for edition 2021, `gen`.
 pub mod prelude {
     pub use crate::{property, property_async, BlockOnAsyncProperty};
     pub use tear_pbt_core::prelude::*;

@@ -268,7 +268,7 @@ The same steps with `cargo test`. Your crate keeps its structure; tear-pbt is a 
 
    #[tear_pbt::test]
    fn parse_undoes_format() {
-       property(gen::i64_range(-1_000_000..=1_000_000), |_cx, cents| {
+       property(gens::i64_range(-1_000_000..=1_000_000), |_cx, cents| {
            assert_eq!(parse_cents(&format_cents(cents)), Ok(cents));
        })
        .check();

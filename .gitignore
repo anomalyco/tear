@@ -1,5 +1,7 @@
 /target/
 *.tgz
+# The edition-2024 compile-check crate resolves its own lockfile when it runs.
+crates/tear-pbt/tests/fixtures/*/Cargo.lock
 .env
 .env.*
 !.env.example

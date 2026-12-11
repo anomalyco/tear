@@ -20,6 +20,9 @@ pub mod tape;
 pub mod token;
 
 pub use failure_db::{FailureDbEntry, FailureOrigin};
+/// The generator module under a name that is not a keyword: `gen` is reserved in the Rust 2024
+/// edition, where the module is `r#gen` or, as the prelude exports it, `gens`.
+pub use gen as gens;
 pub use gen::{Arbitrary, Charset, Gen};
 pub use prng::{derive_subseed, mix64, SplitMix64, TAG_RUN_INDEX, TAG_TARGET};
 pub use runner::{

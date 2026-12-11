@@ -25,7 +25,7 @@ use tear_pbt::prelude::*;
 
 #[derive(Clone, Debug, Arbitrary)]
 struct KeyCase {
-    #[arbitrary(with = gen::string().max_len(16))]
+    #[arbitrary(with = gens::string().max_len(16))]
     prefix: String,
     #[arbitrary(default)]
     tag: String,
@@ -46,7 +46,7 @@ async fn async_property(xs: Vec<u8>) {
 
 #[test]
 fn async_body_with_the_builder() {
-    property_async(gen::vec(gen::u8_range(0..=255), 0..=32), |mut cx, bytes| async move {
+    property_async(gens::vec(gens::u8_range(0..=255), 0..=32), |mut cx, bytes| async move {
         cx.collect(if bytes.is_empty() { "empty" } else { "non-empty" });
         prop_assert_eq!(transcode(&bytes).await, bytes);
     })
@@ -56,7 +56,9 @@ fn async_body_with_the_builder() {
 }
 ```
 
-`#[derive(Arbitrary)]` supports structs and enums with `#[arbitrary(with = <gen>)]`, `#[arbitrary(default)]`, enum `#[arbitrary(skip)]` and `#[arbitrary(weight = N)]`, and container-level `#[arbitrary(filter = <pred>)]`. The standard integer types, `i128` and `u128` included, implement `Arbitrary`; `gen::i128_range` and `gen::u128_range` take the same `.origin(x)` as every other range constructor.
+The generator module is `gens`, which `use tear_pbt::prelude::*` brings in: `gen` is a reserved keyword in the Rust 2024 edition, so it needs `r#gen::` there. `gen::` is still exported and works as written in edition 2021.
+
+`#[derive(Arbitrary)]` supports structs and enums with `#[arbitrary(with = <gen>)]`, `#[arbitrary(default)]`, enum `#[arbitrary(skip)]` and `#[arbitrary(weight = N)]`, and container-level `#[arbitrary(filter = <pred>)]`. The standard integer types, `i128` and `u128` included, implement `Arbitrary`; `gens::i128_range` and `gens::u128_range` take the same `.origin(x)` as every other range constructor.
 
 `cx.collect(tag)`, `cx.collect_in(category, tag)` and `cx.target(score, label)` take any string-like label (`impl AsRef<str>`), so a tag built at runtime works without a borrow: `cx.collect(share.clone())`, `cx.collect(&name)` and `cx.collect("literal")` all compile.
 
@@ -66,7 +68,7 @@ Plain `assert!`, `assert_eq!`, `assert_ne!` and a panic in the code under test w
 
 `#[tear_pbt::test]` accepts `profile`, `runs`, `seed`, `id`, `failure_dir`, `show_stats`, `target_steps` and `max_shrink_trials` in every shape, including generated parameters. Generic parameters, `where` clauses, `unsafe fn` and `extern fn` are rejected with a compile error rather than silently dropped, and so is a `PropCx` that isn't the first `&mut PropCx<'_>` parameter (an owned one gets a clear error instead of "PropCx doesn't implement Arbitrary").
 
-For a self-referential or mutually recursive type, build the generator with `gen::lazy(|| …)`: it defers building the generator to its first draw, so the closure can name the generator it returns.
+For a self-referential or mutually recursive type, build the generator with `gens::lazy(|| …)`: it defers building the generator to its first draw, so the closure can name the generator it returns.
 
 `Arbitrary` is implemented for the primitive and `NonZero` integer types, `f32`, `f64`, `bool`, `char`, `String`, `PathBuf`, `Duration`, `Option`, `Result`, `Vec`, `VecDeque`, `BinaryHeap`, arrays, tuples of up to eight elements, `Box`/`Rc`/`Arc`/`Wrapping`/`Cow`, the standard sets and maps, and the IP and socket address types. `#[tear_pbt::test]` takes up to eight generated parameters.
 
@@ -75,11 +77,11 @@ For a self-referential or mutually recursive type, build the generator with `gen
 Generators also build data from a plain binary or script:
 
 ```rust
-use tear_pbt::{gen, property, regenerate, sample};
+use tear_pbt::{gens, property, regenerate, sample};
 
-let tool = gen::one_of(vec![
-    gen::i64_range(0..=3).label("tool:read"),                   // ranges are inclusive: 0, 1, 2 or 3
-    gen::i64_range(100..=230).edges(false).label("tool:shell"), // no 1-in-8 edge bias inside
+let tool = gens::one_of(vec![
+    gens::i64_range(0..=3).label("tool:read"),                    // ranges are inclusive: 0, 1, 2 or 3
+    gens::i64_range(100..=230).edges(false).label("tool:shell"),  // no 1-in-8 edge bias inside
 ]);
 
 // Each value comes with its tpbt1_ token and labels; the same seed draws the same values in every language.
@@ -103,12 +105,12 @@ println!("{} runs, {:?}, never hit: {:?}", report.runs, report.statistics, repor
 - No builder call is required; for scripts use `.seed(…)`, `.runs(…)` and `.failure_dir("none")`.
 - Use `.profile_name("nightly")` for a built-in profile, or register your own with `register_profile(Profile { name: "fast-ci".into(), max_runs: 12, ..Profile::pr_plain() })` and select it by name in code or with `PBT_PROFILE=fast-ci`. `.max_shrink_stalls(n)`, `.slow_case_ms(Some(ms))`, `.total_generation_timeout_ms(Some(ms))` and `.max_value_chars(n)` override one property's budgets; an unknown profile name fails the run with a usage error (`InvalidProfile`), as `PBT_PROFILE` does.
 - The `pr` profile's Phase 3 time budget grows with the run count: `PHASE3_BUDGET_PER_RUN_MS` (300 ms) per run, and never below the profile's own 30 s. Raising the runs with `PBT_MAX_RUNS` or `.runs(n)` raises the budget with it, so a longer search isn't failed by a budget sized for 100 runs; a `TooSlow` budget failure names `PBT_MAX_RUNS` and `total_generation_timeout_ms`. A budget chosen by the property (`.total_generation_timeout_ms(Some(ms))`) or by another profile (`nightly`, a custom one, `PBT_PROFILE`) stands as given.
-- `gen::f32()` / `gen::f32_range(a..=b)` draw IEEE-754 binary32 values, including `f32` subnormals, with the same `.allow_nan`, `.allow_infinity` and `.allow_neg_zero` switches as `gen::f64()`; `Arbitrary for f32` uses `gen::f32()`.
-- `.min_len`, `.max_len`, `.charset`, `.allow_nan`, `.allow_infinity` and `.allow_neg_zero` change only the primitive generator they were called on: `gen::string()` and its charset shorthands, `gen::bytes()` / `gen::bytes_len()`, `gen::f64()` / `gen::f64_range()` or `gen::f32()` / `gen::f32_range()`. On a mapped or composed generator they panic with a message naming the method, instead of quietly building a default generator. Inverted length bounds panic at the call too: `.min_len(10).max_len(4)` and `.max_len(4).min_len(10)`.
-- `gen::char()` draws any Unicode scalar value (the same as `gen::char_from(Charset::Unicode)`); `gen::char_range(a..=b)` draws the contiguous scalar values between `a` and `b` across the surrogate gap, shrinking toward `a`; `gen::string_of(ch, len)` draws a `String` of characters from `ch`, with `len` in the same forms as `gen::vec`'s (default max 64).
-- `gen::option(g)` draws `None` once per five values and `Some` for the rest, shrinking toward `None`.
-- `gen::unique_vec(g, len)` is `gen::vec` with no two equal elements, and `gen::unique_vec_by(g, len, key)` with no two equal `key` values; both keep draw order and follow `gen::btree_set`'s §4.6 continuation and duplicate rules.
-- `gen::label(name, g)` / `g.label(name)` counts `name` like `cx.collect(name)`; `.cover(label, pct)` fails with `InsufficientCoverage` unless it is met (`0.0` = at least once); `g.edges(false)` / `gen::edges(g, false)` switches edge bias per generator.
+- `gens::f32()` / `gens::f32_range(a..=b)` draw IEEE-754 binary32 values, including `f32` subnormals, with the same `.allow_nan`, `.allow_infinity` and `.allow_neg_zero` switches as `gens::f64()`; `Arbitrary for f32` uses `gens::f32()`.
+- `.min_len`, `.max_len`, `.charset`, `.allow_nan`, `.allow_infinity` and `.allow_neg_zero` change only the primitive generator they were called on: `gens::string()` and its charset shorthands, `gens::bytes()` / `gens::bytes_len()`, `gens::f64()` / `gens::f64_range()` or `gens::f32()` / `gens::f32_range()`. On a mapped or composed generator they panic with a message naming the method, instead of quietly building a default generator. Inverted length bounds panic at the call too: `.min_len(10).max_len(4)` and `.max_len(4).min_len(10)`.
+- `gens::char()` draws any Unicode scalar value (the same as `gens::char_from(Charset::Unicode)`); `gens::char_range(a..=b)` draws the contiguous scalar values between `a` and `b` across the surrogate gap, shrinking toward `a`; `gens::string_of(ch, len)` draws a `String` of characters from `ch`, with `len` in the same forms as `gens::vec`'s (default max 64).
+- `gens::option(g)` draws `None` once per five values and `Some` for the rest, shrinking toward `None`.
+- `gens::unique_vec(g, len)` is `gens::vec` with no two equal elements, and `gens::unique_vec_by(g, len, key)` with no two equal `key` values; both keep draw order and follow `gens::btree_set`'s §4.6 continuation and duplicate rules.
+- `gens::label(name, g)` / `g.label(name)` counts `name` like `cx.collect(name)`; `.cover(label, pct)` fails with `InsufficientCoverage` unless it is met (`0.0` = at least once); `g.edges(false)` / `gens::edges(g, false)` switches edge bias per generator.
 - The engine is `tear-pbt-core`, which does no I/O and builds for WebAssembly; `tear-pbt` adds the `cargo test` environment (`PBT_*` variables, `.tear-failures/`, OS entropy, `#[tear_pbt::test]`). To run a property with none of that, call `.check_in(&mut tear_pbt::NoEnv)`, or depend on `tear-pbt-core` alone.
 - `.tear-failures/<test-id>.jsonl` is named from the sanitized test id, so distinct ids can share a file (`a::b` and `a_b` both become `a_b.jsonl`). A test only replays and rewrites entries whose `testId` is its own.
 - From another repository, depend on a checkout or the Git repository: `tear-pbt = { path = "/path/to/tear/crates/tear-pbt" }` or `tear-pbt = { git = "https://github.com/anomalyco/tear", branch = "dev" }`.
