@@ -505,12 +505,6 @@ impl SystemFile {
         let data = data_dir().map_err(|e| CliError::new(format!("a data directory: {e}")))?;
         let names = self.names(&sys);
         let host_names = self.host_names();
-        let record_dir = opts
-            .record
-            .as_deref()
-            .map(|d| recording::prepare_dir(d, &host_names))
-            .transpose()
-            .map_err(CliError::new)?;
         let reported_seed = match &opts.mode {
             SystemMode::Replay(token) | SystemMode::Shrink(token) => {
                 tear_mbt_core::tape::decode_token(token)
@@ -696,7 +690,7 @@ impl SystemFile {
             }
         }
         let mut verdict = system_verdict(&opts.mode, &report, same);
-        if let Some(dir) = &record_dir {
+        if let Some(dir) = &opts.record {
             let rec = self.record(
                 dir,
                 opts,
@@ -781,6 +775,10 @@ impl SystemFile {
         let token = kept_token(&opts.mode, report).ok_or_else(|| {
             CliError::new("--record: the run has no trial to record (it ran none)")
         })?;
+        // Preparing the destination clears the old recording. Do it only once we have
+        // a trial to record, after token validation and the exploration budget check.
+        let hosts = self.host_names();
+        let dir = &recording::prepare_dir(dir, &hosts).map_err(CliError::new)?;
         let replay = |token: &str, h: &mut SystemHosts| {
             let run =
                 replay_system_traced(sys, rc, token).map_err(|e| CliError::new(e.to_string()))?;
@@ -820,7 +818,6 @@ impl SystemFile {
         } else {
             verdict
         };
-        let hosts: Vec<String> = self.host_names();
         let artifacts = recording::collect_artifacts(dir, &hosts);
         let mut steps: Vec<Value> = trial.steps.iter().map(recording::manifest_step).collect();
         let mut boot = recording::add_backend(&mut steps, &trial.trace);
