@@ -5,6 +5,50 @@ mod support;
 
 use support::{fixtures, json, said, Project};
 
+#[test]
+fn export_answers_the_right_request_when_the_second_call_is_answered_first() {
+    let project = Project::new();
+    project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
+    project.install(
+        "requests.system.ts",
+        include_str!("fixtures/export-requests/requests.system.ts"),
+    );
+    let run = json(
+        &project.tear(&["test", "requests.system.ts", "--runs", "1"]),
+        1,
+    );
+    assert_eq!(
+        run["failure"]["origin"]["operator"], "assert:second-replied",
+        "{run}"
+    );
+    let token = run["failure"]["replayToken"].as_str().unwrap();
+    let export = json(
+        &project.tear(&[
+            "export",
+            "requests.system.ts",
+            "--replay",
+            token,
+            "--out",
+            "requests.test.ts",
+        ]),
+        0,
+    );
+    assert_eq!(export["reproducedFailure"], true, "{export}");
+    let result = project.bun("requests.test.ts");
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "{}\n{}",
+        export["code"],
+        said(&result)
+    );
+    assert!(
+        said(&result).contains("second request was answered first"),
+        "{}",
+        said(&result)
+    );
+}
+
 fn capture_token(project: &Project) -> String {
     let rep = json(
         &project.tear(&["test", "explore.system.ts", "--plant-bug", "--runs", "30"]),

@@ -1142,6 +1142,22 @@ impl<'a> Trial<'a> {
                 message: format!("no open call {call}"),
             }));
         };
+        // Count at delivery time: previous deliveries cannot tell us which other calls are
+        // open (they may have never received a reply, or have since been aborted).
+        let occurrence = if self.capture_export {
+            self.calls
+                .iter()
+                .take_while(|c| c.id != call)
+                .filter(|c| {
+                    c.service == state.service
+                        && c.method == state.method
+                        && c.path == state.path
+                        && self.fabric.service_conn_open(c.conn)
+                })
+                .count()
+        } else {
+            0
+        };
         let conn = state.conn;
         let meta = (
             state.service.clone(),
@@ -1174,6 +1190,7 @@ impl<'a> Trial<'a> {
         Ok(ExportServiceStep {
             service: meta.0,
             call: meta.3,
+            occurrence,
             method: meta.1,
             path: meta.2,
             part,

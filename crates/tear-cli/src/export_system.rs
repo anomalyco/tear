@@ -8,7 +8,7 @@ use crate::export_cmd::{
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::system_cmd::{SystemExportReplayRequest, SystemFile};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -297,7 +297,6 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
     let _ = writeln!(out, "  }});");
     let _ = writeln!(out, "  try {{");
 
-    let mut services = ServiceOccurrences::default();
     for (idx, step) in input.export_steps.iter().enumerate() {
         let _ = writeln!(
             out,
@@ -309,8 +308,7 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
         if step.route == "env" {
             emit_env_step(&mut out, &step.inner, &schedule)?;
         } else if let Some(ref svc) = step.service_step {
-            let occurrence = services.occurrence(svc);
-            emit_service_step(&mut out, svc, occurrence, &schedule)?;
+            emit_service_step(&mut out, svc, &schedule)?;
         } else {
             let action_ts = format_ts_value(&step.inner);
             let route_ts = quote_ts(&step.route);
@@ -331,60 +329,6 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}});");
     Ok(out)
-}
-
-/// Tracks which call each recorded service delivery targets, and how many still-open calls with
-/// the same method and path came before it.
-#[derive(Default)]
-struct ServiceOccurrences {
-    calls: HashMap<String, Vec<CallState>>,
-}
-
-struct CallState {
-    ordinal: usize,
-    method: String,
-    path: String,
-    finished: bool,
-}
-
-impl ServiceOccurrences {
-    fn occurrence(&mut self, svc: &ExportServiceStep) -> usize {
-        let ordinal = call_ordinal(&svc.call).unwrap_or_else(|| {
-            self.calls
-                .get(&svc.service)
-                .map_or(1, |calls| calls.len() + 1)
-        });
-        let calls = self.calls.entry(svc.service.clone()).or_default();
-        if let Some(existing) = calls.iter_mut().find(|c| c.ordinal == ordinal) {
-            existing.method.clone_from(&svc.method);
-            existing.path.clone_from(&svc.path);
-        } else {
-            calls.push(CallState {
-                ordinal,
-                method: svc.method.clone(),
-                path: svc.path.clone(),
-                finished: false,
-            });
-            calls.sort_by_key(|c| c.ordinal);
-        }
-        let occurrence = calls
-            .iter()
-            .filter(|c| {
-                c.ordinal < ordinal && !c.finished && c.method.eq_ignore_ascii_case(&svc.method)
-            })
-            .filter(|c| c.path == svc.path)
-            .count();
-        if let Some(target) = calls.iter_mut().find(|c| c.ordinal == ordinal) {
-            target.finished = svc.part.finishes();
-        }
-        occurrence
-    }
-}
-
-fn call_ordinal(call: &str) -> Option<usize> {
-    call.rsplit_once('#')
-        .and_then(|(_, n)| n.parse::<usize>().ok())
-        .filter(|n| *n > 0)
 }
 
 fn emit_env_step(out: &mut String, inner: &Value, sched_fields: &[String]) -> CliResult<()> {
@@ -489,15 +433,14 @@ fn extract_link_pair(inner: &Value) -> Option<(String, String)> {
 fn emit_service_step(
     out: &mut String,
     svc: &ExportServiceStep,
-    occurrence: usize,
     sched_fields: &[String],
 ) -> CliResult<()> {
     let sq = quote_ts(&svc.service);
     let mq = quote_ts(&svc.method);
     let pq = quote_ts(&svc.path);
     let mut opt_fields: Vec<String> = Vec::new();
-    if occurrence > 0 {
-        opt_fields.push(format!("occurrence: {occurrence}"));
+    if svc.occurrence > 0 {
+        opt_fields.push(format!("occurrence: {}", svc.occurrence));
     }
     opt_fields.extend(sched_fields.iter().cloned());
     let opt_suffix = if opt_fields.is_empty() {
@@ -806,6 +749,7 @@ mod tests {
         s2.service_step = Some(ExportServiceStep {
             service: "search".to_owned(),
             call: "search#1".to_owned(),
+            occurrence: 0,
             method: "GET".to_owned(),
             path: "/api/search?q=a".to_owned(),
             part: ReplyPart::Respond { bytes: Vec::new() },
@@ -919,6 +863,7 @@ mod tests {
         first.service_step = Some(ExportServiceStep {
             service: "api".to_owned(),
             call: "api#1".to_owned(),
+            occurrence: 0,
             method: "GET".to_owned(),
             path: "/stream".to_owned(),
             part: ReplyPart::Send { bytes: vec![] },
@@ -933,6 +878,7 @@ mod tests {
         second.service_step = Some(ExportServiceStep {
             service: "api".to_owned(),
             call: "api#2".to_owned(),
+            occurrence: 1,
             method: "GET".to_owned(),
             path: "/stream".to_owned(),
             part: ReplyPart::Send { bytes: vec![] },
@@ -1003,13 +949,5 @@ mod tests {
             format_wire_frame(&frame).is_err(),
             "format_wire_frame must reject respond"
         );
-    }
-
-    #[test]
-    fn call_ordinals_drive_occurrence() {
-        assert_eq!(call_ordinal("llm#1"), Some(1));
-        assert_eq!(call_ordinal("llm#12"), Some(12));
-        assert_eq!(call_ordinal("llm"), None);
-        assert_eq!(call_ordinal("llm#0"), None);
     }
 }
