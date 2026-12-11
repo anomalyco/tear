@@ -680,6 +680,61 @@ fn a_rust_crate_is_built_and_run_as_the_host() {
 }
 
 #[test]
+fn a_rust_crate_is_rebuilt_when_a_path_dependency_changes() {
+    // The host crate tests a library it depends on by path, as an app's own crate is tested.
+    // The library's source sits outside the host crate, so only cargo knows the host reads it.
+    let project = Project::new();
+    let crates = repo_root().join("crates");
+    project.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\n",
+    );
+    project.write("app/lib.rs", "pub const STEP: u64 = 1;\n");
+    project.write(
+        "host/Cargo.toml",
+        &format!(
+            "[package]\nname = \"tear-cli-path-dep-host\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [workspace]\n\n[dependencies]\napp = {{ path = \"../app\" }}\nserde_json = \"1\"\n\
+             tear-protocol = {{ path = {:?} }}\ntear-host = {{ path = {:?}, optional = true }}\n",
+            crates.join("tear-protocol"),
+            crates.join("tear-host"),
+        ),
+    );
+    project.copy("host/Cargo.lock", &support::fixture("rust-host/Cargo.lock"));
+    let main = std::fs::read_to_string(support::fixture("rust-host/src/main.rs")).unwrap();
+    let counted = "counter.n += if counter.bug && counter.n == 2 { 2 } else { 1 };";
+    assert!(main.contains(counted), "the fixture host changed");
+    project.write(
+        "host/src/main.rs",
+        &main.replace(
+            counted,
+            "counter.n += if counter.bug && counter.n == 2 { 2 } else { app::STEP };",
+        ),
+    );
+    // The dependencies are built once and shared between runs of this test.
+    let target = support::target_dir()
+        .parent()
+        .unwrap()
+        .join("tear-cli-path-dep-host");
+    let run = || {
+        Command::new(tear_bin())
+            .args(["--json", "test", "host/Cargo.toml", "--runs", "5"])
+            .current_dir(project.path())
+            .env("CARGO_TARGET_DIR", &target)
+            .output()
+            .unwrap()
+    };
+
+    let passed = json(&run(), 0);
+    assert_eq!(passed["status"], "pass", "{passed}");
+
+    // The library now counts two per step: a binary built before this edit still counts one.
+    project.write("app/lib.rs", "pub const STEP: u64 = 2;\n");
+    let failed = json(&run(), 1);
+    assert_eq!(operator(&failed), "assert:count-agrees", "{failed}");
+}
+
+#[test]
 fn a_host_command_serves_its_tests_to_tear() {
     let root = repo_root();
     // Build the fixture once so --host has a binary.

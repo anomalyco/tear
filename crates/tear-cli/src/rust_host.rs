@@ -93,10 +93,7 @@ impl CrateHost {
             self.bins = expected;
             return Ok(self.bins.clone());
         }
-        if !expected.is_empty()
-            && expected.iter().all(|p| p.is_file())
-            && bins_are_fresh(&self.manifest, &expected)
-        {
+        if !expected.is_empty() && bins_are_fresh(&self.manifest, &expected) {
             self.bins = expected;
             return Ok(self.bins.clone());
         }
@@ -245,87 +242,66 @@ fn resolve_target_dir(manifest: &Path) -> PathBuf {
         .join("target")
 }
 
-fn newest_mtime(path: &Path) -> Option<SystemTime> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.is_file() {
-        return meta.modified().ok();
-    }
-    let mut best: Option<SystemTime> = None;
-    for entry in fs::read_dir(path).ok()?.flatten() {
-        if let Some(t) = newest_mtime(&entry.path()) {
-            best = Some(best.map_or(t, |b| b.max(t)));
-        }
-    }
-    best
+/// Whether every binary is newer than each file its last build read. Cargo writes that list
+/// next to the binary (`<bin>.d`): the crate's sources, its path dependencies' and `#[path]`
+/// modules. A binary without one, or with a file it names gone or newer, is rebuilt.
+fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
+    let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+    // Cargo's list leaves out the manifest, the build script and the lockfile, which sits at
+    // the workspace root for a member crate.
+    let mut own = vec![manifest.to_path_buf(), dir.join("build.rs")];
+    own.extend(
+        dir.ancestors()
+            .map(|d| d.join("Cargo.lock"))
+            .find(|p| p.is_file()),
+    );
+    bins.iter().all(|bin| {
+        let Some(built) = mtime(bin) else {
+            return false;
+        };
+        let Ok(dep_info) = fs::read_to_string(bin.with_extension("d")) else {
+            return false;
+        };
+        let read = dep_info_paths(&dep_info);
+        !read.is_empty()
+            && read.iter().all(|p| mtime(p).is_some_and(|t| t <= built))
+            && own
+                .iter()
+                .all(|p| !p.exists() || mtime(p).is_some_and(|t| t <= built))
+    })
 }
 
-/// Whether every binary is newer than the crate's sources and the host helper's.
-fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
-    let Some(oldest_bin_mtime) = bins
-        .iter()
-        .filter_map(|b| fs::metadata(b).ok()?.modified().ok())
-        .min()
-    else {
-        return false;
+fn mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+/// The files a cargo dep-info file names: `<target>: <file> <file> ...`, with spaces in a
+/// path escaped as `\ `.
+fn dep_info_paths(dep_info: &str) -> Vec<PathBuf> {
+    let Some((_, files)) = dep_info.lines().next().and_then(|l| l.split_once(": ")) else {
+        return Vec::new();
     };
-    let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
-    let mut watched = vec![manifest.to_path_buf(), dir.join("src")];
-    if let Some(root) = manifest.ancestors().find(|d| d.join(".git").exists()) {
-        watched.push(root.join("crates/tear-host/src"));
-        watched.push(root.join("crates/tear-protocol/src"));
-    }
-    if let Some(host) = tear_host_path(manifest, dir) {
-        watched.push(host.join("src"));
-        if let Some(crates) = host.parent() {
-            watched.push(crates.join("tear-protocol/src"));
-        }
-    }
-    for w in watched {
-        if w.exists() {
-            if let Some(src_mtime) = newest_mtime(&w) {
-                if src_mtime > oldest_bin_mtime {
-                    return false;
+    let mut paths = Vec::new();
+    let mut current = String::new();
+    let mut chars = files.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&' ') => {
+                current.push(' ');
+                chars.next();
+            }
+            ' ' => {
+                if !current.is_empty() {
+                    paths.push(PathBuf::from(std::mem::take(&mut current)));
                 }
             }
+            _ => current.push(c),
         }
     }
-    true
-}
-
-/// The `tear-host` dependency's path, when the crate depends on a checkout of it: its sources
-/// change like the crate's own.
-fn tear_host_path(manifest: &Path, dir: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(manifest).ok()?;
-    let mut section = String::new();
-    for line in raw.lines() {
-        let t = line.trim();
-        if let Some(name) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = name.trim().to_owned();
-            continue;
-        }
-        let from_line = (section == "dependencies" && t.starts_with("tear-host"))
-            .then_some(t)
-            .or_else(|| (section == "dependencies.tear-host").then_some(t));
-        let Some(line) = from_line else {
-            continue;
-        };
-        let Some((_, rest)) = line.split_once("path") else {
-            continue;
-        };
-        let Some((_, quoted)) = rest.split_once('"') else {
-            continue;
-        };
-        let Some((path, _)) = quoted.split_once('"') else {
-            continue;
-        };
-        let path = PathBuf::from(path);
-        return Some(if path.is_absolute() {
-            path
-        } else {
-            dir.join(path)
-        });
+    if !current.is_empty() {
+        paths.push(PathBuf::from(current));
     }
-    None
+    paths
 }
 
 fn build_manifest_bins(manifest: &Path, target_dir: &Path) -> CliResult<Vec<PathBuf>> {
@@ -373,19 +349,91 @@ fn build_manifest_bins(manifest: &Path, target_dir: &Path) -> CliResult<Vec<Path
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_host_checkouts_source_is_watched_when_the_dependency_names_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = dir.path().join("Cargo.toml");
-        std::fs::write(
-            &manifest,
-            "[package]\nname = \"x\"\n\n[dependencies]\ntear-host = { path = \"../host\" }\n",
+    /// A binary at `dir/bin`, with a dep-info file naming `read`, built at `built`.
+    fn built_bin(dir: &Path, read: &[&Path], built: SystemTime) -> PathBuf {
+        let bin = dir.join("bin");
+        fs::write(&bin, "").unwrap();
+        let files: Vec<String> = read
+            .iter()
+            .map(|p| p.display().to_string().replace(' ', "\\ "))
+            .collect();
+        fs::write(
+            bin.with_extension("d"),
+            format!("{}: {}\n", bin.display(), files.join(" ")),
         )
         .unwrap();
+        set_mtime(&bin, built);
+        bin
+    }
+
+    fn set_mtime(path: &Path, at: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_binary_is_stale_when_any_file_its_build_read_is_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let krate = dir.path().join("host");
+        let lib = dir.path().join("my lib/src/lib.rs");
+        fs::create_dir_all(krate.join("src")).unwrap();
+        fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        let manifest = krate.join("Cargo.toml");
+        let main = krate.join("src/main.rs");
+        for f in [&manifest, &main, &lib] {
+            fs::write(f, "").unwrap();
+        }
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let later = t0 + std::time::Duration::from_secs(10);
+        for f in [&manifest, &main, &lib] {
+            set_mtime(f, t0);
+        }
+        let bin = built_bin(&krate, &[&main, &lib], later);
+        assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+
+        // A path dependency outside the crate, edited after the build.
+        set_mtime(&lib, later + std::time::Duration::from_secs(1));
+        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        set_mtime(&lib, t0);
+
+        // The lockfile, which cargo's list leaves out.
+        let lock = krate.join("Cargo.lock");
+        fs::write(&lock, "").unwrap();
+        set_mtime(&lock, later + std::time::Duration::from_secs(1));
+        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        set_mtime(&lock, t0);
+
+        // The build script, which cargo's list leaves out too.
+        let build = krate.join("build.rs");
+        fs::write(&build, "").unwrap();
+        set_mtime(&build, later + std::time::Duration::from_secs(1));
+        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        set_mtime(&build, t0);
+        assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+
+        // A file the build read is gone.
+        fs::remove_file(&lib).unwrap();
+        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+
+        // No dep-info: cargo decides.
+        fs::remove_file(bin.with_extension("d")).unwrap();
+        assert!(!bins_are_fresh(&manifest, &[bin]));
+    }
+
+    #[test]
+    fn dep_info_paths_keep_escaped_spaces() {
         assert_eq!(
-            tear_host_path(&manifest, dir.path()),
-            Some(dir.path().join("../host"))
+            dep_info_paths("/t/bin: /a/src/main.rs /b\\ c/lib.rs\n\n/a/src/main.rs:\n"),
+            vec![
+                PathBuf::from("/a/src/main.rs"),
+                PathBuf::from("/b c/lib.rs")
+            ]
         );
+        assert!(dep_info_paths("").is_empty());
     }
 
     #[test]
@@ -401,10 +449,6 @@ mod tests {
         assert!(depends_on_tear_host(
             "[dependencies.tear-host]\npath = \"../host\"\n"
         ));
-        assert_eq!(
-            tear_host_path(Path::new("/c/Cargo.toml"), Path::new("/c")),
-            None
-        );
         let explicit =
             "[package]\nname = \"x\"\n\n[[bin]]\nname = \"host\"\npath = \"src/main.rs\"\n";
         assert_eq!(bin_names(explicit), vec!["host".to_owned()]);
