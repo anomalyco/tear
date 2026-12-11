@@ -232,6 +232,9 @@ public struct StepScheduler: Sendable {
         self.schedule = schedule
     }
 
+    /// The runnable tasks in the default order: numeric-only ids first in numeric order (equal
+    /// values broken by raw length, so "0" sorts before "00"), then other ids lexicographically;
+    /// demoted tasks last. The same rule as `tear-protocol` and `@tear/host`.
     public func order(_ runnable: [StepTask]) -> [StepTask] {
         runnable.sorted { a, b in
             let ra = demoted.firstIndex(of: a.id)

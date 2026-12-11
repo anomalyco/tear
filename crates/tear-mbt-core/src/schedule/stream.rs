@@ -258,8 +258,9 @@ impl StreamScheduler {
         t.label.as_deref().unwrap_or(&t.id)
     }
 
-    /// The runnable tasks in the default order: ascending ids (numeric ids numerically), demoted
-    /// tasks last.
+    /// The runnable tasks in the default order: numeric-only ids first in numeric order (equal
+    /// values broken by raw length, so "0" sorts before "00"), then other ids lexicographically;
+    /// demoted tasks last. The same rule as `tear_protocol::compare_ids`.
     pub fn order<'t>(&self, runnable: &'t [Task]) -> Vec<&'t Task> {
         let rank = |t: &Task| self.demoted.iter().position(|d| *d == t.id);
         let mut out: Vec<&Task> = runnable.iter().collect();

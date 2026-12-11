@@ -38,8 +38,9 @@ function compareIds(a: string, b: string): number {
  * `Schedule` from tear, and records the decisions as a `ScheduleLog`. The same rule and the same
  * seeded draws as `tear_host::StepScheduler` in Rust.
  *
- * The default order is ascending task id (numeric ids numerically), with demoted tasks after the
- * rest in the order they were demoted. Pick 0 runs the first task in that order. A pick `i > 0`
+ * The default order is numeric-only ids first in numeric order (equal values broken by raw
+ * length, so "0" sorts before "00"), then other ids lexicographically, with demoted tasks after
+ * the rest in the order they were demoted. Pick 0 runs the first task in that order. A pick `i > 0`
  * runs the `i`-th task and demotes the one that would have run, so a single deviation is a
  * priority change point that lasts for the rest of the step, as in PCT.
  *

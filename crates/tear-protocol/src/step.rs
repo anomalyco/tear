@@ -4,11 +4,13 @@
 //! and records a [`ScheduleLog`]. Return the scheduler from `tear_host::Test::scheduler`
 //! and `tear_host::serve_tests` does the protocol side.
 //!
-//! The rule every strategy and every replay shares: the runnable tasks in ascending id order
-//! (numeric ids numerically), demoted tasks last in the order they were demoted. Pick 0 runs the
-//! first; a pick `i > 0` runs the `i`-th and demotes the one that would have run, so one deviation
-//! is a priority change point that lasts for the rest of the step, as in PCT. This is the same
-//! rule as `StepScheduler` in `@tear/host/effect`, with the same seeded draws.
+//! The rule every strategy and every replay shares: numeric-only ids first in numeric order
+//! (equal values broken by raw length, so "0" sorts before "00"), then other ids lexicographically;
+//! demoted tasks last in the order they were demoted. A strict total order, so the order never
+//! depends on the order tasks were reported in. Pick 0 runs the first; a pick `i > 0` runs the
+//! `i`-th and demotes the one that would have run, so one deviation is a priority change point
+//! that lasts for the rest of the step, as in PCT. This is the same rule as `StepScheduler` in
+//! `@tear/host/effect` and `TearHost`, with the same seeded draws.
 
 use crate::schedule::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog};
 use std::cmp::Ordering;
