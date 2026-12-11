@@ -244,31 +244,45 @@ fn resolve_target_dir(manifest: &Path) -> PathBuf {
 
 /// Whether every binary is newer than each file its last build read. Cargo writes that list
 /// next to the binary (`<bin>.d`): the crate's sources and build script, its path
-/// dependencies' and `#[path]` modules. A binary without one, with a file it names gone or
-/// newer, or built from another crate with the same binary name, is rebuilt.
+/// dependencies' and `#[path]` modules, and the files a build script names with
+/// `rerun-if-changed`. A binary without one, with a file it names gone or newer, or built from
+/// another crate with the same binary name, is rebuilt.
 fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
     let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+    // Cargo's list leaves out the manifest, and a build script's inputs when it names none:
+    // cargo then reruns it for any change in the package, so the crate's `src/` is watched.
+    // The lockfile is not: a touch that keeps its content builds nothing, so the binary would
+    // never be newer than it and every run would build. A touched manifest has that cost too.
+    let mut own = vec![manifest.to_path_buf()];
+    own.extend(Some(dir.join("src")).filter(|src| src.is_dir()));
     bins.iter().all(|bin| {
-        let Some(built) = mtime(bin) else {
+        let Some(built) = newest_mtime(bin) else {
             return false;
         };
         let Ok(dep_info) = fs::read_to_string(bin.with_extension("d")) else {
             return false;
         };
         let read = dep_info_paths(&dep_info);
-        // Cargo's list leaves out the manifest, so it is added. The lockfile is not: a touch
-        // that keeps its content builds nothing, so the binary would never be newer than it
-        // and every run would build. A touched manifest has that cost too, until a rebuild.
         read.iter().any(|p| p.starts_with(dir))
             && read
                 .iter()
-                .chain([&manifest.to_path_buf()])
-                .all(|p| mtime(p).is_some_and(|t| t <= built))
+                .chain(&own)
+                .all(|p| newest_mtime(p).is_some_and(|t| t <= built))
     })
 }
 
-fn mtime(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).ok()?.modified().ok()
+/// A file's mtime, or for a directory the newest of its own and everything inside it.
+fn newest_mtime(path: &Path) -> Option<SystemTime> {
+    let meta = fs::metadata(path).ok()?;
+    let own = meta.modified().ok()?;
+    if !meta.is_dir() {
+        return Some(own);
+    }
+    let mut newest = own;
+    for entry in fs::read_dir(path).ok()?.flatten() {
+        newest = newest.max(newest_mtime(&entry.path())?);
+    }
+    Some(newest)
 }
 
 /// The files a cargo dep-info file names: `<target>: <file> <file> ...`, with spaces in a
@@ -363,8 +377,10 @@ mod tests {
     }
 
     fn set_mtime(path: &Path, at: SystemTime) {
+        // A directory opens read-only; its times can still be set by its owner.
         fs::File::options()
-            .write(true)
+            .read(path.is_dir())
+            .write(!path.is_dir())
             .open(path)
             .unwrap()
             .set_modified(at)
@@ -383,12 +399,33 @@ mod tests {
         for f in [&manifest, &main, &lib] {
             fs::write(f, "").unwrap();
         }
+        // A directory a build script names with `rerun-if-changed`.
+        let data = krate.join("data");
+        let input = data.join("step.txt");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(&input, "1").unwrap();
         let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         let later = t0 + std::time::Duration::from_secs(10);
-        for f in [&manifest, &main, &lib] {
+        let src = krate.join("src");
+        for f in [&manifest, &main, &lib, &input, &data, &src] {
             set_mtime(f, t0);
         }
-        let bin = built_bin(&krate, &[&main, &lib], later);
+        let bin = built_bin(&krate, &[&main, &lib, &data], later);
+        assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+
+        // A file inside that directory, edited in place: the directory's own mtime stays.
+        set_mtime(&input, later + std::time::Duration::from_secs(1));
+        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        set_mtime(&input, t0);
+
+        // A file in the crate's `src/` that only a build script without `rerun-if-changed`
+        // reads: cargo's list leaves it out.
+        let generated = src.join("step.txt");
+        fs::write(&generated, "1").unwrap();
+        set_mtime(&generated, later + std::time::Duration::from_secs(1));
+        set_mtime(&src, t0);
+        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        set_mtime(&generated, t0);
         assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
 
         // A path dependency outside the crate, edited after the build.
@@ -408,6 +445,7 @@ mod tests {
         let other_manifest = other.join("Cargo.toml");
         fs::write(&other_manifest, "").unwrap();
         set_mtime(&other_manifest, t0);
+        set_mtime(&other.join("src"), t0);
         assert!(!bins_are_fresh(&other_manifest, std::slice::from_ref(&bin)));
 
         // A file the build read is gone.
