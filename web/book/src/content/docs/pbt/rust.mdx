@@ -284,8 +284,8 @@ The context `cx: &mut PropCx` comes first in the closure (or as the first parame
 | Call | What it does |
 |---|---|
 | `assume!(cond)` | Discards this case if `cond` is false. Use it for rare preconditions. |
-| `cx.collect(tag)`, `cx.collect_in(category, tag)` | Counts how often a tag appears, so you can see what you're testing. |
-| `cx.target(score, label)` | Asks tear to search for inputs that maximize `score` after the random phase. |
+| `cx.collect(tag)`, `cx.collect_in(category, tag)` | Counts how often a tag appears, so you can see what you're testing. Tags take any `impl AsRef<str>` (`String`, `&String`, `&str`). |
+| `cx.target(score, label)` | Asks tear to search for inputs that maximize `score` after the random phase. The label takes any `impl AsRef<str>`. |
 | `prop_assert!`, `prop_assert_eq!`, `prop_assert_ne!` | Fail the case quietly, recording the assertion's file and line. |
 
 Pin cases you always want to run with `.example(value)`. They run first. `.xfail_example(value)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`.
