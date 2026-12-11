@@ -169,10 +169,6 @@ struct StepExport {
     state: Option<Value>,
     snapshot: Option<Value>,
     service_step: Option<ExportServiceStep>,
-    switch_decisions: Vec<ReplayDecision>,
-    platform_decisions: BTreeMap<String, Vec<ReplayDecision>>,
-    runtime_decisions: BTreeMap<String, Vec<ReplayDecision>>,
-    db_decisions: BTreeMap<String, Vec<ReplayDecision>>,
 }
 
 type Fail = Box<SystemFailureKind>;
@@ -934,18 +930,6 @@ impl<'a> Trial<'a> {
             export.state = state.clone();
             export.snapshot = Some(Value::Object(snapshots.clone()));
             export.service_step = service_step;
-        }
-        if self.capture_export {
-            let mut frame_for_streams = frame.clone();
-            self.record(&mut frame_for_streams);
-            let (switch_decisions, platform_decisions, runtime_decisions, db_decisions) =
-                split_export_streams(&frame_for_streams.streams);
-            if let Some(export) = &mut self.step_export {
-                export.switch_decisions = switch_decisions;
-                export.platform_decisions = platform_decisions;
-                export.runtime_decisions = runtime_decisions;
-                export.db_decisions = db_decisions;
-            }
         }
         self.record(frame);
         let step = SystemStep {
@@ -1740,10 +1724,6 @@ pub(crate) async fn run_trial(
                 state: None,
                 snapshot: None,
                 service_step: None,
-                switch_decisions: Vec::new(),
-                platform_decisions: BTreeMap::new(),
-                runtime_decisions: BTreeMap::new(),
-                db_decisions: BTreeMap::new(),
             });
         }
         let start_ns = trial.fabric.now;
@@ -1797,6 +1777,9 @@ pub(crate) async fn run_trial(
         }
         if let Some(export) = trial.step_export.take() {
             let index = steps.len().saturating_sub(1);
+            // Use the finalized tape even when a failing hook returned early from run_step.
+            let (switch_decisions, platform_decisions, runtime_decisions, db_decisions) =
+                split_export_streams(&frame.streams);
             trial.export_steps.push(SystemExportStep {
                 index,
                 route: export.route,
@@ -1806,10 +1789,10 @@ pub(crate) async fn run_trial(
                 state: export.state,
                 snapshot: export.snapshot,
                 service_step: export.service_step,
-                switch_decisions: export.switch_decisions,
-                platform_decisions: export.platform_decisions,
-                runtime_decisions: export.runtime_decisions,
-                db_decisions: export.db_decisions,
+                switch_decisions,
+                platform_decisions,
+                runtime_decisions,
+                db_decisions,
             });
         }
         out_frames.push(frame);
