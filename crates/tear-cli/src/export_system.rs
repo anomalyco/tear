@@ -326,6 +326,8 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
         }
     }
 
+    // Check only after the last successful step: cleanup must not mask a prior failure.
+    let _ = writeln!(out, "    sys.checkPending();");
     let _ = writeln!(out, "  }} finally {{");
     let _ = writeln!(out, "    await sys.close();");
     let _ = writeln!(out, "  }}");

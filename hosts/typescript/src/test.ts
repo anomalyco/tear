@@ -1710,7 +1710,7 @@ function actionInner(action: unknown): unknown {
 }
 
 /** An action's tag: its kind, op or type, or its one key ({"llm": …} is llm). */
-function actionTag(action: unknown): string | undefined {
+export function actionTag(action: unknown): string | undefined {
   if (typeof action === "string") return action.length === 0 ? undefined : action;
   if (typeof action !== "object" || action === null || Array.isArray(action)) return undefined;
   const map = action as Record<string, unknown>;

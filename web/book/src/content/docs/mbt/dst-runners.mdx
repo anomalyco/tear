@@ -302,6 +302,7 @@ test("an abort after a commit keeps it", async () => {
 - `sys.advance({ ms } | { ns } | "next", opts?)` moves virtual time across the system.
 - `sys.hold(from, to)`, `sys.release(from, to)`, `sys.cut(a, b)`, `sys.evict(node)`, `sys.restart(host)` replay network partitions, cuts and host restarts while preserving `dataDir`/`sharedDir`.
 - `sys.service(name)` delivers scripted replies to a declared fake service via `respond()`, `head()`, `send()`, `end()`, `cut()`, `deliver()`, and `assertNoOpenRequests()`.
+- `sys.checkPending()` fails if a send still awaits a reply and the test did not set `allowPending: true`. Generated tests call it after the last step, before cleanup.
 - `sys.observe(node?)` reads the snapshot (all nodes, or one, such as `"ui"`); `sys.close()` tears everything down.
 
 ## Pinning tokens to CI: `tear pin` and `tear export --pins`

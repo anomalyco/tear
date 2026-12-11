@@ -38,7 +38,7 @@ import {
   openTearShm,
 } from "../system/tear-shm.ts";
 import { type Choice } from "../gen.ts";
-import { type EnvPort, freezeState, type HostPort, type Sent, type ServicePort, validateState } from "../test.ts";
+import { actionTag, type EnvPort, freezeState, type HostPort, type Sent, type ServicePort, TestFailure, validateState } from "../test.ts";
 import { ensureComponentBuild } from "./component-cache.ts";
 import {
   ReplaySwitch,
@@ -113,6 +113,8 @@ export interface DstSystemSession {
   observe<Snap = Record<string, unknown>>(): Promise<Snap>;
   observe<Snap = unknown>(node: string): Promise<Snap>;
   nowNs(): bigint;
+  /** Checks the test's pending-send policy at the end of a successful replay. */
+  checkPending(): void;
   close(): Promise<void>;
 }
 
@@ -157,6 +159,7 @@ export interface DstSystemTest<S = unknown, A = unknown> {
   id: string;
   description?: string;
   maxSteps?: number;
+  allowPending?: boolean;
   bug?: string;
   state?(): S;
   choices?(world: DstWorld<S>): readonly Choice<unknown>[];
@@ -1556,6 +1559,16 @@ class SystemSessionImpl implements DstSystemSession {
     return this.sw.nowNs;
   }
 
+  checkPending(): void {
+    this.ensureOpen();
+    if (this.test?.allowPending) return;
+    const first = this.pendingSends.values().next().value;
+    if (!first) return;
+    const { host, action, step } = first.sent;
+    const name = "pending-act:" + host + ":" + (actionTag(action) ?? JSON.stringify(action));
+    throw new TestFailure({ name, message: name + " sent in step " + step + " never replied" });
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -1603,6 +1616,7 @@ function bindSystemSession(session: SystemSessionImpl): DstSystemSession {
     observe: ((node?: string) =>
       node === undefined ? session.observe() : session.observe(node)) as DstSystemSession["observe"],
     nowNs: () => session.nowNs(),
+    checkPending: () => session.checkPending(),
     close: () => session.close(),
   };
 }
