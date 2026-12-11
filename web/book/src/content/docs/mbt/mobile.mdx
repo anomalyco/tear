@@ -180,7 +180,7 @@ The helper's transports are chosen in the protocol's order: `TEAR_CHANNEL_FDS` (
 
 ### The clock
 
-`HostCtx.clock` is a `HostClock`; `VirtualHostClock` is the one a trial gets. Advancing it from the protocol's `nowNs`, and draining the timers due on a turn, is not wired up in the Kotlin helper yet (a follow-up), so a timer scheduled on it does not fire by itself today: the Compose bridge below is how time moves. The Swift and Rust helpers leave the clock to the app the same way, and an app that reads the real clock reports real time.
+`HostCtx.clock` is a `HostClock`; `VirtualHostClock` is the one a trial gets. The helper moves it to every request's `nowNs`, running the timers that fall due on the way, and drains the timers already due as a turn begins, so a timer a host schedules with `ctx.clock.schedule(...)` fires by itself and a host that reports `ctx.clock.nextTimerNs()` stops asking tear to turn once it has. A `SystemHostClock` follows real time itself and is left alone. The Swift and Rust helpers leave the clock to the app, and an app that reads the real clock reports real time.
 
 ### The Compose clock
 

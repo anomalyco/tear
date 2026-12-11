@@ -301,6 +301,7 @@ internal class GenericTrial<S>(
     override fun turn(calls: List<OpenCall>, nowNs: ULong, step: Int, schedule: Schedule?) {
         prepare(calls, nowNs, false)
         recorder.end()
+        drainTimers()
         beginSchedulers(schedule)
         settleHosts()
         changedSinceObserve = true
@@ -391,6 +392,24 @@ internal class GenericTrial<S>(
         }
         this.calls = calls
         if (nowNs > now) now = nowNs
+        advanceClock()
+    }
+
+    /**
+     * Moves the trial's clock to the latest request's nowNs, running every timer that falls due on
+     * the way. A system clock follows real time itself, so it is left alone.
+     */
+    private fun advanceClock() {
+        if (clock is SystemHostClock) return
+        if (now <= clock.nowNs) return
+        clock.drainDue(now)
+        clock.advanceTo(now)
+    }
+
+    /** Runs the timers already due at the trial's current time, as a turn begins. */
+    private fun drainTimers() {
+        if (clock is SystemHostClock) return
+        clock.drainDue(now)
     }
 
     private fun world(step: Int): World<S> = World(
