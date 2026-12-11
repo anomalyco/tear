@@ -19,6 +19,15 @@ pub trait FailureStore {
     fn save(&mut self, test_id: &str, entries: &[FailureDbEntry]) -> Option<String>;
 }
 
+/// Silences panic messages while the shrinker re-runs a failure, until it is dropped.
+///
+/// The shrinker runs a failing property many times to minimize it, and each attempt panics. A
+/// run's environment returns one of these from [`RunEnv::quiet_shrink_panics`], so those
+/// expected panics don't print a `thread … panicked at …` line each and bury the report.
+/// Dropping it restores the panic hook that was in place before, including when the shrink
+/// returns early or unwinds.
+pub trait ShrinkPanicGuard: Send {}
+
 /// What a property run asks of the world it runs in. Every method has a default that does
 /// nothing, so an environment implements only what it has.
 pub trait RunEnv {
@@ -64,6 +73,14 @@ pub trait RunEnv {
     /// `None`: `file:line`.
     fn identity(&mut self, caller: &Location<'static>) -> Option<(String, String)> {
         let _ = caller;
+        None
+    }
+
+    /// Silences panic messages on this thread until the returned guard drops: the confirmation
+    /// replay and the shrinker re-run the failing property many times, and each attempt panics.
+    /// `None` when there is no panic output to silence (an embedded engine, or a binding whose
+    /// caller runs the property).
+    fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
         None
     }
 }

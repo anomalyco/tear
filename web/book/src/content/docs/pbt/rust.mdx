@@ -153,7 +153,7 @@ See the [TypeScript page](/tear-docs/pbt/typescript/#finding-a-bug) for this rep
 The test id names the failure file and goes into the replay command. It defaults to the test's name: inside `#[tear_pbt::test]`, the function's path without the crate name (`rle_round_trip` here, `tests::rle_round_trip` in a `mod tests`); inside a plain `#[test]`, the name `cargo test` gave the test. So the printed `cargo test …` command runs exactly this test. Set `.id("…")` only to choose another name. Replaying the token keeps the failure's original seed.
 </Aside>
 
-`prop_assert!`, `prop_assert_eq!` and `prop_assert_ne!` fail the case without printing a panic message for every shrink attempt. The failure's `Reason` includes the assertion's file and line, and the eq/ne macros print both values. All three take an optional format message, as in `prop_assert_eq!(got, want, "case {i}")`. Plain `assert!`, `assert_eq!` and `assert_ne!` also work.
+`prop_assert!`, `prop_assert_eq!` and `prop_assert_ne!` fail the case without printing a panic message for every shrink attempt. The failure's `Reason` includes the assertion's file and line, and the eq/ne macros print both values. All three take an optional format message, as in `prop_assert_eq!(got, want, "case {i}")`. Plain `assert!`, `assert_eq!` and `assert_ne!` also work: while the shrinker re-runs a failure, tear silences the panic hook, restores it, then runs the minimal case once more so its panic prints once — with its backtrace when `RUST_BACKTRACE=1` — and the report reads the same however you fail. Panics on other threads are never silenced, and the hook is restored when shrinking ends.
 
 ## Generators
 
