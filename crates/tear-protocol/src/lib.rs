@@ -25,7 +25,7 @@ pub use driver::{
     Delivery, DriverReply, DriverReplyOutcome, DriverRequest, Sent, World,
 };
 pub use schedule::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog};
-pub use step::{StepScheduler, StepSchedulerOptions, Task};
+pub use step::{compare_ids, StepScheduler, StepSchedulerOptions, Task};
 pub use wire::{
     decode_choices_result, decode_describe_result, decode_hello, decode_open_call_body,
     decode_reassembled_reply, decode_reassembled_request, decode_reply, decode_request,

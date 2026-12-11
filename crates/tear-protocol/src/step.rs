@@ -4,11 +4,13 @@
 //! and records a [`ScheduleLog`]. Return the scheduler from `tear_host::Test::scheduler`
 //! and `tear_host::serve_tests` does the protocol side.
 //!
-//! The rule every strategy and every replay shares: the runnable tasks in ascending id order
-//! (numeric ids numerically), demoted tasks last in the order they were demoted. Pick 0 runs the
-//! first; a pick `i > 0` runs the `i`-th and demotes the one that would have run, so one deviation
-//! is a priority change point that lasts for the rest of the step, as in PCT. This is the same
-//! rule as `StepScheduler` in `@tear/host/effect`, with the same seeded draws.
+//! The rule every strategy and every replay shares: numeric-only ids first in numeric order
+//! (equal values broken by raw length, so "0" sorts before "00"), then other ids lexicographically;
+//! demoted tasks last in the order they were demoted. A strict total order, so the order never
+//! depends on the order tasks were reported in. Pick 0 runs the first; a pick `i > 0` runs the
+//! `i`-th and demotes the one that would have run, so one deviation is a priority change point
+//! that lasts for the rest of the step, as in PCT. This is the same rule as `StepScheduler` in
+//! `@tear/host/effect` and `TearHost`, with the same seeded draws.
 
 use crate::schedule::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog};
 use std::cmp::Ordering;
@@ -319,10 +321,29 @@ fn resolve_label(d: &ReplayDecision, names: &[String]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-fn compare_ids(a: &str, b: &str) -> Ordering {
-    match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(x), Ok(y)) => x.cmp(&y),
-        _ => a.cmp(b),
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn compare_numeric(a: &str, b: &str) -> Ordering {
+    let a_trim = a.trim_start_matches('0');
+    let b_trim = b.trim_start_matches('0');
+    a_trim
+        .len()
+        .cmp(&b_trim.len())
+        .then_with(|| a_trim.cmp(b_trim))
+        .then_with(|| a.len().cmp(&b.len()))
+}
+
+/// Orders task ids: numeric-only ids first, in numeric order (equal values break by raw
+/// length, so `"0"` sorts before `"00"`), then other ids lexicographically. A strict total
+/// order, so the order of the runnable set never depends on the order it was reported in.
+pub fn compare_ids(a: &str, b: &str) -> Ordering {
+    match (is_ascii_digits(a), is_ascii_digits(b)) {
+        (true, true) => compare_numeric(a, b),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.cmp(b),
     }
 }
 
@@ -338,6 +359,19 @@ mod tests {
         s.begin(schedule);
         let ts = tasks(&["1", "2", "3"]);
         (0..points).map(|_| ts[s.pick(&ts)].id.clone()).collect()
+    }
+
+    fn drive_ids(
+        s: &mut StepScheduler,
+        schedule: Option<Schedule>,
+        ts: &[Task],
+        points: usize,
+    ) -> String {
+        s.begin(schedule);
+        (0..points)
+            .map(|_| ts[s.pick(ts)].id.clone())
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     fn by_index(picks: &[(u32, u32)]) -> Schedule {
@@ -441,10 +475,42 @@ mod tests {
             (random.join(""), pct.join("")),
             (RANDOM_VECTOR.to_owned(), PCT_VECTOR.to_owned())
         );
+
+        // Mixed and leading-zero ids: the engine, this scheduler, @tear/host and TearHost
+        // must order them alike (the old comparators disagreed here), so pin the draws too.
+        let mixed = tasks(&["1a", "2", "10", "00", "0"]);
+        assert_eq!(
+            StepScheduler::default()
+                .order(&mixed)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "00", "2", "10", "1a"]
+        );
+        let random = drive_ids(
+            &mut StepScheduler::default(),
+            Some(strategy(ScheduleKind::Random, 42, None, None)),
+            &mixed,
+            10,
+        );
+        let pct = drive_ids(
+            &mut StepScheduler::default(),
+            Some(strategy(ScheduleKind::Pct, u64::MAX, Some(3), Some(6))),
+            &mixed,
+            10,
+        );
+        assert_eq!(
+            (random.as_str(), pct.as_str()),
+            (MIXED_RANDOM_VECTOR, MIXED_PCT_VECTOR)
+        );
     }
 
     const RANDOM_VECTOR: &str = "3311311212";
     const PCT_VECTOR: &str = "1133333333";
+    /// The same vector as `test/schedule.test.ts` ("draws the same decisions ... for mixed
+    /// and leading-zero ids") and `StepSchedulerTests.swift`.
+    const MIXED_RANDOM_VECTOR: &str = "1a,2,0,10,0,10,10,2,1a,2";
+    const MIXED_PCT_VECTOR: &str = "0,0,2,1a,2,2,2,2,2,2";
 
     /// A labelled decision that matches nothing is reported, never applied by index on the way;
     /// replayed by index it applies where it was made, and the caller flags the fallback.
@@ -551,5 +617,31 @@ mod tests {
             "charge",
             "the index now points at an audit choice"
         );
+    }
+
+    #[test]
+    fn order_is_a_strict_total_order_across_mixed_and_leading_zero_ids() {
+        let s = StepScheduler::default();
+        // Previously ["10", "1a", "2"] formed a cycle ("10" < "1a" < "2" < "10")
+        // and ["0", "00"] compared equal, making order() input-order-dependent.
+        let cases = [
+            vec!["1a", "2", "10"],
+            vec!["1a", "10", "2"],
+            vec!["10", "1a", "2"],
+            vec!["2", "10", "1a"],
+        ];
+        let want = vec!["2", "10", "1a"];
+        for ids in cases {
+            let ts = tasks(&ids);
+            let got: Vec<&str> = s.order(&ts).into_iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(got, want, "input={ids:?}");
+        }
+
+        let z1 = tasks(&["00", "0", "+1", "18446744073709551616", "9"]);
+        let z2 = tasks(&["+1", "9", "0", "18446744073709551616", "00"]);
+        let o1: Vec<&str> = s.order(&z1).into_iter().map(|t| t.id.as_str()).collect();
+        let o2: Vec<&str> = s.order(&z2).into_iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(o1, vec!["0", "00", "9", "18446744073709551616", "+1"]);
+        assert_eq!(o1, o2);
     }
 }

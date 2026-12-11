@@ -9,9 +9,18 @@ import { EffectHostScheduler, labelTask } from "../src/effect/index.ts";
 const tasks = (...ids: string[]) => ids.map((id) => ({ id }));
 
 function drive(s: StepScheduler, schedule: Schedule | undefined, points: number): string[] {
+  return driveIds(s, schedule, tasks("1", "2", "3"), points);
+}
+
+function driveIds(
+  s: StepScheduler,
+  schedule: Schedule | undefined,
+  ts: ReturnType<typeof tasks>,
+  points: number,
+): string[] {
   s.begin(schedule);
   const ran: string[] = [];
-  for (let i = 0; i < points; i++) ran.push(s.pick(tasks("1", "2", "3")).id);
+  for (let i = 0; i < points; i++) ran.push(s.pick(ts).id);
   return ran;
 }
 
@@ -31,12 +40,22 @@ describe("StepScheduler", () => {
   });
 
   test("draws the same decisions as the Rust StepScheduler for the same seeds", () => {
-    // Pinned in crates/tear-host/src/sched.rs (matches_the_typescript_scheduler_draws).
+    // Pinned in crates/tear-protocol/src/step.rs (matches_the_typescript_scheduler_draws).
     const s = new StepScheduler();
     expect(drive(s, { strategy: "random", seed: 42n }, 10).join("")).toBe("3311311212");
     expect(drive(s, { strategy: "pct", seed: (1n << 64n) - 1n, depth: 3, points: 6 }, 10).join("")).toBe(
       "1133333333",
     );
+    // Mixed and leading-zero ids: the old comparator ordered ["1a", "2", "10"] as
+    // ["10", "1a", "2"] and tied "0"/"00". The same vector is pinned in tear-protocol and
+    // TearHost (StepSchedulerTests.swift), so one implementation drifting changes its picks.
+    const mixed = tasks("1a", "2", "10", "00", "0");
+    expect(driveIds(s, { strategy: "random", seed: 42n }, mixed, 10).join(",")).toBe(
+      "1a,2,0,10,0,10,10,2,1a,2",
+    );
+    expect(
+      driveIds(s, { strategy: "pct", seed: (1n << 64n) - 1n, depth: 3, points: 6 }, mixed, 10).join(","),
+    ).toBe("0,0,2,1a,2,2,2,2,2,2");
   });
 
   test("a later request of the same step continues its strategy; a new step starts it over", () => {
@@ -114,6 +133,33 @@ describe("StepScheduler", () => {
     };
     expect(run({ replay: saved })).toBe("cashback");
     expect(run({ replay: saved.map(({ at, pick }) => ({ at, pick })) })).toBe("charge");
+  });
+
+  test("order is a strict total order across mixed numeric, leading-zero, and alphanumeric ids", () => {
+    const s = new StepScheduler();
+    s.begin(undefined);
+    for (const perm of [
+      ["1a", "2", "10"],
+      ["1a", "10", "2"],
+      ["10", "1a", "2"],
+      ["2", "10", "1a"],
+    ]) {
+      expect(s.order(tasks(...perm)).map((t) => t.id)).toEqual(["2", "10", "1a"]);
+    }
+    expect(s.order(tasks("00", "0", "+1", "18446744073709551616", "9")).map((t) => t.id)).toEqual([
+      "0",
+      "00",
+      "9",
+      "18446744073709551616",
+      "+1",
+    ]);
+    expect(s.order(tasks("+1", "9", "0", "18446744073709551616", "00")).map((t) => t.id)).toEqual([
+      "0",
+      "00",
+      "9",
+      "18446744073709551616",
+      "+1",
+    ]);
   });
 });
 

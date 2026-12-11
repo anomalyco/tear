@@ -121,11 +121,42 @@ private struct SplitMix64: Sendable {
     }
 }
 
+/// The same id order as `tear-protocol` and `@tear/host`: numeric-only ids first, in numeric
+/// order (equal values break by raw length, so "0" sorts before "00"), then other ids
+/// lexicographically. A strict total order, so the order never depends on the reported order.
 private func compareIds(_ a: String, _ b: String) -> Bool {
-    if let na = UInt64(a), let nb = UInt64(b) {
-        return na < nb
+    let aNum = isASCIIDigits(a)
+    let bNum = isASCIIDigits(b)
+    if aNum && bNum {
+        return compareNumericIds(a, b) < 0
     }
-    return a < b
+    if aNum != bNum {
+        return aNum
+    }
+    // Byte order, as `str::cmp` in Rust: Swift's `<` compares canonically equivalent strings
+    // as equal, which would leave two distinct ids unordered.
+    return a.utf8.lexicographicallyPrecedes(b.utf8)
+}
+
+private func isASCIIDigits(_ s: String) -> Bool {
+    !s.utf8.isEmpty && s.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+}
+
+/// Numeric ids have no leading zeros after trimming, so a longer trimmed value is larger; an
+/// equal value is broken by raw length ("0" < "00"), then the ids are equal.
+private func compareNumericIds(_ a: String, _ b: String) -> Int {
+    let aTrim = Array(a.utf8.drop(while: { $0 == 0x30 }))
+    let bTrim = Array(b.utf8.drop(while: { $0 == 0x30 }))
+    if aTrim.count != bTrim.count {
+        return aTrim.count < bTrim.count ? -1 : 1
+    }
+    if aTrim != bTrim {
+        return aTrim.lexicographicallyPrecedes(bTrim) ? -1 : 1
+    }
+    if a.utf8.count != b.utf8.count {
+        return a.utf8.count < b.utf8.count ? -1 : 1
+    }
+    return 0
 }
 
 private func findByLabel(
@@ -201,6 +232,9 @@ public struct StepScheduler: Sendable {
         self.schedule = schedule
     }
 
+    /// The runnable tasks in the default order: numeric-only ids first in numeric order (equal
+    /// values broken by raw length, so "0" sorts before "00"), then other ids lexicographically;
+    /// demoted tasks last. The same rule as `tear-protocol` and `@tear/host`.
     public func order(_ runnable: [StepTask]) -> [StepTask] {
         runnable.sorted { a, b in
             let ra = demoted.firstIndex(of: a.id)
