@@ -307,9 +307,9 @@ await serveTests([counter]);
     Ok(())
 }
 
-pub fn scaffold_host_rust(dest: &Path, name: &str, repo_root: &Path) -> CliResult<()> {
-    let protocol_dep = cargo_dep("crates/tear-protocol", Some(repo_root));
-    let host_dep = cargo_dep("crates/tear-host", Some(repo_root));
+pub fn scaffold_host_rust(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliResult<()> {
+    let protocol_dep = cargo_dep("crates/tear-protocol", repo_root);
+    let host_dep = cargo_dep("crates/tear-host", repo_root);
     let host_dep = host_dep.replace(" }", ", optional = true }");
     let cargo_toml = format!(
         "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nserde_json = \"=1.0.154\"\ntear-protocol = {protocol_dep}\n# Optional: a crate whose binary speaks the host protocol itself still counts as a tear host.\ntear-host = {host_dep}\n"
