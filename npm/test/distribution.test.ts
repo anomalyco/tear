@@ -668,3 +668,20 @@ describe("end-to-end staged npm distribution with real tear binary", () => {
     expect(fs.readFileSync(marker, "utf8").trim()).toBe("trapped");
   });
 });
+
+test.skipIf(process.platform === "win32")("the npm launcher runs the TEAR_BIN file it validated, even for a bare filename", () => {
+  const cwd = makeTempDir();
+  const other = makeTempDir();
+  const name = "local-tear";
+  fs.writeFileSync(path.join(cwd, name), "#!/bin/sh\necho local\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(other, name), "#!/bin/sh\necho other\n", { mode: 0o755 });
+
+  const wrapper = path.join(DEFAULT_REPO_ROOT, "npm", "tear", "bin", "tear.mjs");
+  const result = spawnSync("node", [wrapper], {
+    cwd,
+    env: { ...process.env, PATH: other + path.delimiter + process.env.PATH, TEAR_BIN: name },
+    encoding: "utf8",
+  });
+  expect(result.status).toBe(0);
+  expect(result.stdout.trim()).toBe("local");
+});
