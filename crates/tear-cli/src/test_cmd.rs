@@ -945,6 +945,12 @@ fn run_linked<L: HostLink>(
             Ok(out)
         }
         Mode::Replay(token) => {
+            // Constructing the run validates the token without contacting the host.
+            // Reject bad input before prepared_recording clears a previous recording.
+            if opts.record.is_some() {
+                tear_mbt_core::run::Run::replay(&Default::default(), token)
+                    .map_err(|e| CliError::new(e.to_string()))?;
+            }
             let prepared = opts.record.as_deref().map(prepared_recording).transpose()?;
             if let Some(dir) = &prepared {
                 single.set_record_dir(Some(&dir.join(crate::recording::SINGLE_HOST)));

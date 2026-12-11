@@ -344,6 +344,45 @@ fn a_zero_time_budget_over_seeds_is_unknown_when_no_seed_ran() {
 }
 
 #[test]
+fn rejected_runs_do_not_erase_previous_recordings() {
+    for (file, spec) in [
+        ("explore.system.ts", fixtures::SYSTEM),
+        ("counter.tear.ts", fixtures::COUNTER),
+    ] {
+        let project = Project::new();
+        project.install(file, spec);
+        json(
+            &project.tear(&[
+                "test",
+                file,
+                "--runs",
+                "1",
+                "--max-steps",
+                "1",
+                "--record",
+                "rec",
+            ]),
+            0,
+        );
+        let manifest = project.path().join("rec/manifest.json");
+        let player = project.path().join("rec/index.html");
+        let saved = std::fs::read(&manifest).unwrap();
+        let html = std::fs::read(&player).unwrap();
+
+        for flags in [["--time", "0s"], ["--replay", "tpbt1_truncated"]] {
+            let rejected = project.tear(&["test", file, flags[0], flags[1], "--record", "rec"]);
+            assert_eq!(rejected.status.code(), Some(3), "{}", said(&rejected));
+            assert!(
+                manifest.is_file(),
+                "{file} {flags:?} removed the previous manifest"
+            );
+            assert_eq!(std::fs::read(&manifest).unwrap(), saved);
+            assert_eq!(std::fs::read(&player).unwrap(), html);
+        }
+    }
+}
+
+#[test]
 fn recording_a_zero_run_batch_errors_because_there_is_no_trial_to_record() {
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
