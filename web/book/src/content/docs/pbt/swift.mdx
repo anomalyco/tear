@@ -133,7 +133,7 @@ func rleRoundTrip() throws {
 `swift test` fails and records an issue with the same report sections as every tear library: the verdict and shrink summary, the minimal counterexample (ten `"a"`s, the shortest input with a two-digit run), the `collect` table, where the failure was saved, and the replay command:
 
 ```text
-  Replay natively:  PBT_REPLAY=tpbt1_… swift test --filter …
+  Replay natively:  PBT_REPLAY=tpbt2_… swift test --filter …
 ```
 
 When the failure has no token, such as a `FilterTooMuch` or `InsufficientCoverage` health check, the last line is `Replay seed:      PBT_SEED=<seed> swift test --filter …` instead.
@@ -400,7 +400,7 @@ Environment variables override code:
 |---|---|
 | `PBT_PROFILE` | Use this profile for every property |
 | `PBT_SEED` | Pin the seed (decimal or `0x` hex) |
-| `PBT_REPLAY` | Run only this `tpbt1_…` token, once, without shrinking |
+| `PBT_REPLAY` | Run only this `tpbt2_…` token, once, without shrinking |
 | `PBT_FAILURE_DIR` | Move `.tear-failures/`, or `none` to turn saving off |
 | `PBT_STATS` | `1` or `true` prints the `collect` table on passing runs |
 | `PBT_MAX_RUNS` | Run this many cases per property, over the profile and over `maxRuns` in code; ignored when replaying |

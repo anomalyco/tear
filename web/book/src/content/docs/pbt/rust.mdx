@@ -142,7 +142,7 @@ fn rle_round_trip() {
 
 ```text
   Saved to: /home/you/my-crate/.tear-failures/rle_round_trip.jsonl (will run first on next cargo test)
-  Replay natively:   PBT_REPLAY=tpbt1_… cargo test rle_round_trip
+  Replay natively:   PBT_REPLAY=tpbt2_… cargo test rle_round_trip
 ```
 
 See the [TypeScript page](/tear-docs/pbt/typescript/#finding-a-bug) for this report in full, and [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) for what each line means.
@@ -449,7 +449,7 @@ Environment variables override code:
 |---|---|
 | `PBT_PROFILE` | Use this profile for every property: `pr`, `nightly`, `replay`, or a registered custom name |
 | `PBT_SEED` | Pin the seed (decimal or `0x` hex) |
-| `PBT_REPLAY` | Run only this `tpbt1_…` token, once, without shrinking; `PBT_PROFILE` doesn't apply |
+| `PBT_REPLAY` | Run only this `tpbt2_…` token, once, without shrinking; `PBT_PROFILE` doesn't apply |
 | `PBT_FAILURE_DIR` | Move `.tear-failures/`, or `none` to turn saving off |
 | `PBT_STATS` | `1` or `true` prints the `collect` table on passing runs |
 | `PBT_MAX_RUNS` | Run this many cases per property, over the profile and over `runs`/`maxRuns` in code; ignored when replaying |
@@ -459,7 +459,7 @@ For throwaway runs, such as running the suite against each mutant in mutation te
 
 ## Async properties
 
-`property_async(generator, |mut cx, value| async move { … })` is `property` with an async body. The builder is the same — `.seed`, `.runs`, `.example`, `.cover`, `.failure_dir`, `profile`/`profile_name`, the lot — and so is everything after the draw: the five phases, the shrinker, the saved failure, the `tpbt1_` token and the report. The body owns its context (the future it returns holds it, hence `mut cx`), and the run waits for each body before it starts the next trial, so trials never overlap.
+`property_async(generator, |mut cx, value| async move { … })` is `property` with an async body. The builder is the same — `.seed`, `.runs`, `.example`, `.cover`, `.failure_dir`, `profile`/`profile_name`, the lot — and so is everything after the draw: the five phases, the shrinker, the saved failure, the `tpbt2_` token and the report. The body owns its context (the future it returns holds it, hence `mut cx`), and the run waits for each body before it starts the next trial, so trials never overlap.
 
 ```rust title="tests/codec.rs"
 use tear_pbt::prelude::*;

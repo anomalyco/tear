@@ -140,7 +140,7 @@ propTest(
       empty     :  14.3% (1/7 runs, 1 hits)
 
   Saved to: /home/you/rle/.tear-failures/decode_encode_s_returns_s.jsonl
-  Replay natively:  PBT_REPLAY=tpbt1_VFBCVAEA3ottejnV0n4VAQIAAAIAAQIA… bun test -t 'decode\(encode\(s\)\) returns s$'
+  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEA3ottejnV0n4VAQIAAAIAAQIA… bun test -t 'decode\(encode\(s\)\) returns s$'
 ```
 
 Ten `a`s is the smallest input with a two-digit run. Copy the `PBT_REPLAY=…` line to rerun exactly this case; its `-t` filter runs only this property, so other tests in the suite don't try to replay the token. Run `bun test` again without it and the saved failure is tried first. [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) explains each line.
@@ -379,7 +379,7 @@ propTest("parser round-trips", { profile: "nightly", seed: 42n, timeout: 60_000 
 | `profile` | `"pr"` (default), `"nightly"`, `"replay"` or a custom name |
 | `seed` | Fix the random seed (`bigint` or a non-negative `number`) |
 | `maxRuns`, `targetSteps`, `maxShrinkTrials`, `maxShrinkStalls` | Override the profile's budgets |
-| `replay` | A `tpbt1_…` token to rerun exactly that case, once, without shrinking (the same as `PBT_REPLAY`) |
+| `replay` | A `tpbt2_…` token to rerun exactly that case, once, without shrinking (the same as `PBT_REPLAY`) |
 | `slowCaseMs` | The `TooSlow` limit for one case: the third case slower than this fails the run. `null` turns the check off, and leaving it out keeps the profile's limit |
 | `failureDir` | Where saved failures go; `"none"` turns saving off |
 | `showStats` | Print the `collect` table on passing runs |
@@ -403,7 +403,7 @@ Environment variables override code, so you can change a run without editing tes
 |---|---|
 | `PBT_PROFILE` | Use this profile for every property |
 | `PBT_SEED` | Pin the seed (decimal or `0x` hex) |
-| `PBT_REPLAY` | Run only this `tpbt1_…` token, once, without shrinking |
+| `PBT_REPLAY` | Run only this `tpbt2_…` token, once, without shrinking |
 | `PBT_FAILURE_DIR` | Move `.tear-failures/`, or `none` to turn saving off |
 | `PBT_STATS` | `1` or `true` prints the `collect` table on passing runs |
 | `PBT_MAX_RUNS` | Run this many cases per property, over the profile and over `runs`/`maxRuns` in code; ignored when replaying |

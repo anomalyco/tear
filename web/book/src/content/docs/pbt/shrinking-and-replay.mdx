@@ -7,7 +7,7 @@ sidebar:
 
 import { Aside, Steps, LinkCard, CardGrid } from '@astrojs/starlight/components';
 
-A failing property is only useful if the failure is **small** and **repeatable**. This page explains how tear gets both: how a property run is ordered, how shrinking works on recorded choices, what's inside a `tpbt1_` replay token, what the `.tear-failures/` directory is for, and which health checks can fail a test that didn't find a bug. Everything here is the same in TypeScript, Rust and Swift.
+A failing property is only useful if the failure is **small** and **repeatable**. This page explains how tear gets both: how a property run is ordered, how shrinking works on recorded choices, what's inside a `tpbt2_` replay token, what the `.tear-failures/` directory is for, and which health checks can fail a test that didn't find a bug. Everything here is the same in TypeScript, Rust and Swift.
 
 <Aside type="tip" title="When to use this">
 Read this page when you want to:
@@ -64,7 +64,7 @@ If a candidate fails with a different origin, that's a second bug. tear keeps up
 
 ### Flaky failures
 
-Before shrinking, tear replays the failing case once on its own. If it passes this time, or fails differently, the failure depends on something tear didn't control: a real thread, a socket, the wall clock. tear then fails the test with `FlakyFailure`, saves the token, and prints its `PBT_REPLAY=tpbt1_…` command. Replaying it reruns the same inputs, but whatever tear didn't control can still go either way: move that part under tear's control, through a [host](/tear-docs/mbt/hosts/#schedulers) whose tasks tear schedules or a [deterministic system](/tear-docs/mbt/systems/).
+Before shrinking, tear replays the failing case once on its own. If it passes this time, or fails differently, the failure depends on something tear didn't control: a real thread, a socket, the wall clock. tear then fails the test with `FlakyFailure`, saves the token, and prints its `PBT_REPLAY=tpbt2_…` command. Replaying it reruns the same inputs, but whatever tear didn't control can still go either way: move that part under tear's control, through a [host](/tear-docs/mbt/hosts/#schedulers) whose tasks tear schedules or a [deterministic system](/tear-docs/mbt/systems/).
 
 `FlakyFailure` can't be suppressed. See [Make a flaky race reproducible](/tear-docs/guides/flaky-race/).
 
@@ -73,25 +73,32 @@ Before shrinking, tear replays the failing case once on its own. If it passes th
 The report ends with the command that replays it:
 
 ```text
-  Replay natively:  PBT_REPLAY=tpbt1_VFBCVAEAGhbri-IHmpIEAQIAAAIAAQIAAAIAAgAABAEABLP73EM bun test -t 'decode\(encode\(s\)\) returns s$'
+  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEAGhbri-IHmpIEAQIAAAIAAQIAAAIAAgAABAEABLP73EM bun test -t 'decode\(encode\(s\)\) returns s$'
 ```
 
-With `PBT_REPLAY` set, every property in the run executes **only** that tape, once: no random cases, no shrinking, no saved failures. The printed command scopes the run to the failing test with the runner's name filter (`-t '…$'`, or `--test-name-pattern '…$'` for `node --test`), escaped and anchored at the end so it also matches a property inside a `describe` block; other properties won't replay a tape that isn't theirs. If you copy only the `PBT_REPLAY=…` part, point it at that one test yourself with a file, `--filter` or a test name.
+With `PBT_REPLAY` set, the property executes **only** that tape, once: no random cases, no shrinking, no saved failures. A token belongs to the property that produced it. The printed command scopes the run to the failing test with the runner's name filter (`-t '…$'`, or `--test-name-pattern '…$'` for `node --test`), escaped and anchored at the end so it also matches a property inside a `describe` block. If you copy only the `PBT_REPLAY=…` part, tear still refuses to run it against another property:
+
+- Every token carries the property's **identity**: its name, its file's relative path, and a hash of both. A token from `first int property` in `props.test.ts` is refused by `second int property` with `this token belongs to 'first int property' in props.test.ts, not …`.
+- tear also checks the **shape** of the tape: each choice must ask for the same width and shrink target, and no choice may be left over or missing. A generator change that makes the recorded choices incompatible is a `ReplayMismatch` ("this token doesn't match this property"), never a silent pass on a foreign tape.
+- `PBT_REPLAY` is process-wide, so **one property per process**: if a run starts a second property with the same token, the second fails with `replay one property at a time; use -t/--filter`. The printed command already does this.
+
+Pre-identity `tpbt1_` tokens still decode and replay. They print one warning that the token cannot be checked against the property, because they have no identity to compare; the shape checks still run.
 
 A token is a compact, checksummed encoding of the minimal tape:
 
 | Part | Contents |
 |---|---|
-| `tpbt1_` | prefix and format version |
-| header | magic `TPBT`, version, flags (all zero for a property; `tear test` sets them for its tokens) |
+| `tpbt2_` | prefix and format version (`0x02`) |
+| header | magic `TPBT`, version, flags (all zero for a property; `tear test` sets them for its own `tpbt1_` tokens) |
 | seed | the failing run's own 64-bit seed |
+| identity | a versioned, field-tagged block: the property's name and file, and the 16-byte identity hash |
 | body | the tape: every choice and generator boundary, as variable-length integers |
 | checksum | CRC-32C, then everything base64url-encoded |
 
-A token's length grows with the minimal input: every recorded choice and every generator boundary is in it, at roughly 8 characters per choice. A failure over a couple of integers fits in a few dozen characters (the token above is 50 after the prefix); structured inputs such as an array of records typically give 100–600 characters. They're safe to paste into an issue, but copy the whole token: log filters and terminals that cut long lines break it. A cut or edited token is rejected before it runs, with an error that says it is probably truncated or corrupted and how many characters it has. The format is identical in TypeScript, Rust and Swift.
+A token's length grows with the minimal input: every recorded choice, every generator boundary and the identity block are in it, at roughly 8 characters per choice. A failure over a couple of integers fits in a few dozen characters (the token above is 80 after the prefix); structured inputs such as an array of records typically give 120–700 characters. They're safe to paste into an issue, but copy the whole token: log filters and terminals that cut long lines break it. A cut or edited token is rejected before it runs, with an error that says it is probably truncated or corrupted and how many characters it has. The format is identical in TypeScript, Rust and Swift.
 
 <Aside type="caution" title="A token replays choices, not values">
-The token records your generators' **choices**. Replayed against the same test code, it rebuilds the same values. If you change the generators, the same choices may build something different. To keep a specific case forever, pin it as an `.example(…)`.
+The token records your generators' **choices**. Replayed against the same test code, it rebuilds the same values. If you change the generators, the same choices may build something different — and the shape check will refuse the token rather than build a value that no longer matches it. To keep a specific case forever, pin it as an `.example(…)`.
 </Aside>
 
 When there's no single failing run to replay, as with `InsufficientCoverage` or `FilterTooMuch`, the report gives the seed instead:
@@ -107,7 +114,7 @@ The `seed` in the verdict is always the campaign's **master seed**, the same val
 Each failure is saved to `.tear-failures/<test-id>.jsonl` at the root of your project (the nearest directory with `.git`, `package.json`, `Cargo.toml` or `Package.swift`). One line per distinct failure origin:
 
 ```json title=".tear-failures/decode_encode_s_returns_s.jsonl"
-{"v":1,"testId":"decode(encode(s)) returns s","origin":{"property":"default","operator":"assertion","verdict":"assertionFailed"},"token":"tpbt1_VFBCVAEAGhbri-IHmpIEAQIAAAIAAQIAAAIAAgAABAEABLP73EM","flaky":false,"recordedAt":"2026-11-18T22:15:31.334Z"}
+{"v":1,"testId":"decode(encode(s)) returns s","origin":{"property":"default","operator":"assertion","verdict":"assertionFailed"},"token":"tpbt2_VFBCVAEAGhbri-IHmpIEAQIAAAIAAQIAAAIAAgAABAEABLP73EM","flaky":false,"recordedAt":"2026-11-18T22:15:31.334Z"}
 ```
 
 How it changes:
