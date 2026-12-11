@@ -243,18 +243,11 @@ fn resolve_target_dir(manifest: &Path) -> PathBuf {
 }
 
 /// Whether every binary is newer than each file its last build read. Cargo writes that list
-/// next to the binary (`<bin>.d`): the crate's sources, its path dependencies' and `#[path]`
-/// modules. A binary without one, or with a file it names gone or newer, is rebuilt.
+/// next to the binary (`<bin>.d`): the crate's sources and build script, its path
+/// dependencies' and `#[path]` modules. A binary without one, with a file it names gone or
+/// newer, or built from another crate with the same binary name, is rebuilt.
 fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
     let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
-    // Cargo's list leaves out the manifest, the build script and the lockfile, which sits at
-    // the workspace root for a member crate.
-    let mut own = vec![manifest.to_path_buf(), dir.join("build.rs")];
-    own.extend(
-        dir.ancestors()
-            .map(|d| d.join("Cargo.lock"))
-            .find(|p| p.is_file()),
-    );
     bins.iter().all(|bin| {
         let Some(built) = mtime(bin) else {
             return false;
@@ -263,11 +256,14 @@ fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
             return false;
         };
         let read = dep_info_paths(&dep_info);
-        !read.is_empty()
-            && read.iter().all(|p| mtime(p).is_some_and(|t| t <= built))
-            && own
+        // Cargo's list leaves out the manifest, so it is added. The lockfile is not: a touch
+        // that keeps its content builds nothing, so the binary would never be newer than it
+        // and every run would build. A touched manifest has that cost too, until a rebuild.
+        read.iter().any(|p| p.starts_with(dir))
+            && read
                 .iter()
-                .all(|p| !p.exists() || mtime(p).is_some_and(|t| t <= built))
+                .chain([&manifest.to_path_buf()])
+                .all(|p| mtime(p).is_some_and(|t| t <= built))
     })
 }
 
@@ -400,20 +396,19 @@ mod tests {
         assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
         set_mtime(&lib, t0);
 
-        // The lockfile, which cargo's list leaves out.
-        let lock = krate.join("Cargo.lock");
-        fs::write(&lock, "").unwrap();
-        set_mtime(&lock, later + std::time::Duration::from_secs(1));
+        // The manifest, which cargo's list leaves out.
+        set_mtime(&manifest, later + std::time::Duration::from_secs(1));
         assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
-        set_mtime(&lock, t0);
-
-        // The build script, which cargo's list leaves out too.
-        let build = krate.join("build.rs");
-        fs::write(&build, "").unwrap();
-        set_mtime(&build, later + std::time::Duration::from_secs(1));
-        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
-        set_mtime(&build, t0);
+        set_mtime(&manifest, t0);
         assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+
+        // A binary of the same name that another crate built into the shared target dir.
+        let other = dir.path().join("other");
+        fs::create_dir_all(other.join("src")).unwrap();
+        let other_manifest = other.join("Cargo.toml");
+        fs::write(&other_manifest, "").unwrap();
+        set_mtime(&other_manifest, t0);
+        assert!(!bins_are_fresh(&other_manifest, std::slice::from_ref(&bin)));
 
         // A file the build read is gone.
         fs::remove_file(&lib).unwrap();

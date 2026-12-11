@@ -732,6 +732,13 @@ fn a_rust_crate_is_rebuilt_when_a_path_dependency_changes() {
     project.write("app/lib.rs", "pub const STEP: u64 = 2;\n");
     let failed = json(&run(), 1);
     assert_eq!(operator(&failed), "assert:count-agrees", "{failed}");
+
+    // Nothing changed since: the binary runs without cargo, which would re-link it under a
+    // parallel run of the same crate.
+    let again = run();
+    json(&again, 1);
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(!said.contains("Finished"), "cargo ran: {said}");
 }
 
 #[test]
