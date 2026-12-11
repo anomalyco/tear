@@ -267,6 +267,8 @@ pub struct SocketLink {
     opened: bool,
     /// Hosts that have dialed in so far.
     accepted: usize,
+    /// Why the last connection was turned away, kept for the caller's error and for tests.
+    refusal: Option<String>,
     standins: Standins,
     limits: Limits,
 }
@@ -282,6 +284,7 @@ impl SocketLink {
             conn: None,
             opened: false,
             accepted: 0,
+            refusal: None,
             standins: Standins::default(),
             limits: Limits::default(),
         }
@@ -386,6 +389,13 @@ impl SocketLink {
         self.accepted
     }
 
+    /// Why the last dialing connection was refused (a wrong name, a bad hello, a hello over the
+    /// line limit), or None when nothing has been turned away. Tests assert the reason: the same
+    /// "no host dialed" follows every refusal, so the reason is what tells them apart.
+    pub fn last_refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
     /// Whether the connected host's socket has `TCP_NODELAY` set; None for a Unix socket or no
     /// connection. A TCP host without it pays Nagle's delayed ACK on every step.
     pub fn nodelay(&self) -> Option<bool> {
@@ -415,6 +425,7 @@ impl SocketLink {
                         }
                         // A connection that isn't our host is dropped; keep listening.
                         Err(problem) => {
+                            self.refusal = Some(problem.clone());
                             let from = peer.map_or_else(String::new, |p| format!(" from {p}"));
                             eprintln!(
                                 "tear: refused a connection{from} on {}: {problem}",

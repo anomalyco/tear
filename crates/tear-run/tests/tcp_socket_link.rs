@@ -155,6 +155,9 @@ fn a_tcp_connection_has_nodelay_before_the_hello_is_read() {
     drop(host.join().unwrap());
 }
 
+/// The wrong-named peer is the only one connected when the listener starts, and it is still
+/// refused: without `expect_host` it would be taken and every frame would go to it. It must be
+/// given no request, and the request sent on the connection named `main` is the one tear reads.
 #[test]
 fn a_host_with_the_wrong_name_is_refused_and_the_named_one_taken() {
     let mut link = SocketLink::listen_addr(loopback())
@@ -162,13 +165,27 @@ fn a_host_with_the_wrong_name_is_refused_and_the_named_one_taken() {
         .expect_host("main")
         .accept_timeout(Duration::from_secs(5));
     let addr = link.local_addr().unwrap();
-    let host = thread::spawn(move || {
-        let mut bad = TcpStream::connect(addr).unwrap();
-        bad.write_all(&encode_hello(&Hello::host("other"))).unwrap();
-        bad.flush().unwrap();
-        bad
+    let (wrong_dialed, wrong_is_dialed) = std::sync::mpsc::channel();
+    let wrong = thread::spawn(move || {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(&encode_hello(&Hello::host("other")))
+            .unwrap();
+        stream.flush().unwrap();
+        wrong_dialed.send(()).unwrap();
+        // Anything tear sends this peer was meant for someone else.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut line = Vec::new();
+        let _ = BufReader::new(stream).read_until(b'\n', &mut line);
+        String::from_utf8_lossy(&line).into_owned()
     });
-    let bad = host.join().unwrap();
+    wrong_is_dialed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the wrong-named host dials first");
+    // Let the listener see and refuse this connection before the right host dials.
+    thread::sleep(Duration::from_millis(200));
     let good = thread::spawn(move || {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream
@@ -179,8 +196,21 @@ fn a_host_with_the_wrong_name_is_refused_and_the_named_one_taken() {
     });
     link.start(0, None).expect("the named host is taken");
     assert_eq!(link.accepted(), 1, "only the named host counts");
-    drop(bad);
-    drop(good.join().unwrap());
+    let refusal = link.last_refusal().unwrap_or_default();
+    assert!(refusal.contains("expected \"main\""), "{refusal}");
+    // The frames go to the host that was named, not the one that dialed first.
+    let mut good = good.join().unwrap();
+    good.write_all(b"{\"op\":\"describe\"}\n").unwrap();
+    good.flush().unwrap();
+    let got = link
+        .recv(Duration::from_secs(2))
+        .expect("the named host's frame");
+    assert_eq!(got, b"{\"op\":\"describe\"}\n");
+    let from_wrong = wrong.join().unwrap();
+    assert!(
+        from_wrong.is_empty(),
+        "the refused host was sent {from_wrong:?}"
+    );
 }
 
 #[test]
@@ -246,6 +276,9 @@ fn frames_sent_before_the_hello_is_answered_are_refused() {
     host.join().unwrap();
 }
 
+/// A 70 KiB first line is refused for being too long, not merely for failing to parse: the
+/// reason is asserted, because without the limit the same "no host dialed" follows a decode
+/// error when the peer closes.
 #[test]
 fn a_hello_line_over_64_kib_is_refused() {
     let mut link = SocketLink::listen_addr(loopback())
@@ -264,6 +297,11 @@ fn a_hello_line_over_64_kib_is_refused() {
         .start(0, None)
         .expect_err("an oversized hello is refused");
     assert!(err.contains("no host dialed"), "{err}");
+    let refusal = link.last_refusal().unwrap_or_default();
+    assert!(
+        refusal.contains("exceeds 64 KiB"),
+        "the line limit is what refused it: {refusal}"
+    );
     assert_eq!(link.accepted(), 0);
     host.join().unwrap();
 }
