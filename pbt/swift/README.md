@@ -1,6 +1,6 @@
 # TearPBT (Swift)
 
-`TearPBT` is tear's **Swift 6** property-based testing library: generate inputs, check a property across them, and shrink a failure to a minimal input. Generators, your property, settings and the Swift Testing and XCTest adapters are Swift; the engine behind them (the run loop, the PRNG, shrinking, tokens, saved failures, statistics, coverage and targeting) is `tear-pbt-core`, the same Rust code the Rust and TypeScript libraries run, linked as a static library through its C ABI (`crates/tear-pbt-ffi`). Bit-for-bit draws, shrinks and `tpbt1_` tokens are checked across all 6 conformance families (1,955/1,955 cases) by `pbt/spec/verify.ts`.
+`TearPBT` is tear's **Swift 6** property-based testing library: generate inputs, check a property across them, and shrink a failure to a minimal input. Generators, your property, settings and the Swift Testing and XCTest adapters are Swift; the engine behind them (the run loop, the PRNG, shrinking, tokens, saved failures, statistics, coverage and targeting) is `tear-pbt-core`, the same Rust code the Rust and TypeScript libraries run, linked as a static library through its C ABI (`crates/tear-pbt-ffi`). Bit-for-bit draws, shrinks and `tpbt2_` tokens are checked across all 6 conformance families (1,955/1,955 cases) by `pbt/spec/verify.ts`.
 
 The library ships prebuilt in `Artifacts/`: `TearPBTCore.artifactbundle` (Linux x86_64 and aarch64; SwiftPM picks it up as a static-library artifact bundle, which needs a **Swift 6.2** toolchain) and `TearPBTCore.xcframework` (macOS, iOS and the iOS simulator, arm64). Users need no Rust toolchain. `bun scripts/build-core.ts` rebuilds both (`--check` verifies the committed ones); see [`docs/architecture/pbt-bindings.md`](../../docs/architecture/pbt-bindings.md). Async property bodies run with `checkPropertyAsync`, and a run keeps working when its task resumes on another thread.
 
@@ -27,7 +27,7 @@ bun pbt/spec/verify.ts --runner swift
 
 ### Swift Testing (`TearPBTSwiftTesting`)
 
-Attach `.tearProperty(profile:seed:maxRuns:showStats:)` to any `@Test` or `@Suite`. On failure, `TearPBTSwiftTesting` shrinks the choice tape, records the formatted §12.2 report via `Issue.record`, and attaches `replay-token.txt` via `Attachment.record`. The report ends with `Replay natively:  PBT_REPLAY=tpbt1_…`, or with `Replay seed:      PBT_SEED=<seed>` when the failure has no token (a health check such as `FilterTooMuch` or `InsufficientCoverage`):
+Attach `.tearProperty(profile:seed:maxRuns:showStats:)` to any `@Test` or `@Suite`. On failure, `TearPBTSwiftTesting` shrinks the choice tape, records the formatted §12.2 report via `Issue.record`, and attaches `replay-token.txt` via `Attachment.record`. The report ends with `Replay natively:  PBT_REPLAY=tpbt2_…`, or with `Replay seed:      PBT_SEED=<seed>` when the failure has no token (a health check such as `FilterTooMuch` or `InsufficientCoverage`):
 
 ```swift
 import Testing
@@ -78,7 +78,7 @@ let tool = Gen.oneOf([
     Gen.int(in: 100...230).edges(false).label("tool:shell"),    // no 1-in-8 edge bias inside
 ])
 
-// Each value comes with its tpbt1_ token and labels; the same seed draws the same values in every language.
+// Each value comes with its tpbt2_ token and labels; the same seed draws the same values in every language.
 let drawn = try tool.sample(seed: 20261120, count: 600)
 let again = try tool.regenerate(drawn[0].token)
 
@@ -106,7 +106,7 @@ print(report.runs, report.statistics, report.coverage, report.neverHit)
 
 ## Concurrency
 
-`TearPBT` doesn't schedule tasks: `checkProperty` runs a synchronous body, and `checkPropertyAsync` awaits an `async` one on every trial (the run may resume on another thread; child tasks may call `cx.collect` and `cx.target`). Cancelling the task that runs it — with `Task.cancel()` or under Swift Testing's `.timeLimit(...)` — stops the run before its next trial and rethrows `CancellationError`; cancellation is not reported as a property failure and nothing is shrunk. Races between actors or tasks, timeouts and rules over time are model-based testing. If a failure doesn't reproduce on its immediate confirmation replay (§6.5), `TearPBT` raises `FlakyFailure`, saves the `tpbt1_` token, and prints its `PBT_REPLAY=tpbt1_...` command.
+`TearPBT` doesn't schedule tasks: `checkProperty` runs a synchronous body, and `checkPropertyAsync` awaits an `async` one on every trial (the run may resume on another thread; child tasks may call `cx.collect` and `cx.target`). Cancelling the task that runs it — with `Task.cancel()` or under Swift Testing's `.timeLimit(...)` — stops the run before its next trial and rethrows `CancellationError`; cancellation is not reported as a property failure and nothing is shrunk. Races between actors or tasks, timeouts and rules over time are model-based testing. If a failure doesn't reproduce on its immediate confirmation replay (§6.5), `TearPBT` raises `FlakyFailure`, saves the `tpbt2_` token, and prints its `PBT_REPLAY=tpbt2_...` command.
 
 ---
 
@@ -115,7 +115,7 @@ print(report.runs, report.statistics, report.coverage, report.neverHit)
 | Variable | Values | Effect |
 |---|---|---|
 | `PBT_PROFILE` | `pr` \| `nightly` \| `replay` \| custom | Overrides the profile configured in source code (§5.2). |
-| `PBT_REPLAY` | `tpbt1_<base64url>` | Executes **only** the decoded tape once in Replay Mode (§12.1). |
+| `PBT_REPLAY` | `tpbt2_<base64url>` | Executes **only** the decoded tape once in Replay Mode (§12.1). |
 | `PBT_SEED` | Decimal (`42`) or hex (`0x2a`) `u64` | Pins the Phase 3 master campaign seed. |
 | `PBT_FAILURE_DIR` | Path or `none` | Overrides `.tear-failures/` persistence directory; `none` disables it. |
 | `PBT_STATS` | `1` \| `true` | Prints the §8.3 `collect()` distribution table on passing runs. |

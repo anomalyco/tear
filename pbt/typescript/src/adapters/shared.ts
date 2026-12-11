@@ -172,6 +172,7 @@ export function createPropTest(
         ...propOpts,
         name: propOpts.name ?? name,
         testId: propOpts.testId ?? name,
+        testFile: propOpts.testFile ?? testFile,
         title: propOpts.title ?? name,
         testCommand: propOpts.testCommand ?? command,
       });

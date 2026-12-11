@@ -1,12 +1,14 @@
 //! [`StdEnv`]: the [`RunEnv`] a property runs in under `cargo test` (see the crate docs).
 
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, Read, Write};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tear_pbt_core::failure_db::{sanitize_test_id, sort_entries};
 use tear_pbt_core::runner::profile::{parse_max_runs, parse_seed_str, EnvOverrides};
@@ -46,6 +48,26 @@ fn var(name: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// The property each `PBT_REPLAY` token has already replayed in this process (§7.5).
+static REPLAY_CLAIMS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn claim_replay_token(token: &str, test_id: &str) -> Result<(), String> {
+    let mut guard = REPLAY_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let claims = guard.get_or_insert_with(HashMap::new);
+    match claims.get(token) {
+        Some(first) if first != test_id => Err(format!(
+            "PBT_REPLAY: replay one property at a time; use -t/--filter: this token already replays '{first}', and this run tried '{test_id}'"
+        )),
+        Some(_) => Ok(()),
+        None => {
+            claims.insert(token.to_owned(), test_id.to_owned());
+            Ok(())
+        }
+    }
 }
 
 impl RunEnv for StdEnv {
@@ -101,6 +123,10 @@ impl RunEnv for StdEnv {
 
     fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
         Some(Box::new(crate::quiet::quiet()))
+    }
+
+    fn claim_replay(&mut self, token: &str, test_id: &str) -> Result<(), String> {
+        claim_replay_token(token, test_id)
     }
 
     fn identity(&mut self, caller: &Location<'static>) -> Option<(String, String)> {

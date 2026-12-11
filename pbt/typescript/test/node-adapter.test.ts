@@ -152,7 +152,7 @@ describe("@tear/pbt/node adapter and the public createPropTest", () => {
     const failure = error as PropertyFailureError;
     expect(failure.minimalArgs).toEqual([25]);
     expect(failure.message).toContain("node --test --test-name-pattern 'shrunk-node-failure$'");
-    expect(failure.message).toContain("PBT_REPLAY=tpbt1_");
+    expect(failure.message).toContain("PBT_REPLAY=tpbt2_");
   });
 });
 

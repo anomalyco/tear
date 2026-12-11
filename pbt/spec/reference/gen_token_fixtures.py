@@ -13,10 +13,14 @@ from .tape import ChoiceAtom, PlainTape, Span, SpanKind
 from .token import (
     MAGIC,
     PREFIX,
+    PREFIX_V1,
     TokenDecodeError,
     crc32c,
     decode_token,
     encode_token,
+    encode_token_v1,
+    identity_id,
+    reencode_token,
     write_uleb128,
 )
 
@@ -24,6 +28,11 @@ from .token import (
 def _pack_raw_with_crc(body: bytes) -> str:
     full = body + struct.pack(">I", crc32c(body))
     return PREFIX + base64.urlsafe_b64encode(full).decode("ascii").rstrip("=")
+
+
+def _pack_raw_v1(body: bytes) -> str:
+    full = body + struct.pack(">I", crc32c(body))
+    return PREFIX_V1 + base64.urlsafe_b64encode(full).decode("ascii").rstrip("=")
 
 
 def build_token_fixtures() -> Dict[str, object]:
@@ -75,11 +84,76 @@ def build_token_fixtures() -> Dict[str, object]:
     for idx, (seed, ptape) in enumerate(plain_samples):
         tok = encode_token(seed, ptape)
         dec = decode_token(tok)
-        assert encode_token(dec.seed, dec.tape) == tok
+        assert reencode_token(dec) == tok
         cases.append({
             "id": f"token_plain_valid_{idx:03d}",
             "valid": True,
             "token": tok,
+            "decoded": dec.to_json(),
+        })
+
+    # 1b. Identity block: the same token carrying a property name/file and its hash (§7.1.1).
+    # Decoders in every language re-encode it byte for byte, and the "identity" mode makes every
+    # language encode the token from scratch (hashing the name and file itself).
+    identity_cases = [
+        (
+            "token_identity_with_file",
+            "first int property",
+            "pbt/typescript/test/props.test.ts",
+            PlainTape(
+                [ChoiceAtom(3, 101, 0), ChoiceAtom(1, 2, 0)],
+                [Span(SpanKind.ARG, 0, 2)],
+            ),
+            42,
+        ),
+        (
+            "token_identity_without_file",
+            "second int property",
+            None,
+            PlainTape([ChoiceAtom(5, 11, 0)], [Span(SpanKind.ARG, 0, 1)]),
+            MASK64,
+        ),
+        (
+            "token_identity_unicode_name",
+            "propriété \u00e9trange \U0001F600",
+            "tests/unicode/na\u00efve.test.ts",
+            PlainTape([], []),
+            7,
+        ),
+    ]
+    for cid, iname, ifile, ptape, iseed in identity_cases:
+        tok = encode_token(iseed, ptape, {"name": iname, "file": ifile})
+        dec = decode_token(tok)
+        assert reencode_token(dec) == tok
+        assert dec.identity is not None
+        assert dec.identity["id"] == identity_id(iname, ifile).hex()
+        cases.append({
+            "id": cid + "_codec",
+            "valid": True,
+            "token": tok,
+            "decoded": dec.to_json(),
+        })
+        cases.append({
+            "id": cid + "_encode",
+            "mode": "identity",
+            "valid": True,
+            "seed": str(iseed),
+            "identity": {"name": iname, "file": ifile},
+            "tape": ptape.to_json(),
+            "token": tok,
+        })
+
+    # 1c. A tpbt1_ token still decodes (and re-encodes byte for byte), even though encoders emit
+    # tpbt2_ (§7.1). Replay compatibility is pinned by each library's tests.
+    for idx, (seed, ptape) in enumerate(plain_samples[:3]):
+        old = encode_token_v1(seed, ptape)
+        dec = decode_token(old)
+        assert dec.version == 1 and dec.identity is None
+        assert reencode_token(dec) == old
+        cases.append({
+            "id": f"token_v1_compat_{idx:03d}",
+            "valid": True,
+            "token": old,
             "decoded": dec.to_json(),
         })
 
@@ -91,7 +165,7 @@ def build_token_fixtures() -> Dict[str, object]:
         ("stateful_custom_swarm", 0x09, b"\x0f" * 8 + b"\x00", "stateful tape with a custom swarm mask"),
     ]
     for m_id, flags, body, reason in model_tokens:
-        tok = _pack_raw_with_crc(MAGIC + bytes([1, flags]) + struct.pack(">Q", 0x0123456789ABCDEF) + body)
+        tok = _pack_raw_v1(MAGIC + bytes([1, flags]) + struct.pack(">Q", 0x0123456789ABCDEF) + body)
         try:
             decode_token(tok)
             raise AssertionError(f"model token {m_id} unexpectedly decoded!")
@@ -106,32 +180,51 @@ def build_token_fixtures() -> Dict[str, object]:
 
     # 3. Malformed tokens that MUST be rejected (19 cases covering every §7.4 rule)
     valid_tok = encode_token(7, PlainTape([ChoiceAtom(1, 3, 0)], [Span(SpanKind.ARG, 0, 1)]))
+    # A valid tpbt2_ payload with an identity block, and its v1 twin, to mutate below.
+    valid_body = b"\x01\x00" + b"\x00" * 8 + b"\x01\x00"
     malformed: List[tuple[str, str, str]] = [
-        ("missing_prefix", valid_tok.replace("tpbt1_", "tpbt2_"), "wrong token prefix"),
-        ("empty_body", "tpbt1_", "empty base64url payload"),
+        ("missing_prefix", valid_tok[6:], "neither tpbt2_ nor tpbt1_ prefix"),
+        ("empty_body", "tpbt2_", "empty base64url payload"),
         ("padded_equals", valid_tok + "=", "padding character '=' forbidden"),
-        ("std_base64_chars", "tpbt1_TPBT+Q/A1234567890123456", "non-base64url '+' and '/'"),
-        ("mod4_eq_1", "tpbt1_AAAAA", "base64url length mod 4 == 1"),
-        ("noncanonical_tail_bits", "tpbt1_" + "A" * 25 + "B", "non-zero trailing unused base64 bits"),
+        ("std_base64_chars", "tpbt2_TPBT+Q/A1234567890123456", "non-base64url '+' and '/'"),
+        ("mod4_eq_1", "tpbt2_AAAAA", "base64url length mod 4 == 1"),
+        ("noncanonical_tail_bits", "tpbt2_" + "A" * 25 + "B", "non-zero trailing unused base64 bits"),
         ("too_short_payload", PREFIX + base64.urlsafe_b64encode(b"TPBT\x01\x00short").decode("ascii").rstrip("="), "shorter than 18 bytes"),
         ("bad_crc32c", valid_tok[:-1] + ("A" if valid_tok[-1] != "A" else "B"), "CRC-32C mismatch"),
         ("bad_magic", _pack_raw_with_crc(b"NOPE\x01\x00" + b"\x00" * 8 + b"\x00\x00"), "magic != TPBT"),
-        ("unsupported_version_2", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x00\x00"), "version != 1"),
-        ("reserved_flag_bit", _pack_raw_with_crc(MAGIC + b"\x01\x10" + b"\x00" * 8 + b"\x00\x00"), "reserved flag bit set"),
-        ("model_flag_without_stateful", _pack_raw_with_crc(MAGIC + b"\x01\x02" + b"\x00" * 8 + b"\x00\x00"), "model-based testing flag bit 0x02 set"),
-        ("overlong_uleb128", _pack_raw_with_crc(MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x80\x00\x00"), "non-minimal uleb128 0x80 0x00"),
-        ("u64_overflow_uleb128", _pack_raw_with_crc(MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x01" + (b"\xff" * 9 + b"\x02") + b"\x02\x00\x00"), "uleb128 > u64::MAX"),
-        ("value_ge_width", _pack_raw_with_crc(MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x01\x05\x05\x00\x00"), "ChoiceAtom value 5 >= width 5"),
-        ("invalid_span_kind", _pack_raw_with_crc(MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x01\x00\x02\x00\x01\x09\x00\x01"), "SpanKind 9 > 4"),
-        ("span_out_of_bounds", _pack_raw_with_crc(MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x01\x00\x02\x00\x01\x00\x00\x02"), "Span end 2 > atom_count 1"),
+        (
+            "prefix_version_mismatch",
+            PREFIX + base64.urlsafe_b64encode(
+                MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x00\x00" + struct.pack(">I", crc32c(MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x00\x00"))
+            ).decode("ascii").rstrip("="),
+            "tpbt2_ prefix with a version 1 payload",
+        ),
+        (
+            "unsupported_version_3",
+            _pack_raw_with_crc(MAGIC + b"\x03\x00" + b"\x00" * 8 + b"\x01\x00\x00\x00"),
+            "version 3 is unsupported",
+        ),
+        ("reserved_flag_bit", _pack_raw_with_crc(MAGIC + b"\x02\x10" + b"\x00" * 8 + b"\x01\x00\x00\x00"), "reserved flag bit set"),
+        ("model_flag_without_stateful", _pack_raw_v1(MAGIC + b"\x01\x02" + b"\x00" * 8 + b"\x00\x00"), "model-based testing flag bit 0x02 set"),
+        ("overlong_uleb128", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x00\x80\x00\x00"), "non-minimal uleb128 0x80 0x00"),
+        ("u64_overflow_uleb128", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x00\x01" + (b"\xff" * 9 + b"\x02") + b"\x02\x00\x00"), "uleb128 > u64::MAX"),
+        ("normalize_value_ge_width", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x00\x01\x05\x05\x00\x00"), "ChoiceAtom value 5 >= width 5"),
+        ("invalid_span_kind", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x00\x01\x00\x02\x00\x01\x09\x00\x01"), "SpanKind 9 > 4"),
+        ("span_out_of_bounds", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x00\x01\x00\x02\x00\x01\x00\x00\x02"), "Span end 2 > atom_count 1"),
         (
             "overlapping_spans",
             _pack_raw_with_crc(
-                MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x03\x00\x02\x00\x00\x02\x00\x00\x02\x00\x02\x00\x00\x02\x00\x01\x02"
+                MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x00\x03\x00\x02\x00\x00\x02\x00\x00\x02\x00\x02\x00\x00\x02\x00\x01\x02"
             ),
             "spans [0..2] and [1..3] overlap without nesting",
         ),
-        ("trailing_bytes", _pack_raw_with_crc(MAGIC + b"\x01\x00" + b"\x00" * 8 + b"\x00\x00\x99"), "unconsumed trailing byte 0x99"),
+        ("trailing_bytes", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x00\x00\x00\x99"), "unconsumed trailing byte 0x99"),
+        # Identity block (§7.1.1) malformations, on an otherwise valid empty tape.
+        ("identity_bad_version", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x02\x00\x00\x00"), "identity block version 2"),
+        ("identity_no_id", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x01\x01\x03name\x00\x00"), "identity block with no id field"),
+        ("identity_id_short", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x01\x03\x08" + b"\x00" * 8 + b"\x00\x00"), "identity id is 8 bytes, not 16"),
+        ("identity_fields_out_of_order", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x02\x03\x10" + b"\x11" * 16 + b"\x01\x00\x00\x00"), "identity field ids 3 then 1"),
+        ("identity_truncated_field", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x01\x01\x10" + b"ab\x00\x00"), "identity name claims 16 bytes, has 2"),
     ]
 
     for m_id, bad_tok, reason in malformed:

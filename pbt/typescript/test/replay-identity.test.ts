@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { PropertyFailureError, UsageError, collect, gen, property } from "../src/index.ts";
+import {
+  ChoiceAtom,
+  PlainTape,
+  PropertyFailureError,
+  UsageError,
+  collect,
+  encodeToken,
+  gen,
+  property,
+} from "../src/index.ts";
 
 /**
  * Issue #11: `PBT_REPLAY` replays a token against any property in the run, so a token from one
@@ -79,5 +88,40 @@ describe("a replay token is bound to the property that produced it (issue #11)",
       second.check({ failureDir: "none", env: { ...ENV, PBT_REPLAY: own } }),
     );
     expect(err).toBeInstanceOf(PropertyFailureError);
+  });
+
+  test("a token from one named property is refused by another, naming the owner", () => {
+    const first = property(gen.int({ min: 0, max: 1000 }), (x) => {
+      expect(x).toBeLessThan(500);
+    }).withOptions({ name: "first named property" });
+    const foreign = tokenOf(first);
+
+    const second = property(gen.int({ min: 0, max: 1000 }), (x) => {
+      expect(x).toBeLessThan(1000);
+    }).withOptions({ name: "second named property" });
+    const err = caught(() =>
+      second.check({ failureDir: "none", env: { ...ENV, PBT_REPLAY: foreign } }),
+    );
+    expect(err).toBeInstanceOf(UsageError);
+    expect((err as Error).message).toContain("this token belongs to 'first named property'");
+    expect((err as Error).message).toContain("replay one property at a time; use -t/--filter");
+  });
+
+  test("PBT_REPLAY runs one property at a time in a process", () => {
+    // An identity-less token and two passing properties that both accept its shape: only the
+    // process-wide claim stops the second from replaying it (§7.5).
+    const token = encodeToken(3n, new PlainTape([new ChoiceAtom(0n, 2n, 0n)]));
+    const first = property(gen.bool(), () => {}).withOptions({ name: "scope first" });
+
+    // The same property may replay again (the claim is its own).
+    const own = first.check({ failureDir: "none", env: { ...ENV, PBT_REPLAY: token } });
+    expect(own.runs).toBe(1);
+
+    const second = property(gen.bool(), () => {}).withOptions({ name: "scope second" });
+    const err = caught(() =>
+      second.check({ failureDir: "none", env: { ...ENV, PBT_REPLAY: token } }),
+    );
+    expect(err).toBeInstanceOf(UsageError);
+    expect((err as Error).message).toContain("replay one property at a time; use -t/--filter");
   });
 });

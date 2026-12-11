@@ -1,17 +1,26 @@
-"""Replay token tpbt1_ encoder, strict canonical decoder, and CRC-32C (§7)."""
+"""Replay token tpbt2_ encoder, strict canonical decoder, identity hash, and CRC-32C (§7)."""
 
 from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import re
 import struct
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 from .prng import MASK64
 from .tape import ChoiceAtom, PlainTape, Span, SpanKind
 
-PREFIX = "tpbt1_"
+PREFIX = "tpbt2_"
+PREFIX_V1 = "tpbt1_"
 MAGIC = b"TPBT"
-VERSION = 1
+VERSION = 2
+VERSION_V1 = 1
+
+IDENTITY_VERSION = 1
+IDENTITY_HASH_LEN = 16
+ID_MAX_FIELDS = 64
+ID_MAX_TEXT_BYTES = 65_536
+FNV128_OFFSET = 0x6C62272E07BB014262B821756295C58D
+FNV128_PRIME = 0x0000000001000000000000000000013B
 
 # Flag bits 0x01-0x0F belong to model-based testing tapes; a property token has none set (§7.2).
 FLAG_MODEL_MASK = 0x0F
@@ -25,7 +34,7 @@ _B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567
 
 
 class TokenDecodeError(ValueError):
-    """Raised when a tpbt1_ token violates any §7.4 validation rule."""
+    """Raised when a replay token violates any §7.4 validation rule."""
 
 
 def crc32c(data: bytes) -> int:
@@ -70,6 +79,40 @@ def read_uleb128(data: bytes, pos: int) -> Tuple[int, int]:
             return result, pos
         shift += 7
     raise TokenDecodeError("uleb128 exceeds 10 bytes")
+
+
+def _fnv_bytes(h: int, data: bytes) -> int:
+    for b in data:
+        h = ((h ^ b) * FNV128_PRIME) & ((1 << 128) - 1)
+    return h
+
+
+def _fnv_uleb(h: int, x: int) -> int:
+    while True:
+        byte = x & 0x7F
+        x >>= 7
+        h = _fnv_bytes(h, bytes([byte | 0x80]) if x != 0 else bytes([byte]))
+        if x == 0:
+            return h
+
+
+def identity_id(name: str, file: Optional[str]) -> bytes:
+    """The property identity hash: FNV-1a 128 over the canonical identity string (§7.1.1)."""
+    name_bytes = name.encode("utf-8")
+    file_bytes = (file or "").encode("utf-8")
+    h = _fnv_bytes(FNV128_OFFSET, b"tear-pbt-identity-v1\n")
+    h = _fnv_uleb(h, len(name_bytes))
+    h = _fnv_bytes(h, name_bytes)
+    h = _fnv_uleb(h, len(file_bytes))
+    h = _fnv_bytes(h, file_bytes)
+    return h.to_bytes(IDENTITY_HASH_LEN, "big")
+
+
+def normalize_identity_file(file: str) -> str:
+    out = file.replace("\\", "/")
+    while out.startswith("./"):
+        out = out[2:]
+    return out
 
 
 def _write_atom(buf: bytearray, a: ChoiceAtom) -> None:
@@ -147,37 +190,121 @@ def _read_plain_tape(data: bytes, pos: int) -> Tuple[PlainTape, int]:
     return PlainTape(atoms, spans), pos
 
 
+def write_identity(buf: bytearray, identity: Optional[Dict[str, Optional[str]]]) -> None:
+    buf.append(IDENTITY_VERSION)
+    if identity is None:
+        write_uleb128(buf, 0)
+        return
+    name = str(identity.get("name") or "")
+    file_raw = identity.get("file")
+    file = str(file_raw) if file_raw is not None else None
+    write_uleb128(buf, 3 if file is not None else 2)
+    write_uleb128(buf, 1)
+    write_uleb128(buf, len(name.encode("utf-8")))
+    buf.extend(name.encode("utf-8"))
+    if file is not None:
+        write_uleb128(buf, 2)
+        write_uleb128(buf, len(file.encode("utf-8")))
+        buf.extend(file.encode("utf-8"))
+    write_uleb128(buf, 3)
+    write_uleb128(buf, IDENTITY_HASH_LEN)
+    buf.extend(identity_id(name, file))
+
+
+def read_identity(data: bytes, pos: int) -> Tuple[Optional[Dict[str, Optional[str]]], int]:
+    if pos >= len(data):
+        raise TokenDecodeError("truncated identity block")
+    version = data[pos]
+    if version != IDENTITY_VERSION:
+        raise TokenDecodeError(f"unsupported identity block version {version}")
+    count, pos = read_uleb128(data, pos + 1)
+    if count > ID_MAX_FIELDS:
+        raise TokenDecodeError("identity block has too many fields")
+    if count == 0:
+        return None, pos
+    previous = 0
+    name = ""
+    file: Optional[str] = None
+    ident: Optional[str] = None
+    for _ in range(count):
+        field, pos = read_uleb128(data, pos)
+        if field == 0 or field <= previous:
+            raise TokenDecodeError("identity fields are not strictly ascending")
+        previous = field
+        length, pos = read_uleb128(data, pos)
+        if length > ID_MAX_TEXT_BYTES or length > len(data) - pos:
+            raise TokenDecodeError("truncated identity field")
+        raw = data[pos:pos + length]
+        pos += length
+        if field == 1:
+            name = raw.decode("utf-8")
+        elif field == 2:
+            file = raw.decode("utf-8")
+        elif field == 3:
+            if len(raw) != IDENTITY_HASH_LEN:
+                raise TokenDecodeError("identity id is not 16 bytes")
+            ident = raw.hex()
+    if ident is None:
+        raise TokenDecodeError("identity block has no id field")
+    return {"id": ident, "name": name, "file": file}, pos
+
+
 @dataclass(frozen=True)
 class DecodedToken:
     seed: int
     tape: PlainTape
-    version: int = 1
+    version: int = VERSION
+    identity: Optional[Dict[str, Optional[str]]] = None
+    reencoded: str = ""
 
     def to_json(self) -> Dict[str, object]:
         return {
             "version": self.version,
             "seed": str(self.seed),
+            "identity": self.identity,
             "tape": self.tape.to_json(),
         }
 
 
-def encode_token(seed: int, tape: PlainTape) -> str:
+def _frame(version: int, seed: int, identity: Optional[Dict[str, Optional[str]]], tape: PlainTape) -> str:
     buf = bytearray()
     buf.extend(MAGIC)
-    buf.append(VERSION)
+    buf.append(version)
     buf.append(0)
     buf.extend(struct.pack(">Q", seed & MASK64))
+    if version >= VERSION:
+        write_identity(buf, identity)
     _write_plain_tape(buf, tape)
     checksum = crc32c(bytes(buf))
     buf.extend(struct.pack(">I", checksum))
     b64 = base64.urlsafe_b64encode(bytes(buf)).decode("ascii").rstrip("=")
-    return PREFIX + b64
+    return (PREFIX if version >= VERSION else PREFIX_V1) + b64
+
+
+def encode_token(seed: int, tape: PlainTape, identity: Optional[Dict[str, Optional[str]]] = None) -> str:
+    """Encodes a tpbt2_ token; `identity` is {"name": str, "file": str|None} (or None)."""
+    return _frame(VERSION, seed, identity, tape)
+
+
+def encode_token_v1(seed: int, tape: PlainTape) -> str:
+    """The pre-identity frame, for compatibility vectors (§7.1)."""
+    return _frame(VERSION_V1, seed, None, tape)
+
+
+def reencode_token(dec: DecodedToken) -> str:
+    """Re-encodes a decoded token, keeping its frame version and identity (§13.3)."""
+    return _frame(dec.version, dec.seed, dec.identity, dec.tape)
 
 
 def decode_token(token: str) -> DecodedToken:
-    if not token.startswith(PREFIX):
-        raise TokenDecodeError("missing tpbt1_ prefix")
-    b64 = token[len(PREFIX):]
+    if token.startswith(PREFIX):
+        b64 = token[len(PREFIX):]
+        expected_version = VERSION
+    elif token.startswith(PREFIX_V1):
+        b64 = token[len(PREFIX_V1):]
+        expected_version = VERSION_V1
+    else:
+        raise TokenDecodeError("missing tpbt2_ or tpbt1_ prefix")
     if not b64 or not _B64URL_RE.match(b64):
         raise TokenDecodeError("invalid base64url characters or padding")
     rem = len(b64) % 4
@@ -199,15 +326,20 @@ def decode_token(token: str) -> DecodedToken:
     if body_bytes[:4] != MAGIC:
         raise TokenDecodeError("invalid magic bytes")
     ver = body_bytes[4]
-    if ver != VERSION:
-        raise TokenDecodeError(f"unsupported version {ver}")
+    if ver != expected_version:
+        raise TokenDecodeError(f"unsupported version {ver} (the prefix expects {expected_version})")
     flags = body_bytes[5]
     if (flags & FLAG_RESERVED_MASK) != 0:
         raise TokenDecodeError("non-zero reserved flags")
     seed = struct.unpack(">Q", body_bytes[6:14])[0]
     if (flags & FLAG_MODEL_MASK) != 0:
         raise TokenDecodeError("model-based testing token: replay it with tear mbt, not a property test")
-    ptape, pos = _read_plain_tape(body_bytes, 14)
+    pos = 14
+    identity = None
+    if ver >= VERSION:
+        identity, pos = read_identity(body_bytes, pos)
+    ptape, pos = _read_plain_tape(body_bytes, pos)
     if pos != len(body_bytes):
         raise TokenDecodeError("trailing bytes in plain token")
-    return DecodedToken(seed=seed, tape=ptape, version=ver)
+    dec = DecodedToken(seed=seed, tape=ptape, version=ver, identity=identity)
+    return DecodedToken(seed=seed, tape=ptape, version=ver, identity=identity, reencoded=reencode_token(dec))

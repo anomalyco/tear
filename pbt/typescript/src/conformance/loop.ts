@@ -6,6 +6,7 @@ import { UsageError } from "../engine/context.ts";
 import { sanitizeTestId } from "../engine/failure-db.ts";
 import { HealthCheckError, PropertyFailureError } from "../engine/report.ts";
 import { type PropertyReport } from "../engine/run-report.ts";
+import { resetReplayClaims } from "../engine/replay-scope.ts";
 import { ChoiceSource } from "../engine/source.ts";
 import { property } from "../property.ts";
 import { buildDslGen, encodeDslJsonValue, evalTopLevelDslGen } from "./dsl.ts";
@@ -20,6 +21,9 @@ interface SavedEntry {
 
 /** Runs a `loop` case (run loop and failure file, D30) through the real `check()`. */
 export function runLoopCase(c: Record<string, unknown>): Record<string, unknown> {
+  // Each conformance case is its own run (a separate host process in real use), so the
+  // one-property-per-process replay claim starts clean for it.
+  resetReplayClaims();
   const dir = mkdtempSync(join(tmpdir(), "tear-pbt-loop-"));
   try {
     const testId = String(c.testId);
@@ -93,6 +97,11 @@ export function runLoopCase(c: Record<string, unknown>): Record<string, unknown>
         reportedSeed = err.details.seed;
       } else if (err instanceof UsageError && err.message.startsWith("replay tape aborted")) {
         verdict = "ReplayRejected";
+      } else if (
+        err instanceof UsageError &&
+        (err.message.startsWith("this token") || err.message.includes("this token doesn't match"))
+      ) {
+        verdict = "ReplayMismatch";
       } else if (err instanceof RangeError && err.message.includes("requires PBT_REPLAY")) {
         // §5.2, raised by the library's own profile resolution.
         verdict = "MissingReplayToken";

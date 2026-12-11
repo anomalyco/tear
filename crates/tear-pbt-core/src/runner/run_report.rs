@@ -35,7 +35,7 @@ pub struct FailureSummary {
     pub message: String,
     /// The minimal counterexample as printed (`{:?}`), if there is one.
     pub counterexample: Option<String>,
-    /// `tpbt1_` replay token of the minimal counterexample, if there is one.
+    /// `tpbt2_` replay token of the minimal counterexample, if there is one.
     pub token: Option<String>,
 }
 

@@ -35,7 +35,8 @@
             "enum": [
               "codec",
               "campaign",
-              "sample"
+              "sample",
+              "identity"
             ]
           },
           "sample": {
@@ -104,17 +105,43 @@
             "type": "boolean"
           },
           "token": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^tpbt[12]_[A-Za-z0-9_-]+$"
           },
           "expectedToken": {
             "type": "string",
-            "pattern": "^tpbt1_[A-Za-z0-9_-]+$"
+            "pattern": "^tpbt[12]_[A-Za-z0-9_-]+$"
           },
           "decoded": {
             "$ref": "token.schema.json"
           },
           "reason": {
             "type": "string"
+          },
+          "identity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "file"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "file": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "seed": {
+            "$ref": "tape.schema.json#/$defs/u64String"
+          },
+          "tape": {
+            "$ref": "tape.schema.json"
           }
         }
       }

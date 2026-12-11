@@ -46,6 +46,7 @@ static RUNS: Slab<Run> = Slab::new();
 
 fn read_config(mut r: Reader<'_>) -> Res<RunConfig> {
     let test_id = r.str()?;
+    let test_file = r.opt_str()?;
     let profile = Profile {
         name: r.str()?,
         max_runs: r.count()?,
@@ -85,6 +86,7 @@ fn read_config(mut r: Reader<'_>) -> Res<RunConfig> {
     let show_stats = r.bool()?;
     Ok(RunConfig {
         test_id,
+        test_file,
         profile,
         seed,
         replay,

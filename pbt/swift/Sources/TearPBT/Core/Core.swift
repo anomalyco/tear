@@ -7,7 +7,7 @@ import TearPBTCore
 /// See `docs/architecture/pbt-bindings.md`.
 enum Core {
     /// The ABI version this wrapper speaks.
-    static let abiVersion: UInt32 = 1
+    static let abiVersion: UInt32 = 2
     static let error: UInt32 = UInt32.max
 
     /// Fails loudly if the linked library speaks another ABI (a stale `Artifacts` build).
@@ -148,6 +148,8 @@ final class CoreReader {
     func u64() -> UInt64 { le(UInt64.self) }
     func f64() -> Double { Double(bitPattern: u64()) }
     func str() -> String { String(decoding: take(count()), as: UTF8.self) }
+    /// Binary bytes written by the core as a count and that many bytes.
+    func raw() -> [UInt8] { Array(take(count())) }
     func optStr() -> String? { bool() ? str() : nil }
     func optU32() -> UInt32? { bool() ? u32() : nil }
     func origin() -> FailureOrigin {

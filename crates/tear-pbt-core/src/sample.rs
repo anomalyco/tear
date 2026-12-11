@@ -12,7 +12,7 @@ use crate::token::{decode_token, encode_token, TokenDecodeError};
 #[derive(Clone, Debug)]
 pub struct Sample<T> {
     pub value: T,
-    /// `tpbt1_` token: `regenerate(&g, &token)` returns this value again.
+    /// `tpbt2_` token: `regenerate(&g, &token)` returns this value again.
     pub token: String,
     /// Distinct `gen::label` names recorded while drawing the value, in first-seen order.
     pub labels: Vec<String>,

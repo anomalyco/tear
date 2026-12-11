@@ -44,7 +44,7 @@ describe("Self-tests using @tear/pbt properties", () => {
     ).check({ seed: 101n, failureDir: "none" });
   });
 
-  test("tpbt1_ token encoding and decoding round-trips arbitrary generated tapes", () => {
+  test("tpbt2_ token encoding and decoding round-trips arbitrary generated tapes", () => {
     const atomSpecGen = gen.tuple(
       gen.uint64({ min: 1n, max: 10000n }),
       gen.uint64({ min: 0n, max: 9999n }),

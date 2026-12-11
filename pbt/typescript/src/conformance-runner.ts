@@ -5,7 +5,7 @@ import { runLoopCase } from "./conformance/loop.ts";
 import { runShrinkingCase } from "./conformance/predicates.ts";
 import { runCampaignTokenCase, runTargetingCase } from "./conformance/targeting.ts";
 import { ChoiceRng, deriveSubseed } from "./core/prng.ts";
-import { TokenDecodeError, decodeToken, encodeToken } from "./core/token.ts";
+import { TokenDecodeError, decodeToken, encodeToken, reencodeToken } from "./core/token.ts";
 import { core, u64 } from "./core/wasm.ts";
 import { parseU64Decimal } from "./engine/atom.ts";
 import { UsageError } from "./engine/context.ts";
@@ -103,14 +103,19 @@ function runTokenCase(c: Record<string, unknown>): Record<string, unknown> {
     }
     return { valid: true, decoded: decodeToken(picked.token).toJSON(), reencoded: picked.token };
   }
+  if (c.mode === "identity") {
+    const identity = c.identity as { name: string; file: string | null };
+    const tape = PlainTape.fromJSON(c.tape as PlainTapeJson);
+    const token = encodeToken(BigInt(String(c.seed)), tape, { name: identity.name, file: identity.file });
+    return { valid: true, token, reencoded: token };
+  }
   const tok = String(c.token);
   try {
     const dec = decodeToken(tok);
-    const reencoded = encodeToken(dec.seed, dec.tape);
     return {
       valid: true,
       decoded: dec.toJSON(),
-      reencoded,
+      reencoded: reencodeToken(dec),
     };
   } catch (err) {
     if (err instanceof TokenDecodeError) {

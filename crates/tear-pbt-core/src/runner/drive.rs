@@ -23,17 +23,19 @@ use crate::runner::target::{MutationStep, TargetArchive};
 use crate::shrink::{shrink_plain_all_async, CandidateOutcome, RunCandidate, ShrinkConfig};
 use crate::stats::{HealthCheck, StatsCollector};
 use crate::tape::{DrawAbort, PlainTape};
-use crate::token::{decode_token, encode_token};
+use crate::token::{decode_token, encode_token_with_identity, PropertyIdentity};
 
 /// What a run is told before it starts. Settings from the environment are already applied.
 #[derive(Clone, Debug)]
 pub struct RunConfig {
     /// Where its failures are saved, and the name its statistics table shows.
     pub test_id: String,
+    /// The test file's relative path, when the host knows it (§7.1.1).
+    pub test_file: Option<String>,
     pub profile: Profile,
     /// The master seed.
     pub seed: u64,
-    /// A `tpbt1_` token: run only that case (`PBT_REPLAY`).
+    /// A `tpbt2_` (or `tpbt1_`) token: run only that case (`PBT_REPLAY`).
     pub replay: Option<String>,
     /// One entry per pinned example, in order: whether it's an expected failure.
     pub examples: Vec<bool>,
@@ -145,7 +147,7 @@ pub struct RunFailure<V> {
     pub label: String,
     pub message: String,
     /// The campaign's master seed, which reproduces the run with `PBT_SEED` (the token's seed
-    /// under `PBT_REPLAY`). A `tpbt1_` token keeps the failing trial's seed instead (§7.1).
+    /// under `PBT_REPLAY`). A token keeps the failing trial's seed instead (§7.1).
     pub seed: u64,
     pub origin: Option<FailureOrigin>,
     /// The minimal counterexample, when the failure has one.
@@ -317,6 +319,46 @@ fn trial_scores(targets: &[(String, f64)]) -> BTreeMap<String, f64> {
     scores
 }
 
+/// The identity a run's tokens carry (§7.1.1).
+fn run_identity(cfg: &RunConfig) -> PropertyIdentity {
+    PropertyIdentity::new(cfg.test_id.clone(), cfg.test_file.clone())
+}
+
+/// The canonical token for a tape this run produced, bound to the run's property.
+fn token_for(cfg: &RunConfig, seed: u64, tape: &PlainTape) -> String {
+    encode_token_with_identity(seed, tape, &run_identity(cfg))
+}
+
+/// The strict shape check for a user-supplied replay (§7.5): each choice must ask for the same
+/// width and shrink-toward, and neither side may have choices left over.
+fn replay_tape_mismatch(token: &PlainTape, drawn: &PlainTape) -> Option<String> {
+    let shared = token.atoms.len().min(drawn.atoms.len());
+    for i in 0..shared {
+        let (a, b) = (&token.atoms[i], &drawn.atoms[i]);
+        if a.width != b.width || a.shrink_toward != b.shrink_toward {
+            return Some(format!(
+                "this token doesn't match this property: choice {i} is {} wide and shrinks toward {}, but the property drew width {} shrinking toward {} (the generators changed since the token was recorded, or the token belongs to another property)",
+                a.width, a.shrink_toward, b.width, b.shrink_toward
+            ));
+        }
+    }
+    if drawn.atoms.len() > token.atoms.len() {
+        return Some(format!(
+            "this token doesn't match this property: the token's tape ends after {} choice(s), but the property drew {}",
+            token.atoms.len(),
+            drawn.atoms.len()
+        ));
+    }
+    if drawn.atoms.len() < token.atoms.len() {
+        return Some(format!(
+            "this token doesn't match this property: the property drew {} of the token's {} choice(s)",
+            drawn.atoms.len(),
+            token.atoms.len()
+        ));
+    }
+    None
+}
+
 async fn replay_only<D: Driver>(
     cfg: &RunConfig,
     d: &mut D,
@@ -331,12 +373,43 @@ async fn replay_only<D: Driver>(
             0,
         )
     })?;
+    let running = run_identity(cfg);
+    match &dec.identity {
+        Some(identity) if identity.id != running.id() => {
+            return Err(plain(
+                FailureKind::Usage,
+                "ReplayMismatch",
+                format!(
+                    "this token belongs to {}, not {}: replay one property at a time; use -t/--filter to run only that property",
+                    identity.owner(),
+                    running.owner()
+                ),
+                dec.seed,
+            ));
+        }
+        None => {
+            d.warn(format!(
+                "warning [tear-pbt]: this PBT_REPLAY token carries no property identity (a tpbt1_ token or one encoded without a property), so it cannot be checked against '{}'; replaying it anyway",
+                cfg.test_id
+            ))
+            .await;
+        }
+        Some(_) => {}
+    }
     acc.seed = dec.seed;
     let source = Source::Replay {
-        tape: dec.tape,
+        tape: dec.tape.clone(),
         fallback: None,
     };
     let t = trial(d, acc, Case::Draw(source)).await;
+    if let Some(message) = replay_tape_mismatch(&dec.tape, &t.tape) {
+        return Err(plain(
+            FailureKind::Usage,
+            "ReplayMismatch",
+            message,
+            dec.seed,
+        ));
+    }
     match t.outcome {
         Outcome::Aborted(abort) => Err(plain(
             FailureKind::Usage,
@@ -379,7 +452,7 @@ async fn replay_only<D: Driver>(
                 minimal_atoms: atoms,
                 shrink_trials: 0,
                 shrink_elapsed_ms: 0,
-                token: Some(encode_token(dec.seed, &t.tape)),
+                token: Some(token_for(cfg, dec.seed, &t.tape)),
                 secondary: Vec::new(),
                 saved_to: None,
                 stats_table: None,
@@ -391,7 +464,7 @@ async fn replay_only<D: Driver>(
 struct InitialFailure<V> {
     /// The campaign's master seed: what the report prints, matching `RunResult::seed` (§12.4).
     master_seed: u64,
-    /// The failing trial's seed, kept in the `tpbt1_` token (§7.1).
+    /// The failing trial's seed, kept in the token (§7.1).
     trial_seed: u64,
     tape: PlainTape,
     value: V,
@@ -778,7 +851,7 @@ async fn confirm_and_shrink<D: Driver>(
             value,
         } if origin == init.origin => (value, message),
         _ => {
-            let token = encode_token(init.trial_seed, &init.tape);
+            let token = token_for(cfg, init.trial_seed, &init.tape);
             let entry = FailureDbEntry {
                 v: 1,
                 test_id: cfg.test_id.clone(),
@@ -840,7 +913,7 @@ async fn confirm_and_shrink<D: Driver>(
         acc.clock = shrunk_until;
     }
 
-    let token = encode_token(init.trial_seed, &primary.best_tape);
+    let token = token_for(cfg, init.trial_seed, &primary.best_tape);
     let (min_value, min_message) = primary.best_value;
     let recorded_at = d.timestamp().await;
     let entry = |origin: &FailureOrigin, token: &str| FailureDbEntry {
@@ -854,7 +927,7 @@ async fn confirm_and_shrink<D: Driver>(
     let mut updates = vec![entry(&init.origin, &token)];
     let mut secondaries = Vec::with_capacity(secondary.len());
     for bug in secondary {
-        let sec_token = encode_token(init.trial_seed, &bug.tape);
+        let sec_token = token_for(cfg, init.trial_seed, &bug.tape);
         updates.push(entry(&bug.origin, &sec_token));
         let (value, message) = bug.value;
         secondaries.push(SecondaryFailure {

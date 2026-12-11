@@ -198,6 +198,7 @@ export function runCampaignTokenCase(campaign: Record<string, unknown>): Record<
         cx.fail("planted campaign failure", orig);
       }
     }).check({
+      testId: "campaign-token",
       seed,
       maxRuns,
       targetSteps,

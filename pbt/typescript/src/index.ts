@@ -82,10 +82,14 @@ export { MAX_TAPE_ATOMS, PlainTape, type PlainTapeJson } from "./engine/tape.ts"
 export {
   type DecodedToken,
   type DecodedTokenJson,
+  type IdentityInput,
+  type TokenIdentity,
   TOKEN_PREFIX,
+  TOKEN_PREFIX_V1,
   TokenDecodeError,
   decodeToken,
   encodeToken,
+  reencodeToken,
 } from "./core/token.ts";
 
 export { type CharsetName, codePointToRank, getCharsetDef, rankToCodePoint } from "./gen/char-table.ts";
