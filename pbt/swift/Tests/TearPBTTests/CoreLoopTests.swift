@@ -46,6 +46,36 @@ struct CoreLoopTests {
         return out
     }
 
+    @Test("saved failures replay across CRLF lines and a truncated last row")
+    func savedFailureLines() throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let id = "saved-lines"
+        let path = dir.appendingPathComponent(id + ".jsonl")
+        for crlf in [true, false] {
+            try save(dir, id, [("old", token([3])), ("assertion", token([731]))])
+            if crlf {
+                let text = try String(contentsOf: path, encoding: .utf8)
+                try text.replacingOccurrences(of: "\n", with: "\r\n").write(to: path, atomically: true, encoding: .utf8)
+            } else {
+                // An interrupted write in the middle of a multibyte UTF-8 scalar.
+                var data = try Data(contentsOf: path)
+                data.append(contentsOf: [0x7B, 0x22, 0xC3])
+                try data.write(to: path)
+            }
+
+            let error = failure {
+                try checkProperty(
+                    Gen.int(in: 0...1000),
+                    config: PropertyConfig(testId: id, seed: 1, environment: ["PBT_FAILURE_DIR": dir.path, "PBT_MAX_RUNS": "1"])
+                ) { cx, n in
+                    try cx.assert(n != 731)
+                }
+            }
+            #expect(error?.report.replayToken != nil, "the saved witness was skipped (CRLF: \(crlf))")
+        }
+    }
+
     @Test("1. a saved token that no longer decodes is pruned once the run passes")
     func undecodableTokenPruned() throws {
         let dir = tempDir()
