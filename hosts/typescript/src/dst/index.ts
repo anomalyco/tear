@@ -37,6 +37,7 @@ import { type Host, type Test, TestFailure } from "../test.ts";
 import type { OpenCall } from "../system/protocol.ts";
 import { type VirtualTrialClock, virtualTrialClock } from "../virtual-clock.ts";
 import { type DstTestSession, type OpenTestOptions, openTest as openTestWithController } from "./host.ts";
+import { decodeOpenCallBody } from "./body.ts";
 import { fnv1a64 } from "./launcher.ts";
 import {
   type DstStandin,
@@ -852,23 +853,10 @@ export class DstController {
   }
 }
 
-/** A recorded request's body: null when empty, JSON when its type says so, UTF-8 text, else bytes. */
+/** A recorded request's body: the shared `OpenCall.body` rule in {@link decodeOpenCallBody}. */
 function decodeStandinBody(headers: Record<string, string | string[]>, bytes: Uint8Array): unknown {
-  if (bytes.length === 0) return null;
   const raw = headers["content-type"];
-  const contentType = (Array.isArray(raw) ? raw[0] : raw) ?? "";
-  if (contentType.toLowerCase().includes("json")) {
-    try {
-      return JSON.parse(new TextDecoder().decode(bytes));
-    } catch {
-      // Not JSON after all: fall through to text or bytes.
-    }
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return { bytes: Buffer.from(bytes).toString("base64") };
-  }
+  return decodeOpenCallBody((Array.isArray(raw) ? raw[0] : raw) ?? "", bytes);
 }
 
 const CONTROLLER_KEY = Symbol.for("@tear/host/dst/active-controller");
