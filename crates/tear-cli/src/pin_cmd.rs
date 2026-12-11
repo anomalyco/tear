@@ -219,6 +219,47 @@ impl PinsManifest {
         }
     }
 
+    /// The token prefix includes the format header, so even unrelated witnesses can have
+    /// the same default id. Reuse a numbered id on re-pin, even if an earlier pin was removed.
+    fn available_id(&self, entry: &PinEntry) -> String {
+        let base = &entry.id;
+        let mut taken = BTreeSet::new();
+        for pin in &self.pins {
+            let number = if pin.id == *base {
+                1
+            } else if let Some(n) = pin
+                .id
+                .strip_prefix(base)
+                .and_then(|tail| tail.strip_prefix('-'))
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| *n >= 2 && pin.id == format!("{base}-{n}"))
+            {
+                n
+            } else {
+                continue;
+            };
+            if pin.file == entry.file
+                && pin.test == entry.test
+                && pin.token == entry.token
+                && pin.bug == entry.bug
+                && pin.conditions == entry.conditions
+                && pin.rounds == entry.rounds
+                && pin.round_max_len == entry.round_max_len
+            {
+                return pin.id.clone();
+            }
+            taken.insert(number);
+        }
+        if !taken.contains(&1) {
+            return base.clone();
+        }
+        let mut n = 2;
+        while taken.contains(&n) {
+            n += 1;
+        }
+        format!("{base}-{n}")
+    }
+
     pub fn save(&mut self, path: &Path) -> CliResult<()> {
         self.pins.sort_by(|a, b| a.id.cmp(&b.id));
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -977,6 +1018,7 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                 }
             };
 
+            let automatic = id.is_none();
             let pin_id = match id {
                 Some(explicit) => explicit,
                 None => auto_pin_id(&gen.test_id, &gen.origin, &token),
@@ -1008,15 +1050,8 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                 manifest.out_dir = od;
             }
 
-            let existing_out = manifest
-                .pins
-                .iter()
-                .find(|p| p.id == pin_id)
-                .and_then(|p| p.out.clone());
-            let resolved_out = stored_pin_out.or(existing_out);
-
-            let entry = PinEntry {
-                id: pin_id.clone(),
+            let mut entry = PinEntry {
+                id: pin_id,
                 kind: resolved_kind,
                 file: stored_file,
                 token,
@@ -1026,12 +1061,18 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                 rounds: rounds.then_some(true),
                 round_max_len,
                 conditions,
-                out: resolved_out,
+                out: stored_pin_out,
                 recording: stored_recording,
             };
 
+            if automatic {
+                entry.id = manifest.available_id(&entry);
+            }
             let action_word =
                 if let Some(existing) = manifest.pins.iter_mut().find(|p| p.id == entry.id) {
+                    if entry.out.is_none() {
+                        entry.out.clone_from(&existing.out);
+                    }
                     *existing = entry.clone();
                     "updated"
                 } else {
