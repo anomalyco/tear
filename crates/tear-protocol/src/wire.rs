@@ -454,8 +454,11 @@ impl PartialEq for OpenCall {
 impl Eq for OpenCall {}
 
 /// Decodes a raw request body into an [`OpenCall::body`]: `null` when empty, the parsed JSON
-/// when the content type says JSON and it parses, a UTF-8 string when it is valid text, and
-/// `{"bytes": "<base64>"}` otherwise.
+/// value when the content type says JSON and it is JSON the protocol allows, a UTF-8 string when
+/// it is valid text, and `{"bytes": "<base64>"}` otherwise. JSON with newlines is re-serialized
+/// compactly, so it can never split an NDJSON frame, and JSON that parses but the protocol forbids
+/// (duplicate object keys, a `__proto__` key, `-0.0`) comes through as that UTF-8 string, not as
+/// a value `encode_request` would refuse.
 pub fn decode_open_call_body(content_type: Option<&str>, bytes: &[u8]) -> Box<RawValue> {
     let raw = |text: String| RawValue::from_string(text).expect("a JSON value serializes");
     if bytes.is_empty() {
