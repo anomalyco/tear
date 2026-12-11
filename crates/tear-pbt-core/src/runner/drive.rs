@@ -632,7 +632,13 @@ async fn explore_and_target<D: Driver>(
                     if t.ended_ms.saturating_sub(started) > budget_ms {
                         return Err(health(
                             HealthCheck::TooSlow,
-                            format!("Phase 3 exploration exceeded its {budget_ms}ms budget"),
+                            format!(
+                                "Phase 3 exploration exceeded its {budget_ms}ms budget \
+                                 ({attempts_done} trials, {} valid runs); lower the run count \
+                                 (PBT_MAX_RUNS) or raise the time budget \
+                                 (total_generation_timeout_ms, or a PBT_PROFILE with a bigger one)",
+                                acc.runs
+                            ),
                             seed,
                         ));
                     }

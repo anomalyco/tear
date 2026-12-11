@@ -443,6 +443,8 @@ The built-in profiles:
 | `nightly` | 1,000 | 5,000 | Scheduled deep runs |
 | `replay` | 1 | 0 | Rerunning one token |
 
+The `pr` profile's Phase 3 time budget grows with the run count: 300 ms per run (`PHASE3_BUDGET_PER_RUN_MS`), never below the profile's own 30 s. Raising the runs with `PBT_MAX_RUNS` or `.runs(n)` raises the budget with it, so a longer search isn't failed by a budget sized for 100 runs; the `TooSlow` budget message names `PBT_MAX_RUNS` and `total_generation_timeout_ms`. A budget you choose (`.total_generation_timeout_ms(Some(ms))`, or another profile through `profile_name`/`PBT_PROFILE`) stands as given.
+
 Environment variables override code:
 
 | Variable | Effect |
