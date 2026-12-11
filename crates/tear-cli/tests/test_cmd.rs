@@ -1231,3 +1231,24 @@ fn a_single_host_test_records_frames_and_stamps_its_steps() {
     assert_eq!(info["artifacts"][0]["path"], "host/frames.jsonl", "{info}");
     assert_eq!(info["artifacts"][0]["frames"], 4, "{info}");
 }
+
+#[test]
+fn recording_refuses_to_replace_unrelated_project_files() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let source = project.write("host/main.ts", "export const app = true;");
+    let html = project.write("index.html", "<title>my app</title>");
+    let manifest = project.write("manifest.json", r#"{"name":"my app"}"#);
+    let out = project.tear(&["test", "counter.tear.ts", "--runs", "1", "--record", "."]);
+    assert!(source.is_file(), "removed host/main.ts: {}", said(&out));
+    assert_eq!(
+        std::fs::read_to_string(html).unwrap(),
+        "<title>my app</title>"
+    );
+    assert_eq!(
+        std::fs::read_to_string(manifest).unwrap(),
+        r#"{"name":"my app"}"#
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains("--record"), "{}", said(&out));
+}
