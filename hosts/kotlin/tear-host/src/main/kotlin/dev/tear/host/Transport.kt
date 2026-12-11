@@ -322,6 +322,7 @@ public class TcpTransport(
     private val port: Int,
     private val helloName: String? = null,
     private val connectTimeoutMs: Int = 10_000,
+    private val helloToken: String? = null,
 ) : HostTransport {
     public override val description: String = "tcp " + host + ":" + port
 
@@ -337,7 +338,9 @@ public class TcpTransport(
         }
         val output = socket.getOutputStream()
         if (helloName != null) {
-            output.write(encodeHello(Hello(name = helloName)).toByteArray(Charsets.UTF_8))
+            output.write(
+                encodeHello(Hello(name = helloName, token = helloToken)).toByteArray(Charsets.UTF_8),
+            )
             output.flush()
         }
         return StreamDuplex(socket.getInputStream(), output, description, true) {
@@ -352,8 +355,13 @@ public class TcpTransport(
  * It lives in its own class so a runtime without Unix sockets (an older Android, say) can still
  * load the rest of the library; [Transports.dial] creates it by name and falls back cleanly.
  */
-public class UnixSocketTransport(private val path: String, helloName: String) : HostTransport {
+public class UnixSocketTransport(
+    private val path: String,
+    helloName: String,
+    helloToken: String? = null,
+) : HostTransport {
     private val helloName: String? = helloName.ifEmpty { null }
+    private val helloToken: String? = helloToken?.ifEmpty { null }
 
     public override val description: String = "unix " + path
 
@@ -368,7 +376,9 @@ public class UnixSocketTransport(private val path: String, helloName: String) : 
         val input = Channels.newInputStream(channel)
         val output = Channels.newOutputStream(channel)
         if (helloName != null) {
-            output.write(encodeHello(Hello(name = helloName)).toByteArray(Charsets.UTF_8))
+            output.write(
+                encodeHello(Hello(name = helloName, token = helloToken)).toByteArray(Charsets.UTF_8),
+            )
             output.flush()
         }
         return StreamDuplex(input, output, description, true) {
@@ -393,7 +403,8 @@ public class StdioTransport : HostTransport {
  *
  * 1. `TEAR_CHANNEL_FDS`: two descriptors, leaving the app's stdio alone;
  * 2. `TEAR_CHANNEL_ADDR`: a connected TCP socket, with no hello;
- * 3. `TEAR_SOCKET`: tear is listening; connect, say hello as `TEAR_HOST` (default `main`);
+ * 3. `TEAR_SOCKET`: tear is listening; connect, say hello as `TEAR_HOST` (default `main`)
+ *    carrying `TEAR_SOCKET_TOKEN`;
  * 4. stdin and stdout.
  */
 public object Transports {
@@ -412,7 +423,12 @@ public object Transports {
         env("TEAR_CHANNEL_ADDR")?.let { raw ->
             val target = parseTarget(raw)
             if (target is HostTarget.Tcp) {
-                return TcpTransport(target.host, target.port, null, connectTimeout(env)).open()
+                return TcpTransport(
+                    target.host,
+                    target.port,
+                    helloName = null,
+                    connectTimeoutMs = connectTimeout(env),
+                ).open()
             }
         }
         env("TEAR_SOCKET")?.let { raw ->
@@ -424,22 +440,33 @@ public object Transports {
 
     /**
      * Connects to [target] (a TCP address or a Unix socket path), sending the hello for
-     * [hostName] when [sendHello] is true.
+     * [hostName] when [sendHello] is true. The hello carries the run's token ([token], else
+     * `TEAR_SOCKET_TOKEN` from [env]), which a `--listen` listener requires.
      */
     public fun dial(
         target: String,
         hostName: String = "main",
         sendHello: Boolean = true,
+        token: String? = null,
         env: (String) -> String? = { System.getenv(it) },
-    ): Duplex = when (val parsed = parseTarget(target)) {
-        is HostTarget.Tcp ->
-            TcpTransport(
-                parsed.host,
-                parsed.port,
-                if (sendHello) hostName else null,
-                connectTimeout(env),
-            ).open()
-        is HostTarget.Unix -> unixTransport(parsed.path, if (sendHello) hostName else null)
+    ): Duplex {
+        val runToken = (token ?: env("TEAR_SOCKET_TOKEN"))?.takeIf { it.isNotEmpty() }
+        return when (val parsed = parseTarget(target)) {
+            is HostTarget.Tcp ->
+                TcpTransport(
+                    parsed.host,
+                    parsed.port,
+                    helloName = if (sendHello) hostName else null,
+                    helloToken = if (sendHello) runToken else null,
+                    connectTimeoutMs = connectTimeout(env),
+                ).open()
+            is HostTarget.Unix ->
+                unixTransport(
+                    parsed.path,
+                    if (sendHello) hostName else null,
+                    if (sendHello) runToken else null,
+                )
+        }
     }
 
     private fun connectTimeout(env: (String) -> String?): Int {
@@ -448,11 +475,11 @@ public object Transports {
         return if (raw > 24L * 60L * 60L * 1000L) (24L * 60L * 60L * 1000L).toInt() else raw.toInt()
     }
 
-    private fun unixTransport(path: String, helloName: String?): Duplex {
+    private fun unixTransport(path: String, helloName: String?, helloToken: String?): Duplex {
         val transport = try {
             val type = Class.forName("dev.tear.host.UnixSocketTransport")
-            type.getConstructor(String::class.java, String::class.java)
-                .newInstance(path, helloName ?: "") as HostTransport
+            type.getConstructor(String::class.java, String::class.java, String::class.java)
+                .newInstance(path, helloName ?: "", helloToken) as HostTransport
         } catch (e: Throwable) {
             throw IOException("Unix sockets are unavailable on this runtime: " + e, e)
         }

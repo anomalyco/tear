@@ -166,11 +166,17 @@ func writeAll(_ fd: Int32, _ bytes: [UInt8]) {
     }
 }
 
-/// The hello line a host sends after dialing tear's socket, with `name` escaped as JSON.
-public func helloLine(name: String) -> String {
-    let quoted = (try? makeJSONEncoder().encode(name))
+/// The hello line a host sends after dialing tear's socket, with `name` and `token` escaped as
+/// JSON. The token is the run's secret (`TEAR_SOCKET_TOKEN`), which a `--listen` listener
+/// requires; without one the field is left out.
+public func helloLine(name: String, token: String? = nil) -> String {
+    let quotedName = (try? makeJSONEncoder().encode(name))
         .flatMap { String(data: $0, encoding: .utf8) } ?? "\"main\""
-    return "{\"v\":\(protocolVersion),\"hello\":\"host\",\"name\":\(quoted)}\n"
+    let quotedToken = token.flatMap { token in
+        (try? makeJSONEncoder().encode(token)).flatMap { String(data: $0, encoding: .utf8) }
+    }
+    let tokenField = quotedToken.map { ",\"token\":\($0)" } ?? ""
+    return "{\"v\":\(protocolVersion),\"hello\":\"host\",\"name\":\(quotedName)\(tokenField)}\n"
 }
 
 /// Where a host dials tear.
@@ -330,11 +336,11 @@ public func dialTearUnix(path: String) throws -> Int32 {
     return fd
 }
 
-/// Connects to tear's Unix socket at `path` and sends the hello for host `name`; returns the
-/// connected descriptor.
-public func dialTear(path: String, name: String) throws -> Int32 {
+/// Connects to tear's Unix socket at `path` and sends the hello for host `name`, carrying the
+/// run's `token`; returns the connected descriptor.
+public func dialTear(path: String, name: String, token: String? = nil) throws -> Int32 {
     let fd = try dialTearUnix(path: path)
-    writeAll(fd, Array(helloLine(name: name).utf8))
+    writeAll(fd, Array(helloLine(name: name, token: token).utf8))
     return fd
 }
 
@@ -427,7 +433,7 @@ private struct QueuedAct {
 /// - `TEAR_CHANNEL_ADDR` (a TCP address such as `tcp://127.0.0.1:9000`): the host dials it with
 ///   TCP_NODELAY and sends no hello, the way tear's own child channel works;
 /// - `TEAR_SOCKET`, a TCP address or a Unix socket path: the host dials it (TCP_NODELAY when TCP)
-///   and says hello as host `TEAR_HOST` (default `main`);
+///   and says hello as host `TEAR_HOST` (default `main`), carrying `TEAR_SOCKET_TOKEN`;
 /// - with none of them, stdin and stdout, for driving a host by hand.
 ///
 /// For a channel that must not exit the process (an iOS Simulator app, an XCTest bundle), use
@@ -438,6 +444,8 @@ public func serveTests(_ tests: [AnyTearTest]) -> Never {
     unsetenv("TEAR_CHANNEL_FDS")
     unsetenv("TEAR_CHANNEL_ADDR")
     unsetenv("TEAR_SOCKET")
+    // The token is this host's credential, not the app's: its children must not inherit it.
+    unsetenv("TEAR_SOCKET_TOKEN")
     // The app's stdout is a pipe to tear's trial log: flush it line by line, not when the
     // buffer fills or the process exits.
     tear_host_line_buffer_stdout()
@@ -449,7 +457,15 @@ public func serveTests(_ tests: [AnyTearTest]) -> Never {
         exit(1)
     }
     if channel.sendsHello {
-        writeAll(channel.write, Array(helloLine(name: env["TEAR_HOST"] ?? "main").utf8))
+        writeAll(
+            channel.write,
+            Array(
+                helloLine(
+                    name: env["TEAR_HOST"] ?? "main",
+                    token: env["TEAR_SOCKET_TOKEN"]
+                ).utf8
+            )
+        )
     }
     let reader = FDLineReader(fd: channel.read)
     let protoWriter = ProtocolFileWriter(fileDescriptor: channel.write)
@@ -485,7 +501,8 @@ public func serveTests<T: TearTest>(_ tests: [T]) -> Never {
 /// `target` is a TCP endpoint (`tcp://127.0.0.1:9000`, `127.0.0.1:9000`, `[::1]:9000`,
 /// `localhost:9000`) or a Unix socket path; TCP is dialed with Nagle off. `sendHello` writes the
 /// host hello as `hostName` before the first frame (tear's `TEAR_SOCKET` expects it; a channel
-/// like `TEAR_CHANNEL_ADDR`, which tear accepted, does not).
+/// like `TEAR_CHANNEL_ADDR`, which tear accepted, does not). `token` is the run's secret; nil
+/// takes `TEAR_SOCKET_TOKEN` from the environment, as a host started by hand has it.
 ///
 /// Throws when the connection can't be made or the peer breaks the protocol; the connection is
 /// closed on return either way. Nothing is printed, and `tear_host_line_buffer_stdout()` is never
@@ -494,7 +511,8 @@ public func connectAndServe(
     _ tests: [AnyTearTest],
     target: String,
     hostName: String = "main",
-    sendHello: Bool = true
+    sendHello: Bool = true,
+    token: String? = nil
 ) throws {
     let fd: Int32
     switch try parseTearTarget(target) {
@@ -503,30 +521,38 @@ public func connectAndServe(
     case .unix(let path):
         fd = try dialTearUnix(path: path)
     }
-    try serveDialed(tests, fd: fd, hostName: hostName, sendHello: sendHello)
+    try serveDialed(tests, fd: fd, hostName: hostName, sendHello: sendHello, token: token)
 }
 
-/// Serves one test over `target`; see `connectAndServe(_:target:hostName:sendHello:)`.
+/// Serves one test over `target`; see `connectAndServe(_:target:hostName:sendHello:token:)`.
 public func connectAndServe<T: TearTest>(
     _ test: T,
     target: String,
     hostName: String = "main",
-    sendHello: Bool = true
+    sendHello: Bool = true,
+    token: String? = nil
 ) throws {
-    try connectAndServe([AnyTearTest(test)], target: target, hostName: hostName, sendHello: sendHello)
+    try connectAndServe(
+        [AnyTearTest(test)],
+        target: target,
+        hostName: hostName,
+        sendHello: sendHello,
+        token: token
+    )
 }
 
 /// Dials `host:port` over TCP and serves there, with Nagle off: `connectAndServe` for the common
-/// loopback case. Non-exiting; see `connectAndServe(_:target:hostName:sendHello:)`.
+/// loopback case. Non-exiting; see `connectAndServe(_:target:hostName:sendHello:token:)`.
 public func serveOnTCP(
     _ tests: [AnyTearTest],
     host: String = "127.0.0.1",
     port: UInt16,
     hostName: String = "main",
-    sendHello: Bool = true
+    sendHello: Bool = true,
+    token: String? = nil
 ) throws {
     let fd = try dialTearTCP(host: host, port: port)
-    try serveDialed(tests, fd: fd, hostName: hostName, sendHello: sendHello)
+    try serveDialed(tests, fd: fd, hostName: hostName, sendHello: sendHello, token: token)
 }
 
 /// Says hello (when asked) and serves on a connected descriptor, closing it on return.
@@ -534,7 +560,8 @@ private func serveDialed(
     _ tests: [AnyTearTest],
     fd: Int32,
     hostName: String,
-    sendHello: Bool
+    sendHello: Bool,
+    token: String? = nil
 ) throws {
     let output = dup(fd)
     guard output >= 0 else {
@@ -547,7 +574,8 @@ private func serveDialed(
         close(fd)
     }
     if sendHello {
-        writeAll(output, Array(helloLine(name: hostName).utf8))
+        let runToken = token ?? ProcessInfo.processInfo.environment["TEAR_SOCKET_TOKEN"]
+        writeAll(output, Array(helloLine(name: hostName, token: runToken).utf8))
     }
     try serveOnDescriptor(tests, input: fd, output: output)
 }

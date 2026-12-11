@@ -391,7 +391,8 @@ final class MobileHostTests: XCTestCase {
             [AnyTearTest(EchoTest())],
             target: "tcp://127.0.0.1:\(server.port)",
             hostName: "main",
-            sendHello: true
+            sendHello: true,
+            token: "0a1b2c3d"
         )
         // Returning at all proves the embedded path didn't exit the process.
 
@@ -401,6 +402,7 @@ final class MobileHostTests: XCTestCase {
         let lines = server.received()
         XCTAssertEqual(lines.count, 5, "\(lines)")
         XCTAssertEqual(try decodeHello(lines[0]).name, "main")
+        XCTAssertEqual(try decodeHello(lines[0]).token, "0a1b2c3d")
 
         let describe = jsonObject(lines[1])
         XCTAssertEqual(describe["ok"] as? Bool, true)
@@ -535,6 +537,18 @@ final class MobileHostTests: XCTestCase {
         let line = helloLine(name: "ph\"one\\main")
         XCTAssertTrue(line.hasSuffix("\n"))
         XCTAssertEqual(try decodeHello(line).name, "ph\"one\\main")
+        XCTAssertNil(try decodeHello(line).token)
+    }
+
+    /// The run's token travels in the hello, and its absence stays a hello a listener can refuse
+    /// for the token alone.
+    func testHelloLineCarriesTheRunToken() throws {
+        let line = helloLine(name: "phone", token: "0a1b2c3d")
+        XCTAssertEqual(try decodeHello(line).token, "0a1b2c3d")
+        XCTAssertEqual(try decodeHello(line).name, "phone")
+        XCTAssertThrowsError(
+            try decodeHello(#"{"v":4,"hello":"host","name":"phone","token":3}"#)
+        )
     }
     // MARK: - Main actor
 

@@ -602,6 +602,7 @@ mod tests {
             "{readme}"
         );
         assert!(readme.contains("TEAR_SOCKET=127.0.0.1:9000"), "{readme}");
+        assert!(readme.contains("TEAR_SOCKET_TOKEN="), "{readme}");
 
         // A leading digit cannot start a package segment.
         assert_eq!(kotlin_package("9lives"), "p_9lives");

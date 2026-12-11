@@ -111,14 +111,18 @@ pub fn json_depth(bytes: &[u8]) -> usize {
 }
 
 /// The first line a host sends when it dials tear's socket (`TEAR_SOCKET`) instead of being
-/// started on stdio: `{"v":4,"hello":"host","name":"main"}`. The host-protocol frames follow on
-/// the same connection, one trial after another.
+/// started on stdio: `{"v":4,"hello":"host","name":"main","token":"..."}`. The host-protocol
+/// frames follow on the same connection, one trial after another.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub v: u32,
     pub hello: String,
     /// Which host this is, for a run with several (`TEAR_HOST`, default `main`).
     pub name: String,
+    /// The run's secret (`TEAR_SOCKET_TOKEN`), which `tear test --listen` prints. A dial-in
+    /// listener refuses a hello without it; the fd channel never reads a hello at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 impl Hello {
@@ -127,7 +131,15 @@ impl Hello {
             v: PROTOCOL_VERSION,
             hello: "host".to_owned(),
             name: name.into(),
+            token: None,
         }
+    }
+
+    /// Carries the run's token, which a `--listen` listener requires.
+    #[must_use]
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
     }
 }
 
@@ -3180,6 +3192,21 @@ mod tests {
         assert_eq!(decode_hello(&line).unwrap().name, "api");
         assert!(decode_hello(br#"{"v":2,"hello":"host","name":"api"}"#).is_err());
         assert!(decode_hello(br#"{"v":4,"hello":"model","name":"api"}"#).is_err());
+    }
+
+    /// The token is a field a host adds when it dials a `--listen` run; a hello without one
+    /// decodes with `None`, and a host that sends one round-trips it.
+    #[test]
+    fn a_hello_carries_the_run_token_when_it_has_one() {
+        let plain = decode_hello(&encode_hello(&Hello::host("api"))).unwrap();
+        assert_eq!(plain.token, None);
+        let line = encode_hello(&Hello::host("api").with_token("0a1b"));
+        assert_eq!(
+            line,
+            b"{\"v\":4,\"hello\":\"host\",\"name\":\"api\",\"token\":\"0a1b\"}\n"
+        );
+        assert_eq!(decode_hello(&line).unwrap().token.as_deref(), Some("0a1b"));
+        assert!(decode_hello(br#"{"v":4,"hello":"host","name":"api","token":3}"#).is_err());
     }
 
     #[test]

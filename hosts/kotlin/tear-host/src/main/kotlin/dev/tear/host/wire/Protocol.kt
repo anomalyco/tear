@@ -50,11 +50,16 @@ enum class HostErrorKind(val wire: String) {
     }
 }
 
-/** The first line a host sends when it dials tear's socket instead of being started on stdio. */
+/**
+ * The first line a host sends when it dials tear's socket instead of being started on stdio.
+ * [token] is the run's secret (`TEAR_SOCKET_TOKEN`), which a `--listen` listener requires;
+ * it is left out of the line when null.
+ */
 data class Hello(
     val v: Int = PROTOCOL_VERSION,
     val hello: String = "host",
     val name: String = "main",
+    val token: String? = null,
 )
 
 /** What a host says about one test it serves (`describe`). */

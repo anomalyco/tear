@@ -65,21 +65,28 @@ fn failure(expected: Value, observed: Value) -> Reply {
     reply
 }
 
+fn hello() -> Hello {
+    let name = std::env::var("TEAR_HOST").unwrap_or_else(|_| "main".to_owned());
+    let hello = Hello::host(name);
+    match std::env::var("TEAR_SOCKET_TOKEN") {
+        Ok(token) if !token.is_empty() => hello.with_token(token),
+        _ => hello,
+    }
+}
+
 fn channel() -> (Box<dyn BufRead>, Box<dyn Write>) {
     if let Ok(path) = std::env::var("TEAR_SOCKET") {
         #[cfg(unix)]
         {
             let mut stream = std::os::unix::net::UnixStream::connect(path).expect("dial tear");
-            let name = std::env::var("TEAR_HOST").unwrap_or_else(|_| "main".to_owned());
-            stream.write_all(&encode_hello(&Hello::host(name))).unwrap();
+            stream.write_all(&encode_hello(&hello())).unwrap();
             let read = stream.try_clone().unwrap();
             return (Box::new(BufReader::new(read)), Box::new(stream));
         }
         #[cfg(not(unix))]
         {
             let mut stream = std::net::TcpStream::connect(path).expect("dial tear");
-            let name = std::env::var("TEAR_HOST").unwrap_or_else(|_| "main".to_owned());
-            stream.write_all(&encode_hello(&Hello::host(name))).unwrap();
+            stream.write_all(&encode_hello(&hello())).unwrap();
             let read = stream.try_clone().unwrap();
             return (Box::new(BufReader::new(read)), Box::new(stream));
         }

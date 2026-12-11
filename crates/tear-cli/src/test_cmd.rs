@@ -835,7 +835,13 @@ fn listen(raw: &str) -> CliResult<SingleTest<tear_run::SocketLink>> {
             CliError::new(format!("--listen {raw}: {e}"))
         }
     })?;
-    eprintln!("tear: listening on {}", single.host().link().display_addr());
+    let link = single.host().link();
+    eprintln!(
+        "tear: listening on {} ({}={})",
+        link.display_addr(),
+        tear_run::TOKEN_ENV,
+        link.token()
+    );
     Ok(single)
 }
 

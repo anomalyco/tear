@@ -17,7 +17,8 @@ import java.util.concurrent.atomic.AtomicReference
  * The runner dials tear on a dedicated background thread. On a device the address is reached
  * through `adb reverse tcp:<port> tcp:<port>`, so the host always dials `127.0.0.1:<port>`;
  * the target comes from the instrumentation arguments ([ARG_TEAR_SOCKET], or an explicit
- * parameter) so the same test binary serves a local run and CI. When tear closes the trial batch
+ * parameter) and the run's token from the environment or [ARG_TEAR_TOKEN], so the same test
+ * binary serves a local run and CI. When tear closes the trial batch
  * the socket ends, [connectAndServe] returns, and the background thread finishes: the runner
  * never calls `exitProcess`, which would kill the instrumentation process and every other test
  * in it.
@@ -30,6 +31,7 @@ class TearAndroidHostRunner(
     private val tests: List<TearTest<*>>,
     private val hostName: String = DEFAULT_HOST_NAME,
     private val sendHello: Boolean = true,
+    private val token: String? = null,
 ) {
 
     private val client = TearHostClient(tests)
@@ -50,14 +52,22 @@ class TearAndroidHostRunner(
     val isRunning: Boolean
         get() = worker?.isAlive == true
 
-    /** Starts dialing [target] on a daemon background thread and returns at once. */
-    fun start(target: String): TearAndroidHostRunner {
+    /**
+     * Starts dialing [target] on a daemon background thread and returns at once. The hello
+     * carries the run's token ([token], else `TEAR_SOCKET_TOKEN` from the environment).
+     */
+    fun start(target: String, token: String? = this.token): TearAndroidHostRunner {
         check(worker == null) { "this runner has already been started" }
         require(target.isNotBlank()) { "a target such as 127.0.0.1:7878 is required" }
         this.target = target
         val thread = Thread({
             try {
-                client.connectAndServe(target, hostName = hostName, sendHello = sendHello)
+                client.connectAndServe(
+                    target,
+                    hostName = hostName,
+                    sendHello = sendHello,
+                    token = token,
+                )
             } catch (t: Throwable) {
                 failure.set(t)
             } finally {
@@ -76,7 +86,7 @@ class TearAndroidHostRunner(
      */
     fun startFromArguments(args: Bundle = InstrumentationRegistry.getArguments()): TearAndroidHostRunner {
         val fromArguments = targetFromArguments(args)
-        if (fromArguments != null) start(fromArguments)
+        if (fromArguments != null) start(fromArguments, tokenFromArguments(args))
         return this
     }
 
@@ -111,6 +121,9 @@ class TearAndroidHostRunner(
         const val ARG_TEAR_SOCKET = "tear_socket"
         const val ARG_TEAR_ADDR = "tear.addr"
         const val ARG_TEAR_PORT = "tear.port"
+
+        /** The run's token from `tear test --listen`, when the environment can't carry it. */
+        const val ARG_TEAR_TOKEN = "tear.token"
         const val DEFAULT_HOST_NAME = "main"
 
         /**
@@ -124,6 +137,10 @@ class TearAndroidHostRunner(
             val port = args.getString(ARG_TEAR_PORT)?.takeIf { it.isNotBlank() } ?: return null
             return "127.0.0.1:" + port
         }
+
+        /** The run's token the instrumentation arguments name, or null. */
+        fun tokenFromArguments(args: Bundle): String? =
+            args.getString(ARG_TEAR_TOKEN)?.takeIf { it.isNotBlank() }
 
         /**
          * Runs [block] on the main thread and waits for it. Called from the main thread, it runs

@@ -4,6 +4,8 @@
 mod support;
 
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -955,16 +957,34 @@ impl Drop for HostGuard {
     }
 }
 
+/// Reads tear's `tear: listening on <PATH> (TEAR_SOCKET_TOKEN=<TOKEN>)` banner, checks the
+/// address is the socket the test named, and returns the token the host must send.
 #[cfg(unix)]
-fn wait_for_socket(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !path.exists() {
+fn read_listen_token(stderr: &mut BufReader<std::process::ChildStderr>, path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut seen = String::new();
+    loop {
+        let mut line = String::new();
+        let read = stderr.read_line(&mut line).expect("read tear's stderr");
+        assert!(
+            read > 0,
+            "tear exited before it said where it listens; stderr: {seen}"
+        );
+        seen.push_str(&line);
+        if let Some(rest) = line.trim_end().strip_prefix("tear: listening on ") {
+            let (addr, token) = rest
+                .split_once(" (TEAR_SOCKET_TOKEN=")
+                .unwrap_or_else(|| panic!("tear printed no token: {rest:?}"));
+            assert_eq!(Path::new(addr), path, "tear printed {addr:?}");
+            let token = token
+                .strip_suffix(')')
+                .unwrap_or_else(|| panic!("unterminated token: {rest:?}"));
+            return token.to_owned();
+        }
         assert!(
             Instant::now() < deadline,
-            "tear never listened on {}",
-            path.display()
+            "tear never said where it listens; stderr: {seen}"
         );
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -996,32 +1016,42 @@ fn listen_waits_for_a_host_started_elsewhere() {
         if plant {
             args.push("--plant-bug");
         }
-        let run = Command::new(tear_bin())
+        let mut run = Command::new(tear_bin())
             .args(&args)
             .current_dir(&root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        wait_for_socket(&sock);
+        let mut stderr = BufReader::new(run.stderr.take().expect("tear's stderr"));
+        let token = read_listen_token(&mut stderr, &sock);
 
         let host = Command::new(&bin)
             .env("TEAR_SOCKET", &sock)
+            .env("TEAR_SOCKET_TOKEN", &token)
             .current_dir(&root)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut host = HostGuard(host);
-        let out = run.wait_with_output().unwrap();
+        let mut stdout = run.stdout.take().expect("tear's stdout");
+        let drained = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf).expect("read tear's stdout");
+            buf
+        });
+        let status = run.wait().unwrap();
+        let mut rest = String::new();
+        stderr.read_to_string(&mut rest).expect("tear's stderr");
+        let stdout = drained.join().expect("join stdout");
         assert_eq!(
-            out.status.code(),
+            status.code(),
             Some(code),
-            "plant={plant}: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            "plant={plant}: stdout={} stderr={rest}",
+            String::from_utf8_lossy(&stdout)
         );
-        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let rep: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(rep["testId"], "rust-counter", "{rep}");
         if plant {
             assert_eq!(operator(&rep), "assert:count-agrees", "{rep}");

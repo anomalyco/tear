@@ -1324,7 +1324,8 @@ public fun serveTestsOn(test: TearTest<*>, readLine: () -> String?, write: (Stri
 
 /**
  * Connects to tear at [target] (a TCP address or a Unix socket path) and serves the tests on it,
- * saying hello as [hostName] when [sendHello] is true.
+ * saying hello as [hostName] when [sendHello] is true. The hello carries the run's token: [token]
+ * when given, else `TEAR_SOCKET_TOKEN` from the environment.
  *
  * This is the embedding path: an Android instrumentation test, a desktop app, or a host started
  * by hand against `tear test --listen`. It never exits the process and closes the connection when
@@ -1335,9 +1336,10 @@ public fun connectAndServe(
     target: String,
     hostName: String = "main",
     sendHello: Boolean = true,
+    token: String? = null,
 ) {
     val erased = eraseAll(tests)
-    val side = Transports.dial(target, hostName, sendHello)
+    val side = Transports.dial(target, hostName, sendHello, token)
     try {
         ServeLoop(
             erased,
@@ -1374,11 +1376,19 @@ public class TearHostClient(public val tests: List<TearTest<*>>) {
     @Volatile
     private var stopped: Boolean = false
 
-    /** Connects to [target] and serves until tear hangs up or [stop] is called. */
-    public fun connectAndServe(target: String, hostName: String = "main", sendHello: Boolean = true) {
+    /**
+     * Connects to [target] and serves until tear hangs up or [stop] is called. The hello carries
+     * [token] when given, else `TEAR_SOCKET_TOKEN` from the environment.
+     */
+    public fun connectAndServe(
+        target: String,
+        hostName: String = "main",
+        sendHello: Boolean = true,
+        token: String? = null,
+    ) {
         val erased = eraseAll(tests)
         stopped = false
-        val connection = Transports.dial(target, hostName, sendHello)
+        val connection = Transports.dial(target, hostName, sendHello, token)
         side = connection
         try {
             ServeLoop(

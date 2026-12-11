@@ -811,13 +811,17 @@ func decodeRequest(_ line: String) throws -> (id: Int, request: Request) {
 /// A host's hello: the first line it sends after dialing tear's `TEAR_SOCKET`.
 public struct TearHello: Sendable, Equatable {
     public var name: String
+    /// The run's secret (`TEAR_SOCKET_TOKEN`), which a `--listen` listener requires.
+    public var token: String?
 
-    public init(name: String) {
+    public init(name: String, token: String? = nil) {
         self.name = name
+        self.token = token
     }
 }
 
-/// Decodes a host hello line (`{"v":4,"hello":"host","name":"..."}`), strictly.
+/// Decodes a host hello line (`{"v":4,"hello":"host","name":"...","token":"..."}`), strictly.
+/// The token is optional on the wire; a listener that requires one refuses a hello without it.
 public func decodeHello(_ line: String) throws -> TearHello {
     let bytes = Array(line.utf8)
     try validateStrictJSON(bytes)
@@ -830,7 +834,7 @@ public func decodeHello(_ line: String) throws -> TearHello {
     guard case .object(let obj) = value else {
         throw ProtocolError("hello must be a JSON object")
     }
-    for key in obj.keys where !["v", "hello", "name"].contains(key) {
+    for key in obj.keys where !["v", "hello", "name", "token"].contains(key) {
         throw ProtocolError("hello: unknown field '\(key)'")
     }
     guard obj["v"]?.intValue == protocolVersion else {
@@ -842,7 +846,14 @@ public func decodeHello(_ line: String) throws -> TearHello {
     guard case .string(let name)? = obj["name"], !name.isEmpty else {
         throw ProtocolError("hello: 'name' must be a non-empty string")
     }
-    return TearHello(name: name)
+    var token: String?
+    if let raw = obj["token"] {
+        guard case .string(let given) = raw, !given.isEmpty else {
+            throw ProtocolError("hello: 'token' must be a non-empty string")
+        }
+        token = given
+    }
+    return TearHello(name: name, token: token)
 }
 
 /// What a test's act recorded for tear to perform before it settles.

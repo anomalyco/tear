@@ -5,19 +5,23 @@ import dev.tear.host.json.JsonParseException
 import dev.tear.host.json.JsonParser
 import dev.tear.host.json.JsonWriter
 
-/** A hello as one line: `{"v":4,"hello":"host","name":"<name>"}` and a newline. */
+/**
+ * A hello as one line: `{"v":4,"hello":"host","name":"<name>"}` and a newline, with
+ * `,"token":"<token>"` when the run's token is present.
+ */
 fun encodeHello(hello: Hello): String {
     val out = StringBuilder()
     out.append("{\"v\":").append(hello.v)
     out.append(",\"hello\":").append(JsonWriter.escapeString(hello.hello))
     out.append(",\"name\":").append(JsonWriter.escapeString(hello.name))
+    hello.token?.let { out.append(",\"token\":").append(JsonWriter.escapeString(it)) }
     out.append("}\n")
     return out.toString()
 }
 
 /**
  * Reads a hello line: a host's, in this protocol version. Strict JSON, `v` 4, `hello` `"host"`,
- * and a non-empty name.
+ * a non-empty name, and an optional non-empty token.
  */
 fun decodeHello(line: String): Hello {
     val trimmed = checkFrame(line)
@@ -40,5 +44,11 @@ fun decodeHello(line: String): Hello {
     }
     val name = obj.string("name") ?: refuse(null, "invalid hello: 'name' must be a string")
     if (name.isEmpty()) refuse(null, "hello: 'name' must not be empty")
-    return Hello(v = version, hello = hello, name = name)
+    val token = if (obj.containsKey("token")) {
+        obj.string("token") ?: refuse(null, "invalid hello: 'token' must be a string")
+    } else {
+        null
+    }
+    if (token != null && token.isEmpty()) refuse(null, "hello: 'token' must not be empty")
+    return Hello(v = version, hello = hello, name = name, token = token)
 }

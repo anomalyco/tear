@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
+import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dial } from "../src/channel.ts";
@@ -18,6 +20,40 @@ describe("dial target", () => {
       expect(err).toBeDefined();
       expect(err?.message).toMatch(/ENOENT|no such file/i);
       expect(err?.message).not.toMatch(/loopback/);
+    }
+  });
+
+  // The listener takes only the hello carrying the run's token, printed with the address.
+  test("a dial sends the run token in the hello", async () => {
+    const server = createServer();
+    const line = new Promise<string>((resolve, reject) => {
+      server.once("connection", (socket) => {
+        let buf = "";
+        socket.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          const end = buf.indexOf("\n");
+          if (end >= 0) resolve(buf.slice(0, end));
+        });
+        socket.on("error", reject);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const previous = process.env["TEAR_SOCKET_TOKEN"];
+    process.env["TEAR_SOCKET_TOKEN"] = "0a1b2c3d";
+    try {
+      const conn = await dial(`127.0.0.1:${port}`, "main");
+      expect(JSON.parse(await line)).toEqual({
+        v: 4,
+        hello: "host",
+        name: "main",
+        token: "0a1b2c3d",
+      });
+      conn.close();
+    } finally {
+      if (previous === undefined) delete process.env["TEAR_SOCKET_TOKEN"];
+      else process.env["TEAR_SOCKET_TOKEN"] = previous;
+      server.close();
     }
   });
 

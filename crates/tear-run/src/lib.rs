@@ -19,8 +19,8 @@ pub mod system;
 pub mod test;
 
 pub use host_link::{
-    default_call_timeout, parse_listen_target, HostCommand, HostLink, LinkHost, ListenTarget,
-    ProcessLink, ServiceStepRecord, SocketLink,
+    default_call_timeout, new_token, parse_listen_target, HostCommand, HostLink, LinkHost,
+    ListenTarget, ProcessLink, ServiceStepRecord, SocketLink, TOKEN_ENV,
 };
 pub use services::NativeServices;
 pub use tear_det;

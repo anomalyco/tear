@@ -76,9 +76,15 @@ function tcpTarget(target: string): { host: string; port: number } | undefined {
 /**
  * Dials tear (`TEAR_SOCKET`) and says hello as host `name`: an IPC socket path, or a loopback
  * TCP address (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost:PORT`, each with an optional
- * `tcp://` prefix), which is what `tear test --listen 127.0.0.1:0` prints.
+ * `tcp://` prefix), which is what `tear test --listen 127.0.0.1:0` prints. The hello carries
+ * the run's token (`TEAR_SOCKET_TOKEN`, printed next to the address) so a listener takes this
+ * host and not whatever dialed first.
  */
-export async function dial(target: string, name: string): Promise<Dialed> {
+export async function dial(
+  target: string,
+  name: string,
+  token: string | undefined = process.env["TEAR_SOCKET_TOKEN"],
+): Promise<Dialed> {
   const tcp = tcpTarget(target);
   const socket = tcp
     ? createConnection({ host: tcp.host, port: tcp.port, allowHalfOpen: true })
@@ -89,7 +95,9 @@ export async function dial(target: string, name: string): Promise<Dialed> {
   });
   // Nagle would batch a frame behind a delayed ACK and stall the next step.
   if (tcp) socket.setNoDelay(true);
-  socket.write(JSON.stringify({ v: SYSTEM_PROTOCOL_VERSION, hello: "host", name }) + "\n");
+  const hello: Record<string, unknown> = { v: SYSTEM_PROTOCOL_VERSION, hello: "host", name };
+  if (token) hello["token"] = token;
+  socket.write(JSON.stringify(hello) + "\n");
   const rl = createInterface({ input: socket, crlfDelay: Infinity });
   return {
     lines: rl,
@@ -266,6 +274,8 @@ export async function openChannel(): Promise<Channel> {
       });
   } else if (socketPath) {
     const conn = await dial(socketPath, process.env["TEAR_HOST"] ?? "main");
+    // The token is this host's credential, not the app's: its children must not inherit it.
+    delete process.env["TEAR_SOCKET_TOKEN"];
     lines = conn.lines;
     write = conn.write;
     done = conn.close;
