@@ -262,7 +262,7 @@ fn seed_line(seed: &tear_run::test::SeedReport) -> String {
             "  seed {}: FAIL ({} runs, {steps} steps) token={t}",
             seed.seed, seed.runs
         ),
-        None if seed.runs == 0 || report.runs_executed == 0 => format!(
+        None if seed.runs == 0 => format!(
             "  seed {}: unknown ({} runs, {steps} steps)",
             seed.seed, seed.runs
         ),

@@ -891,7 +891,7 @@ fn system_verdict(mode: &SystemMode, report: &Value, same: bool) -> Verdict {
     if !same || !report["failure"].is_null() {
         Verdict::Fail
     } else if (matches!(mode, SystemMode::Explore) && report["runs"].as_u64() == Some(0))
-        || (matches!(mode, SystemMode::Shrink(_)) && report["failure"].is_null())
+        || matches!(mode, SystemMode::Shrink(_))
     {
         Verdict::Unknown
     } else {
@@ -1723,7 +1723,7 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
                 if !seed["failure"].is_null() {
                     "FAIL"
                 } else if seed["runs"].as_u64() == Some(0) {
-                    "BOUNDED"
+                    "unknown"
                 } else {
                     "pass"
                 },
