@@ -67,7 +67,7 @@ propTest(
 ```
 
 - `property(gen1, gen2, …, (a, b, …, cx) => …)`; `propTest(name, options?, prop)` registers one test that runs pinned examples, saved failures, 100 random cases and the shrinker.
-- Generators: `gen.int({min,max})`, `gen.float64()`, `gen.boolean()`, `gen.string({ maxLength, charset })`, `gen.stringOf(gen.char(), …)`, `gen.constantFrom(…)`, `gen.oneOf(…)`, `gen.array(g, { minLength, maxLength })`, `gen.uniqueArray`, `gen.tuple(…)`, `gen.record({ … })`, `gen.option(g)`, `g.map(f)`, `g.filter(p)`, `gen.recursive`. `assume(cond)` discards an input; `cx.collect(label)` reports the input mix.
+- Generators: `gen.int({min,max})`, `gen.float64()`, `gen.bool()`, `gen.string({ maxLength, charset })`, `gen.stringOf(gen.char(), …)`, `gen.constantFrom(…)`, `gen.oneOf(…)`, `gen.array(g, { minLength, maxLength })`, `gen.uniqueArray`, `gen.tuple(…)`, `gen.record({ … })`, `gen.option(g)`, `g.map(f)`, `g.filter(p)`, `gen.recursive`. `assume(cond)` discards an input; `cx.collect(label)` reports the input mix.
 - Async properties work (`async (x) => { … }`). Options: `{ seed, maxRuns, timeout, profile }`.
 - Keep inputs **small** so collisions and boundaries happen often: integers in 0..10 for intervals or indexes, a handful of distinct keys for a cache or map, short lists. A range like 0..1,000,000 almost never produces two equal endpoints, so an off-by-one at the boundary survives. Build valid inputs with `map` rather than filtering most of them away.
 - Check the function's **whole contract**, not one symptom: for `mergeIntervals`, the output is sorted, non-overlapping, covers every input point *and* covers nothing outside the inputs.

@@ -172,11 +172,11 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
             }
         },
         "host" => {
-            let require_repo = |subpath: &str| -> CliResult<&Path> {
+            // A discovered checkout may only be used when it has what this scaffold needs; a
+            // missing one is fine for the scaffolds that can pin the release from git instead.
+            let find_repo = |subpath: &str| -> CliResult<Option<&Path>> {
                 let Some(root) = repo_root.as_deref() else {
-                    return Err(CliError::new(
-                        "could not locate the tear repository checkout; pass --tear-path <DIR>",
-                    ));
+                    return Ok(None);
                 };
                 if !root.join(subpath).is_dir() {
                     return Err(CliError::new(format!(
@@ -184,7 +184,7 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
                         root.display()
                     )));
                 }
-                Ok(root)
+                Ok(Some(root))
             };
             match lang.unwrap_or("typescript") {
                 "typescript" | "ts" => {
@@ -196,13 +196,17 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
                     )
                 }
                 "rust" | "rs" => {
-                    let root = require_repo("crates/tear-host")?;
+                    let root = find_repo("crates/tear-host")?;
                     fs::create_dir_all(&dest).map_err(err)?;
                     scaffold_host_rust(&dest, &name, root)?;
                     ("rust", format!("cd {} && cargo run", dest.display()))
                 }
                 "swift" => {
-                    let root = require_repo("hosts/swift")?;
+                    let root = find_repo("hosts/swift")?.ok_or_else(|| {
+                        CliError::new(
+                            "could not locate the tear repository checkout; pass --tear-path <DIR>",
+                        )
+                    })?;
                     fs::create_dir_all(&dest).map_err(err)?;
                     scaffold_host_swift(&dest, &name, root)?;
                     ("swift", format!("cd {} && swift run", dest.display()))
@@ -258,33 +262,67 @@ fn valid_ident(s: &str) -> bool {
 }
 
 fn discover_tear_repo_root() -> Option<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir() {
+    discover_tear_repo_root_in(
+        std::env::current_dir().ok().as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        cargo_source_cache().as_deref(),
+    )
+}
+
+/// Find the tear checkout to point a scaffold's dependencies at: the repository the working
+/// directory is inside, or else the checkout this binary was built from (a development build
+/// lives in one; a `cargo install --git` build lives in cargo's source cache).
+fn discover_tear_repo_root_in(
+    cwd: Option<&Path>,
+    manifest_dir: &Path,
+    cargo_cache: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(cwd) = cwd {
         for anc in cwd.ancestors() {
-            if anc.join("crates/tear-mbt-core/Cargo.toml").is_file()
-                && anc.join("crates/tear-pbt/Cargo.toml").is_file()
-            {
+            if is_tear_checkout(anc) && !is_cargo_source_checkout(anc, cargo_cache) {
                 return Some(anc.to_path_buf());
             }
         }
     }
-    let built = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)?;
-    if built.join("crates/tear-mbt-core/Cargo.toml").is_file() {
+    let built = manifest_dir.parent().and_then(Path::parent)?;
+    if is_tear_checkout(built) && !is_cargo_source_checkout(built, cargo_cache) {
         return Some(built.to_path_buf());
     }
     None
 }
 
+fn is_tear_checkout(dir: &Path) -> bool {
+    dir.join("crates/tear-mbt-core/Cargo.toml").is_file()
+        && dir.join("crates/tear-pbt/Cargo.toml").is_file()
+}
+
+fn is_cargo_source_checkout(dir: &Path, cargo_cache: Option<&Path>) -> bool {
+    let Some(cache) = cargo_cache else {
+        return false;
+    };
+    let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    resolve(dir).starts_with(resolve(cache))
+}
+
+/// `cargo install --git` builds from a checkout in cargo's source cache. The cache is not the
+/// user's checkout: it moves when the cache is cleaned and can't be committed, so a scaffold must
+/// never point a `path =` dependency at it. `$CARGO_HOME` defaults to `~/.cargo`.
+fn cargo_source_cache() -> Option<PathBuf> {
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))?;
+    Some(home.join("git").join("checkouts"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::templates::{
-        scaffold_host_ts, scaffold_pbt_rust, scaffold_pbt_swift, scaffold_pbt_ts, scaffold_test,
-        RELEASE_VERSION,
+        scaffold_host_rust, scaffold_host_ts, scaffold_pbt_rust, scaffold_pbt_swift,
+        scaffold_pbt_ts, scaffold_test, RELEASE_VERSION,
     };
     use crate::output::CliResult;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     type Scaffold = fn(&Path, &str, Option<&Path>) -> CliResult<()>;
 
@@ -393,6 +431,76 @@ mod tests {
         assert!(!manifest.contains(".package(url:"), "{manifest}");
     }
 
+    /// A stand-in for a tear checkout: discovery only looks for these manifests.
+    fn fake_tear_checkout(dir: &Path) -> PathBuf {
+        for sub in ["crates/tear-mbt-core", "crates/tear-pbt"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+            fs::write(dir.join(sub).join("Cargo.toml"), "").unwrap();
+        }
+        dir.to_path_buf()
+    }
+
+    // `cargo install --git` (the documented install) builds from a checkout in cargo's source
+    // cache. That cache is not a checkout to depend on: a path into it can't be committed and
+    // breaks when the cache is cleaned, so the scaffold must pin the release from git instead.
+    #[test]
+    fn an_installed_cli_scaffolds_a_rust_host_from_git_not_the_cargo_cache() {
+        let cargo_home = tempfile::tempdir().unwrap();
+        let cache = cargo_home.path().join("git/checkouts");
+        let checkout = fake_tear_checkout(
+            &cargo_home
+                .path()
+                .join("git/checkouts/tear-4f3fec020619c001/0ec1fd4"),
+        );
+        let scratch = tempfile::tempdir().unwrap();
+        let discovered = super::discover_tear_repo_root_in(
+            Some(scratch.path()),
+            &checkout.join("crates/tear-cli"),
+            Some(&cache),
+        );
+        assert_eq!(
+            discovered, None,
+            "the cargo source cache is not a checkout to depend on"
+        );
+
+        let dest = tempfile::tempdir().unwrap();
+        scaffold_host_rust(dest.path(), "my-host", discovered.as_deref()).unwrap();
+        let manifest = fs::read_to_string(dest.path().join("Cargo.toml")).unwrap();
+        assert!(!manifest.contains("path = "), "{manifest}");
+        assert!(
+            manifest.contains(&format!(
+                "tear-protocol = {{ git = \"https://github.com/anomalyco/tear\", tag = \"v{RELEASE_VERSION}\" }}"
+            )),
+            "{manifest}"
+        );
+    }
+
+    #[test]
+    fn a_tear_checkout_outside_the_cargo_cache_is_still_discovered() {
+        let cargo_home = tempfile::tempdir().unwrap();
+        let cache = cargo_home.path().join("git/checkouts");
+        let checkout = fake_tear_checkout(&cargo_home.path().join("projects/tear"));
+        let cwd = checkout.join("examples/counter");
+        fs::create_dir_all(&cwd).unwrap();
+        assert_eq!(
+            super::discover_tear_repo_root_in(
+                Some(&cwd),
+                &checkout.join("crates/tear-cli"),
+                Some(&cache),
+            ),
+            Some(checkout.clone()),
+        );
+        // Outside a checkout, the binary's own build directory is the fallback.
+        assert_eq!(
+            super::discover_tear_repo_root_in(
+                Some(cargo_home.path()),
+                &checkout.join("crates/tear-cli"),
+                Some(&cache),
+            ),
+            Some(checkout.clone()),
+        );
+    }
+
     // The guard property: whatever directory name `tear init` is given, every scaffold pins the
     // version it is released as, and the Swift one names a version tag rather than a branch.
     #[tear_pbt::test(failure_dir = "none")]
@@ -416,15 +524,21 @@ mod tests {
             let pkg = fs::read_to_string(dest.join("package.json")).unwrap();
             assert!(pkg.contains(&npm_pin()), "{name}: {pkg}");
         }
-        let dest = dir.path().join("pbt-rust");
-        fs::create_dir_all(&dest).unwrap();
-        scaffold_pbt_rust(&dest, &name, None).unwrap();
-        let manifest = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
-        assert!(
-            manifest.contains(&format!("tag = \"v{RELEASE_VERSION}\"")),
-            "{name}: {manifest}"
-        );
-        assert!(!manifest.contains("branch"), "{name}: {manifest}");
+        for (sub, scaffold) in [
+            ("pbt-rust", scaffold_pbt_rust as Scaffold),
+            ("host-rust", scaffold_host_rust as Scaffold),
+        ] {
+            let dest = dir.path().join(sub);
+            fs::create_dir_all(&dest).unwrap();
+            scaffold(&dest, &name, None).unwrap();
+            let manifest = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+            assert!(
+                manifest.contains(&format!("tag = \"v{RELEASE_VERSION}\"")),
+                "{name}: {manifest}"
+            );
+            assert!(!manifest.contains("branch"), "{name}: {manifest}");
+            assert!(!manifest.contains("path = "), "{name}: {manifest}");
+        }
         let dest = dir.path().join("swift");
         fs::create_dir_all(&dest).unwrap();
         scaffold_pbt_swift(&dest, &name, None).unwrap();

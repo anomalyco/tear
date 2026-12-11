@@ -33,7 +33,7 @@ Follow this page once per machine. Install the CLI first: everything in the [Qui
 tear's own development uses Rust 1.98, Bun 1.4 and Swift 6.2.3. Older stable toolchains may work but aren't tested.
 
 <Aside type="note" title="TypeScript via npm; Rust & Swift via checkout or Git">
-TypeScript projects install the all-in-one `@anomaly/tear` npm package (the native `tear` CLI binary via platform optional dependencies, plus `/pbt`, `/mbt`, `/host`, `/dst`, `/bun`, `/vitest`, and `/jest` exports), plus the optional `@anomaly/tear-browser` and `@anomaly/tear-cloudflare` adapters. Rust and Swift libraries come from a local checkout (or Git repository) via `tear init --kind host`.
+TypeScript projects install the all-in-one `@anomaly/tear` npm package (the native `tear` CLI binary via platform optional dependencies, plus `/pbt`, `/mbt`, `/host`, `/dst`, `/bun`, `/vitest`, and `/jest` exports), plus the optional `@anomaly/tear-browser` and `@anomaly/tear-cloudflare` adapters. Rust and Swift libraries come from a local checkout (or Git repository) via `tear init`: a CLI installed with `cargo install --git` pins the release's Git tag rather than a path into cargo's source cache, so the scaffold can be committed.
 </Aside>
 
 ## Install for TypeScript (npm)
