@@ -62,7 +62,7 @@ This document defines the public API surface across the three native packages:
 - `ChoiceAtom` simplicity rank (`atom_rank` / `rank_to_value`), and pre-order `Span` emission.
 - Core generator choices, the 1-in-8 exploration edge bias (on by default, switched per generator with `edges`), IEEE-754 `float64` bucket/mantissa mapping, and Unicode scalar string generation via `data/char_table.json`.
 - Canonical shortlex ordering, the shrinker pass pipeline, `FailureOrigin` identity, and multi-bug harvesting.
-- `tpbt1_` binary layout, minimal ULEB128, Castagnoli CRC-32C, unpadded `base64url`, and `.tear-failures/<test-id>.jsonl` persistence.
+- `tpbt2_` binary layout (the frame plus the versioned identity block), minimal ULEB128, Castagnoli CRC-32C, unpadded `base64url`, the `tpbt1_` compatibility decode, and `.tear-failures/<test-id>.jsonl` persistence.
 - The §8.4 coverage decision rule (`wilson`, `Z`, tolerance, batches of 100, cap `max_runs * 100`).
 - Environment variables (`PBT_PROFILE`, `PBT_REPLAY`, `PBT_SEED`, `PBT_FAILURE_DIR`, `PBT_STATS`, `PBT_MAX_RUNS`, `PBT_MAX_VALUE_CHARS`) and the 6 failure report sections.
 
