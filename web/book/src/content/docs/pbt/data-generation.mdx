@@ -39,11 +39,11 @@ const again = regenerate(tool, drawn[0]!.token); // equal to drawn[0].value
 </TabItem>
 <TabItem label="Rust">
 ```rust
-use tear_pbt::{gen, regenerate, sample};
+use tear_pbt::{gens, regenerate, sample};
 
-let tool = gen::one_of(vec![
-    gen::i64_range(0..=3).map(|n| format!("read {n}")).label("tool:read"),
-    gen::i64_range(0..=130).map(|n| format!("shell {n}")).label("tool:shell"),
+let tool = gens::one_of(vec![
+    gens::i64_range(0..=3).map(|n| format!("read {n}")).label("tool:read"),
+    gens::i64_range(0..=130).map(|n| format!("shell {n}")).label("tool:shell"),
 ]);
 let drawn = sample(&tool, 20261120, 600)?; // Vec<Sample<String>>: value, token, labels
 let again = regenerate(&tool, &drawn[0].token)?;
@@ -129,7 +129,7 @@ Rust has the same as `.seed(…)`, `.runs(…)` and `.failure_dir("none")`; Swif
 In TypeScript, `checkProperty(opts, gen, fn)` is the one-call form of `property(gen, fn).check(opts)`: pass `{ seed, maxRuns, failureDir: "none" }` as its first argument.
 
 <Aside type="note" title="Integer ranges are inclusive">
-`gen.int(0, 3)` (TypeScript), `gen::i64_range(0..=3)` (Rust) and `Gen.int(in: 0...3)` (Swift) can all return `0`, `1`, `2` or `3`.
+`gen.int(0, 3)` (TypeScript), `gens::i64_range(0..=3)` (Rust) and `Gen.int(in: 0...3)` (Swift) can all return `0`, `1`, `2` or `3`.
 </Aside>
 
 ### The report
@@ -167,7 +167,7 @@ const step = gen.record({ calls: count, text }).edges(false); // nothing inside 
 const mixed = gen.tuple(text.edges(true), count).edges(false); // …unless re-enabled inside
 ```
 
-Rust and Swift spell it `g.edges(false)` too (also `gen::edges(g, false)` and `Gen.edges(g, false)`). It changes which values are drawn, not how they shrink or replay.
+Rust and Swift spell it `g.edges(false)` too (also `gens::edges(g, false)` and `Gen.edges(g, false)`). It changes which values are drawn, not how they shrink or replay.
 
 ## TypeScript types
 

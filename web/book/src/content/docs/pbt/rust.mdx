@@ -46,13 +46,11 @@ tear-pbt = { path = "/path/to/tear/crates/tear-pbt" }
 
 Run outside a checkout, `tear init` writes `tear-pbt = { git = "https://github.com/anomalyco/tear" }` instead. To add it to an existing crate, add either line under `[dev-dependencies]`.
 
-Everything you need is in the prelude: `use tear_pbt::prelude::*;`.
+Everything you need is in the prelude: `use tear_pbt::prelude::*`. Generators live in the `gens` module, which is not a keyword in any edition; `gen` is also exported for edition 2021 code, where generator paths read `gen::…`.
 
 `tear-pbt` runs properties under `cargo test`: it reads the `PBT_*` variables, saves failures to `.tear-failures/` and replays them, and seeds unseeded runs from OS entropy. The engine underneath is `tear-pbt-core`, which does none of that and builds for WebAssembly. To run a property with no environment, files or clock (WebAssembly, an embedded engine), call `.check_in(&mut tear_pbt::NoEnv)`, implement `tear_pbt::RunEnv` for your own storage and clock, or depend on `tear-pbt-core` alone.
 
-<Aside type="caution">
-In the Rust 2024 edition, `gen` is a reserved keyword, so the `gen::…` module paths on this page need to be written `r#gen::…`. `tear init` uses edition 2021, where `gen` works as written.
-</Aside>
+The examples reach generators through `gens::`, which works in every edition. In Rust 2024 `gen` is a reserved keyword, so the same module is `r#gen::` there; edition 2021 code can keep writing `gen::`.
 
 ## Your first property
 
@@ -63,7 +61,7 @@ use tear_pbt::prelude::*;
 
 #[tear_pbt::test]
 fn reverse_roundtrip() {
-    property(gen::vec(gen::i32_range(-100..=100), 0..=16), |_cx, xs| {
+    property(gens::vec(gens::i32_range(-100..=100), 0..=16), |_cx, xs| {
         let mut copy = xs.clone();
         copy.reverse();
         copy.reverse();
@@ -129,7 +127,7 @@ fn decode(s: &str) -> String {
 #[tear_pbt::test]
 fn rle_round_trip() {
     // Mostly 'a', with some 'b', so long runs are likely.
-    let text = gen::vec(gen::frequency([(4, gen::constant('a')), (1, gen::constant('b'))]), 0..=40)
+    let text = gens::vec(gens::frequency([(4, gens::constant('a')), (1, gens::constant('b'))]), 0..=40)
         .map(|chars| chars.into_iter().collect::<String>());
 
     property(text, |cx, s| {
@@ -161,55 +159,55 @@ A `Gen<T>` describes how to build a `T` from random choices. tear records every 
 
 | Generator | Produces | Shrinks toward |
 |---|---|---|
-| `gen::constant(v)` | always `v` | |
-| `gen::bool()`, `gen::bool_with_prob(p)` | `bool` | `false` |
-| `gen::i8_range(a..=b)` … `gen::i64_range`, `gen::i128_range`, `gen::u8_range` … `gen::u64_range`, `gen::u128_range`, `gen::isize_range`, `gen::usize_range` | integers in a range; `.origin(x)` sets the shrink target | 0, or the bound nearest it |
-| `gen::f64()`, `gen::f64_range(a..=b)` | doubles; `.allow_nan(true)`, `.allow_infinity(true)`, `.allow_neg_zero(…)` | simple values like 0 and 1 |
-| `gen::f32()`, `gen::f32_range(a..=b)` | single-precision floats, drawn as binary32 (subnormals included); the same `.allow_nan(true)`, `.allow_infinity(true)`, `.allow_neg_zero(…)` | simple values like 0 and 1 |
-| `gen::string()`, `gen::ascii()`, `gen::ascii_printable()`, `gen::alphanumeric()` | `String`; `.min_len(n)`, `.max_len(n)` (default 64), `.charset(Charset::…)` | shorter, simpler characters |
-| `gen::char()` | `char`, any Unicode scalar value | simpler characters |
-| `gen::char_from(charset)` | `char` from a `Charset` | simpler characters |
-| `gen::char_range(a..=b)` | `char` in the range, skipping the surrogate gap | `a` |
-| `gen::string_of(ch, len)` | `String` of characters from `ch`; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | shorter, simpler characters |
-| `gen::bytes()`, `gen::bytes_len(len)` | `Vec<u8>` | shorter, zero bytes |
-| `gen::option(g)` | `Option<T>`, `None` once per five values | `None` |
-| `gen::vec(g, len)` | `Vec<T>`; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | fewer, simpler elements |
-| `gen::unique_vec(g, len)`, `gen::unique_vec_by(g, len, key)` | `Vec<T>` with no two equal elements, or no two equal `key` values, in draw order; `len` as for `gen::vec` | fewer, simpler elements |
-| `gen::btree_set(g, len)`, `gen::hash_set(g, len)`, `gen::btree_map(k, v, len)`, `gen::hash_map(k, v, len)` | sets and maps with distinct keys; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | fewer entries |
-| `gen::tuple((g1, g2, …))` | tuples of up to eight elements | each element |
-| `gen::one_of([g1, g2, …])` | a value from one branch | the first branch |
-| `gen::constant_from([v1, v2, …])` | one of these values | the first value |
-| `gen::frequency([(w, g), …])` | a weighted choice | the first branch |
-| `gen::recursive(base, extend)`, `gen::recursive_with_depth(base, d, extend)` | trees (default depth 5, or `.max_depth(d)`) | `base` leaves |
-| `gen::lazy(f)` | the generator `f()` builds, made on the first draw; for self-referential and mutually recursive types | as that generator |
-| `gen::wtf16_units(len)` | `Vec<u16>` that may hold lone surrogates | |
-| `gen::label(name, g)`, `g.label(name)` | the same values as `g`, counting `name` like `cx.collect(name)` each time `g` is drawn | as `g` |
-| `gen::edges(g, on)`, `g.edges(on)` | the same values as `g`, with the 1-in-8 edge-case bias switched on or off inside it (on by default) | as `g` |
+| `gens::constant(v)` | always `v` | |
+| `gens::bool()`, `gens::bool_with_prob(p)` | `bool` | `false` |
+| `gens::i8_range(a..=b)` … `gens::i64_range`, `gens::i128_range`, `gens::u8_range` … `gens::u64_range`, `gens::u128_range`, `gens::isize_range`, `gens::usize_range` | integers in a range; `.origin(x)` sets the shrink target | 0, or the bound nearest it |
+| `gens::f64()`, `gens::f64_range(a..=b)` | doubles; `.allow_nan(true)`, `.allow_infinity(true)`, `.allow_neg_zero(…)` | simple values like 0 and 1 |
+| `gens::f32()`, `gens::f32_range(a..=b)` | single-precision floats, drawn as binary32 (subnormals included); the same `.allow_nan(true)`, `.allow_infinity(true)`, `.allow_neg_zero(…)` | simple values like 0 and 1 |
+| `gens::string()`, `gens::ascii()`, `gens::ascii_printable()`, `gens::alphanumeric()` | `String`; `.min_len(n)`, `.max_len(n)` (default 64), `.charset(Charset::…)` | shorter, simpler characters |
+| `gens::char()` | `char`, any Unicode scalar value | simpler characters |
+| `gens::char_from(charset)` | `char` from a `Charset` | simpler characters |
+| `gens::char_range(a..=b)` | `char` in the range, skipping the surrogate gap | `a` |
+| `gens::string_of(ch, len)` | `String` of characters from `ch`; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | shorter, simpler characters |
+| `gens::bytes()`, `gens::bytes_len(len)` | `Vec<u8>` | shorter, zero bytes |
+| `gens::option(g)` | `Option<T>`, `None` once per five values | `None` |
+| `gens::vec(g, len)` | `Vec<T>`; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | fewer, simpler elements |
+| `gens::unique_vec(g, len)`, `gens::unique_vec_by(g, len, key)` | `Vec<T>` with no two equal elements, or no two equal `key` values, in draw order; `len` as for `gens::vec` | fewer, simpler elements |
+| `gens::btree_set(g, len)`, `gens::hash_set(g, len)`, `gens::btree_map(k, v, len)`, `gens::hash_map(k, v, len)` | sets and maps with distinct keys; `len` is `n`, `a..=b`, `a..b`, `..=b`, `..b`, `a..`, `..` | fewer entries |
+| `gens::tuple((g1, g2, …))` | tuples of up to eight elements | each element |
+| `gens::one_of([g1, g2, …])` | a value from one branch | the first branch |
+| `gens::constant_from([v1, v2, …])` | one of these values | the first value |
+| `gens::frequency([(w, g), …])` | a weighted choice | the first branch |
+| `gens::recursive(base, extend)`, `gens::recursive_with_depth(base, d, extend)` | trees (default depth 5, or `.max_depth(d)`) | `base` leaves |
+| `gens::lazy(f)` | the generator `f()` builds, made on the first draw; for self-referential and mutually recursive types | as that generator |
+| `gens::wtf16_units(len)` | `Vec<u16>` that may hold lone surrogates | |
+| `gens::label(name, g)`, `g.label(name)` | the same values as `g`, counting `name` like `cx.collect(name)` each time `g` is drawn | as `g` |
+| `gens::edges(g, on)`, `g.edges(on)` | the same values as `g`, with the 1-in-8 edge-case bias switched on or off inside it (on by default) | as `g` |
 
-Ranges are inclusive (`gen::i64_range(0..=3)` returns 0 to 3). Strings count length in Unicode scalar values, the same as the other languages. `gen::char_range` also counts scalar values, so a range spanning U+D800..=U+DFFF never yields a surrogate (which a Rust `char` cannot hold anyway). Every generator also has `.map(f)`, `.filter(pred)` (16 tries; `.filter_with_tries(n, pred)` for more) and `.flat_map(f)`:
+Ranges are inclusive (`gens::i64_range(0..=3)` returns 0 to 3). Strings count length in Unicode scalar values, the same as the other languages. `gens::char_range` also counts scalar values, so a range spanning U+D800..=U+DFFF never yields a surrogate (which a Rust `char` cannot hold anyway). Every generator also has `.map(f)`, `.filter(pred)` (16 tries; `.filter_with_tries(n, pred)` for more) and `.flat_map(f)`:
 
 ```rust
 use tear_pbt::prelude::*;
 
-let email = gen::alphanumeric()
+let email = gens::alphanumeric()
     .min_len(1)
     .max_len(12)
     .map(|name| format!("{name}@example.com"));
 
 // Mostly small sizes, sometimes large ones.
-let size = gen::frequency([(9, gen::u32_range(0..=9)), (1, gen::u32_range(1_000..=9_999))]);
+let size = gens::frequency([(9, gens::u32_range(0..=9)), (1, gens::u32_range(1_000..=9_999))]);
 
-let even = gen::u32_range(0..=100).filter(|n| n % 2 == 0);
+let even = gens::u32_range(0..=100).filter(|n| n % 2 == 0);
 
 // A length first, then a list of exactly that length.
-let sized = gen::usize_range(0..=5).flat_map(|n| gen::vec(gen::bool(), n));
+let sized = gens::usize_range(0..=5).flat_map(|n| gens::vec(gens::bool(), n));
 
-let pair = gen::tuple((email, size));
+let pair = gens::tuple((email, size));
 ```
 
-Builder methods belong to the generator they configure. `.min_len(n)`, `.max_len(n)` and `.charset(…)` work only on `gen::string()` (or `gen::ascii()` and the other charset shorthands) and `gen::bytes()` / `gen::bytes_len()`; `.allow_nan(…)`, `.allow_infinity(…)` and `.allow_neg_zero(…)` work only on `gen::f64()`, `gen::f64_range(…)`, `gen::f32()` and `gen::f32_range(…)`. Calling one on a generator that was mapped or composed with another combinator panics with a message naming the method, rather than silently building a fresh default generator. A `min_len` above the default 64 cap raises the cap; a `max_len` below the current `min_len`, or a `min_len` above a `max_len` you set, panics at the call.
+Builder methods belong to the generator they configure. `.min_len(n)`, `.max_len(n)` and `.charset(…)` work only on `gens::string()` (or `gens::ascii()` and the other charset shorthands) and `gens::bytes()` / `gens::bytes_len()`; `.allow_nan(…)`, `.allow_infinity(…)` and `.allow_neg_zero(…)` work only on `gens::f64()`, `gens::f64_range(…)`, `gens::f32()` and `gens::f32_range(…)`. Calling one on a generator that was mapped or composed with another combinator panics with a message naming the method, rather than silently building a fresh default generator. A `min_len` above the default 64 cap raises the cap; a `max_len` below the current `min_len`, or a `min_len` above a `max_len` you set, panics at the call.
 
-A generator that refers to itself, directly or through another generator, is built with `gen::lazy`. The closure runs on the first draw, so it can name the generator it returns:
+A generator that refers to itself, directly or through another generator, is built with `gens::lazy`. The closure runs on the first draw, so it can name the generator it returns:
 
 ```rust
 use tear_pbt::prelude::*;
@@ -221,9 +219,9 @@ enum Nest {
 }
 
 fn nest() -> Gen<Nest> {
-    gen::lazy(|| {
-        gen::one_of([
-            gen::constant(Nest::End),
+    gens::lazy(|| {
+        gens::one_of([
+            gens::constant(Nest::End),
             nest().map(|n| Nest::Next(Box::new(n))),
         ])
     })
@@ -250,7 +248,7 @@ use tear_pbt::prelude::*;
 
 #[derive(Clone, Debug, Arbitrary)]
 struct KeyCase {
-    #[arbitrary(with = gen::string().max_len(16))]
+    #[arbitrary(with = gens::string().max_len(16))]
     prefix: String,
     #[arbitrary(default)]
     tag: String,
@@ -260,12 +258,12 @@ struct KeyCase {
 enum Command {
     Ping,
     Put {
-        #[arbitrary(with = gen::alphanumeric().min_len(1).max_len(8))]
+        #[arbitrary(with = gens::alphanumeric().min_len(1).max_len(8))]
         key: String,
         val: i32,
     },
     #[arbitrary(weight = 3)]
-    Batch(#[arbitrary(with = gen::vec(gen::i16_range(-20..=20), 0..=4))] Vec<i16>),
+    Batch(#[arbitrary(with = gens::vec(gens::i16_range(-20..=20), 0..=4))] Vec<i16>),
 }
 ```
 
@@ -295,7 +293,7 @@ use tear_pbt::prelude::*;
 
 #[tear_pbt::test]
 fn percentages_add_up_to_100() {
-    property(gen::vec(gen::u32_range(0..=1_000), 1..=8), |cx, counts| {
+    property(gens::vec(gens::u32_range(0..=1_000), 1..=8), |cx, counts| {
         assume!(counts.iter().any(|&n| n > 0));
         cx.collect(if counts.len() == 1 { "one bucket" } else { "several buckets" });
         cx.target(counts.len() as f64, "buckets");
@@ -321,7 +319,7 @@ use tear_pbt::prelude::*;
 // 1. No parameters: the body builds and checks properties itself.
 #[tear_pbt::test(profile = "pr")]
 fn builder_style() {
-    property(gen::u8_range(0..=10), |_cx, n| assert!(n <= 10)).check();
+    property(gens::u8_range(0..=10), |_cx, n| assert!(n <= 10)).check();
 }
 
 // 2. Generated parameters, with an optional context first.
@@ -363,7 +361,7 @@ To keep a property that fails today, for a known bug you haven't fixed, add `#[s
 #[tear_pbt::test]
 #[should_panic(expected = "Minimal counterexample")]
 fn known_bug_sums_past_100() {
-    property((gen::i64_range(0..=100), gen::i64_range(0..=100)), |_cx, (a, b)| {
+    property((gens::i64_range(0..=100), gens::i64_range(0..=100)), |_cx, (a, b)| {
         prop_assert!(a + b <= 100);
     })
     .failure_dir("none")
@@ -380,7 +378,7 @@ You can also run a property without a test runner, from a plain `main` in a scri
 use tear_pbt::prelude::*;
 
 fn main() {
-    property(gen::vec(gen::i32_range(-1000..=1000), 0..=16), |_cx, xs| {
+    property(gens::vec(gens::i32_range(-1000..=1000), 0..=16), |_cx, xs| {
         let mut copy = xs.clone();
         copy.reverse();
         copy.reverse();
@@ -392,7 +390,7 @@ fn main() {
     .check();
 
     // An async body: the same run, awaited to completion on tear_pbt::block_on.
-    property_async(gen::vec(gen::i32_range(-1000..=1000), 0..=16), |mut cx, xs| async move {
+    property_async(gens::vec(gens::i32_range(-1000..=1000), 0..=16), |mut cx, xs| async move {
         cx.collect(if xs.is_empty() { "empty" } else { "non-empty" });
         let mut copy = async { xs.clone() }.await;
         copy.reverse();
@@ -413,7 +411,7 @@ fn main() {
 The builder methods set options per property:
 
 ```rust
-property(gen::string(), |_cx, s| { /* … */ })
+property(gens::string(), |_cx, s| { /* … */ })
     .id("parser-round-trip")
     .profile_name("nightly")
     .seed(42)
@@ -430,7 +428,7 @@ Only `FilterTooMuch`, `DataTooLarge` and `TooSlow` can be suppressed. A profile 
 
 ```rust
 register_profile(Profile { name: "fast-ci".into(), max_runs: 12, ..Profile::pr_plain() });
-property(gen::u8_range(0..=10), |_cx, n| assert!(n <= 10)).profile_name("fast-ci").check();
+property(gens::u8_range(0..=10), |_cx, n| assert!(n <= 10)).profile_name("fast-ci").check();
 ```
 
 An unknown profile name fails the run with a usage error (`InvalidProfile`), the same as `PBT_PROFILE=missing-name`. One property can override its budgets with `.max_shrink_stalls(n)`, `.slow_case_ms(Some(ms))` (`None` disables the per-case limit), `.total_generation_timeout_ms(Some(ms))`, or `.max_value_chars(n)`.
@@ -468,7 +466,7 @@ use tear_pbt::prelude::*;
 
 #[tear_pbt::test(seed = 42)]
 fn async_transcode_roundtrip() {
-    property_async(gen::vec(gen::u8_range(0..=255), 0..=32), |mut cx, bytes| async move {
+    property_async(gens::vec(gens::u8_range(0..=255), 0..=32), |mut cx, bytes| async move {
         cx.collect(if bytes.is_empty() { "empty" } else { "non-empty" });
         prop_assert_eq!(transcode(&bytes).await, bytes);
     })
@@ -480,7 +478,7 @@ fn async_transcode_roundtrip() {
 `.check()` and `.run()` drive the run on `tear_pbt::block_on`, the same minimal single-threaded executor `#[tear_pbt::test]` uses for an `async fn`, so an async property works under plain `cargo test`. Inside a runtime you already have, await the run instead:
 
 ```rust
-let report = property_async(gen::string(), |mut cx, s| async move {
+let report = property_async(gens::string(), |mut cx, s| async move {
     cx.collect(if s.is_empty() { "empty" } else { "non-empty" });
 })
 .check_async()

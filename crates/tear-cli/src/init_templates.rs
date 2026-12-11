@@ -163,7 +163,7 @@ pub fn scaffold_pbt_rust(dest: &Path, name: &str, repo_root: Option<&Path>) -> C
     let cargo_toml = format!(
         "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dev-dependencies]\ntear-pbt = {pbt_dep}\n"
     );
-    let test_rs = "use tear_pbt::prelude::*;\n\n#[tear_pbt::test]\nfn reverse_roundtrip() {\n    property(gen::vec(gen::i32_range(-100..=100), 0..=16), |_cx, xs| {\n        let mut copy = xs.clone();\n        copy.reverse();\n        copy.reverse();\n        assert_eq!(copy, xs);\n    })\n    .check();\n}\n";
+    let test_rs = "use tear_pbt::prelude::*;\n\n#[tear_pbt::test]\nfn reverse_roundtrip() {\n    property(gens::vec(gens::i32_range(-100..=100), 0..=16), |_cx, xs| {\n        let mut copy = xs.clone();\n        copy.reverse();\n        copy.reverse();\n        assert_eq!(copy, xs);\n    })\n    .check();\n}\n";
     fs::create_dir_all(dest.join("src")).map_err(err)?;
     fs::create_dir_all(dest.join("tests")).map_err(err)?;
     fs::write(dest.join("Cargo.toml"), cargo_toml).map_err(err)?;
