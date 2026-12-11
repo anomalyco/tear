@@ -89,7 +89,7 @@ interface OpenCall {
 
 `id` is assigned by the engine in arrival order, deterministically, so a service action can address it. A call that is answered, ended or cut drops out of `calls`; a request nobody answers stays there.
 
-`body` is `null` when empty, the parsed JSON when the content type contains `json` and it parses, the UTF-8 string when it's valid text, and `{ bytes: "<base64>" }` otherwise.
+`body` is `null` when empty, the parsed JSON value when the content type contains `json` and the bytes are JSON the protocol allows (JSON with newlines comes back compacted), the UTF-8 string when it's valid text — another content type, JSON that doesn't parse, or JSON the protocol forbids (duplicate keys, `__proto__`, `-0`) — and `{ bytes: "<base64>" }` otherwise.
 
 The same `w.calls` is visible in `choices`, `act`, `reply` and `check`. A request that arrives while the app runs shows up on the next step's `choices` and `check`, after the app has settled.
 
