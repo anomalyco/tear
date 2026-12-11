@@ -246,7 +246,7 @@ tear test --host 'bun run my-host.ts' --test adds --replay tpbt1_...
 tear test shop.tear.ts --test adds --listen /tmp/my-host.sock --replay tpbt1_...
 ```
 
-A crate target must depend on `tear-host`; tear builds its binary and runs it as the host, reusing the build unless `--no-build` is given. `--host` takes any command, split like a shell would, and `--listen` is for a host that dials in on `TEAR_SOCKET`. In both cases the host's `describe` lists the tests it serves.
+A crate target must depend on `tear-host`; tear builds its binary and runs it as the host, reusing the build unless `--no-build` is given. It reuses the binary only while every file the last build read is older than it, path dependencies and `#[path]` modules included, so an edit next to the crate is picked up on the next run. `--host` takes any command, split like a shell would, and `--listen` is for a host that dials in on `TEAR_SOCKET`. In both cases the host's `describe` lists the tests it serves.
 
 ### The JSON report
 
