@@ -1029,3 +1029,34 @@ fn campaign_seed_and_token_trial_seed_agree_for_fresh_and_replayed_failures() {
     .failure_dir("none")
     .check();
 }
+
+#[test]
+fn parallel_colliding_saves_preserve_every_successful_write() {
+    let dir = temp_failure_dir("parallel-saves");
+    let ids: Vec<_> = (1..=8)
+        .map(|n| format!("suite{}case", "_".repeat(n)))
+        .collect();
+    let barrier = std::sync::Barrier::new(ids.len());
+    std::thread::scope(|scope| {
+        for id in &ids {
+            scope.spawn(|| {
+                let mut store = FileStore { dir: dir.clone() };
+                let entry = property_entry(
+                    id,
+                    FailureOrigin::plain_assertion(),
+                    property_token_value(1),
+                    false,
+                );
+                barrier.wait();
+                assert!(store.save(id, &[entry]).is_some());
+            });
+        }
+    });
+
+    let saved = ids
+        .iter()
+        .filter(|id| !load_entries(&dir, id).unwrap().is_empty())
+        .count();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(saved, ids.len(), "some successful saves were lost");
+}

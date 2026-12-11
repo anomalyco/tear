@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tear_pbt_core::failure_db::{sanitize_test_id, sort_entries};
 use tear_pbt_core::runner::profile::{parse_max_runs, parse_seed_str, EnvOverrides};
@@ -184,6 +185,11 @@ impl FailureStore for FileStore {
 
     fn save(&mut self, test_id: &str, entries: &[FailureDbEntry]) -> Option<String> {
         let path = self.path(test_id);
+        // Atomic rename protects readers, but parallel cargo test threads could both read
+        // the old entries and overwrite each other's updates. Serialize the whole
+        // read-modify-write, including pruning, across FileStore instances in this process.
+        static SAVE: Mutex<()> = Mutex::new(());
+        let _guard = SAVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Keep entries another test id left in this shared file; `entries` replaces only this
         // test's own.
         let mut all: Vec<FailureDbEntry> = read_entries(&path)
