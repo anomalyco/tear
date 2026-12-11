@@ -4,8 +4,9 @@
 //!
 //! A host can dial a Unix socket path where the platform has one (protected by the filesystem's
 //! permissions), or a loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT`) everywhere: an
-//! Android emulator, a tunnel or `adb reverse` reach the same listener. TCP is loopback-only
-//! unless a caller passes a non-loopback address straight to [`SocketLink::listen_addr`].
+//! Android emulator, a tunnel or `adb reverse` reach the same listener. TCP is always
+//! loopback-only: both [`parse_listen_target`] and [`SocketLink::listen_addr`] refuse any other
+//! address, so there is no caller that can bind one.
 
 use super::{format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins};
 use std::collections::BTreeMap;
@@ -60,28 +61,34 @@ pub fn parse_listen_target(raw: &str) -> Result<ListenTarget, String> {
             "--listen {raw}: tcp:// needs an address like 127.0.0.1:0"
         ));
     }
-    if let Ok(addr) = rest.parse::<SocketAddr>() {
-        if !addr.ip().is_loopback() {
-            return Err(loopback_only(rest));
-        }
-        return Ok(ListenTarget::Tcp(addr));
-    }
-    if let Some((host, port)) = rest.rsplit_once(':') {
-        if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
-            let Ok(port) = port.parse::<u16>() else {
-                return Err(format!(
-                    "--listen {rest}: {port} is not a TCP port (0-65535)"
-                ));
-            };
-            let addr = if host == "localhost" {
-                SocketAddr::from(([127, 0, 0, 1], port))
-            } else {
-                match host.parse::<IpAddr>() {
-                    Ok(ip) if ip.is_loopback() => SocketAddr::new(ip, port),
-                    _ => return Err(loopback_only(rest)),
-                }
-            };
+    // A value with a path separator (or a leading `.`/`~`) names a socket path, never a
+    // `HOST:PORT`: `/tmp/tear:1` is a file called `tear:1` in /tmp, not a TCP listener on a
+    // host called `/tmp/tear`. Only a value with no path in it can be an address.
+    let pathish = rest.contains('/') || rest.starts_with('~') || rest.starts_with('.');
+    if !pathish {
+        if let Ok(addr) = rest.parse::<SocketAddr>() {
+            if !addr.ip().is_loopback() {
+                return Err(loopback_only(rest));
+            }
             return Ok(ListenTarget::Tcp(addr));
+        }
+        if let Some((host, port)) = rest.rsplit_once(':') {
+            if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
+                let Ok(port) = port.parse::<u16>() else {
+                    return Err(format!(
+                        "--listen {rest}: {port} is not a TCP port (0-65535)"
+                    ));
+                };
+                let addr = if host == "localhost" {
+                    SocketAddr::from(([127, 0, 0, 1], port))
+                } else {
+                    match host.parse::<IpAddr>() {
+                        Ok(ip) if ip.is_loopback() => SocketAddr::new(ip, port),
+                        _ => return Err(loopback_only(rest)),
+                    }
+                };
+                return Ok(ListenTarget::Tcp(addr));
+            }
         }
     }
     if tcp_prefixed || matches!(rest, "localhost" | "127.0.0.1" | "[::1]" | "::1") {

@@ -102,7 +102,9 @@ fn tcp_dial_addr(raw: &str) -> io::Result<Option<std::net::SocketAddr>> {
     let prefixed = text.starts_with("tcp://");
     let rest = text.strip_prefix("tcp://").unwrap_or(text);
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    if !prefixed && !names_a_port(rest) {
+    // A value with a path separator (or a leading `.`/`~`) is a socket path, not `HOST:PORT`:
+    // `/tmp/tear:1` is a file, and must dial as one.
+    if !prefixed && (names_a_path(rest) || !names_a_port(rest)) {
         return Ok(None);
     }
     let addr = parse_dial_addr(raw, rest)?;
@@ -113,6 +115,11 @@ fn tcp_dial_addr(raw: &str) -> io::Result<Option<std::net::SocketAddr>> {
         )));
     }
     Ok(Some(addr))
+}
+
+/// Whether the value names a socket path rather than an address.
+fn names_a_path(text: &str) -> bool {
+    text.contains('/') || text.starts_with('~') || text.starts_with('.')
 }
 
 /// Whether the value looks like `HOST:PORT` with a numeric port (so a TCP address, not a path).
@@ -1055,5 +1062,26 @@ fn serve_on_inner(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tcp_dial_addr;
+
+    /// A value with a path in it is a socket path, even when its file name ends in `:digits`
+    /// (a port-shaped suffix must not turn a path into an address).
+    #[test]
+    fn a_socket_path_ending_in_digits_is_not_a_tcp_address() {
+        for path in ["/tmp/tear:1", "./a:1", "../a:1", "~/tear:1"] {
+            assert_eq!(tcp_dial_addr(path).unwrap(), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_loopback_address_is_still_tcp() {
+        let want = Some("127.0.0.1:9000".parse().unwrap());
+        assert_eq!(tcp_dial_addr("127.0.0.1:9000").unwrap(), want);
+        assert_eq!(tcp_dial_addr("tcp://localhost:9000").unwrap(), want);
     }
 }

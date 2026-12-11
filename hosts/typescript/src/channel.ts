@@ -38,6 +38,11 @@ function tcpTarget(target: string): { host: string; port: number } | undefined {
   const prefixed = text.startsWith("tcp://");
   let rest = prefixed ? text.slice("tcp://".length) : text;
   if (rest.endsWith("/")) rest = rest.slice(0, -1);
+  // A value with a path separator (or a leading `.`/`~`) is a socket path, not `HOST:PORT`:
+  // `/tmp/tear:1` is a file, and must dial as one.
+  if (!prefixed && (rest.includes("/") || rest.startsWith(".") || rest.startsWith("~"))) {
+    return undefined;
+  }
   let host: string | undefined;
   let port: string | undefined;
   const bracketed = /^\[(.+)\]:(\d+)$/.exec(rest);

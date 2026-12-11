@@ -89,6 +89,37 @@ fn parse_listen_target_takes_a_path_where_unix_sockets_exist() {
         parse_listen_target("/tmp/a:b.sock").unwrap(),
         ListenTarget::Unix("/tmp/a:b.sock".into())
     );
+    // Nor is a path whose file name ends in :digits: it has a path separator, so it is a path.
+    for path in ["/tmp/a:1234", "./a:1", "../a:1", "~/tear:1"] {
+        assert_eq!(
+            parse_listen_target(path).unwrap(),
+            ListenTarget::Unix(path.into()),
+            "{path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unix_socket_path_ending_in_digits_binds() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["tear:1", "a:1234"] {
+        let path = dir.path().join(name);
+        let mut link = SocketLink::listen_on(&path.display().to_string())
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(link.path(), Some(path.as_path()));
+        // A host that dials the same string is taken, so the path really is the listener.
+        let dial = path.clone();
+        let host = thread::spawn(move || {
+            let mut stream = std::os::unix::net::UnixStream::connect(&dial).unwrap();
+            stream
+                .write_all(&encode_hello(&Hello::host("main")))
+                .unwrap();
+            stream
+        });
+        link.start(0, None).expect("the host is taken");
+        drop(host.join().unwrap());
+    }
 }
 
 #[test]
