@@ -830,6 +830,50 @@ fn a_rust_crate_is_rebuilt_after_a_path_dependency_edit_and_reused_when_unchange
 }
 
 #[test]
+fn a_rerun_if_changed_dot_host_is_not_rebuilt_when_unchanged() {
+    let project = rust_host_with_a_path_dependency();
+    std::fs::write(
+        project.path().join("host/build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=.\");\n}\n",
+    )
+    .unwrap();
+    let manifest = project.path().join("host/Cargo.toml");
+    let manifest = manifest.to_str().unwrap().to_owned();
+    let target = project.path().join("host/target");
+    let bin = target.join("debug").join(format!(
+        "tear-cli-test-host{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let run = || {
+        Command::new(tear_bin())
+            .args(["--json", "test", &manifest, "--runs", "3"])
+            .current_dir(project.path())
+            .env("CARGO_TARGET_DIR", &target)
+            .output()
+            .unwrap()
+    };
+
+    let first = json(&run(), 0);
+    assert_eq!(first["status"], "pass", "{first}");
+    let built = std::fs::metadata(&bin).unwrap().modified().unwrap();
+
+    // The build script names the crate root, which contains `target/`: the files cargo writes
+    // there after linking must not make the binary stale.
+    let again = run();
+    json(&again, 0);
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        !said.contains("Compiling"),
+        "cargo rebuilt the host: {said}"
+    );
+    assert_eq!(
+        std::fs::metadata(&bin).unwrap().modified().unwrap(),
+        built,
+        "nothing changed, so the binary must not be rebuilt"
+    );
+}
+
+#[test]
 fn a_host_command_serves_its_tests_to_tear() {
     let root = repo_root();
     // Build the fixture once so --host has a binary.

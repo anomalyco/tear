@@ -246,9 +246,11 @@ fn resolve_target_dir(manifest: &Path) -> PathBuf {
 /// next to the binary (`<bin>.d`): the crate's sources and build script, its path
 /// dependencies' and `#[path]` modules, and the files a build script names with
 /// `rerun-if-changed`. A binary without one, with a file it names gone or newer, or built from
-/// another crate with the same binary name, is rebuilt.
+/// another crate with the same binary name, is rebuilt. Entries under the target directory are
+/// not inputs: cargo writes them after linking, even when a build script names the crate root.
 fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
     let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+    let target_dir = resolve_target_dir(manifest);
     // Cargo's list leaves out the manifest, and a build script's inputs when it names none:
     // cargo then reruns it for any change in the package, so the crate's `src/` is watched.
     // The lockfile is not: a touch that keeps its content builds nothing, so the binary would
@@ -256,23 +258,26 @@ fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
     let mut own = vec![manifest.to_path_buf()];
     own.extend(Some(dir.join("src")).filter(|src| src.is_dir()));
     bins.iter().all(|bin| {
-        let Some(built) = newest_mtime(bin) else {
+        let Some(built) = newest_mtime(bin, &target_dir) else {
             return false;
         };
         let Ok(dep_info) = fs::read_to_string(bin.with_extension("d")) else {
             return false;
         };
         let read = dep_info_paths(&dep_info);
-        read.iter().any(|p| p.starts_with(dir))
+        read.iter()
+            .any(|p| p.starts_with(dir) && !p.starts_with(&target_dir))
             && read
                 .iter()
                 .chain(&own)
-                .all(|p| newest_mtime(p).is_some_and(|t| t <= built))
+                .filter(|p| !p.starts_with(&target_dir))
+                .all(|p| newest_mtime(p, &target_dir).is_some_and(|t| t <= built))
     })
 }
 
-/// A file's mtime, or for a directory the newest of its own and everything inside it.
-fn newest_mtime(path: &Path) -> Option<SystemTime> {
+/// A file's mtime, or for a directory the newest of its own and everything inside it but
+/// `skip` (the target directory, which cargo writes to).
+fn newest_mtime(path: &Path, skip: &Path) -> Option<SystemTime> {
     let meta = fs::metadata(path).ok()?;
     let own = meta.modified().ok()?;
     if !meta.is_dir() {
@@ -280,7 +285,10 @@ fn newest_mtime(path: &Path) -> Option<SystemTime> {
     }
     let mut newest = own;
     for entry in fs::read_dir(path).ok()?.flatten() {
-        newest = newest.max(newest_mtime(&entry.path())?);
+        if entry.path().starts_with(skip) {
+            continue;
+        }
+        newest = newest.max(newest_mtime(&entry.path(), skip)?);
     }
     Some(newest)
 }
@@ -455,6 +463,37 @@ mod tests {
         // No dep-info: cargo decides.
         fs::remove_file(bin.with_extension("d")).unwrap();
         assert!(!bins_are_fresh(&manifest, &[bin]));
+    }
+
+    #[test]
+    fn a_listed_crate_root_does_not_watch_cargos_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let src = write_at(&host.join("src/main.rs"), "", at(100));
+        let manifest = write_at(&host.join("Cargo.toml"), "", at(100));
+        let bin = write_at(&host.join("target/debug/host"), "", at(300));
+        // `rerun-if-changed=.` puts the crate root in the dep-info.
+        write_at(
+            &bin.with_extension("d"),
+            &format!("{}: {} {}\n", bin.display(), host.display(), src.display()),
+            at(300),
+        );
+        // Cargo writes these into `target/` after linking.
+        write_at(&host.join("target/CACHEDIR.TAG"), "", at(400));
+        write_at(
+            &host.join("target/debug/.fingerprint/host.json"),
+            "{}",
+            at(400),
+        );
+        set_mtime(&host, at(100));
+        assert!(
+            bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            "files cargo writes into the target dir are not inputs, even when a build script names the crate root"
+        );
+
+        // A file under the listed directory that is not under `target` still rebuilds.
+        write_at(&host.join("src/main.rs"), "fn main() {}", at(500));
+        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
     }
 
     #[test]
