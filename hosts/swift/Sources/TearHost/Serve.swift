@@ -37,15 +37,10 @@ private final class LockedWriter: @unchecked Sendable {
 
 /// Writes whole frames to a file descriptor: one write loop per frame, no `FileHandle` copy and no
 /// buffering that could hold a reply back.
-private let ignoreSigpipeOnce: Void = {
-    _ = signal(SIGPIPE, SIG_IGN)
-}()
-
 private final class ProtocolFileWriter: @unchecked Sendable {
     private let fd: Int32
 
     init(fileDescriptor: Int32) {
-        _ = ignoreSigpipeOnce
         self.fd = fileDescriptor
     }
 
@@ -151,19 +146,39 @@ public func channelFDs(_ value: String?) -> (read: Int32, write: Int32)? {
     return (r, w)
 }
 
-/// Writes all of `bytes` to `fd`, retrying partial writes and EINTR.
-func writeAll(_ fd: Int32, _ bytes: [UInt8]) {
+/// One write to `fd`, with a peer that is already gone kept from raising `SIGPIPE` on the write
+/// itself: Linux takes `MSG_NOSIGNAL`, and Darwin's `SO_NOSIGPIPE` is set by `writeAll`.
+private func writeSome(_ fd: Int32, _ base: UnsafeRawPointer, _ count: Int) -> Int {
+    #if canImport(Glibc)
+    // `send` carries the flag, but only sockets do: a pipe or a file falls back to `write`.
+    let sent = send(fd, base, count, Int32(MSG_NOSIGNAL))
+    if sent >= 0 || errno != ENOTSOCK { return sent }
+    #endif
+    return write(fd, base, count)
+}
+
+/// Writes all of `bytes` to `fd`, retrying partial writes and EINTR, and returns false when the
+/// write fails (a peer that hung up, most of the time). The failure is reported to the caller
+/// instead of raising `SIGPIPE`, so no host app's signal disposition is replaced.
+@discardableResult
+func writeAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
+    #if canImport(Darwin)
+    // A descriptor option, set before the first byte of this frame: it covers every write below.
+    var one: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    #endif
     var offset = 0
     while offset < bytes.count {
-        let n = bytes[offset...].withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        let n = bytes[offset...].withUnsafeBytes { writeSome(fd, $0.baseAddress!, $0.count) }
         if n > 0 {
             offset += n
         } else if n < 0 && errno == EINTR {
             continue
         } else {
-            return
+            return false
         }
     }
+    return true
 }
 
 /// The hello line a host sends after dialing tear's socket, with `name` escaped as JSON.
@@ -441,6 +456,10 @@ public func serveTests(_ tests: [AnyTearTest]) -> Never {
     // The app's stdout is a pipe to tear's trial log: flush it line by line, not when the
     // buffer fills or the process exits.
     tear_host_line_buffer_stdout()
+    // This entry point owns the process and exits when the run ends, so a global guard is in
+    // scope here: tear usually hands a process a pipe, and no per-write flag covers one. The
+    // non-exiting entry points below never touch the disposition.
+    _ = signal(SIGPIPE, SIG_IGN)
     let channel: TearChannel
     do {
         channel = try selectTearChannel(env)
