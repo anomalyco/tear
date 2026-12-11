@@ -319,10 +319,26 @@ fn resolve_label(d: &ReplayDecision, names: &[String]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn compare_numeric(a: &str, b: &str) -> Ordering {
+    let a_trim = a.trim_start_matches('0');
+    let b_trim = b.trim_start_matches('0');
+    a_trim
+        .len()
+        .cmp(&b_trim.len())
+        .then_with(|| a_trim.cmp(b_trim))
+        .then_with(|| a.len().cmp(&b.len()))
+}
+
 fn compare_ids(a: &str, b: &str) -> Ordering {
-    match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(x), Ok(y)) => x.cmp(&y),
-        _ => a.cmp(b),
+    match (is_ascii_digits(a), is_ascii_digits(b)) {
+        (true, true) => compare_numeric(a, b),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.cmp(b),
     }
 }
 
@@ -551,5 +567,31 @@ mod tests {
             "charge",
             "the index now points at an audit choice"
         );
+    }
+
+    #[test]
+    fn order_is_a_strict_total_order_across_mixed_and_leading_zero_ids() {
+        let s = StepScheduler::default();
+        // Previously ["10", "1a", "2"] formed a cycle ("10" < "1a" < "2" < "10")
+        // and ["0", "00"] compared equal, making order() input-order-dependent.
+        let cases = [
+            vec!["1a", "2", "10"],
+            vec!["1a", "10", "2"],
+            vec!["10", "1a", "2"],
+            vec!["2", "10", "1a"],
+        ];
+        let want = vec!["2", "10", "1a"];
+        for ids in cases {
+            let ts = tasks(&ids);
+            let got: Vec<&str> = s.order(&ts).into_iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(got, want, "input={ids:?}");
+        }
+
+        let z1 = tasks(&["00", "0", "+1", "18446744073709551616", "9"]);
+        let z2 = tasks(&["+1", "9", "0", "18446744073709551616", "00"]);
+        let o1: Vec<&str> = s.order(&z1).into_iter().map(|t| t.id.as_str()).collect();
+        let o2: Vec<&str> = s.order(&z2).into_iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(o1, vec!["0", "00", "9", "18446744073709551616", "+1"]);
+        assert_eq!(o1, o2);
     }
 }

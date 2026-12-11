@@ -18,13 +18,18 @@ const MAX_LOGGED_DECISIONS = 4_096;
 
 const nameOf = (t: TaskRef): string => t.label ?? t.id;
 
+const NUMERIC_ID = /^[0-9]+$/;
+
 function compareIds(a: string, b: string): number {
-  const numeric = /^[0-9]+$/;
-  if (numeric.test(a) && numeric.test(b)) {
+  const aNum = NUMERIC_ID.test(a);
+  const bNum = NUMERIC_ID.test(b);
+  if (aNum && bNum) {
     const x = BigInt(a);
     const y = BigInt(b);
-    return x < y ? -1 : x > y ? 1 : 0;
+    if (x !== y) return x < y ? -1 : 1;
+    return a.length - b.length;
   }
+  if (aNum !== bNum) return aNum ? -1 : 1;
   return a < b ? -1 : a > b ? 1 : 0;
 }
 

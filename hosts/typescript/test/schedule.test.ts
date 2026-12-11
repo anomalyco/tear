@@ -115,6 +115,33 @@ describe("StepScheduler", () => {
     expect(run({ replay: saved })).toBe("cashback");
     expect(run({ replay: saved.map(({ at, pick }) => ({ at, pick })) })).toBe("charge");
   });
+
+  test("order is a strict total order across mixed numeric, leading-zero, and alphanumeric ids", () => {
+    const s = new StepScheduler();
+    s.begin(undefined);
+    for (const perm of [
+      ["1a", "2", "10"],
+      ["1a", "10", "2"],
+      ["10", "1a", "2"],
+      ["2", "10", "1a"],
+    ]) {
+      expect(s.order(tasks(...perm)).map((t) => t.id)).toEqual(["2", "10", "1a"]);
+    }
+    expect(s.order(tasks("00", "0", "+1", "18446744073709551616", "9")).map((t) => t.id)).toEqual([
+      "0",
+      "00",
+      "9",
+      "18446744073709551616",
+      "+1",
+    ]);
+    expect(s.order(tasks("+1", "9", "0", "18446744073709551616", "00")).map((t) => t.id)).toEqual([
+      "0",
+      "00",
+      "9",
+      "18446744073709551616",
+      "+1",
+    ]);
+  });
 });
 
 describe("schedule on the wire", () => {
