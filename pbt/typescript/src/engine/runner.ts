@@ -57,7 +57,8 @@ function callProperty<Args extends unknown[]>(
     try {
       const ret = fn(...args, cx);
       if (ret && typeof (ret as PromiseLike<unknown>).then === "function") {
-        return (ret as Promise<unknown>).then(
+        // Normalize foreign promises and thenables before the driver tests instanceof Promise.
+        return Promise.resolve(ret).then(
           (): CallResult => ({ status: "pass" }),
           (error: unknown): CallResult =>
             error instanceof FilterRejectedError ? { status: "rejected" } : { status: "failed", error },
