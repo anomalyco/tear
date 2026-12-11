@@ -15,10 +15,14 @@ pub use tear_pbt_core::{assume, prop_assert, prop_assert_eq, prop_assert_ne};
 pub use tear_pbt_macros::{test, Arbitrary};
 
 mod block_on;
+mod quiet;
 mod std_env;
 
 pub use block_on::block_on;
-pub use std_env::{now_utc_iso8601, os_entropy_seed, resolve_failure_dir, FileStore, StdEnv};
+pub use std_env::{
+    now_utc_iso8601, os_entropy_seed, resolve_failure_dir, FileStore, StdEnv,
+    PHASE3_BUDGET_PER_RUN_MS,
+};
 
 /// Constructs a property over a generator or tuple of generators (§5.1) that runs in
 /// [`StdEnv`]: `.check()` saves failures to `.tear-failures/` and honours `PBT_*`.

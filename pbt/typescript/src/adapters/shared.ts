@@ -1,3 +1,4 @@
+import path from "node:path";
 import { UsageError } from "../engine/context.ts";
 import { type PropertyOptions } from "../engine/profile.ts";
 import { Property } from "../property.ts";
@@ -6,14 +7,36 @@ export type RunnableProperty = Property<any, any>;
 export type RunnablePropertyInput = RunnableProperty | (() => RunnableProperty);
 
 /**
+ * What an adapter knows about the run when it builds a replay command. The test file is only
+ * known when the runner exposes it (Vitest's test state, node:test's entry script); without it
+ * the command names the runner alone, which can collect a different suite than the one that
+ * failed (and skip every test in it).
+ */
+export interface ReplayContext {
+  /** Absolute path of the test file that registered the property, when the runner tells. */
+  readonly testFile?: string;
+}
+
+/**
  * The runner command printed in replay instructions, or a builder for it from the test name.
  * A builder lets an adapter scope the command to one test (§12.2).
  */
-export type DefaultTestCommand = string | ((testName: string) => string);
+export type DefaultTestCommand = string | ((testName: string, ctx: ReplayContext) => string);
 
 /** Quotes one shell argument, POSIX style. */
 export function shellQuote(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * A path for a replay command: relative to the working directory when it is under it, so the
+ * printed line is short and copy-pastes from where the test ran, and absolute otherwise.
+ * Shell-quoted either way.
+ */
+export function replayCommandPath(file: string): string {
+  const rel = path.relative(process.cwd(), file);
+  const inside = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return shellQuote(inside ? rel : file);
 }
 
 /** Escapes a literal string for use inside a regular expression. */
@@ -119,15 +142,21 @@ function parsePropTestArgs(
 export function createPropTest(
   resolveHostTest: () => HostTestFn,
   defaultTestCommand: DefaultTestCommand,
+  resolveTestFile?: () => string | undefined,
 ): PropTestFn {
   const makeRunner = (
     name: string,
     opts: AdapterTestOptions,
     propInput: RunnablePropertyInput,
   ): (() => Promise<void>) => {
-    const command =
-      typeof defaultTestCommand === "function" ? defaultTestCommand(name) : defaultTestCommand;
     return async () => {
+      // Resolved inside the test, where the runner knows its test file (Vitest's expect state and
+      // node:test's entry script only exist there).
+      const testFile = resolveTestFile?.();
+      const command =
+        typeof defaultTestCommand === "function"
+          ? defaultTestCommand(name, { testFile })
+          : defaultTestCommand;
       const prop = typeof propInput === "function" ? propInput() : propInput;
       if (!isRunnableProperty(prop)) {
         throw new UsageError(

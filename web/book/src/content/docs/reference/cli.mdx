@@ -472,7 +472,7 @@ tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift] [--tear-pa
 | `<DIR>` | required | A new or empty directory. Its name must start with an ASCII letter or digit and contain only `A-Z a-z 0-9 _ -`. |
 | `--kind <test\|pbt\|host>` | `test`, or `pbt` when `--lang` is given | What to scaffold. `test` writes a `*.tear.ts` file and its `package.json`; `pbt` a property-testing project; `host` a host process serving a `Test`. |
 | `--lang <typescript\|rust\|swift>` | `typescript` | Language for `pbt` and `host`. `ts` and `rs` are accepted. A test is always TypeScript. |
-| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Host scaffolds fail when it can't be found. |
+| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Without one, TypeScript scaffolds use the npm package and Rust ones the release's Git tag; a Swift host scaffold fails. A checkout in cargo's source cache (`$CARGO_HOME/git/checkouts`, where `cargo install --git` builds from) is never used, so an installed CLI writes dependencies you can commit. |
 
 | Kind and language | Printed next command |
 |---|---|

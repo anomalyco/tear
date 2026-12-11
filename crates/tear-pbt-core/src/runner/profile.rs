@@ -178,6 +178,12 @@ pub struct EnvOverrides {
     pub max_value_chars: Option<usize>,
     /// `PBT_MAX_RUNS` (§5.2, §12.1): replaces `max_runs` from the profile and from code.
     pub max_runs: Option<usize>,
+    /// Makes the built-in `pr` profile's Phase 3 budget grow with the run count (§8.2): this
+    /// many milliseconds per run, never below the profile's own budget. `None` (the default)
+    /// keeps the profile's budget as it is. The Rust `cargo test` environment sets it, so
+    /// `PBT_MAX_RUNS` or `.runs(n)` sizes the budget with the search instead of leaving the
+    /// 30s budget `pr` was given for 100 runs in place.
+    pub phase3_budget_per_run_ms: Option<u64>,
 }
 
 /// Parses `PBT_MAX_RUNS` (§12.1): a positive decimal integer; blank means unset.

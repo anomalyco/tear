@@ -326,7 +326,9 @@ Run with `node --test --experimental-transform-types` (Node.js 22.7 or later, or
 
 All four support `propTest.skip`, `propTest.only` and `propTest.todo`. A failure throws an error whose message is the full report, so your runner shows it like any failed assertion.
 
-For Mocha, AVA, Deno or a runner without an adapter module, bind its test function with `createPropTest` from `@anomaly/tear/pbt`, passing the command to print in the replay line: a string, or a `(testName) => string` builder that scopes the command to the failing test (as the built-in adapters do).
+The replay line names the failing test and, where the runner reports it, the file the test lives in: `npx vitest run 'test/duration.tear.ts' -t '…$'`, and for `node:test` the file plus the loader and TypeScript flags its process ran with (`node --import tsx --test --test-name-pattern '…$' 'checks/rates.node.ts'`). A file-scoped replay can only run that file, so it cannot collect another suite, skip every test in it and exit 0. A Vitest project that runs its properties under its own `--config` should pass `testCommand` with that config: Vitest does not hand the config file to the test process, so the printed line would otherwise use the project's default config, which rejects the file with "No test files found".
+
+For Mocha, AVA, Deno or a runner without an adapter module, bind its test function with `createPropTest` from `@anomaly/tear/pbt`, passing the command to print in the replay line: a string, or a `(testName, ctx) => string` builder that scopes the command to the failing test and, when the runner reports it, to `ctx.testFile` (as the built-in adapters do). Its third argument, `resolveTestFile`, supplies the file when your runner does not.
 
 ```ts
 import { createPropTest } from "@anomaly/tear/pbt";
