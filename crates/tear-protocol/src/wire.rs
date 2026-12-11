@@ -454,8 +454,11 @@ impl PartialEq for OpenCall {
 impl Eq for OpenCall {}
 
 /// Decodes a raw request body into an [`OpenCall::body`]: `null` when empty, the parsed JSON
-/// when the content type says JSON and it parses, a UTF-8 string when it is valid text, and
-/// `{"bytes": "<base64>"}` otherwise.
+/// value when the content type says JSON and it is JSON the protocol allows, a UTF-8 string when
+/// it is valid text, and `{"bytes": "<base64>"}` otherwise. JSON with newlines is re-serialized
+/// compactly, so it can never split an NDJSON frame, and JSON that parses but the protocol forbids
+/// (duplicate object keys, a `__proto__` key, `-0.0`) comes through as that UTF-8 string, not as
+/// a value `encode_request` would refuse.
 pub fn decode_open_call_body(content_type: Option<&str>, bytes: &[u8]) -> Box<RawValue> {
     let raw = |text: String| RawValue::from_string(text).expect("a JSON value serializes");
     if bytes.is_empty() {
@@ -463,8 +466,19 @@ pub fn decode_open_call_body(content_type: Option<&str>, bytes: &[u8]) -> Box<Ra
     }
     let is_json = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
     if let Ok(text) = std::str::from_utf8(bytes) {
-        if is_json && serde_json::from_str::<serde_json::Value>(text).is_ok() {
-            return raw(text.to_owned());
+        if is_json {
+            if let Ok(candidate) = RawValue::from_string(text.to_owned()) {
+                if validate_raw_json(&candidate).is_ok() {
+                    if !text.contains(['\n', '\r']) {
+                        return candidate;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate.get()) {
+                        if let Ok(compact) = serde_json::to_string(&val) {
+                            return raw(compact);
+                        }
+                    }
+                }
+            }
         }
         return raw(serde_json::to_string(text).expect("a string serializes"));
     }
@@ -3114,6 +3128,49 @@ mod tests {
             decode_open_call_body(None, "pong ☃".as_bytes()).get(),
             r#""pong ☃""#
         );
+        // Pretty-printed JSON must be compacted so NDJSON frames never contain embedded newlines.
+        let pretty = decode_open_call_body(Some("application/json"), b"{\n  \"a\": 1\n}");
+        assert_eq!(pretty.get(), r#"{"a":1}"#);
+        let req = Request::Choices {
+            now_ns: 0,
+            calls: vec![OpenCall {
+                id: "llm#1".to_owned(),
+                service: "llm".to_owned(),
+                method: "POST".to_owned(),
+                path: "/v1/chat".to_owned(),
+                headers: BTreeMap::new(),
+                body: pretty,
+                started: true,
+            }],
+        };
+        let wire = encode_request(1, &req).expect("compacted JSON open call encodes");
+        assert!(!wire[..wire.len() - 1].contains(&b'\n'));
+        assert!(decode_request(&wire, Limits::default()).is_ok());
+
+        // Protocol-forbidden JSON (duplicate keys, __proto__, -0.0) falls back to the UTF-8
+        // string so encode_request never rejects an HTTP body observed from a real app.
+        for (bad, want) in [
+            (br#"{"a":1,"a":2}"#.as_slice(), r#""{\"a\":1,\"a\":2}""#),
+            (br#"{"__proto__":1}"#.as_slice(), r#""{\"__proto__\":1}""#),
+            (br#"-0.0"#.as_slice(), r#""-0.0""#),
+        ] {
+            let body = decode_open_call_body(Some("application/json"), bad);
+            assert_eq!(body.get(), want);
+            let req = Request::Choices {
+                now_ns: 0,
+                calls: vec![OpenCall {
+                    id: "llm#1".to_owned(),
+                    service: "llm".to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/v1/chat".to_owned(),
+                    headers: BTreeMap::new(),
+                    body,
+                    started: true,
+                }],
+            };
+            let wire = encode_request(1, &req).expect("fallback text open call encodes");
+            assert!(decode_request(&wire, Limits::default()).is_ok());
+        }
     }
 
     #[test]

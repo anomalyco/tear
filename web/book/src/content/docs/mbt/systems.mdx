@@ -190,7 +190,7 @@ A call is what a host opened at a stand-in service: `{ id, service, method, path
 { llm: { call: "llm#1", part: reply.sseJson({ delta: "Hel" }) } }
 ```
 
-`started` is false until the first bytes go out. `body` is `null` when empty, the parsed JSON when the content type is JSON and it parses, the UTF-8 string when it's valid text, and `{ bytes: "<base64>" }` otherwise. A call that is answered, ended or cut drops out of `calls`; a request nobody answers stays there, and the test can assert on it.
+`started` is false until the first bytes go out. `body` is `null` when empty, the parsed JSON value when the content type is JSON and the bytes are JSON the protocol allows (JSON with newlines comes back compacted), the UTF-8 string when it's valid text — another content type, JSON that doesn't parse, or JSON the protocol forbids (duplicate keys, `__proto__`, `-0`) — and `{ bytes: "<base64>" }` otherwise. A call that is answered, ended or cut drops out of `calls`; a request nobody answers stays there, and the test can assert on it.
 
 `reply.*` builds parts: `reply.json`, `reply.sseHead`, `reply.sseJson`, `reply.ndjsonHead`, `reply.ndjson`, `reply.shellExit`, `reply.end` and `reply.cut` among them. [External services](/tear-docs/mbt/external-services/) has the whole list.
 

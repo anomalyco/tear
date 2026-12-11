@@ -57,7 +57,7 @@ Each request has a timeout: 10 seconds by default (`TEAR_CALL_TIMEOUT_MS` overri
 - Every frame is a JSON object with `"v": 4` and an `id`. tear numbers requests `1, 2, 3, …` on a connection: `describe` comes first, and each trial starts with `open`. A reply carries its request's id. Ids stay below 2^53 so a JavaScript host reads them exactly.
 - **Clock and sequence values are decimal strings:** `seed`, `nowNs`, `tNs`, `nextTimerNs`, `timers` values and a message's `seq` are u64 values written as strings (`"1767225600000000000"`), because a JSON number loses precision past 2^53 in JavaScript. Digits only, no sign, no leading zeros.
 - **Time is tear's.** `nowNs` is tear's clock, Unix-epoch nanoseconds, starting at `1767225600000000000` (2026-01-01T00:00:00Z). A host reads it; it never moves its own clock past it, and it never goes backwards. A host that runs its own clock slightly ahead may report the node's `nowNs` in a reply, and tear catches up to it.
-- **App values travel as raw JSON:** an action, a result, a snapshot, an event's data, a request body. tear passes them on byte for byte.
+- **App values travel as raw JSON:** an action, a result, a snapshot, an event's data. tear passes them on byte for byte. A request body's JSON is the exception: JSON with newlines is re-serialized compactly so it can never split a frame (see `body` below).
 - **Decoding is strict** on both sides: an unknown field, a missing one, a number where a decimal string belongs, a duplicate JSON key, `-0` or `__proto__` is a malformed frame. Lines may end in `\r\n`; leading and trailing ASCII whitespace is ignored.
 - **Frames are capped** at 1 MiB and 64 levels of nesting. A larger frame may be split into `{"v":4,"chunk":{"id":"…","seq":0,"total":2,"data":"<base64>"}}` lines by either side; the helper reassembles them. A line that isn't a JSON object is stray output.
 
@@ -97,9 +97,11 @@ Each request has a timeout: 10 seconds by default (`TEAR_CALL_TIMEOUT_MS` overri
 | Body bytes | `body` |
 |---|---|
 | empty | `null` |
-| content type contains `json`, and the bytes parse | the parsed JSON value |
-| valid UTF-8 | the string |
+| content type contains `json`, and the bytes are JSON the protocol allows | the parsed JSON value |
+| valid UTF-8: another content type, or JSON that doesn't parse, or JSON the protocol forbids | the string |
 | anything else | `{"bytes": "<base64>"}` |
+
+JSON with newlines is re-serialized compactly, so a pretty-printed body cannot split a frame; it is the parsed value, not the bytes the app sent. JSON that parses but is not a protocol value — duplicate object keys, a `__proto__` key, `-0` — comes through as its UTF-8 string, so a frame never fails over a body a real app sent.
 
 ## Replies (host → tear)
 
