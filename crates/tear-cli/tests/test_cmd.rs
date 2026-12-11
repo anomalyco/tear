@@ -11,8 +11,8 @@ use std::process::{Child, Command, Output};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use support::{
-    fixtures, json, printed_replay, repo_root, rust_host_bin, rust_host_manifest, said, tear_bin,
-    Project,
+    fixture, fixtures, json, printed_replay, repo_root, rust_host_bin, rust_host_manifest, said,
+    tear_bin, Project,
 };
 
 fn run_tear(cwd: &Path, args: &[&str]) -> Output {
@@ -739,6 +739,94 @@ fn a_rust_crate_is_rebuilt_when_a_path_dependency_changes() {
     json(&again, 1);
     let said = String::from_utf8_lossy(&again.stderr);
     assert!(!said.contains("Finished"), "cargo ran: {said}");
+}
+
+/// The layout the issue reports: a host crate whose app is a path dependency next to it
+/// (`step = { path = "../rust-host-step" }`), copied so a test may edit the app.
+fn rust_host_with_a_path_dependency() -> tempfile::TempDir {
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&fixture("rust-host"), &dir.path().join("host"));
+    copy_tree(
+        &fixture("rust-host-step"),
+        &dir.path().join("rust-host-step"),
+    );
+    let manifest = dir.path().join("host/Cargo.toml");
+    let raw = std::fs::read_to_string(&manifest).unwrap();
+    let crates = format!("{}/crates/", repo_root().display());
+    let raw = raw.replace("../../../../../crates/", &crates).replace(
+        "[dependencies]\n",
+        "[dependencies]\nstep = { path = \"../rust-host-step\" }\n",
+    );
+    std::fs::write(&manifest, raw).unwrap();
+    let main = dir.path().join("host/src/main.rs");
+    let source = std::fs::read_to_string(&main).unwrap();
+    let counted = "counter.n += if counter.bug && counter.n == 2 { 2 } else { 1 };";
+    assert!(source.contains(counted), "the fixture host changed");
+    std::fs::write(
+        &main,
+        source.replace(
+            counted,
+            "counter.n += if counter.bug && counter.n == 2 { 2 } else { step::STEP };",
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn a_rust_crate_is_rebuilt_after_a_path_dependency_edit_and_reused_when_unchanged() {
+    let project = rust_host_with_a_path_dependency();
+    let manifest = project.path().join("host/Cargo.toml");
+    let manifest = manifest.to_str().unwrap().to_owned();
+    let bin = project.path().join("host/target/debug").join(format!(
+        "tear-cli-test-host{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+
+    let first = json(
+        &run_tear(project.path(), &["test", &manifest, "--runs", "5"]),
+        0,
+    );
+    assert_eq!(first["status"], "pass", "{first}");
+
+    // Nothing changed, so the binary the first run built is the one the second run tests.
+    let built = std::fs::metadata(&bin).unwrap().modified().unwrap();
+    let again = json(
+        &run_tear(project.path(), &["test", &manifest, "--runs", "5"]),
+        0,
+    );
+    assert_eq!(again["status"], "pass", "{again}");
+    assert_eq!(
+        std::fs::metadata(&bin).unwrap().modified().unwrap(),
+        built,
+        "nothing changed, so the binary must not be rebuilt"
+    );
+
+    // The app's step changes: the next run must test the new code, not the old binary.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        project.path().join("rust-host-step/src/lib.rs"),
+        "pub const STEP: u64 = 2;\n",
+    )
+    .unwrap();
+    let changed = json(
+        &run_tear(project.path(), &["test", &manifest, "--runs", "5"]),
+        1,
+    );
+    assert_eq!(operator(&changed), "assert:count-agrees", "{changed}");
+    assert_eq!(changed["failure"]["kind"]["phase"], "check", "{changed}");
 }
 
 #[test]

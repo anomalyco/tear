@@ -469,6 +469,149 @@ mod tests {
         assert!(dep_info_paths("").is_empty());
     }
 
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    /// Writes a file, creating its directory, and gives it and that directory the modification
+    /// time `mtime`: `newest_mtime` counts a directory's own time as well.
+    fn write_at(path: &Path, contents: &str, mtime: SystemTime) -> PathBuf {
+        let parent = path.parent();
+        if let Some(parent) = parent {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        if let Some(parent) = parent {
+            set_mtime(parent, mtime);
+        }
+        path.to_path_buf()
+    }
+
+    /// A crate at `root/host` whose binary is `root/host/target/debug/host`, with a dep-info
+    /// naming `dep_files` as the files its build read.
+    fn crate_with_dep_info(root: &Path, dep_files: &[PathBuf]) -> (PathBuf, PathBuf) {
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let manifest = write_at(
+            &root.join("host/Cargo.toml"),
+            "[package]\nname = \"host\"\n",
+            at(100),
+        );
+        let bin = write_at(&root.join("host/target/debug/host"), "", at(300));
+        let deps = dep_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let dep_info = format!("{}: {deps}\n", bin.display());
+        write_at(&bin.with_extension("d"), &dep_info, at(300));
+        (manifest, bin)
+    }
+
+    #[test]
+    fn a_binary_is_stale_when_a_path_dependency_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = write_at(&root.join("host/src/main.rs"), "", at(100));
+        let dep = write_at(&root.join("lib/src/lib.rs"), "", at(100));
+        let (manifest, bin) = crate_with_dep_info(root, &[src, dep]);
+        let bins = [bin];
+        assert!(bins_are_fresh(&manifest, &bins));
+
+        write_at(
+            &root.join("lib/src/lib.rs"),
+            "pub const X: u64 = 1;",
+            at(400),
+        );
+        assert!(
+            !bins_are_fresh(&manifest, &bins),
+            "a path dependency newer than the binary must rebuild it"
+        );
+    }
+
+    #[test]
+    fn a_file_outside_the_crate_that_the_dep_info_names_is_watched() {
+        // `#[path = "../../app.rs"] mod app;` and a file only `build.rs` reads look like this.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = write_at(&root.join("host/src/main.rs"), "", at(100));
+        let app = write_at(&root.join("app.rs"), "", at(100));
+        let build = write_at(&root.join("host/build.rs"), "", at(100));
+        let (manifest, bin) = crate_with_dep_info(root, &[src, app, build]);
+        let bins = [bin];
+        assert!(bins_are_fresh(&manifest, &bins));
+
+        write_at(&root.join("app.rs"), "fn app() {}", at(400));
+        assert!(
+            !bins_are_fresh(&manifest, &bins),
+            "a #[path] module newer than the binary must rebuild it"
+        );
+        write_at(&root.join("app.rs"), "", at(100));
+        write_at(&root.join("host/build.rs"), "fn main() {}", at(401));
+        assert!(
+            !bins_are_fresh(&manifest, &bins),
+            "build.rs newer than the binary must rebuild it"
+        );
+    }
+
+    #[test]
+    fn a_binary_without_dep_info_from_this_crate_is_not_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (manifest, bin) = crate_with_dep_info(root, &[]);
+        assert!(
+            !bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            "a dep-info that names nothing in the crate did not build this crate's binary"
+        );
+
+        let other = write_at(&root.join("other/src/lib.rs"), "", at(100));
+        write_at(
+            &bin.with_extension("d"),
+            &format!("{}: {}\n", bin.display(), other.display()),
+            at(300),
+        );
+        assert!(
+            !bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            "a same-named binary other crates built into the target dir is not this crate's"
+        );
+
+        fs::remove_file(bin.with_extension("d")).unwrap();
+        assert!(
+            !bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            "no dep-info leaves the binary's sources unknown"
+        );
+
+        let src = write_at(&root.join("host/src/main.rs"), "", at(100));
+        write_at(
+            &bin.with_extension("d"),
+            &format!("{}: {}\n", bin.display(), src.display()),
+            at(300),
+        );
+        assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        fs::remove_file(&src).unwrap();
+        assert!(
+            !bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            "a file its build read that is gone means the binary is stale"
+        );
+    }
+
+    #[test]
+    fn dep_info_paths_name_the_files_after_its_rule() {
+        // Cargo escapes a space as `\ ` and writes a backslash as it is.
+        assert_eq!(
+            dep_info_paths("/t/bin: /t/a.rs /t/b\\ c.rs /t/d\\e.rs\n"),
+            vec![
+                PathBuf::from("/t/a.rs"),
+                PathBuf::from("/t/b c.rs"),
+                PathBuf::from("/t/d\\e.rs"),
+            ]
+        );
+        assert!(dep_info_paths("not a rule").is_empty());
+        assert!(dep_info_paths("").is_empty());
+    }
+
     #[test]
     fn a_crate_is_a_target_only_with_tear_host_as_a_dependency() {
         let manifest =
