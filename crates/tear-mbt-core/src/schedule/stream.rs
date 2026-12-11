@@ -450,7 +450,18 @@ mod tests {
 
     #[test]
     fn draws_like_the_step_scheduler() {
-        for schedule in [
+        // Mixed and leading-zero ids are the ones the old comparators disagreed on. Their order
+        // and the seeded draws are pinned here and in `tear-protocol`'s
+        // `matches_the_typescript_scheduler_draws` (and its TypeScript and Swift twins), so a
+        // drift between the engine, the protocol, the TS host and the Swift host changes a pick.
+        let ts = tasks(&[
+            ("1a", "a"),
+            ("2", "b"),
+            ("10", "c"),
+            ("00", "d"),
+            ("0", "e"),
+        ]);
+        let schedules = [
             Schedule::Strategy {
                 strategy: ScheduleKind::Random,
                 seed: 42,
@@ -465,18 +476,35 @@ mod tests {
                 points: Some(6),
                 calls: None,
             },
-        ] {
-            let ts = tasks(&[("1", "a"), ("2", "b"), ("3", "c")]);
+        ];
+        let mut runs = Vec::new();
+        for schedule in schedules {
             let mut ours = StreamScheduler::default();
             let mut theirs = StepScheduler::default();
             ours.begin(Some(schedule.clone()));
             theirs.begin(Some(schedule));
+            assert_eq!(
+                ours.order(&ts)
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["0", "00", "2", "10", "1a"]
+            );
+            let mut ran = Vec::new();
             for _ in 0..10 {
-                assert_eq!(ours.pick(&ts), theirs.pick(&ts));
+                let ours_pick = ours.pick(&ts);
+                assert_eq!(ours_pick, theirs.pick(&ts));
+                ran.push(ts[ours_pick].id.clone());
             }
             assert_eq!(ours.log(), theirs.log());
+            runs.push(ran.join(","));
         }
+        assert_eq!(runs, [MIXED_RANDOM_VECTOR, MIXED_PCT_VECTOR]);
     }
+
+    /// The same vectors as `test/schedule.test.ts` and `StepSchedulerTests.swift`.
+    const MIXED_RANDOM_VECTOR: &str = "1a,2,0,10,0,10,10,2,1a,2";
+    const MIXED_PCT_VECTOR: &str = "0,0,2,1a,2,2,2,2,2,2";
 
     #[test]
     fn a_label_that_matches_nothing_is_reported_for_an_index_pass() {

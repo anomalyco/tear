@@ -359,6 +359,19 @@ mod tests {
         (0..points).map(|_| ts[s.pick(&ts)].id.clone()).collect()
     }
 
+    fn drive_ids(
+        s: &mut StepScheduler,
+        schedule: Option<Schedule>,
+        ts: &[Task],
+        points: usize,
+    ) -> String {
+        s.begin(schedule);
+        (0..points)
+            .map(|_| ts[s.pick(ts)].id.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     fn by_index(picks: &[(u32, u32)]) -> Schedule {
         Schedule::Replay {
             replay: picks
@@ -460,10 +473,42 @@ mod tests {
             (random.join(""), pct.join("")),
             (RANDOM_VECTOR.to_owned(), PCT_VECTOR.to_owned())
         );
+
+        // Mixed and leading-zero ids: the engine, this scheduler, @tear/host and TearHost
+        // must order them alike (the old comparators disagreed here), so pin the draws too.
+        let mixed = tasks(&["1a", "2", "10", "00", "0"]);
+        assert_eq!(
+            StepScheduler::default()
+                .order(&mixed)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "00", "2", "10", "1a"]
+        );
+        let random = drive_ids(
+            &mut StepScheduler::default(),
+            Some(strategy(ScheduleKind::Random, 42, None, None)),
+            &mixed,
+            10,
+        );
+        let pct = drive_ids(
+            &mut StepScheduler::default(),
+            Some(strategy(ScheduleKind::Pct, u64::MAX, Some(3), Some(6))),
+            &mixed,
+            10,
+        );
+        assert_eq!(
+            (random.as_str(), pct.as_str()),
+            (MIXED_RANDOM_VECTOR, MIXED_PCT_VECTOR)
+        );
     }
 
     const RANDOM_VECTOR: &str = "3311311212";
     const PCT_VECTOR: &str = "1133333333";
+    /// The same vector as `test/schedule.test.ts` ("draws the same decisions ... for mixed
+    /// and leading-zero ids") and `StepSchedulerTests.swift`.
+    const MIXED_RANDOM_VECTOR: &str = "1a,2,0,10,0,10,10,2,1a,2";
+    const MIXED_PCT_VECTOR: &str = "0,0,2,1a,2,2,2,2,2,2";
 
     /// A labelled decision that matches nothing is reported, never applied by index on the way;
     /// replayed by index it applies where it was made, and the caller flags the fallback.
