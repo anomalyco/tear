@@ -215,7 +215,7 @@ tear test examples/counter --test counter --replay tpbt1_VFBCVAEBsxiADk5zZUMDAAA
 
 Replay prints `reproduced the failure` and exits 1 when the failure is still there, and `passed` and exits 0 when it isn't. A token the test's choices no longer fit (the test changed since it was recorded) prints `stale token` instead, reports `"staleToken": true` and `"reproducedFailure": false` in JSON, and exits 1: run `tear test` again for a fresh token. `--twice` replays twice and compares every host exchange; a difference fails the replay with `diverged across replays`, names the first step and field that differed, and still prints a failure either run reproduced.
 
-`--shrink <TOKEN>` shrinks an unshrunk token and prints the shorter one. A token that passes prints `the token passes; nothing to shrink` and exits 2.
+`--shrink <TOKEN>` shrinks an unshrunk token and prints the shorter one. A token that passes prints `the token passes; nothing to shrink` and exits 2. This applies to systems and components too.
 
 ### Systems and components
 

@@ -686,7 +686,6 @@ impl SystemFile {
                 )?
             }
         };
-        let failed = !report["failure"].is_null();
         let same = twice.as_ref().is_none_or(|t| t["same"] == json!(true));
         if let Some(t) = twice {
             report["twice"] = t;
@@ -696,11 +695,7 @@ impl SystemFile {
                 r.entry(k).or_insert(v);
             }
         }
-        let mut verdict = if !same || failed {
-            Verdict::Fail
-        } else {
-            Verdict::Pass
-        };
+        let mut verdict = system_verdict(&opts.mode, &report, same);
         if let Some(dir) = &record_dir {
             let rec = self.record(
                 dir,
@@ -885,6 +880,19 @@ impl SystemFile {
             out["twice"] = twice;
         }
         Ok(out)
+    }
+}
+
+/// The verdict for a system run. Failure (or a `--twice` divergence) always fails first. A
+/// shrink whose token produced no failure is unknown rather than passed, matching the
+/// single-host shrink verdict: nothing was shrunk.
+fn system_verdict(mode: &SystemMode, report: &Value, same: bool) -> Verdict {
+    if !same || !report["failure"].is_null() {
+        Verdict::Fail
+    } else if matches!(mode, SystemMode::Shrink(_)) && report["failure"].is_null() {
+        Verdict::Unknown
+    } else {
+        Verdict::Pass
     }
 }
 
@@ -1699,6 +1707,8 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
         }
     } else if !f.is_null() {
         lines.extend(failure_lines(sys, opts, f, r["steps"].as_array()));
+    } else if what == "shrink" && verdict == Verdict::Unknown {
+        lines.push("  the token passes; nothing to shrink".to_owned());
     } else if let Some(steps) = r["steps"].as_array() {
         lines.push(format!("  replayed {} steps; no failure", steps.len()));
     }
@@ -2616,5 +2626,34 @@ mod tests {
         assert!(stack.contains("<projectRoot>/app/main.ts:12:3"), "{stack}");
         assert!(stack.contains("<tearRoot>/host/src/x.ts:4:1"), "{stack}");
         assert!(!stack.contains("checkout-a"), "{stack}");
+    }
+
+    #[test]
+    fn system_verdict_bounds_a_passing_shrink_and_fails_first() {
+        let shrink_passing = json!({ "operation": "shrink", "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Shrink("t".into()), &shrink_passing, true),
+            Verdict::Unknown
+        );
+        let shrink_failure = json!({ "operation": "shrink", "failure": { "kind": "x" } });
+        assert_eq!(
+            system_verdict(&SystemMode::Shrink("t".into()), &shrink_failure, true),
+            Verdict::Fail
+        );
+        assert_eq!(
+            system_verdict(&SystemMode::Shrink("t".into()), &shrink_passing, false),
+            Verdict::Fail
+        );
+        // Exploring and replaying a passing token still pass.
+        let explore_passing = json!({ "operation": "test", "runs": 3, "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &explore_passing, true),
+            Verdict::Pass
+        );
+        let replay_passing = json!({ "operation": "replay", "failure": null });
+        assert_eq!(
+            system_verdict(&SystemMode::Replay("t".into()), &replay_passing, true),
+            Verdict::Pass
+        );
     }
 }
