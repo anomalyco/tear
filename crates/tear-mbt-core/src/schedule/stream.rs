@@ -7,7 +7,9 @@ use crate::tape::stream_level;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use tear_pbt_core::derive_subseed;
-use tear_protocol::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, Task};
+use tear_protocol::{
+    compare_ids, ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, Task,
+};
 
 /// PCT's expected choice points on a burst step (a release of held traffic, a clock move, a step
 /// whose ready set grew to two or more): PCT draws its change points among the first `points`
@@ -400,13 +402,6 @@ fn resolve_label(d: &ReplayDecision, names: &[String]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-fn compare_ids(a: &str, b: &str) -> Ordering {
-    match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(x), Ok(y)) => x.cmp(&y),
-        _ => a.cmp(b),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +412,40 @@ mod tests {
             .iter()
             .map(|(id, l)| Task::new(*id).labeled(*l))
             .collect()
+    }
+
+    /// The engine's default order is the protocol's: numeric-only ids first (by value, equal
+    /// values by raw length), then other ids lexicographically. Before this it parsed with
+    /// `u64` and fell back to text, so ["1a", "2", "10"] formed a cycle and "0"/"00" compared
+    /// equal, while `StepScheduler` ordered them as a strict total order.
+    #[test]
+    fn orders_mixed_and_leading_zero_ids_like_the_step_scheduler() {
+        let mixed = tasks(&[("1a", "a"), ("2", "b"), ("10", "c")]);
+        let zeros = tasks(&[("00", "a"), ("0", "b")]);
+        let ours = StreamScheduler::default();
+        let theirs = StepScheduler::default();
+        for set in [&mixed[..], &zeros[..]] {
+            let our_ids: Vec<&str> = ours.order(set).iter().map(|t| t.id.as_str()).collect();
+            let their_ids: Vec<&str> = theirs.order(set).iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(
+                our_ids, their_ids,
+                "the engine and the protocol must order alike"
+            );
+        }
+        assert_eq!(
+            ours.order(&mixed)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "10", "1a"]
+        );
+        assert_eq!(
+            ours.order(&zeros)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "00"]
+        );
     }
 
     #[test]

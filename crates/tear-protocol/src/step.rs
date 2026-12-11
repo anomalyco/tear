@@ -333,7 +333,10 @@ fn compare_numeric(a: &str, b: &str) -> Ordering {
         .then_with(|| a.len().cmp(&b.len()))
 }
 
-fn compare_ids(a: &str, b: &str) -> Ordering {
+/// Orders task ids: numeric-only ids first, in numeric order (equal values break by raw
+/// length, so `"0"` sorts before `"00"`), then other ids lexicographically. A strict total
+/// order, so the order of the runnable set never depends on the order it was reported in.
+pub fn compare_ids(a: &str, b: &str) -> Ordering {
     match (is_ascii_digits(a), is_ascii_digits(b)) {
         (true, true) => compare_numeric(a, b),
         (true, false) => Ordering::Less,
