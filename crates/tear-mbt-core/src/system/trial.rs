@@ -562,6 +562,13 @@ impl<'a> Trial<'a> {
         Ok(snap)
     }
 
+    // Reset connections can leave entries in calls, but cannot receive a reply.
+    fn open_calls(&self) -> impl Iterator<Item = &OpenCallState> {
+        self.calls
+            .iter()
+            .filter(|c| self.fabric.service_conn_open(c.conn))
+    }
+
     fn world(&self, step: usize, snapshots: &Map<String, Value>, events: &[Event]) -> World {
         let snapshots = snapshots
             .iter()
@@ -574,12 +581,7 @@ impl<'a> Trial<'a> {
         World {
             step: step as u64,
             snapshots,
-            calls: self
-                .calls
-                .iter()
-                .filter(|c| self.fabric.service_conn_open(c.conn))
-                .map(OpenCallState::to_wire)
-                .collect(),
+            calls: self.open_calls().map(OpenCallState::to_wire).collect(),
             events: events.to_vec(),
             deliveries: self.fabric.deliveries.clone(),
             now_ns: self.fabric.now,
@@ -1359,10 +1361,13 @@ impl<'a> Trial<'a> {
     }
 
     fn pending_explained(&self) -> bool {
-        !self.calls.is_empty() || self.fabric.held_waiting() > 0
+        self.open_calls().next().is_some() || self.fabric.held_waiting() > 0
     }
 
     fn check_pending(&self, at_end: bool) -> Result<(), Fail> {
+        let Some(p) = self.pending.values().next() else {
+            return Ok(());
+        };
         if at_end {
             if self.rc.allow_pending {
                 return Ok(());
@@ -1370,14 +1375,11 @@ impl<'a> Trial<'a> {
         } else if self.pending_explained() || self.fabric.earliest_timer().is_some() {
             return Ok(());
         }
-        match self.pending.values().next() {
-            Some(p) => Err(Box::new(SystemFailureKind::PendingAct {
-                step: (p.sent.step as usize).saturating_sub(1),
-                host: p.sent.host.clone(),
-                tag: p.tag.clone(),
-            })),
-            None => Ok(()),
-        }
+        Err(Box::new(SystemFailureKind::PendingAct {
+            step: (p.sent.step as usize).saturating_sub(1),
+            host: p.sent.host.clone(),
+            tag: p.tag.clone(),
+        }))
     }
 }
 
