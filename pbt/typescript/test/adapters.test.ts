@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import path from "node:path";
 import { createBunPropTest, propTest as bunPropTest } from "@tear/pbt/bun";
 import { createJestPropTest, type PropTestFn as JestPropTestFn } from "@tear/pbt/jest";
 import { createNodePropTest } from "@tear/pbt/node";
@@ -322,5 +323,35 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
     const report = await runFailingProperty(createJestPropTest, "wrapped", { testCommand: undefined });
     expect(report).toContain("npx jest -t 'wrapped$'");
     expect(report).not.toContain("bun test");
+  });
+});
+
+describe("Replay commands name the file and flags the runner needs", () => {
+  // A replay line that collects a different suite (or no test at all) can pass vacuously, which is
+  // worse than no replay. The vitest and node adapters therefore name the test file, and node
+  // repeats the loader/type flags its test process inherited.
+  test("the vitest replay command names the file that registered the property", async () => {
+    const file = path.join(process.cwd(), "test", "counter.tear.ts");
+    const command = await replayCommandFor(
+      (host) => createVitestPropTest(host, () => file),
+      "named",
+    );
+    expect(command).toBe("npx vitest run 'test/counter.tear.ts' -t 'named$'");
+  });
+
+  test("a vitest test file outside the working directory is printed absolute", async () => {
+    const command = await replayCommandFor(
+      (host) => createVitestPropTest(host, () => "/work/app/test/counter.tear.ts"),
+      "named",
+    );
+    expect(command).toBe("npx vitest run '/work/app/test/counter.tear.ts' -t 'named$'");
+  });
+
+  test("the vitest replay command keeps its old shape when the file is unknown", async () => {
+    const command = await replayCommandFor(
+      (host) => createVitestPropTest(host, () => undefined),
+      "named",
+    );
+    expect(command).toBe("npx vitest run -t 'named$'");
   });
 });

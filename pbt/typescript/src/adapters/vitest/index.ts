@@ -4,19 +4,23 @@ import {
   type DefaultTestCommand,
   type HostTestFn,
   type PropTestFn,
+  type ReplayContext,
   type RunnableProperty,
   type RunnablePropertyInput,
   createPropTest,
+  replayCommandPath,
   testNameFilteredCommand,
 } from "../shared.ts";
 
 let importedVitestTest: HostTestFn | null = null;
+let importedVitestExpect: unknown = null;
 try {
   const vitestModuleName: string = "vitest";
-  const mod = (await import(vitestModuleName)) as { test?: unknown };
+  const mod = (await import(vitestModuleName)) as { test?: unknown; expect?: unknown };
   if (typeof mod?.test === "function") {
     importedVitestTest = mod.test as HostTestFn;
   }
+  importedVitestExpect = mod?.expect ?? null;
 } catch {
   // vitest package not active in this process; falls back to global test/it or createVitestPropTest
 }
@@ -31,10 +35,41 @@ function resolveDefaultVitestTest(): HostTestFn {
   );
 }
 
-export function createVitestPropTest(customTest?: HostTestFn): PropTestFn {
+/**
+ * The file Vitest is running, from its test state, available only inside a running test. The
+ * worker's resolved config does not carry the CLI's `--config` (Vitest does not serialize
+ * `configFile`), so a project that runs these tests under its own config must pass
+ * `testCommand` to print that config in the replay line.
+ */
+function vitestTestFile(): string | undefined {
+  const expectLike = (importedVitestExpect ??
+    (globalThis as Record<string, unknown>).expect) as
+    | { getState?: () => { testPath?: unknown } }
+    | null
+    | undefined;
+  try {
+    const state = expectLike?.getState?.();
+    const testPath = state?.testPath;
+    return typeof testPath === "string" && testPath !== "" ? testPath : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function createVitestPropTest(
+  customTest?: HostTestFn,
+  resolveTestFile: () => string | undefined = vitestTestFile,
+): PropTestFn {
   return createPropTest(
     () => customTest ?? resolveDefaultVitestTest(),
-    (name) => testNameFilteredCommand("npx vitest run", name),
+    (name: string, ctx: ReplayContext) =>
+      testNameFilteredCommand(
+        ctx.testFile === undefined
+          ? "npx vitest run"
+          : "npx vitest run " + replayCommandPath(ctx.testFile),
+        name,
+      ),
+    resolveTestFile,
   );
 }
 
@@ -45,6 +80,7 @@ export type {
   DefaultTestCommand,
   HostTestFn,
   PropTestFn,
+  ReplayContext,
   RunnableProperty,
   RunnablePropertyInput,
 };

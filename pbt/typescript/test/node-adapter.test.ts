@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import path from "node:path";
 import {
   type HostTestFn,
   PropertyFailureError,
@@ -152,5 +153,67 @@ describe("@tear/pbt/node adapter and the public createPropTest", () => {
     expect(failure.minimalArgs).toEqual([25]);
     expect(failure.message).toContain("node --test --test-name-pattern 'shrunk-node-failure$'");
     expect(failure.message).toContain("PBT_REPLAY=tpbt1_");
+  });
+});
+
+describe("node replay commands name the file and its loader flags", () => {
+  /** Registers one always-failing property and returns the command its failure prints. */
+  async function replayCommand(
+    replay: Parameters<typeof createNodePropTest>[1],
+  ): Promise<string> {
+    const { test: nodeTest, registered } = captureNodeTest();
+    const propTest = createNodePropTest(nodeTest, replay);
+    propTest(
+      "named",
+      { seed: 7n, maxRuns: 1, failureDir: "none" },
+      property(gen.bool(), () => {
+        throw new Error("always fails");
+      }),
+    );
+    const error = await registered[0]!.fn().then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(error).toBeInstanceOf(PropertyFailureError);
+    return (error as PropertyFailureError).details.testCommand;
+  }
+
+  test("the replay command names the file and repeats the loader and type flags", async () => {
+    const file = path.join(process.cwd(), "checks", "rates.node.ts");
+    const command = await replayCommand({
+      testFile: () => file,
+      execArgv: () => [
+        "--inspect",
+        "--import=tsx",
+        "--import",
+        "tsx",
+        "--experimental-transform-types",
+        "--test-concurrency=0",
+        "--import",
+        "tsx",
+      ],
+    });
+    expect(command).toBe(
+      "node --import 'tsx' --experimental-transform-types --test " +
+        "--test-name-pattern 'named$' 'checks/rates.node.ts'",
+    );
+  });
+
+  test("a test file outside the working directory is printed absolute", async () => {
+    const command = await replayCommand({
+      testFile: () => "/work/app/checks/rates.node.ts",
+      execArgv: () => [],
+    });
+    expect(command).toBe(
+      "node --test --test-name-pattern 'named$' '/work/app/checks/rates.node.ts'",
+    );
+  });
+
+  test("the replay command keeps its old shape without a file or flags", async () => {
+    const command = await replayCommand({
+      testFile: () => undefined,
+      execArgv: () => [],
+    });
+    expect(command).toBe("node --test --test-name-pattern 'named$'");
   });
 });
