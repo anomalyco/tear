@@ -190,6 +190,114 @@ async function duringBlock(platform?: Schedule): Promise<{ log: string[]; frames
   return result;
 }
 
+/**
+ * A live socket whose object is held in `blockConcurrencyWhile` across an outstanding fetch;
+ * `events` queue behind the block, then the fetch answers with `platform` deciding which of the
+ * queued events runs first.
+ */
+async function behindBlock(events: ("one" | "two" | "close")[], platform?: Schedule) {
+  log.length = 0;
+  const r = new Rig(fixtureHost());
+  await r.open();
+  const ws = r.wsOpen("/ws/live?name=b");
+  await r.run();
+  r.send("/echo/b/block");
+  await r.run();
+  expect(r.payments).toHaveLength(1);
+  for (const e of events) {
+    if (e === "close") r.wsClose(ws, 1000, "bye");
+    else r.wsSend(ws, e);
+    await r.run();
+  }
+  const queued = r.platform.inspect(GATED_NODE)!.queued;
+  r.pay(r.payments[0]!);
+  await r.run(platform);
+  const result = { queued, log: [...log], frames: r.frames(ws) };
+  await r.close();
+  return result;
+}
+
+test("one connection's queued events keep their order under random and pct schedules", async () => {
+  for (const seed of [1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n]) {
+    for (const strategy of ["random", "pct"] as const) {
+      const out = await behindBlock(["one", "two"], { strategy, seed });
+      expect(out.queued).toEqual(["live do:Echo/*: message", "live do:Echo/*: message"]);
+      expect(out.log).toEqual(["live:block:enter", "live:block:exit", "live:message:one", "live:message:two"]);
+      expect(out.frames).toEqual(["ws-accept", "echo:one", "echo:two"]);
+    }
+  }
+});
+
+test("a close queued behind a frame never drops the frame", async () => {
+  for (const seed of [1n, 2n, 3n, 4n]) {
+    for (const strategy of ["random", "pct"] as const) {
+      const out = await behindBlock(["one", "close"], { strategy, seed });
+      expect(out.log).toEqual(["live:block:enter", "live:block:exit", "live:message:one", "live:close:1000:bye:true"]);
+      expect(out.frames).toEqual(["ws-accept", "echo:one", "close:1000:bye"]);
+    }
+  }
+});
+
+test("a retired live connection stays closed across later evictions", async () => {
+  const ws = rig.wsOpen("/ws/live?name=e");
+  await rig.run();
+  rig.wsSend(ws, "hi");
+  await rig.run();
+  expect(rig.frames(ws)).toEqual(["ws-accept", "echo:hi"]);
+
+  expect((await rig.evict(NODE)).ok).toBe(true);
+  // The object wakes again with a new instance, then is evicted a second time before the client's
+  // close answer arrives: the connection is still retired on the second replacement wire.
+  const c = rig.send("/echo/e/enter");
+  await rig.run();
+  expect(rig.response(c)).toEqual({ status: 200, text: "ok" });
+  expect((await rig.evict(NODE)).ok).toBe(true);
+
+  rig.wsClose(ws, 1006, "gone");
+  const replies = await rig.run();
+  expect(replies.every((r) => r.ok)).toBe(true);
+  expect(rig.frames(ws)).toEqual(["ws-accept", "echo:hi", "close:1006:Connection ended"]);
+});
+
+test("eviction sends no close for a connection whose reset waits at the gate", async () => {
+  const ws = rig.wsOpen("/ws/live?name=b");
+  await rig.run();
+  rig.send("/echo/b/block");
+  await rig.run();
+  expect(rig.payments).toHaveLength(1);
+  rig.wsReset(ws, "gone");
+  await rig.run();
+  // The reset waits behind blockConcurrencyWhile; the connection is already gone.
+  expect(rig.platform.inspect(GATED_NODE)!.queued).toEqual(["live do:Echo/*: close"]);
+  expect(rig.platform.inspect(GATED_NODE)!.sockets).toHaveLength(1);
+
+  const evicted = await rig.evict(GATED_NODE);
+  expect(evicted.ok).toBe(true);
+  expect(evicted.out.filter((m) => m.from === GATED_NODE && m.kind === "ws-close")).toEqual([]);
+  expect(rig.frames(ws)).toEqual(["ws-accept"]);
+});
+
+test("getWebSockets() lists no live socket, and a pair end can't be accepted through both APIs", async () => {
+  const ws = rig.wsOpen("/ws/live?name=e");
+  await rig.run();
+  rig.wsSend(ws, "hi");
+  await rig.run();
+  expect(await sockets()).toEqual({ all: 0 });
+
+  const acceptFirst = rig.send("/echo/e/ws/apis", "POST");
+  await rig.run();
+  expect(JSON.parse(rig.response(acceptFirst)!.text).results).toEqual({
+    accept: "ok",
+    acceptWebSocket: "TypeError: this WebSocket was already accepted",
+  });
+  const hibernateFirst = rig.send("/echo/e/ws/apis?order=hibernate-first", "POST");
+  await rig.run();
+  expect(JSON.parse(rig.response(hibernateFirst)!.text).results).toEqual({
+    acceptWebSocket: "ok",
+    accept: "TypeError: this WebSocket was already accepted",
+  });
+});
+
 test("a frame arriving during blockConcurrencyWhile waits at the gate, and the order it opens in replays", async () => {
   const first = await duringBlock();
   expect(first.log).toEqual(["live:block:enter", "live:block:exit", "live:message:hi", "live:enter"]);

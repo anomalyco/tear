@@ -289,6 +289,12 @@ interface DoNode {
   readonly scheduler: StepScheduler;
   /** Hibernatable WebSockets, by connection: they outlive the instance. */
   readonly sockets: Map<string, SocketState>;
+  /**
+   * Live connections a past eviction retired. They outlive every wire replacement: the client's
+   * close answer (and frames still crossing the eviction) may arrive after the object was evicted
+   * again, and must be dropped on the wire rather than fail as a connection it doesn't have.
+   */
+  readonly retired: Set<string>;
   /** The socket objects the current instance holds, by connection. */
   wrappers: Map<string, TearWebSocket>;
   /** URL of inbound ws-open connections before they are accepted. */
@@ -735,7 +741,10 @@ export class CloudflarePlatform implements PlatformAdapter {
           this.socketEvent(d, item);
         }
       } else {
-        // A response (or frame) on the object's own outbound connection: never gated.
+        // A response (or frame) on the object's own outbound connection: never gated. Late traffic
+        // on a connection an eviction retired is dropped by the wire, which already marks it closed;
+        // a close or reset is the last word on it, so it needn't stay marked on later wires.
+        if (d.retired.has(item.conn) && (item.kind === "ws-close" || item.kind === "reset")) d.retired.delete(item.conn);
         await t.runtime.run(node, () => d.wire.deliver(item), t.clock.nowNs());
       }
       await this.settleNode(t, node);
@@ -867,15 +876,17 @@ export class CloudflarePlatform implements PlatformAdapter {
     for (const s of [...d.sockets.values()]) if (s.answering !== undefined) this.answerClose(t, d, s, null);
     // Live sockets belong to the instance being dropped: they are not persisted, so they close
     // with the object (a hibernated socket stays). A close the object already sent is on its way;
-    // the peer's answer to it arrives on the replacement wire, so the connection is marked closed.
-    const retired: string[] = [];
+    // the peer's answer to it arrives on the replacement wire, so the connection stays closed
+    // there, and on every wire after it while the object is evicted again before it arrives.
+    // A reset already queued at the gate ended its connection: eviction sends no close for it.
+    const resetConns = new Set(d.inbox.flatMap((e) => (e.kind === "ws-close" && !e.wasClean ? [e.conn] : [])));
     for (const s of [...d.sockets.values()]) {
       if (s.live !== true) continue;
       d.sockets.delete(s.conn);
-      retired.push(s.conn);
+      d.retired.add(s.conn);
       const ws = d.wrappers.get(s.conn);
       if (ws !== undefined) ws.readyState = 3;
-      if (s.closing !== true) t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
+      if (s.closing !== true && !resetConns.has(s.conn)) t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
     }
     for (const ev of d.inbox) {
       if (ev.kind === "request") t.out.push({ conn: ev.msg.conn, from: d.name, to: ev.msg.from, kind: "reset", reason });
@@ -899,9 +910,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.io = [];
     d.tx = { owner: null, waiters: [] };
     d.wire.close(true, reason);
+    // The replacement wire already marks every retired live connection closed.
     d.wire = this.newWire(t, d.name);
-    // Frames and close answers crossing the eviction on a retired live connection are dropped.
-    for (const conn of retired) d.wire.markClosed(conn);
     if (d.store.db.inTransaction) d.store.db.run("rollback");
     d.gate.storage = 0;
     d.gate.blocks = 0;
@@ -1070,6 +1080,8 @@ export class CloudflarePlatform implements PlatformAdapter {
         return end;
       },
     });
+    // Retired live connections stay closed across wire replacements: their late traffic may still come.
+    for (const conn of d()?.retired ?? []) wire.markClosed(conn);
     if (t.runtime instanceof EffectRuntimeAdapter) t.runtime.bindFetch(node, wire.fetch);
     else t.wires.set(node, wire);
     return wire;
@@ -1296,6 +1308,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       nextEvent: 1,
       scheduler: new StepScheduler(),
       sockets: new Map(store.sockets().map((r) => [r.conn, { conn: r.conn, peer: r.peer, tags: r.tags, url: r.url, protocol: r.protocol }])),
+      retired: new Set(),
       wrappers: new Map(),
       pendingWsUrls: new Map(),
       pendingCalls: new Set(),
@@ -1370,7 +1383,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       },
       acceptWebSocket: (ws, tags) => {
         if (!(ws instanceof TearWebSocket) || ws.role !== "pair") throw new TypeError("acceptWebSocket() takes the server end of a WebSocketPair");
-        if (ws.hibernatable !== null || ws.bound) throw new TypeError("this WebSocket was already accepted");
+        // An end accepted with ws.accept() (or before) can't also be accepted for hibernation.
+        if (ws.hibernatable !== null || ws.accepted || ws.bound) throw new TypeError("this WebSocket was already accepted");
         if (tags.length > 10) throw new Error("A WebSocket can have at most 10 tags.");
         ws.hibernatable = { tags: [...tags], owner: d };
       },
@@ -1673,7 +1687,16 @@ export class CloudflarePlatform implements PlatformAdapter {
    */
   private nextItem(d: DoNode): GateEvent | IoItem {
     const items: (GateEvent | IoItem)[] = [...d.inbox, ...d.io].sort((a, b) => a.id - b.id);
-    const chosen = this.pickOf(d, items);
+    // One connection's frames and its close are ordered, so only its oldest queued event is offered:
+    // the scheduler chooses among connections and other inputs, never within one connection.
+    const firstOf = new Set<string>();
+    const offered = items.filter((e) => {
+      if (!("kind" in e) || (e.kind !== "ws-message" && e.kind !== "ws-close")) return true;
+      if (firstOf.has(e.conn)) return false;
+      firstOf.add(e.conn);
+      return true;
+    });
+    const chosen = this.pickOf(d, offered);
     if ("run" in chosen) d.io.splice(d.io.indexOf(chosen), 1);
     else d.inbox.splice(d.inbox.indexOf(chosen), 1);
     return chosen;

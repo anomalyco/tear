@@ -397,6 +397,31 @@ export class Echo {
     if (url.pathname === "/sockets") {
       return Response.json({ all: this.state.getWebSockets().length });
     }
+    if (url.pathname === "/ws/apis") {
+      // Each order of the two accept APIs: the second one workerd rejects.
+      const pair = new (globalThis as unknown as { WebSocketPair: new () => [LiveWebSocket, LiveWebSocket] }).WebSocketPair();
+      const server = pair[1];
+      const steps: [string, () => void][] =
+        url.searchParams.get("order") === "hibernate-first"
+          ? [
+              ["acceptWebSocket", () => this.state.acceptWebSocket(server as unknown as HibernatableWebSocket, ["t"])],
+              ["accept", () => server.accept()],
+            ]
+          : [
+              ["accept", () => server.accept()],
+              ["acceptWebSocket", () => this.state.acceptWebSocket(server as unknown as HibernatableWebSocket, ["t"])],
+            ];
+      const results: Record<string, string> = {};
+      for (const [name, run] of steps) {
+        try {
+          run();
+          results[name] = "ok";
+        } catch (err) {
+          results[name] = `${(err as Error).name}: ${(err as Error).message}`;
+        }
+      }
+      return Response.json({ results });
+    }
     if (url.pathname === "/enter") {
       log.push("live:enter");
       return new Response("ok");

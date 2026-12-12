@@ -110,6 +110,8 @@ export class TearWebSocket extends EventTarget {
     if (this.role !== "proxy" && this.role !== "pair") {
       throw new Error("accept() takes a WebSocketPair end or a stub's WebSocket");
     }
+    // workerd: an end accepted for hibernation (ctx.acceptWebSocket) can't also be accepted here.
+    if (this.hibernatable !== null) throw new TypeError("this WebSocket was already accepted");
     this.accepted = true;
     this.readyState = READY_OPEN;
   }
