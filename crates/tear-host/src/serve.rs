@@ -20,9 +20,10 @@ use tear_protocol::{
 ///   first and frames go out on the second. stdin, stdout and stderr stay the app's, so nothing
 ///   it prints, before or after serve_tests, can reach the channel.
 /// - Started elsewhere, with TEAR_SOCKET set: the host dials tear and says hello (dial, named
-///   TEAR_HOST or main). TEAR_SOCKET is a Unix socket path where the platform has one, or a
-///   loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost:PORT`, each with an
-///   optional `tcp://` prefix), which is what `tear test --listen 127.0.0.1:0` prints.
+///   TEAR_HOST or main, carrying TEAR_SOCKET_TOKEN). TEAR_SOCKET is a Unix socket path where the
+///   platform has one, or a loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT`,
+///   `localhost:PORT`, each with an optional `tcp://` prefix), which is what
+///   `tear test --listen 127.0.0.1:0` prints next to the run's token.
 /// - Neither: stdin and stdout, for driving a host by hand.
 pub fn serve_tests(tests: Vec<Box<dyn ErasedTest>>) -> io::Result<()> {
     #[cfg(unix)]
@@ -63,7 +64,17 @@ pub fn dial(
     name: &str,
 ) -> io::Result<()> {
     let target = target.as_ref();
-    let hello = tear_protocol::encode_hello(&tear_protocol::Hello::host(name));
+    let token = std::env::var("TEAR_SOCKET_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    // The token is this host's credential, not the app's: the app's children must not inherit it.
+    std::env::remove_var("TEAR_SOCKET_TOKEN");
+    let hello = tear_protocol::Hello::host(name);
+    let hello = match token {
+        Some(token) => hello.with_token(token),
+        None => hello,
+    };
+    let hello = tear_protocol::encode_hello(&hello);
     // A value that names a port is a TCP address; anything else is a Unix socket path (and a path
     // that isn't UTF-8 is never an address).
     let tcp = match target.to_str() {

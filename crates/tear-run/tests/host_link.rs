@@ -256,9 +256,11 @@ fn a_host_that_dialed_in_runs_batches_replays_and_shrinks() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tear.sock");
     let mut test = SingleTest::listen(&path).expect("listens");
+    let token = test.host().link().token().to_owned();
     let child = Dialer(
         Command::new(fixture_host())
             .env("TEAR_SOCKET", &path)
+            .env("TEAR_SOCKET_TOKEN", token)
             .env("TEAR_HOST", "main")
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())

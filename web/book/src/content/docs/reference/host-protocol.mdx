@@ -35,8 +35,8 @@ A host and tear talk over exactly one of these, chosen in this order: `TEAR_CHAN
 | fd 3 (`TEAR_CHANNEL_FDS`, first) | tear → host | Requests, one JSON object per line, UTF-8, ending in `\n`. |
 | fd 4 (`TEAR_CHANNEL_FDS`, second) | host → tear | Replies only, one JSON object per line. Any other line fails the run as stray output. |
 | `TEAR_CHANNEL_ADDR` | both | A loopback TCP address (`host:port`) where tear listens and the host connects, used where descriptors can't be passed (Windows); same framing, no hello. |
-| `TEAR_SOCKET` (path) | both | The Unix socket `tear test --listen <PATH>` bound; the host dials it and sends a hello. |
-| `TEAR_SOCKET` (TCP) | both | `tcp://host:port`, the loopback listener `tear test --listen <HOST:PORT>` bound; the host dials it and sends a hello. |
+| `TEAR_SOCKET` (path) | both | The Unix socket `tear test --listen <PATH>` bound; the host dials it and sends a hello carrying `TEAR_SOCKET_TOKEN`. |
+| `TEAR_SOCKET` (TCP) | both | `tcp://host:port`, the loopback listener `tear test --listen <HOST:PORT>` bound; the host dials it and sends a hello carrying `TEAR_SOCKET_TOKEN`. |
 | stdout and stderr | host → tear | The app's own output. tear keeps the last 64 KiB of the trial's log and appends it to a failure. |
 | stdin | | `/dev/null` when tear starts the host; the channel when driving a host by hand. |
 
@@ -44,34 +44,47 @@ tear names the two descriptors in `TEAR_CHANNEL_FDS=3,4`: read requests from the
 
 ### `tear test --listen`
 
-`--listen` is the standalone form of `TEAR_SOCKET`: tear starts no host and waits for one to dial in. It takes a Unix socket path or a loopback TCP address, and it prints the address it bound on stderr, so a script can read a port the kernel chose:
+`--listen` is the standalone form of `TEAR_SOCKET`: tear starts no host and waits for one to dial in. It takes a Unix socket path or a loopback TCP address, and it prints the address it bound and the run's token on stderr, so a script can read the port the kernel chose:
 
 ```text
-tear: listening on /tmp/my-host.sock
-tear: listening on 127.0.0.1:37421
+tear: listening on /tmp/my-host.sock (TEAR_SOCKET_TOKEN=8f3c…)
+tear: listening on 127.0.0.1:37421 (TEAR_SOCKET_TOKEN=8f3c…)
 ```
 
-A host that never shows up ends the run with `no host dialed 127.0.0.1:37421 within 30.0s (start it with TEAR_SOCKET=127.0.0.1:37421)`.
+The token is 16 random bytes for this run, printed as 32 hex digits. Only a hello that carries it is taken; see [The run's token](#the-runs-token).
+
+A host that never shows up ends the run with `no host dialed 127.0.0.1:37421 within 30.0s (start it with TEAR_SOCKET=127.0.0.1:37421 TEAR_SOCKET_TOKEN=8f3c…)`.
 
 | `--listen` value | Listener | Host dials |
 |---|---|---|
-| `/tmp/my-host.sock` | A Unix socket (a stale socket at that path is replaced; a file or directory is refused) | `TEAR_SOCKET=/tmp/my-host.sock` |
-| `127.0.0.1:9000` | A loopback TCP listener on port 9000 | `TEAR_SOCKET=127.0.0.1:9000` |
-| `localhost:9000` | A loopback TCP listener on `127.0.0.1` (`localhost` is IPv4 here) | `TEAR_SOCKET=127.0.0.1:9000` |
-| `[::1]:9000` | A loopback TCP listener on `[::1]`, bound as written | `TEAR_SOCKET=[::1]:9000` |
-| `127.0.0.1:0` | A loopback TCP listener on a free port | The bare `127.0.0.1:PORT` tear prints |
+| `/tmp/my-host.sock` | A Unix socket (a stale socket at that path is replaced; a file or directory is refused) | `TEAR_SOCKET=/tmp/my-host.sock`, with the printed `TEAR_SOCKET_TOKEN` |
+| `127.0.0.1:9000` | A loopback TCP listener on port 9000 | `TEAR_SOCKET=127.0.0.1:9000`, with the printed `TEAR_SOCKET_TOKEN` |
+| `localhost:9000` | A loopback TCP listener on `127.0.0.1` (`localhost` is IPv4 here) | `TEAR_SOCKET=127.0.0.1:9000`, with the printed `TEAR_SOCKET_TOKEN` |
+| `[::1]:9000` | A loopback TCP listener on `[::1]`, bound as written | `TEAR_SOCKET=[::1]:9000`, with the printed `TEAR_SOCKET_TOKEN` |
+| `127.0.0.1:0` | A loopback TCP listener on a free port | The bare `127.0.0.1:PORT` tear prints, with the printed `TEAR_SOCKET_TOKEN` |
 
 A value is a path, never an address, when it has a path separator or starts with `.` or `~`: `/tmp/tear:1` is a socket file named `tear:1`. Only a value with no path in it is read as `HOST:PORT`, and the `tcp://` prefix is accepted on the way out but never printed.
 
-TCP listening is **loopback only**: `127.0.0.1`, `localhost` and `[::1]` are accepted, and `0.0.0.0`, `::`, any other address or any other name is refused before binding. A path is bound as the path it names. The channel has no authentication, so keep it on the loopback interface and reach a device through a reverse forward it controls (`adb reverse`) rather than listening on a network; any process on the same machine that finds the port can dial in first and own the session. tear sets `TCP_NODELAY` on an accepted connection before it reads the hello, so a request and its reply aren't held back by Nagle's algorithm, and it binds the resolved literal rather than the name, so DNS can't move the listener between the check and the bind.
+TCP listening is **loopback only**: `127.0.0.1`, `localhost` and `[::1]` are accepted, and `0.0.0.0`, `::`, any other address or any other name is refused before binding. A path is bound as the path it names. Loopback keeps the listener off the network; the token keeps it from anything else on the machine, so reach a device through a reverse forward (`adb reverse`) rather than listening on a network. tear sets `TCP_NODELAY` on an accepted connection before it reads the hello, so a request and its reply aren't held back by Nagle's algorithm, and it binds the resolved literal rather than the name, so DNS can't move the listener between the check and the bind.
 
 A host that **dials in** connects to the address in `TEAR_SOCKET` and sends one hello line before any request, identical over a Unix socket and over TCP:
 
 ```json
-{"v":4,"hello":"host","name":"server"}
+{"v":4,"hello":"host","name":"server","token":"8f3c…"}
 ```
 
-`name` is the host's name (`TEAR_HOST`, default `main`); tear records it, and checks it when a run names the host. A `--listen` run takes the first host that dials in, whatever name it gives. A `tcp://` value is the same dial as a path; the `TEAR_CHANNEL_ADDR` form skips the hello, because the connection there is tear's own channel. Without any of them, the helpers serve on stdin and stdout, for driving a host by hand.
+`name` is the host's name (`TEAR_HOST`, default `main`); tear records it, and checks it when a run names the host. `token` is the run's secret (`TEAR_SOCKET_TOKEN`), and a `--listen` listener refuses a hello without the right one. A `tcp://` value is the same dial as a path; the `TEAR_CHANNEL_ADDR` form skips the hello (and so the token), because the connection there is tear's own channel. Without any of them, the helpers serve on stdin and stdout, for driving a host by hand.
+
+### The run's token
+
+A dial-in listener is reachable by anything on this machine, and a Unix socket's file permissions depend on the directory and the umask. So every `--listen` run generates 16 random bytes (`TEAR_SOCKET_TOKEN`, 32 hex digits), prints them with the address, and requires them in the hello:
+
+- A hello with no token is refused with `host "main" dialed without the run's token`, and a hello with a different one with `host "main" dialed with the wrong token`. The connection is dropped before a single request frame is read from it, and tear keeps waiting for the host that has the token.
+- The token is per run: a listener started again gets a different one, and replaying a recorded run needs the new one.
+- tear's own child hosts never carry it: the fd channel has no hello, and the descriptors are already private to the process tear started. The token is removed from a dialing host's environment once it has sent the hello, so the app's children don't inherit it.
+- The helpers take it from the environment when they dial; `connectAndServe` and Kotlin's `TearHostClient` also take it as a parameter, for a mobile test that can't set the environment (Android's `tear.token` instrumentation argument passes it in).
+
+A host built from an older helper doesn't send a token, so a `--listen` run refuses it with the message above. Build the host from the same tear version as the CLI.
 
 A test's process hosts are started with `TEAR_ROLE=host`, `TEAR_HOST=<name>`, `TZ=UTC` and `LC_ALL=C`; its driver gets `TEAR_ROLE=driver`. (`TZ` and `LC_ALL` are also pinned for a `*.tear.ts` host by `@anomaly/tear/mbt`.)
 
@@ -79,7 +92,7 @@ A test's process hosts are started with `TEAR_ROLE=host`, `TEAR_HOST=<name>`, `T
 
 Each request has a timeout: 10 seconds by default (`TEAR_CALL_TIMEOUT_MS` overrides it, capped at 24 hours), and for `open` 30 seconds once the host process is running. A fresh host process gets 120 seconds for its first `open`, its startup included (`TEAR_OPEN_TIMEOUT_MS` overrides it, capped at 24 hours). A host tear starts again (its process exited, or its planted bug changed) is fresh too, and its `open` gets that time. A reply that doesn't arrive, an exit, or a malformed frame ends the trial as `node:{node}` or `error:{phase}` with the host's stderr attached.
 
-A `--listen` run has one more deadline: the **dial-in accept timeout of 30 seconds**. tear accepts the connection, sets `TCP_NODELAY` on it, and reads the hello under an absolute 30-second deadline, so a peer that trickles bytes can't extend it. A host that never connects, or connects and sends nothing, ends the run with an error naming the address and the environment variable that starts the host, instead of waiting for the reply timeout. The same connection then serves every trial of the run.
+A `--listen` run has one more deadline: the **dial-in accept timeout of 30 seconds**. tear accepts the connection, sets `TCP_NODELAY` on it, and reads the hello under an absolute 30-second deadline, so a peer that trickles bytes can't extend it. A host that never connects, or connects and sends nothing, ends the run with an error naming the address and the environment variables that start the host (`TEAR_SOCKET` and `TEAR_SOCKET_TOKEN`), instead of waiting for the reply timeout. The same connection then serves every trial of the run.
 
 ## Conventions
 

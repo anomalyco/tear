@@ -15,7 +15,7 @@ mod process;
 mod socket;
 
 pub use process::{HostCommand, ProcessLink};
-pub use socket::{parse_listen_target, ListenTarget, SocketLink};
+pub use socket::{new_token, parse_listen_target, ListenTarget, SocketLink, TOKEN_ENV};
 
 use crate::schedule_channel::HostScheduleChannel;
 use crate::services::NativeServices;

@@ -2,16 +2,24 @@
 //! dials tear's socket (`TEAR_SOCKET`) and says hello. The same frames as a process host follow
 //! on that connection, one trial after another.
 //!
-//! A host can dial a Unix socket path where the platform has one (protected by the filesystem's
-//! permissions), or a loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT`) everywhere: an
-//! Android emulator, a tunnel or `adb reverse` reach the same listener. TCP is always
-//! loopback-only: both [`parse_listen_target`] and [`SocketLink::listen_addr`] refuse any other
-//! address, so there is no caller that can bind one.
+//! A host can dial a Unix socket path where the platform has one, or a loopback TCP address
+//! (`127.0.0.1:PORT`, `[::1]:PORT`) everywhere: an Android emulator, a tunnel or `adb reverse`
+//! reach the same listener. TCP is always loopback-only: both [`parse_listen_target`] and
+//! [`SocketLink::listen_addr`] refuse any other address, so there is no caller that can bind
+//! one.
+//!
+//! Every listener is protected by a per-run secret, printed next to the address and handed to
+//! the host as `TEAR_SOCKET_TOKEN`: the hello carries it, and a connection without the right one
+//! is dropped before tear reads a single request from it. A Unix socket's file permissions only
+//! guard it as far as the directory and the umask allow, and the CLI cannot know either, so the
+//! same token rule covers both transports. (A process host on the fd channel needs none: tear
+//! passed it the descriptors, and that channel has no hello.)
 
 use super::{
     format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins, DEFAULT_CALL_TIMEOUT,
 };
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
@@ -30,6 +38,40 @@ use tear_protocol::{decode_hello, Limits, OpenCall, ProtocolError};
 
 /// The longest hello line read from a host that dials in, newline included.
 const MAX_HELLO_BYTES: usize = 64 * 1024;
+
+/// The environment variable that carries a dial-in listener's per-run secret to the host, next
+/// to `TEAR_SOCKET`. `tear test --listen` prints it with the address.
+pub const TOKEN_ENV: &str = "TEAR_SOCKET_TOKEN";
+
+/// How many random bytes a listener's token holds (32 lowercase hex digits, 128 bits).
+const TOKEN_BYTES: usize = 16;
+
+/// A fresh per-run token: 16 bytes from the OS random source, as lowercase hex.
+///
+/// The token is a capability, not a password: it exists only for one run, is printed on tear's
+/// stderr, and is compared byte for byte before a dialed connection is taken.
+pub fn new_token() -> io::Result<String> {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes).map_err(|e| io::Error::other(format!("a random token: {e}")))?;
+    Ok(bytes
+        .iter()
+        .fold(String::with_capacity(TOKEN_BYTES * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        }))
+}
+
+/// Whether `given` is `want`, compared over the whole value even when they differ early.
+fn token_matches(given: Option<&str>, want: &str) -> bool {
+    let given = given.unwrap_or_default().as_bytes();
+    let want = want.as_bytes();
+    given.len() == want.len()
+        && given
+            .iter()
+            .zip(want)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
 
 /// What a host dials: a Unix socket path where the platform has one, or a TCP address anywhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,6 +313,8 @@ pub struct SocketLink {
     bound: Option<SocketAddr>,
     /// Only a host that says this name in its hello (`TEAR_HOST`) is taken.
     expect: Option<String>,
+    /// The per-run secret a host must send in its hello (`TEAR_SOCKET_TOKEN`).
+    token: String,
     accept_timeout: Duration,
     /// How long a write to the connected host may block before it counts as a hang-up.
     /// Refreshed by each trial's open.
@@ -287,12 +331,13 @@ pub struct SocketLink {
 }
 
 impl SocketLink {
-    fn base(listener: Listener, display: String, bound: Option<SocketAddr>) -> Self {
+    fn base(listener: Listener, display: String, bound: Option<SocketAddr>, token: String) -> Self {
         Self {
             listener,
             display,
             bound,
             expect: None,
+            token,
             accept_timeout: Duration::from_secs(30),
             call_timeout: DEFAULT_CALL_TIMEOUT,
             conn: None,
@@ -334,7 +379,12 @@ impl SocketLink {
         let display = path.display().to_string();
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
-        Ok(Self::base(Listener::Unix { listener, path }, display, None))
+        Ok(Self::base(
+            Listener::Unix { listener, path },
+            display,
+            None,
+            new_token()?,
+        ))
     }
 
     /// Listens on a loopback TCP `addr` (port 0 takes an ephemeral one; read it back with
@@ -353,6 +403,7 @@ impl SocketLink {
             Listener::Tcp { listener },
             bound.to_string(),
             Some(bound),
+            new_token()?,
         ))
     }
 
@@ -386,6 +437,11 @@ impl SocketLink {
         self.display.clone()
     }
 
+    /// The per-run secret (`TEAR_SOCKET_TOKEN`) a host must send in its hello.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
     /// Takes only a host whose hello names it `name`.
     pub fn expect_host(mut self, name: impl Into<String>) -> Self {
         self.expect = Some(name.into());
@@ -403,9 +459,10 @@ impl SocketLink {
         self.accepted
     }
 
-    /// Why the last dialing connection was refused (a wrong name, a bad hello, a hello over the
-    /// line limit), or None when nothing has been turned away. Tests assert the reason: the same
-    /// "no host dialed" follows every refusal, so the reason is what tells them apart.
+    /// Why the last dialing connection was refused (a missing or wrong token, a wrong name, a
+    /// bad hello, a hello over the line limit), or None when nothing has been turned away. Tests
+    /// assert the reason: the same "no host dialed" follows every refusal, so the reason is what
+    /// tells them apart.
     pub fn last_refusal(&self) -> Option<&str> {
         self.refusal.as_deref()
     }
@@ -461,20 +518,35 @@ impl SocketLink {
 
     fn no_host_dialed(&self) -> String {
         format!(
-            "no host dialed {} within {:.1}s (start it with TEAR_SOCKET={})",
+            "no host dialed {} within {:.1}s (start it with TEAR_SOCKET={} {}={})",
             self.display,
             self.accept_timeout.as_secs_f64(),
-            self.display
+            self.display,
+            TOKEN_ENV,
+            self.token
         )
     }
 
-    /// Reads the host's hello (at most `MAX_HELLO_BYTES`, all of it within `timeout`), then hands
-    /// the rest of the connection to a frame reader.
+    /// Reads the host's hello (at most `MAX_HELLO_BYTES`, all of it within `timeout`), checks the
+    /// run's token before anything else on the connection is taken, then hands the rest of it to
+    /// a frame reader.
     fn greet(&self, stream: Stream, timeout: Duration) -> Result<Connection, String> {
         stream.set_nonblocking(false).map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
         let line = read_hello(&mut reader, Instant::now() + timeout)?;
         let hello = decode_hello(&line).map_err(|e| e.to_string())?;
+        if !token_matches(hello.token.as_deref(), &self.token) {
+            return Err(match &hello.token {
+                None => format!(
+                    "host {:?} dialed without the run's token (TEAR_SOCKET_TOKEN={})",
+                    hello.name, self.token
+                ),
+                Some(_) => format!(
+                    "host {:?} dialed with the wrong token (TEAR_SOCKET_TOKEN={})",
+                    hello.name, self.token
+                ),
+            });
+        }
         if let Some(want) = &self.expect {
             if &hello.name != want {
                 return Err(format!("host {:?} dialed, expected {want:?}", hello.name));
@@ -715,11 +787,12 @@ mod tests {
         let mut link = SocketLink::listen(&path)
             .unwrap()
             .accept_timeout(Duration::from_secs(5));
+        let hello = Hello::host("main").with_token(link.token());
         let dial = path.clone();
         let host = thread::spawn(move || {
             let mut stream = UnixStream::connect(&dial).expect("the host dials tear");
             stream
-                .write_all(&encode_hello(&Hello::host("main")))
+                .write_all(&encode_hello(&hello))
                 .expect("it says hello");
             stream
         });

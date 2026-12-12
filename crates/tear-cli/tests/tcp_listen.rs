@@ -78,12 +78,14 @@ fn failure(expected: Value, observed: Value) -> Reply {
     reply
 }
 
-/// Dials tear's TCP listener at `addr`, says hello, and serves the counter until tear hangs up:
-/// the Rust host of these tests, in the test process, so no fixture binary is needed.
-fn serve_counter(addr: SocketAddr) {
+/// Dials tear's TCP listener at `addr`, says hello with the run's `token`, and serves the
+/// counter until tear hangs up: the Rust host of these tests, in the test process, so no fixture
+/// binary is needed.
+fn serve_counter(addr: SocketAddr, token: &str) {
     let mut out = TcpStream::connect(addr).unwrap_or_else(|e| panic!("dial tear at {addr}: {e}"));
     let _ = out.set_nodelay(true);
-    out.write_all(&encode_hello(&Hello::host("main"))).unwrap();
+    out.write_all(&encode_hello(&Hello::host("main").with_token(token)))
+        .unwrap();
     let input = BufReader::new(out.try_clone().unwrap());
     let limits = Limits::default();
     let mut reassembler = FrameReassembler::with_default_cap(limits);
@@ -155,8 +157,9 @@ fn serve_counter(addr: SocketAddr) {
     }
 }
 
-/// The address tear printed as `tear: listening on <ADDR>` on stderr.
-fn read_banner(stderr: &mut BufReader<ChildStderr>) -> SocketAddr {
+/// The address and token tear printed as
+/// `tear: listening on <ADDR> (TEAR_SOCKET_TOKEN=<TOKEN>)` on stderr.
+fn read_banner(stderr: &mut BufReader<ChildStderr>) -> (SocketAddr, String) {
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut seen = String::new();
     loop {
@@ -167,9 +170,17 @@ fn read_banner(stderr: &mut BufReader<ChildStderr>) -> SocketAddr {
         }
         seen.push_str(&line);
         if let Some(rest) = line.trim_end().strip_prefix("tear: listening on ") {
-            return rest
+            let (addr, token) = rest
+                .split_once(" (TEAR_SOCKET_TOKEN=")
+                .unwrap_or_else(|| panic!("tear printed no token: {rest:?}"));
+            let token = token
+                .strip_suffix(')')
+                .unwrap_or_else(|| panic!("unterminated token: {rest:?}"));
+            let addr = addr
                 .parse()
-                .unwrap_or_else(|e| panic!("{e}: tear printed {rest:?}"));
+                .unwrap_or_else(|e| panic!("{e}: tear printed {addr:?}"));
+            assert_eq!(token.len(), 32, "a token is 16 bytes of hex: {token:?}");
+            return (addr, token.to_owned());
         }
         assert!(
             Instant::now() < deadline,
@@ -190,8 +201,8 @@ fn run_dialed(cwd: &Path, args: &[&str]) -> (i32, String, String) {
         .spawn()
         .expect("start tear");
     let mut stderr = BufReader::new(child.stderr.take().expect("tear's stderr"));
-    let addr = read_banner(&mut stderr);
-    let host = std::thread::spawn(move || serve_counter(addr));
+    let (addr, token) = read_banner(&mut stderr);
+    let host = std::thread::spawn(move || serve_counter(addr, &token));
     let mut stdout = child.stdout.take().expect("tear's stdout");
     let drained = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -289,6 +300,66 @@ fn a_standalone_tcp_listener_catches_shrinks_and_replays_a_planted_bug() {
     assert_eq!(replay["operation"], "replay", "{replay}");
     assert_eq!(replay["reproducedFailure"], true, "{replay}");
     assert_eq!(operator(&replay), "assert:count-agrees", "{replay}");
+}
+
+/// A plain client on this machine can dial first. Without the run's token it is refused and sent
+/// nothing; the host that has the token tear printed still runs the test.
+#[test]
+fn a_forged_client_without_the_token_is_refused_and_the_real_host_runs() {
+    let root = repo_root();
+    let mut child = Command::new(tear_bin())
+        .arg("--json")
+        .args(["test", "--listen", "127.0.0.1:0", "--runs", "2"])
+        .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start tear");
+    let mut stderr = BufReader::new(child.stderr.take().expect("tear's stderr"));
+    let (addr, token) = read_banner(&mut stderr);
+
+    // The probe that used to own the run: connect first and answer describe. tear must read none
+    // of it, and a refused client is sent nothing.
+    let mut forged = TcpStream::connect(addr).expect("the forged client dials first");
+    forged
+        .write_all(&encode_hello(&Hello::host("main")))
+        .unwrap();
+    forged.flush().unwrap();
+    forged
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut line = Vec::new();
+    let got = BufReader::new(forged)
+        .read_until(b'\n', &mut line)
+        .expect("read from the refused client");
+    assert_eq!(
+        got,
+        0,
+        "a refused client is sent {:?}",
+        String::from_utf8_lossy(&line)
+    );
+
+    let host = std::thread::spawn(move || serve_counter(addr, &token));
+    let mut stdout = child.stdout.take().expect("tear's stdout");
+    let drained = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).expect("read tear's stdout");
+        buf
+    });
+    let mut rest = String::new();
+    stderr
+        .read_to_string(&mut rest)
+        .expect("read tear's stderr");
+    let status = child.wait().expect("wait for tear");
+    let stdout = String::from_utf8(drained.join().expect("join stdout")).expect("UTF-8 stdout");
+    host.join().expect("the counter host");
+
+    assert_eq!(status.code(), Some(0), "stdout: {stdout}\nstderr: {rest}");
+    assert!(rest.contains("refused a connection"), "{rest}");
+    assert!(rest.contains("without the run's token"), "{rest}");
+    let rep = report(&stdout, &rest);
+    assert_eq!(rep["status"], "pass", "{rep}");
+    assert_eq!(rep["passed"], 2, "{rep}");
 }
 
 /// A dial-in listener that anything on the network could reach is refused at parse time: exit 3,

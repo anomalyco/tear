@@ -89,7 +89,7 @@ A test composes named local hosts (hosts()), offers the next step's choices (cho
 
 ## Output and concurrency rules
 
-- **The protocol has its own channel.** `serveTests` reads requests from and writes frames to the descriptors in `TEAR_CHANNEL_FDS`, so the app's `print(...)` calls, C `stdout` writes and child processes go to its stdout, which tear keeps as the trial's log. With `TEAR_SOCKET` set it dials tear's socket instead; with neither, it serves on stdin and stdout for driving it by hand.
+- **The protocol has its own channel.** `serveTests` reads requests from and writes frames to the descriptors in `TEAR_CHANNEL_FDS`, so the app's `print(...)` calls, C `stdout` writes and child processes go to its stdout, which tear keeps as the trial's log. With `TEAR_SOCKET` set it dials tear's socket instead, carrying the run's `TEAR_SOCKET_TOKEN` in its hello; with neither, it serves on stdin and stdout for driving it by hand.
 - **Rounds run in the host.** The helper calls the host's `round` with the round's acts; the default runs them one after another, and a host that overlaps them must synchronize its app (for example with `NSLock`).
 - **One process serves every trial.** `close` ends a trial, and the next `open` starts a fresh app.
 

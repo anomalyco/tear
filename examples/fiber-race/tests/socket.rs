@@ -12,10 +12,12 @@ use tear_run::test::{BatchConfig, SingleTest};
 
 const HOST: &str = env!("CARGO_BIN_EXE_tear-example-fiber-race");
 
-/// Starts the host the way a service started elsewhere would be, told to dial `sock`.
-fn start_dialing(sock: &Path) -> Child {
+/// Starts the host the way a service started elsewhere would be, told to dial `sock` with the
+/// run's token.
+fn start_dialing(sock: &Path, token: &str) -> Child {
     Command::new(HOST)
         .env("TEAR_SOCKET", sock)
+        .env("TEAR_SOCKET_TOKEN", token)
         .env("TEAR_FIBER_RACE_FIXED", "0")
         .stdout(Stdio::null())
         .spawn()
@@ -35,7 +37,8 @@ fn a_rust_host_that_dials_in_takes_tears_schedules() {
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("wallet.sock");
     let mut test = SingleTest::listen(&sock).unwrap();
-    let mut child = start_dialing(&sock);
+    let token = test.host().link().token().to_owned();
+    let mut child = start_dialing(&sock, &token);
 
     let cfg = BatchConfig {
         test: Some("fiber-race-rust".to_owned()),

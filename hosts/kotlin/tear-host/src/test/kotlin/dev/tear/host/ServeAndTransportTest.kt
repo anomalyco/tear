@@ -9,6 +9,7 @@ import dev.tear.host.wire.TestInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
@@ -242,11 +243,16 @@ class ServeAndTransportTest {
         while (bytes.hasRemaining()) channel.write(bytes)
     }
 
-    private fun assertHello(hello: String) {
+    private fun assertHello(hello: String, token: String? = null) {
         val parsed = json(hello)
         assertEquals(4, (parsed.entries["v"] as dev.tear.host.json.JsonLong).value.toInt())
         assertEquals("host", (parsed.entries["hello"] as dev.tear.host.json.JsonString).value)
         assertEquals("main", (parsed.entries["name"] as dev.tear.host.json.JsonString).value)
+        if (token == null) {
+            assertNull("no token is sent without one", parsed.entries["token"])
+        } else {
+            assertEquals(token, (parsed.entries["token"] as dev.tear.host.json.JsonString).value)
+        }
     }
 
     private fun serveTwoTrials(reader: BufferedReader, out: OutputStream) {
@@ -274,7 +280,7 @@ class ServeAndTransportTest {
         var hostFailure: Throwable? = null
         val host = Thread({
             try {
-                connectAndServe(listOf(CounterTest()), "127.0.0.1:" + port)
+                connectAndServe(listOf(CounterTest()), "127.0.0.1:" + port, token = "0a1b2c3d")
             } catch (t: Throwable) {
                 hostFailure = t
             }
@@ -285,7 +291,7 @@ class ServeAndTransportTest {
         server.accept().use { socket ->
             socket.soTimeout = 10_000
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-            assertHello(readLine(reader))
+            assertHello(readLine(reader), token = "0a1b2c3d")
             serveTwoTrials(reader, socket.getOutputStream())
         }
 

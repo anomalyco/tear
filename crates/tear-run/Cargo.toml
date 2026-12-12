@@ -6,6 +6,7 @@ license = "MIT"
 description = "Runs the tear engine on a real machine: host processes, stand-in services, drivers, batches, replay tokens and shrinking"
 
 [dependencies]
+getrandom = "0.4.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
 tear-det = { path = "../tear-det", version = "0.1.0" }

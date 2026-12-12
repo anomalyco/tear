@@ -66,15 +66,26 @@ class WireConformanceTest {
     fun helloIsTheExactHandshakeLine() {
         assertEquals("{\"v\":4,\"hello\":\"host\",\"name\":\"main\"}\n", encodeHello(Hello()))
         assertEquals("{\"v\":4,\"hello\":\"host\",\"name\":\"edge\"}\n", encodeHello(Hello(name = "edge")))
+        assertEquals(
+            "{\"v\":4,\"hello\":\"host\",\"name\":\"edge\",\"token\":\"0a1b\"}\n",
+            encodeHello(Hello(name = "edge", token = "0a1b")),
+        )
 
         val hello = decodeHello("{\"v\":4,\"hello\":\"host\",\"name\":\"main\"}\n")
         assertEquals(PROTOCOL_VERSION, hello.v)
         assertEquals("host", hello.hello)
         assertEquals("main", hello.name)
+        assertEquals(null, hello.token)
+        assertEquals(
+            "0a1b",
+            decodeHello("{\"v\":4,\"hello\":\"host\",\"name\":\"main\",\"token\":\"0a1b\"}\n").token,
+        )
 
         for (bad in listOf(
             "{\"v\":3,\"hello\":\"host\",\"name\":\"main\"}",
             "{\"v\":4,\"hello\":\"driver\",\"name\":\"main\"}",
+            "{\"v\":4,\"hello\":\"host\",\"name\":\"main\",\"token\":3}",
+            "{\"v\":4,\"hello\":\"host\",\"name\":\"main\",\"token\":\"\"}",
         )) {
             try {
                 decodeHello(bad)
