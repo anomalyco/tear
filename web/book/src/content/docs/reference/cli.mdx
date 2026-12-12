@@ -485,9 +485,17 @@ PASS tear doctor
   node: v26.7.0
   swift: Swift version 6.2.3 (…)
   ffmpeg: ffmpeg version …
+  Layers:
+    TypeScript property tests: tool found
+    TypeScript model & system tests: tool found
+    Rust hosts & property tests: tools found
+    Node JS hosts: tools found
+    Swift hosts & TearPBT: tool found
+    Kotlin/JVM hosts: needs java
+    Video export: tool found
 ```
 
-With `--json`: `operation: "doctor"`, `os`, `arch`, `supported`, and `toolchains` with one entry per tool (`found`, `version`, `command`, `optional`, `role`).
+With `--json`: `operation: "doctor"`, `os`, `arch`, `supported`, `toolchains` with one entry per tool (`found`, `version`, `command`, `optional`, `role`), and `layers` with one entry per layer (`label`, `ready`, `missing`). A `tool found` / `tools found` (`ready: true`) entry checks only that the required executables were found on `PATH`; it does not verify runtime version floors (such as Node 26+ or Swift platform/version requirements), Chromium, or mobile devices.
 
 ## tear init
 
