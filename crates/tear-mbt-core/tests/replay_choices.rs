@@ -912,6 +912,7 @@ fn a_stepper_replay_whose_choice_is_no_longer_offered_fails_with_a_hint() {
 #[derive(Default)]
 struct SystemChoicesProbe {
     throw_at_world_step: Option<u64>,
+    disconnect_at_world_step: Option<u64>,
     invalid_at_world_step: Option<u64>,
     known_bug: bool,
     throw_when_armed: bool,
@@ -973,6 +974,9 @@ impl SystemAdapter for SystemChoicesProbe {
                     .and_then(|raw| serde_json::from_str(raw.get()).ok());
                 if let Some(snapshot) = &snapshot {
                     self.seen_snapshots.push(snapshot.clone());
+                }
+                if self.disconnect_at_world_step == Some(world.step) {
+                    return Err("the driver process exited during choices".to_owned());
                 }
                 if self.oversized_first_choices {
                     if self.driver_choices_calls == 1 {
@@ -1271,4 +1275,65 @@ fn a_system_boundary_probe_sees_the_post_step_settled_snapshot() {
         hosts.seen_snapshots,
         vec![json!({ "count": 0 }), json!({ "count": 1 })]
     );
+}
+
+#[test]
+fn system_driver_disconnect_at_the_boundary_probe_fails_at_the_recorded_step_count() {
+    let sys = one_host();
+    let rc = system_config();
+    let mut hosts = SystemChoicesProbe {
+        disconnect_at_world_step: Some(2),
+        ..SystemChoicesProbe::default()
+    };
+    let report = drive_system(tear_mbt_core::explore_system(&sys, &rc), &mut hosts);
+    let explored = report
+        .failure
+        .expect("explore fails when the driver disconnects after its one step");
+    assert_eq!(explored.origin.operator, "error:choices");
+    assert_eq!(explored.steps.len(), 1, "{:?}", explored.steps);
+    assert_eq!(explored.kind.step(), Some(1), "{:?}", explored.kind);
+
+    let mut replay_hosts = SystemChoicesProbe {
+        disconnect_at_world_step: Some(2),
+        ..SystemChoicesProbe::default()
+    };
+    let replay = probe_replay(&sys, &rc, &explored.replay_token, &mut replay_hosts);
+    let (origin, failure) = replay
+        .failure
+        .expect("replay fails when the driver disconnects at the boundary, not a pass");
+    assert_eq!(origin.operator, explored.origin.operator);
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
+    assert_eq!(replay.steps.len(), 1, "{:?}", replay.steps);
+    assert!(
+        failure.message().contains("the driver link broke"),
+        "{}",
+        failure.message()
+    );
+}
+
+#[test]
+fn system_driver_disconnect_at_the_boot_choices_fails_at_step_zero() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: Vec::new(),
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe {
+        disconnect_at_world_step: Some(1),
+        ..SystemChoicesProbe::default()
+    };
+    let report = probe_replay(&sys, &rc, &token, &mut hosts);
+    let (origin, failure) = report
+        .failure
+        .expect("an empty token still fails when the driver disconnects at boot choices");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(0), "{failure:?}");
+    assert!(
+        failure.message().contains("the driver link broke"),
+        "{}",
+        failure.message()
+    );
+    assert!(report.steps.is_empty(), "{:?}", report.steps);
 }

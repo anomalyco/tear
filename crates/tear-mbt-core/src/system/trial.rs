@@ -758,7 +758,15 @@ impl<'a> Trial<'a> {
         let world = self.world(index + 1, snapshots, &self.events.clone());
         let reply = self
             .ask_driver("choices", SystemNeed::DriverChoices { world })
-            .await?;
+            .await
+            .map_err(|mut failure| {
+                // ask_driver records the previous step for a transport failure, but a choices
+                // failure belongs to the requested step, as the ordinary errors below do.
+                if let SystemFailureKind::Error { step, .. } = failure.as_mut() {
+                    *step = Some(index);
+                }
+                failure
+            })?;
         if let Some(failure) = self.driver_failure("choices", "choices", Some(index), &reply) {
             return Err(Box::new(failure));
         }
