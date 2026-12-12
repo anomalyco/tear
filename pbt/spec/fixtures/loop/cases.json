@@ -849,6 +849,45 @@
           }
         ]
       }
+    },
+    {
+      "id": "loop_18_data_too_large_when_spans_cross_the_cap",
+      "description": "a draw crossing the span cap aborts as DataTooLarge before any trial runs (\u00a72.6, \u00a78.2)",
+      "testId": "loop_18_data_too_large_when_spans_cross_the_cap",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 5,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "array",
+        "elem": {
+          "kind": "tuple",
+          "items": [
+            {
+              "kind": "constant",
+              "value": 0
+            },
+            {
+              "kind": "constant",
+              "value": 0
+            }
+          ]
+        },
+        "minLen": 40000,
+        "maxLen": 40000
+      },
+      "failurePredicate": null,
+      "assumePredicate": null,
+      "saved": [],
+      "expected": {
+        "verdict": "DataTooLarge",
+        "runs": 0,
+        "rejected": 0,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": []
+      }
     }
   ]
 }
