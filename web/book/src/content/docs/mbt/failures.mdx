@@ -203,6 +203,8 @@ PASS replay two-host-chat (system chat.system.ts (hosts client, server))
 
 `--shrink <TOKEN>` shrinks a token found with `--no-shrink` (or one you edited), and `--twice` replays twice and compares every exchange, a quick check that the failure is deterministic.
 
+Replay also calls `choices()` one extra time after the last recorded step. If that call fails, asserts, or offers an invalid choice, replay reports the same choices-phase failure exploration found, instead of passing the token. Empty choices at that point, or drawable choices left over when a trial stopped at `maxSteps`, still pass. This is one more reason `choices()` must stay a pure read-only query: replay relies on calling it again at a state exploration already visited.
+
 Because a token replays **choices**, it stays valid only while the test offers the same choices in the same order. Change `choices`, and an old token may replay a different sequence. If a choice the token recorded is no longer offered at all, replay stops with an error naming the step, the recorded position and how many `choices()` offered, instead of guessing. For a regression that must survive test changes, store the concrete actions by compiling the token into a static test with `tear export` (see [Deterministic static tests](/tear-docs/mbt/dst-runners/)). A pin in `tear.pins.json` stores the token itself, so re-pin it if `choices()` changes.
 
 ## Other kinds, briefly
