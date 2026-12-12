@@ -59,7 +59,7 @@ interface VariableDeclaratorInfo {
   index: number;
   boundNames: Set<string>;
   text: string;
-  kind: "const" | "let" | "var";
+  kind: "const" | "let" | "var" | "using" | "await using";
   isExported: boolean;
   isDeclare: boolean;
   valueRefs: Set<string>;
@@ -733,8 +733,17 @@ function analyzeStatements(source: string, filePath: string): { sf: ts.SourceFil
         ts.canHaveModifiers(stmt) &&
         (ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword) ?? false);
       const listFlags = stmt.declarationList.flags;
+      // AwaitUsing is Const|Using, so it and Using must be checked before Const.
       const kind: VariableDeclaratorInfo["kind"] =
-        (listFlags & ts.NodeFlags.Const) !== 0 ? "const" : (listFlags & ts.NodeFlags.Let) !== 0 ? "let" : "var";
+        (listFlags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing
+          ? "await using"
+          : (listFlags & ts.NodeFlags.Using) !== 0
+            ? "using"
+            : (listFlags & ts.NodeFlags.Const) !== 0
+              ? "const"
+              : (listFlags & ts.NodeFlags.Let) !== 0
+                ? "let"
+                : "var";
       for (let declIndex = 0; declIndex < stmt.declarationList.declarations.length; declIndex++) {
         const decl = stmt.declarationList.declarations[declIndex]!;
         const names = new Set<string>();

@@ -360,6 +360,60 @@ export default test({ id: "multi", hosts: { app }, choices: () => [] });
     expect(hSlice.code).not.toContain("exportedDom");
   });
 
+  test("preserves using and await using declarations in both slices", () => {
+    const src = `
+import { host, test } from "@tear/mbt";
+import { acquire, acquireAsync } from "./acquire";
+using res = acquire();
+await using asyncRes = acquireAsync();
+export function mount(root: HTMLElement) {
+  return res.value + asyncRes.value + root.textContent;
+}
+const app = host({ open: () => res.value + asyncRes.value, act: () => 0 });
+export default test({ id: "using", hosts: { app }, choices: () => [] });
+`;
+    const filePath = "/proj/using.tear.tsx";
+
+    const bSlice = extractBrowserSlice(src, filePath);
+    expect(bSlice.code).toContain("using res = acquire();");
+    expect(bSlice.code).toContain("await using asyncRes = acquireAsync();");
+    expect(bSlice.code).not.toContain("var res");
+    expect(bSlice.code).not.toContain("const asyncRes");
+
+    const hSlice = extractHostSlice(src, filePath);
+    expect(hSlice.code).toContain("using res = acquire();");
+    expect(hSlice.code).toContain("await using asyncRes = acquireAsync();");
+    expect(hSlice.code).not.toContain("var res");
+    expect(hSlice.code).not.toContain("const asyncRes");
+  });
+
+  test("preserves using next to a split plain multi-declarator statement", () => {
+    const src = `
+import { host, test } from "@tear/mbt";
+import { acquire } from "./acquire";
+using res = acquire();
+const domOnly = "dom", hostOnly = "host";
+export function mount(root: HTMLElement) {
+  return res.value + domOnly + root.textContent;
+}
+const app = host({ open: () => res.value + hostOnly, act: () => 0 });
+export default test({ id: "using-multi", hosts: { app }, choices: () => [] });
+`;
+    const filePath = "/proj/using-multi.tear.tsx";
+
+    const bSlice = extractBrowserSlice(src, filePath);
+    expect(bSlice.code).toContain("using res = acquire();");
+    expect(bSlice.code).toContain('const domOnly = "dom";');
+    expect(bSlice.code).not.toContain("var res");
+    expect(bSlice.code).not.toContain("hostOnly");
+
+    const hSlice = extractHostSlice(src, filePath);
+    expect(hSlice.code).toContain("using res = acquire();");
+    expect(hSlice.code).toContain('const hostOnly = "host";');
+    expect(hSlice.code).not.toContain("var res");
+    expect(hSlice.code).not.toContain("domOnly");
+  });
+
   test("host-entry.ts isolates Bun discovery from DOM-only module top-level code in mount() imports", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "tear-host-dom-"));
     try {
