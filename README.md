@@ -34,6 +34,8 @@ npm install --save-dev @anomaly/tear     # or: bun add -d / pnpm add -D / yarn a
 npm install --global @anomaly/tear       # optional: a global `tear` command
 ```
 
+`tear test` runs `*.tear.ts` model tests in Bun, so it needs [Bun](https://bun.sh) on `PATH`, even in a Node project. Property tests run in your own test runner and don't.
+
 **Write a test.** Tests import from `@anomaly/tear/mbt`:
 
 ```ts
