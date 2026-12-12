@@ -2,8 +2,9 @@
 //! single-file component tests (tear export).
 
 use crate::export_cmd::{
-    format_ts_key, format_ts_value, relative_import_path, sanitize_line_comment, token_prefix,
-    write_stdout, ExportGenerated, ExportOpts, Runner,
+    boundary_choices_refusal, format_ts_key, format_ts_value, recorded_token_steps,
+    relative_import_path, sanitize_line_comment, token_prefix, write_stdout, ExportGenerated,
+    ExportOpts, Runner,
 };
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::system_cmd::{SystemExportReplayRequest, SystemFile};
@@ -15,7 +16,7 @@ use std::path::Path;
 use tear_mbt_core::guided::Masks;
 use tear_mbt_core::schedule::ReplayDecision;
 use tear_mbt_core::system::{
-    Body, ExportServiceFrame, ExportServiceStep, Headers, SystemExportStep,
+    Body, ExportServiceFrame, ExportServiceStep, Headers, SystemExportStep, SystemFailureKind,
 };
 
 const TICK: char = '\u{60}';
@@ -98,6 +99,22 @@ pub(crate) fn generate_system_export(
             }
         })
         .unwrap_or_else(|| "pass".to_owned());
+    // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
+    if let Some((_, kind)) = &report.failure {
+        let phase_choices = matches!(
+            kind,
+            SystemFailureKind::Assert { phase, .. } | SystemFailureKind::Error { phase, .. }
+                if phase == "choices"
+        );
+        let step = kind.step();
+        if phase_choices
+            && step.is_some()
+            && step == Some(report.steps.len())
+            && recorded_token_steps(&opts.token).is_some_and(|n| step == Some(n))
+        {
+            return Err(boundary_choices_refusal(&origin));
+        }
+    }
 
     let test_id = sys.id().to_owned();
     let rel_path = relative_import_path(sys.file(), out_path)?;
