@@ -407,6 +407,18 @@ impl DetEnv {
             && crate::tear_spawn_path().is_some()
     }
 
+    /// Environment names [`Self::apply_to_command`] keeps off the launcher's own environment
+    /// because a launcher argument injects them into the target instead, with the parent's value
+    /// already folded in (macOS `tear_spawn --lib`). A caller that adds more environment of its
+    /// own must leave these names alone: setting one on the launcher loads it in an extra process.
+    pub fn deferred_injection_env(&self) -> &'static [&'static str] {
+        #[cfg(target_os = "macos")]
+        if self.uses_tear_spawn() && self.env.iter().any(|(k, _)| k == "DYLD_INSERT_LIBRARIES") {
+            return &["DYLD_INSERT_LIBRARIES"];
+        }
+        &[]
+    }
+
     /// Applies environment variables and Ring-0 `pre_exec` hooks to `cmd`.
     pub fn apply_to_command(&self, cmd: &mut Command) {
         #[cfg(target_os = "macos")]

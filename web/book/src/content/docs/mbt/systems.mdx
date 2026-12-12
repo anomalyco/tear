@@ -313,8 +313,8 @@ TypeScript orchestrator) set the same core variables:
 | `TEAR_ROLE` | `host` |
 | `TEAR_HOST`, `TEAR_DATA_DIR`, `TEAR_SHARED_DIR` | The host's name, `<trial>/<host>` and `<trial>/shared` |
 | `TEAR_CHANNEL_FDS` (Unix) or `TEAR_CHANNEL_ADDR` (Windows) | The host protocol's channel |
-| `HOME` (and `USERPROFILE` on Windows) | `<trial>/.tear-home-<host>` (`tear test` sets it when its native shim is on) |
-| `XDG_CACHE_HOME`, `BUN_INSTALL_CACHE_DIR` | Below that private home |
+| `HOME` (and `USERPROFILE` on Windows) | `<trial>/.tear-home-<host>` (`tear test` sets it when its native shim is on; a ring-2-only host keeps the inherited one) |
+| `XDG_CACHE_HOME`, `BUN_INSTALL_CACHE_DIR` | Below that private home (a ring-2-only host keeps the inherited ones) |
 | `BUN_JSC_*`, `BUN_GC_TIMER_DISABLE`, `DO_NOT_TRACK` (Bun) | The engine's determinism flags |
 
 `tear test` also sets `USER=tear`, `LOGNAME=tear`, `SHELL=/bin/sh`, `TEAR_DET_LIB`,
@@ -325,6 +325,11 @@ loopback. `openSystem()` passes Node.js the same flags as arguments, sets `UV_TH
 and `TEAR_NO_COLOR=1`, and gives a ring-2-only host
 `TEAR_NO_CHILD_PRELOAD=1` instead of the shim's variables. Its `system-host` process also pins
 `TZ=UTC` and `LC_ALL=C` in-process unless the allowlist below names them.
+
+A ring-2-only host (`TEAR_DET=0`; `ring2Only` in `openSystem()`) starts without the shim, and so
+without its private home and the shim's variables: it keeps the inherited home and cache
+directories, and `openSystem()` removes the inherited `TEAR_SHM_PATH` and, on macOS,
+`DYLD_INSERT_LIBRARIES` before starting it.
 
 Everything else is inherited from tear's environment unchanged, on both paths. That is why a
 variable tear does not name above already reaches the app. [Host protocol](/tear-docs/reference/host-protocol/)
@@ -341,7 +346,8 @@ TEAR_PASSTHROUGH_ENV=TZ,STAMP_TRACE_DIR tear test chat.system.ts
 ```
 
 The named variables are read from tear's own environment and applied to every host child after
-tear's values, so a listed name wins; a name with no value is skipped.
+tear's values, so a listed name wins, apart from the two exceptions below; a name with no value
+is skipped.
 
 `BUN_OPTIONS`, `LD_PRELOAD` (Linux) and `DYLD_INSERT_LIBRARIES` (macOS) hold lists: a listed one
 is joined with the value tear already built instead of replacing it, and an entry the child
@@ -352,6 +358,16 @@ what keeps a tracer alive: on the `tear test` path tear prepends its native shim
 `openSystem()` builds the child's environment from its own, so a preload passed in
 `BUN_OPTIONS` reaches the child whether or not it is listed; naming it only adds it after
 whatever options tear's host command sets.
+
+Two names the allowlist doesn't decide:
+
+- **The channel.** `TEAR_CHANNEL_FDS` and `TEAR_CHANNEL_ADDR` are tear's own: `tear test` ignores
+  them in the allowlist, and `openSystem()` sets (and removes) one of them after the allowlist,
+  so a listed channel can't point a host at another one.
+- **A launcher-injected preload.** On macOS, a host with Seatbelt isolation or ASLR off starts
+  through `tear_spawn`, which hands `DYLD_INSERT_LIBRARIES` to the target as `--lib`, with the
+  parent's value already folded in. Naming it folds it into that list too; it is never set on the
+  launcher itself, so the tracer loads only in the target.
 
 Leave the variable unset in CI: anything it passes is one more thing a host can see, and can
 change what a replay observes.
