@@ -287,9 +287,13 @@ public interface HostTransport : Closeable {
  *
  * Reopening `/dev/fd/N` (or `/proc/self/fd/N` on a Linux without it) duplicates the descriptor
  * with close-on-exec set. The descriptors inherited from tear keep their own flags, which the
- * JVM can't change, and the JVM can't remove `TEAR_CHANNEL_FDS` from its environment either:
- * a process this host starts still inherits the channel and the variable (see the host-protocol
- * page's Channels section), so a host that starts children must clear them itself.
+ * JVM can't change, and the JVM can't remove `TEAR_CHANNEL_FDS` from its environment either.
+ * A child started through `ProcessBuilder` doesn't inherit the channel, though: the JDK's Unix
+ * launcher (childproc.c) closes the descriptors the child wasn't given, or marks them
+ * close-on-exec, before exec. It does inherit the variable, stale, because it gets this
+ * process's environment, so a host that starts children should clear `TEAR_CHANNEL_FDS` (and
+ * `TEAR_CHANNEL_ADDR`, `TEAR_SOCKET`) from the builder's environment (see the host-protocol
+ * page's Channels section).
  */
 public class FdTransport(private val readFd: Int, private val writeFd: Int) : HostTransport {
     public override val description: String = "fds " + readFd + "," + writeFd
