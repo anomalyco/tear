@@ -390,6 +390,32 @@ mod tests {
         assert!(test_ts.contains("choices: () =>"), "{test_ts}");
     }
 
+    // The README sits beside the scaffold and its first command is `bun install`, so its
+    // commands run from that directory: relative paths, through the package runner that installs
+    // the local `tear` binary.
+    #[test]
+    fn scaffold_test_readme_runs_from_the_scaffold_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_test(dir.path(), "my-test", None).unwrap();
+        let readme = fs::read_to_string(dir.path().join("README.md")).unwrap();
+        assert!(
+            readme.contains("bunx tear test my-test.tear.ts\n"),
+            "{readme}"
+        );
+        assert!(
+            readme.contains("bunx tear test my-test.tear.ts --plant-bug\n"),
+            "{readme}"
+        );
+        for line in readme.lines().filter(|l| l.contains("tear test")) {
+            assert!(line.trim_start().starts_with("bunx "), "{line}");
+        }
+        // No path from the machine that ran `tear init`.
+        assert!(
+            !readme.contains(&dir.path().to_string_lossy().to_string()),
+            "{readme}"
+        );
+    }
+
     #[test]
     fn scaffold_pbt_ts_without_checkout_uses_anomaly_tear() {
         let dir = tempfile::tempdir().unwrap();

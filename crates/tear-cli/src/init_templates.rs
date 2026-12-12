@@ -101,10 +101,10 @@ export default test<Action, State>({{
     fs::write(dest.join(format!("{name}.tear.ts")), test_ts).map_err(err)?;
     fs::write(
         dest.join("README.md"),
+        // Run from the scaffold's own directory, after the `bun install` above, so the paths
+        // are relative and `bunx` finds the `tear` binary that install put in node_modules.
         format!(
-            "# {name}\n\nInstall and run:\n  bun install\n  tear test {}/{name}.tear.ts\n  tear test {}/{name}.tear.ts --plant-bug\n",
-            dest.display(),
-            dest.display()
+            "# {name}\n\nInstall and run:\n  bun install\n  bunx tear test {name}.tear.ts\n  bunx tear test {name}.tear.ts --plant-bug\n"
         ),
     )
     .map_err(err)?;
