@@ -131,7 +131,7 @@ cargo run --quiet --manifest-path "$scratch/rust-test/Cargo.toml" --bin tear-doc
 checked=$((checked + 1))
 
 if command -v swift >/dev/null 2>&1; then
-  echo "[5/8] Swift property without a test framework (pbt/swift.mdx)..."
+  echo "[5/8] Swift property without a test framework (pbt/swift.mdx) and the mobile page's Swift host (mbt/mobile.mdx)..."
   mkdir -p "$scratch/swift-check/Sources/DocCheck"
   extract_block "swift" "pbt/swift.mdx" "$scratch/swift-check/Sources/DocCheck/main.swift"
   printf '%s\n' \
@@ -150,9 +150,30 @@ if command -v swift >/dev/null 2>&1; then
     ')' \
     > "$scratch/swift-check/Package.swift"
   swift run -j 2 --package-path "$scratch/swift-check" DocCheck >/dev/null
+
+  # The mobile page's host sample, built against the host helper as an iOS app would build it:
+  # a library target, because the sample is a TearHostApp and a TearTest, not a program.
+  mkdir -p "$scratch/swift-mobile/Sources/MobileHost"
+  extract_block "swift-mobile" "mbt/mobile.mdx" "$scratch/swift-mobile/Sources/MobileHost/MobileHost.swift"
+  printf '%s\n' \
+    '// swift-tools-version: 6.0' \
+    'import PackageDescription' \
+    'let package = Package(' \
+    '    name: "MobileHost",' \
+    '    platforms: [.macOS(.v15), .iOS(.v18)],' \
+    "    dependencies: [.package(name: \"TearHost\", path: \"$ROOT/hosts/swift\")]," \
+    '    targets: [' \
+    '        .target(' \
+    '            name: "MobileHost",' \
+    '            dependencies: [.product(name: "TearHost", package: "TearHost")]' \
+    '        )' \
+    '    ]' \
+    ')' \
+    > "$scratch/swift-mobile/Package.swift"
+  swift build -j 2 --package-path "$scratch/swift-mobile"
   checked=$((checked + 1))
 else
-  echo "[5/8] Swift not on PATH; skipping the Swift snippet."
+  echo "[5/8] Swift not on PATH; skipping the Swift snippets."
 fi
 
 echo "[6/8] Checked CLI walkthrough (reference/cli.mdx) and the HTTP service guide (guides/http-service.mdx)..."
