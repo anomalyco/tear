@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
-use tear_mbt_core::guided::GuidedStep;
+use tear_mbt_core::guided::{GuidedFailureKind, GuidedStep};
 use tear_mbt_core::schedule::{decisions_from_log, ReplayDecision};
 use tear_mbt_core::tape::{decode_token, Tape};
 use tear_mbt_core::tape_walk::TraceStep;
@@ -604,6 +604,23 @@ fn decode_stateful_seed(token: &str) -> CliResult<u64> {
     Ok(decoded.seed)
 }
 
+/// The number of steps recorded in a stateful replay token, when it decodes as one.
+pub(crate) fn recorded_token_steps(token: &str) -> Option<usize> {
+    match decode_token(token) {
+        Ok(decoded) => match decoded.tape {
+            Tape::Stateful(tape) => Some(tape.steps.len()),
+            Tape::Plain(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn boundary_choices_refusal(origin: &str) -> CliError {
+    CliError::new(format!(
+        "cannot export failure {origin}: a static export cannot encode a failure that occurs only in the post-step choices() call"
+    ))
+}
+
 pub(crate) fn generate_export(
     opts: &ExportOpts,
     out_path: Option<&Path>,
@@ -706,6 +723,24 @@ fn generate_single_host_export(
             }
         })
         .unwrap_or_else(|| "pass".to_owned());
+    // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
+    if let Some(failure) = &report.failure {
+        let phase_choices = matches!(
+            &failure.kind,
+            GuidedFailureKind::Assert { phase, .. }
+                | GuidedFailureKind::Error { phase, .. }
+                | GuidedFailureKind::NoQuiet { phase, .. }
+                if phase == "choices"
+        );
+        let step = failure.kind.step();
+        if phase_choices
+            && step.is_some()
+            && step == Some(report.steps.len())
+            && recorded_token_steps(&opts.token).is_some_and(|n| step == Some(n))
+        {
+            return Err(boundary_choices_refusal(&origin));
+        }
+    }
     let steps = &report.steps;
     let service_steps = test.service_steps();
 

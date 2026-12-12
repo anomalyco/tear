@@ -985,6 +985,7 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                 prepare_component: false,
             };
 
+            // generate_export refuses a boundary choices failure before the kind derivation below can accept it as a bug, for direct pins and --from pins alike.
             let gen = generate_export(&verify_opts, None)?;
 
             let resolved_kind = match kind {

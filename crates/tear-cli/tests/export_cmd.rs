@@ -17,6 +17,28 @@ fn capture_token(project: &Project, args: &[&str]) -> String {
     capture_token_for(project, "counter.tear.ts", args)
 }
 
+/// A token whose failure happens only in the post-step `choices()` probe: choices throws once
+/// the counter reaches two, after the recorded steps have run.
+fn choices_boundary_token(project: &Project) -> String {
+    let edited = fixtures::COUNTER.replace(
+        "  choices: (w) => [\n    choice({ op: \"Inc\" }),\n    ...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),\n  ],",
+        "  choices: (w) => {\n    if (w.apps.counter.count >= 2) throw new Error(\"choices boom at two\");\n    return [\n      choice({ op: \"Inc\" }),\n      ...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),\n    ];\n  },",
+    );
+    assert_ne!(edited, fixtures::COUNTER);
+    project.install("counter.tear.ts", &edited);
+
+    let found = json(
+        &project.tear(&["test", "counter.tear.ts", "--runs", "20", "--seed", "1"]),
+        1,
+    );
+    assert_eq!(found["failure"]["kind"]["phase"], "choices", "{found}");
+    assert_eq!(
+        found["failure"]["origin"]["operator"], "error:choices",
+        "{found}"
+    );
+    found["failure"]["replayToken"].as_str().unwrap().to_owned()
+}
+
 #[test]
 fn export_help_documents_the_token_flags_and_the_deleted_ones_are_gone() {
     let out = std::process::Command::new(support::tear_bin())
@@ -380,6 +402,133 @@ fn a_service_step_exports_as_act_and_runs() {
         Some(0),
         "the fixed app passes: {}",
         said(&run)
+    );
+}
+
+#[test]
+fn export_refuses_a_boundary_choices_failure_and_writes_no_file() {
+    let project = Project::new();
+    let token = choices_boundary_token(&project);
+
+    let out_file = project.path().join("choices.bug.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "counter.tear.ts",
+        "--replay",
+        &token,
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("error:choices"), "{text}");
+    assert!(
+        text.contains(
+            "a static export cannot encode a failure that occurs only in the post-step choices() call"
+        ),
+        "{text}"
+    );
+    assert!(
+        !out_file.exists(),
+        "export wrote {} on the refusal path",
+        out_file.display()
+    );
+}
+
+#[test]
+fn pin_refuses_a_boundary_choices_failure_and_leaves_the_pins_file_unchanged() {
+    let project = Project::new();
+    let token = choices_boundary_token(&project);
+
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let pins_path = project.path().join("tear.pins.json");
+    let before = std::fs::read(&pins_path).unwrap();
+
+    let out = project.tear_human(&["pin", "counter.tear.ts", &token, "--pins", "tear.pins.json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("error:choices"), "{text}");
+    assert!(
+        text.contains(
+            "a static export cannot encode a failure that occurs only in the post-step choices() call"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pins file changed on the refusal path"
+    );
+
+    // The --from path merges a recording manifest into the same pin flow and refuses too.
+    let rec = project.path().join("rec");
+    let recorded = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--record",
+            rec.to_str().unwrap(),
+        ]),
+        1,
+    );
+    assert!(recorded["recording"].is_object(), "{recorded}");
+    let out = project.tear_human(&[
+        "pin",
+        "--from",
+        rec.to_str().unwrap(),
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("error:choices"), "{text}");
+    assert!(
+        text.contains(
+            "a static export cannot encode a failure that occurs only in the post-step choices() call"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pins file changed on the --from refusal path"
+    );
+}
+
+#[test]
+fn pins_export_refuses_a_boundary_choices_pin_and_writes_no_file() {
+    let project = Project::new();
+    let token = choices_boundary_token(&project);
+
+    project.write(
+        "tear.pins.json",
+        &format!(
+            "{{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[{{\"id\":\"choices-bug\",\"kind\":\"bug\",\"file\":\"counter.tear.ts\",\"test\":\"counter-ts\",\"token\":\"{token}\"}}]}}\n"
+        ),
+    );
+
+    let out = project.tear_human(&["export", "--pins", "tear.pins.json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("choices-bug"), "{text}");
+    assert!(text.contains("error:choices"), "{text}");
+    assert!(
+        text.contains(
+            "a static export cannot encode a failure that occurs only in the post-step choices() call"
+        ),
+        "{text}"
+    );
+    assert!(
+        !project
+            .path()
+            .join("regressions/choices-bug.dst.test.ts")
+            .exists(),
+        "pins export wrote a file on the refusal path"
     );
 }
 
