@@ -25,7 +25,7 @@ public enum SampleError: Error, Sendable, Equatable, CustomStringConvertible {
         case .filterTooMuch(let drawn, let count, let attempts):
             return "sample drew only \(drawn) of \(count) values in \(attempts) attempts (the generator's filters reject too much)"
         case .dataTooLarge:
-            return "a sampled value exceeded \(ChoiceSource.maxTapeAtoms) choices"
+            return "a sampled value exceeded the tape atom or span limit"
         case .mismatch(let msg):
             return msg
         }
@@ -54,7 +54,13 @@ extension Gen {
             } catch ChoiceError.dataTooLarge {
                 throw SampleError.dataTooLarge
             } catch ChoiceError.filterRejected {
+                if src.spansOverflowed {
+                    throw SampleError.dataTooLarge
+                }
                 continue
+            }
+            if src.spansOverflowed {
+                throw SampleError.dataTooLarge
             }
             var labels: [String] = []
             for name in src.labels where !labels.contains(name) {
@@ -77,7 +83,13 @@ extension Gen {
         } catch ChoiceError.dataTooLarge {
             throw SampleError.dataTooLarge
         } catch ChoiceError.filterRejected {
+            if src.spansOverflowed {
+                throw SampleError.dataTooLarge
+            }
             throw SampleError.mismatch("token does not match this generator (a filter rejected the replayed value)")
+        }
+        if src.spansOverflowed {
+            throw SampleError.dataTooLarge
         }
         guard src.output.atoms == tape.atoms else {
             throw SampleError.mismatch("token does not match this generator (it reads different choices)")

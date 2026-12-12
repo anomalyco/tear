@@ -31,7 +31,7 @@ use tear_mbt_core::schedule::ScheduleSpec;
 use tear_mbt_core::system::{
     explore_system, explore_system_trial, finish_system_batch, replay_system, replay_system_traced,
     shrink_system, BatchPoints, BatchTrial, Links, SystemBatch, SystemConfig, SystemFailure,
-    SystemReport, SystemRunConfig, SystemStep, SystemTrialReport,
+    SystemReport, SystemRunConfig, SystemStep, SystemTrialReport, UNKNOWN_ROUTE_HINT,
 };
 use tear_mbt_core::test::TestInfo;
 use tear_pbt_core::shrink::ShrinkConfig;
@@ -428,7 +428,8 @@ impl SystemFile {
             data_root,
         )
         .with_driver(DriverProcess::new(self.driver_command()))
-        .with_host_stderr(opts.host_stderr);
+        .with_host_stderr(opts.host_stderr)
+        .with_no_namespaces(opts.no_namespaces);
         if let Some(root) = record_root {
             hosts = hosts.with_record_dir(root);
         }
@@ -1935,6 +1936,7 @@ fn failure_head(f: &Value) -> Vec<String> {
             if let Some(action) = k["action"].as_str() {
                 lines.push(format!("    {action}"));
             }
+            lines.push(format!("    {UNKNOWN_ROUTE_HINT}"));
         }
         _ => {}
     }
@@ -2024,6 +2026,8 @@ pub struct SystemOpts {
     bug: BugChoice,
     twice: bool,
     host_stderr: bool,
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only Linux `unshare()`.
+    pub no_namespaces: bool,
     shrink: ShrinkConfig,
     weights: Vec<ActionWeight>,
     masks: Masks,
@@ -2114,6 +2118,7 @@ impl SystemOpts {
             bug: BugChoice::None,
             twice: false,
             host_stderr: false,
+            no_namespaces: false,
             shrink: ShrinkConfig::default(),
             weights: Vec::new(),
             masks: Masks::Skip,
@@ -2125,6 +2130,7 @@ impl SystemOpts {
             progress: false,
             budget: None,
         };
+        let mut seen_seed = false;
         let mut i = 0;
         while i < flags.len() {
             let flag = flags[i].as_str();
@@ -2155,6 +2161,7 @@ impl SystemOpts {
                 "--seed" => {
                     explore_only(flag)?;
                     o.seed = number("a u64 seed")?;
+                    seen_seed = true;
                 }
                 "--seeds" => {
                     explore_only(flag)?;
@@ -2270,6 +2277,11 @@ impl SystemOpts {
                     i += 1;
                     continue;
                 }
+                "--no-namespaces" => {
+                    o.no_namespaces = true;
+                    i += 1;
+                    continue;
+                }
                 "--no-build" => {
                     o.no_build = true;
                     i += 1;
@@ -2285,13 +2297,13 @@ impl SystemOpts {
                 }
                 other => {
                     return Err(CliError::new(format!(
-                        "'tear test' doesn't take {other} for a system; it takes --runs, --time, --progress, --seed, --seeds, --max-steps, --schedule, --weight, --masks, --plant-bug, --bug-name, --fixed, --twice, --keep-going, --host-stderr, --record, --no-build, --no-shrink, --max-trials, --max-stalls, --replay and --shrink"
+                        "'tear test' doesn't take {other} for a system; it takes --runs, --time, --progress, --seed, --seeds, --max-steps, --schedule, --weight, --masks, --plant-bug, --bug-name, --fixed, --twice, --keep-going, --host-stderr, --no-namespaces, --record, --no-build, --no-shrink, --max-trials, --max-stalls, --replay and --shrink"
                     )))
                 }
             }
             i += 2;
         }
-        if o.seeds.is_some() && flags.iter().any(|f| f == "--seed") {
+        if o.seeds.is_some() && seen_seed {
             return Err(CliError::new("choose either --seed N or --seeds A..B"));
         }
         if o.time.is_some() && o.twice {
@@ -2471,6 +2483,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_route_failure_names_the_shapes_a_system_choice_takes() {
+        let f = json!({
+            "origin": { "operator": "unknown-route", "verdict": "unknownRoute" },
+            "kind": { "kind": "unknownRoute", "step": 0, "action": "client/submit" },
+        });
+        let said = failure_head(&f).join("\n");
+        assert!(said.contains("node name"), "{said}");
+        assert!(said.contains("usually the host key"), "{said}");
+        assert!(said.contains("{ <node>: action }"), "{said}");
+        assert!(said.contains("service(...)"), "{said}");
+        assert!(said.contains("env.*"), "{said}");
+        assert!(said.contains("custom act doesn't change routing"), "{said}");
+    }
+
+    #[test]
+    fn no_namespaces_is_accepted_by_explore_replay_and_shrink() {
+        for mode in [
+            SystemMode::Explore,
+            SystemMode::Replay("tpbt1_demo".into()),
+            SystemMode::Shrink("tpbt1_demo".into()),
+        ] {
+            let o = SystemOpts::parse(mode.clone(), &s(&["--no-namespaces"]))
+                .unwrap_or_else(|e| panic!("{mode:?}: {}", e.message));
+            assert!(o.no_namespaces, "{mode:?}");
+        }
+        let o = SystemOpts::parse(SystemMode::Explore, &s(&[])).unwrap();
+        assert!(!o.no_namespaces);
+    }
+
+    #[test]
     fn t52_replay_and_shrink_reject_exploring_flags() {
         for mode in [
             SystemMode::Replay("tpbt1_demo".into()),
@@ -2561,6 +2603,30 @@ mod tests {
         remove_stale_data_dirs(tmp.path());
         assert!(mine.exists() && other.exists());
         assert!(!gone.exists());
+    }
+
+    #[test]
+    fn a_bug_named_seed_is_not_a_seed_option() {
+        // Shared flags expand --bug-name=--seed to this flat pair, so the
+        // value "--seed" must not count as the --seed option beside --seeds.
+        let o = SystemOpts::parse(
+            SystemMode::Explore,
+            &s(&["--bug-name", "--seed", "--seeds", "2..4"]),
+        )
+        .unwrap();
+        assert_eq!(o.bug, BugChoice::Named("--seed".to_owned()));
+        assert_eq!(o.seeds, Some((2, 4)));
+        for flags in [
+            &["--seed", "2", "--seeds", "2..4"][..],
+            &["--seeds", "2..4", "--seed", "2"][..],
+        ] {
+            let e = SystemOpts::parse(SystemMode::Explore, &s(flags)).unwrap_err();
+            assert!(
+                e.message.contains("choose either --seed"),
+                "{flags:?}: {}",
+                e.message
+            );
+        }
     }
 
     #[test]

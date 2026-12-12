@@ -37,7 +37,6 @@ import {
   type HostPort,
   type HostSpec,
   type ServicePort,
-  type SnapshotOf,
   type TestAction,
   type TestInfo,
 } from "@tear/host";
@@ -71,11 +70,66 @@ export type HostMap = Record<string, LocalHost<any, any, any, any> | ProcessHost
 /** The app behind one of a test's local hosts. */
 export type AppOf<X> = X extends Host<infer App, any, any, any> ? App : never;
 
-/** The actions one of a test's local hosts takes (unknown for a process host). */
-export type ActionOf<X> = X extends Host<any, infer Action, any, any> ? Action : unknown;
+/**
+ * A process host that names its action and snapshot types (an `effectHost()`, for example):
+ * the type-level fields the helpers below read. `nodeName` is the node's name when the host fixes
+ * one, `""` when it fixes none (so it is named after the host's key, as `processHostNodes` does),
+ * and the broad `string` when a name exists but isn't known statically (explicit type arguments,
+ * or a name that is only a `string`).
+ */
+interface TypedProcessHost<Action = unknown, Snap = unknown, Name extends string = string> {
+  readonly actionType?: Action;
+  readonly snapshotType?: Snap;
+  readonly nodeName?: Name;
+}
 
-/** The snapshots of a test's hosts: each local host's `observe` value, unknown for a process host. */
-export type SnapshotsOf<H extends HostMap> = { readonly [K in keyof H]: H[K] extends Host<any, any, any, any> ? SnapshotOf<H[K]> : unknown };
+/** Whether `T` is a union of more than one member. */
+type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
+
+/** One literal node name: the broad `string` and a union of names promise no key (`never`). */
+type LiteralName<Name extends string> = string extends Name ? never : IsUnion<Name> extends true ? never : Name;
+
+/** A host that fixes no node name (`""`): its node is named after the host's key. */
+type NoName<Name extends string> = [Name] extends [""] ? true : false;
+
+/**
+ * The key a host's snapshot is stored under: its node's literal name, or its own key when the
+ * node is named after it or fixes no name. A name that isn't one literal promises no key, so it
+ * stays under the host's key and {@link SnapshotValue} falls back to `unknown` there: at runtime
+ * the key is whatever the name is.
+ */
+type SnapshotKey<K extends string, X> = X extends Host<any, any, any, any>
+  ? K
+  : X extends TypedProcessHost<any, any, infer Name>
+    ? NoName<Name> extends true
+      ? K
+      : [LiteralName<Name>] extends [never]
+        ? K
+        : LiteralName<Name>
+    : K;
+
+/** A host's snapshot type, or `unknown` when its node's name isn't known statically. */
+type SnapshotValue<X> = X extends Host<any, any, any, infer Snap>
+  ? Snap
+  : X extends TypedProcessHost<any, infer Snap, infer Name>
+    ? NoName<Name> extends true
+      ? Snap
+      : [LiteralName<Name>] extends [never]
+        ? unknown
+        : Snap
+    : unknown;
+
+/** The actions one host takes: a local host's, or a process host's typed one (`unknown` otherwise). */
+export type ActionOf<X> = X extends Host<any, infer Action, any, any>
+  ? Action
+  : X extends TypedProcessHost<infer Action, any, any>
+    ? Action
+    : unknown;
+
+/** The snapshots of a test's hosts, by node name: each host's `observe` value, or a process host's typed one. */
+export type SnapshotsOf<H extends HostMap> = {
+  readonly [K in keyof H as SnapshotKey<K & string, H[K]>]: SnapshotValue<H[K]>;
+};
 
 /** The apps of a test's local hosts, by name (empty when every host runs in its own process). */
 export type AppsOf<H extends HostMap> = {
@@ -101,7 +155,7 @@ export interface World<State = undefined, H extends HostMap = HostMap, Sv extend
   readonly seed: bigint;
   readonly bug?: string;
   readonly nowNs: bigint;
-  /** Every host's snapshot at quiet, by host name (typed from `observe` where it can be). */
+  /** Every node's snapshot at quiet, by node name (typed from `observe` where it can be). */
   readonly snapshots: SnapshotsOf<H>;
   /** Every local host's app, by host name (empty when every host runs in its own process). */
   readonly apps: AppsOf<H>;

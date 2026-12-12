@@ -57,6 +57,8 @@ struct Opts {
     bug: BugChoice,
     twice: bool,
     host_stderr: bool,
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only Linux `unshare()`.
+    no_namespaces: bool,
     no_build: bool,
     record: Option<PathBuf>,
     jobs: Option<usize>,
@@ -94,6 +96,7 @@ impl Default for Opts {
             bug: BugChoice::None,
             twice: false,
             host_stderr: false,
+            no_namespaces: false,
             no_build: false,
             record: None,
             jobs: None,
@@ -246,6 +249,13 @@ impl Opts {
     fn parse(args: &[String]) -> CliResult<(Self, Vec<String>)> {
         let mut o = Self::default();
         let mut positionals = Vec::new();
+        let mut seen_seed = false;
+        let mut seen_seeds = false;
+        let mut seen_plant = false;
+        let mut seen_fixed = false;
+        let mut seen_no_shrink = false;
+        let mut seen_shrink_budget = false;
+        let mut seen_time = false;
         let mut i = 0;
         while i < args.len() {
             let raw = args[i].clone();
@@ -262,13 +272,22 @@ impl Opts {
                 Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
                 _ => (raw, None),
             };
+            if let Some(v) = &inline {
+                if !takes_value(&flag) {
+                    return Err(CliError::new(format!("{flag} takes no value, got {v:?}")));
+                }
+            }
             match flag.as_str() {
                 "--runs" => {
                     o.runs = number(&value(args, &mut i, &flag, inline)?, &flag)?.max(1) as usize;
                 }
-                "--seed" => o.seed = number(&value(args, &mut i, &flag, inline)?, &flag)?,
+                "--seed" => {
+                    o.seed = number(&value(args, &mut i, &flag, inline)?, &flag)?;
+                    seen_seed = true;
+                }
                 "--seeds" => {
                     o.seeds = Some(parse_seeds(&value(args, &mut i, &flag, inline)?)?);
+                    seen_seeds = true;
                 }
                 "--max-steps" => {
                     o.max_steps = number(&value(args, &mut i, &flag, inline)?, &flag)? as usize;
@@ -314,24 +333,44 @@ impl Opts {
                     o.time = Some(time_budget::parse_duration(&value(
                         args, &mut i, &flag, inline,
                     )?)?);
+                    seen_time = true;
                 }
                 "--progress" => o.progress = true,
-                "--no-shrink" => o.shrink = false,
+                "--no-shrink" => {
+                    o.shrink = false;
+                    seen_no_shrink = true;
+                }
                 "--max-trials" => {
                     o.shrink_config.max_trials =
                         number(&value(args, &mut i, &flag, inline)?, &flag)? as usize;
+                    seen_shrink_budget = true;
                 }
                 "--max-stalls" => {
                     o.shrink_config.max_stalls =
                         number(&value(args, &mut i, &flag, inline)?, &flag)? as usize;
+                    seen_shrink_budget = true;
                 }
-                "--plant-bug" => o.bug = BugChoice::Declared,
+                "--plant-bug" => {
+                    o.bug = BugChoice::Declared;
+                    seen_plant = true;
+                }
                 "--bug-name" => {
-                    o.bug = BugChoice::Named(value(args, &mut i, &flag, inline)?);
+                    let raw = value(args, &mut i, &flag, inline)?;
+                    if raw.trim().is_empty() {
+                        return Err(CliError::new(format!(
+                            "{flag} requires a non-empty bug name"
+                        )));
+                    }
+                    o.bug = BugChoice::Named(raw);
+                    seen_plant = true;
                 }
-                "--fixed" => o.bug = BugChoice::None,
+                "--fixed" => {
+                    o.bug = BugChoice::None;
+                    seen_fixed = true;
+                }
                 "--twice" => o.twice = true,
                 "--host-stderr" => o.host_stderr = true,
+                "--no-namespaces" => o.no_namespaces = true,
                 "--no-build" => o.no_build = true,
                 "--record" => {
                     o.record = Some(PathBuf::from(value(args, &mut i, &flag, inline)?));
@@ -386,41 +425,27 @@ impl Opts {
             }
             i += 1;
         }
-        if o.seeds.is_some() && args.iter().any(|a| a == "--seed") {
+        if seen_seed && seen_seeds {
             return Err(CliError::new(
                 "choose either --seed N or --seeds A..B for 'tear test', not both",
             ));
         }
-        let no_shrink = args.iter().any(|a| a == "--no-shrink");
-        let shrink_budget = args.iter().any(|a| {
-            a == "--max-trials"
-                || a == "--max-stalls"
-                || a.starts_with("--max-trials=")
-                || a.starts_with("--max-stalls=")
-        });
-        if no_shrink && shrink_budget {
+        if seen_no_shrink && seen_shrink_budget {
             return Err(CliError::new(
                 "--max-trials and --max-stalls cannot be combined with --no-shrink in 'tear test'",
             ));
         }
-        let plant = args
-            .iter()
-            .any(|a| a == "--plant-bug" || a.starts_with("--bug-name"));
-        let fixed = args.iter().any(|a| a == "--fixed");
-        if plant && fixed {
+        if seen_plant && seen_fixed {
             return Err(CliError::new(
                 "choose either --plant-bug or --fixed for 'tear test', not both",
             ));
         }
-        let timed = args
-            .iter()
-            .any(|a| a == "--time" || a.starts_with("--time="));
-        if timed && matches!(o.mode, Mode::Replay(_) | Mode::Shrink(_)) {
+        if seen_time && matches!(o.mode, Mode::Replay(_) | Mode::Shrink(_)) {
             return Err(CliError::new(
                 "--time is for exploring runs: a --replay or --shrink token already holds its seed and steps",
             ));
         }
-        if timed && o.twice {
+        if seen_time && o.twice {
             return Err(CliError::new(
                 "--time cannot be combined with --twice, which runs twice and compares",
             ));
@@ -557,6 +582,7 @@ fn takes_value(flag: &str) -> bool {
             | "--twice"
             | "--progress"
             | "--host-stderr"
+            | "--no-namespaces"
             | "--no-build"
     )
 }
@@ -693,7 +719,8 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
                 let bins = host.build(opts.no_build)?;
                 let host = Arc::new(host);
                 for bin in bins {
-                    let mut single = SingleTest::process(host.command(&bin));
+                    let mut single = SingleTest::process(host.command(&bin))
+                        .with_no_namespaces(opts.no_namespaces);
                     let described = test_targets::describe(single.host_mut())
                         .map_err(|e| CliError::new(format!("{}: {e}", bin.display())))?;
                     for test in select(&described, filters) {
@@ -710,7 +737,8 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
                 }
             }
             Target::HostCommand(command) => {
-                let mut single = SingleTest::process(test_targets::host_command(command)?);
+                let mut single = SingleTest::process(test_targets::host_command(command)?)
+                    .with_no_namespaces(opts.no_namespaces);
                 let described = test_targets::describe(single.host_mut()).map_err(CliError::new)?;
                 for test in select(&described, filters) {
                     plans.push(Plan {
@@ -785,7 +813,9 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
     }
     match &plan.kind {
         PlanKind::Ts { worker, test } => {
-            let mut single = worker.single_test(&test.id);
+            let mut single = worker
+                .single_test(&test.id)
+                .with_no_namespaces(opts.no_namespaces);
             if opts.host_stderr {
                 single
                     .host_mut()
@@ -795,7 +825,8 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
             run_linked(single, plan, test, opts, &budget)
         }
         PlanKind::Crate { host, bin, test } => {
-            let mut single = SingleTest::process(host.command(bin));
+            let mut single =
+                SingleTest::process(host.command(bin)).with_no_namespaces(opts.no_namespaces);
             if opts.host_stderr {
                 single
                     .host_mut()
@@ -805,7 +836,8 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
             run_linked(single, plan, test, opts, &budget)
         }
         PlanKind::Host { command, test } => {
-            let mut single = SingleTest::process(test_targets::host_command(command)?);
+            let mut single = SingleTest::process(test_targets::host_command(command)?)
+                .with_no_namespaces(opts.no_namespaces);
             if opts.host_stderr {
                 single
                     .host_mut()
@@ -1319,6 +1351,155 @@ mod tests {
         assert_eq!(o.seeds, Some((2, 4)));
         assert!(Opts::parse(&s(&["--seeds", "4..2"])).is_err());
         assert!(Opts::parse(&s(&["--seed", "2", "--seeds", "2..4"])).is_err());
+    }
+
+    #[test]
+    fn boolean_flags_take_no_inline_value() {
+        for flag in [
+            "--keep-going",
+            "--progress",
+            "--no-shrink",
+            "--plant-bug",
+            "--fixed",
+            "--twice",
+            "--host-stderr",
+            "--no-namespaces",
+            "--no-build",
+        ] {
+            assert!(Opts::parse(&s(&[flag])).is_ok(), "{flag} alone");
+            for value in ["false", "true", "", "xyz"] {
+                let arg = format!("{flag}={value}");
+                let e = Opts::parse(&s(&[arg.as_str()])).unwrap_err();
+                assert!(e.message.contains(flag), "{arg}: {}", e.message);
+                assert!(e.message.contains("takes no value"), "{arg}: {}", e.message);
+            }
+        }
+    }
+
+    #[test]
+    fn no_namespaces_is_forwarded_for_explore_replay_and_shrink() {
+        for (args, want) in [
+            (&["--no-namespaces"][..], SystemMode::Explore),
+            (
+                &["--no-namespaces", "--replay", "tpbt1_x"][..],
+                SystemMode::Replay("tpbt1_x".to_owned()),
+            ),
+            (
+                &["--no-namespaces", "--shrink", "tpbt1_x"][..],
+                SystemMode::Shrink("tpbt1_x".to_owned()),
+            ),
+        ] {
+            let (o, _) = Opts::parse(&s(args)).unwrap();
+            assert!(o.no_namespaces, "{args:?}");
+            assert_eq!(o.flags, ["--no-namespaces"], "{args:?}");
+            let system = SystemOpts::parse(want, &o.flags).unwrap();
+            assert!(system.no_namespaces, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn flag_conflicts_error_in_space_and_equals_forms() {
+        let cases: Vec<(&[&str], &str)> = vec![
+            (&["--seed", "2", "--seeds", "2..4"], "choose either --seed"),
+            (&["--seeds", "2..4", "--seed", "2"], "choose either --seed"),
+            (&["--seed=2", "--seeds=2..4"], "choose either --seed"),
+            (&["--seeds=2..4", "--seed=2"], "choose either --seed"),
+            (&["--seed=2", "--seeds", "2..4"], "choose either --seed"),
+            (&["--seeds", "2..4", "--seed=2"], "choose either --seed"),
+            (&["--plant-bug", "--fixed"], "choose either --plant-bug"),
+            (&["--fixed", "--plant-bug"], "choose either --plant-bug"),
+            (
+                &["--bug-name", "late", "--fixed"],
+                "choose either --plant-bug",
+            ),
+            (
+                &["--fixed", "--bug-name", "late"],
+                "choose either --plant-bug",
+            ),
+            (&["--bug-name=late", "--fixed"], "choose either --plant-bug"),
+            (&["--fixed", "--bug-name=late"], "choose either --plant-bug"),
+            (
+                &["--no-shrink", "--max-trials", "5"],
+                "--max-trials and --max-stalls cannot be combined with --no-shrink",
+            ),
+            (
+                &["--max-trials", "5", "--no-shrink"],
+                "--max-trials and --max-stalls cannot be combined with --no-shrink",
+            ),
+            (
+                &["--no-shrink", "--max-trials=5"],
+                "--max-trials and --max-stalls cannot be combined with --no-shrink",
+            ),
+            (
+                &["--max-trials=5", "--no-shrink"],
+                "--max-trials and --max-stalls cannot be combined with --no-shrink",
+            ),
+            (
+                &["--no-shrink", "--max-stalls", "5"],
+                "--max-trials and --max-stalls cannot be combined with --no-shrink",
+            ),
+            (
+                &["--max-stalls=5", "--no-shrink"],
+                "--max-trials and --max-stalls cannot be combined with --no-shrink",
+            ),
+            (
+                &["--time=1s", "--replay", "tpbt1_x"],
+                "--time is for exploring runs",
+            ),
+            (
+                &["--replay", "tpbt1_x", "--time=1s"],
+                "--time is for exploring runs",
+            ),
+            (
+                &["--time", "1s", "--shrink=tpbt1_x"],
+                "--time is for exploring runs",
+            ),
+            (
+                &["--twice", "--time=1s"],
+                "--time cannot be combined with --twice",
+            ),
+            (
+                &["--time=1s", "--twice"],
+                "--time cannot be combined with --twice",
+            ),
+        ];
+        for (args, want) in cases {
+            let e = Opts::parse(&s(args)).unwrap_err();
+            assert!(e.message.contains(want), "{args:?}: {}", e.message);
+        }
+    }
+
+    #[test]
+    fn bug_name_rejects_blank_and_stores_the_value_as_given() {
+        for args in [
+            s(&["--bug-name="]),
+            s(&["--bug-name= "]),
+            s(&["--bug-name", ""]),
+            s(&["--bug-name", " "]),
+            s(&["--bug-name", "  \t "]),
+        ] {
+            let e = Opts::parse(&args).unwrap_err();
+            assert!(e.message.contains("--bug-name"), "{args:?}: {}", e.message);
+            assert!(e.message.contains("non-empty"), "{args:?}: {}", e.message);
+        }
+        let (o, _) = Opts::parse(&s(&["--bug-name", "  late  "])).unwrap();
+        assert_eq!(o.bug, BugChoice::Named("  late  ".to_owned()));
+        assert_eq!(o.flags, ["--bug-name", "  late  "]);
+        let (o, _) = Opts::parse(&s(&["--bug-name= late "])).unwrap();
+        assert_eq!(o.bug, BugChoice::Named(" late ".to_owned()));
+        assert_eq!(o.flags, ["--bug-name", " late "]);
+        // The next word is the bug name, not the --fixed flag, so no conflict.
+        let (o, _) = Opts::parse(&s(&["--bug-name", "--fixed"])).unwrap();
+        assert_eq!(o.bug, BugChoice::Named("--fixed".to_owned()));
+        assert_eq!(o.flags, ["--bug-name", "--fixed"]);
+    }
+
+    #[test]
+    fn a_forwarded_bug_named_seed_does_not_conflict_with_seeds() {
+        let (o, _) = Opts::parse(&s(&["--bug-name=--seed", "--seeds=2..4"])).unwrap();
+        assert_eq!(o.bug, BugChoice::Named("--seed".to_owned()));
+        assert_eq!(o.flags, ["--bug-name", "--seed", "--seeds", "2..4"]);
+        SystemOpts::parse(SystemMode::Explore, &o.flags).unwrap();
     }
 
     #[test]

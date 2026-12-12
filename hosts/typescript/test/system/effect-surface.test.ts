@@ -6,7 +6,14 @@ import { Clock, Random, Tracer } from "effect";
 import * as Scheduler from "effect/Scheduler";
 import * as WebCrypto from "effect/crypto/WebCrypto";
 import { FetchHttpClient } from "effect/http";
-import { type EffectHostOptions, inMemoryFetch, tearHttpClientLayer, tearRuntimeLayer } from "../../src/effect/index.ts";
+import {
+  type EffectHost,
+  type EffectHostOptions,
+  effectHost,
+  inMemoryFetch,
+  tearHttpClientLayer,
+  tearRuntimeLayer,
+} from "../../src/effect/index.ts";
 import type { TearEffectLayers, TearRuntimeServices } from "../../src/system/index.ts";
 
 // An app shaped like plan §14.3: its layers need an HttpClient and an HttpServer.
@@ -67,6 +74,22 @@ const missingClient: EffectHostOptions<Sessions, never, number> = {
   observe: () => Effect.succeed(0),
 };
 
+// Annotations written before the node's name was in the type keep compiling: the Name parameter
+// defaults to the broad `string`, and only inference captures a literal.
+const namedOptions: EffectHostOptions<never> = {
+  name: "edge",
+  layer: () => Layer.empty,
+  observe: () => Effect.succeed(0),
+};
+
+// A literal name is captured by inference, and the host assigns to the broad `EffectHost<Snap>`.
+const namedHost = effectHost({
+  name: "edge",
+  layer: () => Layer.empty,
+  observe: () => Effect.succeed({ sessions: 1, id: "edge" }),
+});
+const namedAsBroad: EffectHost<Snap> = namedHost;
+
 describe("the Effect layer surface", () => {
   test("an app's layers compose with tear's as in production (checked by tsc)", () => {
     const keys: (keyof TearEffectLayers)[] = ["runtime", "httpClient", "httpServer", "dataDir", "sharedDir", "recordDir", "urls", "env"];
@@ -74,6 +97,8 @@ describe("the Effect layer surface", () => {
     expect(typeof serverNode.layer).toBe("function");
     expect(typeof dropsRuntime.observe).toBe("function");
     expect(typeof missingClient.observe).toBe("function");
+    expect(typeof namedOptions.layer).toBe("function");
+    expect(namedAsBroad.nodes).toEqual(["edge"]);
   });
 });
 

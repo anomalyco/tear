@@ -207,6 +207,11 @@ impl DetConfig {
     }
 }
 
+/// Whether a `TEAR_NO_NAMESPACES` value asks for the `--no-namespaces` behaviour: `1` does.
+pub fn no_namespaces_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 /// Concrete environment variables, prepended runtime args, and Ring-0 sandbox config to apply to a
 /// spawned [`Command`].
 #[derive(Clone, Debug, Default)]
@@ -217,6 +222,36 @@ pub struct DetEnv {
     pub sandbox: SandboxConfig,
     /// Optional Windows launcher trampoline (`tear_launch.exe`, `tear_det.dll`, optional `shm_path`).
     pub win_launcher: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
+}
+
+/// Splits a parent preload value into entries. Linux `LD_PRELOAD` separates entries with colons
+/// or whitespace; `DYLD_INSERT_LIBRARIES` is always colon-separated.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn preload_entries(parent: &str) -> Vec<&str> {
+    #[cfg(target_os = "linux")]
+    let entries = parent
+        .split(':')
+        .flat_map(|chunk| chunk.split_whitespace())
+        .collect();
+    #[cfg(not(target_os = "linux"))]
+    let entries = parent
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    entries
+}
+
+/// Builds a `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` value: the tear shim first, then every other
+/// entry the parent already had, in its order. A parent that already loads the shim keeps its
+/// tracer, which a bare `shim` value would drop; only entries equal to the shim are dropped, so
+/// other repeated entries stay in place.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn preload_list(shim: &str, parent: Option<&str>) -> String {
+    let parent_entries = parent.map(preload_entries).unwrap_or_default();
+    let mut entries: Vec<&str> = Vec::with_capacity(1 + parent_entries.len());
+    entries.push(shim);
+    entries.extend(parent_entries.into_iter().filter(|entry| *entry != shim));
+    entries.join(":")
 }
 
 impl DetEnv {
@@ -289,29 +324,19 @@ impl DetEnv {
                 let lib_str = lib_path.to_string_lossy().into_owned();
                 #[cfg(target_os = "linux")]
                 {
-                    let combined = match std::env::var("LD_PRELOAD") {
-                        Ok(existing)
-                            if !existing.is_empty()
-                                && !existing.split(':').any(|e| e == lib_str) =>
-                        {
-                            format!("{lib_str}:{existing}")
-                        }
-                        _ => lib_str.clone(),
-                    };
-                    env.push(("LD_PRELOAD".into(), combined));
+                    let parent = std::env::var("LD_PRELOAD").ok();
+                    env.push((
+                        "LD_PRELOAD".into(),
+                        preload_list(&lib_str, parent.as_deref()),
+                    ));
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let combined = match std::env::var("DYLD_INSERT_LIBRARIES") {
-                        Ok(existing)
-                            if !existing.is_empty()
-                                && !existing.split(':').any(|e| e == lib_str) =>
-                        {
-                            format!("{lib_str}:{existing}")
-                        }
-                        _ => lib_str.clone(),
-                    };
-                    env.push(("DYLD_INSERT_LIBRARIES".into(), combined));
+                    let parent = std::env::var("DYLD_INSERT_LIBRARIES").ok();
+                    env.push((
+                        "DYLD_INSERT_LIBRARIES".into(),
+                        preload_list(&lib_str, parent.as_deref()),
+                    ));
                 }
                 env.push(("TEAR_DET_LIB".into(), lib_str));
             }
@@ -405,6 +430,18 @@ impl DetEnv {
     fn uses_tear_spawn(&self) -> bool {
         (self.sandbox.isolate_network || self.sandbox.disable_aslr)
             && crate::tear_spawn_path().is_some()
+    }
+
+    /// Environment names [`Self::apply_to_command`] keeps off the launcher's own environment
+    /// because a launcher argument injects them into the target instead, with the parent's value
+    /// already folded in (macOS `tear_spawn --lib`). A caller that adds more environment of its
+    /// own must leave these names alone: setting one on the launcher loads it in an extra process.
+    pub fn deferred_injection_env(&self) -> &'static [&'static str] {
+        #[cfg(target_os = "macos")]
+        if self.uses_tear_spawn() && self.env.iter().any(|(k, _)| k == "DYLD_INSERT_LIBRARIES") {
+            return &["DYLD_INSERT_LIBRARIES"];
+        }
+        &[]
     }
 
     /// Applies environment variables and Ring-0 `pre_exec` hooks to `cmd`.
@@ -545,6 +582,80 @@ impl DetEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn preload_list_keeps_the_parent_entries_after_the_shim() {
+        let shim = "/usr/lib/tear/libtear_det.so";
+        let tracer = "/opt/tools/libtracer.so";
+
+        // A parent that already loads the shim keeps its tracer.
+        assert_eq!(
+            preload_list(shim, Some(&format!("{shim}:{tracer}"))),
+            format!("{shim}:{tracer}")
+        );
+        assert_eq!(
+            preload_list(shim, Some(&format!("{tracer}:{shim}"))),
+            format!("{shim}:{tracer}")
+        );
+        // The shim is never repeated, and nothing else is dropped.
+        assert_eq!(
+            preload_list(shim, Some(&format!("{tracer}:{shim}:{shim}"))),
+            format!("{shim}:{tracer}")
+        );
+        // No parent preload, or only the shim, is just the shim.
+        assert_eq!(preload_list(shim, None), shim);
+        assert_eq!(preload_list(shim, Some("")), shim);
+        assert_eq!(preload_list(shim, Some(shim)), shim);
+        // A parent preload without the shim keeps its order behind it.
+        assert_eq!(
+            preload_list(shim, Some(&format!("{tracer}:/opt/other.so"))),
+            format!("{shim}:{tracer}:/opt/other.so")
+        );
+        // Only the shim is dropped; other repeated entries stay in order.
+        let a = "/opt/a.so";
+        let b = "/opt/b.so";
+        assert_eq!(
+            preload_list(shim, Some(&format!("{a}:{b}:{a}"))),
+            format!("{shim}:{a}:{b}:{a}")
+        );
+        // Linux LD_PRELOAD also separates entries with whitespace.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                preload_list(shim, Some(&format!("{tracer} {shim}"))),
+                format!("{shim}:{tracer}")
+            );
+            assert_eq!(
+                preload_list(shim, Some(&format!("{tracer}  {shim}\t/opt/other.so"))),
+                format!("{shim}:{tracer}:/opt/other.so")
+            );
+        }
+    }
+
+    #[test]
+    fn no_namespaces_keeps_ring1s_shim_and_aslr_and_only_drops_unshare() {
+        // Exactly what `--no-namespaces` asks a spawn configuration for: only `enable_namespaces`
+        // off (the spawn path in `tear-run` sets the field; this checks what it becomes).
+        let cfg = DetConfig {
+            enable_namespaces: false,
+            ..DetConfig::for_engine(EngineKind::Bun, 7)
+        };
+        assert!(!cfg.enable_namespaces);
+        assert!(cfg.enable_preload, "Ring 1's shim stays on");
+        assert!(cfg.disable_aslr, "the ASLR setting stays on");
+        let sandbox = DetEnv::build(&cfg, None).sandbox;
+        assert!(!sandbox.isolate_network && !sandbox.isolate_uts);
+        assert!(sandbox.disable_aslr);
+    }
+
+    #[test]
+    fn only_tear_no_namespaces_one_asks_for_it() {
+        assert!(no_namespaces_requested(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some(" 1 ")] {
+            assert!(!no_namespaces_requested(value), "{value:?}");
+        }
+    }
 
     #[test]
     fn det_env_scrubs_tzdir_in_env_and_command() {

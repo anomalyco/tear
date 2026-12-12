@@ -385,6 +385,10 @@ def eval_gen_spec(src: ChoiceSource, spec: Dict[str, Any], top_level: bool = Tru
         raise ValueError(f"unknown generator kind: {kind}")
     finally:
         if top_level:
+            # An aborted draw can leave inner spans open; close them innermost-first so the
+            # Arg span stays the one on top when its turn comes.
+            while len(src._open_spans) > 1:
+                src.end_span(src._open_spans[-1][0])
             src.end_span(arg_sp)
 
 

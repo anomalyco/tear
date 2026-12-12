@@ -46,7 +46,7 @@ impl fmt::Display for SampleError {
                 f,
                 "sample drew only {drawn} of {count} values in {attempts} attempts (the generator's filters reject too much)"
             ),
-            Self::DataTooLarge => write!(f, "a sampled value exceeded MAX_TAPE_ATOMS choices"),
+            Self::DataTooLarge => write!(f, "a sampled value exceeded the tape atom or span limit"),
             Self::Token(err) => write!(f, "{err}"),
             Self::Mismatch(msg) => write!(f, "{msg}"),
         }
@@ -79,6 +79,9 @@ pub fn sample<T: 'static>(
         let mut src = ChoiceSource::exploring(SplitMix64::new(trial_seed), true);
         match gen.draw_arg(&mut src) {
             Ok(value) => {
+                if src.spans_overflowed() {
+                    return Err(SampleError::DataTooLarge);
+                }
                 let mut labels: Vec<String> = Vec::new();
                 for name in src.labels() {
                     if !labels.contains(name) {

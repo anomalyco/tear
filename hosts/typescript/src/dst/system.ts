@@ -38,6 +38,7 @@ import {
   openTearShm,
 } from "../system/tear-shm.ts";
 import { type Choice } from "../gen.ts";
+import { passthroughEnv } from "./host-env.ts";
 import { actionTag, type EnvPort, freezeState, type HostPort, type Sent, type ServicePort, TestFailure, validateState } from "../test.ts";
 import { ensureComponentBuild } from "./component-cache.ts";
 import {
@@ -679,6 +680,8 @@ class ChildHostTransport implements HostTransport {
       }
       args.push(cliPath, "system-host", absFile, host.name);
     }
+
+    Object.assign(env, passthroughEnv(process.env, env));
 
     if (process.platform === "win32") {
       const server = net.createServer();

@@ -3,7 +3,7 @@
 from __future__ import annotations
 from typing import Any, Callable, Dict, List
 from .prng import SplitMix64, TAG_RUN_INDEX, derive_subseed
-from .tape import ChoiceSource, FilterRejected, PlainTape, SpanKind
+from .tape import ChoiceSource, FilterRejected, OverrunAbort, PlainTape, SpanKind
 from .token import decode_token, encode_token
 
 DrawFn = Callable[[ChoiceSource], Any]
@@ -27,6 +27,8 @@ def sample(draw: DrawFn, seed: int, count: int) -> List[Dict[str, Any]]:
         sp = src.begin_span(SpanKind.ARG)
         try:
             val = draw(src)
+        except OverrunAbort as exc:
+            raise SampleError("a sampled value exceeded the tape atom or span limit") from exc
         except FilterRejected:
             continue
         src.end_span(sp)
@@ -66,6 +68,8 @@ def regenerate(draw: DrawFn, token: str) -> Any:
     sp = src.begin_span(SpanKind.ARG)
     try:
         val = draw(src)
+    except OverrunAbort as exc:
+        raise SampleError("a sampled value exceeded the tape atom or span limit") from exc
     except FilterRejected as exc:
         raise SampleError("token does not match this generator (filter rejected on replay)") from exc
     src.end_span(sp)

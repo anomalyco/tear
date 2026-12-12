@@ -14,24 +14,53 @@ fn raw(value: Value) -> Box<serde_json::value::RawValue> {
 }
 
 struct Counter {
+    id: String,
     bug: bool,
     n: u64,
     promised: u64,
 }
 
-fn info() -> Value {
+fn info(id: &str, description: &str, max_steps: u32, bug: Option<&str>, host: &str) -> Value {
     serde_json::to_value(TestInfo {
-        id: "rust-counter".to_owned(),
-        description: Some("a counter whose planted bug skips a count".to_owned()),
-        max_steps: Some(6),
-        bug: Some("skip".to_owned()),
+        id: id.to_owned(),
+        description: Some(description.to_owned()),
+        max_steps: Some(max_steps),
+        bug: bug.map(str::to_owned),
         services: None,
-        hosts: vec!["counter".to_owned()],
+        hosts: vec![host.to_owned()],
         concurrency: None,
         allow_pending: None,
         processes: None,
     })
     .unwrap()
+}
+
+fn infos() -> Value {
+    let mut tests = vec![info(
+        "rust-counter",
+        "a counter whose planted bug skips a count",
+        6,
+        Some("skip"),
+        "counter",
+    )];
+    // Opt-in so the counter tests elsewhere in the suite don't run them.
+    if std::env::var("RUST_HOST_ENV_TESTS").as_deref() == Ok("1") {
+        tests.push(info(
+            "rust-env-unset",
+            "the host sees tear's canonical environment and the parent's other variables",
+            1,
+            None,
+            "env",
+        ));
+        tests.push(info(
+            "rust-env-passthrough",
+            "TEAR_PASSTHROUGH_ENV passes the parent's listed variables",
+            1,
+            None,
+            "env",
+        ));
+    }
+    json!({ "tests": tests })
 }
 
 fn choices(counter: &Counter) -> Reply {
@@ -44,7 +73,26 @@ fn choices(counter: &Counter) -> Reply {
     reply
 }
 
+/// The variables the env tests read, and what each test expects: tear's canonical value unless
+/// TEAR_PASSTHROUGH_ENV asked for the parent's.
+fn expected_env(id: &str) -> Vec<(&'static str, &'static str)> {
+    let tz = if id == "rust-env-passthrough" {
+        "Pacific/Auckland"
+    } else {
+        "UTC"
+    };
+    vec![
+        ("TZ", tz),
+        ("TEAR_PROBE", "hello"),
+        ("BUN_OPTIONS", "--preload=/tmp/tear-tracer.js"),
+    ]
+}
+
 fn failure(expected: Value, observed: Value) -> Reply {
+    named_failure("count-agrees", expected, observed)
+}
+
+fn named_failure(name: &str, expected: Value, observed: Value) -> Reply {
     let message = format!("{expected} != {observed}");
     let mut reply = Reply::quiet(0);
     reply.outcome = ReplyOutcome::Failed(ReplyError {
@@ -52,7 +100,7 @@ fn failure(expected: Value, observed: Value) -> Reply {
         message: message.clone(),
         stack: None,
         failure: Some(FailureWire {
-            name: Some("count-agrees".to_owned()),
+            name: Some(name.to_owned()),
             message,
             expected: Some(raw(expected)),
             observed: Some(raw(observed)),
@@ -111,6 +159,7 @@ fn main() {
     let limits = Limits::default();
     let mut reassembler = FrameReassembler::with_default_cap(limits);
     let mut counter = Counter {
+        id: "rust-counter".to_owned(),
         bug: false,
         n: 0,
         promised: 0,
@@ -128,11 +177,12 @@ fn main() {
         let mut reply = match request {
             Request::Describe => {
                 let mut reply = Reply::quiet(request_id);
-                reply.outcome = ReplyOutcome::Result(raw(json!({ "tests": [info()] })));
+                reply.outcome = ReplyOutcome::Result(raw(infos()));
                 reply
             }
-            Request::Open { bug, .. } => {
+            Request::Open { test, bug, .. } => {
                 counter = Counter {
+                    id: test.unwrap_or_else(|| "rust-counter".to_owned()),
                     bug: bug.as_deref() == Some("skip"),
                     n: 0,
                     promised: 0,
@@ -152,7 +202,29 @@ fn main() {
                 reply
             }
             Request::Check { .. } => {
-                let mut reply = if counter.n != counter.promised {
+                let mut reply = if counter.id.starts_with("rust-env") {
+                    let expected = expected_env(&counter.id);
+                    let observed: Vec<(&str, String)> = expected
+                        .iter()
+                        .map(|(name, _)| (*name, std::env::var(name).unwrap_or_default()))
+                        .collect();
+                    if let Some((name, want)) =
+                        expected.iter().find(|(name, want)| {
+                            std::env::var(name).unwrap_or_default() != **want
+                        })
+                    {
+                        named_failure(
+                            "host-env",
+                            json!({ *name: want }),
+                            json!(observed
+                                .iter()
+                                .map(|(n, v)| (n.to_string(), json!(v)))
+                                .collect::<serde_json::Map<_, _>>()),
+                        )
+                    } else {
+                        Reply::quiet(request_id)
+                    }
+                } else if counter.n != counter.promised {
                     failure(json!(counter.promised), json!(counter.n))
                 } else {
                     Reply::quiet(request_id)
