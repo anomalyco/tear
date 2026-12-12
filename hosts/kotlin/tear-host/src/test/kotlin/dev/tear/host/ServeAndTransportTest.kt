@@ -84,15 +84,21 @@ class ServeAndTransportTest {
         override fun act(w: World<Int>, action: JsonValue) {}
     }
 
-    /** An app whose snapshot throws: observing it must fail the request, not be skipped. */
-    private class BrokenObserveApp : TearHostApp {
+    /**
+     * An app whose snapshot throws: observing it must fail the request, not be skipped. It notes
+     * each close it is given, so the test can tell the app was closed when the open failed.
+     */
+    private class BrokenObserveApp(private val closes: MutableList<String>) : TearHostApp {
         override fun act(action: JsonValue): JsonValue = jsonInt(0)
         override fun observe(): JsonValue = throw IllegalStateException("the snapshot won't encode")
+        override fun close() {
+            closes.add("client")
+        }
     }
 
-    private class BrokenObserveTest : TearTest<Int> {
+    private class BrokenObserveTest(private val closes: MutableList<String>) : TearTest<Int> {
         override fun info(): TestInfo = TestInfo(id = "broken-observe", hosts = listOf("client"))
-        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> BrokenObserveApp() })
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> BrokenObserveApp(closes) })
         override fun state(): Int = 0
         override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(dev.tear.host.json.JsonNull))
         override fun act(w: World<Int>, action: JsonValue) {}
@@ -267,7 +273,8 @@ class ServeAndTransportTest {
 
     @Test
     fun anObserveThatThrowsFailsTheRequest() {
-        val peer = Peer(listOf(BrokenObserveTest()))
+        val closes = ArrayList<String>()
+        val peer = Peer(listOf(BrokenObserveTest(closes)))
         described(peer)
         peer.send(
             """{"v":4,"id":2,"op":"open","seed":"0","nowNs":"0","nodes":["client"],"urls":{},"dataDir":"/tmp/w08","bug":null,"restart":false}""",
@@ -280,6 +287,8 @@ class ServeAndTransportTest {
             "the failure says what broke: " + error.entries["message"],
             (error.entries["message"] as dev.tear.host.json.JsonString).value.contains("the snapshot won't encode"),
         )
+        // The app was made before observe threw, and no session exists to close it at trial end.
+        assertEquals("an open that fails closes the app it made", listOf("client"), closes)
         peer.endInput()
         peer.awaitExit()
     }

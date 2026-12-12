@@ -145,12 +145,20 @@ internal class GenericTrial<S>(
             ordered.add(name to factory)
         }
         entries = ordered
-        for ((name, factory) in entries) {
-            apps[name] = factory(ctx)
+        try {
+            for ((name, factory) in entries) {
+                apps[name] = factory(ctx)
+            }
+            settleHosts()
+            observeHosts()
+            checkOn(0)
+        } catch (error: Throwable) {
+            // The open failed after some apps were made, so the serve loop never gets a session to
+            // close them with. Close what was created here, newest first, and fail the open with
+            // the hook's own error.
+            close()
+            throw error
         }
-        settleHosts()
-        observeHosts()
-        checkOn(0)
     }
 
     override val stateJson: JsonValue?
