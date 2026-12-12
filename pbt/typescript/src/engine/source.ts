@@ -1,5 +1,5 @@
 import { ChoiceAtom, type Span, SpanKind } from "./atom.ts";
-import { MAX_TAPE_ATOMS, PlainTape, assertWordTriples } from "./tape.ts";
+import { MAX_TAPE_ATOMS, MAX_TAPE_SPANS, PlainTape, assertWordTriples } from "./tape.ts";
 import { ChoiceRng, assertU64 } from "../core/prng.ts";
 import { core, u64 } from "../core/wasm.ts";
 
@@ -105,6 +105,9 @@ export class ChoiceSource {
    * a span elsewhere never invalidates a handle that is still open.
    */
   beginSpan(kind: SpanKind): number {
+    if (this.spans.length >= MAX_TAPE_SPANS) {
+      throw new OverrunAbortError("Tape span limit (" + String(MAX_TAPE_SPANS) + ") exceeded");
+    }
     const handle = this.openSpans.length;
     const idx = this.spans.length;
     const start = this.count;
@@ -115,6 +118,9 @@ export class ChoiceSource {
 
   /** Inserts an open span at a reserved pre-order index; its handle is a logical stack depth. */
   insertOpenSpanAt(idx: number, kind: SpanKind, start: number): number {
+    if (this.spans.length >= MAX_TAPE_SPANS) {
+      throw new OverrunAbortError("Tape span limit (" + String(MAX_TAPE_SPANS) + ") exceeded");
+    }
     for (const open of this.openSpans) {
       if (open.idx >= idx) open.idx += 1;
     }

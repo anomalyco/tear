@@ -633,7 +633,7 @@ async fn explore_and_target<D: Driver>(
                     if checks(HealthCheck::DataTooLarge) {
                         return Err(health(
                             HealthCheck::DataTooLarge,
-                            "trial exceeded MAX_TAPE_ATOMS (65,536)".to_owned(),
+                            "trial exceeded the tape atom or span limit (65,536)".to_owned(),
                             seed,
                         ));
                     }

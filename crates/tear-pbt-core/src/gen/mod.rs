@@ -157,6 +157,12 @@ impl<T: 'static> Gen<T> {
         let sp = src.begin_span(SpanKind::Arg);
         let res = (self.runner)(src);
         src.end_span(sp);
+        // A draw can cross the span cap after its last atom (zero-atom spans at the end), in
+        // which case no draw_atom ever aborts. Report it here so every top-level caller
+        // (sample, property trials, regenerate) sees DataTooLarge instead of encoding the tape.
+        if res.is_ok() && src.spans_overflowed() {
+            return Err(DrawAbort::DataTooLarge);
+        }
         res
     }
 
