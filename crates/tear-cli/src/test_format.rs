@@ -251,7 +251,11 @@ pub fn failure_lines(f: &GuidedFailure, command: &str) -> Vec<String> {
             lines.push(format!("       failure: {operator} ({name}): {message}"));
         }
     }
-    lines.push(format!("  replay: {command}"));
+    if is_zero_step_open_error(f) {
+        lines.push("  replay: (not applicable — failed during open before any steps ran)".to_owned());
+    } else {
+        lines.push(format!("  replay: {command}"));
+    }
     lines
 }
 
@@ -529,5 +533,85 @@ pub fn format_shrink(
         verdict,
         human: lines.join("\n"),
         json,
+    }
+}
+
+
+fn is_zero_step_open_error(f: &GuidedFailure) -> bool {
+    f.steps.is_empty()
+        && matches!(
+            &f.kind,
+            GuidedFailureKind::Error {
+                phase,
+                step: None,
+                ..
+            } if phase == "open"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tear_pbt_core::failure_db::FailureOrigin;
+
+    fn sample_failure(kind: GuidedFailureKind, steps: Vec<GuidedStep>) -> GuidedFailure {
+        GuidedFailure {
+            seed: 1,
+            kind,
+            origin: FailureOrigin {
+                property: "open".to_owned(),
+                operator: "error".to_owned(),
+                verdict: "error".to_owned(),
+            },
+            steps,
+            replay_token: "tpbt1_dummy".to_owned(),
+            unshrunk_steps: 0,
+            shrink_trials: 0,
+            run_index: 0,
+            step: None,
+            elapsed_ms: 1,
+        }
+    }
+
+    #[test]
+    fn zero_step_open_error_suppresses_replay_command() {
+        let failure = sample_failure(
+            GuidedFailureKind::Error {
+                step: None,
+                phase: "open".to_owned(),
+                message: "host error (defect): FOREIGN KEY constraint failed".to_owned(),
+            },
+            Vec::new(),
+        );
+        let lines = failure_lines(&failure, "tear test demo.tear.ts --replay tpbt1_dummy");
+        assert!(
+            !lines.iter().any(|l| l.contains("--replay tpbt1_dummy")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("not applicable") && l.contains("open")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn non_open_or_assert_failure_keeps_replay_command() {
+        let failure = sample_failure(
+            GuidedFailureKind::Error {
+                step: Some(0),
+                phase: "act".to_owned(),
+                message: "boom".to_owned(),
+            },
+            Vec::new(),
+        );
+        let lines = failure_lines(&failure, "tear test demo.tear.ts --replay tpbt1_dummy");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "  replay: tear test demo.tear.ts --replay tpbt1_dummy"),
+            "{lines:?}"
+        );
     }
 }
