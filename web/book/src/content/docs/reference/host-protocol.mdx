@@ -42,6 +42,10 @@ A host and tear talk over exactly one of these, chosen in this order: `TEAR_CHAN
 
 tear names the two descriptors in `TEAR_CHANNEL_FDS=3,4`: read requests from the first, write replies to the second. Because the channel isn't stdout, nothing the app prints can reach it, whether it writes before the helper starts serving, through a logger on fd 1, or from a child process. Hosts remove `TEAR_CHANNEL_FDS` from the environment before starting the app, so children don't inherit descriptors they don't have.
 
+A `TEAR_CHANNEL_FDS` that is set but can't be used is an error that names the descriptors, not a reason to try the next channel: the next ones would end on stdio, where tear attached `/dev/null`, and the host would exit 0 without reporting that its channel was broken.
+
+The JVM can do neither part of this. `System.getenv` is read-only, so a Kotlin host can't remove `TEAR_CHANNEL_FDS`, `TEAR_CHANNEL_ADDR` or `TEAR_SOCKET` from its own environment, and Java has no way to set `FD_CLOEXEC` on descriptors it inherited, so a child process a Kotlin host starts inherits both the variables and the channel's descriptors. A Kotlin host that starts children of its own should clear those variables from the `ProcessBuilder`'s environment (or start the child with a clean one) instead of relying on the helper.
+
 ### `tear test --listen`
 
 `--listen` is the standalone form of `TEAR_SOCKET`: tear starts no host and waits for one to dial in. It takes a Unix socket path or a loopback TCP address, and it prints the address it bound and the run's token on stderr, so a script can read the port the kernel chose:

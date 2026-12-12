@@ -285,8 +285,11 @@ public interface HostTransport : Closeable {
  * `TEAR_CHANNEL_FDS` ("3,4"): requests arrive on the first descriptor and frames leave on the
  * second. stdout, stderr and stdin stay the app's, so nothing the app prints reaches the channel.
  *
- * Reopening `/dev/fd/N` (or `/proc/self/fd/N` on a Linux without it) duplicates the descriptor;
- * the JDK marks the duplicate close-on-exec, so the app's children don't inherit the channel.
+ * Reopening `/dev/fd/N` (or `/proc/self/fd/N` on a Linux without it) duplicates the descriptor
+ * with close-on-exec set. The descriptors inherited from tear keep their own flags, which the
+ * JVM can't change, and the JVM can't remove `TEAR_CHANNEL_FDS` from its environment either:
+ * a process this host starts still inherits the channel and the variable (see the host-protocol
+ * page's Channels section), so a host that starts children must clear them itself.
  */
 public class FdTransport(private val readFd: Int, private val writeFd: Int) : HostTransport {
     public override val description: String = "fds " + readFd + "," + writeFd
@@ -401,7 +404,10 @@ public class StdioTransport : HostTransport {
 /**
  * Chooses the connection tear gave this host, in the protocol's order:
  *
- * 1. `TEAR_CHANNEL_FDS`: two descriptors, leaving the app's stdio alone;
+ * 1. `TEAR_CHANNEL_FDS`: two descriptors, leaving the app's stdio alone. tear names this
+ *    channel only when it started the host with those descriptors, so a value that can't be
+ *    used fails here instead of falling through: the next transports would end on stdio, where
+ *    tear attached /dev/null, and the host would exit 0 without reporting its broken channel;
  * 2. `TEAR_CHANNEL_ADDR`: a connected TCP socket, with no hello;
  * 3. `TEAR_SOCKET`: tear is listening; connect, say hello as `TEAR_HOST` (default `main`)
  *    carrying `TEAR_SOCKET_TOKEN`;
@@ -412,12 +418,15 @@ public object Transports {
     public fun openEnvironment(env: (String) -> String? = { System.getenv(it) }): Duplex {
         env("TEAR_CHANNEL_FDS")?.let { raw ->
             val fds = parseChannelFds(raw)
-            if (fds != null) {
-                try {
-                    return FdTransport(fds.first, fds.second).open()
-                } catch (_: IOException) {
-                    // No usable descriptors on this system: try the next transport.
-                }
+                ?: throw IOException("TEAR_CHANNEL_FDS is not two descriptors: \"" + raw + "\"")
+            try {
+                return FdTransport(fds.first, fds.second).open()
+            } catch (e: IOException) {
+                throw IOException(
+                    "TEAR_CHANNEL_FDS names descriptors " + fds.first + "," + fds.second +
+                        ", which this process can't open: " + e.message,
+                    e,
+                )
             }
         }
         env("TEAR_CHANNEL_ADDR")?.let { raw ->
