@@ -59,8 +59,13 @@ TCP listening is loopback only: `127.0.0.1:PORT`, `localhost:PORT` and `[::1]:PO
 
 A Swift host uses the `TearHost` package: a `TearHostApp` is your app (one value per trial), a `TearTest` is the test's hooks over it, and the helper runs the protocol.
 
+{/* check: swift-mobile */}
 ```swift
+import Foundation
 import TearHost
+
+struct Increment: Codable, Sendable { var by: Int }
+struct Value: Encodable, Sendable { var count: Int }
 
 final class CounterApp: TearHostApp, @unchecked Sendable {
     typealias Action = Increment        // Codable & Sendable
@@ -79,13 +84,26 @@ final class CounterApp: TearHostApp, @unchecked Sendable {
         return Value(count: count)
     }
 
-    func observe(ctx: HostCtx) -> JSONValue? { .object(["count": .int(Int64(count))]) }
+    func observe(ctx: HostCtx) -> JSONValue? {
+        lock.lock(); defer { lock.unlock() }
+        return .object(["count": .int(Int64(count))])
+    }
 }
 
 struct CounterTest: TearTest {
+    typealias State = Void
+    typealias Action = Increment
+
     func info() -> TestInfo { TestInfo(id: "counter", maxSteps: 12, hosts: ["main"]) }
     func hosts() -> [String: AnyTearHost] { ["main": AnyTearHost(CounterApp.self)] }
-    // choices, act, reply and check, as on macOS
+    func choices(_ w: World<Void>) -> [Choice<Increment>] {
+        [
+            .exact(Increment(by: 1), weight: 2),
+            .generated(name: "random", gen: g.object(["by": g.int(2, 5)])),
+        ]
+    }
+    func act(_ w: inout World<Void>, _ action: Increment) { _ = w.send("main", action) }
+    // reply and check as on the hosts page; each has a default.
 }
 ```
 
