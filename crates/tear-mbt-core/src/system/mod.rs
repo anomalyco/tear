@@ -411,6 +411,8 @@ pub struct ExportServiceStep {
     pub service: String,
     /// The open call's engine id (llm#1).
     pub call: String,
+    /// Zero-based position among open calls with the same service, method and path.
+    pub occurrence: usize,
     pub method: String,
     pub path: String,
     pub part: crate::test::ReplyPart,
