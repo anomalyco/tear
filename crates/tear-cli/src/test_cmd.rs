@@ -1462,6 +1462,14 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_bug_named_seed_does_not_conflict_with_seeds() {
+        let (o, _) = Opts::parse(&s(&["--bug-name=--seed", "--seeds=2..4"])).unwrap();
+        assert_eq!(o.bug, BugChoice::Named("--seed".to_owned()));
+        assert_eq!(o.flags, ["--bug-name", "--seed", "--seeds", "2..4"]);
+        SystemOpts::parse(SystemMode::Explore, &o.flags).unwrap();
+    }
+
+    #[test]
     fn unknown_and_removed_flags_are_refused() {
         for bad in [
             "--manifest",
