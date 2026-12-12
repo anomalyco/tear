@@ -13,8 +13,8 @@ pub mod sandbox;
 pub mod shm;
 
 pub use config::{
-    detect_engine, no_namespaces_from_env, no_namespaces_requested, virtual_pid, DetConfig, DetEnv,
-    DetMode, EngineKind, NetPolicy, TimerMode,
+    detect_engine, no_namespaces_requested, virtual_pid, DetConfig, DetEnv, DetMode, EngineKind,
+    NetPolicy, TimerMode,
 };
 pub use sandbox::SandboxConfig;
 pub use shm::{

@@ -348,7 +348,8 @@ pub struct ProcessLink {
     /// Whether Ring 1 (`libtear_det`) is enabled by default on Linux when `cmd.det` is `None`
     /// and `TEAR_DET` is not `"0"` (enabled for `SystemHosts`, which drives `TEAR_SHM`'s clock).
     default_ring1: bool,
-    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only `unshare()`.
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only Linux `unshare()`.
+    /// Accepted but ignored on other platforms.
     no_namespaces: bool,
     limits: Limits,
 }
@@ -413,7 +414,7 @@ impl ProcessLink {
     }
 
     /// `--no-namespaces` (or `TEAR_NO_NAMESPACES=1`): keep Ring 1's shim and ASLR setting,
-    /// skip only `unshare()`.
+    /// skip only Linux `unshare()`. Accepted but ignored on other platforms.
     pub fn set_no_namespaces(&mut self, enabled: bool) {
         self.no_namespaces = enabled;
     }
@@ -581,29 +582,40 @@ fn spawn_error(
     message
 }
 
-impl HostLink for ProcessLink {
-    fn start(&mut self, seed: u64, bug: Option<&str>) -> Result<(), String> {
-        let bug = self.bug_env_var.as_ref().and(bug.map(str::to_owned));
-        let vpid_matches = self.shm.is_none() || self.spawned_vpid == self.vpid;
-        if self.alive() && self.spawned_bug == bug && vpid_matches {
-            // A trial's errors show that trial's output only.
-            self.stderr
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            self.stderr_drain.reset_digest();
-            self.reused = true;
-            return Ok(());
-        }
-        self.reused = false;
-        let _ = self.stop(Duration::ZERO);
-        self.opened = false;
-        self.spawned_bug.clone_from(&bug);
-        self.spawned_vpid = self.vpid;
-        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-        self.stderr = Arc::clone(&stderr_buf);
+impl ProcessLink {
+    /// The determinism configuration a spawn uses: the command's own [`tear_det::DetConfig`] (or a
+    /// default chosen from `default_ring1` and `TEAR_DET`), with the seed, vpid, home, loopback
+    /// ports and the `--no-namespaces` request folded in.
+    fn spawn_det_config(
+        &self,
+        seed: u64,
+        detected_engine: tear_det::EngineKind,
+    ) -> tear_det::DetConfig {
+        self.spawn_det_config_with(
+            seed,
+            detected_engine,
+            std::env::var("TEAR_NO_NAMESPACES").ok().as_deref(),
+        )
+    }
 
-        let detected_engine = tear_det::detect_engine(&self.cmd.program);
+    /// The loopback ports this link's host may reach in its parent's namespace: the native
+    /// stand-in services' and any extra ports a caller allowed.
+    fn allowed_loopback_ports(&self) -> Vec<u16> {
+        let mut ports = self.standins.ports();
+        ports.extend_from_slice(&self.extra_loopback_ports);
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// [`Self::spawn_det_config`] with the `TEAR_NO_NAMESPACES` value already read, so a test can
+    /// cover the flag and the environment variable without touching the process environment.
+    fn spawn_det_config_with(
+        &self,
+        seed: u64,
+        detected_engine: tear_det::EngineKind,
+        no_namespaces_env: Option<&str>,
+    ) -> tear_det::DetConfig {
         let mut effective_det = if let Some(mut cfg) = self.cmd.det.clone() {
             if cfg.engine == tear_det::EngineKind::Generic {
                 cfg.engine = detected_engine;
@@ -635,18 +647,50 @@ impl HostLink for ProcessLink {
         if let Some(ep) = self.initial_epoch_ns {
             effective_det.initial_epoch_ns = ep;
         }
-        let mut allowed_ports = self.standins.ports();
-        allowed_ports.extend_from_slice(&self.extra_loopback_ports);
-        allowed_ports.sort_unstable();
-        allowed_ports.dedup();
-        if !allowed_ports.is_empty() {
+        if !self.allowed_loopback_ports().is_empty() {
             // Single-node hosts with parent-side HTTP stand-in/service servers must share the
             // parent's loopback namespace so they can reach 127.0.0.1:<port>.
             effective_det.enable_namespaces = false;
         }
-        if self.no_namespaces || tear_det::no_namespaces_from_env() {
+        // Namespaces exist only on Linux. Elsewhere the flag and the variable are accepted but
+        // change nothing: `DetEnv::build` maps `enable_namespaces` to macOS Seatbelt network
+        // isolation, so honouring a shared CI setting here would silently drop that isolation.
+        #[cfg(target_os = "linux")]
+        if self.no_namespaces || tear_det::no_namespaces_requested(no_namespaces_env) {
             effective_det.enable_namespaces = false;
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self.no_namespaces, no_namespaces_env);
+        }
+        effective_det
+    }
+}
+
+impl HostLink for ProcessLink {
+    fn start(&mut self, seed: u64, bug: Option<&str>) -> Result<(), String> {
+        let bug = self.bug_env_var.as_ref().and(bug.map(str::to_owned));
+        let vpid_matches = self.shm.is_none() || self.spawned_vpid == self.vpid;
+        if self.alive() && self.spawned_bug == bug && vpid_matches {
+            // A trial's errors show that trial's output only.
+            self.stderr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.stderr_drain.reset_digest();
+            self.reused = true;
+            return Ok(());
+        }
+        self.reused = false;
+        let _ = self.stop(Duration::ZERO);
+        self.opened = false;
+        self.spawned_bug.clone_from(&bug);
+        self.spawned_vpid = self.vpid;
+        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+        self.stderr = Arc::clone(&stderr_buf);
+
+        let detected_engine = tear_det::detect_engine(&self.cmd.program);
+        let effective_det = self.spawn_det_config(seed, detected_engine);
 
         self.shm = if effective_det.enable_preload {
             let shm = match &self.shm_path {
@@ -681,6 +725,7 @@ impl HostLink for ProcessLink {
         // A group of its own, so stopping the host stops what it started.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let allowed_ports = self.allowed_loopback_ports();
         if !allowed_ports.is_empty() {
             let list = allowed_ports
                 .iter()
@@ -1010,6 +1055,88 @@ fn spawn_stderr_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--no-namespaces` and `TEAR_NO_NAMESPACES=1` reach the spawn configuration ProcessLink
+    /// builds on Linux, and leave it untouched elsewhere (macOS maps `enable_namespaces` to
+    /// Seatbelt network isolation, so honouring a shared CI setting there would drop it).
+    #[test]
+    fn no_namespaces_override_only_applies_on_linux() {
+        fn link() -> ProcessLink {
+            ProcessLink::new(
+                HostCommand::new("bun").with_det(tear_det::DetConfig::for_engine(
+                    tear_det::EngineKind::Bun,
+                    7,
+                )),
+            )
+        }
+        fn resolved(link: &ProcessLink, no_namespaces_env: Option<&str>) -> tear_det::DetConfig {
+            link.spawn_det_config_with(7, tear_det::EngineKind::Bun, no_namespaces_env)
+        }
+        fn assert_ring1_kept(cfg: &tear_det::DetConfig) {
+            assert!(cfg.enable_preload, "Ring 1's shim stays on");
+            assert!(cfg.disable_aslr, "the ASLR setting stays on");
+        }
+
+        let plain = link();
+
+        // Control: neither the flag nor the variable, and namespaces (with their isolation) stay on.
+        let cfg = resolved(&plain, None);
+        assert!(cfg.enable_namespaces, "namespaces stay on by default");
+        assert_ring1_kept(&cfg);
+        let sandbox = tear_det::DetEnv::build(&cfg, None).sandbox;
+        assert!(sandbox.isolate_network && sandbox.isolate_uts);
+        assert!(sandbox.disable_aslr);
+
+        // The flag alone.
+        let mut flagged = link();
+        flagged.set_no_namespaces(true);
+        let cfg = resolved(&flagged, None);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!cfg.enable_namespaces, "--no-namespaces drops namespaces");
+            assert_ring1_kept(&cfg);
+            let sandbox = tear_det::DetEnv::build(&cfg, None).sandbox;
+            assert!(!sandbox.isolate_network && !sandbox.isolate_uts);
+            assert!(sandbox.disable_aslr, "the ASLR setting stays on");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                cfg.enable_namespaces,
+                "the flag is accepted and changes nothing off Linux"
+            );
+            assert_ring1_kept(&cfg);
+        }
+
+        // The environment variable alone.
+        let cfg = resolved(&plain, Some("1"));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                !cfg.enable_namespaces,
+                "TEAR_NO_NAMESPACES=1 drops namespaces"
+            );
+            assert_ring1_kept(&cfg);
+            let sandbox = tear_det::DetEnv::build(&cfg, None).sandbox;
+            assert!(!sandbox.isolate_network && !sandbox.isolate_uts);
+            assert!(sandbox.disable_aslr, "the ASLR setting stays on");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                cfg.enable_namespaces,
+                "TEAR_NO_NAMESPACES=1 is accepted and changes nothing off Linux"
+            );
+            assert_ring1_kept(&cfg);
+        }
+
+        // Values other than `1` leave the default.
+        #[cfg(target_os = "linux")]
+        for value in ["", "0", "true", " 1 "] {
+            let cfg = resolved(&plain, Some(value));
+            assert!(cfg.enable_namespaces, "TEAR_NO_NAMESPACES={value:?}");
+        }
+    }
 
     #[test]
     fn stderr_hasher_matches_oneshot_across_chunk_boundaries_and_exceeds_64k() {

@@ -258,7 +258,7 @@ error: failed to spawn "bun": Operation not permitted (os error 1)
 
 Ways forward, depending on how much determinism you need:
 
-- `tear test --no-namespaces …` keeps Ring 1 — its shim, the ASLR setting and everything else — and skips only `unshare()`. It applies to every host and driver `tear test` starts, a system's included, and is accepted with `--replay` and `--shrink`. For CI, `TEAR_NO_NAMESPACES=1` does the same.
+- `tear test --no-namespaces …` keeps Ring 1 — its shim, the ASLR setting and everything else — and skips only `unshare()`. It applies to every host and driver `tear test` starts, a system's included, and is accepted with `--replay` and `--shrink`. For CI, `TEAR_NO_NAMESPACES=1` does the same. Both are Linux-only: on other platforms they are accepted and change nothing, so macOS keeps its Seatbelt network isolation.
 - `TEAR_DET=0 tear test …` keeps the run on Ring 2: no namespace isolation, no ASLR disabling and no Ring-1 native shim, while `TZ`, `LC_ALL`, `OPENSSL_*` and the engine's deterministic flags stay on. Searches, replay tokens and planted bugs behave as usual. Use it when Ring 1 itself doesn't work; it also affects the hosts a system starts.
 - Run the container with a seccomp profile that allows `unshare()` and the needed capabilities, which keeps Ring 1 including its namespaces.
 - For a single command, `tear det exec --no-namespaces -- <cmd>` keeps Ring 1's shim and ASLR setting and skips only `unshare()`.

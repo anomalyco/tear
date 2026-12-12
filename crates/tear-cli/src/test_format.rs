@@ -57,7 +57,7 @@ OPTIONS:
   --host-stderr       Print the hosts' output (each line behind [host <name>]) as they write it
   --no-namespaces     Keep Ring 1's shim and ASLR setting, but skip Linux user, network and
                       UTS namespaces (unshare()), for a container whose seccomp profile denies
-                      it (TEAR_NO_NAMESPACES=1 does the same)
+                      it (TEAR_NO_NAMESPACES=1 does the same; Linux-only, ignored elsewhere)
   --no-build          Components and Rust crates: reuse what was built without rebuilding
                       (component cache bypass: TEAR_NO_BUILD_CACHE=1)
   --record <DIR>      Record the trial the run ends on into DIR (manifest.json and a player, see
