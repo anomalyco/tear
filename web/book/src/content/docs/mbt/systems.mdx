@@ -158,10 +158,50 @@ An action's outer key is where it goes:
 
 | Key | Goes to | Its tag |
 |---|---|---|
-| a host (`client`, `server`) | that host's `act` | `client/type` |
+| a node (usually the host's key: `client`, `server`) | that host's `act` | `client/type` |
 | a fake service (`llm`, `payments`) | tear: the step's action delivers a reply part to one open call | `llm/chunk` |
 | `env` | tear: the switch or the clock ([below](#environment-commands)) | `env/advance` |
 
+Routing reads the shape `choices` returns, not what `act` does: exactly one key naming a node, a declared fake service, or `env`. The key is the node's name, which is the host's key unless the host names its node (`effectHost({ name: "edge" })` is routed by `edge`, not by the key it is registered under). A custom `act(w, a)` decides which send, service reply or clock move the action makes, not where it goes. Any other shape (for example `{ tag, action }`) fails the step as `unknownRoute` (`unknown-route`) before `act` runs.
+
+The outer key decides the route, and only the route: a send picks the destination host's handle. That matters when a host names its node something other than its key. A choice `{ edge: action }` for `edgeHost` registered as `client` is a valid route (the node is named `edge`), but with no custom `act` the default act looks `edge` up among the test's hosts, services and `env`, doesn't find it, and fails the step: the host is there, under another key. Either register the host under its node's name, or keep the node's name as the outer key and write an `act` that sends through the host's key. Both are typed: the action's key and the snapshot follow the node's name, the send follows the registration key.
+
+{/* check: system-custom-act */}
+```ts title="a node named differently from its host's key"
+import { choice, expect, test, type Choice } from "@anomaly/tear/mbt";
+import { effectHost } from "@anomaly/tear/host/effect";
+import { Effect, Layer } from "effect";
+
+// A host registered as `client`, whose node is named `edge`.
+const edgeHost = effectHost({
+  name: "edge",
+  layer: () => Layer.empty,
+  act: (a: { kind: "submit"; text: string }) => Effect.void,
+  observe: () => Effect.succeed({ inFlight: 0 }),
+});
+
+// Actions keyed by the node they route to: `{ edge: … }`, not `{ client: … }`.
+type Act = { edge: { kind: "submit"; text: string } };
+
+// The host map's type types `w.hosts`: the send is checked against the host's actions.
+export default test<Act, undefined, { client: typeof edgeHost }>({
+  id: "named-node",
+  hosts: { client: edgeHost },
+  choices: (w): Choice<Act>[] => {
+    const edge = w.snapshots.edge; // typed by the node's name: { inFlight: number }
+    return edge.inFlight === 0 ? [choice({ edge: { kind: "submit", text: "hi" } })] : [];
+  },
+  act(w, a) {
+    // `{ edge: action }` validates and tags the step by the node's name; the send names the host.
+    w.hosts.client.send(a.edge);
+  },
+  check(w) {
+    expect(w.snapshots.edge.inFlight, "in-flight").toEqual(0);
+  },
+});
+```
+
+Snapshot handles follow the node's name (`w.snapshots.edge`); sends follow the registration key (`w.hosts.client`).
 Tags are route-qualified (`<route>/<kind>`), so `--weight client/esc=0` and failure identities stay per action.
 
 ### Sends and replies

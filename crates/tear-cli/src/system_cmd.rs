@@ -31,7 +31,7 @@ use tear_mbt_core::schedule::ScheduleSpec;
 use tear_mbt_core::system::{
     explore_system, explore_system_trial, finish_system_batch, replay_system, replay_system_traced,
     shrink_system, BatchPoints, BatchTrial, Links, SystemBatch, SystemConfig, SystemFailure,
-    SystemReport, SystemRunConfig, SystemStep, SystemTrialReport,
+    SystemReport, SystemRunConfig, SystemStep, SystemTrialReport, UNKNOWN_ROUTE_HINT,
 };
 use tear_mbt_core::test::TestInfo;
 use tear_pbt_core::shrink::ShrinkConfig;
@@ -1935,6 +1935,7 @@ fn failure_head(f: &Value) -> Vec<String> {
             if let Some(action) = k["action"].as_str() {
                 lines.push(format!("    {action}"));
             }
+            lines.push(format!("    {UNKNOWN_ROUTE_HINT}"));
         }
         _ => {}
     }
@@ -2470,6 +2471,21 @@ mod tests {
             e,
             "host \"shared\": the name is taken: every host's sharedDir is <trial>/shared"
         );
+    }
+
+    #[test]
+    fn an_unknown_route_failure_names_the_shapes_a_system_choice_takes() {
+        let f = json!({
+            "origin": { "operator": "unknown-route", "verdict": "unknownRoute" },
+            "kind": { "kind": "unknownRoute", "step": 0, "action": "client/submit" },
+        });
+        let said = failure_head(&f).join("\n");
+        assert!(said.contains("node name"), "{said}");
+        assert!(said.contains("usually the host key"), "{said}");
+        assert!(said.contains("{ <node>: action }"), "{said}");
+        assert!(said.contains("service(...)"), "{said}");
+        assert!(said.contains("env.*"), "{said}");
+        assert!(said.contains("custom act doesn't change routing"), "{said}");
     }
 
     #[test]
