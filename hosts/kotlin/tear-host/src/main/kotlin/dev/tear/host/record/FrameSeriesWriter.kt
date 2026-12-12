@@ -34,6 +34,10 @@ import java.util.Locale
  * Every call does nothing when [HostCtx.recordDir] is null (tear isn't recording), so a host can
  * capture unconditionally on every step. Capturing is safe from any thread: the index and the
  * declaration are written under one lock.
+ *
+ * The directory is a path on tear's machine. A host that runs on another filesystem (a phone
+ * dialing in over `--listen`, where only the protocol socket is forwarded) can't create it, so
+ * it records nothing: [unavailable] says why, rather than the loss passing silently.
  */
 public class FrameSeriesWriter(
     private val ctx: HostCtx,
@@ -47,6 +51,14 @@ public class FrameSeriesWriter(
     public val enabled: Boolean
         get() = dir != null
 
+    /**
+     * Why a requested recording wrote nothing, when this process couldn't create its record
+     * directory ([dir]): the path is on tear's machine, which a host on another filesystem can't
+     * reach. Null when recording is off, or when the last capture found or made its directory.
+     */
+    public var unavailable: String? = null
+        private set
+
     /** The largest frame written so far, in pixels, and how many frames the series holds. */
     private var width: Int = 0
     private var height: Int = 0
@@ -55,8 +67,9 @@ public class FrameSeriesWriter(
     /**
      * Records the image for [step] by calling [write] with its file
      * (`<record dir>/frames/NNNN.png`), then appends its index line at the trial clock's now and
-     * declares the series. Returns the file written, or null when recording is off or [write]
-     * reported that it wrote nothing.
+     * declares the series. Returns the file written, or null when recording is off, the record
+     * directory couldn't be created (see [unavailable]), or [write] reported that it wrote
+     * nothing.
      */
     public fun capture(
         step: Int,
@@ -70,7 +83,12 @@ public class FrameSeriesWriter(
         }
         val root = dir ?: return null
         val images = File(root, FRAMES_DIR)
-        if (!images.isDirectory && !images.mkdirs() && !images.isDirectory) return null
+        if (!images.isDirectory && !images.mkdirs() && !images.isDirectory) {
+            synchronized(this) {
+                unavailable = "can't create the record directory " + images.path
+            }
+            return null
+        }
         val name = String.format(Locale.ROOT, "%04d", step) + ".png"
         val file = File(images, name)
         if (!write(file)) {
@@ -78,6 +96,7 @@ public class FrameSeriesWriter(
             return null
         }
         synchronized(this) {
+            unavailable = null
             width = maxOf(width, frameWidth)
             height = maxOf(height, frameHeight)
             frames += 1

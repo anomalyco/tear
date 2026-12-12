@@ -109,5 +109,7 @@ cd hosts/kotlin && ./gradlew -Ptear.android=false check
 scaffolds one, and `tear test --listen 127.0.0.1:9000` runs it from an app.
 See the book's [mobile page](../../../web/book/src/content/docs/mbt/mobile.mdx).
 
-Known gaps: none. The trial clock follows each request's `nowNs`, and the screenshot hook
-declares its frames in `artifacts.json`, so `tear view` shows them.
+Known gaps: a recording's files reach `tear view` only when the host writes tear's own
+`recordDir`. A device dialing in over `--listen` can't: `adb reverse` forwards the socket, not
+files. A recorded device trial therefore has no frames, and `AndroidScreenshotHook.unavailable`
+names the directory it couldn't create. Copying a device's recording to tear is still open.

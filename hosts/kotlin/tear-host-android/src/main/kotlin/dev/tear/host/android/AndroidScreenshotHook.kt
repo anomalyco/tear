@@ -16,6 +16,12 @@ import java.io.FileOutputStream
  * `artifacts.json` entry `tear view` finds the series through. When [HostCtx.recordDir] is null
  * the hook does nothing and returns null, so a host can call it unconditionally on every step.
  *
+ * [HostCtx.recordDir] is a path on tear's machine, so these files reach `tear view` only when
+ * this process shares that filesystem. A device dialing in over `--listen` doesn't: `adb reverse`
+ * forwards the socket, not files. The hook then writes nothing and returns null, and
+ * [unavailable] names the directory it couldn't create, so a person can see why the recording
+ * has no frames. Copying a device's recording to tear is still to come.
+ *
  * [capture] is safe to call from any thread; the writer serializes the index.
  */
 class AndroidScreenshotHook(
@@ -32,6 +38,14 @@ class AndroidScreenshotHook(
     /** Whether a capture would write anything. */
     val enabled: Boolean
         get() = writer.enabled
+
+    /**
+     * Why a requested recording wrote nothing: the record directory is on tear's machine and this
+     * process couldn't create or write it (a device dialing in over `--listen`). Null when
+     * recording is off or the frames are being written.
+     */
+    val unavailable: String?
+        get() = writer.unavailable
 
     /**
      * Saves [bitmap] as the frame for [step], stamped with the trial clock's current time.

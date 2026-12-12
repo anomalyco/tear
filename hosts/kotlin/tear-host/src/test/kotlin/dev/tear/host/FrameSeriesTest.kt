@@ -11,6 +11,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -108,6 +109,30 @@ class FrameSeriesTest {
 
         assertFalse(writer.enabled)
         assertNull(writer.capture(0, 2, 2) { file -> file.writeBytes(byteArrayOf(1)); true })
+    }
+
+    /**
+     * A host whose filesystem isn't tear's (a device dialing in over `--listen`) gets tear's own
+     * recordDir and can't create it. It records nothing, and the writer says which directory it
+     * couldn't make instead of dropping frames silently.
+     */
+    @Test
+    fun a_record_dir_that_cannot_be_created_is_reported_and_writes_nothing() {
+        val blocked = File(tempDir(), "file")
+        blocked.writeText("not a directory", Charsets.UTF_8)
+        val root = File(blocked, "host")
+        val writer = FrameSeriesWriter(ctx(root))
+
+        assertTrue(writer.enabled)
+        assertNull(writer.capture(0, 2, 2) { file -> file.writeBytes(byteArrayOf(1)); true })
+
+        assertEquals(
+            "can't create the record directory " + File(root, FrameSeriesWriter.FRAMES_DIR).path,
+            writer.unavailable,
+        )
+        assertFalse(File(root, FrameSeriesWriter.FRAMES_DIR).exists())
+        assertFalse(File(root, FrameSeriesWriter.INDEX_FILE).exists())
+        assertFalse(File(root, FrameSeriesWriter.ARTIFACTS_FILE).exists())
     }
 
     @Test

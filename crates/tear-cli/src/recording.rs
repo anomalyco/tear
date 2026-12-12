@@ -1061,10 +1061,14 @@ mod tests {
         assert_eq!(frames[1].t_ns, 9);
     }
 
-    /// A recording from the Android screenshot hook (`hosts/kotlin/tear-host-android`): the single
-    /// host's own directory holds `frames/`, `frames.jsonl` and the `artifacts.json` entry that
-    /// declares the series, which tear view finds on the host's lane. Frames with no declaration
-    /// are invisible, which is what the hook wrote before it declared them.
+    /// A recording from the Android screenshot hook (`hosts/kotlin/tear-host-android`) for a host
+    /// that writes tear's own record directory, the case where the two share a filesystem: the
+    /// single host's own directory holds `frames/`, `frames.jsonl` and the `artifacts.json` entry
+    /// that declares the series, which tear view finds on the host's lane. Frames with no
+    /// declaration are invisible, which is what the hook wrote before it declared them. A host on
+    /// another filesystem (a phone over `--listen`) can't write that directory and tear doesn't
+    /// pull its files, so those frames never reach this manifest; the hook's `unavailable` and the
+    /// book's mobile page say so.
     #[test]
     fn a_single_hosts_declared_android_frames_are_found() {
         let tmp = tempfile::tempdir().unwrap();
