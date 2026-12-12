@@ -130,3 +130,53 @@ fn the_generated_system_test_fails_on_the_bug_and_passes_when_fixed() {
         said(&run)
     );
 }
+
+#[test]
+fn exported_system_checks_for_unfinished_sends() {
+    let project = Project::new();
+    project.install(
+        "hosts/seat.ts",
+        include_str!("fixtures/systems-pending/hosts/seat.ts"),
+    );
+    // The payment is due in 10 ms. With auto-advance off the last send is still pending.
+    let seat = include_str!("fixtures/systems-pending/seat.system.ts");
+    project.install(
+        "seat.system.ts",
+        &seat.replace("links: {},", "links: {}, horizonMs: 0,"),
+    );
+    let run = json(&project.tear(&["test", "seat.system.ts", "--runs", "1"]), 1);
+    assert_eq!(
+        run["failure"]["origin"]["operator"], "pending-act:seat:pay",
+        "{run}"
+    );
+    let token = run["failure"]["replayToken"].as_str().unwrap();
+    let export = json(
+        &project.tear(&[
+            "export",
+            "seat.system.ts",
+            "--replay",
+            token,
+            "--out",
+            "payment.test.ts",
+        ]),
+        0,
+    );
+    assert_eq!(export["reproducedFailure"], true, "{export}");
+    let result = project.bun("payment.test.ts");
+    assert_eq!(result.status.code(), Some(1), "{}", said(&result));
+    assert!(
+        said(&result).contains("pending-act:seat:pay"),
+        "{}",
+        said(&result)
+    );
+
+    // The same generated test follows the current test's pending policy and app behavior.
+    for settings in ["horizonMs: 0, allowPending: true", "horizonMs: 250"] {
+        project.install(
+            "seat.system.ts",
+            &seat.replace("links: {},", &format!("links: {{}}, {settings},")),
+        );
+        let result = project.bun("payment.test.ts");
+        assert!(result.status.success(), "{}", said(&result));
+    }
+}

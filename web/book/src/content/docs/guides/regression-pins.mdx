@@ -137,6 +137,7 @@ Copy the token. If you recorded the run, you can skip the copy: `tear test ... -
      try {
        // Step 0: client/type
        await sys.act("client", { kind: "type", text: "hi" });
+       sys.checkPending();
      } finally {
        await sys.close();
      }
