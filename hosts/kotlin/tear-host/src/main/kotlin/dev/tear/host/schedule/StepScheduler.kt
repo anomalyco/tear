@@ -242,10 +242,16 @@ class StepScheduler(
         return names.indexOfFirst { it == target }.takeIf { it >= 0 } ?: 0
     }
 
+    /**
+     * Orders task ids as `tear-protocol` and `@tear/host` do: numeric-only ids first, in numeric
+     * order (equal values break by raw length, so "0" sorts before "00"), then other ids by their
+     * UTF-8 bytes. A strict total order, so the reported order never decides it.
+     */
     private fun compareIds(a: String, b: String): Int {
-        val na = a.toULongOrNull()
-        val nb = b.toULongOrNull()
-        if (na != null && nb != null) return na.compareTo(nb)
+        val aNumeric = isAsciiDigits(a)
+        val bNumeric = isAsciiDigits(b)
+        if (aNumeric && bNumeric) return compareNumericIds(a, b)
+        if (aNumeric != bNumeric) return if (aNumeric) -1 else 1
         val ba = a.toByteArray(Charsets.UTF_8)
         val bb = b.toByteArray(Charsets.UTF_8)
         val limit = minOf(ba.size, bb.size)
@@ -255,5 +261,18 @@ class StepScheduler(
             if (x != y) return x.compareTo(y)
         }
         return ba.size.compareTo(bb.size)
+    }
+
+    private fun isAsciiDigits(value: String): Boolean =
+        value.isNotEmpty() && value.all { it in '0'..'9' }
+
+    private fun compareNumericIds(a: String, b: String): Int {
+        val aTrimmed = a.trimStart('0')
+        val bTrimmed = b.trimStart('0')
+        val byValue = aTrimmed.length.compareTo(bTrimmed.length)
+        if (byValue != 0) return byValue
+        val byDigits = aTrimmed.compareTo(bTrimmed)
+        if (byDigits != 0) return byDigits
+        return a.length.compareTo(b.length)
     }
 }

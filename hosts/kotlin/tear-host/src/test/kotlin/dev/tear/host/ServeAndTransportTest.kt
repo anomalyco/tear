@@ -69,6 +69,24 @@ class ServeAndTransportTest {
         override fun encodeState(state: Int): JsonValue? = jsonObj("count" to jsonInt(state))
     }
 
+    /** A test that asserts the step choices opened survives a check for the act that follows. */
+    private class StepAfterCheckTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "step-after-check", hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(jsonObj("inc" to jsonInt(1))))
+
+        override fun act(w: World<Int>, action: JsonValue) {
+            // Rust's serve loop leaves step_open alone in check, so this act belongs to the step
+            // choices began; it must not become a new step.
+            expect(w.step, "step-after-check").toEqual(jsonInt(1))
+            w.send("client", action)
+        }
+    }
+
     /** An app whose snapshot changes on every read: observing it must be caught as work. */
     private class RestlessApp : TearHostApp {
         private var reads = 0
@@ -168,6 +186,29 @@ class ServeAndTransportTest {
         assertEquals(jsonInt(1), (checked.entries["state"] as JsonObject).entries["count"])
 
         close(peer, id = 5)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun anActAfterChoicesAndCheckKeepsItsStep() {
+        val peer = Peer(listOf(StepAfterCheckTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertTrue("choices failed: " + chosen, chosen.bool("ok"))
+
+        peer.send("""{"v":4,"id":4,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(peer.next())
+        assertTrue("the check failed: " + checked, checked.bool("ok"))
+
+        peer.send("""{"v":4,"id":5,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val acted = json(peer.next())
+        assertTrue("the act after check opened a new step: " + acted, acted.bool("ok"))
+
+        close(peer, id = 6)
         peer.endInput()
         peer.awaitExit()
     }
