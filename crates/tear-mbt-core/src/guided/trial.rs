@@ -396,10 +396,12 @@ impl Session {
             *replies += 1;
             let merged = self.step_logs.entry(stream).or_default();
             merge_log(merged, &log, *replies);
-            self.last_points.insert(
-                stream,
-                u32::try_from(merged.decisions.len()).unwrap_or(u32::MAX),
-            );
+            if !merged.decisions.is_empty() {
+                self.last_points.insert(
+                    stream,
+                    u32::try_from(merged.decisions.len()).unwrap_or(u32::MAX),
+                );
+            }
             frame.set_stream(stream, decisions_from_log(merged));
         }
     }
