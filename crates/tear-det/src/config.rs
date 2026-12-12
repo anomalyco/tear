@@ -219,6 +219,22 @@ pub struct DetEnv {
     pub win_launcher: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 }
 
+/// Builds a `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` value: the tear shim first, then every other
+/// entry the parent already had, in its order, without repeating an entry already there. A parent
+/// that already loads the shim keeps its tracer, which a bare `shim` value would drop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn preload_list(shim: &str, parent: Option<&str>) -> String {
+    let mut entries: Vec<&str> = vec![shim];
+    if let Some(parent) = parent {
+        for entry in parent.split(':').filter(|entry| !entry.is_empty()) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    }
+    entries.join(":")
+}
+
 impl DetEnv {
     /// Builds [`DetEnv`] from `cfg` and an optional backing `shm_path`.
     pub fn build(cfg: &DetConfig, shm_path: Option<&Path>) -> Self {
@@ -289,29 +305,19 @@ impl DetEnv {
                 let lib_str = lib_path.to_string_lossy().into_owned();
                 #[cfg(target_os = "linux")]
                 {
-                    let combined = match std::env::var("LD_PRELOAD") {
-                        Ok(existing)
-                            if !existing.is_empty()
-                                && !existing.split(':').any(|e| e == lib_str) =>
-                        {
-                            format!("{lib_str}:{existing}")
-                        }
-                        _ => lib_str.clone(),
-                    };
-                    env.push(("LD_PRELOAD".into(), combined));
+                    let parent = std::env::var("LD_PRELOAD").ok();
+                    env.push((
+                        "LD_PRELOAD".into(),
+                        preload_list(&lib_str, parent.as_deref()),
+                    ));
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let combined = match std::env::var("DYLD_INSERT_LIBRARIES") {
-                        Ok(existing)
-                            if !existing.is_empty()
-                                && !existing.split(':').any(|e| e == lib_str) =>
-                        {
-                            format!("{lib_str}:{existing}")
-                        }
-                        _ => lib_str.clone(),
-                    };
-                    env.push(("DYLD_INSERT_LIBRARIES".into(), combined));
+                    let parent = std::env::var("DYLD_INSERT_LIBRARIES").ok();
+                    env.push((
+                        "DYLD_INSERT_LIBRARIES".into(),
+                        preload_list(&lib_str, parent.as_deref()),
+                    ));
                 }
                 env.push(("TEAR_DET_LIB".into(), lib_str));
             }
@@ -557,6 +563,37 @@ impl DetEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn preload_list_keeps_the_parent_entries_after_the_shim() {
+        let shim = "/usr/lib/tear/libtear_det.so";
+        let tracer = "/opt/tools/libtracer.so";
+
+        // A parent that already loads the shim keeps its tracer.
+        assert_eq!(
+            preload_list(shim, Some(&format!("{shim}:{tracer}"))),
+            format!("{shim}:{tracer}")
+        );
+        assert_eq!(
+            preload_list(shim, Some(&format!("{tracer}:{shim}"))),
+            format!("{shim}:{tracer}")
+        );
+        // The shim is never repeated, and nothing else is dropped.
+        assert_eq!(
+            preload_list(shim, Some(&format!("{tracer}:{shim}:{shim}"))),
+            format!("{shim}:{tracer}")
+        );
+        // No parent preload, or only the shim, is just the shim.
+        assert_eq!(preload_list(shim, None), shim);
+        assert_eq!(preload_list(shim, Some("")), shim);
+        assert_eq!(preload_list(shim, Some(shim)), shim);
+        // A parent preload without the shim keeps its order behind it.
+        assert_eq!(
+            preload_list(shim, Some(&format!("{tracer}:/opt/other.so"))),
+            format!("{shim}:{tracer}:/opt/other.so")
+        );
+    }
 
     #[test]
     fn det_env_scrubs_tzdir_in_env_and_command() {
