@@ -219,19 +219,33 @@ pub struct DetEnv {
     pub win_launcher: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 }
 
+/// Splits a parent preload value into entries. Linux `LD_PRELOAD` separates entries with colons
+/// or whitespace; `DYLD_INSERT_LIBRARIES` is always colon-separated.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn preload_entries(parent: &str) -> Vec<&str> {
+    #[cfg(target_os = "linux")]
+    let entries = parent
+        .split(':')
+        .flat_map(|chunk| chunk.split_whitespace())
+        .collect();
+    #[cfg(not(target_os = "linux"))]
+    let entries = parent
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    entries
+}
+
 /// Builds a `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` value: the tear shim first, then every other
-/// entry the parent already had, in its order, without repeating an entry already there. A parent
-/// that already loads the shim keeps its tracer, which a bare `shim` value would drop.
+/// entry the parent already had, in its order. A parent that already loads the shim keeps its
+/// tracer, which a bare `shim` value would drop; only entries equal to the shim are dropped, so
+/// other repeated entries stay in place.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn preload_list(shim: &str, parent: Option<&str>) -> String {
-    let mut entries: Vec<&str> = vec![shim];
-    if let Some(parent) = parent {
-        for entry in parent.split(':').filter(|entry| !entry.is_empty()) {
-            if !entries.contains(&entry) {
-                entries.push(entry);
-            }
-        }
-    }
+    let parent_entries = parent.map(preload_entries).unwrap_or_default();
+    let mut entries: Vec<&str> = Vec::with_capacity(1 + parent_entries.len());
+    entries.push(shim);
+    entries.extend(parent_entries.into_iter().filter(|entry| *entry != shim));
     entries.join(":")
 }
 
@@ -593,6 +607,25 @@ mod tests {
             preload_list(shim, Some(&format!("{tracer}:/opt/other.so"))),
             format!("{shim}:{tracer}:/opt/other.so")
         );
+        // Only the shim is dropped; other repeated entries stay in order.
+        let a = "/opt/a.so";
+        let b = "/opt/b.so";
+        assert_eq!(
+            preload_list(shim, Some(&format!("{a}:{b}:{a}"))),
+            format!("{shim}:{a}:{b}:{a}")
+        );
+        // Linux LD_PRELOAD also separates entries with whitespace.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                preload_list(shim, Some(&format!("{tracer} {shim}"))),
+                format!("{shim}:{tracer}")
+            );
+            assert_eq!(
+                preload_list(shim, Some(&format!("{tracer}  {shim}\t/opt/other.so"))),
+                format!("{shim}:{tracer}:/opt/other.so")
+            );
+        }
     }
 
     #[test]
