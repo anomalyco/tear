@@ -877,7 +877,9 @@ fn run_dialed_in(filters: &[String], opts: &Opts, budget: &Budget) -> CliResult<
     };
     let plan = Plan {
         id: test.id.clone(),
-        target: format!("--listen {raw}"),
+        // The address it bound, not `--listen`'s value: a `127.0.0.1:0` run's report and replay
+        // command must name the port that was picked.
+        target: format!("--listen {}", single.host().link().display_addr()),
         kind: PlanKind::Listen { test: test.clone() },
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
