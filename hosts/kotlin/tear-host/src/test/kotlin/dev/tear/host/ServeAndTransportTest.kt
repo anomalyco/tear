@@ -189,6 +189,12 @@ class ServeAndTransportTest {
         assertEquals("count", (failure.entries["name"] as dev.tear.host.json.JsonString).value)
         assertEquals(jsonInt(1), failure.entries["expected"])
         assertEquals(jsonInt(2), failure.entries["observed"])
+        // The message is the host's own, produced by TestFailure.mismatch, and reads as Rust does.
+        assertEquals("2 != 1", (failure.entries["message"] as dev.tear.host.json.JsonString).value)
+        assertEquals(
+            "count: 2 != 1",
+            (error.entries["message"] as dev.tear.host.json.JsonString).value,
+        )
         assertNotNull("a failed check still carries the state", failed.entries["state"])
         close(peer, id = 5)
     }
