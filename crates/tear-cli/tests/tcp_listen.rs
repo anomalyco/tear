@@ -190,8 +190,9 @@ fn read_banner(stderr: &mut BufReader<ChildStderr>) -> (SocketAddr, String) {
 }
 
 /// Runs `tear --json <args>` from `cwd` with `--listen 127.0.0.1:0`-style args, dials the printed
-/// address with the counter host, and returns its exit code, stdout and the rest of stderr.
-fn run_dialed(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+/// address with the counter host, and returns that address, the exit code, stdout and the rest
+/// of stderr.
+fn run_dialed(cwd: &Path, args: &[&str]) -> (SocketAddr, i32, String, String) {
     let mut child = Command::new(tear_bin())
         .arg("--json")
         .args(args)
@@ -216,7 +217,7 @@ fn run_dialed(cwd: &Path, args: &[&str]) -> (i32, String, String) {
     let status = child.wait().expect("wait for tear");
     let stdout = String::from_utf8(drained.join().expect("join stdout")).expect("UTF-8 stdout");
     host.join().expect("the counter host");
-    (status.code().unwrap_or(-1), stdout, rest)
+    (addr, status.code().unwrap_or(-1), stdout, rest)
 }
 
 fn report(stdout: &str, stderr: &str) -> Value {
@@ -228,7 +229,7 @@ fn report(stdout: &str, stderr: &str) -> Value {
 #[test]
 fn a_standalone_tcp_listener_prints_its_port_and_runs_the_test_the_host_serves() {
     let root = repo_root();
-    let (code, stdout, stderr) =
+    let (_, code, stdout, stderr) =
         run_dialed(&root, &["test", "--listen", "127.0.0.1:0", "--runs", "3"]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     let rep = report(&stdout, &stderr);
@@ -238,12 +239,29 @@ fn a_standalone_tcp_listener_prints_its_port_and_runs_the_test_the_host_serves()
     assert_eq!(rep["passed"], 3, "{rep}");
 }
 
+/// The run names the address the listener bound, not `--listen`'s value: a `127.0.0.1:0` run
+/// must report, replay and record against the port it picked, not port 0.
+#[test]
+fn a_standalone_tcp_listener_names_the_bound_address_not_the_zero_port() {
+    let root = repo_root();
+    let (addr, code, stdout, stderr) =
+        run_dialed(&root, &["test", "--listen", "127.0.0.1:0", "--runs", "2"]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_ne!(addr.port(), 0, "the listener picked a real port: {addr}");
+    let rep = report(&stdout, &stderr);
+    assert_eq!(
+        rep["target"],
+        format!("--listen {addr}"),
+        "the report names the bound address: {rep}"
+    );
+}
+
 /// The same listener catches the host's planted bug, shrinks it, and replays the shrunk token
 /// against a fresh listener: the bug is real, not a one-off.
 #[test]
 fn a_standalone_tcp_listener_catches_shrinks_and_replays_a_planted_bug() {
     let root = repo_root();
-    let (code, stdout, stderr) = run_dialed(
+    let (_, code, stdout, stderr) = run_dialed(
         &root,
         &[
             "test",
@@ -282,7 +300,7 @@ fn a_standalone_tcp_listener_catches_shrinks_and_replays_a_planted_bug() {
         .expect("a replay token")
         .to_owned();
 
-    let (code, stdout, stderr) = run_dialed(
+    let (_, code, stdout, stderr) = run_dialed(
         &root,
         &[
             "test",
