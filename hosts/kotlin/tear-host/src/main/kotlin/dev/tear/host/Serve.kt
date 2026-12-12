@@ -1341,6 +1341,13 @@ public fun serveTestsOn(test: TearTest<*>, readLine: () -> String?, write: (Stri
     serveTestsOn(listOf(test), readLine, write)
 
 /**
+ * The name a dialing host says hello as: `TEAR_HOST` from [env] when it is set, else `main` —
+ * the same default tear's own hosts use, so a test that names its node `api` finds this host.
+ */
+public fun dialedHostName(env: (String) -> String? = { System.getenv(it) }): String =
+    env("TEAR_HOST") ?: "main"
+
+/**
  * Connects to tear at [target] (a TCP address or a Unix socket path) and serves the tests on it,
  * saying hello as [hostName] when [sendHello] is true. The hello carries the run's token: [token]
  * when given, else `TEAR_SOCKET_TOKEN` from the environment.
@@ -1352,7 +1359,7 @@ public fun serveTestsOn(test: TearTest<*>, readLine: () -> String?, write: (Stri
 public fun connectAndServe(
     tests: List<TearTest<*>>,
     target: String,
-    hostName: String = "main",
+    hostName: String = dialedHostName(),
     sendHello: Boolean = true,
     token: String? = null,
 ) {
@@ -1376,7 +1383,7 @@ public fun connectAndServe(
 public fun connectAndServe(
     test: TearTest<*>,
     target: String,
-    hostName: String = "main",
+    hostName: String = dialedHostName(),
     sendHello: Boolean = true,
 ): Unit = connectAndServe(listOf(test), target, hostName, sendHello)
 
@@ -1400,7 +1407,7 @@ public class TearHostClient(public val tests: List<TearTest<*>>) {
      */
     public fun connectAndServe(
         target: String,
-        hostName: String = "main",
+        hostName: String = dialedHostName(),
         sendHello: Boolean = true,
         token: String? = null,
     ) {

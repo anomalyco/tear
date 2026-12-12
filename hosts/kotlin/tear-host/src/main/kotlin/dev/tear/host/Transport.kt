@@ -432,8 +432,7 @@ public object Transports {
             }
         }
         env("TEAR_SOCKET")?.let { raw ->
-            val name = env("TEAR_HOST") ?: "main"
-            return dial(raw, name, sendHello = true, env = env)
+            return dial(raw, dialedHostName(env), sendHello = true, env = env)
         }
         return StdioTransport().open()
     }
