@@ -54,6 +54,9 @@ extension Gen {
             } catch ChoiceError.dataTooLarge {
                 throw SampleError.dataTooLarge
             } catch ChoiceError.filterRejected {
+                if src.spansOverflowed {
+                    throw SampleError.dataTooLarge
+                }
                 continue
             }
             if src.spansOverflowed {
@@ -80,6 +83,9 @@ extension Gen {
         } catch ChoiceError.dataTooLarge {
             throw SampleError.dataTooLarge
         } catch ChoiceError.filterRejected {
+            if src.spansOverflowed {
+                throw SampleError.dataTooLarge
+            }
             throw SampleError.mismatch("token does not match this generator (a filter rejected the replayed value)")
         }
         if src.spansOverflowed {

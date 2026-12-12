@@ -12,9 +12,18 @@ public struct Gen<Value>: Sendable {
     public func drawRoot(from source: ChoiceSource) throws -> Value {
         let sp = source.beginSpan(.arg)
         defer { source.endSpan(sp) }
-        let value = try generate(source)
-        // A draw can cross the span cap after its last atom, when no atom draw aborts. Errors
-        // from generate have already propagated above; only a successful draw is checked here.
+        let value: Value
+        do {
+            value = try generate(source)
+        } catch {
+            // A draw can cross the span cap after its last atom, when no atom draw aborts.
+            // Overflow wins over the error that ended the draw: a filter that exhausted its
+            // tries after crossing the cap is too large, not merely rejected.
+            if source.spansOverflowed {
+                throw ChoiceError.dataTooLarge
+            }
+            throw error
+        }
         if source.spansOverflowed {
             throw ChoiceError.dataTooLarge
         }
@@ -50,14 +59,26 @@ public struct Gen<Value>: Sendable {
             for _ in 0..<maxTries {
                 let mark = src.labels.count
                 let sp = src.beginSpan(.alt)
+                // The crossing span is recorded but beginSpan cannot fail, so stop retrying
+                // here: zero-atom generators would otherwise keep opening spans past the cap.
+                if src.spansOverflowed {
+                    src.endSpan(sp)
+                    throw ChoiceError.dataTooLarge
+                }
                 let val: Value
                 do {
                     val = try base(src)
                 } catch {
                     src.endSpan(sp)
+                    if src.spansOverflowed {
+                        throw ChoiceError.dataTooLarge
+                    }
                     throw error
                 }
                 src.endSpan(sp)
+                if src.spansOverflowed {
+                    throw ChoiceError.dataTooLarge
+                }
                 if predicate(val) {
                     return val
                 }

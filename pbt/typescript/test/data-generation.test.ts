@@ -118,6 +118,20 @@ describe("sample and regenerate (§5.5)", () => {
     });
     expect(sample(atCap, { seed: 1, count: 1 })[0]!.value.length).toBe(32767);
   });
+
+  test("a zero-atom filter that crosses the span cap is DataTooLarge, not a filter rejection", () => {
+    // constant(0) draws no atoms, so only the span cap stops the retry loop: Arg + one Alt per
+    // attempt. Overflow must win over the FilterRejected an exhausted loop would report.
+    const never = gen.constant(0).filter(() => false, 70_000);
+    expect(() => sample(never, { seed: 1, count: 1 })).toThrow(SampleError);
+    let code: string | undefined;
+    try {
+      property(never, () => {}).check({ seed: 1, maxRuns: 1, env: ENV });
+    } catch (err) {
+      code = err instanceof HealthCheckError ? err.code : undefined;
+    }
+    expect(code).toBe("DataTooLarge");
+  });
 });
 
 describe("check() and run() return a report (§12.4)", () => {
