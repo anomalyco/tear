@@ -262,6 +262,104 @@ export default test({ id: "inline", hosts: { app }, choices: () => [] });
     expect(hSlice.code).not.toContain("function mount");
   });
 
+  test("keeps method, accessor, and parameter decorator definitions and imports in the browser slice", () => {
+    const src = `
+import { host, test } from "@tear/mbt";
+import { traced } from "./dec";
+import { paramDec } from "./param-dec";
+function localDec(target: unknown) { return target; }
+export class Widget {
+  @traced
+  method(@paramDec arg: string) { return arg; }
+  @localDec
+  get value() { return 2; }
+}
+export function mount(root: HTMLElement) {
+  const w = new Widget();
+  return String(w.method("x")) + String(w.value) + root.textContent;
+}
+const app = host({ open: () => 0, act: () => 0 });
+export default test({ id: "dec", hosts: { app }, choices: () => [] });
+`;
+    const bSlice = extractBrowserSlice(src, "/proj/dec.tear.tsx");
+    expect(bSlice.code).toContain('import { traced } from "/proj/dec";');
+    expect(bSlice.code).toContain('import { paramDec } from "/proj/param-dec";');
+    expect(bSlice.code).toContain("function localDec(target: unknown) { return target; }");
+    expect(bSlice.code).toContain("@traced");
+    expect(bSlice.code).toContain("@paramDec arg: string");
+    expect(bSlice.code).toContain("@localDec");
+
+    const hSlice = extractHostSlice(src, "/proj/dec.tear.tsx");
+    expect(hSlice.code).not.toContain("Widget");
+    expect(hSlice.code).not.toContain("traced");
+  });
+
+  test("rejects export * mount with a named re-export error, scoped to the mount path", () => {
+    const src = `
+import { host, test } from "@tear/mbt";
+export * from "./impl";
+const app = host({ open: () => 0, act: () => 0 });
+export default test({ id: "star", hosts: { app }, choices: () => [] });
+`;
+    const filePath = "/proj/star.tear.tsx";
+    expect(() => analyzeComponentSource(src, filePath)).toThrow(
+      /export \* from "\.\/impl" cannot be split to find mount; use a named re-export/,
+    );
+    expect(() => extractBrowserSlice(src, filePath)).toThrow(
+      /export \* from "\.\/impl" cannot be split to find mount; use a named re-export/,
+    );
+    // The host slice alone does not need mount, so it is not rejected there.
+    expect(extractHostSlice(src, filePath).code).toContain("export default test");
+
+    const localMount = `
+import { host, test } from "@tear/mbt";
+export * from "./other";
+export function mount(root: HTMLElement) { return root; }
+const app = host({ open: () => 0, act: () => 0 });
+export default test({ id: "star-local", hosts: { app }, choices: () => [] });
+`;
+    expect(analyzeComponentSource(localMount, "/proj/star-local.tear.tsx").hasMount).toBe(true);
+    expect(extractBrowserSlice(localMount, "/proj/star-local.tear.tsx").code).toContain("export function mount");
+  });
+
+  test("splits multi-declarator statements per declarator in both slices", () => {
+    const src = `
+import { host, test } from "@tear/mbt";
+import { secret } from "./secret";
+const domOnly = "dom", hostOnly = secret();
+let domLet = "L", hostLet = "H";
+export const exportedDom = "ED", exportedHost = "EH";
+const sharedValues = { domPart: "D", hostPart: "H" };
+const { domPart, hostPart } = sharedValues;
+export function mount(root: HTMLElement) {
+  return domOnly + domLet + exportedDom + domPart + root.textContent;
+}
+const app = host({ open: () => hostOnly + hostLet + exportedHost + hostPart, act: () => 0 });
+export default test({ id: "multi", hosts: { app }, choices: () => [] });
+`;
+    const filePath = "/proj/multi.tear.tsx";
+
+    const bSlice = extractBrowserSlice(src, filePath);
+    expect(bSlice.code).toContain('const domOnly = "dom";');
+    expect(bSlice.code).toContain('let domLet = "L";');
+    expect(bSlice.code).toContain('export const exportedDom = "ED";');
+    expect(bSlice.code).toContain("const { domPart, hostPart } = sharedValues;");
+    expect(bSlice.code).not.toContain("hostOnly");
+    expect(bSlice.code).not.toContain("hostLet");
+    expect(bSlice.code).not.toContain("exportedHost");
+    expect(bSlice.code).not.toContain("secret");
+
+    const hSlice = extractHostSlice(src, filePath);
+    expect(hSlice.code).toContain('from "file:///proj/secret"');
+    expect(hSlice.code).toContain("const hostOnly = secret();");
+    expect(hSlice.code).toContain('let hostLet = "H";');
+    expect(hSlice.code).toContain('export const exportedHost = "EH";');
+    expect(hSlice.code).toContain("const { domPart, hostPart } = sharedValues;");
+    expect(hSlice.code).not.toContain("domOnly");
+    expect(hSlice.code).not.toContain("domLet");
+    expect(hSlice.code).not.toContain("exportedDom");
+  });
+
   test("host-entry.ts isolates Bun discovery from DOM-only module top-level code in mount() imports", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "tear-host-dom-"));
     try {
