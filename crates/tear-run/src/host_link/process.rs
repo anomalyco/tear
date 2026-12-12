@@ -1027,7 +1027,7 @@ mod tests {
         assert_eq!(h1.snapshot().1, (8 + filler.len()) as u64);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_denied_unshare_spawn_names_the_cause_and_tear_det() {
         let sandbox = tear_det::SandboxConfig {

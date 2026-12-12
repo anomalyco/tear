@@ -7,6 +7,11 @@ use std::process::Command;
 #[cfg(target_os = "linux")]
 pub(crate) const NAMESPACE_DENIED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() was denied; namespace isolation is unavailable here (container seccomp profile or missing CAP_SYS_ADMIN/user namespaces); skip it with --no-namespaces (tear det exec) or TEAR_DET=0 (tear test)\n";
 
+/// Printed by the pre-exec hook when `unshare()` fails for any reason other than a denial:
+/// an exhausted namespace quota (`ENOSPC`), say, is not a seccomp or privilege problem.
+#[cfg(target_os = "linux")]
+pub(crate) const NAMESPACE_FAILED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() failed to isolate namespaces; skip it with --no-namespaces (tear det exec) or TEAR_DET=0 (tear test)\n";
+
 /// Guidance appended under a failed spawn when a sandboxed `unshare()` is denied.
 #[cfg(target_os = "linux")]
 const NAMESPACE_DENIED_HINT: &str = concat!(
@@ -68,7 +73,7 @@ pub fn try_apply_in_current_process(cfg: &SandboxConfig) -> std::io::Result<()> 
             }
             if rc != 0 {
                 let err = first_err.unwrap_or_else(std::io::Error::last_os_error);
-                let msg = NAMESPACE_DENIED_HOOK_MESSAGE;
+                let msg = namespace_hook_message(&err);
                 let _ = libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len());
                 return Err(err);
             }
@@ -148,6 +153,17 @@ pub fn namespace_denied_hint(err: &std::io::Error, cfg: &SandboxConfig) -> Optio
 #[cfg(not(target_os = "linux"))]
 pub fn namespace_denied_hint(_err: &std::io::Error, _cfg: &SandboxConfig) -> Option<&'static str> {
     None
+}
+
+/// Picks the hook's static diagnostic: the denial guidance only for `EPERM`, the generic
+/// failure otherwise, so a quota or resource error isn't reported as a seccomp or privilege one.
+#[cfg(target_os = "linux")]
+fn namespace_hook_message(err: &std::io::Error) -> &'static [u8] {
+    if err.raw_os_error() == Some(libc::EPERM) {
+        NAMESPACE_DENIED_HOOK_MESSAGE
+    } else {
+        NAMESPACE_FAILED_HOOK_MESSAGE
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -234,6 +250,22 @@ mod tests {
         assert!(namespace_denied_hint(&eperm, &sandbox(false)).is_none());
         let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
         assert!(namespace_denied_hint(&missing, &sandbox(true)).is_none());
+    }
+
+    #[test]
+    fn the_hook_blames_a_denial_only_for_eperm() {
+        let denied = namespace_hook_message(&std::io::Error::from_raw_os_error(libc::EPERM));
+        assert_eq!(denied, NAMESPACE_DENIED_HOOK_MESSAGE);
+        let exhausted = namespace_hook_message(&std::io::Error::from_raw_os_error(libc::ENOSPC));
+        assert_eq!(exhausted, NAMESPACE_FAILED_HOOK_MESSAGE);
+        let msg = std::str::from_utf8(exhausted).unwrap();
+        assert!(msg.contains("unshare()"), "{msg}");
+        for unexpected in ["EPERM", "seccomp", "CAP_SYS_ADMIN"] {
+            assert!(
+                !msg.contains(unexpected),
+                "generic message shouldn't name {unexpected:?}: {msg}"
+            );
+        }
     }
 
     #[test]
