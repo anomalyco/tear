@@ -249,6 +249,8 @@ interface SocketState {
   readonly tags: readonly string[];
   readonly url: string | null;
   readonly protocol: string | null;
+  /** Accepted with `ws.accept()`: the object's instance holds it, it never hibernates or persists. */
+  readonly live?: boolean;
   /** The object closed it and waits for the peer's close (then `webSocketClose` runs). */
   closing?: boolean;
   /**
@@ -711,21 +713,27 @@ export class CloudflarePlatform implements PlatformAdapter {
         const method = item.kind === "ws-open" ? "WS" : item.method;
         d.inbox.push({ id: d.nextEvent++, kind: "request", msg: item, label: `gate do:${d.className}/*: ${method} ${pathPattern(item.url)}` });
       } else if (d.sockets.has(item.conn)) {
-        // T74: Check WebSocket auto-response BEFORE waking a hibernated Durable Object!
-        if (item.kind === "ws-message" && "text" in item.body) {
-          const auto = this.getAutoResponse(d);
-          if (auto !== null && item.body.text === auto.request) {
-            const s = d.sockets.get(item.conn)!;
-            this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body: { text: auto.response } });
-            await this.settleNode(t, node);
-            this.raiseFailures(t);
-            return;
+        const sock = d.sockets.get(item.conn)!;
+        if (sock.live === true) {
+          // A live socket's frames go straight to the instance that accepted it.
+          this.liveSocketEvent(t, d, sock, item);
+        } else {
+          // T74: Check WebSocket auto-response BEFORE waking a hibernated Durable Object!
+          if (item.kind === "ws-message" && "text" in item.body) {
+            const auto = this.getAutoResponse(d);
+            if (auto !== null && item.body.text === auto.request) {
+              const s = d.sockets.get(item.conn)!;
+              this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body: { text: auto.response } });
+              await this.settleNode(t, node);
+              this.raiseFailures(t);
+              return;
+            }
           }
+          // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
+          // the gate before the frame can go through it, as workerd does.
+          await this.wake(t, d);
+          this.socketEvent(d, item);
         }
-        // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
-        // the gate before the frame can go through it, as workerd does.
-        await this.wake(t, d);
-        this.socketEvent(d, item);
       } else {
         // A response (or frame) on the object's own outbound connection: never gated.
         await t.runtime.run(node, () => d.wire.deliver(item), t.clock.nowNs());
@@ -857,6 +865,15 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.held = [];
     // A close the peer began while webSocketClose ran still gets its answer: the handler is gone.
     for (const s of [...d.sockets.values()]) if (s.answering !== undefined) this.answerClose(t, d, s, null);
+    // Live sockets belong to the instance being dropped: they are not persisted, so they close
+    // with the object (a hibernated socket stays).
+    for (const s of [...d.sockets.values()]) {
+      if (s.live !== true) continue;
+      d.sockets.delete(s.conn);
+      const ws = d.wrappers.get(s.conn);
+      if (ws !== undefined) ws.readyState = 3;
+      t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
+    }
     for (const ev of d.inbox) {
       if (ev.kind === "request") t.out.push({ conn: ev.msg.conn, from: d.name, to: ev.msg.from, kind: "reset", reason });
     }
@@ -1351,7 +1368,9 @@ export class CloudflarePlatform implements PlatformAdapter {
         ws.hibernatable = { tags: [...tags], owner: d };
       },
       getWebSockets: (tag) =>
-        [...d.sockets.values()].filter((s) => s.closing !== true && (tag === undefined || s.tags.includes(tag))).map((s) => this.socketFor(t, d, s)),
+        [...d.sockets.values()]
+          .filter((s) => s.live !== true && s.closing !== true && (tag === undefined || s.tags.includes(tag)))
+          .map((s) => this.socketFor(t, d, s)),
       getTags: (ws) => {
         if (!(ws instanceof TearWebSocket)) throw new TypeError("getTags() takes a WebSocket");
         if (ws.hibernatable !== null) return [...ws.hibernatable.tags];
@@ -1440,13 +1459,25 @@ export class CloudflarePlatform implements PlatformAdapter {
   /** An object answered a `ws-open` with `101` and a WebSocket it accepted: the socket is its now. */
   private acceptUpgrade(t: Trial, d: DoNode, conn: string, to: string, res: Response): boolean {
     const server = webSocketOf(res)?.partner;
-    if (server === undefined || server === null || server.hibernatable === null) return false;
+    if (server === undefined || server === null) return false;
+    const hibernatable = server.hibernatable;
+    const live = hibernatable === null && server.accepted && server.role === "pair";
+    if (hibernatable === null && !live) return false;
     const url = d.pendingWsUrls.get(conn) ?? null;
     const protocol = res.headers.get("sec-websocket-protocol");
     d.pendingWsUrls.delete(conn);
-    const s: SocketState = { conn, peer: to, tags: server.hibernatable.tags, url, protocol };
     server.url = url;
     server.protocol = protocol;
+    if (hibernatable === null) {
+      // A live socket: the object's instance holds it, it never hibernates or persists.
+      const s: SocketState = { conn, peer: to, tags: [], url, protocol, live: true };
+      d.sockets.set(conn, s);
+      this.doSend(t, d, { conn, from: d.name, to, kind: "ws-accept", protocol });
+      this.bindLiveSocket(t, d, server, s);
+      d.wrappers.set(conn, server);
+      return true;
+    }
+    const s: SocketState = { conn, peer: to, tags: hibernatable.tags, url, protocol };
     d.sockets.set(conn, s);
     d.store.addSocket(conn, to, s.tags, url, protocol);
     const pending = server.deserializeAttachment();
@@ -1455,6 +1486,21 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (pending !== null) server.serializeAttachment(pending);
     d.wrappers.set(conn, server);
     return true;
+  }
+
+  /** Binds a live socket to its connection: no attachment store, since it is never persisted. */
+  private bindLiveSocket(t: Trial, d: DoNode, ws: TearWebSocket, s: SocketState): void {
+    ws.bind(s.conn, {
+      send: (body) => {
+        if (d.sockets.has(s.conn)) this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body });
+      },
+      close: (code, reason) => {
+        const live = d.sockets.get(s.conn);
+        if (live === undefined || live.closing === true) return;
+        live.closing = true;
+        this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code, reason });
+      },
+    });
   }
 
   /** The Worker answered its caller's `ws-open` with a stub's `101`: it proxies the socket's frames. */
@@ -1484,6 +1530,26 @@ export class CloudflarePlatform implements PlatformAdapter {
         t.wsLinks.delete(link.conn);
       }
       t.out.push(item.kind === "ws-close" ? { ...base, kind: "ws-close", code: item.code, reason: item.reason } : { ...base, kind: "ws-close", code: 1006, reason: item.reason });
+    }
+  }
+
+  /** A frame or close on one of the object's live sockets: its listeners run, and the platform answers the peer. */
+  private liveSocketEvent(t: Trial, d: DoNode, s: SocketState, item: WireMessage): void {
+    const ws = d.wrappers.get(s.conn);
+    if (ws === undefined) return;
+    if (item.kind === "ws-message") {
+      ws.receive(item.body);
+      return;
+    }
+    if (item.kind !== "ws-close" && item.kind !== "reset") return;
+    const clean = item.kind === "ws-close";
+    const code = clean ? item.code : 1006;
+    d.sockets.delete(s.conn);
+    ws.closed(code, item.reason, clean);
+    // The platform answers the peer's close, unless the object's listener closed it itself.
+    if (s.closing !== true) {
+      s.closing = true;
+      this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code, reason: item.reason });
     }
   }
 

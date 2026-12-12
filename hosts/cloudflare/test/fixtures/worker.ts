@@ -20,6 +20,7 @@ interface Env {
   readonly PROBE: DurableObjectNamespace;
   readonly EFX: DurableObjectNamespace;
   readonly GATED: DurableObjectNamespace;
+  readonly LIVE: DurableObjectNamespace;
   readonly GREETING: string;
   readonly PAYMENTS_URL: string;
   readonly KV: KVNamespace;
@@ -70,6 +71,10 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
       const ns = env.PROBE;
       return ns.get(ns.idFromName(q.get("name") ?? "w")).fetch(`http://do.internal/ws?tag=${q.get("tag") ?? "t"}`, { headers: req.headers });
     }
+    case "/ws/live": {
+      const ns = env.LIVE;
+      return ns.get(ns.idFromName(q.get("name") ?? "e")).fetch("http://do.internal/ws", { headers: req.headers });
+    }
   }
   return null;
 }
@@ -82,7 +87,7 @@ export default {
     const [, binding, name, ...rest] = url.pathname.split("/");
     if (binding === "hello") return new Response(env.GREETING);
     if (binding === "unique") return Response.json({ a: env.COUNTER.newUniqueId().toString(), b: env.COUNTER.newUniqueId().toString() });
-    const ns = binding === "counter" ? env.COUNTER : binding === "probe" ? env.PROBE : binding === "efx" ? env.EFX : null;
+    const ns = binding === "counter" ? env.COUNTER : binding === "probe" ? env.PROBE : binding === "efx" ? env.EFX : binding === "echo" ? env.LIVE : null;
     if (ns === null || name === undefined) return new Response("no such binding", { status: 404 });
     const stub = ns.get(ns.idFromName(name));
     const body = req.method === "GET" ? undefined : await req.text();
@@ -344,6 +349,57 @@ export class Probe {
     log.push(`ws-close:${code}:${reason}:${wasClean}`);
     await this.state.storage.put("closed", { code, reason, wasClean });
   }
+}
+
+/**
+ * An echo object that accepts with the ordinary WebSocket API: `server.accept()` on a
+ * `WebSocketPair` end, its frames read with listeners (not the hibernation handlers).
+ */
+export class Echo {
+  readonly state: DurableObjectState;
+  readonly env: Env;
+
+  constructor(
+    state: DurableObjectState,
+    env: Env,
+  ) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    if (url.pathname === "/ws") {
+      const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, LiveWebSocket] }).WebSocketPair();
+      const [client, server] = [pair[0], pair[1]];
+      server.accept();
+      server.addEventListener("message", (ev) => {
+        const msg = (ev as MessageEvent).data as string;
+        log.push(`live:message:${msg}`);
+        if (msg === "close") {
+          server.close(4000, "bye");
+          return;
+        }
+        server.send(`echo:${msg}`);
+      });
+      server.addEventListener("close", (ev) => {
+        const e = ev as Event & { code: number; reason: string; wasClean: boolean };
+        log.push(`live:close:${e.code}:${e.reason}:${e.wasClean}`);
+      });
+      return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: client });
+    }
+    if (url.pathname === "/sockets") {
+      return Response.json({ all: this.state.getWebSockets().length });
+    }
+    return new Response("no such path", { status: 404 });
+  }
+}
+
+/** The listener side of a live pair end, as the fixture uses it. */
+interface LiveWebSocket extends EventTarget {
+  accept(): void;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
 }
 
 /** Run as Effect when wired; a plain class otherwise (unused). */
