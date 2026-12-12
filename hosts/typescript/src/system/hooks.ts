@@ -450,16 +450,17 @@ export function unwrapped<T>(fn: T): T {
 // ---------------------------------------------------------------------------------------------
 // Escapes
 
-const HOOK_FILES = /(?:[\\/]src[\\/](system[\\/]hooks|builtins[\\/](runtime|async-boundary|globals)|effect[\\/]system[\\/]escape-watch|js[\\/](ws|node-http|xhr|intercept|spawn))\.ts|(?:runners[\\/](?:jest|vitest)|@tear[\\/](?:jest-runner|vitest-pool))[\\/]src[\\/](?:environment|preload|setup|dst-bridge)\.[cm]?[jt]s)/;
+const HOOK_FILES = /(?:[\\/](?:src|dist[\\/]host)[\\/](?:system[\\/]hooks|builtins[\\/](?:runtime|async-boundary|globals)|effect[\\/]system[\\/]escape-watch|js[\\/](?:ws|node-http|xhr|intercept|spawn))\.[cm]?[jt]s|(?:runners[\\/](?:jest|vitest)|@tear[\\/](?:jest-runner|vitest-pool))[\\/]src[\\/](?:environment|preload|setup|dst-bridge)\.[cm]?[jt]s|[\\/]dist[\\/]runners[\\/](?:bun|jest|vitest)[\\/](?:environment|preload|setup|dst-bridge|worker-preload|pool|index|runner)\.[cm]?[jt]s)/;
 
 /**
  * The first stack frame outside tear's hooks and the runtime's own code (Node's `node:internal`
  * and `new Promise (<anonymous>)` behind `util.promisify`, Bun's native frames): where the app
  * called the global. Without the
  * module cache-buster, so a warm host reports the same site in every trial.
+ *
+ * `stack` lets a test pass a fixed frame list instead of the live one.
  */
-export function callSite(): string {
-  const stack = new Error().stack ?? "";
+export function callSite(stack: string = new Error().stack ?? ""): string {
   const frames = stack
     .split("\n")
     .slice(1)
