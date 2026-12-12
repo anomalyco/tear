@@ -51,9 +51,11 @@ import { EffectRuntimeAdapter, effect } from "./runtime.ts";
  * @typeParam Snap - the node's snapshot
  * @typeParam Action - the model's actions for this node
  * @typeParam Result - what an action replies
- * @typeParam Name - the node's name, when the host fixes one (`""`: none, named after its key)
+ * @typeParam Name - the node's name, when the host fixes one. Broad by default (`string`), so
+ *   annotations made before the name was in the type still compile; {@link effectHost} captures
+ *   a literal name through inference
  */
-export interface EffectHostOptions<ROut, E = never, Snap = unknown, Action = never, Result = unknown, Name extends string = ""> {
+export interface EffectHostOptions<ROut, E = never, Snap = unknown, Action = never, Result = unknown, Name extends string = string> {
   readonly layer: (tear: TearEffectLayers) => Layer.Layer<ROut, E, never>;
   /** The node's environment (`LLM_URL`, …), from the trial's addresses. */
   readonly env?: (ctx: EffectHostContext) => Record<string, string>;
@@ -62,7 +64,8 @@ export interface EffectHostOptions<ROut, E = never, Snap = unknown, Action = nev
   readonly observe: (ctx: EffectHostContext) => Effect.Effect<Snap, unknown, ROut>;
   /**
    * The node's name (default: the one node `open` names for this host, named after its key). A
-   * literal name is kept in the type (`""` means none), so `SnapshotsOf` keys the snapshot by it.
+   * literal name is kept in the type, so `SnapshotsOf` keys the snapshot by it; the broad
+   * `string` means a name exists but isn't known statically, so snapshots fall back to `unknown`.
    */
   readonly name?: Name;
   /** The runtime adapter (default `effect()`; `effect({ patchBuiltins: true })` for a mixed host). */
@@ -81,13 +84,17 @@ export interface EffectHostOptions<ROut, E = never, Snap = unknown, Action = nev
  * (made on demand, so a host read before it starts reports one node named after the host), its
  * runtime, the modules to preload, and how to serve them.
  */
-export interface EffectHost<Snap = unknown, Action = unknown, Name extends string = ""> {
+export interface EffectHost<Snap = unknown, Action = unknown, Name extends string = string> {
   readonly kind: "tear-effect-host";
   /** The model's actions (type-level only; never set at runtime), read by `ActionOf`. */
   readonly actionType?: Action;
   /** The node's snapshot (type-level only; never set at runtime), read by `SnapshotsOf`. */
   readonly snapshotType?: Snap;
-  /** The node's name when it fixes one (type-level only; never set at runtime), read by `SnapshotsOf`. */
+  /**
+   * The node's name when it fixes one: a literal, `""` when it names none, or the broad `string`
+   * when the name isn't known statically (type-level only; never set at runtime), read by
+   * `SnapshotsOf`.
+   */
   readonly nodeName?: Name;
   /** The JavaScript engine the host process runs on (`EffectHostOptions.engine`). */
   readonly engine: JsEngine;
@@ -364,10 +371,30 @@ export class EffectPlatform<Snap = unknown> implements PlatformAdapter {
  *   observe: () => Sessions.use((s) => s.snapshot),
  * })
  * ```
+ *
+ * A literal `name` is kept in the type, so `SnapshotsOf` keys the snapshot by it. With explicit
+ * type arguments the name can't be captured (only the options' broad `string` of names is
+ * inferred), so the second signature takes the call and snapshots fall back to `unknown`.
  */
-export function effectHost<ROut, E = never, Snap = unknown, Action = never, Result = unknown, Name extends string = "">(
-  opts: EffectHostOptions<ROut, E, Snap, Action, Result, Name>,
-): EffectHost<Snap, Action, Name> {
+export function effectHost<
+  ROut,
+  E = never,
+  Snap = unknown,
+  Action = never,
+  Result = unknown,
+  const Name extends string = "",
+>(opts: EffectHostOptions<ROut, E, Snap, Action, Result, Name>): EffectHost<Snap, Action, Name>;
+export function effectHost<ROut, E = never, Snap = unknown, Action = never, Result = unknown>(
+  opts: EffectHostOptions<ROut, E, Snap, Action, Result, string>,
+): EffectHost<Snap, Action, string>;
+export function effectHost<
+  ROut,
+  E = never,
+  Snap = unknown,
+  Action = never,
+  Result = unknown,
+  Name extends string = string,
+>(opts: EffectHostOptions<ROut, E, Snap, Action, Result, Name>): EffectHost<Snap, Action, Name> {
   const engine = effectHostEngine(opts.engine);
   const runtime = opts.runtime ?? effect();
   const platform = new EffectPlatform<Snap>(opts as unknown as EffectHostOptions<unknown, unknown, Snap, unknown, unknown>);

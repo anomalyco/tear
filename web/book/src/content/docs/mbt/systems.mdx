@@ -164,6 +164,16 @@ An action's outer key is where it goes:
 
 Routing reads the shape `choices` returns, not what `act` does: exactly one key naming a node, a declared fake service, or `env`. The key is the node's name, which is the host's key unless the host names its node (`effectHost({ name: "edge" })` is routed by `edge`, not by the key it is registered under). A custom `act(w, a)` decides which send, service reply or clock move the action makes, not where it goes. Any other shape (for example `{ tag, action }`) fails the step as `unknownRoute` (`unknown-route`) before `act` runs.
 
+The outer key decides the route, and only the route: a send picks the destination host's handle. That matters when a host names its node something other than its key. A choice `{ edge: action }` for `edgeHost` registered as `client` is a valid route (the node is named `edge`), but with no custom `act` the default act looks `edge` up among the test's hosts, services and `env`, doesn't find it, and fails the step: the host is there, under another key. Either register the host under its node's name, or keep the node's name as the outer key and write an `act` that sends through the host's key:
+
+```ts title="a node named differently from its host's key"
+act(w, a) {
+  // `{ edge: action }` validates and tags the step by the node's name; the send names the host.
+  w.hosts.client.send((a as { edge: unknown }).edge);
+}
+```
+
+Snapshot handles follow the node's name (`w.snapshots.edge`); sends follow the registration key (`w.hosts.client`).
 Tags are route-qualified (`<route>/<kind>`), so `--weight client/esc=0` and failure identities stay per action.
 
 ### Sends and replies

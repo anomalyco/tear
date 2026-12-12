@@ -26,6 +26,15 @@ const edgeHost = effectHost({
 });
 expectType<ClientView>()(null as unknown as SnapshotsOf<{ client: typeof edgeHost }>["edge"]);
 
+// A call with explicit type arguments (the shape written before the name was in the type) still
+// compiles: the name can't be captured without inference, so the snapshot falls back to unknown.
+const edgeExplicit = effectHost<never>({
+  name: "edge",
+  layer: () => Layer.empty,
+  observe: () => Effect.succeed(0),
+});
+expectType<unknown>()(null as unknown as SnapshotsOf<{ client: typeof edgeExplicit }>["client"]);
+
 test({
   id: "effect-host-types",
   hosts: { client: clientHost },
@@ -47,6 +56,10 @@ test({
     const view: ClientView = w.snapshots.edge;
     // @ts-expect-error the snapshot is keyed by the node's name, not the host's key
     w.snapshots.client.inFlight;
-    return view.inFlight > 0 ? [] : [];
+    const sent = w.hosts.client.send({ kind: "submit", text: "hi" });
+    expectType<ClientAction>()(sent.action);
+    // @ts-expect-error a named node keeps its action type: the host's send takes only its actions
+    w.hosts.client.send({ kind: "nope" });
+    return view.inFlight > 0 || sent.id.length > 0 ? [] : [];
   },
 });

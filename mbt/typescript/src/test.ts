@@ -73,42 +73,56 @@ export type AppOf<X> = X extends Host<infer App, any, any, any> ? App : never;
 /**
  * A process host that names its action and snapshot types (an `effectHost()`, for example):
  * the type-level fields the helpers below read. `nodeName` is the node's name when the host fixes
- * one (`""`: none, so it is named after the host's key, as `processHostNodes` does).
+ * one, `""` when it fixes none (so it is named after the host's key, as `processHostNodes` does),
+ * and the broad `string` when a name exists but isn't known statically (explicit type arguments,
+ * or a name that is only a `string`).
  */
-interface TypedProcessHost<Action = unknown, Snap = unknown, Name extends string = ""> {
+interface TypedProcessHost<Action = unknown, Snap = unknown, Name extends string = string> {
   readonly actionType?: Action;
   readonly snapshotType?: Snap;
   readonly nodeName?: Name;
 }
 
+/** Whether `T` is a union of more than one member. */
+type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
+
+/** One literal node name: the broad `string` and a union of names promise no key (`never`). */
+type LiteralName<Name extends string> = string extends Name ? never : IsUnion<Name> extends true ? never : Name;
+
+/** A host that fixes no node name (`""`): its node is named after the host's key. */
+type NoName<Name extends string> = [Name] extends [""] ? true : false;
+
 /**
- * The key a host's snapshot is stored under: its node's name, or its own key when the node is
- * named after it. A name that isn't a literal promises no key, so {@link SnapshotValue} falls back
- * to `unknown` there: at runtime the key is whatever the name is.
+ * The key a host's snapshot is stored under: its node's literal name, or its own key when the
+ * node is named after it or fixes no name. A name that isn't one literal promises no key, so it
+ * stays under the host's key and {@link SnapshotValue} falls back to `unknown` there: at runtime
+ * the key is whatever the name is.
  */
 type SnapshotKey<K extends string, X> = X extends Host<any, any, any, any>
   ? K
   : X extends TypedProcessHost<any, any, infer Name>
-    ? [Name] extends [""]
+    ? NoName<Name> extends true
       ? K
-      : string extends Name
+      : [LiteralName<Name>] extends [never]
         ? K
-        : Name
+        : LiteralName<Name>
     : K;
 
-/** A host's snapshot type, or `unknown` when its node's name isn't a literal. */
+/** A host's snapshot type, or `unknown` when its node's name isn't known statically. */
 type SnapshotValue<X> = X extends Host<any, any, any, infer Snap>
   ? Snap
   : X extends TypedProcessHost<any, infer Snap, infer Name>
-    ? string extends Name
-      ? unknown
-      : Snap
+    ? NoName<Name> extends true
+      ? Snap
+      : [LiteralName<Name>] extends [never]
+        ? unknown
+        : Snap
     : unknown;
 
 /** The actions one host takes: a local host's, or a process host's typed one (`unknown` otherwise). */
 export type ActionOf<X> = X extends Host<any, infer Action, any, any>
   ? Action
-  : X extends TypedProcessHost<infer Action, any>
+  : X extends TypedProcessHost<infer Action, any, any>
     ? Action
     : unknown;
 
