@@ -205,6 +205,23 @@ impl DetConfig {
             ..Self::default()
         }
     }
+
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only Linux `unshare()`.
+    #[must_use]
+    pub const fn without_namespaces(mut self) -> Self {
+        self.enable_namespaces = false;
+        self
+    }
+}
+
+/// Whether a `TEAR_NO_NAMESPACES` value asks for Ring 1 without `unshare()`: `1` does.
+pub fn no_namespaces_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `TEAR_NO_NAMESPACES=1`, the environment equivalent of `--no-namespaces`.
+pub fn no_namespaces_from_env() -> bool {
+    no_namespaces_requested(std::env::var("TEAR_NO_NAMESPACES").ok().as_deref())
 }
 
 /// Concrete environment variables, prepended runtime args, and Ring-0 sandbox config to apply to a
@@ -625,6 +642,25 @@ mod tests {
                 preload_list(shim, Some(&format!("{tracer}  {shim}\t/opt/other.so"))),
                 format!("{shim}:{tracer}:/opt/other.so")
             );
+        }
+    }
+
+    #[test]
+    fn no_namespaces_keeps_ring1s_shim_and_aslr_and_only_drops_unshare() {
+        let cfg = DetConfig::for_engine(EngineKind::Bun, 7).without_namespaces();
+        assert!(!cfg.enable_namespaces);
+        assert!(cfg.enable_preload, "Ring 1's shim stays on");
+        assert!(cfg.disable_aslr, "the ASLR setting stays on");
+        let sandbox = DetEnv::build(&cfg, None).sandbox;
+        assert!(!sandbox.isolate_network && !sandbox.isolate_uts);
+        assert!(sandbox.disable_aslr);
+    }
+
+    #[test]
+    fn only_tear_no_namespaces_one_asks_for_it() {
+        assert!(no_namespaces_requested(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some(" 1 ")] {
+            assert!(!no_namespaces_requested(value), "{value:?}");
         }
     }
 

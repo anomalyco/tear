@@ -57,6 +57,8 @@ struct Opts {
     bug: BugChoice,
     twice: bool,
     host_stderr: bool,
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only Linux `unshare()`.
+    no_namespaces: bool,
     no_build: bool,
     record: Option<PathBuf>,
     jobs: Option<usize>,
@@ -94,6 +96,7 @@ impl Default for Opts {
             bug: BugChoice::None,
             twice: false,
             host_stderr: false,
+            no_namespaces: false,
             no_build: false,
             record: None,
             jobs: None,
@@ -367,6 +370,7 @@ impl Opts {
                 }
                 "--twice" => o.twice = true,
                 "--host-stderr" => o.host_stderr = true,
+                "--no-namespaces" => o.no_namespaces = true,
                 "--no-build" => o.no_build = true,
                 "--record" => {
                     o.record = Some(PathBuf::from(value(args, &mut i, &flag, inline)?));
@@ -578,6 +582,7 @@ fn takes_value(flag: &str) -> bool {
             | "--twice"
             | "--progress"
             | "--host-stderr"
+            | "--no-namespaces"
             | "--no-build"
     )
 }
@@ -714,7 +719,8 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
                 let bins = host.build(opts.no_build)?;
                 let host = Arc::new(host);
                 for bin in bins {
-                    let mut single = SingleTest::process(host.command(&bin));
+                    let mut single = SingleTest::process(host.command(&bin))
+                        .with_no_namespaces(opts.no_namespaces);
                     let described = test_targets::describe(single.host_mut())
                         .map_err(|e| CliError::new(format!("{}: {e}", bin.display())))?;
                     for test in select(&described, filters) {
@@ -731,7 +737,8 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
                 }
             }
             Target::HostCommand(command) => {
-                let mut single = SingleTest::process(test_targets::host_command(command)?);
+                let mut single = SingleTest::process(test_targets::host_command(command)?)
+                    .with_no_namespaces(opts.no_namespaces);
                 let described = test_targets::describe(single.host_mut()).map_err(CliError::new)?;
                 for test in select(&described, filters) {
                     plans.push(Plan {
@@ -806,7 +813,9 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
     }
     match &plan.kind {
         PlanKind::Ts { worker, test } => {
-            let mut single = worker.single_test(&test.id);
+            let mut single = worker
+                .single_test(&test.id)
+                .with_no_namespaces(opts.no_namespaces);
             if opts.host_stderr {
                 single
                     .host_mut()
@@ -816,7 +825,8 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
             run_linked(single, plan, test, opts, &budget)
         }
         PlanKind::Crate { host, bin, test } => {
-            let mut single = SingleTest::process(host.command(bin));
+            let mut single =
+                SingleTest::process(host.command(bin)).with_no_namespaces(opts.no_namespaces);
             if opts.host_stderr {
                 single
                     .host_mut()
@@ -826,7 +836,8 @@ fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<O
             run_linked(single, plan, test, opts, &budget)
         }
         PlanKind::Host { command, test } => {
-            let mut single = SingleTest::process(test_targets::host_command(command)?);
+            let mut single = SingleTest::process(test_targets::host_command(command)?)
+                .with_no_namespaces(opts.no_namespaces);
             if opts.host_stderr {
                 single
                     .host_mut()
@@ -1352,6 +1363,7 @@ mod tests {
             "--fixed",
             "--twice",
             "--host-stderr",
+            "--no-namespaces",
             "--no-build",
         ] {
             assert!(Opts::parse(&s(&[flag])).is_ok(), "{flag} alone");
@@ -1361,6 +1373,27 @@ mod tests {
                 assert!(e.message.contains(flag), "{arg}: {}", e.message);
                 assert!(e.message.contains("takes no value"), "{arg}: {}", e.message);
             }
+        }
+    }
+
+    #[test]
+    fn no_namespaces_is_forwarded_for_explore_replay_and_shrink() {
+        for (args, want) in [
+            (&["--no-namespaces"][..], SystemMode::Explore),
+            (
+                &["--no-namespaces", "--replay", "tpbt1_x"][..],
+                SystemMode::Replay("tpbt1_x".to_owned()),
+            ),
+            (
+                &["--no-namespaces", "--shrink", "tpbt1_x"][..],
+                SystemMode::Shrink("tpbt1_x".to_owned()),
+            ),
+        ] {
+            let (o, _) = Opts::parse(&s(args)).unwrap();
+            assert!(o.no_namespaces, "{args:?}");
+            assert_eq!(o.flags, ["--no-namespaces"], "{args:?}");
+            let system = SystemOpts::parse(want, &o.flags).unwrap();
+            assert!(system.no_namespaces, "{args:?}");
         }
     }
 

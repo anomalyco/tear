@@ -5,18 +5,18 @@ use std::process::Command;
 /// Printed by the pre-exec hook when `unshare()` is denied: the hook runs before `exec`, where
 /// formatting can't allocate, so it's one static string naming the option each entry point takes.
 #[cfg(target_os = "linux")]
-pub(crate) const NAMESPACE_DENIED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() was denied; namespace isolation is unavailable here (container seccomp profile or missing CAP_SYS_ADMIN/user namespaces); skip it with --no-namespaces (tear det exec) or TEAR_DET=0 (tear test)\n";
+pub(crate) const NAMESPACE_DENIED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() was denied; namespace isolation is unavailable here (container seccomp profile or missing CAP_SYS_ADMIN/user namespaces); skip it with --no-namespaces (tear test, tear det exec) or TEAR_NO_NAMESPACES=1 (tear test)\n";
 
 /// Printed by the pre-exec hook when `unshare()` fails for any reason other than a denial:
 /// an exhausted namespace quota (`ENOSPC`), say, is not a seccomp or privilege problem.
 #[cfg(target_os = "linux")]
-pub(crate) const NAMESPACE_FAILED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() failed to isolate namespaces; skip it with --no-namespaces (tear det exec) or TEAR_DET=0 (tear test)\n";
+pub(crate) const NAMESPACE_FAILED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() failed to isolate namespaces; skip it with --no-namespaces (tear test, tear det exec) or TEAR_NO_NAMESPACES=1 (tear test)\n";
 
 /// Guidance appended under a failed spawn when a sandboxed `unshare()` is denied.
 #[cfg(target_os = "linux")]
 const NAMESPACE_DENIED_HINT: &str = concat!(
     "  note: tear's deterministic sandbox called unshare() to isolate namespaces, and the kernel denied it (EPERM): the container's seccomp profile (RuntimeDefault denies unshare() without CAP_SYS_ADMIN) or disabled user namespaces are the usual causes\n",
-    "  help: set TEAR_DET=0 to run with Ring-2 determinism only -- no namespace isolation, no ASLR disabling and no Ring-1 native shim (deterministic clock, entropy, stat/readdir ordering); TZ, LC_ALL, OPENSSL_* and the Bun/Node flags stay on",
+    "  help: pass --no-namespaces (or set TEAR_NO_NAMESPACES=1) to keep Ring-1 determinism and skip only unshare(); set TEAR_DET=0 to run with Ring-2 determinism only -- no namespace isolation, no ASLR disabling and no Ring-1 native shim (deterministic clock, entropy, stat/readdir ordering); TZ, LC_ALL, OPENSSL_* and the Bun/Node flags stay on",
 );
 
 /// Ring-0 pre-exec isolation settings.
@@ -234,6 +234,8 @@ mod tests {
             "EPERM",
             "seccomp",
             "CAP_SYS_ADMIN",
+            "--no-namespaces",
+            "TEAR_NO_NAMESPACES=1",
             "TEAR_DET=0",
             "Ring-1",
         ] {
@@ -276,7 +278,7 @@ mod tests {
             "{msg}"
         );
         assert!(
-            msg.contains("TEAR_DET=0") && msg.contains("tear test"),
+            msg.contains("TEAR_NO_NAMESPACES=1") && msg.contains("tear test"),
             "{msg}"
         );
     }

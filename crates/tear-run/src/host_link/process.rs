@@ -348,6 +348,8 @@ pub struct ProcessLink {
     /// Whether Ring 1 (`libtear_det`) is enabled by default on Linux when `cmd.det` is `None`
     /// and `TEAR_DET` is not `"0"` (enabled for `SystemHosts`, which drives `TEAR_SHM`'s clock).
     default_ring1: bool,
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only `unshare()`.
+    no_namespaces: bool,
     limits: Limits,
 }
 
@@ -374,6 +376,7 @@ impl ProcessLink {
             home_dir: None,
             extra_loopback_ports: Vec::new(),
             default_ring1: false,
+            no_namespaces: false,
             limits: Limits::default(),
         }
     }
@@ -407,6 +410,12 @@ impl ProcessLink {
     /// `TEAR_DET=0` is set.
     pub fn set_default_ring1(&mut self, enabled: bool) {
         self.default_ring1 = enabled;
+    }
+
+    /// `--no-namespaces` (or `TEAR_NO_NAMESPACES=1`): keep Ring 1's shim and ASLR setting,
+    /// skip only `unshare()`.
+    pub fn set_no_namespaces(&mut self, enabled: bool) {
+        self.no_namespaces = enabled;
     }
 
     /// Whether the most recent `start` reused an already-running warm host process.
@@ -633,6 +642,9 @@ impl HostLink for ProcessLink {
         if !allowed_ports.is_empty() {
             // Single-node hosts with parent-side HTTP stand-in/service servers must share the
             // parent's loopback namespace so they can reach 127.0.0.1:<port>.
+            effective_det.enable_namespaces = false;
+        }
+        if self.no_namespaces || tear_det::no_namespaces_from_env() {
             effective_det.enable_namespaces = false;
         }
 
@@ -1061,7 +1073,13 @@ mod tests {
             message.starts_with("failed to spawn \"bun\": "),
             "{message}"
         );
-        for expected in ["unshare()", "seccomp", "TEAR_DET=0"] {
+        for expected in [
+            "unshare()",
+            "seccomp",
+            "--no-namespaces",
+            "TEAR_NO_NAMESPACES=1",
+            "TEAR_DET=0",
+        ] {
             assert!(
                 message.contains(expected),
                 "message is missing {expected:?}: {message}"
