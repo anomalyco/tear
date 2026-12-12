@@ -38,7 +38,7 @@ Health checks catch broken test setups loudly instead of letting properties pass
 | Code | Trigger Condition | Default | Suppressible? |
 |---|---|---|---|
 | `FilterTooMuch` | Checked after **every** Phase 3 attempt, passing or not: `attempt >= 50 && valid_runs == 0`, OR `attempt >= 100 && rejected_runs * 10 > attempt * 9` (> 90% rejected). Also when Phase 3 uses up its attempts (`10 * run_target`, where `run_target` is `max_runs` or the coverage-extended target, §8.4) with `valid_runs < run_target`, whatever the attempt count *([D30](../DECISIONS.md#d30))* | **Fail** | Yes |
-| `DataTooLarge` | A single trial attempts to record `> 65_536` atoms during Phase 3. The report gives the master seed, which reproduces the run | **Fail** | Yes |
+| `DataTooLarge` | A single trial attempts to record `> 65_536` atoms or spans during Phase 3. The report gives the master seed, which reproduces the run | **Fail** | Yes |
 | `TooSlow` | A Phase 3 trial (passing, rejected or aborted, counting its draw) exceeds `profile.slow_case_ms` (`2_000 ms` in `pr`, `10_000 ms` in `nightly`), OR Phase 3 as a whole, measured after each trial, exceeds `profile.total_generation_timeout_ms` (`30_000 ms` in `pr`, §5.2) *([D30](../DECISIONS.md#d30))* | **Warn** on 1st slow trial, **Fail** on the 3rd, or at once on the budget | Yes |
 | `FlakyFailure` | A trial fails, then **passes** on its immediate fresh confirmation replay before shrinking (§6.5), OR raises a different `FailureOrigin` on identical tape replay | **Fail** (prints token + `PBT_REPLAY` command) | **No** |
 | `UnexpectedPass` | An explicit `.example(...)` marked `xfail` passes | **Fail** | **No** |

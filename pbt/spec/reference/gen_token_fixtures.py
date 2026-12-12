@@ -219,6 +219,8 @@ def build_token_fixtures() -> Dict[str, object]:
             "spans [0..2] and [1..3] overlap without nesting",
         ),
         ("trailing_bytes", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x00\x00\x00\x99"), "unconsumed trailing byte 0x99"),
+        ("atom_count_over_cap", encode_token(7, PlainTape([ChoiceAtom(0, 1, 0)] * 65_537, [])), "atom count 65537 exceeds cap 65536"),
+        ("span_count_over_cap", encode_token(7, PlainTape([], [Span(SpanKind.ARG, 0, 0)] * 65_537)), "span count 65537 exceeds cap 65536"),
         # Identity block (§7.1.1) malformations, on an otherwise valid empty tape.
         ("identity_bad_version", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x02\x00\x00\x00"), "identity block version 2"),
         ("identity_no_id", _pack_raw_with_crc(MAGIC + b"\x02\x00" + b"\x00" * 8 + b"\x01\x01\x01\x03name\x00\x00"), "identity block with no id field"),
