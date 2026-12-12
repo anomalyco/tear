@@ -994,7 +994,6 @@ internal class ServeLoop(
     private fun check(id: Long, open: Session, request: WireRequest.Check) {
         open.nowNs = maxOf(open.nowNs, request.nowNs)
         calls = request.calls
-        open.stepOpen = false
         try {
             open.trial.check(request.calls, open.nowNs, open.step)
             reply(
