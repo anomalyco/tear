@@ -437,8 +437,8 @@ private class Parser(private val text: String, private val maxDepth: Int) {
                 val asULong = lexeme.toULongOrNull()
                 if (asULong != null) return JsonULong(asULong)
             }
-            // Whole numbers keep every digit or are refused: a double would silently round.
-            fail("integer is outside the signed and unsigned 64-bit ranges", path, start)
+            // Past both 64-bit forms a whole number is a double, as serde_json and JSON.parse
+            // read it, so a raw app value with an id wider than 64 bits still crosses the wire.
         }
         return finiteDouble(lexeme, path, start)
     }

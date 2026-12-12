@@ -301,6 +301,48 @@ class ServeAndTransportTest {
     }
 
     @Test
+    fun aDialedHostTakesItsNameFromTearHost() {
+        assertEquals("api", dialedHostName { if (it == "TEAR_HOST") "api" else null })
+        assertEquals("main", dialedHostName { null })
+    }
+
+    /** A dialing host's entry point, run in a JVM of its own so the environment can name it. */
+    object DialedHostMain {
+        @JvmStatic
+        fun main(args: Array<String>) {
+            connectAndServe(listOf(CounterTest()), args[0])
+        }
+    }
+
+    @Test
+    fun aDialedHostSaysHelloAsTearHostFromItsEnvironment() {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        server.soTimeout = 20_000
+        val java = File(System.getProperty("java.home"), "bin/java").absolutePath
+        val process = ProcessBuilder(
+            java,
+            "-cp",
+            System.getProperty("java.class.path"),
+            DialedHostMain::class.java.name,
+            "127.0.0.1:" + server.localPort,
+        ).redirectErrorStream(true).apply {
+            environment()["TEAR_HOST"] = "api"
+        }.start()
+        try {
+            server.accept().use { socket ->
+                socket.soTimeout = 20_000
+                val hello = json(readLine(BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))))
+                assertEquals("api", (hello.entries["name"] as dev.tear.host.json.JsonString).value)
+            }
+            assertTrue("the host returns once tear hangs up", process.waitFor(20, TimeUnit.SECONDS))
+            assertEquals(0, process.exitValue())
+        } finally {
+            process.destroyForcibly()
+            server.close()
+        }
+    }
+
+    @Test
     fun unixSocketLoopbackSpeaksHelloAndReturnsCleanly() {
         val path = File(System.getProperty("java.io.tmpdir"), "tear-w08-" + ProcessHandle.current().pid() + ".sock")
         path.delete()

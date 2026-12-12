@@ -112,9 +112,26 @@ class JsonStrictnessTest {
 
         assertEquals(JsonLong(Long.MIN_VALUE), JsonParser.parse("-9223372036854775808"))
         assertEquals("-9223372036854775808", JsonWriter.write(JsonParser.parse("-9223372036854775808")))
+    }
 
-        // Past u64 the parser refuses rather than losing digits.
-        rejects("18446744073709551616", "a number one past u64::MAX")
+    @Test
+    fun integersBeyondSixtyFourBitsBecomeDoubles() {
+        // tear's Rust codec (serde_json) and JSON.parse read a whole number past u64 and i64 as
+        // f64, so the host must too: a raw app value may carry an id wider than 64 bits.
+        val pastU64 = JsonParser.parse("18446744073709551616")
+        assertEquals(JsonDouble(1.8446744073709552e19), pastU64)
+        assertEquals("1.8446744073709552e19", JsonWriter.write(pastU64))
+
+        val id = JsonParser.parse("123456789012345678901234567890")
+        assertEquals(JsonDouble(1.2345678901234568e29), id)
+        assertEquals("1.2345678901234568e29", JsonWriter.write(id))
+
+        val pastI64 = JsonParser.parse("-9223372036854775809")
+        assertEquals(JsonDouble(-9.223372036854776e18), pastI64)
+        assertEquals("-9.223372036854776e18", JsonWriter.write(pastI64))
+
+        // A whole number no double can hold is still refused, as serde_json refuses it.
+        rejects("9".repeat(400), "a whole number past the largest finite double")
     }
 
     @Test
