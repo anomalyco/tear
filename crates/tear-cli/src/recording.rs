@@ -56,11 +56,63 @@ pub fn prepare_dir(dir: &Path, hosts: &[String]) -> Result<PathBuf, String> {
             }
         }
     }
-    for f in ["manifest.json", "index.html"] {
-        let _ = std::fs::remove_file(dir.join(f));
+    // A recording directory can also contain user files. Check every output before
+    // deleting any of them: common host names like "server" can be source directories.
+    let refuse = |path: &Path| {
+        format!("--record: refusing to replace {} outside a previous tear recording; choose a fresh directory", path.display())
+    };
+    let existing = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("--record {}: {e}", path.display())),
+    };
+    let manifest = dir.join("manifest.json");
+    let previous = match existing(&manifest)? {
+        None => None,
+        Some(kind) if kind.is_file() => {
+            let m = read_manifest(&dir).map_err(|_| refuse(&manifest))?;
+            if m["version"] != MANIFEST_VERSION
+                || !m["testId"].is_string()
+                || !m["steps"].is_array()
+                || !m["replayToken"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("tpbt1_"))
+                || !m["hosts"].is_array()
+            {
+                return Err(refuse(&manifest));
+            }
+            Some(m)
+        }
+        Some(_) => return Err(refuse(&manifest)),
+    };
+    let player = dir.join("index.html");
+    let player_type = existing(&player)?;
+    if player_type.is_some_and(|kind| !kind.is_file() || previous.is_none()) {
+        return Err(refuse(&player));
     }
-    for h in hosts {
-        let _ = std::fs::remove_dir_all(dir.join(host_dir_name(h)));
+    let mut host_dirs = Vec::new();
+    for host in hosts {
+        let path = dir.join(host_dir_name(host));
+        if let Some(kind) = existing(&path)? {
+            let owned = previous
+                .as_ref()
+                .and_then(|m| m["hosts"].as_array())
+                .is_some_and(|names| names.iter().any(|name| name == host));
+            if !kind.is_dir() || host.is_empty() || !owned {
+                return Err(refuse(&path));
+            }
+            host_dirs.push(path);
+        }
+    }
+    for path in host_dirs {
+        std::fs::remove_dir_all(&path).map_err(|e| format!("--record {}: {e}", path.display()))?;
+    }
+    if player_type.is_some() {
+        std::fs::remove_file(&player).map_err(|e| format!("--record {}: {e}", player.display()))?;
+    }
+    if previous.is_some() {
+        std::fs::remove_file(&manifest)
+            .map_err(|e| format!("--record {}: {e}", manifest.display()))?;
     }
     Ok(dir)
 }
@@ -935,11 +987,39 @@ mod tests {
     }
 
     #[test]
+    fn preparation_refuses_unowned_outputs_before_removing_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let hosts = ["server".to_owned()];
+        std::fs::create_dir(dir.join("server")).unwrap();
+        std::fs::write(dir.join("server/main.ts"), "my app").unwrap();
+        assert!(prepare_dir(dir, &hosts).is_err());
+
+        // A previous recording of a different host doesn't own server/ either.
+        let prior = json!({
+            "version": MANIFEST_VERSION, "system": "old.system.ts", "testId": "old",
+            "hosts": ["other"], "steps": [], "replayToken": "tpbt1_example"
+        });
+        write_manifest(dir, &prior).unwrap();
+        assert!(prepare_dir(dir, &hosts).is_err());
+        assert_eq!(read_manifest(dir).unwrap(), prior);
+        assert!(dir.join("index.html").is_file());
+        assert!(dir.join("server/main.ts").is_file());
+    }
+
+    #[test]
     fn preparing_keeps_unrelated_files_and_refuses_a_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("rec");
         std::fs::create_dir_all(dir.join("tui/frames")).unwrap();
-        std::fs::write(dir.join("manifest.json"), "{}").unwrap();
+        write_manifest(
+            &dir,
+            &json!({
+                "version": MANIFEST_VERSION, "system": "chat.system.ts", "testId": "chat",
+                "hosts": ["tui"], "steps": [], "replayToken": "tpbt1_example"
+            }),
+        )
+        .unwrap();
         std::fs::write(dir.join("notes.txt"), "mine").unwrap();
         let got = prepare_dir(&dir, &["tui".to_owned()]).unwrap();
         assert!(!got.join("tui").exists() && !got.join("manifest.json").exists());
