@@ -705,6 +705,26 @@ impl HostLink for ProcessLink {
                 None => {}
             }
         }
+        if let Ok(list) = std::env::var(crate::host_env::PASSTHROUGH_ENV) {
+            // A list-valued variable joins the value already on the command (tear's own, plus a
+            // parent preload tear combined into it) instead of replacing it. A name the launcher
+            // passes to the target itself (macOS `tear_spawn --lib`) stays off the launcher.
+            let passed = crate::host_env::passthrough_env_deferring(
+                &list,
+                |name| std::env::var(name).ok(),
+                |name| {
+                    command
+                        .get_envs()
+                        .filter(|(k, _)| *k == std::ffi::OsStr::new(name))
+                        .last()
+                        .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                },
+                det_env.deferred_injection_env(),
+            );
+            for (k, v) in passed {
+                command.env(k, v);
+            }
+        }
         let child = command
             .spawn()
             .map_err(|e| spawn_error(&self.cmd.program, &e, &det_env.sandbox))?;
