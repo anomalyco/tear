@@ -63,3 +63,26 @@ test({
     return view.inFlight > 0 || sent.id.length > 0 ? [] : [];
   },
 });
+
+// A name that is only sometimes there is no name to keep: with `name: flag ? "edge" : undefined`
+// the false branch names no node, so the host's node is its key (`client`) and the snapshot is
+// unknown. Capturing `"edge"` would promise a snapshot the false branch never provides.
+declare const flag: boolean;
+const maybeEdgeHost = effectHost({
+  name: flag ? ("edge" as const) : undefined,
+  layer: (tear) => ChatClient.layer.pipe(Layer.provide(tear.httpClient), Layer.provideMerge(tear.runtime)),
+  act: (a: ClientAction) => ChatClient.use((c) => c.submit(a.text)),
+  observe: () => ChatClient.use((c) => c.view),
+});
+
+test({
+  id: "optional-name-types",
+  hosts: { client: maybeEdgeHost },
+  choices: (w) => {
+    // @ts-expect-error the name isn't definite, so no "edge" snapshot is promised
+    w.snapshots.edge;
+    // The host's key, with an unknown value: the name may or may not be "edge".
+    expectType<unknown>()(w.snapshots.client);
+    return [];
+  },
+});

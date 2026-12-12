@@ -64,8 +64,9 @@ export interface EffectHostOptions<ROut, E = never, Snap = unknown, Action = nev
   readonly observe: (ctx: EffectHostContext) => Effect.Effect<Snap, unknown, ROut>;
   /**
    * The node's name (default: the one node `open` names for this host, named after its key). A
-   * literal name is kept in the type, so `SnapshotsOf` keys the snapshot by it; the broad
-   * `string` means a name exists but isn't known statically, so snapshots fall back to `unknown`.
+   * name that is definitely one literal is kept in the type, so `SnapshotsOf` keys the snapshot
+   * by it; a name that may be `undefined` (`flag ? "edge" : undefined`) or is the broad `string`
+   * isn't known statically, so snapshots fall back to `unknown`.
    */
   readonly name?: Name;
   /** The runtime adapter (default `effect()`; `effect({ patchBuiltins: true })` for a mixed host). */
@@ -372,9 +373,12 @@ export class EffectPlatform<Snap = unknown> implements PlatformAdapter {
  * })
  * ```
  *
- * A literal `name` is kept in the type, so `SnapshotsOf` keys the snapshot by it. With explicit
- * type arguments the name can't be captured (only the options' broad `string` of names is
- * inferred), so the second signature takes the call and snapshots fall back to `unknown`.
+ * A `name` that is definitely there keeps its literal in the type, so `SnapshotsOf` keys the
+ * snapshot by it. A name that only may be there (`name: flag ? "edge" : undefined`) isn't
+ * definite, so it isn't captured: the node is keyed by the host's key and its snapshot is
+ * `unknown`, as it is for the broad `string` or a call with explicit type arguments (where
+ * inference can't see the name). A call with no `name` at all keys the snapshot by the host's
+ * key, typed by `observe`.
  */
 export function effectHost<
   ROut,
@@ -383,7 +387,10 @@ export function effectHost<
   Action = never,
   Result = unknown,
   const Name extends string = "",
->(opts: EffectHostOptions<ROut, E, Snap, Action, Result, Name>): EffectHost<Snap, Action, Name>;
+>(opts: EffectHostOptions<ROut, E, Snap, Action, Result, Name> & { readonly name: Name }): EffectHost<Snap, Action, Name>;
+export function effectHost<ROut, E = never, Snap = unknown, Action = never, Result = unknown>(
+  opts: EffectHostOptions<ROut, E, Snap, Action, Result, "">,
+): EffectHost<Snap, Action, "">;
 export function effectHost<ROut, E = never, Snap = unknown, Action = never, Result = unknown>(
   opts: EffectHostOptions<ROut, E, Snap, Action, Result, string>,
 ): EffectHost<Snap, Action, string>;
