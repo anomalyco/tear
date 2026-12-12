@@ -408,3 +408,66 @@ fn a_failing_reply_names_the_step_it_was_sent_in() {
     );
     assert_eq!(failure.origin.operator, "assert:app/slow");
 }
+
+#[test]
+fn an_aborted_call_cannot_explain_a_stuck_send() {
+    struct Waiting {
+        abort: bool,
+    }
+
+    impl SystemAdapter for Waiting {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::DriverAct { .. } => result(&json!({
+                    "commands": [send("app", json!({ "kind": "fetch" }), "app#1")]
+                })),
+                SystemNeed::Act { .. } => {
+                    let mut r = HostReply::quiet();
+                    r.pending = true;
+                    r.out.push(message(
+                        "app/1", "api",
+                        json!({ "kind": "request", "method": "GET", "url": "http://api.tear.test/item" }),
+                    ));
+                    if self.abort {
+                        r.out.push(message(
+                            "app/1",
+                            "api",
+                            json!({ "kind": "reset", "reason": "aborted" }),
+                        ));
+                    }
+                    Ok(SystemAnswer::Host(r))
+                }
+                SystemNeed::DriverCheck { world } if world.step == 1 => {
+                    assert_eq!(world.calls.is_empty(), self.abort);
+                    plain()
+                }
+                SystemNeed::DriverChoices { .. } => result(&json!({
+                    "choices": [{ "action": { "app": { "kind": "fetch" } } }]
+                })),
+                SystemNeed::DriverOpen { .. }
+                | SystemNeed::DriverCheck { .. }
+                | SystemNeed::DriverClose => plain(),
+                SystemNeed::Open { .. } | SystemNeed::Close { .. } | SystemNeed::Settle { .. } => {
+                    Ok(SystemAnswer::Host(HostReply::quiet()))
+                }
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+
+    let sys = SystemConfig::new([("app", vec!["app"])], ["api"])
+        .links(Links::default().allow("app", ["api"]));
+    // Allow outstanding work at the trial boundary. An unexplained hang during a step
+    // must still fail, even when a service call was open earlier in that step.
+    let rc = SystemRunConfig {
+        max_steps: 1,
+        allow_pending: true,
+        ..config()
+    };
+    let run = |abort| drive_system(explore_system(&sys, &rc), &mut Waiting { abort });
+    assert!(run(false).failure.is_none());
+    let failure = run(true)
+        .failure
+        .expect("the reset left nothing to wait for");
+    assert_eq!(failure.origin.operator, "pending-act:app:fetch");
+}

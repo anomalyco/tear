@@ -14,7 +14,7 @@ Plans say what we're building next and why. They state goals and "done when" cri
 
 ## Active
 
-None right now.
+- [python.md](python.md): Python property tests (a binding over `tear-pbt-core`, in pytest) and Python hosts for model tests, including `asyncio` task order under tear's control.
 
 Deferred ideas live in [unplanned/README.md](unplanned/README.md).
 

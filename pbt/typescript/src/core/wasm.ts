@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { Reader } from "./codec.ts";
 
 /** The ABI version this wrapper speaks (`ABI_VERSION` in `crates/tear-pbt-ffi`). */
-export const ABI_VERSION = 1;
+export const ABI_VERSION = 2;
 
 /** The status a call returns when it fails; the output's message says why. */
 const ERROR = 0xFFFFFFFF;

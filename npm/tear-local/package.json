@@ -1,6 +1,7 @@
 {
   "name": "@anomaly/tear",
   "version": "0.0.0",
+  "license": "MIT",
   "private": true,
   "description": "Development alias for the published @anomaly/tear package: maps its subpaths onto this checkout's sources so examples and the book run from source with no build step",
   "type": "module",

@@ -58,7 +58,7 @@ propTest(
       empty     :  15.9% (10/63 runs, 10 hits)
 
   Saved to: /home/you/rle/.tear-failures/decode_encode_s_returns_s.jsonl
-  Replay natively:  PBT_REPLAY=tpbt1_VFBCVAEAhXF4o7184_4VAQIAAAIAAQIA… bun test -t 'decode\(encode\(s\)\) returns s$'
+  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEAhXF4o7184_4VAQIAAAIAAQIA… bun test -t 'decode\(encode\(s\)\) returns s$'
 ```
 
 The random input that first failed took 53 choices to generate. The shrinker cut it down to exactly ten `a`s: the shortest string whose run length has two digits. The failure is saved, so the next `bun test` tries it first, and the token replays it on any machine.

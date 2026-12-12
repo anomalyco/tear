@@ -1,6 +1,7 @@
 {
   "name": "@tear/vitest-pool",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Vitest 5 custom pool for deterministic simulation testing (DST) powered by tear",
   "private": true,
   "type": "module",

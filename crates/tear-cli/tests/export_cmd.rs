@@ -578,3 +578,49 @@ fn export_errors_exit_3() {
     assert_eq!(unknown.status.code(), Some(3), "{}", said(&unknown));
     assert!(said(&unknown).contains("--masks"), "{}", said(&unknown));
 }
+
+#[test]
+fn default_pin_ids_keep_distinct_tokens_for_the_same_failure() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = |seed| capture_token(&project, &["--plant-bug", "--runs", "20", "--seed", seed]);
+    let first = token("1");
+    let second = token("2");
+    assert_ne!(first, second);
+    let pin = |token: &str| {
+        json(
+            &project.tear(&["pin", "counter.tear.ts", token, "--plant-bug"]),
+            0,
+        )
+    };
+    let a = pin(&first);
+    let b = pin(&second);
+    assert_ne!(a["pin"]["id"], b["pin"]["id"], "{a}\n{b}");
+    assert_eq!(pin(&second)["action"], "updated");
+    let listed = json(&project.tear(&["pin", "list"]), 0);
+    let pins = listed["pins"].as_array().unwrap();
+    assert_eq!(pins.len(), 2);
+    for token in [&first, &second] {
+        assert!(pins.iter().any(|pin| pin["token"] == *token));
+    }
+
+    // Removing the first pin must not change the id of a surviving pin.
+    let id = a["pin"]["id"].as_str().unwrap();
+    json(&project.tear(&["pin", "remove", id]), 0);
+    assert_eq!(pin(&second)["pin"]["id"], b["pin"]["id"]);
+
+    let explicit = b["pin"]["id"].as_str().unwrap();
+    let updated = json(
+        &project.tear(&[
+            "pin",
+            "counter.tear.ts",
+            &first,
+            "--plant-bug",
+            "--id",
+            explicit,
+        ]),
+        0,
+    );
+    assert_eq!(updated["action"], "updated");
+    assert_eq!(updated["pin"]["token"], first);
+}

@@ -8,6 +8,14 @@ use std::path::Path;
 use std::process::{Command, Output};
 use support::{json, repo_root, said, tear_bin};
 
+/// A checkout with the only thing `--kind host --lang kotlin` requires: `hosts/kotlin`.
+/// Unit tests scaffold without building, so the helper's contents don't matter here.
+fn checkout_with_kotlin_host(parent: &Path) -> std::path::PathBuf {
+    let root = parent.join("fake-tear");
+    std::fs::create_dir_all(root.join("hosts/kotlin")).unwrap();
+    root
+}
+
 fn init(dest: &Path, args: &[&str]) -> Output {
     Command::new(tear_bin())
         .arg("init")
@@ -148,7 +156,7 @@ fn init_host_swift_builds_a_package_tear_runs() {
     let out = init(&dest, &["--kind", "host", "--lang", "swift"]);
     assert_eq!(out.status.code(), Some(0), "{}", said(&out));
     assert!(dest.join("Package.swift").is_file());
-    assert!(dest.join("Sources/swift-counter-host/main.swift").is_file());
+    assert!(dest.join("Sources/swiftcounterhost/main.swift").is_file());
     let build = Command::new("swift")
         .args(["build", "-j", "2", "--package-path"])
         .arg(&dest)
@@ -160,8 +168,185 @@ fn init_host_swift_builds_a_package_tear_runs() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
+
+    let host = dest.join(".build/debug/swiftcounterhost");
+    let passing = json_out(
+        &tear(
+            &repo_root(),
+            &["test", "--host", host.to_str().unwrap(), "--runs", "2"],
+        ),
+        0,
+    );
+    assert_eq!(passing["testId"], "counter", "{passing}");
+    assert_eq!(passing["passed"], 2, "{passing}");
 }
 
+#[test]
+fn init_host_kotlin_writes_a_gradle_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = checkout_with_kotlin_host(temp.path());
+    let dest = temp.path().join("my-kotlin-host");
+    let out = init(
+        &dest,
+        &[
+            "--kind",
+            "host",
+            "--lang",
+            "kotlin",
+            "--tear-path",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("PASS initialized host (kotlin)"), "{text}");
+    assert!(text.contains("gradle installDist"), "{text}");
+    assert!(
+        text.contains("https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx"),
+        "{text}"
+    );
+
+    assert!(dest.join("settings.gradle.kts").is_file());
+    assert!(dest.join("build.gradle.kts").is_file());
+    assert!(dest
+        .join("src/main/kotlin/my_kotlin_host/Main.kt")
+        .is_file());
+    assert!(dest.join("README.md").is_file());
+
+    let settings = std::fs::read_to_string(dest.join("settings.gradle.kts")).unwrap();
+    let include = checkout.join("hosts/kotlin");
+    assert!(
+        settings.contains(&format!("includeBuild({:?})", include.to_string_lossy())),
+        "{settings}"
+    );
+    let build = std::fs::read_to_string(dest.join("build.gradle.kts")).unwrap();
+    assert!(
+        build.contains("implementation(\"dev.tear:tear-host:0.1.0\")"),
+        "{build}"
+    );
+    assert!(
+        build.contains("mainClass.set(\"my_kotlin_host.MainKt\")"),
+        "{build}"
+    );
+    let main =
+        std::fs::read_to_string(dest.join("src/main/kotlin/my_kotlin_host/Main.kt")).unwrap();
+    assert!(
+        main.contains("class CounterHost(private val ctx: HostCtx) : TearHostApp"),
+        "{main}"
+    );
+    assert!(main.contains("class CounterTest : TearTest"), "{main}");
+    assert!(main.contains("bug == \"skip\""), "{main}");
+    assert!(main.contains("serveTests(CounterTest())"), "{main}");
+
+    // The `kt` alias, JSON output, and a basename that starts with a digit.
+    let dest2 = temp.path().join("9lives");
+    let out = Command::new(tear_bin())
+        .args([
+            "init",
+            dest2.to_str().unwrap(),
+            "--kind",
+            "host",
+            "--lang",
+            "kt",
+            "--tear-path",
+            checkout.to_str().unwrap(),
+            "--json",
+        ])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON output");
+    assert_eq!(doc["kind"], "host");
+    assert_eq!(doc["language"], "kotlin");
+    assert_eq!(doc["name"], "9lives");
+    assert_eq!(
+        doc["nextCommand"],
+        format!(
+            "cd {} && gradle installDist -q && tear test --host '{}/build/install/9lives/bin/9lives'",
+            dest2.display(),
+            dest2.display()
+        )
+    );
+    assert!(dest2.join("src/main/kotlin/p_9lives/Main.kt").is_file());
+    let build2 = std::fs::read_to_string(dest2.join("build.gradle.kts")).unwrap();
+    assert!(
+        build2.contains("mainClass.set(\"p_9lives.MainKt\")"),
+        "{build2}"
+    );
+}
+
+#[test]
+fn init_kotlin_is_host_only_and_errors_name_it() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let no_kind_dest = temp.path().join("kotlin-no-kind");
+    let no_kind = init(&no_kind_dest, &["--lang", "kotlin"]);
+    assert_eq!(no_kind.status.code(), Some(3), "{}", said(&no_kind));
+    assert!(said(&no_kind).contains("--kind host"), "{}", said(&no_kind));
+    assert!(!no_kind_dest.exists(), "a failed init creates nothing");
+
+    let as_test_dest = temp.path().join("kotlin-as-test");
+    let as_test = init(&as_test_dest, &["--kind", "test", "--lang", "kotlin"]);
+    assert_eq!(as_test.status.code(), Some(3), "{}", said(&as_test));
+    assert!(
+        said(&as_test).contains("host --lang kotlin"),
+        "{}",
+        said(&as_test)
+    );
+
+    let wrong_lang = init(
+        &temp.path().join("kotlin-scala"),
+        &["--kind", "host", "--lang", "scala"],
+    );
+    assert_eq!(wrong_lang.status.code(), Some(3), "{}", said(&wrong_lang));
+    let err = said(&wrong_lang);
+    for language in ["typescript", "rust", "swift", "kotlin"] {
+        assert!(err.contains(language), "missing {language}: {err}");
+    }
+}
+
+#[test]
+fn init_host_swift_writes_a_current_api_package() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("swift-counter-host");
+    let out = init(&dest, &["--kind", "host", "--lang", "swift"]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("swift build -j 2"), "{text}");
+    assert!(text.contains(".build/debug/swiftcounterhost"), "{text}");
+
+    let manifest = std::fs::read_to_string(dest.join("Package.swift")).unwrap();
+    assert!(
+        manifest.contains("name: \"swiftcounterhost\""),
+        "{manifest}"
+    );
+    assert!(manifest.contains("Sources/swiftcounterhost"), "{manifest}");
+    assert!(
+        manifest.contains(".product(name: \"TearHost\", package: \"swift\")"),
+        "{manifest}"
+    );
+    let main = std::fs::read_to_string(dest.join("Sources/swiftcounterhost/main.swift")).unwrap();
+    assert!(main.contains("class Counter: TearHostApp"), "{main}");
+    assert!(main.contains("struct CounterTest: TearTest"), "{main}");
+    assert!(
+        main.contains("func hosts() -> [String: AnyTearHost]"),
+        "{main}"
+    );
+    assert!(main.contains("World<CounterState>"), "{main}");
+    assert!(main.contains("AnyTearHost(Counter.self)"), "{main}");
+    assert!(main.contains("serveTests(CounterTest())"), "{main}");
+    assert!(!main.contains("Ctx<"), "stale API in:\n{main}");
+    assert!(!main.contains("open(ctx:"), "stale API in:\n{main}");
+
+    // A hyphenated directory must still yield a valid Swift module identifier.
+    let dest2 = temp.path().join("my-swift-host");
+    let out = init(&dest2, &["--kind", "host", "--lang", "swift"]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(dest2.join("Sources/myswifthost/main.swift").is_file());
+    let manifest2 = std::fs::read_to_string(dest2.join("Package.swift")).unwrap();
+    assert!(manifest2.contains("name: \"myswifthost\""), "{manifest2}");
+}
 #[test]
 fn init_help_names_the_kinds_and_tear_path_refuses_a_directory_that_is_not_tear() {
     let help = Command::new(tear_bin())

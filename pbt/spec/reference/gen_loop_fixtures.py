@@ -163,13 +163,13 @@ def build_loop_fixtures() -> Dict[str, object]:
             "a failing replay reports the token of the choices it used, not the input token (§12.1)",
             {"kind": "int", "min": 0, "max": 9},
             failure={"op": "intGe", "threshold": 0},
-            replay=tok([7, 3], width=10, seed=12),
+            replay=tok([7], width=10, seed=12),
         ),
         case(
             "loop_12_aborted_replay_is_replay_rejected",
             "a replay tape the generator no longer accepts fails with ReplayRejected (§12.1)",
             DIGIT_NOT_5,
-            replay=tok([5] * 16, width=10),
+            replay=tok([5], width=10),
         ),
         case(
             "loop_13_phase2_reports_the_campaign_seed",

@@ -2,9 +2,7 @@
 //! a live stepper for the tree explorer, and the same for systems with their driver.
 
 use crate::host_link::capture_wire_hashes;
-#[cfg(unix)]
-use crate::host_link::SocketLink;
-use crate::host_link::{HostCommand, HostLink, LinkHost, ProcessLink};
+use crate::host_link::{HostCommand, HostLink, LinkHost, ProcessLink, SocketLink};
 use crate::system::{self, Divergence, SystemHosts};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -562,11 +560,21 @@ impl SingleTest<ProcessLink> {
     }
 }
 
-#[cfg(unix)]
 impl SingleTest<SocketLink> {
     /// Listens at path for a host that dials in (the CLI's --listen).
+    #[cfg(unix)]
     pub fn listen(path: impl AsRef<Path>) -> std::io::Result<Self> {
         Ok(Self::new(LinkHost::listen(path)?))
+    }
+
+    /// Listens on a loopback TCP address for a host that dials in (port 0 for an ephemeral one).
+    pub fn listen_addr(addr: std::net::SocketAddr) -> std::io::Result<Self> {
+        Ok(Self::new(LinkHost::listen_addr(addr)?))
+    }
+
+    /// Listens on what a `--listen` value names: a loopback TCP address or a Unix socket path.
+    pub fn listen_on(target: &str) -> Result<Self, String> {
+        Ok(Self::new(LinkHost::listen_on(target)?))
     }
 }
 

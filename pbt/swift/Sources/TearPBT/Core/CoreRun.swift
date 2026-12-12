@@ -3,6 +3,7 @@ import TearPBTCore
 /// What a property run is told before it starts (`RunConfig` in the core).
 struct CoreRunConfig {
     var testId: String
+    var testFile: String?
     var profile: Profile
     var seed: UInt64
     var replay: String?
@@ -114,6 +115,7 @@ final class CoreRun {
             }
         }
         w.str(cfg.testId)
+        w.optStr(cfg.testFile)
         w.str(p.name)
         w.count(p.maxRuns)
         w.count(p.targetSteps)

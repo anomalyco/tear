@@ -176,7 +176,7 @@ That's the quickest way to find a source of nondeterminism the adapters don't co
 
 ## Several failures at once
 
-`--keep-going` runs every trial of a batch instead of stopping at the first failure. The first trial of each distinct identity is shrunk and kept, repeats are counted, and each failure prints with its own replay command. `--quiet-runs N` stops after `N` trials with nothing new.
+`--keep-going` runs every trial of a batch instead of stopping at the first failure. The first trial of each distinct identity is shrunk and kept, repeats are counted, and each failure prints with its own replay command. `--quiet-runs N` stops after `N` trials with nothing new; it's a single-host flag, and a system takes `--keep-going` alone.
 
 ```text
 $ tear test examples/seat-booking/booking.system.ts --bug-name alarm-races-pay --runs 60 --schedule random --keep-going
@@ -234,7 +234,7 @@ Rust and Swift hosts serve the same protocol. In Rust, a `Host` implementation o
 | `--schedule S` | For hosts that schedule their own tasks: `random`, `pct`, `pct:<depth>`; systems take per-stream pairs. |
 | `--masks skip\|stop\|run` | What to do with `knownBug` steps (default `skip`). |
 | `--keep-going` | Keep running after a failure, collecting distinct identities. |
-| `--quiet-runs N` | With `--keep-going`, stop after N trials with no new identity. |
+| `--quiet-runs N` | With `--keep-going`, stop after N trials with no new identity (single-host tests; a system doesn't take it). |
 | `--no-shrink` | Report the raw failing trial. |
 | `--max-trials N`, `--max-stalls N` | Shrinking budget. |
 | `--plant-bug`, `--bug-name NAME`, `--fixed` | Select the test's planted-bug or fixed variant. |

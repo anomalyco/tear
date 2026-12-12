@@ -30,8 +30,8 @@ USAGE:
 COMMANDS:
   test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
             and host commands (guided, --replay, --shrink, --record)
-  export    Compile a tpbt1_ replay token (or tear.pins.json) into standalone Vitest, Jest, or Bun tests
-  pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
+  export    Compile a replay token (tpbt1_/tpbt2_) or tear.pins.json into standalone Vitest, Jest, or Bun tests
+  pin       Pin tpbt1_/tpbt2_ regression and property-witness tokens in tear.pins.json
   view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video
   det       Print Ring 0-2 determinism environment (env) or exec a command inside it (exec)
   pbt       Cross-language property-based testing conformance (verify)

@@ -15,7 +15,7 @@ from .gen_collections import eval_gen_spec
 from .prng import SplitMix64, TAG_RUN_INDEX, derive_subseed
 from .shrink import plain_key, shrink_plain
 from .tape import ChoiceSource, FilterRejected, OverrunAbort, PlainTape
-from .token import TokenDecodeError, decode_token, encode_token
+from .token import TokenDecodeError, decode_token, encode_token, identity_id
 
 Origin = Tuple[str, str, str]
 
@@ -88,6 +88,20 @@ def _usage_result(verdict: str, saved: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _tape_mismatch(token_tape: PlainTape, drawn: PlainTape) -> Optional[str]:
+    """The §7.5 strict shape check for a user-supplied replay tape."""
+    shared = min(len(token_tape.atoms), len(drawn.atoms))
+    for i in range(shared):
+        a, b = token_tape.atoms[i], drawn.atoms[i]
+        if a.width != b.width or a.shrink_toward != b.shrink_toward:
+            return f"choice {i} width/shrink mismatch"
+    if len(drawn.atoms) > len(token_tape.atoms):
+        return "the token's tape ran out"
+    if len(drawn.atoms) < len(token_tape.atoms):
+        return "choices were left unread"
+    return None
+
+
 def _saved_json(entry: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "testId": entry["testId"],
@@ -158,9 +172,14 @@ def run_loop_case(case: Dict[str, Any]) -> Dict[str, Any]:
     # PBT_REPLAY (§12.1)
     if case.get("replay") is not None:
         dec = decode_token(case["replay"])
+        if dec.identity is not None and dec.identity["id"] != identity_id(test_id, None).hex():
+            result["verdict"] = "ReplayMismatch"
+            return finish()
         src = ChoiceSource(replay_tape=dec.tape)
         kind, origin, value = trial(src)
-        if kind == "aborted":
+        if _tape_mismatch(dec.tape, src.output) is not None:
+            result["verdict"] = "ReplayMismatch"
+        elif kind == "aborted":
             result["verdict"] = "ReplayRejected"
         elif kind == "rejected":
             result["rejected"] = 1
@@ -174,7 +193,9 @@ def run_loop_case(case: Dict[str, Any]) -> Dict[str, Any]:
         else:
             assert origin is not None
             result["verdict"] = verdict_label(origin[2])
-            result["token"] = encode_token(dec.seed, src.output)
+            result["token"] = encode_token(
+                dec.seed, src.output, {"name": test_id, "file": None}
+            )
             result["minimalValue"] = encode_json_value(value, gen_kind=gen_spec["kind"])
         return finish()
 
@@ -249,11 +270,12 @@ def run_loop_case(case: Dict[str, Any]) -> Dict[str, Any]:
     c_origin, c_tape, c_val = candidate(tape)
     assert c_origin == origin, "the loop family's properties are deterministic"
     res = shrink_plain(c_tape, c_val, origin, candidate, max_trials=max_shrink_trials)
-    token = encode_token(trial_seed, res.best_tape)
+    ident = {"name": test_id, "file": None}
+    token = encode_token(trial_seed, res.best_tape, ident)
     updates = [{"testId": test_id, "origin": origin, "token": token, "flaky": False}]
     for sec_origin, (sec_tape, sec_val) in sorted(res.secondary.items()):
         s_res = shrink_plain(sec_tape, sec_val, sec_origin, candidate, max_trials=max_shrink_trials // 4)
-        updates.append({"testId": test_id, "origin": sec_origin, "token": encode_token(trial_seed, s_res.best_tape), "flaky": False})
+        updates.append({"testId": test_id, "origin": sec_origin, "token": encode_token(trial_seed, s_res.best_tape, ident), "flaky": False})
     saved[:] = merge_entries(saved, updates, stale)
     result["verdict"] = verdict_label(origin[2])
     result["token"] = token

@@ -210,9 +210,17 @@ func plainTapeFromJSON(_ json: JSONValue) throws -> PlainTape {
 }
 func decodedTokenToJSON(_ dec: DecodedToken) -> JSONValue {
     let tapeJSON = tapeToJSON(dec.tape, includeKind: true)
+    let identity: JSONValue = dec.identity.map { ident in
+        .object([
+            "id": .string(ident.id),
+            "name": .string(ident.name),
+            "file": ident.file.map { .string($0) } ?? .null,
+        ])
+    } ?? .null
     return .object([
         "version": .int(Int64(dec.version)),
         "seed": .string(String(dec.seed)),
+        "identity": identity,
         "tape": tapeJSON,
     ])
 }
@@ -242,14 +250,26 @@ func handleTokenCase(_ c: JSONValue) throws -> JSONValue {
             "reencoded": .string(picked.token),
         ])
     }
+    if c["mode"]?.stringValue == "identity" {
+        guard let seed = UInt64(try requireString(c, "seed")),
+              let tapeJSON = c["tape"], let identity = c["identity"] else {
+            throw RunnerError("malformed identity case")
+        }
+        let name = try requireString(identity, "name")
+        let file = identity["file"]?.stringValue
+        let tape = try plainTapeFromJSON(tapeJSON)
+        let token = encodeToken(
+            seed: seed, tape: tape, identity: PropertyIdentity(name: name, file: file)
+        )
+        return .object(["valid": .bool(true), "token": .string(token), "reencoded": .string(token)])
+    }
     let tok = try requireString(c, "token")
     do {
         let dec = try decodeToken(tok)
-        let reencoded = encodeToken(seed: dec.seed, tape: dec.tape)
         return .object([
             "valid": .bool(true),
             "decoded": decodedTokenToJSON(dec),
-            "reencoded": .string(reencoded),
+            "reencoded": .string(reencodeToken(dec)),
         ])
     } catch {
         return .object([

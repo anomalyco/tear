@@ -1,6 +1,7 @@
 {
   "name": "@tear/jest-runner",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "Deterministic Simulation Testing (DST) custom runner for Jest powered by tear",
   "type": "module",

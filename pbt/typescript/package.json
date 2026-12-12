@@ -1,6 +1,7 @@
 {
   "name": "@tear/pbt",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Property-based testing engine with integrated choice-sequence shrinking for TypeScript",
   "type": "module",
   "exports": {

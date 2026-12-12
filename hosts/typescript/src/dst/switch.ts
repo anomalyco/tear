@@ -26,6 +26,7 @@ import {
   type WireMessage,
   emptyLog,
 } from "../system/protocol.ts";
+import { decodeOpenCallBody } from "./body.ts";
 import { fnv1a64 } from "./launcher.ts";
 
 /** Stream tag matching `crates/tear-mbt-core/src/system/trial.rs::TAG_HOST_SEED` ("SYSHOSTS"). */
@@ -387,25 +388,13 @@ interface NodeStreamState {
   log: ScheduleLog;
 }
 
-/** A message body as an `OpenCall.body`: null when empty, JSON, UTF-8 text, else bytes. */
+/** A message body as an `OpenCall.body`: the shared rule in {@link decodeOpenCallBody}. */
 function callBody(headers: Readonly<Record<string, HeaderValue>>, body: Body | null): unknown {
   if (body === null) return null;
   const bytes = "text" in body ? Buffer.from(body.text, "utf8") : Buffer.from(body.bytes, "base64");
-  if (bytes.length === 0) return null;
   const raw = headers["content-type"];
   const contentType = (Array.isArray(raw) ? raw[0] : raw) ?? "";
-  if (contentType.toLowerCase().includes("json")) {
-    try {
-      return JSON.parse(bytes.toString("utf8"));
-    } catch {
-      // Not JSON after all: fall through to text or bytes.
-    }
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return { bytes: bytes.toString("base64") };
-  }
+  return decodeOpenCallBody(contentType, bytes);
 }
 
 function messageOpens(kind: MessagePayload["kind"]): boolean {

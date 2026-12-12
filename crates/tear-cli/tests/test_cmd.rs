@@ -4,6 +4,8 @@
 mod support;
 
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -11,8 +13,8 @@ use std::process::{Child, Command, Output};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use support::{
-    fixtures, json, printed_replay, repo_root, rust_host_bin, rust_host_manifest, said, tear_bin,
-    Project,
+    fixture, fixtures, json, printed_replay, repo_root, rust_host_bin, rust_host_manifest, said,
+    tear_bin, Project,
 };
 
 fn run_tear(cwd: &Path, args: &[&str]) -> Output {
@@ -272,7 +274,7 @@ fn a_time_budget_stops_a_long_batch_and_says_so() {
     project.install("counter.tear.ts", fixtures::COUNTER);
 
     let started = std::time::Instant::now();
-    let out = project.tear_human(&[
+    let out = project.tear(&[
         "test",
         "counter.tear.ts",
         "--runs",
@@ -281,17 +283,119 @@ fn a_time_budget_stops_a_long_batch_and_says_so() {
         "2s",
         "--progress",
     ]);
-    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
     assert!(
         started.elapsed() < std::time::Duration::from_secs(10),
         "the budget ended the batch: {}",
         said(&out)
     );
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("time budget reached"), "{text}");
-    let progress = String::from_utf8_lossy(&out.stderr);
-    assert!(progress.contains("tear: "), "{progress}");
-    assert!(progress.contains("/100000 runs"), "{progress}");
+    // Whether the budget expired before the first trial or after some ran is timing, so the
+    // exit code follows the runs the report actually counted: none executed is unknown (2),
+    // a partial batch that ran at least one trial and failed none is pass (0).
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let runs = rep["runs"].as_u64().expect("a runs count");
+    let (code, status) = if runs == 0 {
+        (2, "unknown")
+    } else {
+        (0, "pass")
+    };
+    assert_eq!(out.status.code(), Some(code), "runs={runs}: {rep}");
+    assert_eq!(rep["status"], status, "{rep}");
+    assert_eq!(rep["verdict"], status, "{rep}");
+    assert_eq!(rep["timeBudgetReached"], true, "{rep}");
+    if runs > 0 {
+        let progress = String::from_utf8_lossy(&out.stderr);
+        assert!(progress.contains("tear: "), "{progress}");
+        assert!(progress.contains("/100000 runs"), "{progress}");
+    }
+}
+
+#[test]
+fn a_zero_time_budget_runs_no_trials_and_is_unknown_not_pass() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let rep = json(
+        &project.tear(&["test", "counter.tear.ts", "--time", "0s"]),
+        2,
+    );
+    assert_eq!(rep["status"], "unknown", "{rep}");
+    assert_eq!(rep["verdict"], "unknown", "{rep}");
+    assert_eq!(rep["runs"], 0, "{rep}");
+    assert_eq!(rep["timeBudgetReached"], true, "{rep}");
+}
+
+#[test]
+fn a_zero_time_budget_over_seeds_is_unknown_when_no_seed_ran() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let rep = json(
+        &project.tear(&["test", "counter.tear.ts", "--seeds", "1..3", "--time", "0s"]),
+        2,
+    );
+    assert_eq!(rep["status"], "unknown", "{rep}");
+    assert_eq!(rep["verdict"], "unknown", "{rep}");
+    assert_eq!(rep["runs"], 0, "{rep}");
+    assert_eq!(rep["timeBudgetReached"], true, "{rep}");
+}
+
+#[test]
+fn rejected_runs_do_not_erase_previous_recordings() {
+    for (file, spec) in [
+        ("explore.system.ts", fixtures::SYSTEM),
+        ("counter.tear.ts", fixtures::COUNTER),
+    ] {
+        let project = Project::new();
+        project.install(file, spec);
+        json(
+            &project.tear(&[
+                "test",
+                file,
+                "--runs",
+                "1",
+                "--max-steps",
+                "1",
+                "--record",
+                "rec",
+            ]),
+            0,
+        );
+        let manifest = project.path().join("rec/manifest.json");
+        let player = project.path().join("rec/index.html");
+        let saved = std::fs::read(&manifest).unwrap();
+        let html = std::fs::read(&player).unwrap();
+
+        for flags in [["--time", "0s"], ["--replay", "tpbt1_truncated"]] {
+            let rejected = project.tear(&["test", file, flags[0], flags[1], "--record", "rec"]);
+            assert_eq!(rejected.status.code(), Some(3), "{}", said(&rejected));
+            assert!(
+                manifest.is_file(),
+                "{file} {flags:?} removed the previous manifest"
+            );
+            assert_eq!(std::fs::read(&manifest).unwrap(), saved);
+            assert_eq!(std::fs::read(&player).unwrap(), html);
+        }
+    }
+}
+
+#[test]
+fn recording_a_zero_run_batch_errors_because_there_is_no_trial_to_record() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+
+    let out = project.tear(&["test", "counter.tear.ts", "--time", "0s", "--record", "rec"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("--record: the run has no trial to record (it ran none)"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -680,6 +784,200 @@ fn a_rust_crate_is_built_and_run_as_the_host() {
 }
 
 #[test]
+fn a_rust_crate_is_rebuilt_when_a_path_dependency_changes() {
+    // The host crate tests a library it depends on by path, as an app's own crate is tested.
+    // The library's source sits outside the host crate, so only cargo knows the host reads it.
+    let project = Project::new();
+    let crates = repo_root().join("crates");
+    project.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\n",
+    );
+    project.write("app/lib.rs", "pub const STEP: u64 = 1;\n");
+    project.write(
+        "host/Cargo.toml",
+        &format!(
+            "[package]\nname = \"tear-cli-path-dep-host\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [workspace]\n\n[dependencies]\napp = {{ path = \"../app\" }}\nserde_json = \"1\"\n\
+             tear-protocol = {{ path = {:?} }}\ntear-host = {{ path = {:?}, optional = true }}\n",
+            crates.join("tear-protocol"),
+            crates.join("tear-host"),
+        ),
+    );
+    project.copy("host/Cargo.lock", &support::fixture("rust-host/Cargo.lock"));
+    let main = std::fs::read_to_string(support::fixture("rust-host/src/main.rs")).unwrap();
+    let counted = "counter.n += if counter.bug && counter.n == 2 { 2 } else { 1 };";
+    assert!(main.contains(counted), "the fixture host changed");
+    project.write(
+        "host/src/main.rs",
+        &main.replace(
+            counted,
+            "counter.n += if counter.bug && counter.n == 2 { 2 } else { app::STEP };",
+        ),
+    );
+    // The dependencies are built once and shared between runs of this test.
+    let target = support::target_dir()
+        .parent()
+        .unwrap()
+        .join("tear-cli-path-dep-host");
+    let run = || {
+        Command::new(tear_bin())
+            .args(["--json", "test", "host/Cargo.toml", "--runs", "5"])
+            .current_dir(project.path())
+            .env("CARGO_TARGET_DIR", &target)
+            .output()
+            .unwrap()
+    };
+
+    let passed = json(&run(), 0);
+    assert_eq!(passed["status"], "pass", "{passed}");
+
+    // The library now counts two per step: a binary built before this edit still counts one.
+    project.write("app/lib.rs", "pub const STEP: u64 = 2;\n");
+    let failed = json(&run(), 1);
+    assert_eq!(operator(&failed), "assert:count-agrees", "{failed}");
+
+    // Nothing changed since: the binary runs without cargo, which would re-link it under a
+    // parallel run of the same crate.
+    let again = run();
+    json(&again, 1);
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(!said.contains("Finished"), "cargo ran: {said}");
+}
+
+/// The layout the issue reports: a host crate whose app is a path dependency next to it
+/// (`step = { path = "../rust-host-step" }`), copied so a test may edit the app.
+fn rust_host_with_a_path_dependency() -> tempfile::TempDir {
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&fixture("rust-host"), &dir.path().join("host"));
+    copy_tree(
+        &fixture("rust-host-step"),
+        &dir.path().join("rust-host-step"),
+    );
+    let manifest = dir.path().join("host/Cargo.toml");
+    let raw = std::fs::read_to_string(&manifest).unwrap();
+    let crates = format!("{}/crates/", repo_root().display());
+    let raw = raw.replace("../../../../../crates/", &crates).replace(
+        "[dependencies]\n",
+        "[dependencies]\nstep = { path = \"../rust-host-step\" }\n",
+    );
+    std::fs::write(&manifest, raw).unwrap();
+    let main = dir.path().join("host/src/main.rs");
+    let source = std::fs::read_to_string(&main).unwrap();
+    let counted = "counter.n += if counter.bug && counter.n == 2 { 2 } else { 1 };";
+    assert!(source.contains(counted), "the fixture host changed");
+    std::fs::write(
+        &main,
+        source.replace(
+            counted,
+            "counter.n += if counter.bug && counter.n == 2 { 2 } else { step::STEP };",
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn a_rust_crate_is_rebuilt_after_a_path_dependency_edit_and_reused_when_unchanged() {
+    let project = rust_host_with_a_path_dependency();
+    let manifest = project.path().join("host/Cargo.toml");
+    let manifest = manifest.to_str().unwrap().to_owned();
+    let bin = project.path().join("host/target/debug").join(format!(
+        "tear-cli-test-host{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+
+    let first = json(
+        &run_tear(project.path(), &["test", &manifest, "--runs", "5"]),
+        0,
+    );
+    assert_eq!(first["status"], "pass", "{first}");
+
+    // Nothing changed, so the binary the first run built is the one the second run tests.
+    let built = std::fs::metadata(&bin).unwrap().modified().unwrap();
+    let again = json(
+        &run_tear(project.path(), &["test", &manifest, "--runs", "5"]),
+        0,
+    );
+    assert_eq!(again["status"], "pass", "{again}");
+    assert_eq!(
+        std::fs::metadata(&bin).unwrap().modified().unwrap(),
+        built,
+        "nothing changed, so the binary must not be rebuilt"
+    );
+
+    // The app's step changes: the next run must test the new code, not the old binary.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        project.path().join("rust-host-step/src/lib.rs"),
+        "pub const STEP: u64 = 2;\n",
+    )
+    .unwrap();
+    let changed = json(
+        &run_tear(project.path(), &["test", &manifest, "--runs", "5"]),
+        1,
+    );
+    assert_eq!(operator(&changed), "assert:count-agrees", "{changed}");
+    assert_eq!(changed["failure"]["kind"]["phase"], "check", "{changed}");
+}
+
+#[test]
+fn a_rerun_if_changed_dot_host_is_not_rebuilt_when_unchanged() {
+    let project = rust_host_with_a_path_dependency();
+    std::fs::write(
+        project.path().join("host/build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=.\");\n}\n",
+    )
+    .unwrap();
+    let manifest = project.path().join("host/Cargo.toml");
+    let manifest = manifest.to_str().unwrap().to_owned();
+    let target = project.path().join("host/target");
+    let bin = target.join("debug").join(format!(
+        "tear-cli-test-host{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let run = || {
+        Command::new(tear_bin())
+            .args(["--json", "test", &manifest, "--runs", "3"])
+            .current_dir(project.path())
+            .env("CARGO_TARGET_DIR", &target)
+            .output()
+            .unwrap()
+    };
+
+    let first = json(&run(), 0);
+    assert_eq!(first["status"], "pass", "{first}");
+    let built = std::fs::metadata(&bin).unwrap().modified().unwrap();
+
+    // The build script names the crate root, which contains `target/`: the files cargo writes
+    // there after linking must not make the binary stale.
+    let again = run();
+    json(&again, 0);
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        !said.contains("Compiling"),
+        "cargo rebuilt the host: {said}"
+    );
+    assert_eq!(
+        std::fs::metadata(&bin).unwrap().modified().unwrap(),
+        built,
+        "nothing changed, so the binary must not be rebuilt"
+    );
+}
+
+#[test]
 fn a_host_command_serves_its_tests_to_tear() {
     let root = repo_root();
     // Build the fixture once so --host has a binary.
@@ -742,16 +1040,34 @@ impl Drop for HostGuard {
     }
 }
 
+/// Reads tear's `tear: listening on <PATH> (TEAR_SOCKET_TOKEN=<TOKEN>)` banner, checks the
+/// address is the socket the test named, and returns the token the host must send.
 #[cfg(unix)]
-fn wait_for_socket(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !path.exists() {
+fn read_listen_token(stderr: &mut BufReader<std::process::ChildStderr>, path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut seen = String::new();
+    loop {
+        let mut line = String::new();
+        let read = stderr.read_line(&mut line).expect("read tear's stderr");
+        assert!(
+            read > 0,
+            "tear exited before it said where it listens; stderr: {seen}"
+        );
+        seen.push_str(&line);
+        if let Some(rest) = line.trim_end().strip_prefix("tear: listening on ") {
+            let (addr, token) = rest
+                .split_once(" (TEAR_SOCKET_TOKEN=")
+                .unwrap_or_else(|| panic!("tear printed no token: {rest:?}"));
+            assert_eq!(Path::new(addr), path, "tear printed {addr:?}");
+            let token = token
+                .strip_suffix(')')
+                .unwrap_or_else(|| panic!("unterminated token: {rest:?}"));
+            return token.to_owned();
+        }
         assert!(
             Instant::now() < deadline,
-            "tear never listened on {}",
-            path.display()
+            "tear never said where it listens; stderr: {seen}"
         );
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -783,32 +1099,42 @@ fn listen_waits_for_a_host_started_elsewhere() {
         if plant {
             args.push("--plant-bug");
         }
-        let run = Command::new(tear_bin())
+        let mut run = Command::new(tear_bin())
             .args(&args)
             .current_dir(&root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        wait_for_socket(&sock);
+        let mut stderr = BufReader::new(run.stderr.take().expect("tear's stderr"));
+        let token = read_listen_token(&mut stderr, &sock);
 
         let host = Command::new(&bin)
             .env("TEAR_SOCKET", &sock)
+            .env("TEAR_SOCKET_TOKEN", &token)
             .current_dir(&root)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut host = HostGuard(host);
-        let out = run.wait_with_output().unwrap();
+        let mut stdout = run.stdout.take().expect("tear's stdout");
+        let drained = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf).expect("read tear's stdout");
+            buf
+        });
+        let status = run.wait().unwrap();
+        let mut rest = String::new();
+        stderr.read_to_string(&mut rest).expect("tear's stderr");
+        let stdout = drained.join().expect("join stdout");
         assert_eq!(
-            out.status.code(),
+            status.code(),
             Some(code),
-            "plant={plant}: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            "plant={plant}: stdout={} stderr={rest}",
+            String::from_utf8_lossy(&stdout)
         );
-        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let rep: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(rep["testId"], "rust-counter", "{rep}");
         if plant {
             assert_eq!(operator(&rep), "assert:count-agrees", "{rep}");
@@ -1017,4 +1343,25 @@ fn a_single_host_test_records_frames_and_stamps_its_steps() {
     assert_eq!(info["frameCount"], 4, "{info}");
     assert_eq!(info["artifacts"][0]["path"], "host/frames.jsonl", "{info}");
     assert_eq!(info["artifacts"][0]["frames"], 4, "{info}");
+}
+
+#[test]
+fn recording_refuses_to_replace_unrelated_project_files() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let source = project.write("host/main.ts", "export const app = true;");
+    let html = project.write("index.html", "<title>my app</title>");
+    let manifest = project.write("manifest.json", r#"{"name":"my app"}"#);
+    let out = project.tear(&["test", "counter.tear.ts", "--runs", "1", "--record", "."]);
+    assert!(source.is_file(), "removed host/main.ts: {}", said(&out));
+    assert_eq!(
+        std::fs::read_to_string(html).unwrap(),
+        "<title>my app</title>"
+    );
+    assert_eq!(
+        std::fs::read_to_string(manifest).unwrap(),
+        r#"{"name":"my app"}"#
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains("--record"), "{}", said(&out));
 }

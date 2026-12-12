@@ -20,12 +20,16 @@ pub mod tape;
 pub mod token;
 
 pub use failure_db::{FailureDbEntry, FailureOrigin};
+/// The generator module under a name that is not a keyword: `gen` is reserved in the Rust 2024
+/// edition, where the module is `r#gen` or, as the prelude exports it, `gens`.
+pub use gen as gens;
 pub use gen::{Arbitrary, Charset, Gen};
 pub use prng::{derive_subseed, mix64, SplitMix64, TAG_RUN_INDEX, TAG_TARGET};
 pub use runner::{
     lookup_profile, property, property_async, register_profile, AssumeRejected, AsyncProperty,
     CoverageResult, CoverageStatus, FailureReport, FailureStore, FailureSummary, NoEnv, Profile,
-    PropCx, Property, PropertyReport, ReportStatus, RunEnv, StatisticsEntry, TargetBest,
+    PropCx, Property, PropertyReport, ReportStatus, RunEnv, ShrinkPanicGuard, StatisticsEntry,
+    TargetBest,
 };
 pub use sample::{regenerate, sample, Sample, SampleError};
 pub use source::ChoiceSource;
@@ -33,4 +37,7 @@ pub use stats::{HealthCheck, StatsCollector};
 pub use tape::{
     atom_rank, rank_to_value, ChoiceAtom, DrawAbort, PlainTape, Span, SpanKind, MAX_TAPE_ATOMS,
 };
-pub use token::{decode_token, encode_token, DecodedToken, TokenDecodeError};
+pub use token::{
+    decode_token, encode_token, encode_token_with_identity, identity_id, reencode_token,
+    DecodedToken, PropertyIdentity, TokenDecodeError, TokenIdentity,
+};

@@ -563,21 +563,29 @@ const FLAG_HAS_CUSTOM_SWARM: u8 = 0x08;
 /// encode without it.
 const PHASE_HAS_STREAMS: u8 = 0x40;
 
-/// Decoded tpbt1_ replay token holding either tape kind.
+/// Decoded replay token holding either tape kind.
+///
+/// Stateful tokens are tpbt1_ and carry no identity (§7.1.1); a plain token may be a tpbt2_ one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedToken {
     pub version: u8,
     pub seed: u64,
     pub tape: Tape,
+    pub identity: Option<tear_pbt_core::TokenIdentity>,
 }
 
 impl DecodedToken {
     pub fn to_json(&self) -> Value {
-        json!({
+        // Stateful tokens predate the identity block; only a plain tpbt2_ token has one.
+        let mut out = json!({
             "version": self.version,
             "seed": self.seed.to_string(),
             "tape": self.tape.to_json(),
-        })
+        });
+        if let Some(identity) = &self.identity {
+            out["identity"] = identity.to_json();
+        }
+        out
     }
 }
 
@@ -747,7 +755,13 @@ pub fn decode_token(token: &str) -> Result<DecodedToken, TokenDecodeError> {
             version: dec.version,
             seed: dec.seed,
             tape: Tape::Plain(dec.tape),
+            identity: dec.identity,
         });
+    }
+    if frame.version != tear_pbt_core::token::VERSION_V1 {
+        return Err(TokenDecodeError(
+            "stateful tokens are tpbt1_ tokens and carry no identity block".to_owned(),
+        ));
     }
     let body = frame.body.as_slice();
     let mut pos = 0;
@@ -830,6 +844,7 @@ pub fn decode_token(token: &str) -> Result<DecodedToken, TokenDecodeError> {
     Ok(DecodedToken {
         version: frame.version,
         seed: frame.seed,
+        identity: None,
         tape: Tape::Stateful(StatefulTape {
             header: StatefulHeader {
                 ending_mode,

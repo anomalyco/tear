@@ -41,6 +41,12 @@ impl Writer {
         self.bytes.extend_from_slice(s.as_bytes());
     }
 
+    /// Fixed binary bytes, length-prefixed like a string (a reader uses `bytes(n)`).
+    pub fn bytes(&mut self, data: &[u8]) {
+        self.count(data.len());
+        self.bytes.extend_from_slice(data);
+    }
+
     pub fn opt_str(&mut self, s: Option<&str>) {
         self.bool(s.is_some());
         if let Some(s) = s {
@@ -137,6 +143,11 @@ impl<'a> Reader<'a> {
     pub fn str(&mut self) -> Res<String> {
         let n = self.count()?;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "a string is not UTF-8".to_owned())
+    }
+
+    /// `n` binary bytes, length-checked against the message.
+    pub fn bytes(&mut self, n: usize) -> Res<Vec<u8>> {
+        Ok(self.take(n)?.to_vec())
     }
 
     pub fn opt_u64(&mut self) -> Res<Option<u64>> {

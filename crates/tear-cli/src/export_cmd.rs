@@ -1,4 +1,4 @@
-//! tear export: compiles a tpbt1_ replay token from a *.tear.ts test into a standalone
+//! tear export: compiles a tpbt1_/tpbt2_ replay token from a *.tear.ts test into a standalone
 //! static Vitest (@tear/vitest-pool), Jest (@tear/jest-runner), or Bun (@tear/bun-runner)
 //! regression test that replays the recorded actions through the test itself.
 
@@ -20,7 +20,7 @@ use tear_run::ServiceStepRecord;
 const TICK: char = '\u{60}';
 
 pub const EXPORT_HELP: &str = "\
-tear export - compile a tpbt1_ replay token into a standalone Vitest, Jest, or Bun regression test
+tear export - compile a tpbt1_/tpbt2_ replay token into a standalone Vitest, Jest, or Bun regression test
 
 USAGE:
   tear export <FILE> [TEST] --replay <TOKEN> [OPTIONS]
@@ -34,7 +34,7 @@ SUPPORTED FILES:
   *.tear.tsx / *.tear.jsx    Single-file component tests (emits openComponent)
 
 OPTIONS:
-  --replay <TOKEN>           tpbt1_ replay token to compile into a static test
+  --replay <TOKEN>           tpbt1_/tpbt2_ replay token to compile into a static test
   --from-record <DIR>        Read file, token, test, bug, and conditions from <DIR>/manifest.json
   --runner <vitest|jest|bun> Target test framework (default: vitest)
   --out <FILE>               Write generated test to FILE (default: stdout; not with --pins)

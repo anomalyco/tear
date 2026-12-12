@@ -27,7 +27,9 @@ and run as the host.
 OPTIONS:
   --runs <N>          Trials in a batch; with --seeds, trials for each seed (default: 50)
   --time <DURATION>   Stop starting new trials once this much time has passed: 30s, 5m, 1h
-                      (a trial in progress finishes and shrinking still completes)
+                      (a trial in progress finishes and shrinking still completes).
+                      If the budget ends before a test's first trial, that test
+                      executed no trials and is inconclusive (exit 2)
   --progress          Print progress to stderr at most once a second (also on when stderr is
                       a terminal and output isn't --json)
   --seed <N>          64-bit seed (mutually exclusive with --seeds)
@@ -41,6 +43,7 @@ OPTIONS:
   --masks <MODE>      Known bugs: skip (default), stop or run
   --keep-going        Continue after a failure to collect distinct failure identities
   --quiet-runs <N>    With --keep-going, stop after N runs in a row with no new identity
+                      (single-host tests only; a system takes --keep-going without it)
   --no-shrink         Don't shrink failing runs
   --max-trials <N>    Maximum shrink trials
   --max-stalls <N>    Maximum consecutive non-improving shrink trials
@@ -59,8 +62,12 @@ OPTIONS:
   --jobs <N>          Tests run at once, counted in processes (default: the number of CPUs); a
                       MySQL host is two (its host and its server); one system alone runs its trials
                       on up to N workers
-  --listen <PATH>     Don't start the host: wait for one started elsewhere to dial this Unix
-                      socket (give it TEAR_SOCKET=<PATH>); one test, a host process suite
+  --listen <ADDR>     Don't start the host: wait for one started elsewhere to dial in. ADDR is a
+                      Unix socket path or a loopback TCP address (127.0.0.1:PORT, localhost:PORT,
+                      [::1]:PORT; port 0 picks one and is printed); start the host with
+                      TEAR_SOCKET=<the printed address> and TEAR_SOCKET_TOKEN=<the printed token>,
+                      which its hello must carry. One test: with no target, the one the dialing
+                      host serves (--test picks it)
   --conditions <C>    Export conditions for every Bun process of a *.tear.ts, *.system.ts or
                       *.tear.tsx file (comma-separated or repeated)
   --json              Emit structured JSON on stdout
@@ -70,7 +77,7 @@ OPTIONS:
 EXIT CODES:
   0  every test passed
   1  a test failed
-  2  inconclusive (a shrink of a token that passes, a broken run)
+  2  inconclusive (a shrink of a token that passes, a broken run, a test that executed no trials)
   3  usage, build or infrastructure error
 
 EXAMPLES:
@@ -260,6 +267,10 @@ fn seed_line(seed: &tear_run::test::SeedReport) -> String {
             "  seed {}: FAIL ({} runs, {steps} steps) token={t}",
             seed.seed, seed.runs
         ),
+        None if seed.runs == 0 => format!(
+            "  seed {}: unknown ({} runs, {steps} steps)",
+            seed.seed, seed.runs
+        ),
         None => format!(
             "  seed {}: pass ({} runs, {steps} steps)",
             seed.seed, seed.runs
@@ -272,7 +283,13 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
     let passed = rep.runs_executed.saturating_sub(rep.failed_runs);
     let failed = rep.failure.is_some() || rep.failed_runs > 0;
     let masked = !rep.masked_bugs.is_empty();
-    let verdict = if failed { Verdict::Fail } else { Verdict::Pass };
+    let verdict = if failed {
+        Verdict::Fail
+    } else if rep.runs_executed == 0 {
+        Verdict::Unknown
+    } else {
+        Verdict::Pass
+    };
     let id = if rep.test_id.is_empty() {
         "?"
     } else {

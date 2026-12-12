@@ -27,6 +27,7 @@ export const HEALTH_CHECKS: readonly HealthCheckCode[] = [
 /** What a run is told before it starts (`RunConfig` in the core). */
 export interface CoreRunConfig {
   readonly testId: string;
+  readonly testFile: string | null;
   readonly profile: {
     readonly name: string;
     readonly maxRuns: number;
@@ -204,7 +205,7 @@ export class CoreRun {
   constructor(cfg: CoreRunConfig) {
     const w = writer.reset();
     const p = cfg.profile;
-    w.str(cfg.testId).str(p.name).u32(p.maxRuns).u32(p.targetSteps).u32(p.maxShrinkTrials).u32(p.maxShrinkStalls);
+    w.str(cfg.testId).optStr(cfg.testFile).str(p.name).u32(p.maxRuns).u32(p.targetSteps).u32(p.maxShrinkTrials).u32(p.maxShrinkStalls);
     w.optU64(p.slowCaseMs === null ? null : BigInt(Math.max(0, Math.floor(p.slowCaseMs))));
     w.optU64(p.totalGenerationTimeoutMs === null ? null : BigInt(Math.max(0, Math.floor(p.totalGenerationTimeoutMs))));
     w.u64(cfg.seed).optStr(cfg.replay);

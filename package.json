@@ -1,5 +1,6 @@
 {
   "name": "tear-workspace",
+  "license": "MIT",
   "private": true,
   "workspaces": [
     "pbt/typescript",

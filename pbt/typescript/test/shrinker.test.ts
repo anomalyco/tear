@@ -22,7 +22,7 @@ describe("Shrinker & 5-phase execution loop", () => {
     }
     expect(caught).toBeInstanceOf(PropertyFailureError);
     expect(caught!.minimalArgs).toEqual([0, 1000]);
-    expect(caught!.token?.startsWith("tpbt1_")).toBe(true);
+    expect(caught!.token?.startsWith("tpbt2_")).toBe(true);
   });
 
   test("deletes elements from a full array followed by more fields (§6.2 Pass 3, D19)", () => {
@@ -121,7 +121,7 @@ describe("Shrinker & 5-phase execution loop", () => {
     }
     expect(flaky).toBeInstanceOf(HealthCheckError);
     expect(flaky!.code).toBe("FlakyFailure");
-    expect(flaky!.message).toContain("PBT_REPLAY=tpbt1_");
+    expect(flaky!.message).toContain("PBT_REPLAY=tpbt2_");
   });
 
   test("formats collect() statistics table in canonical §8.3 order", () => {

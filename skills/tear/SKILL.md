@@ -5,9 +5,9 @@ description: Add tear tests to a project and read their failures. Property-based
 
 # tear
 
-tear finds bugs by generating inputs (property tests) or sequences of actions (model tests) against **your real code**, then **shrinks** any failure to a minimal case and prints a **replay token** (`tpbt1_…`) that reproduces it exactly. Nothing is mocked except external services, which tear stands in for at the network boundary.
+tear finds bugs by generating inputs (property tests) or sequences of actions (model tests) against **your real code**, then **shrinks** any failure to a minimal case and prints a **replay token** (`tpbt2_…` for property tests, `tpbt1_…` for model tests) that reproduces it exactly. Nothing is mocked except external services, which tear stands in for at the network boundary.
 
-The examples below are TypeScript. For Rust and Swift, follow the linked pages and examples. Docs (the book): https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs — start with `start/choosing-a-layer.mdx`.
+The examples below are TypeScript. For Rust, Swift and Kotlin (including iOS and Android apps), follow the linked pages and examples. Docs (the book): https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs — start with `start/choosing-a-layer.mdx`.
 
 ## Work in passes
 
@@ -43,7 +43,7 @@ If you can say what's right **for one input without knowing any history**, write
 ## Install
 
 - **TypeScript** (npm, pnpm, yarn or bun, whichever the project uses): `npm i -D @anomaly/tear`. It ships the `tear` CLI (`npx tear --version`) and `@anomaly/tear/pbt` (+ `/pbt/bun`, `/pbt/vitest`, `/pbt/jest`, `/pbt/node`), `/mbt` and `/host/*`. Model tests also need [Bun](https://bun.sh) on PATH.
-- **Rust and Swift**: see the [installation page](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/start/installation.mdx). Use the Git dependency line it gives, never a `path =` dependency on a tear checkout you find on the machine, and don't run `tear init` inside an existing project.
+- **Rust, Swift and Kotlin**: see the [installation page](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/start/installation.mdx). Rust and Swift take the dependency line it gives, never a `path =` dependency on a tear checkout you find on the machine; a Kotlin host is a Gradle project that `includeBuild`s a tear checkout's `hosts/kotlin`. Don't run `tear init` inside an existing project.
 - `tear doctor` checks the toolchains.
 
 ## Property tests
@@ -67,7 +67,7 @@ propTest(
 ```
 
 - `property(gen1, gen2, …, (a, b, …, cx) => …)`; `propTest(name, options?, prop)` registers one test that runs pinned examples, saved failures, 100 random cases and the shrinker.
-- Generators: `gen.int({min,max})`, `gen.float64()`, `gen.boolean()`, `gen.string({ maxLength, charset })`, `gen.stringOf(gen.char(), …)`, `gen.constantFrom(…)`, `gen.oneOf(…)`, `gen.array(g, { minLength, maxLength })`, `gen.uniqueArray`, `gen.tuple(…)`, `gen.record({ … })`, `gen.option(g)`, `g.map(f)`, `g.filter(p)`, `gen.recursive`. `assume(cond)` discards an input; `cx.collect(label)` reports the input mix.
+- Generators: `gen.int({min,max})`, `gen.float64()`, `gen.bool()`, `gen.string({ maxLength, charset })`, `gen.stringOf(gen.char(), …)`, `gen.constantFrom(…)`, `gen.oneOf(…)`, `gen.array(g, { minLength, maxLength })`, `gen.uniqueArray`, `gen.tuple(…)`, `gen.record({ … })`, `gen.option(g)`, `g.map(f)`, `g.filter(p)`, `gen.recursive`. `assume(cond)` discards an input; `cx.collect(label)` reports the input mix.
 - Async properties work (`async (x) => { … }`). Options: `{ seed, maxRuns, timeout, profile }`.
 - Keep inputs **small** so collisions and boundaries happen often: integers in 0..10 for intervals or indexes, a handful of distinct keys for a cache or map, short lists. A range like 0..1,000,000 almost never produces two equal endpoints, so an off-by-one at the boundary survives. Build valid inputs with `map` rather than filtering most of them away.
 - Check the function's **whole contract**, not one symptom: for `mergeIntervals`, the output is sorted, non-overlapping, covers every input point *and* covers nothing outside the inputs.
@@ -77,7 +77,7 @@ Rust (`tear-pbt`, `#[tear_pbt::test]` under `cargo test`): [pbt/rust.mdx](https:
 
 ### Reading a property failure
 
-The runner shows `Verdict`, the seed, `Minimal counterexample`, `Saved to: .tear-failures/<test>.jsonl` and `Replay natively: PBT_REPLAY=tpbt1_… <runner command> -t '<name>$'`. Rerun that line to reproduce the one failing input; `PBT_SEED=<seed>` reruns the whole search. Add `.tear-failures/` to `.gitignore`; once a bug is fixed, pin its minimal input with `.example([...])`. `PBT_PROFILE=nightly` runs 1,000 cases.
+The runner shows `Verdict`, the seed, `Minimal counterexample`, `Saved to: .tear-failures/<test>.jsonl` and `Replay natively: PBT_REPLAY=tpbt2_… <runner command> -t '<name>$'`. Rerun that line to reproduce the one failing input; a token carries the property's identity and is refused by another property, so replay one property per process; `PBT_SEED=<seed>` reruns the whole search. Add `.tear-failures/` to `.gitignore`; once a bug is fixed, pin its minimal input with `.example([...])`. `PBT_PROFILE=nightly` runs 1,000 cases.
 
 ## Hosts
 
@@ -91,8 +91,8 @@ A model test never calls your code directly: it talks to **hosts**. A host wraps
 | `browser()` from `@anomaly/tear-browser` | A UI component or page in real Chromium (`*.tear.tsx`) | [browser.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/browser.mdx), [components.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/components.mdx) |
 | `cloudflare()` from `@anomaly/tear-cloudflare` | Workers, Durable Objects, D1 and KV in `workerd` | [cloudflare.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/cloudflare.mdx) |
 | `mysqlServer()` from `@anomaly/tear/host/db` | Real MySQL, with each statement a choice point | [databases.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/databases.mdx) |
-| Rust `tear-host`, Swift `TearHost` | A host written in Rust or Swift | [rust-api.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/rust-api.mdx), [hosts.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/hosts.mdx), example [counter](https://github.com/anomalyco/tear/tree/dev/examples/counter), [ledger](https://github.com/anomalyco/tear/tree/dev/examples/ledger) |
-| Any process, via `tear test --host 'cmd'` | Anything that speaks tear's JSON-lines host protocol | [host-protocol.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx) |
+| Rust `tear-host`, Swift `TearHost`, Kotlin `tear-host` | A host written in Rust, Swift (iOS Simulator/device) and Kotlin (Android/Compose); a phone or simulator host dials in with `--listen` | [rust-api.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/rust-api.mdx), [hosts.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/hosts.mdx), [mobile.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/mobile.mdx), example [counter](https://github.com/anomalyco/tear/tree/dev/examples/counter), [ledger](https://github.com/anomalyco/tear/tree/dev/examples/ledger) |
+| Any process, via `tear test --host 'cmd'` or `--listen ADDR` | Anything that speaks tear's JSON-lines host protocol (spawned or dialing in over Unix socket / loopback TCP) | [host-protocol.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx) |
 | Fake services (`services: ["llm"]`) | Stand-ins for external APIs the app calls, answered by the test | [external-services.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/external-services.mdx), example [llm-chat](https://github.com/anomalyco/tear/tree/dev/examples/llm-chat) |
 
 Use a local host until you need more: one app in one process covers most first tests. Reach for process hosts and a system (`*.system.ts`, several hosts plus `links`) when the bug lives between processes.
@@ -196,7 +196,7 @@ This is the real output of the example above against a queue whose `claimNext` a
 ## CLI essentials
 
 ```sh
-tear test [FILE|--host 'cmd'] [--test ID] [--runs N] [--seed S] [--max-steps N] [--time 5m --progress]
+tear test [FILE|--host 'cmd'|--listen PATH|127.0.0.1:PORT] [--test ID] [--runs N] [--seed S] [--max-steps N] [--time 5m --progress]
           [--schedule random|pct] [--concurrency N] [--plant-bug | --fixed]
           [--replay TOKEN [--twice]] [--record DIR] [--json]
 tear view DIR | tear view --explore FILE
@@ -218,3 +218,4 @@ tear doctor | tear skill
 | Browser component | [component-app](https://github.com/anomalyco/tear/tree/dev/examples/component-app) |
 | Rust host | [counter](https://github.com/anomalyco/tear/tree/dev/examples/counter) |
 | Swift host | [ledger/hosts/swift](https://github.com/anomalyco/tear/tree/dev/examples/ledger/hosts/swift) |
+| Kotlin host | [ledger/hosts/kotlin](https://github.com/anomalyco/tear/tree/dev/examples/ledger/hosts/kotlin) |

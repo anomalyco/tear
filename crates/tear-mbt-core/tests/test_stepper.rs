@@ -6,12 +6,13 @@ mod single;
 
 use serde_json::{json, Value};
 use single::{choice, named, Did, FakeApp};
-use tear_mbt_core::run::{HostError, Opened};
+use tear_mbt_core::run::{HostError, Idle, Opened};
 use tear_mbt_core::tape::{decode_token, StepFrame, StepPhase, Tape};
-use tear_mbt_core::test::{ChoiceWire, OpenCall, TestInfo};
+use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, TestInfo};
 use tear_mbt_core::HostAdapter;
 use tear_mbt_core::{
-    BootOutcome, GuidedConfig, StepCommand, StepNext, StepOutcome, TestStepper, TraceStep,
+    BootOutcome, GuidedConfig, GuidedFailureKind, Masks, StepCommand, StepNext, StepOutcome,
+    TestStepper, TraceStep,
 };
 use tear_pbt_core::{ChoiceAtom, PlainTape};
 
@@ -75,7 +76,7 @@ impl FakeApp for Branch {
     }
 }
 
-fn boot(stepper: &mut TestStepper<'_>, host: &mut single::Adapter<Branch>) -> BootOutcome {
+fn boot<T: FakeApp>(stepper: &mut TestStepper<'_>, host: &mut single::Adapter<T>) -> BootOutcome {
     loop {
         match stepper.next() {
             StepNext::Need(need) => stepper.report(host.answer(need)),
@@ -85,7 +86,7 @@ fn boot(stepper: &mut TestStepper<'_>, host: &mut single::Adapter<Branch>) -> Bo
     }
 }
 
-fn step(stepper: &mut TestStepper<'_>, host: &mut single::Adapter<Branch>) -> StepOutcome {
+fn step<T: FakeApp>(stepper: &mut TestStepper<'_>, host: &mut single::Adapter<T>) -> StepOutcome {
     loop {
         match stepper.next() {
             StepNext::Need(need) => stepper.report(host.answer(need)),
@@ -95,7 +96,7 @@ fn step(stepper: &mut TestStepper<'_>, host: &mut single::Adapter<Branch>) -> St
     }
 }
 
-fn close(stepper: &mut TestStepper<'_>, host: &mut single::Adapter<Branch>) {
+fn close<T: FakeApp>(stepper: &mut TestStepper<'_>, host: &mut single::Adapter<T>) {
     stepper.send(StepCommand::Close);
     loop {
         match stepper.next() {
@@ -206,4 +207,222 @@ fn a_live_stepper_replays_a_concurrent_round() {
     assert_eq!(round.len(), 2);
     let failure = stepped.failure.expect("the round's failing peer fails it");
     assert_eq!(failure.origin("branch").operator, "assert:branch-broke");
+}
+
+#[derive(Default)]
+struct ReplyBroke {
+    done: bool,
+}
+
+impl FakeApp for ReplyBroke {
+    fn test(&self) -> TestInfo {
+        TestInfo {
+            id: "reply-branch".to_owned(),
+            description: None,
+            max_steps: Some(4),
+            bug: None,
+            services: None,
+            hosts: vec!["app".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        Ok(vec![choice(json!({ "kind": "ok" }))])
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        self.done = true;
+        Ok(Did::ok(json!({ "ok": true })))
+    }
+
+    fn reply(&mut self) -> Result<Idle, HostError> {
+        Err(HostError::assertion(named(
+            "reply-broke",
+            "the reply hook ran",
+        )))
+    }
+}
+
+#[test]
+fn a_live_stepper_runs_the_reply_phase_and_reports_its_failure() {
+    let cfg = GuidedConfig::new().with_test("reply-branch");
+    let mut host = single::Adapter::new(ReplyBroke::default());
+    let mut stepper = TestStepper::new(&cfg, 1);
+    let _ = boot(&mut stepper, &mut host);
+    stepper.send(StepCommand::Step {
+        choice: 0,
+        frame: None,
+    });
+    let stepped = step(&mut stepper, &mut host);
+    let failure = stepped.failure.expect("the reply failure is reported");
+    assert_eq!(
+        failure.origin("reply-branch").operator,
+        "assert:reply-broke"
+    );
+    let GuidedFailureKind::Assert {
+        phase, step, name, ..
+    } = &failure
+    else {
+        panic!("the reply failure is an assertion: {failure:?}");
+    };
+    assert_eq!(phase, "reply");
+    assert_eq!(step, &Some(0));
+    assert_eq!(name, "reply-broke");
+    assert_eq!(stepped.step.index, 0);
+}
+
+#[derive(Default)]
+struct ReplyThenCheck {
+    done: bool,
+    replied: bool,
+    saw_replied_call: bool,
+}
+
+impl FakeApp for ReplyThenCheck {
+    fn test(&self) -> TestInfo {
+        TestInfo {
+            id: "reply-then-check".to_owned(),
+            description: None,
+            max_steps: Some(4),
+            bug: None,
+            services: None,
+            hosts: vec!["app".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn choices(&mut self, _now_ns: u64, calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        if calls.iter().any(|c| c.id == "llm#1") {
+            self.saw_replied_call = true;
+        }
+        if self.done {
+            return Ok(Vec::new());
+        }
+        Ok(vec![choice(json!({ "kind": "ok" }))])
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        self.done = true;
+        Ok(Did::ok(json!({ "ok": true })))
+    }
+
+    fn reply(&mut self) -> Result<Idle, HostError> {
+        self.replied = true;
+        Ok(Idle {
+            state: Some(json!({ "replied": true })),
+            calls: vec![single::open_call("llm#1", "llm", "chat", "/v1/chat")],
+            ..Idle::default()
+        })
+    }
+
+    fn check(&mut self) -> Vec<FailureWire> {
+        if self.replied || !self.done {
+            Vec::new()
+        } else {
+            vec![named("saw-no-reply", "check ran before the reply phase")]
+        }
+    }
+}
+
+#[test]
+fn a_live_stepper_checks_after_the_reply_phase() {
+    let cfg = GuidedConfig::new().with_test("reply-then-check");
+    let mut host = single::Adapter::new(ReplyThenCheck::default());
+    let mut stepper = TestStepper::new(&cfg, 1);
+    let _ = boot(&mut stepper, &mut host);
+    stepper.send(StepCommand::Step {
+        choice: 0,
+        frame: None,
+    });
+    let stepped = step(&mut stepper, &mut host);
+    assert!(stepped.failure.is_none(), "{:?}", stepped.failure);
+    assert_eq!(stepped.step.state, Some(json!({ "replied": true })));
+    assert!(host.0.saw_replied_call, "choices saw the replied open call");
+    assert_eq!(stepped.step.index, 0);
+}
+
+#[derive(Default)]
+struct ReplyKnownBug {
+    done: bool,
+    check_after_act: bool,
+}
+
+impl FakeApp for ReplyKnownBug {
+    fn test(&self) -> TestInfo {
+        TestInfo {
+            id: "reply-known".to_owned(),
+            description: None,
+            max_steps: Some(4),
+            bug: None,
+            services: None,
+            hosts: vec!["app".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        Ok(vec![choice(json!({ "kind": "ok" }))])
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        self.done = true;
+        Ok(Did::ok(json!({ "ok": true })))
+    }
+
+    fn reply(&mut self) -> Result<Idle, HostError> {
+        Err(HostError::assertion(single::known("reply-known")))
+    }
+
+    fn check(&mut self) -> Vec<FailureWire> {
+        if self.done {
+            self.check_after_act = true;
+        }
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_live_stepper_masks_a_known_bug_from_the_reply_phase() {
+    let cfg = GuidedConfig::new()
+        .with_test("reply-known")
+        .with_masks(Masks::Skip);
+    let mut host = single::Adapter::new(ReplyKnownBug::default());
+    let mut stepper = TestStepper::new(&cfg, 1);
+    let _ = boot(&mut stepper, &mut host);
+    stepper.send(StepCommand::Step {
+        choice: 0,
+        frame: None,
+    });
+    let stepped = step(&mut stepper, &mut host);
+    assert!(stepped.failure.is_none(), "{:?}", stepped.failure);
+    assert!(stepped.choices.is_empty());
+    assert!(
+        !host.0.check_after_act,
+        "check is skipped for a masked reply failure"
+    );
 }

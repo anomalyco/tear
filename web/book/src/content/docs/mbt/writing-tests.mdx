@@ -162,7 +162,7 @@ An **open call** is what a stand-in service has received:
 | `service` | The fake service's name (`"llm"`). |
 | `method`, `path` | The request line. |
 | `headers` | `Record<string, string \| string[]>`. |
-| `body` | Parsed JSON when the content type says JSON, a string when it's UTF-8, else `{ bytes }` with base64. |
+| `body` | Parsed JSON when the content type says JSON and the protocol allows it (newlines compacted away), a string when it's UTF-8 (including JSON it forbids: duplicate keys, `__proto__`, `-0`), else `{ bytes }` with base64. |
 | `started` | Whether the app has sent anything yet. A connection can open before its request. |
 
 ## Choices read the app

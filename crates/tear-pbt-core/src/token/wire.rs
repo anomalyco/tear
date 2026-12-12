@@ -1,4 +1,4 @@
-//! Low-level wire primitives for tpbt1_ tokens: CRC-32C, minimal ULEB128, and strict base64url (§7.2–§7.4).
+//! Low-level wire primitives for replay tokens (tpbt2_/tpbt1_): CRC-32C, minimal ULEB128, and strict base64url (§7.2–§7.4).
 
 use crate::token::TokenDecodeError;
 

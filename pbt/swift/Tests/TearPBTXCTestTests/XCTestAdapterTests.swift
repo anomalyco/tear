@@ -43,7 +43,7 @@ final class XCTestAdapterTests: XCTestCase {
 
         XCTAssertNotNil(cap.message)
         XCTAssertTrue(cap.message?.contains("Minimal counterexample:\n    15") == true)
-        XCTAssertTrue(cap.message?.contains("PBT_REPLAY=tpbt1_") == true)
+        XCTAssertTrue(cap.message?.contains("PBT_REPLAY=tpbt2_") == true)
         XCTAssertEqual(cap.attachments.map(\.name), ["replay-token.txt"])
 
         // 3. maxRuns caps this property without building a Profile.

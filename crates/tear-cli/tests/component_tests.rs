@@ -95,6 +95,19 @@ fn a_component_test_runs_and_its_planted_bug_is_found_and_replayed() {
 }
 
 #[test]
+fn a_component_test_with_zero_time_runs_nothing_and_is_unknown() {
+    let project = Project::new();
+    project.install("counter.tear.tsx", fixtures::COMPONENT);
+
+    let no_runs = json(
+        &project.tear(&["test", "counter.tear.tsx", "--time", "0s"]),
+        2,
+    );
+    assert_eq!(no_runs["status"], "unknown", "{no_runs}");
+    assert_eq!(no_runs["runs"], 0, "{no_runs}");
+}
+
+#[test]
 fn a_failing_component_build_exits_3_with_the_builds_output() {
     let project = Project::new();
     component_with_build(

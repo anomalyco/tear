@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { describe, expect, test } from "bun:test";
 import {
   ChoiceAtom,
@@ -43,7 +44,7 @@ describe("Self-tests using @tear/pbt properties", () => {
     ).check({ seed: 101n, failureDir: "none" });
   });
 
-  test("tpbt1_ token encoding and decoding round-trips arbitrary generated tapes", () => {
+  test("tpbt2_ token encoding and decoding round-trips arbitrary generated tapes", () => {
     const atomSpecGen = gen.tuple(
       gen.uint64({ min: 1n, max: 10000n }),
       gen.uint64({ min: 0n, max: 9999n }),
@@ -114,6 +115,15 @@ describe("checkProperty options", () => {
 });
 
 describe("Public API, environment variables, async properties & failure DB lifecycle", () => {
+  test("a fulfilled promise from another realm cannot satisfy an xfail example", async () => {
+    const resolved: Promise<void> = runInNewContext("Promise.resolve()");
+    const options = { seed: 1n, maxRuns: 2, failureDir: "none", env: {} };
+    const prop = property(gen.int(1, 2), (n) => n === 0 ? resolved : Promise.resolve());
+
+    await expect(prop.xfailExample([0]).run(options)).rejects.toMatchObject({ code: "UnexpectedPass" });
+    expect((await prop.example([0]).check(options)).status).toBe("passed");
+  });
+
   test("supports async callbacks with ambient assume/collect across await boundaries", async () => {
     let executed = 0;
     await property(

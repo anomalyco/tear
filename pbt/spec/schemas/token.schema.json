@@ -1,23 +1,63 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tear.dev/pbt/spec/schemas/token.schema.json",
-  "title": "Decoded tpbt1_ Replay Token",
+  "title": "Decoded Replay Token",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "version",
     "seed",
+    "identity",
     "tape"
   ],
   "properties": {
     "version": {
-      "const": 1
+      "enum": [
+        1,
+        2
+      ]
     },
     "seed": {
       "$ref": "tape.schema.json#/$defs/u64String"
     },
+    "identity": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/identity"
+        }
+      ]
+    },
     "tape": {
       "$ref": "tape.schema.json"
+    }
+  },
+  "$defs": {
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "file"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
     }
   }
 }

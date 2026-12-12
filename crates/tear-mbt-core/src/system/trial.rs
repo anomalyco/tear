@@ -169,10 +169,6 @@ struct StepExport {
     state: Option<Value>,
     snapshot: Option<Value>,
     service_step: Option<ExportServiceStep>,
-    switch_decisions: Vec<ReplayDecision>,
-    platform_decisions: BTreeMap<String, Vec<ReplayDecision>>,
-    runtime_decisions: BTreeMap<String, Vec<ReplayDecision>>,
-    db_decisions: BTreeMap<String, Vec<ReplayDecision>>,
 }
 
 type Fail = Box<SystemFailureKind>;
@@ -562,6 +558,13 @@ impl<'a> Trial<'a> {
         Ok(snap)
     }
 
+    // Reset connections can leave entries in calls, but cannot receive a reply.
+    fn open_calls(&self) -> impl Iterator<Item = &OpenCallState> {
+        self.calls
+            .iter()
+            .filter(|c| self.fabric.service_conn_open(c.conn))
+    }
+
     fn world(&self, step: usize, snapshots: &Map<String, Value>, events: &[Event]) -> World {
         let snapshots = snapshots
             .iter()
@@ -574,12 +577,7 @@ impl<'a> Trial<'a> {
         World {
             step: step as u64,
             snapshots,
-            calls: self
-                .calls
-                .iter()
-                .filter(|c| self.fabric.service_conn_open(c.conn))
-                .map(OpenCallState::to_wire)
-                .collect(),
+            calls: self.open_calls().map(OpenCallState::to_wire).collect(),
             events: events.to_vec(),
             deliveries: self.fabric.deliveries.clone(),
             now_ns: self.fabric.now,
@@ -933,18 +931,6 @@ impl<'a> Trial<'a> {
             export.snapshot = Some(Value::Object(snapshots.clone()));
             export.service_step = service_step;
         }
-        if self.capture_export {
-            let mut frame_for_streams = frame.clone();
-            self.record(&mut frame_for_streams);
-            let (switch_decisions, platform_decisions, runtime_decisions, db_decisions) =
-                split_export_streams(&frame_for_streams.streams);
-            if let Some(export) = &mut self.step_export {
-                export.switch_decisions = switch_decisions;
-                export.platform_decisions = platform_decisions;
-                export.runtime_decisions = runtime_decisions;
-                export.db_decisions = db_decisions;
-            }
-        }
         self.record(frame);
         let step = SystemStep {
             index,
@@ -1142,6 +1128,22 @@ impl<'a> Trial<'a> {
                 message: format!("no open call {call}"),
             }));
         };
+        // Count at delivery time: previous deliveries cannot tell us which other calls are
+        // open (they may have never received a reply, or have since been aborted).
+        let occurrence = if self.capture_export {
+            self.calls
+                .iter()
+                .take_while(|c| c.id != call)
+                .filter(|c| {
+                    c.service == state.service
+                        && c.method == state.method
+                        && c.path == state.path
+                        && self.fabric.service_conn_open(c.conn)
+                })
+                .count()
+        } else {
+            0
+        };
         let conn = state.conn;
         let meta = (
             state.service.clone(),
@@ -1174,6 +1176,7 @@ impl<'a> Trial<'a> {
         Ok(ExportServiceStep {
             service: meta.0,
             call: meta.3,
+            occurrence,
             method: meta.1,
             path: meta.2,
             part,
@@ -1359,10 +1362,13 @@ impl<'a> Trial<'a> {
     }
 
     fn pending_explained(&self) -> bool {
-        !self.calls.is_empty() || self.fabric.held_waiting() > 0
+        self.open_calls().next().is_some() || self.fabric.held_waiting() > 0
     }
 
     fn check_pending(&self, at_end: bool) -> Result<(), Fail> {
+        let Some(p) = self.pending.values().next() else {
+            return Ok(());
+        };
         if at_end {
             if self.rc.allow_pending {
                 return Ok(());
@@ -1370,14 +1376,11 @@ impl<'a> Trial<'a> {
         } else if self.pending_explained() || self.fabric.earliest_timer().is_some() {
             return Ok(());
         }
-        match self.pending.values().next() {
-            Some(p) => Err(Box::new(SystemFailureKind::PendingAct {
-                step: (p.sent.step as usize).saturating_sub(1),
-                host: p.sent.host.clone(),
-                tag: p.tag.clone(),
-            })),
-            None => Ok(()),
-        }
+        Err(Box::new(SystemFailureKind::PendingAct {
+            step: (p.sent.step as usize).saturating_sub(1),
+            host: p.sent.host.clone(),
+            tag: p.tag.clone(),
+        }))
     }
 }
 
@@ -1738,10 +1741,6 @@ pub(crate) async fn run_trial(
                 state: None,
                 snapshot: None,
                 service_step: None,
-                switch_decisions: Vec::new(),
-                platform_decisions: BTreeMap::new(),
-                runtime_decisions: BTreeMap::new(),
-                db_decisions: BTreeMap::new(),
             });
         }
         let start_ns = trial.fabric.now;
@@ -1795,6 +1794,9 @@ pub(crate) async fn run_trial(
         }
         if let Some(export) = trial.step_export.take() {
             let index = steps.len().saturating_sub(1);
+            // Use the finalized tape even when a failing hook returned early from run_step.
+            let (switch_decisions, platform_decisions, runtime_decisions, db_decisions) =
+                split_export_streams(&frame.streams);
             trial.export_steps.push(SystemExportStep {
                 index,
                 route: export.route,
@@ -1804,10 +1806,10 @@ pub(crate) async fn run_trial(
                 state: export.state,
                 snapshot: export.snapshot,
                 service_step: export.service_step,
-                switch_decisions: export.switch_decisions,
-                platform_decisions: export.platform_decisions,
-                runtime_decisions: export.runtime_decisions,
-                db_decisions: export.db_decisions,
+                switch_decisions,
+                platform_decisions,
+                runtime_decisions,
+                db_decisions,
             });
         }
         out_frames.push(frame);

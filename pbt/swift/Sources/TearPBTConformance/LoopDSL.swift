@@ -71,7 +71,8 @@ func handleLoopCase(_ c: JSONValue) throws -> JSONValue {
     var report: PropertyReport?
     var token: String?
     do {
-        report = try checkProperty(gen, config: config) { cx, val in
+        // No test file: the conformance token is the same in every host (§7.1.1).
+        report = try checkProperty(gen, config: config, fileID: "") { cx, val in
             if let a = assume, try evalFailurePredicate(val, pred: a) != nil {
                 try cx.assume(false)
             }

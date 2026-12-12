@@ -55,7 +55,7 @@ When sources disagree, this is the order of authority:
 | §4 Core generators | exact draw sequences for booleans, integers, floats, strings, collections and combinators, the 1-in-8 edge bias and its per-generator `edges` switch, and `label` |
 | §5 Test loop and profiles | the five phases, the `pr`/`nightly`/`replay` profiles, `assume`, targeting, and `sample` / `regenerate` for drawing values without a property |
 | §6 Shrinking | the shortlex order, the passes in exact candidate order, budgets, failure identity, flaky detection |
-| §7 Replay tokens | the `tpbt1_` binary layout, LEB128 tapes, CRC-32C, validation, and the flag bits reserved to model-based testing |
+| §7 Replay tokens | the `tpbt2_` binary layout, LEB128 tapes, CRC-32C, validation, and the flag bits reserved to model-based testing |
 | §8 Failure database, health checks, statistics | `.tear-failures/` files, exact health-check thresholds, the `collect` table format, coverage requirements and their statistical rule |
 | §12 Adapter contract | environment variables, the six report sections, how adapters signal failure, the property report `check()` returns |
 | §13 Runner protocol | the JSON-lines protocol and the fixture DSL |
@@ -132,7 +132,7 @@ The Rust and Swift runners are started with `cargo run` and `swift run`, so the 
 → { "op": "hello", "protocolVersion": 1 }
 ← { "ok": true, "language": "typescript", "capabilities": ["prng", "generators", "tokens", "targeting", "shrinking", "loop", "int128", "nonzero", "float32", "loop-seed", "loop-profile", "loop-test-ids"] }
 → { "op": "run_case", "family": "shrinking", "case": { … } }
-← { "id": "<case id>", "ok": true, "result": { "minimalValue": …, "minimalTape": …, "minimalToken": "tpbt1_…", "secondaryMinimalValues": [] } }
+← { "id": "<case id>", "ok": true, "result": { "minimalValue": …, "minimalTape": …, "minimalToken": "tpbt2_…", "secondaryMinimalValues": [] } }
 ```
 
 Diagnostics go to stderr; stdout carries only protocol lines. §13.1 gives the exact result shape for every family.

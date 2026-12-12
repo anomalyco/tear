@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // The ABI's version; it changes whenever a call or message changes.
-#define TEAR_PBT_ABI_VERSION 1
+#define TEAR_PBT_ABI_VERSION 2
 
 // The status a call returns when it fails; the output's message says why.
 #define TEAR_PBT_ERROR UINT32_MAX
@@ -48,12 +48,14 @@ uint64_t tear_pbt_replay_clamp(uint64_t value,
                                uint64_t new_width,
                                uint64_t new_toward);
 
-// Encodes a token. Input: atoms; message `u64` seed, spans. Output: the token (0), or why the
-// tape can't be encoded ([`ERROR`]).
+// Encodes a token. Input: atoms; message `u64` seed, `str` name, `opt_str` file, spans.
+// An empty name means no identity. Output: the token (0), or why the tape can't be encoded
+// ([`ERROR`]).
 uint32_t tear_pbt_token_encode(uint32_t words, uint32_t len);
 
-// Decodes a token. Input: message: the token. Output: atoms; message `u8` version, `u64` seed,
-// spans (0), or the decode error (1).
+// Decodes a token, then re-encodes the decoded value. Input: message: the token. Output: atoms;
+// message `u8` version, `u64` seed, `bool` has identity, then `bytes16` id, `str` name and
+// `opt_str` file when it does, spans and the re-encoded token (0), or the decode error (1).
 uint32_t tear_pbt_token_decode(uint32_t len);
 
 // The failure file name stem for a test id (§8.1.2). Input and output: a string.

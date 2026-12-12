@@ -14,7 +14,18 @@ struct TokenAndFailureDBTests {
         let decoded = try decodeToken(encoded)
         #expect(decoded.seed == 0xDEAD_BEEF_CAFE_BABE)
         #expect(decoded.tape == plain)
-        #expect(encodeToken(seed: decoded.seed, tape: decoded.tape) == encoded)
+        #expect(decoded.identity == nil)
+        #expect(reencodeToken(decoded) == encoded)
+
+        let bound = encodeToken(
+            seed: 9, tape: plain,
+            identity: PropertyIdentity(name: "first int property", file: "pbt/swift/Tests/Props.swift")
+        )
+        let boundDecoded = try decodeToken(bound)
+        #expect(boundDecoded.identity?.name == "first int property")
+        #expect(boundDecoded.identity?.file == "pbt/swift/Tests/Props.swift")
+        #expect(boundDecoded.identity?.id == "123ea16042bd938c67f43cc84d992724")
+        #expect(reencodeToken(boundDecoded) == bound)
 
         // Flip last character -> CRC mismatch
         let corrupted = String(encoded.dropLast()) + (encoded.last == "A" ? "B" : "A")
@@ -30,7 +41,7 @@ struct TokenAndFailureDBTests {
             _ = try decodeToken(cut)
             Issue.record("expected a decode error")
         } catch {
-            #expect(error.description.contains("probably truncated or corrupted (\(cut.count - 6) characters after tpbt1_"))
+            #expect(error.description.contains("probably truncated or corrupted (\(cut.count - 6) characters after the prefix"))
         }
         do {
             _ = try decodeToken(String(long.prefix(6 + 8)))

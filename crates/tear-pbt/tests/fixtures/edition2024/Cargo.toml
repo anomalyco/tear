@@ -1,0 +1,12 @@
+[package]
+name = "tear-pbt-edition-2024-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "A compile check for tear-pbt from an edition-2024 crate, run by tests/edition_2024.rs"
+
+# Its own workspace: a standalone crate against this checkout, not a member of tear's.
+[workspace]
+
+[dev-dependencies]
+tear-pbt = { path = "../../.." }

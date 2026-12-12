@@ -149,7 +149,10 @@ impl PropCx<'_> {
     }
 
     /// Records a maximization score for guided Phase 4 hill-climbing (§5.4).
-    pub fn target(&mut self, score: f64, label: &str) {
+    ///
+    /// The label takes any string-like value, so a name built at runtime needs no borrow.
+    pub fn target(&mut self, score: f64, label: impl AsRef<str>) {
+        let label = label.as_ref();
         if !score.is_finite() {
             std::panic::resume_unwind(Box::new(UsageErrorMarker(format!(
                 "PropCx::target score for '{label}' must be finite, got {score}"
@@ -164,13 +167,16 @@ impl PropCx<'_> {
     }
 
     /// Records a statistics tag in the default "events" category (§8.3).
-    pub fn collect(&mut self, tag: &str) {
+    ///
+    /// The tag takes any string-like value (`String`, `&String`, `&str`, ...), so a label built
+    /// at runtime needs no borrow.
+    pub fn collect(&mut self, tag: impl AsRef<str>) {
         self.collect_in("events", tag);
     }
 
     /// Records a statistics tag in an explicit category (§8.3).
-    pub fn collect_in(&mut self, category: &str, tag: &str) {
-        self.push_event(category, tag);
+    pub fn collect_in(&mut self, category: impl AsRef<str>, tag: impl AsRef<str>) {
+        self.push_event(category.as_ref(), tag.as_ref());
     }
 
     /// Fails the current trial immediately with an explicit FailureOrigin (§6.4).

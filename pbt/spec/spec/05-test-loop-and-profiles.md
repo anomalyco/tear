@@ -11,7 +11,7 @@ Every property execution MUST run its phases in the exact order below (unless `P
      - If it passes, the property MUST fail immediately with `UnexpectedPass` (the regression guard is stale or the bug was fixed).
    - If a normal example fails, execution stops immediately and reports the failure (no shrinking is performed on user-pinned literal values).
 2. **Phase 2 — Failure Database Replay (`.tear-failures/<test-id>.jsonl`):**
-   - Loads persisted `tpbt1_` tokens for `<test-id>` in file order (§8.1).
+   - Loads persisted `tpbt2_` tokens for `<test-id>` in file order (§8.1).
    - Replays each token in Replay Mode (`bias_enabled = false`).
    - If any entry still fails, the engine transitions **immediately to Phase 5 (Shrinking)** on that entry (in case new shrink passes or code changes allow a smaller witness), updates the entry, and reports the failure.
    - Entries that now pass, are rejected, whose tape no longer fits the generator (the replay draw aborts) or whose token no longer decodes are pruned from `.tear-failures/<test-id>.jsonl` only after the **entire** test run (all phases) passes (§8.1).
@@ -22,10 +22,10 @@ Every property execution MUST run its phases in the exact order below (unless `P
      - Trial index `attempt` (`0, 1, 2, ...`) uses trial PRNG seed `derive_subseed(master_seed, u64(attempt), TAG_RUN_INDEX)`.
      - If the trial raises `FilterRejected` / `assume(false)`, `rejected_runs += 1` and `valid_runs` is unchanged (§5.3).
      - If the trial passes, `valid_runs += 1`, its coverage and `collect()` statistics are merged, and any `target(score, label)` observations update the archive (§5.4).
-     - If the trial fails, execution transitions **immediately to Phase 5 (Shrinking)** with `trial_seed = derive_subseed(master_seed, u64(attempt), TAG_RUN_INDEX)` recorded as the `tpbt1_` token seed (§7.1).
+     - If the trial fails, execution transitions **immediately to Phase 5 (Shrinking)** with `trial_seed = derive_subseed(master_seed, u64(attempt), TAG_RUN_INDEX)` recorded as the `tpbt2_` token seed (§7.1).
 4. **Phase 4 — Guided Targeting (`target(score, label)` Hill-Climbing):**
    - Runs **only** if at least one `target(score, label)` call was recorded during Phase 3 AND `profile.target_steps > 0`.
-   - Executes up to `profile.target_steps` hill-climbing mutations (§5.4). If any mutated tape fails the property at step `step`, execution transitions **immediately to Phase 5 (Shrinking)** with `trial_seed = derive_subseed(master_seed, u64(step), TAG_TARGET)` recorded as the `tpbt1_` token seed (§7.1).
+   - Executes up to `profile.target_steps` hill-climbing mutations (§5.4). If any mutated tape fails the property at step `step`, execution transitions **immediately to Phase 5 (Shrinking)** with `trial_seed = derive_subseed(master_seed, u64(step), TAG_TARGET)` recorded as the `tpbt2_` token seed (§7.1).
 5. **Phase 5 — Confirmation Replay & Shrinking (on Failure) OR Coverage Checks (on Pass):**
    - **On Failure:** Runs 1 confirmation replay (§6.5), shrinks via the 6-pass pipeline (§6.2), shrinks any secondary harvested bugs (§6.4), persists failing tokens to `.tear-failures/`, and fails the host test with the canonical report (§12.2).
    - **On Pass (0 failures across Phases 1–4):** Evaluates declared coverage requirements (`cover`, §8.4). If they hold, prunes resolved entries from `.tear-failures/<test-id>.jsonl`.
@@ -127,6 +127,6 @@ function regenerate(gen, token) -> value:
 ```
 
 - **Determinism.** `sample` is Phase 3 (§5.1) with no property body: the same seed gives the same values, tokens and labels in every language, and value `i` is the argument of the `i`-th valid Phase 3 trial of a one-generator property run with master seed `seed` whose body never calls `assume(false)`. Its token is the token that trial would get if it failed before shrinking.
-- **Tokens.** Sample tokens are ordinary `tpbt1_` plain tokens (§7): `PBT_REPLAY` replays one through a one-argument property, and `regenerate` returns the value. `regenerate` refuses a token whose atoms the generator does not read back exactly, so a token from another generator, or from a generator that has changed, fails loudly instead of returning a different value.
+- **Tokens.** Sample tokens are ordinary `tpbt2_` plain tokens (§7): `PBT_REPLAY` replays one through a one-argument property, and `regenerate` returns the value. `regenerate` refuses a token whose atoms the generator does not read back exactly, so a token from another generator, or from a generator that has changed, fails loudly instead of returning a different value.
 - **Seeds.** `seed` is any `u64`; TypeScript accepts a non-negative safe-integer `number` or a `bigint`.
 - **Fixtures.** `tokens` family, `mode: "sample"` (§13.1): the runner draws `sample(generator, seed, count)`, checks that `regenerate` returns sample `index`'s value, and returns that sample's token.

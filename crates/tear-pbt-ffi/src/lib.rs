@@ -24,7 +24,10 @@ use std::sync::{Mutex, MutexGuard};
 use codec::{Reader, Res, Writer};
 use tear_pbt_core::prng::SplitMix64;
 use tear_pbt_core::tape::rank_to_value;
-use tear_pbt_core::{decode_token, encode_token, failure_db, mix64, ChoiceAtom};
+use tear_pbt_core::{
+    decode_token, encode_token, encode_token_with_identity, failure_db, mix64, reencode_token,
+    ChoiceAtom, PropertyIdentity,
+};
 
 pub use objects::{
     tear_pbt_archive_best, tear_pbt_archive_free, tear_pbt_archive_merge, tear_pbt_archive_new,
@@ -37,7 +40,7 @@ pub use property::{tear_pbt_run_free, tear_pbt_run_new, tear_pbt_run_next, tear_
 compile_error!("the scratch and output areas are little-endian u64 words");
 
 /// The ABI's version; it changes whenever a call or message changes.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// The status a call returns when it fails; the output's message says why.
 pub const ERROR: u32 = u32::MAX;
@@ -230,24 +233,33 @@ pub extern "C" fn tear_pbt_replay_clamp(
     })
 }
 
-/// Encodes a token. Input: atoms; message `u64` seed, spans. Output: the token (0), or why the
-/// tape can't be encoded ([`ERROR`]).
+/// Encodes a token. Input: atoms; message `u64` seed, `str` name, `opt_str` file, spans.
+/// An empty name means no identity. Output: the token (0), or why the tape can't be encoded
+/// ([`ERROR`]).
 #[no_mangle]
 pub extern "C" fn tear_pbt_token_encode(words: u32, len: u32) -> u32 {
     entry(ERROR, || {
         let (words, msg) = input(words, len)?;
         let mut r = Reader::new(&msg);
         let seed = r.u64()?;
+        let name = r.str()?;
+        let file = r.opt_str()?;
         let tape = codec::tape(&words, r.spans()?)?;
+        let token = if name.is_empty() {
+            encode_token(seed, &tape)
+        } else {
+            encode_token_with_identity(seed, &tape, &PropertyIdentity::new(name, file))
+        };
         let mut w = Writer::default();
-        w.str(&encode_token(seed, &tape));
+        w.str(&token);
         output(&[], &w.bytes);
         Ok(0)
     })
 }
 
-/// Decodes a token. Input: message: the token. Output: atoms; message `u8` version, `u64` seed,
-/// spans (0), or the decode error (1).
+/// Decodes a token, then re-encodes the decoded value. Input: message: the token. Output: atoms;
+/// message `u8` version, `u64` seed, `bool` has identity, then `bytes16` id, `str` name and
+/// `opt_str` file when it does, spans and the re-encoded token (0), or the decode error (1).
 #[no_mangle]
 pub extern "C" fn tear_pbt_token_decode(len: u32) -> u32 {
     entry(ERROR, || {
@@ -258,7 +270,14 @@ pub extern "C" fn tear_pbt_token_decode(len: u32) -> u32 {
             Ok(dec) => {
                 w.u8(dec.version);
                 w.u64(dec.seed);
+                w.bool(dec.identity.is_some());
+                if let Some(identity) = &dec.identity {
+                    w.bytes(&identity.id);
+                    w.str(&identity.name);
+                    w.opt_str(identity.file.as_deref());
+                }
                 w.spans(&dec.tape.spans);
+                w.str(&reencode_token(&dec));
                 output(&codec::words_from_atoms(&dec.tape.atoms), &w.bytes);
                 0
             }

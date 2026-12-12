@@ -18,7 +18,7 @@ Inspired by Hypothesis's example database and `proptest-regressions`:
        "operator": "RC1/session/0",
        "verdict": "violated"
      },
-     "token": "tpbt1_...",
+     "token": "tpbt2_...",
      "flaky": false,
      "recordedAt": "2026-11-17T20:00:00Z"
    }

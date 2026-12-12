@@ -134,7 +134,7 @@ Label tasks with `labelTask` (or `Effect.withSpan`): saved schedules address tas
 
 ## Stdout protection
 
-The protocol has its own channel: `serveTests` reads requests from and writes frames to the descriptors in `TEAR_CHANNEL_FDS`, so nothing the app writes to stdout (`console.*`, `Bun.stdout`, `fs.writeSync(1)`, a log while modules load, a child process) can reach it, and `serveTests` doesn't patch `console` or `process.stdout`. tear keeps the app's stdout and stderr as the trial's log. With `TEAR_SOCKET` set, it dials tear's socket instead; with neither, it serves on stdin and stdout for driving a host by hand.
+The protocol has its own channel: `serveTests` reads requests from and writes frames to the descriptors in `TEAR_CHANNEL_FDS`, so nothing the app writes to stdout (`console.*`, `Bun.stdout`, `fs.writeSync(1)`, a log while modules load, a child process) can reach it, and `serveTests` doesn't patch `console` or `process.stdout`. tear keeps the app's stdout and stderr as the trial's log. With `TEAR_SOCKET` set, it dials tear's socket instead, carrying the run's `TEAR_SOCKET_TOKEN` in its hello; with neither, it serves on stdin and stdout for driving a host by hand.
 
 ## A virtual clock: `clock: "virtual"`
 

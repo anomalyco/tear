@@ -1078,16 +1078,21 @@ fn dial_says_hello_and_serves_over_a_socket() {
     let listener = UnixListener::bind(&path).unwrap();
     std::env::set_var("TEAR_SOCKET", &path);
     std::env::set_var("TEAR_HOST", "api");
+    std::env::set_var("TEAR_SOCKET_TOKEN", "0a1b2c3d");
     let server = std::thread::spawn(|| tear_host::serve_tests(vec![Box::new(Counter)]));
     let (stream, _) = listener.accept().unwrap();
     std::env::remove_var("TEAR_SOCKET");
     std::env::remove_var("TEAR_HOST");
+    std::env::remove_var("TEAR_SOCKET_TOKEN");
 
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut hello = String::new();
     reader.read_line(&mut hello).unwrap();
     let hello: Value = serde_json::from_str(&hello).unwrap();
-    assert_eq!(hello, json!({ "v": 4, "hello": "host", "name": "api" }));
+    assert_eq!(
+        hello,
+        json!({ "v": 4, "hello": "host", "name": "api", "token": "0a1b2c3d" })
+    );
 
     let mut writer = stream;
     writer

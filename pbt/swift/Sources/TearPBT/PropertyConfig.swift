@@ -10,6 +10,7 @@ public enum PropertyConfigurationError: Error, Sendable, Equatable, CustomString
     case invalidMaxValueChars(String)
     case invalidMaxRuns(String)
     case missingReplayToken
+    case replayAlreadyClaimed(String)
 
     public var description: String {
         switch self {
@@ -20,7 +21,9 @@ public enum PropertyConfigurationError: Error, Sendable, Equatable, CustomString
         case .invalidMaxRuns(let s):
             return "invalid PBT_MAX_RUNS '\(s)' (expected a positive decimal integer up to \(UInt32.max))"
         case .missingReplayToken:
-            return "profile 'replay' requires PBT_REPLAY=tpbt1_... to be set"
+            return "profile 'replay' requires PBT_REPLAY=tpbt2_... to be set"
+        case .replayAlreadyClaimed(let message):
+            return message
         case .invalidMaxValueChars(let s):
             return "invalid PBT_MAX_VALUE_CHARS '\(s)' (expected a non-negative decimal integer, 0 = no limit)"
         }
@@ -51,6 +54,30 @@ public struct ExampleCase<Value>: Sendable where Value: Sendable {
     public static func xfail(_ value: Value) -> ExampleCase<Value> {
         ExampleCase(value: value, isExpectedFailure: true)
     }
+}
+
+/// The property each PBT_REPLAY token has already replayed in this process (§7.5).
+private let replayClaimsLock = NSLock()
+nonisolated(unsafe) private var replayClaims: [String: String] = [:]
+
+/// Claims a process-wide replay token for one property: a second, different property fails
+/// instead of replaying a tape it may not own (§7.5).
+func claimReplayToken(_ token: String, testId: String) throws {
+    replayClaimsLock.lock()
+    defer { replayClaimsLock.unlock() }
+    if let first = replayClaims[token], first != testId {
+        throw PropertyConfigurationError.replayAlreadyClaimed(
+            "PBT_REPLAY: replay one property at a time; use -t/--filter: this token already replayed '\(first)', and this run tried '\(testId)'"
+        )
+    }
+    replayClaims[token] = testId
+}
+
+/// For tests: forget every claim in this process.
+func resetReplayClaims() {
+    replayClaimsLock.lock()
+    defer { replayClaimsLock.unlock() }
+    replayClaims.removeAll()
 }
 
 /// Thread-safe registry for custom named profiles referenced via PBT_PROFILE (§5.2, §12.1).
@@ -174,6 +201,8 @@ public struct PropertyConfig: Sendable {
 
 internal struct ResolvedRunSettings {
     let testId: String
+    /// The test file's identity spelling (#fileID), when the host knows it (§7.1.1).
+    let testFile: String?
     let title: String
     let profile: Profile
     let masterSeed: UInt64

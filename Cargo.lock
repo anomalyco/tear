@@ -352,6 +352,7 @@ dependencies = [
 name = "tear-run"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "libc",
  "serde",
  "serde_json",

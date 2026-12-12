@@ -21,6 +21,11 @@ internal func resolveRunSettings(
     let title = config.title ?? traitOverrides?.testName ?? testId
     let rawReplay = env["PBT_REPLAY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
     let replayTokenString = (rawReplay?.isEmpty == false) ? rawReplay : nil
+    // Claim a process-wide PBT_REPLAY for this property (§7.5). An explicit `environment` is a
+    // caller's own isolated run (conformance, a nested property), not the process variable.
+    if let token = replayTokenString, config.environment == nil {
+        try claimReplayToken(token, testId: testId)
+    }
 
     var baseProfile: Profile
     if config.profile == .pr, let traitProf = traitOverrides?.profile {
@@ -78,6 +83,7 @@ internal func resolveRunSettings(
 
     return ResolvedRunSettings(
         testId: testId,
+        testFile: fileID.isEmpty ? nil : fileID,
         title: title,
         profile: profile,
         masterSeed: masterSeed,
@@ -116,6 +122,7 @@ private final class PropertyDriver<Value: Sendable> {
         self.settings = settings
         run = try CoreRun(CoreRunConfig(
             testId: settings.testId,
+            testFile: settings.testFile,
             profile: settings.profile,
             seed: settings.masterSeed,
             replay: settings.replayTokenString,

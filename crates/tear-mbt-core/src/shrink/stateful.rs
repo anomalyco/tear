@@ -275,6 +275,7 @@ where
                                 i,
                                 chunk,
                             );
+                            cand.steps[s_idx].args_tape.spans.clear();
                             if self.try_tape(cand).await {
                                 changed = true;
                                 break;
@@ -449,6 +450,7 @@ where
         }
         let mut cand = self.sess.best_tape.clone();
         cand.steps[self.step].args_tape.atoms = atoms;
+        cand.steps[self.step].args_tape.spans.clear();
         self.sess.try_tape(cand).await
     }
 
@@ -494,5 +496,75 @@ pub async fn search<T>(
         best_value: session.best_value,
         trials: session.trials,
         secondary: session.secondary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shrink::shrink_stateful;
+    use tear_pbt_core::Span;
+
+    #[test]
+    fn shrinking_collection_args_never_produces_out_of_bounds_spans() {
+        let atoms = vec![
+            ChoiceAtom::new(1, 2, 0),
+            ChoiceAtom::new(2, 10, 0),
+            ChoiceAtom::new(1, 2, 0),
+            ChoiceAtom::new(3, 10, 0),
+            ChoiceAtom::new(0, 2, 0),
+        ];
+        let spans = vec![
+            Span {
+                kind: SpanKind::Collection,
+                start: 0,
+                end: 5,
+            },
+            Span {
+                kind: SpanKind::Elem,
+                start: 0,
+                end: 2,
+            },
+            Span {
+                kind: SpanKind::Elem,
+                start: 2,
+                end: 4,
+            },
+        ];
+        let initial = StatefulTape {
+            header: StatefulHeader {
+                ending_mode: EndingMode::StopDead,
+                fault_budget: 0,
+                swarm_mask: 0,
+            },
+            steps: vec![StepFrame {
+                phase: StepPhase::Fuzz,
+                action_choice: ChoiceAtom::new(0, 2, 0),
+                args_tape: PlainTape::new(atoms, spans),
+                sched_tape: Vec::new(),
+                streams: Vec::new(),
+            }],
+        };
+        let origin = FailureOrigin::new("prop", "assert", "fail");
+        let res = shrink_stateful(initial, (), &origin, ShrinkConfig::default(), |cand| {
+            assert!(
+                cand.validate().is_ok(),
+                "invalid StatefulTape candidate: {:?}",
+                cand.validate()
+            );
+            if !cand.steps.is_empty() && cand.steps[0].args_tape.atoms.len() >= 3 {
+                CandidateOutcome::Failed {
+                    origin: origin.clone(),
+                    effective_tape: cand.clone(),
+                    value: (),
+                }
+            } else {
+                CandidateOutcome::NonFailing {
+                    effective_tape: cand.clone(),
+                }
+            }
+        });
+        assert!(res.best_tape.validate().is_ok());
+        assert_eq!(res.best_tape.steps[0].args_tape.atoms.len(), 3);
     }
 }

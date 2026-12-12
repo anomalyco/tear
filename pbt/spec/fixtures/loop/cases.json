@@ -31,7 +31,7 @@
             "operator": "a",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAwoAAP3PHHI",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEDCgAAeLmXZA",
           "flaky": false
         },
         {
@@ -49,7 +49,7 @@
             "operator": "c",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMQBQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoAAC1jIz4",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBABAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAFCgAA_QR1FA",
           "flaky": false
         }
       ],
@@ -88,7 +88,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwAAaXkbsQ",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAH0A-kHAAAkDK43",
           "flaky": true
         }
       ],
@@ -96,7 +96,7 @@
         "verdict": "AssertionFailed",
         "runs": 0,
         "rejected": 0,
-        "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAEAAAG-xlb9",
+        "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAgEybG9vcF8wMl9mYWlsaW5nX3NhdmVkX2VudHJ5X2lzX3NocnVua19hbmRfcmVwbGFjZWQDEJmBWtsoUy5c_lzic87Fv6IBKukHAAEAAAGQZLFu",
         "minimalValue": 42,
         "statistics": [],
         "saved": [
@@ -106,7 +106,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAEAAAG-xlb9",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAgEybG9vcF8wMl9mYWlsaW5nX3NhdmVkX2VudHJ5X2lzX3NocnVua19hbmRfcmVwbGFjZWQDEJmBWtsoUy5c_lzic87Fv6IBKukHAAEAAAGQZLFu",
             "flaky": false
           }
         ]
@@ -137,7 +137,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAAcDAbe",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEq6QcAACp2UNI",
           "flaky": false
         }
       ],
@@ -145,7 +145,7 @@
         "verdict": "AssertionFailed",
         "runs": 0,
         "rejected": 0,
-        "token": "tpbt1_VFBCVAEAfJh59t-AXJ8BUOkHAAEAAAHoMtqu",
+        "token": "tpbt2_VFBCVAIAfJh59t-AXJ8BAgEubG9vcF8wM19uYXJyb3dlZF9idWdfcmVwbGFjZXNfdGhlX2RlYWRfd2l0bmVzcwMQH6EZOSxkWiXk00rDY9yX5AFQ6QcAAQAAAb9TpO0",
         "minimalValue": 80,
         "statistics": [],
         "saved": [
@@ -155,7 +155,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAfJh59t-AXJ8BUOkHAAEAAAHoMtqu",
+            "token": "tpbt2_VFBCVAIAfJh59t-AXJ8BAgEubG9vcF8wM19uYXJyb3dlZF9idWdfcmVwbGFjZXNfdGhlX2RlYWRfd2l0bmVzcwMQH6EZOSxkWiXk00rDY9yX5AFQ6QcAAQAAAb9TpO0",
             "flaky": false
           }
         ]
@@ -187,7 +187,7 @@
             "operator": "a",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwAAaXkbsQ",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAH0A-kHAAAkDK43",
           "flaky": false
         },
         {
@@ -196,7 +196,7 @@
             "operator": "b",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBCukHAAAHpLOJ",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEK6QcAADHe5YU",
           "flaky": false
         }
       ],
@@ -204,7 +204,7 @@
         "verdict": "AssertionFailed",
         "runs": 0,
         "rejected": 0,
-        "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwABAAABb9b8ag",
+        "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAgEubG9vcF8wNF9zaGlmdGVkX29yaWdpbl9rZWVwc190aGVfb3RoZXJfd2l0bmVzcwMQI-NeoouqyyEPUcuEU7kMaQH0A-kHAAEAAAF6irtV",
         "minimalValue": 500,
         "statistics": [],
         "saved": [
@@ -214,7 +214,7 @@
               "operator": "a",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwAAaXkbsQ",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAH0A-kHAAAkDK43",
             "flaky": false
           },
           {
@@ -223,7 +223,7 @@
               "operator": "b",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBCukHAAAHpLOJ",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEK6QcAADHe5YU",
             "flaky": false
           }
         ]
@@ -387,7 +387,7 @@
         "verdict": "AssertionFailed",
         "runs": 1,
         "rejected": 0,
-        "token": "tpbt1_VFBCVAEASIMnajjr5tsB9APpBwABAAABw0wJBA",
+        "token": "tpbt2_VFBCVAIASIMnajjr5tsBAgEibG9vcF8wOV9zZWNvbmRhcnlfZmFpbHVyZV9pc19zYXZlZAMQ8KbxW4xnyXwdUToeSofnFgH0A-kHAAEAAAGwl7c7",
         "minimalValue": 500,
         "statistics": [],
         "saved": [
@@ -397,7 +397,7 @@
               "operator": "big",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEASIMnajjr5tsB9APpBwABAAABw0wJBA",
+            "token": "tpbt2_VFBCVAIASIMnajjr5tsBAgEibG9vcF8wOV9zZWNvbmRhcnlfZmFpbHVyZV9pc19zYXZlZAMQ8KbxW4xnyXwdUToeSofnFgH0A-kHAAEAAAGwl7c7",
             "flaky": false
           },
           {
@@ -406,7 +406,7 @@
               "operator": "small",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEASIMnajjr5tsBAOkHAAEAAAGBz4T-",
+            "token": "tpbt2_VFBCVAIASIMnajjr5tsBAgEibG9vcF8wOV9zZWNvbmRhcnlfZmFpbHVyZV9pc19zYXZlZAMQ8KbxW4xnyXwdUToeSofnFgEA6QcAAQAAAcn9W2w",
             "flaky": false
           }
         ]
@@ -417,7 +417,7 @@
       "description": "a passing PBT_REPLAY run is one valid run, with its labels in the statistics (\u00a78.3, \u00a712.1)",
       "testId": "loop_10_passing_replay_keeps_statistics",
       "seed": "1",
-      "replay": "tpbt1_VFBCVAEAAAAAAAAAAAMBB-kHAAAal2kE",
+      "replay": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEH6QcAACztPwg",
       "maxRuns": 100,
       "maxShrinkTrials": 1000,
       "generator": {
@@ -454,7 +454,7 @@
       "description": "a failing replay reports the token of the choices it used, not the input token (\u00a712.1)",
       "testId": "loop_11_failing_replay_reports_the_effective_token",
       "seed": "1",
-      "replay": "tpbt1_VFBCVAEAAAAAAAAAAAwCBwoAAwoAABzmJQw",
+      "replay": "tpbt2_VFBCVAIAAAAAAAAAAAwBAAEHCgAAu_mnSQ",
       "maxRuns": 100,
       "maxShrinkTrials": 1000,
       "generator": {
@@ -472,7 +472,7 @@
         "verdict": "AssertionFailed",
         "runs": 0,
         "rejected": 0,
-        "token": "tpbt1_VFBCVAEAAAAAAAAAAAwBBwoAAQAAAf2Qbi8",
+        "token": "tpbt2_VFBCVAIAAAAAAAAAAAwBAgEybG9vcF8xMV9mYWlsaW5nX3JlcGxheV9yZXBvcnRzX3RoZV9lZmZlY3RpdmVfdG9rZW4DEB0QdFH5mFC1_7kYXLID0DkBBwoAAQAAAXAZkGQ",
         "minimalValue": 7,
         "statistics": [],
         "saved": []
@@ -483,7 +483,7 @@
       "description": "a replay tape the generator no longer accepts fails with ReplayRejected (\u00a712.1)",
       "testId": "loop_12_aborted_replay_is_replay_rejected",
       "seed": "1",
-      "replay": "tpbt1_VFBCVAEAAAAAAAAAAAMQBQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoAAC1jIz4",
+      "replay": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEFCgAAvPyFFg",
       "maxRuns": 100,
       "maxShrinkTrials": 1000,
       "generator": {
@@ -502,7 +502,7 @@
       "assumePredicate": null,
       "saved": [],
       "expected": {
-        "verdict": "ReplayRejected",
+        "verdict": "ReplayMismatch",
         "runs": 0,
         "rejected": 0,
         "token": null,
@@ -536,7 +536,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMB9APpBwAAaXkbsQ",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAH0A-kHAAAkDK43",
           "flaky": true
         }
       ],
@@ -548,7 +548,7 @@
         "seed": "424242",
         "runs": 0,
         "rejected": 0,
-        "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAEAAAG-xlb9",
+        "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAgEobG9vcF8xM19waGFzZTJfcmVwb3J0c190aGVfY2FtcGFpZ25fc2VlZAMQXOCK_oqTK7U6tgPRk6e0bQEq6QcAAQAAAeLdTIQ",
         "minimalValue": 42,
         "statistics": [],
         "saved": [
@@ -558,7 +558,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBKukHAAEAAAG-xlb9",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAgEobG9vcF8xM19waGFzZTJfcmVwb3J0c190aGVfY2FtcGFpZ25fc2VlZAMQXOCK_oqTK7U6tgPRk6e0bQEq6QcAAQAAAeLdTIQ",
             "flaky": false
           }
         ]
@@ -569,7 +569,7 @@
       "description": "PBT_REPLAY runs the token under the replay profile even when PBT_PROFILE names an unknown profile (\u00a75.1, \u00a75.2)",
       "testId": "loop_14_replay_ignores_an_unknown_profile",
       "seed": "1",
-      "replay": "tpbt1_VFBCVAEAAAAAAAAAAAMBB-kHAAAal2kE",
+      "replay": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEH6QcAACztPwg",
       "maxRuns": 100,
       "maxShrinkTrials": 1000,
       "generator": {
@@ -656,7 +656,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBmgjNCAAAhgQdzQ",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAGaCM0IAADLcahL",
           "flaky": false,
           "testId": "loop_shared_other"
         }
@@ -681,7 +681,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBmgjNCAAAhgQdzQ",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAGaCM0IAADLcahL",
             "flaky": false
           }
         ]
@@ -712,7 +712,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
           "flaky": false,
           "testId": "loop_shared_sort_b"
         },
@@ -722,7 +722,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
           "flaky": false,
           "testId": "\ud800\udc00"
         },
@@ -732,7 +732,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
           "flaky": false,
           "testId": "\ue000"
         },
@@ -742,7 +742,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
           "flaky": false,
           "testId": "\u00e9"
         },
@@ -752,7 +752,7 @@
             "operator": "assertion",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
           "flaky": false,
           "testId": "e\u0301"
         },
@@ -762,7 +762,7 @@
             "operator": "zzz",
             "verdict": "assertionFailed"
           },
-          "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+          "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
           "flaky": false
         }
       ],
@@ -775,7 +775,7 @@
         "seed": "77777",
         "runs": 0,
         "rejected": 0,
-        "token": "tpbt1_VFBCVAEARYECdjKQi9wBZOkHAAEAAAGwfI-1",
+        "token": "tpbt2_VFBCVAIARYECdjKQi9wBAgE3bG9vcF8xN19zaGFyZWRfZmlsZV9zdG9yZWRfb3JkZXJfYnlfb3JpZ2luX3RoZW5fdGVzdF9pZAMQ91386eDr6DI-GnzJ_CODkQFk6QcAAQAAAXHFtFk",
         "minimalValue": 100,
         "statistics": [],
         "saved": [
@@ -786,7 +786,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
             "flaky": false
           },
           {
@@ -795,7 +795,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEARYECdjKQi9wBZOkHAAEAAAGwfI-1",
+            "token": "tpbt2_VFBCVAIARYECdjKQi9wBAgE3bG9vcF8xN19zaGFyZWRfZmlsZV9zdG9yZWRfb3JkZXJfYnlfb3JpZ2luX3RoZW5fdGVzdF9pZAMQ91386eDr6DI-GnzJ_CODkQFk6QcAAQAAAXHFtFk",
             "flaky": false
           },
           {
@@ -805,7 +805,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
             "flaky": false
           },
           {
@@ -815,7 +815,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
             "flaky": false
           },
           {
@@ -825,7 +825,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
             "flaky": false
           },
           {
@@ -835,7 +835,7 @@
               "operator": "assertion",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
             "flaky": false
           },
           {
@@ -844,7 +844,7 @@
               "operator": "zzz",
               "verdict": "assertionFailed"
             },
-            "token": "tpbt1_VFBCVAEAAAAAAAAAAAMBAOkHAACy4WdA",
+            "token": "tpbt2_VFBCVAIAAAAAAAAAAAMBAAEA6QcAAISbMUw",
             "flaky": false
           }
         ]

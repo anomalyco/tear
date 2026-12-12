@@ -59,9 +59,8 @@ describe("replaying a token (PBT_REPLAY)", () => {
     expect((err as Error).message).toContain("replay tape aborted during generation");
   });
 
-  test("a failing replay reports the token of the choices it used", () => {
-    const extra = new PlainTape([new ChoiceAtom(7n, 101n, 0n), new ChoiceAtom(3n, 10n, 0n)]);
-    const token = encodeToken(3n, extra);
+  test("a failing replay re-encodes the choices it used with the property's identity", () => {
+    const token = encodeToken(3n, new PlainTape([new ChoiceAtom(7n, 101n, 0n)]));
     const err = caught(() =>
       property(gen.int({ min: 0, max: 100 }), () => {
         throw new Error("always");

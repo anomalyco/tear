@@ -105,4 +105,4 @@ Before running the first pass on an initial failure `(seed, initial_tape, Origin
 2. If the confirmation replay **passes** (or fails with `Origin_2 != Origin_1`):
    - Abort shrinking immediately.
    - Persist `initial_tape` to `.tear-failures/<test-id>.jsonl` with `"flaky": true`.
-   - Fail the test with `HealthCheck::FlakyFailure`, printing the native `PBT_REPLAY=tpbt1_...` replay command (§12.2) *(changed in [D31](../DECISIONS.md#d31): no VM replay command)*.
+   - Fail the test with `HealthCheck::FlakyFailure`, printing the native `PBT_REPLAY=tpbt2_...` replay command (§12.2) *(changed in [D31](../DECISIONS.md#d31): no VM replay command)*.

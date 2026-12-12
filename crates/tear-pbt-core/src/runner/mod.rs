@@ -20,7 +20,7 @@ pub use drive::{
     verdict_label, Case, FailureKind, Outcome, RunConfig, RunFailure, RunResult, SecondaryFailure,
     Source, Trial,
 };
-pub use env::{FailureStore, NoEnv, RunEnv};
+pub use env::{FailureStore, NoEnv, RunEnv, ShrinkPanicGuard};
 pub use profile::{
     current_attr_defaults, derive_test_id, lookup_profile, register_profile, with_attr_defaults,
     AttrDefaults, EnvOverrides, Profile,
@@ -101,6 +101,7 @@ where
     };
     let mut prop = Property {
         test_id,
+        test_file: None,
         named,
         caller,
         replay_cmd: Some(replay_cmd),
@@ -122,6 +123,9 @@ where
         kind: std::marker::PhantomData,
     };
     if let Some(defs) = current_attr_defaults() {
+        if let Some(file) = &defs.test_file {
+            prop = prop.file(file.as_str());
+        }
         if let Some(pname) = &defs.profile {
             prop = prop.profile_name(pname);
         }
@@ -191,6 +195,8 @@ impl ProfileOverrides {
 /// [`property_async`] ([`AsyncProperty`]). The builder is the same for both.
 pub struct Property<G: PropInput, F, E = NoEnv, K = SyncBody> {
     test_id: String,
+    /// The test file's relative path, when the host knows it (§7.1.1).
+    test_file: Option<String>,
     /// Whether `test_id` was given (`id`, `#[tear_pbt::test]`) rather than made from `caller`.
     named: bool,
     caller: &'static std::panic::Location<'static>,
@@ -228,6 +234,12 @@ where
 
     pub fn replay_command(mut self, cmd: impl Into<String>) -> Self {
         self.replay_cmd = Some(cmd.into());
+        self
+    }
+
+    /// The test file this property lives in, used in the replay token's identity (§7.1.1).
+    pub fn file(mut self, file: impl Into<String>) -> Self {
+        self.test_file = Some(crate::token::normalize_identity_file(&file.into()));
         self
     }
 
@@ -376,6 +388,7 @@ where
     pub fn in_env<E2>(self) -> Property<G, F, E2, K> {
         Property {
             test_id: self.test_id,
+            test_file: self.test_file,
             named: self.named,
             caller: self.caller,
             replay_cmd: self.replay_cmd,
@@ -556,11 +569,27 @@ where
         if let Some(runs) = env_cfg.max_runs {
             profile.max_runs = runs;
         }
+        // An environment may size the default Phase 3 budget by the run count (§8.2). Only the
+        // `pr` profile's own budget is replaced: one chosen by the property, or by another
+        // profile (`nightly` has none, a custom or `PBT_PROFILE` one has its own), stands.
+        if let Some(per_run_ms) = env_cfg.phase3_budget_per_run_ms {
+            if profile.name == "pr" && self.profile_overrides.total_generation_timeout_ms.is_none()
+            {
+                let runs = u64::try_from(profile.max_runs).unwrap_or(u64::MAX);
+                let floor = Profile::pr_plain().total_generation_timeout_ms.unwrap_or(0);
+                profile.total_generation_timeout_ms =
+                    Some(per_run_ms.saturating_mul(runs).max(floor));
+            }
+        }
         if env_cfg.replay_token.is_none() && profile.name == "replay" {
             return Err((
                 "MissingReplayToken",
-                "profile 'replay' requires PBT_REPLAY=tpbt1_... to be set".to_owned(),
+                "profile 'replay' requires PBT_REPLAY=tpbt2_... to be set".to_owned(),
             ));
+        }
+        if let Some(token) = &env_cfg.replay_token {
+            env.claim_replay(token, &self.test_id)
+                .map_err(|message| ("ReplayMismatch", message))?;
         }
         let seed = match (&env_cfg.replay_token, env_cfg.seed.or(self.seed)) {
             (Some(_), _) => 0,
@@ -569,6 +598,7 @@ where
         };
         Ok(RunConfig {
             test_id: self.test_id.clone(),
+            test_file: self.test_file.clone(),
             profile,
             seed,
             replay: env_cfg.replay_token,
@@ -711,6 +741,10 @@ where
 
     async fn print(&mut self, text: String) {
         self.env.print(&text);
+    }
+
+    fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
+        self.env.quiet_shrink_panics()
     }
 }
 
@@ -953,6 +987,111 @@ mod profile_budget_tests {
             }))
             .expect("the env profile runs");
         assert_eq!(report.runs, 4, "PBT_PROFILE outranks per-property runs");
+    }
+
+    #[test]
+    fn an_env_per_run_allowance_grows_the_pr_budget_with_the_runs() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-500")
+            .seed(1)
+            .runs(500);
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(cfg.profile.total_generation_timeout_ms, Some(150_000));
+    }
+
+    #[test]
+    fn an_env_per_run_allowance_never_shrinks_the_pr_budget() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-floor")
+            .seed(1)
+            .runs(10);
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(
+            cfg.profile.total_generation_timeout_ms,
+            Some(30_000),
+            "below the pr profile's own 100 runs, the 30s floor stands"
+        );
+    }
+
+    #[test]
+    fn an_env_per_run_allowance_leaves_a_chosen_budget_alone() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-chosen")
+            .seed(1)
+            .runs(500)
+            .total_generation_timeout_ms(Some(5_000));
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(cfg.profile.total_generation_timeout_ms, Some(5_000));
+    }
+
+    #[test]
+    fn an_env_per_run_allowance_leaves_another_profile_alone() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-nightly")
+            .seed(1)
+            .runs(500)
+            .profile_name("nightly");
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(
+            cfg.profile.total_generation_timeout_ms, None,
+            "nightly has no Phase 3 budget; another profile's choice stands"
+        );
+    }
+
+    #[test]
+    fn pbt_max_runs_drives_the_env_per_run_allowance() {
+        let prop = property(crate::gen::constant(1u8), |_cx, _| {})
+            .id("per-run-budget-env-runs")
+            .seed(1)
+            .runs(7);
+        let mut max_value_chars = 0;
+        let cfg = prop
+            .run_config(
+                &mut env(EnvOverrides {
+                    max_runs: Some(1_000),
+                    phase3_budget_per_run_ms: Some(300),
+                    ..EnvOverrides::default()
+                }),
+                &mut max_value_chars,
+            )
+            .expect("settings resolve");
+        assert_eq!(cfg.profile.total_generation_timeout_ms, Some(300_000));
     }
 
     #[test]

@@ -134,7 +134,7 @@ struct PropertyAPITests {
         let report = failure.report
         #expect(report.counterexampleDescription == "[0, 1]")
         let token = try #require(report.replayToken)
-        #expect(token.hasPrefix("tpbt1_"))
+        #expect(token.hasPrefix("tpbt2_"))
         let formatted = report.formatted()
         #expect(formatted.contains("✗ reverse-challenge › default \"array reversal equals original\""))
         #expect(formatted.contains("PBT_REPLAY=\(token)"))
@@ -230,7 +230,7 @@ struct PropertyAPITests {
         }
         let err = try #require(caught)
         #expect(err.healthCheck == .flakyFailure)
-        #expect(err.report.formatted().contains("PBT_REPLAY=tpbt1_"))
+        #expect(err.report.formatted().contains("PBT_REPLAY=tpbt2_"))
         let entries = FailureDatabase(directory: tmpDir).loadEntries(testId: "flaky-prop")
         #expect(entries.first?.flaky == true)
     }
@@ -314,7 +314,7 @@ struct PropertyAPITests {
         }
     }
 
-    @Test("Self-property: Unicode string tapes round-trip through tpbt1_ tokens and replay identically")
+    @Test("Self-property: Unicode string tapes round-trip through tpbt2_ tokens and replay identically")
     func selfPropertyTokenAndUnicodeReplay() throws {
         let seedGen = Gen.uint64()
         let strGen = Gen.string(minLength: 0, maxLength: 24, charset: .unicode)
@@ -327,7 +327,7 @@ struct PropertyAPITests {
             let generated = try strGen.drawRoot(from: src)
             let tok = encodeToken(seed: trialSeed, plainTape: src.output)
             let decoded = try decodeToken(tok)
-            try cx.assert(encodeToken(seed: decoded.seed, tape: decoded.tape) == tok)
+            try cx.assert(reencodeToken(decoded) == tok)
             let pt = decoded.tape
             let replaySrc = ChoiceSource(replayTape: pt)
             let replayed = try strGen.drawRoot(from: replaySrc)

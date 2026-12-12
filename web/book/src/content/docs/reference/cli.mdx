@@ -88,7 +88,7 @@ EXAMPLES:
 |---|---|---|
 | `0` | `pass` | Every test passed. Help also exits 0. |
 | `1` | `fail` | A test failed, a replay reproduced a failure, or an assertion did not hold. |
-| `2` | `unknown` | Inconclusive: a `--shrink` was given a token that passes, or `tear doctor` ran on an untested OS. |
+| `2` | `unknown` | Inconclusive: a `--shrink` was given a token that passes, a test executed no trials, or `tear doctor` ran on an untested OS. |
 | `3` | `error` | A usage, build or infrastructure error. |
 
 A command rejects any flag it doesn't take, with exit code 3:
@@ -115,15 +115,27 @@ One kind of test: it opens the real apps, lists the choices available now, sends
 | `*.tear.tsx`, `*.tear.jsx` | A single-file component test: one `browser()` host | A headless browser host, plus a driver |
 | A Rust crate (its `Cargo.toml` or directory) | A host binary that depends on `tear-host` and serves `Test`s | The crate's own binary, built by tear |
 | `--host '<cmd>'` | Any host command that speaks the [host protocol](/tear-docs/reference/host-protocol/) | That command |
+| `--listen <PATH\|HOST:PORT>` | A host started elsewhere (a simulator, a phone, another machine through a tunnel) that dials in | That host |
 
-A `*.tear.ts` file may export several tests by name; its default export is the file's test when there is one, and `tear test file.tear.ts --test <ID>` picks one. A positional that exists on disk, or ends in `.ts`, `.tsx`, `.jsx` or `Cargo.toml`, is a target. Anything else filters test ids: `tear test shop.tear.ts adds` runs only the test whose id is `adds`. With no positional at all, tear finds the tests under the current directory and under the repository's `examples/` (four levels deep each), plus the current directory's own crate and every Rust crate under `examples/` that depends on `tear-host`.
+A `*.tear.ts` file may export several tests by name; its default export is the file's test when there is one, and `tear test file.tear.ts --test <ID>` picks one. A positional that exists on disk, or ends in `.ts`, `.tsx`, `.jsx` or `Cargo.toml`, is a target. Anything else filters test ids: `tear test shop.tear.ts adds` runs only the test whose id is `adds`.
+
+Two forms take a host that dials in, and they differ in where the test comes from:
+
+```sh
+tear test --listen 127.0.0.1:9000            # the dialing host serves the test
+tear test shop.tear.ts --listen /tmp/host.sock  # the file's test drives the dialing host
+```
+
+With `--listen` and no positional target at all, tear discovers nothing: it binds, asks the host that dials in which tests it serves (`describe`), and runs the one it finds, or the one `--test` names. This is the form a mobile host needs, because a `TearTest` compiled into the app is what answers `choices`, `act` and `check` — see [Mobile apps](/tear-docs/mbt/mobile/). With a positional target, the target is built and described as usual and its test drives the dialed host, which is never described; the target's flags must match what the host can do.
+
+Otherwise, with no positional at all, tear finds the tests under the current directory and under the repository's `examples/` (four levels deep each), plus the current directory's own crate and every Rust crate under `examples/` that depends on `tear-host`.
 
 ### Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--runs <N>` | `50` | Trials in a batch, and per seed with `--seeds`. |
-| `--time <DURATION>` | — | Stop starting new trials once this much time has passed: `30s`, `5m`, `1h` or plain seconds. One budget covers the whole command, however many tests it runs. A trial in progress finishes and shrinking still completes. The summary says how many runs executed, with `(time budget reached)` when the budget cut the run short. Cannot be combined with `--replay`, `--shrink` or `--twice`. |
+| `--time <DURATION>` | — | Stop starting new trials once this much time has passed: `30s`, `5m`, `1h` or plain seconds. One budget covers the whole command, however many tests it runs. A trial in progress finishes and shrinking still completes. The summary says how many runs executed, with `(time budget reached)` when the budget cut the run short. Cannot be combined with `--replay`, `--shrink` or `--twice`. A cut-short run with at least one trial keeps its pass or fail verdict. If no trial of a test started, the test is inconclusive (exit 2): nothing ran, so nothing passed. |
 | `--progress` | on when stderr is a terminal and output isn't `--json` | Print a progress line to stderr at most once a second, such as `tear: 120/1000 runs, 0 failures, 41s`. |
 | `--seed <N>` | `1` | A 64-bit seed. With `--runs 1`, the trial runs on exactly this seed. |
 | `--seeds <A..B>` | — | Every seed in the inclusive range, each with `--runs` trials (default `50`). Cannot be combined with `--seed`. |
@@ -133,7 +145,7 @@ A `*.tear.ts` file may export several tests by name; its default export is the f
 | `--concurrency [LEN]` | `3` when the flag is bare | Concurrent actions per step; `0` or `1` means none. Overrides the test's `concurrency`. |
 | `--masks <MODE>` | `skip` | What a `knownBug(name)` does: `skip` ends the trial cleanly and counts it (the verdict says `PASS (masked)`), `stop` does the same and stops the batch, `run` fails with `known-bug:{name}`. |
 | `--keep-going` | off | Continue after a failure to collect every distinct failure identity. |
-| `--quiet-runs <N>` | — | With `--keep-going`: stop after `N` runs in a row that found no new identity. |
+| `--quiet-runs <N>` | — | With `--keep-going`: stop after `N` runs in a row that found no new identity. Single-host tests only; a system doesn't take it. |
 | `--no-shrink` | off | Don't shrink failing runs. |
 | `--max-trials <N>` | shrinker default | Maximum shrink trials. |
 | `--max-stalls <N>` | shrinker default | Maximum consecutive shrink trials with no improvement. |
@@ -146,9 +158,9 @@ A `*.tear.ts` file may export several tests by name; its default export is the f
 | `--twice` | off | Replay twice and compare every exchange, or run a system twice. |
 | `--host-stderr` | off | Print the hosts' output as they write it, each line behind `[host <name>]`. |
 | `--no-build` | off | Components and Rust crates: reuse the last build. Bypass the component cache with `TEAR_NO_BUILD_CACHE=1`. |
-| `--record <DIR>` | — | Record the trial the run ends on into `DIR`: `manifest.json` and a self-contained player. A local-host test records its frames under `DIR/host`, a process-host test under `DIR/<host>`. One target and one test. |
+| `--record <DIR>` | — | Record the trial the run ends on into `DIR`: `manifest.json` and a self-contained player. A local-host test records its frames under `DIR/host`, a process-host test under `DIR/<host>`. Use a fresh directory or a previous tear recording. tear refuses to replace unrelated files at recording paths. One target and one test. A zero-trial run with `--record` still errors with exit 3 because there is no trial to record. |
 | `--jobs <N>` | the number of CPUs | Tests run at once, counted in processes. A test is one host process plus anything it declares it owns: a MySQL host counts as two (its host and the `mysqld` it starts), so the default runs at most half as many MySQL tests as there are CPUs. `N` is the total process budget, not a test count: `--jobs 4` runs two MySQL tests or four others. A single test larger than `N` still runs on its own. One system alone runs its trials on up to `N` workers. |
-| `--listen <PATH>` | — | Don't start the host: wait for one started elsewhere to dial this Unix socket (`TEAR_SOCKET=<PATH>`). One test. |
+| `--listen <PATH\|HOST:PORT>` | — | Don't start the host: wait for one started elsewhere to dial in. A value with no port is a Unix socket path; `HOST:PORT` is a loopback TCP address (`127.0.0.1:9000`, `localhost:9000`, `[::1]:9000`, or `127.0.0.1:0` for a free port), and anything that isn't loopback is refused. tear prints the address it bound and waits up to 30 seconds for the hello. One test, one host. |
 | `--conditions <C>` | — | Bun `--conditions` for every Bun process of a `*.tear.ts`, `*.system.ts` or `*.tear.tsx` file. Comma-separated or repeated. |
 | `--json` | off | Emit the JSON report. |
 | `--out <FILE>` | — | Save the JSON report to `FILE`. |
@@ -215,7 +227,7 @@ tear test examples/counter --test counter --replay tpbt1_VFBCVAEBsxiADk5zZUMDAAA
 
 Replay prints `reproduced the failure` and exits 1 when the failure is still there, and `passed` and exits 0 when it isn't. A token the test's choices no longer fit (the test changed since it was recorded) prints `stale token` instead, reports `"staleToken": true` and `"reproducedFailure": false` in JSON, and exits 1: run `tear test` again for a fresh token. `--twice` replays twice and compares every host exchange; a difference fails the replay with `diverged across replays`, names the first step and field that differed, and still prints a failure either run reproduced.
 
-`--shrink <TOKEN>` shrinks an unshrunk token and prints the shorter one. A token that passes prints `the token passes; nothing to shrink` and exits 2.
+`--shrink <TOKEN>` shrinks an unshrunk token and prints the shorter one. A token that passes prints `the token passes; nothing to shrink` and exits 2. This applies to systems and components too.
 
 ### Systems and components
 
@@ -244,9 +256,21 @@ tear test examples/ledger/Cargo.toml --plant-bug --runs 100
 tear test examples/llm-chat --bug-name cut --runs 30
 tear test --host 'bun run my-host.ts' --test adds --replay tpbt1_...
 tear test shop.tear.ts --test adds --listen /tmp/my-host.sock --replay tpbt1_...
+tear test examples/counter --listen 127.0.0.1:9000     # builds and describes examples/counter
+tear test --listen 127.0.0.1:9000                      # the host that dials in supplies the test
 ```
 
-A crate target must depend on `tear-host`; tear builds its binary and runs it as the host, reusing the build unless `--no-build` is given. `--host` takes any command, split like a shell would, and `--listen` is for a host that dials in on `TEAR_SOCKET`. In both cases the host's `describe` lists the tests it serves.
+A crate target must depend on `tear-host`; tear builds its binary and runs it as the host, reusing the build unless `--no-build` is given. It reuses the binary only while every file the last build read is older than it, path dependencies and `#[path]` modules included, so an edit next to the crate is picked up on the next run. `--host` takes any command, split like a shell would.
+
+`--listen` is for a host that dials in on `TEAR_SOCKET`: a Unix socket path, or a loopback TCP address (`127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT`, or port `0` for a free one), which the host dials exactly as printed — the printed form is a bare `127.0.0.1:PORT`, and a `tcp://` prefix is accepted but not printed. tear prints the address it bound (the real port when you asked for `0`) and that run's token on stderr, and gives the host 30 seconds to connect and send its hello:
+
+```text
+tear: listening on 127.0.0.1:37421 (TEAR_SOCKET_TOKEN=8f3c…)
+```
+
+Start the host with both `TEAR_SOCKET` and `TEAR_SOCKET_TOKEN`, or it is refused: any process on this machine can reach the port, so the token is what proves the hello comes from the host you started. A token is per run, and a host built from an older tear helper doesn't send one, so build it from the same version. [Host protocol](/tear-docs/reference/host-protocol/#the-runs-token) has the details, and [Mobile apps](/tear-docs/mbt/mobile/) has the device side.
+
+Which test runs depends on the form. With no positional target, the dialed host is asked for its tests and must serve the one that runs; that is the form a mobile app needs, because the test lives in the app. With a positional target, tear builds and starts that target as usual, runs its test, and the dialed host only answers the trial's frames — it is never described, so it must speak the same hooks as a process host.
 
 ### The JSON report
 
@@ -446,7 +470,7 @@ tear pbt verify --runner typescript --family shrinking
 tear doctor
 ```
 
-Prints the OS and architecture, then one line per toolchain: `cargo`, `rustc`, `bun` (or `TEAR_BUN`), `node` (or `TEAR_NODE`), `swift` and `ffmpeg` (or `TEAR_FFMPEG`). `cargo`, `rustc` and `bun` are core; `node` (Node hosts in systems), `swift` (Swift hosts and `TearPBT`) and `ffmpeg` (`tear view --video`) are optional. A missing toolchain is reported as `not found` and never fails the check. On an OS tear doesn't know, the header says `(untested)` and the command exits 2.
+Prints the OS and architecture, then one line per toolchain: `cargo`, `rustc`, `bun` (or `TEAR_BUN`), `node` (or `TEAR_NODE`), `swift`, `java`, `adb`, `simctl` (macOS), and `ffmpeg` (or `TEAR_FFMPEG`). `cargo`, `rustc` and `bun` are core; `node`, `swift`, `java` (Kotlin hosts), `adb` (Android Emulator/devices), `simctl` (iOS Simulator on macOS), and `ffmpeg` (`tear view --video`) are optional. A missing toolchain is reported as `not found` and never fails the check. On an OS tear doesn't know, the header says `(untested)` and the command exits 2.
 
 ```text
 PASS tear doctor
@@ -464,15 +488,15 @@ With `--json`: `operation: "doctor"`, `os`, `arch`, `supported`, and `toolchains
 ## tear init
 
 ```text
-tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift] [--tear-path <DIR>]
+tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift|kotlin] [--tear-path <DIR>]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `<DIR>` | required | A new or empty directory. Its name must start with an ASCII letter or digit and contain only `A-Z a-z 0-9 _ -`. |
 | `--kind <test\|pbt\|host>` | `test`, or `pbt` when `--lang` is given | What to scaffold. `test` writes a `*.tear.ts` file and its `package.json`; `pbt` a property-testing project; `host` a host process serving a `Test`. |
-| `--lang <typescript\|rust\|swift>` | `typescript` | Language for `pbt` and `host`. `ts` and `rs` are accepted. A test is always TypeScript. |
-| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Host scaffolds fail when it can't be found. |
+| `--lang <typescript\|rust\|swift\|kotlin>` | `typescript` | Language for `pbt` and `host`. `ts`, `rs` and `kt` are accepted. `kotlin` is host-only: pass `--kind host`. `--kind test` writes a TypeScript test; a host test is written in the host's language (`Test` / `TearTest`). |
+| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Without one, TypeScript scaffolds use the npm package and Rust ones the release's Git tag; a Swift or Kotlin host scaffold fails. A checkout in cargo's source cache (`$CARGO_HOME/git/checkouts`, where `cargo install --git` builds from) is never used, so an installed CLI writes dependencies you can commit. |
 
 | Kind and language | Printed next command |
 |---|---|
@@ -482,7 +506,8 @@ tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift] [--tear-pa
 | `pbt`, Swift | `swift test --package-path <dir>` |
 | `host`, TypeScript | `cd <dir> && bun install && bun host.ts` |
 | `host`, Rust | `cd <dir> && cargo run` |
-| `host`, Swift | `cd <dir> && swift run` |
+| `host`, Swift | `cd <dir> && swift build -j 2 && tear test --host '<dir>/.build/debug/<target>'` |
+| `host`, Kotlin | `cd <dir> && ./gradlew installDist -q && tear test --host '<dir>/build/install/<name>/bin/<name>'` |
 
 ```text
 $ tear init my-test

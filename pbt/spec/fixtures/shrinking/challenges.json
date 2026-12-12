@@ -78,7 +78,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAKF0RD4F5daIFAQIAADMAAQIAATMAAAIABAAABQEABQIAAgICArbpBcA"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAKF0RD4F5daIBAAUBAgAAMwABAgABMwAAAgAEAAAFAQAFAgACAgICgNBK_A"
     },
     {
       "id": "shrink_02_pair_sum_1000",
@@ -137,7 +137,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAOVopDAq4WqQCAOkHAOgH6QcAAgAAAgQAAni3WEE"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAOVopDAq4WqQBAAIA6QcA6AfpBwACAAACBAACp7GhQg"
     },
     {
       "id": "shrink_03_coupled_equal_pair",
@@ -196,7 +196,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAhP7lmqmlxr4CCh8ACh8AAgAAAgQAArOBeE8"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAhP7lmqmlxr4BAAIKHwAKHwACAAACBAACMJ9Jvg"
     },
     {
       "id": "shrink_04_bounded_array_sum",
@@ -275,7 +275,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAHOY9Un7PMMUFAQIAMjMAAQIAMjMAAAIABAAABQEABQIAAgICAmleGMA"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAHOY9Un7PMMUBAAUBAgAyMwABAgAyMwAAAgAEAAAFAQAFAgACAgICm6C4Jg"
     },
     {
       "id": "shrink_05_distinct_elements",
@@ -353,7 +353,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAdit7oB5lWboFAQIAABUAAQIAABUAAAIABAAABQEABQIAAgICAvLz0Qo"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAdit7oB5lWboBAAUBAgAAFQABAgAAFQAAAgAEAAAFAQAFAgACAgICxUwXVw"
     },
     {
       "id": "shrink_06_unsorted_array",
@@ -431,7 +431,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAX-rRVQurxkQFAQIAATMAAQIAADMAAAIABAAABQEABQIAAgICAkxkQx0"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAX-rRVQurxkQBAAUBAgABMwABAgAAMwAAAgAEAAAFAQAFAgACAgIC2BzVfQ"
     },
     {
       "id": "shrink_07_nested_lists_len_3",
@@ -553,7 +553,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAgWzPlAsQawUJAQIAAQIAABUAAQIAABUAAQIAABUAAAIAAAIABwAACQEACQIACAEBBwIBAgIDAgIFAuFyNvM"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAgWzPlAsQawUBAAkBAgABAgAAFQABAgAAFQABAgAAFQAAAgAAAgAHAAAJAQAJAgAIAQEHAgECAgMCAgUCQ4mdNg"
     },
     {
       "id": "shrink_08_negative_int_threshold",
@@ -589,7 +589,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAcMnIuQrdu60BvgfRD-gHAQAAAaOLUaE"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAcMnIuQrdu60BAAG-B9EP6AcBAAABvQIdSw"
     },
     {
       "id": "shrink_09_custom_origin_100",
@@ -626,7 +626,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEArOrrpyLWelsBMvUDZAEAAAEf1J0N"
+      "expectedMinimalToken": "tpbt2_VFBCVAIArOrrpyLWelsBAAEy9QNkAQAAAWHrEGM"
     },
     {
       "id": "shrink_10_unicode_non_ascii",
@@ -682,7 +682,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAU8kBQF9UE0wDAQIAgAGA8EMAAAIAAwAAAwEAAwIAAg3G-qI"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAU8kBQF9UE0wBAAMBAgCAAYDwQwAAAgADAAADAQADAgACcb9VCQ"
     },
     {
       "id": "shrink_11_unicode_astral",
@@ -738,7 +738,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAQ51kZd4qccoDAQIAiAOA8EMAAAIAAwAAAwEAAwIAAmMrmFo"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAQ51kZd4qccoBAAMBAgCIA4DwQwAAAgADAAADAQADAgAC6037_g"
     },
     {
       "id": "shrink_12_unicode_percent_needle",
@@ -795,7 +795,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAzja3TIu8boIDAQIAQ4DwQwAAAgADAAADAQADAgAC6Fto7Q"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAzja3TIu8boIBAAMBAgBDgPBDAAACAAMAAAMBAAMCAAJAL2xG"
     },
     {
       "id": "shrink_13_bytes_sum_300",
@@ -868,7 +868,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAxDM-cpr_bZoFAQIALYACAAECAP8BgAIAAAIABAAABQEABQIAAgICAsw8-tU"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAxDM-cpr_bZoBAAUBAgAtgAIAAQIA_wGAAgAAAgAEAAAFAQAFAgACAgICDAbKlg"
     },
     {
       "id": "shrink_14_float64_threshold",
@@ -927,7 +927,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAopqj88FWAbQEAAIAAAIAAYoIAICAgICAgIAEgICAgICAgAgAAgAABAQABLr51sk"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAopqj88FWAbQBAAQAAgAAAgABiggAgICAgICAgASAgICAgICACAACAAAEBAAEm5t0Kg"
     },
     {
       "id": "shrink_15_float64_nan",
@@ -971,7 +971,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAtjhwyE3NzwwBBAUAAgAAAQQAAbyB3Nc"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAtjhwyE3NzwwBAAEEBQACAAABBAABDO67BA"
     },
     {
       "id": "shrink_16_record_fields",
@@ -1086,7 +1086,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAaEoeGtGpx6sHAQIACskBAAECAAA-AAECAAA-AAACAAUAAAcEAAcBAgUCAgICBAJAJcc-"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAaEoeGtGpx6sBAAcBAgAKyQEAAQIAAD4AAQIAAD4AAAIABQAABwQABwECBQICAgIEAkazKeI"
     },
     {
       "id": "shrink_17_dependent_flatmap",
@@ -1140,7 +1140,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAjfGTsd24iRQCBTMACmUAAgAAAgMAAj2MX9Y"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAjfGTsd24iRQBAAIFMwAKZQACAAACAwACaDxBXg"
     },
     {
       "id": "shrink_18_recursive_tree_sum",
@@ -1220,7 +1220,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAVWhRKQ7rSMgFAQIAAAIAAQoAAAIACQoABAAABQMABQMBAgMDAk1aP0Y"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAVWhRKQ7rSMgBAAUBAgAAAgABCgAAAgAJCgAEAAAFAwAFAwECAwMCXXFTig"
     },
     {
       "id": "shrink_19_multi_bug_harvesting",
@@ -1271,7 +1271,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEA1eFTdumEN9MBMskBZAEAAAGvti2o",
+      "expectedMinimalToken": "tpbt2_VFBCVAIA1eFTdumEN9MBAAEyyQFkAQAAAfAHrUk",
       "expectedSecondaryMinimalValues": [
         10
       ]
@@ -1334,7 +1334,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEATjGtBOpCx7gCAAYA9AMAAAIAAAIEAAKSPH9C"
+      "expectedMinimalToken": "tpbt2_VFBCVAIATjGtBOpCx7gBAAIABgD0AwAAAgAAAgQAAkkSLM0"
     },
     {
       "id": "shrink_21_multi_bug_lex_order",
@@ -1399,7 +1399,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAsxiADk5zZUMBUGUAAQAAAR-sQTw",
+      "expectedMinimalToken": "tpbt2_VFBCVAIAsxiADk5zZUMBAAFQZQABAAABTzfkfQ",
       "expectedSecondaryMinimalValues": [
         70,
         60,
@@ -1552,7 +1552,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEAsxiADk5zZUMHAQIAAAoAAQIAChUAAAIAAAIAFBUABwAABwQABwEABgIABQQBBAECAwICAhKiOV8"
+      "expectedMinimalToken": "tpbt2_VFBCVAIAsxiADk5zZUMBAAcBAgAACgABAgAKFQAAAgAAAgAUFQAHAAAHBAAHAQAGAgAFBAEEAQIDAgICgCApxw"
     },
     {
       "id": "shrink_23_constant_from_toward_first",
@@ -1597,7 +1597,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEApOK13N-PDHEBAQQAAgAAAQMAAd3_fLk"
+      "expectedMinimalToken": "tpbt2_VFBCVAIApOK13N-PDHEBAAEBBAACAAABAwABeaYZJg"
     },
     {
       "id": "shrink_24_int128_negative_toward_origin",
@@ -1645,7 +1645,7 @@
           }
         ]
       },
-      "expectedMinimalToken": "tpbt1_VFBCVAEA2oQN9tTHx08CP4EBQPv__________wEA____________AQIAAAIEAAJT74AS",
+      "expectedMinimalToken": "tpbt2_VFBCVAIA2oQN9tTHx08BAAI_gQFA-___________AQD___________8BAgAAAgQAAo9LcN8",
       "requires": [
         "int128"
       ]

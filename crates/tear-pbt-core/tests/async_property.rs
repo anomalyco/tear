@@ -71,7 +71,7 @@ fn no_env_reports_the_same_failure_as_the_sync_property() {
             assert!(YieldOnce(false).await);
             assert!(v < 10, "v={v}");
         })
-        .id("no-env-async-failure")
+        .id("no-env-sync")
         .seed(9)
         .runs(50)
         .run_async(),

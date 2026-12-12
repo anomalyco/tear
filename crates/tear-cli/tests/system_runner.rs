@@ -705,8 +705,9 @@ fn masks_skip_masked_steps_in_exploring_replaying_and_shrinking_and_run_runs_the
     assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
     assert_eq!(r["masked"], true, "{r}");
     assert!(r["maskedBugs"]["known"].as_u64().unwrap() >= 1, "{r}");
-    let (_, r) = tear(p.path(), &["test", file, "--shrink", &token]);
-    assert_eq!(r["status"], "pass", "{r}");
+    let (code, r) = tear(p.path(), &["test", file, "--shrink", &token]);
+    assert_eq!((code, r["status"].as_str()), (2, Some("unknown")), "{r}");
+    assert!(r["failure"].is_null(), "{r}");
     let (_, r) = tear(
         p.path(),
         &["test", file, "--replay", &token, "--masks", "run"],
@@ -724,6 +725,76 @@ fn masks_skip_masked_steps_in_exploring_replaying_and_shrinking_and_run_runs_the
         stderr.contains("--masks takes skip, stop or run"),
         "{stderr}"
     );
+}
+
+/// Shrinking a token that passes without its bug planted is unknown, not a pass: nothing was
+/// shrunk. Shrinking the same token with the bug still planted stays a failure, and replaying
+/// it without the bug still passes.
+#[test]
+fn shrinking_a_passing_token_is_unknown_and_a_failing_one_stays_fail() {
+    let p = project();
+    let file = "chat/chat.system.ts";
+    let bug = "response-clobbers-sse";
+    let (code, r) = tear(
+        p.path(),
+        &[
+            "test",
+            file,
+            "--bug-name",
+            bug,
+            "--schedule",
+            "pct",
+            "--runs",
+            "200",
+            "--seed",
+            "1",
+        ],
+    );
+    assert_eq!((code, r["status"].as_str()), (1, Some("fail")), "{r}");
+    let token = r["failure"]["replayToken"].as_str().unwrap().to_owned();
+
+    let (code, s) = tear(
+        p.path(),
+        &["test", file, "--bug-name", bug, "--shrink", &token],
+    );
+    assert_eq!((code, s["status"].as_str()), (1, Some("fail")), "{s}");
+    assert!(!s["failure"].is_null(), "{s}");
+
+    let (code, s) = tear(p.path(), &["test", file, "--shrink", &token]);
+    assert_eq!((code, s["status"].as_str()), (2, Some("unknown")), "{s}");
+    assert!(s["failure"].is_null(), "{s}");
+
+    let (code, s) = tear(p.path(), &["test", file, "--replay", &token]);
+    assert_eq!((code, s["status"].as_str()), (0, Some("pass")), "{s}");
+}
+
+/// A system batch that executed no trials is unknown, not a pass: one worker, a --seeds sweep,
+/// and --jobs 2 all report runs 0. With --record it stays an error (exit 3): there is no trial
+/// to record.
+#[test]
+fn a_system_batch_that_executes_no_trials_is_unknown_and_recording_it_is_an_error() {
+    let p = project();
+    let file = "chat/chat.system.ts";
+    for extra in [
+        &["--time", "0s"][..],
+        &["--seeds", "1..3", "--time", "0s"][..],
+        &["--time", "0s", "--jobs", "2"][..],
+    ] {
+        let mut args = vec!["test", file];
+        args.extend_from_slice(extra);
+        let (code, r) = tear(p.path(), &args);
+        assert_eq!(
+            (code, r["status"].as_str()),
+            (2, Some("unknown")),
+            "{extra:?}: {r}"
+        );
+        assert_eq!(r["runs"], 0u64, "{extra:?}: {r}");
+        assert!(r["failure"].is_null(), "{extra:?}: {r}");
+    }
+
+    let (code, out, err) = tear_out(p.path(), &["test", file, "--time", "0s", "--record", "rec"]);
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(format!("{out}{err}").contains("--record"), "{out}{err}");
 }
 
 /// A failure found under --masks run prints a replay command that runs the masked step again, and

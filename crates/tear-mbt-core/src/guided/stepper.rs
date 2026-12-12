@@ -461,6 +461,22 @@ async fn run_stepper(mut port: Port, ctrl: CtrlExchange, cfg: &GuidedConfig<'_>,
                 }
             }
         }
+        if failure.is_none() && !masking.masked_clean {
+            match port.reply(session.now_ns, &session.calls).await {
+                Ok(replied) => {
+                    session.note_log(&mut step_frame, replied.log);
+                    events.extend(replied.events);
+                    state = replied.state.clone().or(state);
+                    session.calls.clone_from(&replied.calls);
+                }
+                Err(mut e) => {
+                    state = e.state.clone().or(state);
+                    events.extend(e.events.clone());
+                    session.note_log(&mut step_frame, e.log.take());
+                    failure = masking.classify("reply", "reply", Some(index), e);
+                }
+            }
+        }
         let mut step_failures = Vec::new();
         if failure.is_none() && !masking.masked_clean {
             match port.check(session.now_ns, &session.calls).await {

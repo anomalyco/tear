@@ -70,6 +70,16 @@ export class Writer {
     return this;
   }
 
+  /** Binary bytes, length-prefixed like a string (a reader uses `bytes()`). */
+  raw(data: Uint8Array): this {
+    this.reserve(4 + data.length);
+    this.view.setUint32(this.length, data.length, true);
+    this.length += 4;
+    this.buf.set(data, this.length);
+    this.length += data.length;
+    return this;
+  }
+
   optStr(s: string | null | undefined): this {
     this.bool(s !== null && s !== undefined);
     if (s !== null && s !== undefined) this.str(s);
@@ -124,6 +134,14 @@ export class Reader {
     const s = DECODER.decode(this.bytes.subarray(this.pos, this.pos + n));
     this.pos += n;
     return s;
+  }
+
+  /** Binary bytes written by `Writer.raw`: a length and that many bytes. */
+  rawBytes(): Uint8Array {
+    const n = this.u32();
+    const out = this.bytes.slice(this.pos, this.pos + n);
+    this.pos += n;
+    return out;
   }
 
   optStr(): string | null {

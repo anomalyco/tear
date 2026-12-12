@@ -11,7 +11,7 @@ use std::task::Poll;
 
 use super::{
     classify, draw_trial, finish_body, finish_trial, AsyncBody, BodyOutcome, Drawn, PinnedExample,
-    PropInput, Property, RunEnv,
+    PropInput, Property, RunEnv, ShrinkPanicGuard,
 };
 use crate::failure_db::FailureDbEntry;
 use crate::runner::cx::{Events, PropCx, PropOutput, Targets};
@@ -143,6 +143,10 @@ where
 
     async fn print(&mut self, text: String) {
         self.env.print(&text);
+    }
+
+    fn quiet_shrink_panics(&mut self) -> Option<Box<dyn ShrinkPanicGuard>> {
+        self.env.quiet_shrink_panics()
     }
 }
 

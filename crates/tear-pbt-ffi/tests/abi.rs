@@ -34,6 +34,8 @@ fn message() -> String {
 fn encode(words: &[u64], span_kind: u8) -> u32 {
     let mut w = Writer::default();
     w.u64(42);
+    w.str("");
+    w.opt_str(None);
     w.count(1);
     w.u8(span_kind);
     w.u32(0);
@@ -61,7 +63,10 @@ fn tokens_round_trip_through_the_abi() {
     let (words_back, msg) = receive();
     assert_eq!(words_back, words);
     let mut r = Reader::new(&msg);
-    assert_eq!((r.u8().unwrap(), r.u64().unwrap()), (1, 42));
+    assert_eq!((r.u8().unwrap(), r.u64().unwrap()), (2, 42));
+    assert!(!r.bool().unwrap(), "no identity was encoded");
+    r.spans().unwrap();
+    assert_eq!(r.str().unwrap(), token, "the ABI re-encodes the token");
 }
 
 #[test]
@@ -87,6 +92,7 @@ fn a_bad_call_fails_and_the_next_call_works() {
 fn config(seed: u64, runs: u32, suppressed: &[u8]) -> Vec<u8> {
     let mut w = Writer::default();
     w.str("abi-test");
+    w.opt_str(None);
     w.str("pr");
     for n in [runs, 0, 100, 10] {
         w.u32(n);
@@ -270,4 +276,24 @@ fn a_run_moves_between_threads() {
     assert_eq!(trials, 4);
     tear_pbt_run_free(run);
     let _ = PlainTape::default();
+}
+
+#[test]
+fn tokens_carry_an_identity_through_the_abi() {
+    let words = [3, 101, 0];
+    let mut w = Writer::default();
+    w.u64(9);
+    w.str("first int property");
+    w.opt_str(Some("pbt/test/props.test.ts"));
+    w.count(0);
+    assert_eq!(
+        tear_pbt_token_encode(send(&words, &w.bytes), w.bytes.len() as u32),
+        0
+    );
+    let token = message();
+    assert!(token.starts_with("tpbt2_"));
+    let dec = decode_token(&token).unwrap();
+    let identity = dec.identity.expect("identity");
+    assert_eq!(identity.name, "first int property");
+    assert_eq!(identity.file.as_deref(), Some("pbt/test/props.test.ts"));
 }

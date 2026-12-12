@@ -1,6 +1,6 @@
 # `@anomaly/tear/pbt`
 
-TypeScript property-based testing for `tear`: generate inputs, check a property across them, and shrink a failure to a minimal input, with integrated choice-sequence shrinking, host test-framework adapters and cross-language `tpbt1_` replay tokens.
+TypeScript property-based testing for `tear`: generate inputs, check a property across them, and shrink a failure to a minimal input, with integrated choice-sequence shrinking, host test-framework adapters and cross-language `tpbt2_` replay tokens.
 
 It ships as the `/pbt` subpath of the [`@anomaly/tear`](../../npm/tear/) package. In this repository it is the `@tear/pbt` workspace package in [`pbt/typescript`](.), which the repo's own tests import, and `npm/scripts/build-packages.ts` compiles into `@anomaly/tear/pbt`.
 
@@ -16,7 +16,7 @@ It is pure property-based testing. Sequences of actions against a stateful syste
 
 | Import Path | Purpose |
 |---|---|
-| `@anomaly/tear/pbt` | Generators (`gen.*`), `property`, `sample` / `regenerate`, `assume` / `collect` / `target`, profiles, the failure database, and the `tpbt1_` codec |
+| `@anomaly/tear/pbt` | Generators (`gen.*`), `property`, `sample` / `regenerate`, `assume` / `collect` / `target`, profiles, the failure database, and the `tpbt2_` codec |
 | `@anomaly/tear/pbt/bun` | `propTest` adapter for `bun test` |
 | `@anomaly/tear/pbt/vitest` | `propTest` / `createVitestPropTest` adapter for Vitest |
 | `@anomaly/tear/pbt/jest` | `propTest` / `createJestPropTest` adapter for Jest |
@@ -79,14 +79,14 @@ const scoped = createPropTest(() => it, (testName) => `npx mocha --grep '^${test
 | Variable | Effect |
 |---|---|
 | `PBT_PROFILE` | `"pr"` (default), `"nightly"`, `"replay"`, or registered custom profile |
-| `PBT_REPLAY` | `tpbt1_<base64url>` — runs only the decoded tape once with zero search/shrinking |
+| `PBT_REPLAY` | `tpbt2_<base64url>` — runs only the decoded tape once with zero search/shrinking |
 | `PBT_SEED` | Decimal or `0x` hex 64-bit master seed |
 | `PBT_FAILURE_DIR` | Overrides `.tear-failures/` directory (`"none"` disables persistence) |
 | `PBT_STATS` | `"1"` or `"true"` — prints `collect()` distribution tables on passing runs |
 | `PBT_MAX_RUNS` | Positive integer — run count for every property, over the profile and `maxRuns` in code (ignored when replaying) |
 | `PBT_MAX_VALUE_CHARS` | Characters printed per counterexample value, at full depth, before `… (N more characters)` (default `10000`, `0` = no limit; overrides the `maxValueChars` option) |
 
-The replay command a `propTest` failure prints is scoped to that test with the runner's name filter: `bun test -t 'decode\(encode\(s\)\) returns s$'`, `npx vitest run -t '…'`, `npx jest -t '…'`, or `node --test --test-name-pattern '…$'`. The pattern is escaped and anchored at the end, so a multi-test file replays only the property that failed, and a property inside a `describe` block still matches (the runner's full name is "suite name"). Pass `testCommand` in the options to print a command of your own instead.
+The replay command a `propTest` failure prints is scoped to that test with the runner's name filter, and to the file the test lives in where the runner can tell: `bun test -t 'decode\(encode\(s\)\) returns s$'`, `npx vitest run 'test/duration.tear.ts' -t '…'`, `npx jest -t '…'`, or `node --import tsx --test --test-name-pattern '…$' 'checks/rates.node.ts'` (node repeats the loader and TypeScript flags the failing test process ran with). The pattern is escaped and anchored at the end, so a multi-test file replays only the property that failed, and a property inside a `describe` block still matches (the runner's full name is "suite name"). Pass `testCommand` in the options to print a command of your own instead — needed when a Vitest project runs its properties under its own `--config`, which Vitest does not pass down to the test process, so the printed command names the file and the project's default config rejects it loudly rather than passing without running it.
 
 ### Expected failures and throwaway runs
 
@@ -108,7 +108,7 @@ const tool: Gen<Tool> = gen.frequency([          // no casts: literal and union 
   [1, gen.record({ tool: gen.constant("shell"), exit: gen.int(0, 130).edges(false) }).label("tool:shell")],
 ]);
 
-// 1. Draw values: each comes with a tpbt1_ token and its labels. Same seed, same values, every language.
+// 1. Draw values: each comes with a tpbt2_ token and its labels. Same seed, same values, every language.
 const drawn = sample(tool, { seed: 20261120, count: 600 });
 regenerate(tool, drawn[0]!.token); // the same value again
 

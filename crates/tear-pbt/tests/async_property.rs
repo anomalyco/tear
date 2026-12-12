@@ -353,11 +353,15 @@ fn async_body_reports_the_same_failure_as_the_sync_body_for_any_seed() {
                         sync.master_seed,
                         "master seed (seed {seed})"
                     );
-                    prop_assert_eq!(
-                        an_async.token.clone(),
-                        sync.token.clone(),
-                        "minimal token (seed {seed})"
-                    );
+                    // The tokens carry each property's own identity, so compare the tape they
+                    // encode rather than the token strings (§7.1.1).
+                    let sync_tape = tear_pbt::decode_token(sync.token.as_deref().unwrap())
+                        .unwrap()
+                        .tape;
+                    let async_tape = tear_pbt::decode_token(an_async.token.as_deref().unwrap())
+                        .unwrap()
+                        .tape;
+                    prop_assert_eq!(async_tape, sync_tape, "minimal tape (seed {seed})");
                     prop_assert_eq!(
                         an_async.minimal_counterexample.clone(),
                         sync.minimal_counterexample.clone(),

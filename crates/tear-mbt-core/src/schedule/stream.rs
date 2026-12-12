@@ -7,7 +7,9 @@ use crate::tape::stream_level;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use tear_pbt_core::derive_subseed;
-use tear_protocol::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, Task};
+use tear_protocol::{
+    compare_ids, ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, Task,
+};
 
 /// PCT's expected choice points on a burst step (a release of held traffic, a clock move, a step
 /// whose ready set grew to two or more): PCT draws its change points among the first `points`
@@ -256,8 +258,9 @@ impl StreamScheduler {
         t.label.as_deref().unwrap_or(&t.id)
     }
 
-    /// The runnable tasks in the default order: ascending ids (numeric ids numerically), demoted
-    /// tasks last.
+    /// The runnable tasks in the default order: numeric-only ids first in numeric order (equal
+    /// values broken by raw length, so "0" sorts before "00"), then other ids lexicographically;
+    /// demoted tasks last. The same rule as `tear_protocol::compare_ids`.
     pub fn order<'t>(&self, runnable: &'t [Task]) -> Vec<&'t Task> {
         let rank = |t: &Task| self.demoted.iter().position(|d| *d == t.id);
         let mut out: Vec<&Task> = runnable.iter().collect();
@@ -400,13 +403,6 @@ fn resolve_label(d: &ReplayDecision, names: &[String]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-fn compare_ids(a: &str, b: &str) -> Ordering {
-    match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(x), Ok(y)) => x.cmp(&y),
-        _ => a.cmp(b),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,9 +415,54 @@ mod tests {
             .collect()
     }
 
+    /// The engine's default order is the protocol's: numeric-only ids first (by value, equal
+    /// values by raw length), then other ids lexicographically. Before this it parsed with
+    /// `u64` and fell back to text, so ["1a", "2", "10"] formed a cycle and "0"/"00" compared
+    /// equal, while `StepScheduler` ordered them as a strict total order.
+    #[test]
+    fn orders_mixed_and_leading_zero_ids_like_the_step_scheduler() {
+        let mixed = tasks(&[("1a", "a"), ("2", "b"), ("10", "c")]);
+        let zeros = tasks(&[("00", "a"), ("0", "b")]);
+        let ours = StreamScheduler::default();
+        let theirs = StepScheduler::default();
+        for set in [&mixed[..], &zeros[..]] {
+            let our_ids: Vec<&str> = ours.order(set).iter().map(|t| t.id.as_str()).collect();
+            let their_ids: Vec<&str> = theirs.order(set).iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(
+                our_ids, their_ids,
+                "the engine and the protocol must order alike"
+            );
+        }
+        assert_eq!(
+            ours.order(&mixed)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "10", "1a"]
+        );
+        assert_eq!(
+            ours.order(&zeros)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "00"]
+        );
+    }
+
     #[test]
     fn draws_like_the_step_scheduler() {
-        for schedule in [
+        // Mixed and leading-zero ids are the ones the old comparators disagreed on. Their order
+        // and the seeded draws are pinned here and in `tear-protocol`'s
+        // `matches_the_typescript_scheduler_draws` (and its TypeScript and Swift twins), so a
+        // drift between the engine, the protocol, the TS host and the Swift host changes a pick.
+        let ts = tasks(&[
+            ("1a", "a"),
+            ("2", "b"),
+            ("10", "c"),
+            ("00", "d"),
+            ("0", "e"),
+        ]);
+        let schedules = [
             Schedule::Strategy {
                 strategy: ScheduleKind::Random,
                 seed: 42,
@@ -436,18 +477,35 @@ mod tests {
                 points: Some(6),
                 calls: None,
             },
-        ] {
-            let ts = tasks(&[("1", "a"), ("2", "b"), ("3", "c")]);
+        ];
+        let mut runs = Vec::new();
+        for schedule in schedules {
             let mut ours = StreamScheduler::default();
             let mut theirs = StepScheduler::default();
             ours.begin(Some(schedule.clone()));
             theirs.begin(Some(schedule));
+            assert_eq!(
+                ours.order(&ts)
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["0", "00", "2", "10", "1a"]
+            );
+            let mut ran = Vec::new();
             for _ in 0..10 {
-                assert_eq!(ours.pick(&ts), theirs.pick(&ts));
+                let ours_pick = ours.pick(&ts);
+                assert_eq!(ours_pick, theirs.pick(&ts));
+                ran.push(ts[ours_pick].id.clone());
             }
             assert_eq!(ours.log(), theirs.log());
+            runs.push(ran.join(","));
         }
+        assert_eq!(runs, [MIXED_RANDOM_VECTOR, MIXED_PCT_VECTOR]);
     }
+
+    /// The same vectors as `test/schedule.test.ts` and `StepSchedulerTests.swift`.
+    const MIXED_RANDOM_VECTOR: &str = "1a,2,0,10,0,10,10,2,1a,2";
+    const MIXED_PCT_VECTOR: &str = "0,0,2,1a,2,2,2,2,2,2";
 
     #[test]
     fn a_label_that_matches_nothing_is_reported_for_an_index_pass() {

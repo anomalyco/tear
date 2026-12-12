@@ -58,6 +58,7 @@ export default defineConfig({
             "mbt/overview",
             "mbt/writing-tests",
             "mbt/hosts",
+            "mbt/mobile",
             "mbt/systems",
             "mbt/components",
             "mbt/adapters",

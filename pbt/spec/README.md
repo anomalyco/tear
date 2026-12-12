@@ -38,7 +38,7 @@ pbt/spec/
 └── fixtures/                  # Deterministic committed conformance vectors
     ├── prng/                  # SplitMix64 next_u64, below(width), and sub-seed vectors
     ├── generators/            # Seeded & taped generator outputs (including edge bias)
-    ├── tokens/                # tpbt1_ binary round-trips and malformed-token rejections
+    ├── tokens/                # tpbt2_ binary round-trips (identity included), tpbt1_ compatibility, and malformed-token rejections
     ├── targeting/             # Guided target(score, label) Phase 4 mutation & archive trajectories
     ├── shrinking/             # Shrinking-challenge benchmark suites in the fixture DSL
     └── coverage/              # §8.4 coverage decisions (checked by each language's tests, not verify.ts)
