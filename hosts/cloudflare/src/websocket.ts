@@ -85,7 +85,11 @@ export class TearWebSocket extends EventTarget {
   private localAttachment: unknown = null;
   /** For the end a Worker holds: `accept()` was called, so incoming frames go to its listeners. */
   accepted = false;
-  /** The listeners registered with `addEventListener`, with their catching wrappers. */
+  /**
+   * The listeners the target still has, with their catching wrappers: a registration leaves when
+   * its `once` fires, its signal aborts, or it is removed, so a long-lived socket doesn't keep a
+   * callback (and its closures) per one-shot registration.
+   */
   private readonly registered = new Map<SocketListener, RegisteredListener[]>();
   /** What the listeners threw since `captureListenerErrors`; `null` reports it as Bun would. */
   private listenerErrors: unknown[] | null = null;
@@ -136,13 +140,14 @@ export class TearWebSocket extends EventTarget {
       // gives way, and only it: a registration made since is a different entry and stays.
       const old = entries[found]!;
       if (old.live && old.signal?.aborted !== true) return;
-      old.live = false;
-      entries.splice(found, 1);
+      this.drop(old);
       super.removeEventListener(old.type, old.wrapped, old.capture);
     }
     let entry: RegisteredListener | null = null;
     const wrapped: EventListener = (ev) => {
-      if (once && entry !== null) entry.live = false;
+      // The target dropped this wrapper before invoking it: forget the registration now, by identity,
+      // so a re-registration made inside the listener stays.
+      if (once && entry !== null) this.drop(entry);
       // Where this invocation's async rejection goes, captured now: by the time it rejects, a
       // later event's dispatch may have replaced the socket's reporter, and the failure must keep
       // the name of the event that invoked the listener.
@@ -160,11 +165,12 @@ export class TearWebSocket extends EventTarget {
     entry = { listener, type, capture, wrapped, signal, live: true };
     entries.push(entry);
     this.registered.set(listener, entries);
-    // Marking only: the target removes the wrapper on abort itself. This hitches a ride on the
-    // signal so the map can tell a dead registration from a live one when it is registered again.
+    // Forgetting only: the target removes the wrapper on abort itself, so nothing is removed here.
+    // This hitches a ride on the signal so the map lets go of the registration too, and only that
+    // one: an entry the map holds for a later registration stays.
     if (signal !== null) {
       signal.addEventListener("abort", () => {
-        if (entry !== null) entry.live = false;
+        if (entry !== null) this.drop(entry);
       }, { once: true });
     }
     super.addEventListener(type, wrapped, optionsObject === undefined ? capture : optionsObject);
@@ -175,11 +181,30 @@ export class TearWebSocket extends EventTarget {
     const capture = typeof options === "boolean" ? options : options?.capture === true;
     const entries = this.registered.get(listener);
     const entry = entries?.find((e) => e.type === type && e.capture === capture);
-    if (entry === undefined || entries === undefined) return;
-    entry.live = false;
-    entries.splice(entries.indexOf(entry), 1);
-    if (entries.length === 0) this.registered.delete(listener);
+    if (entry === undefined) return;
+    this.drop(entry);
     super.removeEventListener(type, entry.wrapped, capture);
+  }
+
+  /**
+   * Forgets a registration the target already dropped. It goes by identity: the map may hold a
+   * different entry for the same listener, made since, and that one stays.
+   */
+  private drop(entry: RegisteredListener): void {
+    entry.live = false;
+    const entries = this.registered.get(entry.listener);
+    if (entries === undefined) return;
+    const at = entries.indexOf(entry);
+    if (at === -1) return;
+    entries.splice(at, 1);
+    if (entries.length === 0) this.registered.delete(entry.listener);
+  }
+
+  /** How many registrations the socket keeps, for tests: one the target dropped must not linger. */
+  listenerCount(): number {
+    let n = 0;
+    for (const entries of this.registered.values()) n += entries.length;
+    return n;
   }
 
   /** Where an async listener's rejection goes: the reporter its dispatch was run with. */

@@ -114,6 +114,64 @@ test("a stopped abort event leaves no stale registration to block a new one, as 
   expect(counts).toEqual({ socket: 1, native: 1 });
 });
 
+test("a once listener that re-registers itself during its run keeps that registration, as on EventTarget", () => {
+  const counts = bothWays((make) => {
+    const target = make();
+    let calls = 0;
+    const listener = () => {
+      calls += 1;
+      if (calls < 3) target.addEventListener("message", listener, { once: true });
+    };
+    target.addEventListener("message", listener, { once: true });
+    for (let i = 0; i < 4; i += 1) target.dispatchEvent(new Event("message"));
+    return calls;
+  });
+  expect(counts).toEqual({ socket: 3, native: 3 });
+});
+
+test("every dropped registration leaves the socket's map: a thousand one-shots, then a thousand aborts", () => {
+  const ws = new TearWebSocket("pair");
+  let calls = 0;
+  for (let i = 0; i < 1000; i += 1) {
+    ws.addEventListener("message", () => { calls += 1; }, { once: true });
+  }
+  expect(ws.listenerCount()).toBe(1000);
+  ws.dispatchEvent(new Event("message"));
+  expect(calls).toBe(1000);
+  expect(ws.listenerCount()).toBe(0);
+
+  const aborts: AbortController[] = [];
+  for (let i = 0; i < 1000; i += 1) {
+    const abort = new AbortController();
+    ws.addEventListener("message", () => { calls += 1; }, { signal: abort.signal });
+    aborts.push(abort);
+  }
+  expect(ws.listenerCount()).toBe(1000);
+  for (const abort of aborts) abort.abort();
+  expect(ws.listenerCount()).toBe(0);
+
+  // The socket still dispatches to a registration made after all of that.
+  ws.addEventListener("message", () => { calls += 1; }, { once: true });
+  ws.dispatchEvent(new Event("message"));
+  expect(calls).toBe(1001);
+  expect(ws.listenerCount()).toBe(0);
+});
+
+test("an old signal's abort leaves the listener's later registration in the map", () => {
+  const ws = new TearWebSocket("pair");
+  let calls = 0;
+  const abort = new AbortController();
+  const listener = () => { calls += 1; };
+  ws.addEventListener("message", listener, { signal: abort.signal });
+  ws.removeEventListener("message", listener);
+  ws.addEventListener("message", listener);
+  expect(ws.listenerCount()).toBe(1);
+  abort.abort();
+  expect(ws.listenerCount()).toBe(1);
+  ws.dispatchEvent(new Event("message"));
+  expect(calls).toBe(1);
+});
+
 test("an async listener's rejection reaches the reporter kept after its dispatch ended", async () => {
   const ws = new TearWebSocket("pair");
   const failed: unknown[] = [];
