@@ -556,6 +556,22 @@ impl Drop for ProcessLink {
     }
 }
 
+/// The spawn error `tear test` shows for a host that couldn't start: the failed spawn, plus
+/// the Ring-0 cause when its `pre_exec` `unshare()` was denied. The hook's own diagnostic goes
+/// to the host's log, not tear's stderr, so the parent says it here too.
+fn spawn_error(
+    program: &std::path::Path,
+    err: &io::Error,
+    sandbox: &tear_det::SandboxConfig,
+) -> String {
+    let mut message = format!("failed to spawn {program:?}: {err}");
+    if let Some(hint) = tear_det::sandbox::namespace_denied_hint(err, sandbox) {
+        message.push('\n');
+        message.push_str(hint);
+    }
+    message
+}
+
 impl HostLink for ProcessLink {
     fn start(&mut self, seed: u64, bug: Option<&str>) -> Result<(), String> {
         let bug = self.bug_env_var.as_ref().and(bug.map(str::to_owned));
@@ -711,7 +727,7 @@ impl HostLink for ProcessLink {
         }
         let child = command
             .spawn()
-            .map_err(|e| format!("failed to spawn {:?}: {e}", self.cmd.program))?;
+            .map_err(|e| spawn_error(&self.cmd.program, &e, &det_env.sandbox))?;
         child_ends.watch_child(&child);
         // The child's ends (and the log pipe's write end, held by `command`) must close here, so
         // the readers see end of file when the host exits.
@@ -1029,5 +1045,40 @@ mod tests {
         h2.feed(&filler);
         assert_ne!(h1.snapshot(), h2.snapshot());
         assert_eq!(h1.snapshot().1, (8 + filler.len()) as u64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_denied_unshare_spawn_names_the_cause_and_tear_det() {
+        let sandbox = tear_det::SandboxConfig {
+            isolate_network: true,
+            isolate_uts: true,
+            ..tear_det::SandboxConfig::default()
+        };
+        let err = io::Error::from_raw_os_error(libc::EPERM);
+        let message = spawn_error(std::path::Path::new("bun"), &err, &sandbox);
+        assert!(
+            message.starts_with("failed to spawn \"bun\": "),
+            "{message}"
+        );
+        for expected in ["unshare()", "seccomp", "TEAR_DET=0"] {
+            assert!(
+                message.contains(expected),
+                "message is missing {expected:?}: {message}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_spawn_failures_keep_their_message() {
+        let sandbox = tear_det::SandboxConfig {
+            isolate_network: true,
+            isolate_uts: true,
+            ..tear_det::SandboxConfig::default()
+        };
+        let err = io::Error::from_raw_os_error(libc::ENOENT);
+        let message = spawn_error(std::path::Path::new("bun"), &err, &sandbox);
+        assert_eq!(message, format!("failed to spawn \"bun\": {err}"));
     }
 }

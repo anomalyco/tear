@@ -265,6 +265,131 @@ pub fn printed_replay(human: &str) -> Vec<String> {
     words
 }
 
+/// A target module for a generated test's `import * as targetModule`: typed just enough for
+/// the scan, away from the real fixture's imports.
+const TARGET_STUB: &str = r#"const test = { kind: "tear-test", id: "counter-ts", hosts: { counter: {} } };
+export default test;
+"#;
+
+const TS_SHIMS: &str = r#"declare module "@anomaly/tear/dst" {
+  export interface TestHost {
+    clock?: "virtual";
+    scheduler?(app: unknown): unknown;
+  }
+  export interface Test {
+    readonly kind: "tear-test";
+    id: string;
+    readonly hosts: Record<string, TestHost>;
+  }
+  export interface DstSession {
+    act(action: unknown): Promise<unknown>;
+    round(actions: readonly unknown[]): Promise<unknown[]>;
+    check(): Promise<void>;
+    observe(): Promise<unknown>;
+    readonly snapshots: Readonly<Record<string, unknown>>;
+    close(): Promise<void>;
+  }
+  export interface OpenTestOptions {
+    bug?: boolean | string;
+    services?: Record<string, string>;
+    schedule?: unknown;
+    trial?: number;
+  }
+  export function openTest(test: Test, opts?: OpenTestOptions): Promise<DstSession>;
+  export const dst: {
+    configure(opts: { seed?: bigint | number; epochMs?: number }): void;
+    standin(name: string): Promise<{ url: string; close(): Promise<void> }>;
+  };
+  export function currentDstController(): { _suspendForOrchestrator(): () => void } | null;
+}
+declare module "vitest" {
+  export function test(name: string, fn: () => Promise<void>): void;
+}
+declare module "@jest/globals" {
+  export function test(name: string, fn: () => Promise<void>): void;
+}
+declare module "bun:test" {
+  export function test(name: string, fn: () => Promise<void>): void;
+}
+"#;
+
+const TS_CONFIG: &str = r#"{
+  "compilerOptions": {
+    "strict": true,
+    "noImplicitAny": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "types": [],
+    "allowImportingTsExtensions": true
+  },
+  "include": ["*.ts", "*.d.ts"]
+}
+"#;
+
+/// Asserts generated TypeScript carries no explicit `any` and, when a TypeScript compiler is
+/// available (`TEAR_TSC`, the repo's install, or PATH), typechecks it under `strict`.
+pub fn assert_strict_ts(project: &Project, code: &str) {
+    for banned in [
+        ": any",
+        "as any",
+        "<any>",
+        "any[]",
+        "Array<any>",
+        "Record<string, any>",
+    ] {
+        assert!(
+            !code.contains(banned),
+            "generated TypeScript writes an explicit any ({banned}):\n{code}"
+        );
+    }
+    let Some(tsc) = tsc() else {
+        eprintln!("skipping tsc typecheck: no TypeScript compiler found (set TEAR_TSC)");
+        return;
+    };
+    let rel = code
+        .lines()
+        .find_map(|line| line.strip_prefix("import * as targetModule from \""))
+        .and_then(|rest| rest.strip_suffix("\";"))
+        .unwrap_or_else(|| panic!("no target import in generated test:\n{code}"));
+    let target = Path::new(rel)
+        .file_name()
+        .filter(|_| rel.starts_with("./"))
+        .unwrap_or_else(|| panic!("generated test imports {rel:?} from outside its directory"));
+    let dir = project.path().join("typecheck");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("generated.test.ts"), code).unwrap();
+    std::fs::write(dir.join(target), TARGET_STUB).unwrap();
+    std::fs::write(dir.join("shims.d.ts"), TS_SHIMS).unwrap();
+    std::fs::write(dir.join("tsconfig.json"), TS_CONFIG).unwrap();
+    let out = Command::new(&tsc)
+        .args(["-p", "."])
+        .current_dir(&dir)
+        .output()
+        .unwrap_or_else(|e| panic!("run {tsc:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "generated TypeScript failed tsc --strict:\n{}{}\ncode:\n{code}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn tsc() -> Option<PathBuf> {
+    let explicit = std::env::var("TEAR_TSC").ok().filter(|s| !s.is_empty());
+    let mut candidates: Vec<PathBuf> = explicit.into_iter().map(PathBuf::from).collect();
+    candidates.push(repo_root().join("node_modules/.bin/tsc"));
+    candidates.push(PathBuf::from("tsc"));
+    candidates.into_iter().find(|candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+}
+
 /// Whether generated TypeScript parses with Bun's transpiler.
 pub fn assert_valid_ts(code: &str) {
     let out = Command::new(bun())

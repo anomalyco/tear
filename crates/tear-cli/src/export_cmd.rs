@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
-use tear_mbt_core::guided::GuidedStep;
+use tear_mbt_core::guided::{GuidedFailureKind, GuidedStep};
 use tear_mbt_core::schedule::{decisions_from_log, ReplayDecision};
 use tear_mbt_core::tape::{decode_token, Tape};
 use tear_mbt_core::tape_walk::TraceStep;
@@ -604,6 +604,23 @@ fn decode_stateful_seed(token: &str) -> CliResult<u64> {
     Ok(decoded.seed)
 }
 
+/// The number of steps recorded in a stateful replay token, when it decodes as one.
+pub(crate) fn recorded_token_steps(token: &str) -> Option<usize> {
+    match decode_token(token) {
+        Ok(decoded) => match decoded.tape {
+            Tape::Stateful(tape) => Some(tape.steps.len()),
+            Tape::Plain(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn boundary_choices_refusal(origin: &str) -> CliError {
+    CliError::new(format!(
+        "cannot export failure {origin}: a static export cannot encode a failure that occurs only in the post-step choices() call"
+    ))
+}
+
 pub(crate) fn generate_export(
     opts: &ExportOpts,
     out_path: Option<&Path>,
@@ -706,6 +723,24 @@ fn generate_single_host_export(
             }
         })
         .unwrap_or_else(|| "pass".to_owned());
+    // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
+    if let Some(failure) = &report.failure {
+        let phase_choices = matches!(
+            &failure.kind,
+            GuidedFailureKind::Assert { phase, .. }
+                | GuidedFailureKind::Error { phase, .. }
+                | GuidedFailureKind::NoQuiet { phase, .. }
+                if phase == "choices"
+        );
+        let step = failure.kind.step();
+        if phase_choices
+            && step.is_some()
+            && step == Some(report.steps.len())
+            && recorded_token_steps(&opts.token).is_some_and(|n| step == Some(n))
+        {
+            return Err(boundary_choices_refusal(&origin));
+        }
+    }
     let steps = &report.steps;
     let service_steps = test.service_steps();
 
@@ -1635,12 +1670,15 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     let mut reserved: HashSet<&str> = HashSet::from([
         "dst",
         "openTest",
+        "currentDstController",
         "test",
         "targetModule",
         "targetTest",
-        "process",
-        "_ctrl",
-        "_realTime",
+        "TargetTest",
+        "isTargetTest",
+        "findTargetTest",
+        "needsRealTime",
+        "_restoreRealTime",
         "h",
         "expect",
     ]);
@@ -1664,12 +1702,44 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
         "import {{ test }} from \"{}\";\n",
         input.runner.test_import()
     ));
-    out.push_str("import { dst, openTest } from \"@anomaly/tear/dst\";\n");
+    out.push_str("import { currentDstController, dst, openTest } from \"@anomaly/tear/dst\";\n");
     out.push_str(&format!(
         "import * as targetModule from {};\n",
         serde_json::to_string(input.rel_import)
             .unwrap_or_else(|_| format!("\"{}\"", input.rel_import))
     ));
+    out.push('\n');
+    out.push_str("type TargetTest = Parameters<typeof openTest>[0];\n");
+    out.push('\n');
+    out.push_str("function isTargetTest(value: unknown): value is TargetTest {\n");
+    out.push_str("  return (\n");
+    out.push_str("    typeof value === \"object\" &&\n");
+    out.push_str("    value !== null &&\n");
+    out.push_str("    \"kind\" in value &&\n");
+    out.push_str("    value.kind === \"tear-test\" &&\n");
+    out.push_str("    \"id\" in value &&\n");
+    out.push_str("    typeof value.id === \"string\"\n");
+    out.push_str("  );\n");
+    out.push_str("}\n");
+    out.push('\n');
+    out.push_str("function findTargetTest(module: object, id: string): TargetTest {\n");
+    out.push_str("  for (const value of Object.values(module)) {\n");
+    out.push_str("    if (isTargetTest(value) && value.id === id) return value;\n");
+    out.push_str("  }\n");
+    out.push_str(&format!(
+        "  throw new Error(\"test \" + id + \" not found in \" + {});\n",
+        serde_json::to_string(input.rel_import)
+            .unwrap_or_else(|_| format!("\"{}\"", input.rel_import))
+    ));
+    out.push_str("}\n");
+    out.push('\n');
+    out.push_str("function needsRealTime(test: TargetTest): boolean {\n");
+    out.push_str("  return !Object.values(test.hosts).some(\n");
+    out.push_str(
+        "    (host) => host.clock === \"virtual\" || typeof host.scheduler === \"function\",\n",
+    );
+    out.push_str("  );\n");
+    out.push_str("}\n");
     out.push('\n');
 
     let quoted_title =
@@ -1677,26 +1747,9 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     let test_id_lit =
         serde_json::to_string(input.test_id).unwrap_or_else(|_| format!("\"{}\"", input.test_id));
     out.push_str(&format!("test({quoted_title}, async () => {{\n"));
-    out.push_str(
-        "  const targetTest: any = Object.values(targetModule as Record<string, unknown>).find(\n",
-    );
     out.push_str(&format!(
-        "    (value: any) => value?.kind === \"tear-test\" && value.id === {test_id_lit},\n"
+        "  const targetTest = findTargetTest(targetModule, {test_id_lit});\n"
     ));
-    out.push_str("  );\n");
-    out.push_str("  if (targetTest === undefined) {\n");
-    let missing = format!("test {} not found in {}", input.test_id, input.rel_import);
-    out.push_str(&format!(
-        "    throw new Error({});\n",
-        serde_json::to_string(&missing).unwrap_or_else(|_| "\"test not found\"".to_owned())
-    ));
-    out.push_str("  }\n");
-    out.push_str(
-        "  const _ctrl = (process as any)[Symbol.for(\"@tear/host/dst/active-controller\")];\n",
-    );
-    out.push_str(
-        "  const _realTime = !Object.values(targetTest.hosts as Record<string, any>).some((host) => host.clock === \"virtual\" || typeof host.scheduler === \"function\");\n",
-    );
     out.push_str(&format!("  dst.configure({{ seed: {}n }});\n", input.seed));
 
     for spec in &plan.services {
@@ -1707,10 +1760,9 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
             spec.ident
         ));
     }
-    out.push_str("  if (_realTime) {\n");
-    out.push_str("    _ctrl?.activeTest?.runtime?.uninstall();\n");
-    out.push_str("    _ctrl?.shm?.writeMode(0);\n");
-    out.push_str("  }\n");
+    out.push_str(
+        "  const _restoreRealTime = needsRealTime(targetTest)\n    ? currentDstController()?._suspendForOrchestrator()\n    : null;\n",
+    );
 
     let mut open_opts: Vec<String> = Vec::new();
     if !plan.services.is_empty() {
@@ -1773,7 +1825,7 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     for spec in &plan.services {
         out.push_str(&format!("    await {}.close();\n", spec.ident));
     }
-    out.push_str("    if (_realTime) _ctrl?.shm?.writeMode(1);\n");
+    out.push_str("    _restoreRealTime?.();\n");
     out.push_str("  }\n");
     out.push_str("});\n");
     Ok(out)
@@ -2128,7 +2180,9 @@ mod tests {
 
         assert!(code.contains("import { test } from \"vitest\";"), "{code}");
         assert!(
-            code.contains("import { dst, openTest } from \"@anomaly/tear/dst\";"),
+            code.contains(
+                "import { currentDstController, dst, openTest } from \"@anomaly/tear/dst\";"
+            ),
             "{code}"
         );
         assert!(
@@ -2136,7 +2190,11 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("value?.kind === \"tear-test\" && value.id === \"app\""),
+            code.contains("function isTargetTest(value: unknown): value is TargetTest"),
+            "{code}"
+        );
+        assert!(
+            code.contains("const targetTest = findTargetTest(targetModule, \"app\");"),
             "{code}"
         );
         assert!(code.contains("dst.configure({ seed: 42n });"), "{code}");
@@ -2301,7 +2359,9 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("import { dst, openTest } from \"@anomaly/tear/dst\";"),
+            code.contains(
+                "import { currentDstController, dst, openTest } from \"@anomaly/tear/dst\";"
+            ),
             "{code}"
         );
         assert!(

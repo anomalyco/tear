@@ -2125,6 +2125,7 @@ impl SystemOpts {
             progress: false,
             budget: None,
         };
+        let mut seen_seed = false;
         let mut i = 0;
         while i < flags.len() {
             let flag = flags[i].as_str();
@@ -2155,6 +2156,7 @@ impl SystemOpts {
                 "--seed" => {
                     explore_only(flag)?;
                     o.seed = number("a u64 seed")?;
+                    seen_seed = true;
                 }
                 "--seeds" => {
                     explore_only(flag)?;
@@ -2291,7 +2293,7 @@ impl SystemOpts {
             }
             i += 2;
         }
-        if o.seeds.is_some() && flags.iter().any(|f| f == "--seed") {
+        if o.seeds.is_some() && seen_seed {
             return Err(CliError::new("choose either --seed N or --seeds A..B"));
         }
         if o.time.is_some() && o.twice {
@@ -2561,6 +2563,30 @@ mod tests {
         remove_stale_data_dirs(tmp.path());
         assert!(mine.exists() && other.exists());
         assert!(!gone.exists());
+    }
+
+    #[test]
+    fn a_bug_named_seed_is_not_a_seed_option() {
+        // Shared flags expand --bug-name=--seed to this flat pair, so the
+        // value "--seed" must not count as the --seed option beside --seeds.
+        let o = SystemOpts::parse(
+            SystemMode::Explore,
+            &s(&["--bug-name", "--seed", "--seeds", "2..4"]),
+        )
+        .unwrap();
+        assert_eq!(o.bug, BugChoice::Named("--seed".to_owned()));
+        assert_eq!(o.seeds, Some((2, 4)));
+        for flags in [
+            &["--seed", "2", "--seeds", "2..4"][..],
+            &["--seeds", "2..4", "--seed", "2"][..],
+        ] {
+            let e = SystemOpts::parse(SystemMode::Explore, &s(flags)).unwrap_err();
+            assert!(
+                e.message.contains("choose either --seed"),
+                "{flags:?}: {}",
+                e.message
+            );
+        }
     }
 
     #[test]
