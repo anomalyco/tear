@@ -26,6 +26,15 @@ fn run_tear(cwd: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn run_tear_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(tear_bin());
+    command.arg("--json").args(args).current_dir(cwd);
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    command.output().unwrap()
+}
+
 fn operator(rep: &Value) -> &str {
     rep["failure"]["origin"]["operator"].as_str().unwrap_or("")
 }
@@ -1027,6 +1036,61 @@ fn a_host_command_serves_its_tests_to_tear() {
         0,
     );
     assert_eq!(fixed["passed"], 3, "{fixed}");
+}
+
+#[test]
+fn a_host_inherits_the_parent_environment_and_passes_through_listed_variables() {
+    let root = repo_root();
+    let built = json(
+        &run_tear(
+            &root,
+            &[
+                "test",
+                rust_host_manifest().to_str().unwrap(),
+                "--test",
+                "rust-counter",
+                "--runs",
+                "1",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(built["status"], "pass", "{built}");
+    let bin = rust_host_bin();
+    let command = bin.to_str().unwrap();
+    let parent = [
+        ("RUST_HOST_ENV_TESTS", "1"),
+        ("TEAR_PROBE", "hello"),
+        ("BUN_OPTIONS", "--preload=/tmp/tear-tracer.js"),
+    ];
+
+    // Unset: the child keeps inheriting the parent's variables, and tear's own values win.
+    let out = run_tear_env(
+        &root,
+        &["test", "--host", command, "rust-env-unset", "--runs", "1"],
+        &parent,
+    );
+    let rep = json(&out, 0);
+    assert_eq!(rep["testId"], "rust-env-unset", "{rep}");
+
+    // Set: the listed variables are applied over the values tear set itself.
+    let mut env = parent.to_vec();
+    env.push(("TEAR_PASSTHROUGH_ENV", "TEAR_PROBE,BUN_OPTIONS,TZ"));
+    env.push(("TZ", "Pacific/Auckland"));
+    let out = run_tear_env(
+        &root,
+        &[
+            "test",
+            "--host",
+            command,
+            "rust-env-passthrough",
+            "--runs",
+            "1",
+        ],
+        &env,
+    );
+    let rep = json(&out, 0);
+    assert_eq!(rep["testId"], "rust-env-passthrough", "{rep}");
 }
 
 #[cfg(unix)]

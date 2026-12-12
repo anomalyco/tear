@@ -689,6 +689,21 @@ impl HostLink for ProcessLink {
                 None => {}
             }
         }
+        if let Ok(list) = std::env::var(crate::host_env::PASSTHROUGH_ENV) {
+            let own_bun_options = self
+                .cmd
+                .env
+                .iter()
+                .find(|(k, _)| k == "BUN_OPTIONS")
+                .map(|(_, v)| v.as_str());
+            for (k, v) in crate::host_env::passthrough_env(
+                &list,
+                |name| std::env::var(name).ok(),
+                own_bun_options,
+            ) {
+                command.env(k, v);
+            }
+        }
         let child = command
             .spawn()
             .map_err(|e| format!("failed to spawn {:?}: {e}", self.cmd.program))?;

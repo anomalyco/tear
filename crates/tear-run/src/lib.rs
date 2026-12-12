@@ -12,6 +12,7 @@
 //! - test: batches, replays, shrinking and the live stepper the CLI drives.
 
 mod channel;
+mod host_env;
 pub mod host_link;
 mod schedule_channel;
 pub mod services;

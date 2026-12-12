@@ -300,6 +300,52 @@ An `env` action names nodes and hosts the system knows; anything else fails as `
 
 Each host keeps its files in its own `dataDir` (`<trial>/<host>`), and every host of a trial also gets `sharedDir` (`<trial>/shared`, the same path for all of them): for state the hosts share the way processes on one machine do, such as two clients and a server working on one project directory. tear empties it when each trial starts and keeps it across `env.restart`; `js()` hands it to the app as `ctx.sharedDir`, `effectHost` as `ctx.sharedDir` and `tear.sharedDir`, Cloudflare hosts as `ctx.sharedDir`.
 
+### The environment a host inherits
+
+Every host child starts with the environment tear itself runs in, with tear replacing a canonical
+set so a trial doesn't change with the machine. `tear test` (`tear-run`) and `openSystem()` (the
+TypeScript orchestrator) set the same core variables:
+
+| Variable | Value |
+|---|---|
+| `TZ`, `LC_ALL`, `LANG` | `UTC`, `C`, `C`; `TZDIR` is removed |
+| `OPENSSL_ia32cap`, `OPENSSL_armcap` | `0:0`, `0` |
+| `TEAR_ROLE` | `host` |
+| `TEAR_HOST`, `TEAR_DATA_DIR`, `TEAR_SHARED_DIR` | The host's name, `<trial>/<host>` and `<trial>/shared` |
+| `TEAR_CHANNEL_FDS` (Unix) or `TEAR_CHANNEL_ADDR` (Windows) | The host protocol's channel |
+| `HOME` (and `USERPROFILE` on Windows) | `<trial>/.tear-home-<host>` (`tear test` sets it when its native shim is on) |
+| `XDG_CACHE_HOME`, `BUN_INSTALL_CACHE_DIR` | Below that private home |
+| `BUN_JSC_*`, `BUN_GC_TIMER_DISABLE`, `DO_NOT_TRACK` (Bun) | The engine's determinism flags |
+
+`tear test` also sets `USER=tear`, `LOGNAME=tear`, `SHELL=/bin/sh`, `TEAR_DET_LIB`,
+`TEAR_SHM_PATH`, `TEAR_SEED`, `TEAR_TIMER_MODE` and `TEAR_NET_STRICT` when its native shim is on,
+passes Node.js its `--predictable`, `--predictable-gc-schedule`, `--random-seed` and
+`--hash-seed` as arguments, and sets `TEAR_ALLOW_LOOPBACK_PORTS` when a stand-in service needs
+loopback. `openSystem()` passes Node.js the same flags as arguments, sets `UV_THREADPOOL_SIZE=1`
+and `TEAR_NO_COLOR=1`, and gives a ring-2-only host
+`TEAR_NO_CHILD_PRELOAD=1` instead of the shim's variables. Its `system-host` process also pins
+`TZ=UTC` and `LC_ALL=C` in-process unless the allowlist below names them.
+
+Everything else is inherited from tear's environment unchanged, on both paths. That is why a
+variable tear does not name above already reaches the app. [Host protocol](/tear-docs/reference/host-protocol/)
+covers the channel and the variables a host helper removes before starting the app.
+
+#### Passing more variables through
+
+To pass a variable tear replaces, list it in `TEAR_PASSTHROUGH_ENV`, a comma-separated allowlist
+that is off by default:
+
+```sh
+TEAR_PASSTHROUGH_ENV=STAMP_TRACE_DIR,LD_PRELOAD tear test chat.system.ts
+TEAR_PASSTHROUGH_ENV=BUN_OPTIONS bun test exported.test.ts
+```
+
+The named variables are read from tear's own environment and applied to every host child after
+tear's values, so a listed name wins; a name with no value is skipped. `BUN_OPTIONS` is the
+exception: tear appends it to its own options instead of replacing either value. Leave the
+variable unset in CI: anything it passes is one more thing a host can see, and can change what a
+replay observes.
+
 ## Three levels of choice point
 
 | Level | Owned by | Examples | Stream |

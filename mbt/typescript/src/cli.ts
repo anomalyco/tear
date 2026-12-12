@@ -268,9 +268,15 @@ const USAGE =
   "usage: bun @tear/mbt/cli describe <file> <out.json> | host <file> [id] | driver <file> | system-host <file> <host>";
 
 async function main(argv: string[]): Promise<void> {
-  // Pin TZ and locale so a test never depends on the machine's.
-  process.env["TZ"] = "UTC";
-  process.env["LC_ALL"] = "C";
+  // Pin TZ and locale so a test never depends on the machine's, unless TEAR_PASSTHROUGH_ENV
+  // asks for the parent's values (openSystem applies them to this process's environment).
+  const passthrough = new Set(
+    (process.env["TEAR_PASSTHROUGH_ENV"] ?? "")
+      .split(",")
+      .map((name) => name.trim()),
+  );
+  if (!passthrough.has("TZ")) process.env["TZ"] = "UTC";
+  if (!passthrough.has("LC_ALL")) process.env["LC_ALL"] = "C";
   const [cmd, rawFile, arg] = argv;
   if (!cmd || !rawFile) throw new Error(USAGE);
   if ((cmd === "describe" || cmd === "system-host") && !arg) throw new Error(USAGE);

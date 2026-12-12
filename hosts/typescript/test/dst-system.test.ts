@@ -823,3 +823,57 @@ describe("openSystem() on Node engine (examples/node-http-race/orders.system.ts)
     }
   });
 });
+
+describe("openSystem() host environment", () => {
+  const envSystem = path.join(import.meta.dir, "fixtures/env.system.ts");
+
+  test("a listed variable passes through, and an unlisted one keeps tear's value", async () => {
+    const previous = {
+      probe: process.env["TEAR_PROBE"],
+      tz: process.env["TZ"],
+      bun: process.env["BUN_OPTIONS"],
+      list: process.env["TEAR_PASSTHROUGH_ENV"],
+    };
+    const restore = (key: string, value: string | undefined): void => {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    };
+    process.env["TEAR_PROBE"] = "hello";
+    process.env["BUN_OPTIONS"] = "--conditions=@custom/source";
+    try {
+      process.env["TZ"] = "Pacific/Auckland";
+      process.env["TEAR_PASSTHROUGH_ENV"] = "TEAR_PROBE,BUN_OPTIONS,TZ";
+      const listed = await openSystem(envSystem, { seed: 1n });
+      try {
+        expect(
+          await listed.observe<{ probe: string; tz: string; bunOptions: string }>("app"),
+        ).toEqual({
+          probe: "hello",
+          tz: "Pacific/Auckland",
+          bunOptions: "--conditions=@custom/source",
+        });
+      } finally {
+        await listed.close();
+      }
+
+      delete process.env["TEAR_PASSTHROUGH_ENV"];
+      const unset = await openSystem(envSystem, { seed: 1n });
+      try {
+        expect(
+          await unset.observe<{ probe: string; tz: string; bunOptions: string }>("app"),
+        ).toEqual({
+          probe: "hello",
+          tz: "UTC",
+          bunOptions: "--conditions=@custom/source",
+        });
+      } finally {
+        await unset.close();
+      }
+    } finally {
+      restore("TEAR_PROBE", previous.probe);
+      restore("TZ", previous.tz);
+      restore("BUN_OPTIONS", previous.bun);
+      restore("TEAR_PASSTHROUGH_ENV", previous.list);
+    }
+  });
+});
