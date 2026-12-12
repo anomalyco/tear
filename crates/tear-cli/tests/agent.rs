@@ -286,6 +286,10 @@ fn doctor_and_its_json_agree() {
     assert_eq!(doc["toolchains"]["node"]["optional"], true);
     assert!(text.contains("Layers:"), "{text}");
     assert_eq!(doc["layers"]["rust_hosts"]["ready"], true);
-    assert_eq!(doc["layers"]["rust_hosts"]["missing"], serde_json::json!([]));
+    assert_eq!(
+        doc["layers"]["rust_hosts"]["missing"],
+        serde_json::json!([])
+    );
+    assert!(doc["layers"]["ts_property"]["ready"].is_boolean());
     assert!(doc["layers"]["ts_models"]["ready"].is_boolean());
 }

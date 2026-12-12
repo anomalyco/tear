@@ -283,9 +283,17 @@ PASS tear doctor
   adb: Android Debug Bridge version ...
   simctl: xcrun simctl (installed)
   ffmpeg: ffmpeg version ...
+  Layers:
+    TypeScript property tests: tool found
+    TypeScript model & system tests: tool found
+    Rust hosts & property tests: tools found
+    Node JS hosts: tools found
+    Swift hosts & TearPBT: tool found
+    Kotlin/JVM hosts: tool found
+    Video export: tool found
 ```
 
-A missing toolchain is listed as `not found`, with what it's for, and never fails the check: install only what the parts you use need. `tear doctor` exits with `0` on Linux, macOS and Windows, and with `2` on any other OS, where tear is untested. `tear doctor --json` reports the same as one JSON document, with a `toolchains` entry per tool.
+A missing toolchain is listed as `not found`, with what it's for, and never fails the check: install only what the parts you use need. The `Layers:` summary checks only whether each layer's required executables were found on `PATH` (it does not verify runtime version floors, Chromium, or mobile devices). `tear doctor` exits with `0` on Linux, macOS and Windows, and with `2` on any other OS, where tear is untested. `tear doctor --json` reports the same as one JSON document, with a `toolchains` entry per tool and a `layers` entry per layer (`label`, `ready`, `missing`).
 
 ## Next
 
