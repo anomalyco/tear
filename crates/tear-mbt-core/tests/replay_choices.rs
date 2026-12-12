@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use single::{choice, known, named, Did, FakeApp};
 use tear_mbt_core::run::{HostError, Opened};
 use tear_mbt_core::tape::{encode_token, StatefulHeader, StatefulTape, StepFrame, StepPhase, Tape};
-use tear_mbt_core::test::{ChoiceWire, OpenCall, TestInfo};
+use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, TestInfo};
 use tear_mbt_core::{
     drive_system, replay_guided, replay_system, run_guided, shrink_token, ActionWeight,
     GuidedConfig, HostAdapter, HostReply, Masks, StepCommand, StepNext, SystemAdapter,
@@ -337,6 +337,184 @@ fn a_replay_probes_choices_exactly_once_after_its_last_frame() {
     assert!(report.is_ok(), "{:?}", report.failure);
     assert_eq!(report.total_steps, 3);
     assert_eq!(host.0.choices_calls, 4);
+}
+
+/// Offers a go choice for its first `succeed` choices calls since open, then throws. Its act
+/// can assert and its check can report a known bug, so tests can pin each probe guard alone.
+struct GuardApp {
+    succeed: usize,
+    act_asserts: bool,
+    check_known_bug: bool,
+    choices_calls: usize,
+    acted: bool,
+}
+
+impl FakeApp for GuardApp {
+    fn test(&self) -> TestInfo {
+        single::info("probe", 4)
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, _bug: Option<&str>) -> Result<Opened, HostError> {
+        self.choices_calls = 0;
+        self.acted = false;
+        Ok(Opened::default())
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        self.choices_calls += 1;
+        if self.choices_calls <= self.succeed {
+            return Ok(vec![choice(json!({ "kind": "go" }))]);
+        }
+        Err(HostError::other("choices broke after the recorded steps"))
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        self.acted = true;
+        if self.act_asserts {
+            return Err(HostError::assertion(named(
+                "ActBoom",
+                "the act assertion fires",
+            )));
+        }
+        Ok(Did::null())
+    }
+
+    fn check(&mut self) -> Vec<FailureWire> {
+        if self.check_known_bug && self.acted {
+            vec![known("latecheck")]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn guard_host(
+    succeed: usize,
+    act_asserts: bool,
+    check_known_bug: bool,
+) -> single::Adapter<GuardApp> {
+    single::Adapter::new(GuardApp {
+        succeed,
+        act_asserts,
+        check_known_bug,
+        choices_calls: 0,
+        acted: false,
+    })
+}
+
+#[test]
+fn explore_never_probes_choices_after_max_steps_but_replay_does() {
+    let mut host = guard_host(2, false, false);
+    let report = run_guided(&mut host, &probe_config().with_max_steps(2));
+    assert!(report.is_ok(), "{:?}", report.failure);
+    assert_eq!(report.total_steps, 2);
+    assert_eq!(host.0.choices_calls, 2);
+    let token = report
+        .last_replay_token
+        .clone()
+        .expect("explore records a token");
+
+    let mut replay = guard_host(2, false, false);
+    let again = replay_guided(&mut replay, &token, &probe_config()).expect("a stateful token");
+    let failure = again
+        .failure
+        .expect("replay probes choices once past the last frame");
+    assert_eq!(failure.origin.operator, "error:choices");
+    assert_eq!(failure.step, Some(2));
+    assert_eq!(replay.0.choices_calls, 3);
+}
+
+#[test]
+fn a_failed_step_is_not_overwritten_by_a_boundary_choices_failure() {
+    let mut host = guard_host(1, true, false);
+    let report =
+        replay_guided(&mut host, &probe_token(1), &probe_config()).expect("a stateful token");
+    let failure = report.failure.expect("the act assertion fires");
+    assert_eq!(failure.origin.operator, "assert:ActBoom");
+    assert_eq!(failure.step, Some(0));
+    assert_eq!(host.0.choices_calls, 1);
+}
+
+#[test]
+fn a_masked_step_ending_does_not_probe_choices_again() {
+    let mut host = guard_host(1, false, true);
+    let report =
+        replay_guided(&mut host, &probe_token(1), &probe_config()).expect("a stateful token");
+    assert!(report.is_ok(), "{:?}", report.failure);
+    assert_eq!(report.masked_bugs.get("latecheck").copied(), Some(1));
+    assert_eq!(host.0.choices_calls, 1);
+}
+
+/// Offers ping and arm; arm sets a flag and choices throws once the flag is set.
+struct ArmApp {
+    armed: bool,
+}
+
+impl FakeApp for ArmApp {
+    fn test(&self) -> TestInfo {
+        single::info("probe", 4)
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, _bug: Option<&str>) -> Result<Opened, HostError> {
+        self.armed = false;
+        Ok(Opened::default())
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        if self.armed {
+            return Err(HostError::other("choices broke once armed"));
+        }
+        Ok(vec![
+            choice(json!({ "kind": "ping" })),
+            choice(json!({ "kind": "arm" })),
+        ])
+    }
+
+    fn act(
+        &mut self,
+        action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        if action.get("kind").and_then(Value::as_str) == Some("arm") {
+            self.armed = true;
+        }
+        Ok(Did::null())
+    }
+}
+
+#[test]
+fn shrink_accepts_a_candidate_that_only_fails_at_the_boundary_probe() {
+    let frame = |pick: u64| {
+        StepFrame::new(
+            StepPhase::Fuzz,
+            ChoiceAtom::new(pick, 2, 0),
+            PlainTape::default(),
+            Vec::new(),
+        )
+    };
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![frame(0), frame(1), frame(0)],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+
+    let mut host = single::Adapter::new(ArmApp { armed: false });
+    let shrunk = shrink_token(&mut host, &token, &probe_config())
+        .expect("a stateful token")
+        .expect("shrink finds the boundary choices failure");
+    assert_eq!(shrunk.origin.operator, "error:choices");
+    assert_eq!(shrunk.steps.len(), 1);
+
+    let mut replay = single::Adapter::new(ArmApp { armed: false });
+    let again = replay_guided(&mut replay, &shrunk.replay_token, &probe_config())
+        .expect("a stateful token");
+    let failure = again.failure.expect("the shrunk token replays as failing");
+    assert_eq!(failure.origin.operator, "error:choices");
+    assert_eq!(failure.step, Some(1));
 }
 
 /// Offers one more choice after each act: the last one is always the real action, so every
