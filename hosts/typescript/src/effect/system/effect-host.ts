@@ -77,8 +77,12 @@ export interface EffectHostOptions<ROut, E = never, Snap = unknown, Action = nev
  * (made on demand, so a host read before it starts reports one node named after the host), its
  * runtime, the modules to preload, and how to serve them.
  */
-export interface EffectHost<Snap = unknown> {
+export interface EffectHost<Snap = unknown, Action = unknown> {
   readonly kind: "tear-effect-host";
+  /** The model's actions (type-level only; never set at runtime), read by `ActionOf`. */
+  readonly actionType?: Action;
+  /** The node's snapshot (type-level only; never set at runtime), read by `SnapshotsOf`. */
+  readonly snapshotType?: Snap;
   /** The JavaScript engine the host process runs on (`EffectHostOptions.engine`). */
   readonly engine: JsEngine;
   readonly platform: () => EffectPlatform<Snap>;
@@ -357,7 +361,7 @@ export class EffectPlatform<Snap = unknown> implements PlatformAdapter {
  */
 export function effectHost<ROut, E = never, Snap = unknown, Action = never, Result = unknown>(
   opts: EffectHostOptions<ROut, E, Snap, Action, Result>,
-): EffectHost<Snap> {
+): EffectHost<Snap, Action> {
   const engine = effectHostEngine(opts.engine);
   const runtime = opts.runtime ?? effect();
   const platform = new EffectPlatform<Snap>(opts as unknown as EffectHostOptions<unknown, unknown, Snap, unknown, unknown>);

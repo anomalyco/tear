@@ -37,7 +37,6 @@ import {
   type HostPort,
   type HostSpec,
   type ServicePort,
-  type SnapshotOf,
   type TestAction,
   type TestInfo,
 } from "@tear/host";
@@ -71,11 +70,30 @@ export type HostMap = Record<string, LocalHost<any, any, any, any> | ProcessHost
 /** The app behind one of a test's local hosts. */
 export type AppOf<X> = X extends Host<infer App, any, any, any> ? App : never;
 
-/** The actions one of a test's local hosts takes (unknown for a process host). */
-export type ActionOf<X> = X extends Host<any, infer Action, any, any> ? Action : unknown;
+/**
+ * A process host that names its action and snapshot types (an `effectHost()`, for example):
+ * the type-level fields the helpers below read.
+ */
+interface TypedProcessHost<Action = unknown, Snap = unknown> {
+  readonly actionType?: Action;
+  readonly snapshotType?: Snap;
+}
 
-/** The snapshots of a test's hosts: each local host's `observe` value, unknown for a process host. */
-export type SnapshotsOf<H extends HostMap> = { readonly [K in keyof H]: H[K] extends Host<any, any, any, any> ? SnapshotOf<H[K]> : unknown };
+/** The actions one host takes: a local host's, or a process host's typed one (`unknown` otherwise). */
+export type ActionOf<X> = X extends Host<any, infer Action, any, any>
+  ? Action
+  : X extends TypedProcessHost<infer Action, any>
+    ? Action
+    : unknown;
+
+/** The snapshots of a test's hosts: each host's `observe` value, or a process host's typed one. */
+export type SnapshotsOf<H extends HostMap> = {
+  readonly [K in keyof H]: H[K] extends Host<any, any, any, infer Snap>
+    ? Snap
+    : H[K] extends TypedProcessHost<any, infer Snap>
+      ? Snap
+      : unknown;
+};
 
 /** The apps of a test's local hosts, by name (empty when every host runs in its own process). */
 export type AppsOf<H extends HostMap> = {

@@ -162,6 +162,8 @@ An action's outer key is where it goes:
 | a fake service (`llm`, `payments`) | tear: the step's action delivers a reply part to one open call | `llm/chunk` |
 | `env` | tear: the switch or the clock ([below](#environment-commands)) | `env/advance` |
 
+Routing reads the shape `choices` returns, not what `act` does: exactly one key naming a host, a declared fake service, or `env`. A custom `act(w, a)` decides which send, service reply or clock move the action makes, not where it goes. Any other shape (for example `{ tag, action }`) fails the step as `unknownRoute` (`unknown-route`) before `act` runs.
+
 Tags are route-qualified (`<route>/<kind>`), so `--weight client/esc=0` and failure identities stay per action.
 
 ### Sends and replies
