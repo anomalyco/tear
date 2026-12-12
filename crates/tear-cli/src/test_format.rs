@@ -252,7 +252,9 @@ pub fn failure_lines(f: &GuidedFailure, command: &str) -> Vec<String> {
         }
     }
     if is_zero_step_open_error(f) {
-        lines.push("  replay: (not applicable — failed during open before any steps ran)".to_owned());
+        lines.push(
+            "  replay: (not applicable — failed during open before any steps ran)".to_owned(),
+        );
     } else {
         lines.push(format!("  replay: {command}"));
     }
@@ -535,7 +537,6 @@ pub fn format_shrink(
         json,
     }
 }
-
 
 fn is_zero_step_open_error(f: &GuidedFailure) -> bool {
     f.steps.is_empty()
