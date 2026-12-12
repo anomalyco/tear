@@ -353,13 +353,12 @@ impl Opts {
                 }
                 "--bug-name" => {
                     let raw = value(args, &mut i, &flag, inline)?;
-                    let name = raw.trim();
-                    if name.is_empty() {
+                    if raw.trim().is_empty() {
                         return Err(CliError::new(format!(
                             "{flag} requires a non-empty bug name"
                         )));
                     }
-                    o.bug = BugChoice::Named(name.to_owned());
+                    o.bug = BugChoice::Named(raw);
                     seen_plant = true;
                 }
                 "--fixed" => {
@@ -1438,7 +1437,7 @@ mod tests {
     }
 
     #[test]
-    fn bug_name_rejects_empty_and_stores_the_trimmed_value() {
+    fn bug_name_rejects_blank_and_stores_the_value_as_given() {
         for args in [
             s(&["--bug-name="]),
             s(&["--bug-name= "]),
@@ -1451,12 +1450,15 @@ mod tests {
             assert!(e.message.contains("non-empty"), "{args:?}: {}", e.message);
         }
         let (o, _) = Opts::parse(&s(&["--bug-name", "  late  "])).unwrap();
-        assert_eq!(o.bug, BugChoice::Named("late".to_owned()));
+        assert_eq!(o.bug, BugChoice::Named("  late  ".to_owned()));
+        assert_eq!(o.flags, ["--bug-name", "  late  "]);
         let (o, _) = Opts::parse(&s(&["--bug-name= late "])).unwrap();
-        assert_eq!(o.bug, BugChoice::Named("late".to_owned()));
+        assert_eq!(o.bug, BugChoice::Named(" late ".to_owned()));
+        assert_eq!(o.flags, ["--bug-name", " late "]);
         // The next word is the bug name, not the --fixed flag, so no conflict.
         let (o, _) = Opts::parse(&s(&["--bug-name", "--fixed"])).unwrap();
         assert_eq!(o.bug, BugChoice::Named("--fixed".to_owned()));
+        assert_eq!(o.flags, ["--bug-name", "--fixed"]);
     }
 
     #[test]
