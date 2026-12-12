@@ -380,6 +380,12 @@ export class Echo {
           server.close(4000, "bye");
           return;
         }
+        if (msg === "timer") {
+          // A timer the listener starts belongs to the object that accepted the socket.
+          log.push("live:timer:set");
+          setTimeout(() => log.push("live:timer"), 1000);
+          return;
+        }
         server.send(`echo:${msg}`);
       });
       server.addEventListener("close", (ev) => {
@@ -390,6 +396,18 @@ export class Echo {
     }
     if (url.pathname === "/sockets") {
       return Response.json({ all: this.state.getWebSockets().length });
+    }
+    if (url.pathname === "/enter") {
+      log.push("live:enter");
+      return new Response("ok");
+    }
+    if (url.pathname === "/block") {
+      await this.state.blockConcurrencyWhile(async () => {
+        log.push("live:block:enter");
+        await fetch(`${this.env.PAYMENTS_URL}/load`, { method: "POST" });
+        log.push("live:block:exit");
+      });
+      return new Response("ok");
     }
     return new Response("no such path", { status: 404 });
   }

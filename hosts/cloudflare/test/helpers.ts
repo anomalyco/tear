@@ -112,6 +112,11 @@ export class Rig {
     this.queue.push({ conn, from: "client", to: "worker", kind: "ws-close", code, reason, seq: ++this.seq });
   }
 
+  /** The client's connection dies without a close handshake (an abnormal termination). */
+  wsReset(conn: string, reason = "connection reset"): void {
+    this.queue.push({ conn, from: "client", to: "worker", kind: "reset", reason, seq: ++this.seq });
+  }
+
   /** Frames that reached `client` on `conn`, in order. */
   frames(conn: string): string[] {
     return this.client.filter((m) => m.conn === conn).map((m) => (m.kind === "ws-message" && "text" in m.body ? m.body.text : m.kind === "ws-close" ? `close:${m.code}:${m.reason}` : m.kind));
