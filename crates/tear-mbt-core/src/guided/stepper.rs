@@ -491,19 +491,23 @@ async fn run_stepper(mut port: Port, ctrl: CtrlExchange, cfg: &GuidedConfig<'_>,
                             Some(index),
                             HostError::assertion(f.clone()),
                         );
-                        if kind.is_some() {
-                            step_failures = checked
-                                .failures
-                                .iter()
-                                .map(|f| {
-                                    let info = failure_info("check", "check", f);
-                                    StepFailure {
-                                        name: info.name,
-                                        operator: info.operators[0].clone(),
-                                        message: f.message.clone(),
-                                    }
-                                })
-                                .collect();
+                        if let Some(kind_ref) = &kind {
+                            if matches!(kind_ref, GuidedFailureKind::KnownBug { .. }) {
+                                step_failures = vec![step_failure(kind_ref)];
+                            } else {
+                                step_failures = checked
+                                    .failures
+                                    .iter()
+                                    .map(|f| {
+                                        let info = failure_info("check", "check", f);
+                                        StepFailure {
+                                            name: info.name,
+                                            operator: info.operators[0].clone(),
+                                            message: f.message.clone(),
+                                        }
+                                    })
+                                    .collect();
+                            }
                         }
                         failure = kind;
                     }
@@ -666,6 +670,7 @@ mod tests {
     struct OneStep {
         done: bool,
         break_check: bool,
+        known_check: bool,
         fail_boot_check: bool,
         bad_boot_choice: bool,
         masked_boot_choice: bool,
@@ -687,6 +692,30 @@ mod tests {
     impl OneStep {
         fn check_fails(&self) -> bool {
             self.fail_boot_check || (self.break_check && self.done)
+        }
+
+        fn check_failure(&self) -> crate::test::FailureWire {
+            if self.known_check {
+                crate::test::FailureWire {
+                    name: Some("late".to_owned()),
+                    message: "known bug late".to_owned(),
+                    expected: None,
+                    observed: None,
+                    pattern: None,
+                    known_bug: true,
+                    issue: None,
+                }
+            } else {
+                crate::test::FailureWire {
+                    name: Some("done-agrees".to_owned()),
+                    message: format!("{} != true", self.done),
+                    expected: Some(serde_json::value::to_raw_value(&json!(true)).unwrap()),
+                    observed: Some(serde_json::value::to_raw_value(&json!(self.done)).unwrap()),
+                    pattern: None,
+                    known_bug: false,
+                    issue: None,
+                }
+            }
         }
     }
 
@@ -775,17 +804,7 @@ mod tests {
                 })),
                 Need::Check { .. } => HostReplyKind::Checked(Ok(Checked {
                     failures: if self.check_fails() {
-                        vec![crate::test::FailureWire {
-                            name: Some("done-agrees".to_owned()),
-                            message: format!("{} != true", self.done),
-                            expected: Some(serde_json::value::to_raw_value(&json!(true)).unwrap()),
-                            observed: Some(
-                                serde_json::value::to_raw_value(&json!(self.done)).unwrap(),
-                            ),
-                            pattern: None,
-                            known_bug: false,
-                            issue: None,
-                        }]
+                        vec![self.check_failure()]
                     } else {
                         Vec::new()
                     },
@@ -939,6 +958,31 @@ mod tests {
         let booted = boot(&mut stepper, &mut host);
         assert!(booted.failure.is_none(), "{:?}", booted.failure);
         assert!(booted.choices.is_empty());
+    }
+
+    #[test]
+    fn a_known_bug_in_a_step_check_labels_the_step_like_its_origin() {
+        let cfg = GuidedConfig::new()
+            .with_test("one")
+            .with_masks(crate::guided::Masks::Run);
+        let mut stepper = TestStepper::new(&cfg, 1);
+        let mut host = OneStep {
+            break_check: true,
+            known_check: true,
+            ..OneStep::default()
+        };
+        let booted = boot(&mut stepper, &mut host);
+        assert!(booted.failure.is_none(), "{:?}", booted.failure);
+        let stepped = step(&mut stepper, &mut host);
+        let failure = stepped.failure.expect("the known bug fails under run");
+        assert_eq!(failure.origin("one").operator, "known-bug:late");
+        assert_eq!(stepped.step.failures.len(), 1, "{:?}", stepped.step);
+        assert_eq!(stepped.step.failures[0].name, "known-bug:late");
+        assert_eq!(
+            stepped.step.failures[0].operator,
+            failure.origin("one").operator,
+            "the step operator matches the origin"
+        );
     }
 
     #[test]

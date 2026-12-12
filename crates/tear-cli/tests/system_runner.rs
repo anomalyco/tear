@@ -692,6 +692,17 @@ fn masks_skip_masked_steps_in_exploring_replaying_and_shrinking_and_run_runs_the
     assert!(r["maskedBugs"]["known"].as_u64().unwrap() > 0, "{r}");
     let (code, r) = run(&["--masks", "stop"]);
     assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    assert_eq!(r["maskedBugs"]["known"], 1, "{r}");
+    assert!(
+        r["lastToken"].as_str().is_some_and(|t| !t.is_empty()),
+        "a stop masked batch reports the token of the trial it stopped on: {r}"
+    );
+    let stop_token = r["lastToken"].as_str().unwrap().to_owned();
+    let (code, r) = run(&["--masks", "stop", "--record", "rec-stop"]);
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    assert_eq!(r["lastToken"], stop_token, "{r}");
+    assert_eq!(r["recording"]["replayToken"], r["lastToken"], "{r}");
+    assert!(p.path().join("rec-stop/manifest.json").is_file(), "{r}");
 
     // --masks run explores it, and fails there.
     let (code, r) = run(&["--masks", "run"]);

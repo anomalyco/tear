@@ -779,12 +779,9 @@ impl SystemBatch {
         }
         let r = &mut self.report;
         r.runs_executed += 1;
-        let last = trial.run + 1 == self.runs;
-        if (self.keep_going && last)
-            || (!self.keep_going && self.found.is_empty() && (last || out.failure.is_some()))
-        {
-            r.last_token = trial.token();
-        }
+        // The latest committed trial is the last token, so a batch ended by a stop
+        // mask, a failure or the stop callback still reports the trial that ran.
+        r.last_token = trial.token();
         r.total_steps += out.steps.len();
         r.total_turns += out.turns;
         for (bug, n) in &out.masked {
@@ -1288,6 +1285,7 @@ mod tests {
     #[derive(Default)]
     struct FakeSystem {
         bug_planted: bool,
+        known_check: bool,
         a_flag: bool,
         b_flag: bool,
         a_sent: bool,
@@ -1425,12 +1423,16 @@ mod tests {
                     let flags_differ = a.contains("\"flag\":true") && b.contains("\"flag\":false");
                     if flags_differ {
                         let failure = FailureWire {
-                            name: Some("flags-agree".to_owned()),
+                            name: Some(if self.known_check {
+                                "late".to_owned()
+                            } else {
+                                "flags-agree".to_owned()
+                            }),
                             message: "true != false".to_owned(),
                             expected: Some(raw(json!({ "flag": true }))),
                             observed: Some(raw(json!({ "flag": false }))),
                             pattern: None,
-                            known_bug: false,
+                            known_bug: self.known_check,
                             issue: None,
                         };
                         Ok(SystemAnswer::Driver(DriverReply {
@@ -1530,6 +1532,41 @@ mod tests {
             json!({ "a": { "flag": true }, "b": { "flag": false } }),
             "the snapshot the failing check saw, not the boot's"
         );
+    }
+
+    #[test]
+    fn a_stop_masked_batch_reports_the_last_trial_token() {
+        let rc = SystemRunConfig {
+            runs: 5,
+            masks: Masks::Stop,
+            ..rc()
+        };
+        let mut hosts = FakeSystem {
+            known_check: true,
+            ..FakeSystem::default()
+        };
+        let report = drive_system(explore_system(&sys(), &rc), &mut hosts);
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        assert_eq!(
+            report.runs_executed, 1,
+            "stop ends the batch at the masked trial"
+        );
+        assert_eq!(report.masked.get("late").copied(), Some(1));
+        assert!(
+            !report.last_token.is_empty(),
+            "a stop masked trial that is neither last nor failing still reports a token"
+        );
+
+        let mut replay = FakeSystem {
+            known_check: true,
+            ..FakeSystem::default()
+        };
+        let replayed = drive_system(
+            replay_system(&sys(), &rc, &report.last_token).expect("a token"),
+            &mut replay,
+        );
+        assert!(replayed.failure.is_none(), "{:?}", replayed.failure);
+        assert_eq!(replayed.masked.get("late").copied(), Some(1));
     }
 
     #[test]

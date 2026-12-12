@@ -845,6 +845,40 @@ fn known_bugs_skip_stop_or_fail_by_masks() {
         "{skipped}"
     );
     assert_eq!(skipped["failure"], Value::Null, "{skipped}");
+    assert!(
+        skipped["totalSteps"].as_u64().unwrap() >= 3,
+        "each masked Risky step is counted: {skipped}"
+    );
+    let skipped_token = skipped["lastReplayToken"]
+        .as_str()
+        .expect("a token")
+        .to_owned();
+    let replayed = json(
+        &project.tear(&[
+            "test",
+            "masks.tear.ts",
+            "--plant-bug",
+            "--replay",
+            &skipped_token,
+        ]),
+        0,
+    );
+    assert_eq!(
+        replayed["maskedBugs"],
+        json!({ "known-flaky": 1 }),
+        "{replayed}"
+    );
+    assert!(
+        replayed["totalSteps"].as_u64().unwrap() >= 1,
+        "the masked Risky step replays: {replayed}"
+    );
+    let replayed_steps = replayed["steps"].as_array().unwrap();
+    assert!(!replayed_steps.is_empty(), "{replayed}");
+    assert_eq!(
+        replayed_steps.last().unwrap()["step"],
+        json!({ "op": "Risky" }),
+        "the replay ends at its masked step: {replayed}"
+    );
     let human = said(&project.tear_human(&["test", "masks.tear.ts", "--plant-bug", "--runs", "3"]));
     assert!(human.contains("PASS (masked) test masks-ts"), "{human}");
     assert!(
@@ -874,7 +908,10 @@ fn known_bugs_skip_stop_or_fail_by_masks() {
         json!({ "known-flaky": 1 }),
         "{stopped}"
     );
-
+    assert!(
+        stopped["totalSteps"].as_u64().unwrap() >= 1,
+        "the masked Risky step is counted: {stopped}"
+    );
     let run = json(
         &project.tear(&[
             "test",

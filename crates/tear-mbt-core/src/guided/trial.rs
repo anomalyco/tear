@@ -438,8 +438,36 @@ fn step_failure(kind: &GuidedFailureKind) -> StepFailure {
     }
 }
 
-/// Records a step that failed after its action (or at its turn or settle): the frame carries
-/// the decisions made so far, so the token replays the failing step itself.
+/// Records a step: the frame carries the decisions made so far, so the token replays the
+/// step itself and the effective tape ends at this step.
+#[allow(clippy::too_many_arguments)]
+fn record_step(
+    steps: &mut Vec<GuidedStep>,
+    frames: &mut Vec<StepFrame>,
+    session: &Session,
+    index: usize,
+    trace_step: &TraceStep<Value>,
+    reply: Option<Value>,
+    state: Option<Value>,
+    events: Vec<Event>,
+    snapshot: Option<Value>,
+    frame: StepFrame,
+    failures: Vec<StepFailure>,
+) {
+    steps.push(GuidedStep {
+        index,
+        step: trace_step.clone(),
+        reply,
+        state,
+        events,
+        snapshot,
+        failures,
+        schedules: session.step_logs(),
+    });
+    frames.push(frame);
+}
+
+/// Records a step that failed after its action (or at its turn or settle).
 #[allow(clippy::too_many_arguments)]
 fn record_failed_step(
     steps: &mut Vec<GuidedStep>,
@@ -454,17 +482,50 @@ fn record_failed_step(
     frame: StepFrame,
     failure: &GuidedFailureKind,
 ) {
-    steps.push(GuidedStep {
+    record_step(
+        steps,
+        frames,
+        session,
         index,
-        step: trace_step.clone(),
+        trace_step,
         reply,
         state,
         events,
         snapshot,
-        failures: vec![step_failure(failure)],
-        schedules: session.step_logs(),
-    });
-    frames.push(frame);
+        frame,
+        vec![step_failure(failure)],
+    );
+}
+
+/// Records a step a masked known bug ended cleanly. Like the check phase under a mask, the
+/// step carries no failures: the trial passes, the bug is counted as masked, and the frame
+/// still terminates the tape so a replay reaches the culprit step.
+#[allow(clippy::too_many_arguments)]
+fn record_masked_step(
+    steps: &mut Vec<GuidedStep>,
+    frames: &mut Vec<StepFrame>,
+    session: &Session,
+    index: usize,
+    trace_step: &TraceStep<Value>,
+    reply: Option<Value>,
+    state: Option<Value>,
+    events: Vec<Event>,
+    snapshot: Option<Value>,
+    frame: StepFrame,
+) {
+    record_step(
+        steps,
+        frames,
+        session,
+        index,
+        trace_step,
+        reply,
+        state,
+        events,
+        snapshot,
+        frame,
+        Vec::new(),
+    );
 }
 
 pub(crate) fn reply_json(results: &[Result<Value, tear_protocol::FailureWire>]) -> Option<Value> {
@@ -653,6 +714,18 @@ pub(crate) async fn run_single_trial(
         };
         if let Err(kind) = executed {
             if masking.masked_clean {
+                record_masked_step(
+                    &mut steps,
+                    &mut frames,
+                    &session,
+                    index,
+                    &trace_step,
+                    reply,
+                    state,
+                    events,
+                    None,
+                    frame,
+                );
                 break;
             }
             record_failed_step(
@@ -672,6 +745,18 @@ pub(crate) async fn run_single_trial(
             break;
         }
         if masking.masked_clean {
+            record_masked_step(
+                &mut steps,
+                &mut frames,
+                &session,
+                index,
+                &trace_step,
+                reply,
+                state,
+                events,
+                None,
+                frame,
+            );
             break;
         }
         let turn_schedule = session.next_schedule(index, recorded.as_ref());
@@ -683,6 +768,18 @@ pub(crate) async fn run_single_trial(
                 session.note_log(&mut frame, e.log.take());
                 let kind = masking.classify("turn", "turn", Some(index), e);
                 if masking.masked_clean {
+                    record_masked_step(
+                        &mut steps,
+                        &mut frames,
+                        &session,
+                        index,
+                        &trace_step,
+                        reply,
+                        state,
+                        events,
+                        None,
+                        frame,
+                    );
                     break;
                 }
                 let kind = kind.expect("a host error always fails the trial");
@@ -714,6 +811,18 @@ pub(crate) async fn run_single_trial(
                 session.note_log(&mut frame, e.log.take());
                 let kind = masking.classify("settle", "settle", Some(index), e);
                 if masking.masked_clean {
+                    record_masked_step(
+                        &mut steps,
+                        &mut frames,
+                        &session,
+                        index,
+                        &trace_step,
+                        reply,
+                        state,
+                        events,
+                        snapshot,
+                        frame,
+                    );
                     break;
                 }
                 let kind = kind.expect("a host error always fails the trial");
@@ -755,6 +864,18 @@ pub(crate) async fn run_single_trial(
                 session.note_log(&mut frame, e.log.take());
                 step_failure_kind = masking.classify("reply", "reply", Some(index), e);
                 if masking.masked_clean {
+                    record_masked_step(
+                        &mut steps,
+                        &mut frames,
+                        &session,
+                        index,
+                        &trace_step,
+                        reply,
+                        state,
+                        events,
+                        snapshot,
+                        frame,
+                    );
                     break;
                 }
             }
@@ -772,19 +893,23 @@ pub(crate) async fn run_single_trial(
                             Some(index),
                             HostError::assertion(failure.clone()),
                         );
-                        if kind.is_some() {
-                            step_failures = checked
-                                .failures
-                                .iter()
-                                .map(|f| {
-                                    let info = failure_info("check", "check", f);
-                                    StepFailure {
-                                        name: info.name,
-                                        operator: info.operators[0].clone(),
-                                        message: f.message.clone(),
-                                    }
-                                })
-                                .collect();
+                        if let Some(kind_ref) = &kind {
+                            if matches!(kind_ref, GuidedFailureKind::KnownBug { .. }) {
+                                step_failures = vec![step_failure(kind_ref)];
+                            } else {
+                                step_failures = checked
+                                    .failures
+                                    .iter()
+                                    .map(|f| {
+                                        let info = failure_info("check", "check", f);
+                                        StepFailure {
+                                            name: info.name,
+                                            operator: info.operators[0].clone(),
+                                            message: f.message.clone(),
+                                        }
+                                    })
+                                    .collect();
+                            }
                         }
                         step_failure_kind = kind;
                     }
