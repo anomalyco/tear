@@ -145,8 +145,8 @@ const fn is_zero(n: &usize) -> bool {
 }
 
 /// The shapes a system choice takes, as the `unknownRoute` failure and the CLI say them: a route
-/// keyed by a host name, a declared service, or `env`.
-pub const UNKNOWN_ROUTE_HINT: &str = "a system choice must be keyed by a host name ({ <host>: action }), a service (service(...)) or env.*; a custom act doesn't change routing";
+/// keyed by a node name (a host's key unless it names its node), a declared service, or `env`.
+pub const UNKNOWN_ROUTE_HINT: &str = "a system choice must be keyed by a node name, usually the host key ({ <node>: action }), a service (service(...)) or env.*; a custom act doesn't change routing";
 
 /// Why a system trial failed.
 #[derive(Clone, Debug, Serialize)]
@@ -1811,8 +1811,9 @@ mod tests {
         let failure = report.failure.expect("a choice that is not a route fails");
         assert_eq!(failure.origin.operator, "unknown-route");
         let message = failure.kind.message();
-        assert!(message.contains("host name"), "{message}");
-        assert!(message.contains("{ <host>: action }"), "{message}");
+        assert!(message.contains("node name"), "{message}");
+        assert!(message.contains("usually the host key"), "{message}");
+        assert!(message.contains("{ <node>: action }"), "{message}");
         assert!(message.contains("service(...)"), "{message}");
         assert!(message.contains("env.*"), "{message}");
         assert!(

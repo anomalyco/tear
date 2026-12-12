@@ -72,12 +72,38 @@ export type AppOf<X> = X extends Host<infer App, any, any, any> ? App : never;
 
 /**
  * A process host that names its action and snapshot types (an `effectHost()`, for example):
- * the type-level fields the helpers below read.
+ * the type-level fields the helpers below read. `nodeName` is the node's name when the host fixes
+ * one (`""`: none, so it is named after the host's key, as `processHostNodes` does).
  */
-interface TypedProcessHost<Action = unknown, Snap = unknown> {
+interface TypedProcessHost<Action = unknown, Snap = unknown, Name extends string = ""> {
   readonly actionType?: Action;
   readonly snapshotType?: Snap;
+  readonly nodeName?: Name;
 }
+
+/**
+ * The key a host's snapshot is stored under: its node's name, or its own key when the node is
+ * named after it. A name that isn't a literal promises no key, so {@link SnapshotValue} falls back
+ * to `unknown` there: at runtime the key is whatever the name is.
+ */
+type SnapshotKey<K extends string, X> = X extends Host<any, any, any, any>
+  ? K
+  : X extends TypedProcessHost<any, any, infer Name>
+    ? [Name] extends [""]
+      ? K
+      : string extends Name
+        ? K
+        : Name
+    : K;
+
+/** A host's snapshot type, or `unknown` when its node's name isn't a literal. */
+type SnapshotValue<X> = X extends Host<any, any, any, infer Snap>
+  ? Snap
+  : X extends TypedProcessHost<any, infer Snap, infer Name>
+    ? string extends Name
+      ? unknown
+      : Snap
+    : unknown;
 
 /** The actions one host takes: a local host's, or a process host's typed one (`unknown` otherwise). */
 export type ActionOf<X> = X extends Host<any, infer Action, any, any>
@@ -86,13 +112,9 @@ export type ActionOf<X> = X extends Host<any, infer Action, any, any>
     ? Action
     : unknown;
 
-/** The snapshots of a test's hosts: each host's `observe` value, or a process host's typed one. */
+/** The snapshots of a test's hosts, by node name: each host's `observe` value, or a process host's typed one. */
 export type SnapshotsOf<H extends HostMap> = {
-  readonly [K in keyof H]: H[K] extends Host<any, any, any, infer Snap>
-    ? Snap
-    : H[K] extends TypedProcessHost<any, infer Snap>
-      ? Snap
-      : unknown;
+  readonly [K in keyof H as SnapshotKey<K & string, H[K]>]: SnapshotValue<H[K]>;
 };
 
 /** The apps of a test's local hosts, by name (empty when every host runs in its own process). */
@@ -119,7 +141,7 @@ export interface World<State = undefined, H extends HostMap = HostMap, Sv extend
   readonly seed: bigint;
   readonly bug?: string;
   readonly nowNs: bigint;
-  /** Every host's snapshot at quiet, by host name (typed from `observe` where it can be). */
+  /** Every node's snapshot at quiet, by node name (typed from `observe` where it can be). */
   readonly snapshots: SnapshotsOf<H>;
   /** Every local host's app, by host name (empty when every host runs in its own process). */
   readonly apps: AppsOf<H>;

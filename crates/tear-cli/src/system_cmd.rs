@@ -2478,8 +2478,9 @@ mod tests {
             "kind": { "kind": "unknownRoute", "step": 0, "action": "client/submit" },
         });
         let said = failure_head(&f).join("\n");
-        assert!(said.contains("host name"), "{said}");
-        assert!(said.contains("{ <host>: action }"), "{said}");
+        assert!(said.contains("node name"), "{said}");
+        assert!(said.contains("usually the host key"), "{said}");
+        assert!(said.contains("{ <node>: action }"), "{said}");
         assert!(said.contains("service(...)"), "{said}");
         assert!(said.contains("env.*"), "{said}");
         assert!(said.contains("custom act doesn't change routing"), "{said}");

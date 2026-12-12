@@ -97,7 +97,7 @@ A model test never calls your code directly: it talks to **hosts**. A host wraps
 
 Use a local host until you need more: one app in one process covers most first tests. Reach for process hosts and a system (`*.system.ts`, several hosts plus `links`) when the bug lives between processes.
 
-A `*.system.ts` routes each action by the shape `choices()` returns, never by `act`: exactly one key naming a host (`{ <host>: action }`), `service(name, call, part)`, or an `env.*` action. A custom `act(w, a)` only carries out the command; any other shape fails the step as `unknownRoute` (`unknown-route`).
+A `*.system.ts` routes each action by the shape `choices()` returns, never by `act`: exactly one key naming a node (`{ <node>: action }`, the node name, usually the host's key), `service(name, call, part)`, or an `env.*` action. A custom `act(w, a)` only carries out the command; any other shape fails the step as `unknownRoute` (`unknown-route`).
 
 ## Model tests (TypeScript)
 

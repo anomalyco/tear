@@ -1,7 +1,9 @@
 // Type-level tests, checked by `tsc --noEmit` (bun run typecheck); nothing here runs.
 // Each `@ts-expect-error` line must fail to compile, so a regression that makes it compile fails tsc.
 import { test, type ActionOf, type SnapshotsOf } from "@anomaly/tear/mbt";
-import type { ClientView } from "../app/client.ts";
+import { effectHost } from "@anomaly/tear/host/effect";
+import { Effect, Layer } from "effect";
+import { ChatClient, type ClientView } from "../app/client.ts";
 import { clientHost } from "../hosts/client.ts";
 
 type Equal<A, B> = (<X>() => X extends A ? 1 : 2) extends <X>() => X extends B ? 1 : 2 ? true : false;
@@ -15,6 +17,15 @@ type ClientAction = { kind: "submit"; text: string };
 expectType<ClientAction>()(null as unknown as ActionOf<typeof clientHost>);
 expectType<ClientView>()(null as unknown as SnapshotsOf<{ client: typeof clientHost }>["client"]);
 
+// A host that names its node: its snapshot lives under the node's name, not the host's key.
+const edgeHost = effectHost({
+  name: "edge",
+  layer: (tear) => ChatClient.layer.pipe(Layer.provide(tear.httpClient), Layer.provideMerge(tear.runtime)),
+  act: (a: ClientAction) => ChatClient.use((c) => c.submit(a.text)),
+  observe: () => ChatClient.use((c) => c.view),
+});
+expectType<ClientView>()(null as unknown as SnapshotsOf<{ client: typeof edgeHost }>["edge"]);
+
 test({
   id: "effect-host-types",
   hosts: { client: clientHost },
@@ -24,6 +35,18 @@ test({
     expectType<ClientAction>()(sent.action);
     // @ts-expect-error an action the host doesn't take
     w.hosts.client.send({ kind: "nope" });
+    return view.inFlight > 0 ? [] : [];
+  },
+});
+
+test({
+  id: "named-node-types",
+  hosts: { client: edgeHost },
+  choices: (w) => {
+    // The host is registered as "client", but its node is named "edge", so the snapshot is too.
+    const view: ClientView = w.snapshots.edge;
+    // @ts-expect-error the snapshot is keyed by the node's name, not the host's key
+    w.snapshots.client.inFlight;
     return view.inFlight > 0 ? [] : [];
   },
 });

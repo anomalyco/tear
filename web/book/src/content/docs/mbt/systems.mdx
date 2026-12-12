@@ -158,11 +158,11 @@ An action's outer key is where it goes:
 
 | Key | Goes to | Its tag |
 |---|---|---|
-| a host (`client`, `server`) | that host's `act` | `client/type` |
+| a node (usually the host's key: `client`, `server`) | that host's `act` | `client/type` |
 | a fake service (`llm`, `payments`) | tear: the step's action delivers a reply part to one open call | `llm/chunk` |
 | `env` | tear: the switch or the clock ([below](#environment-commands)) | `env/advance` |
 
-Routing reads the shape `choices` returns, not what `act` does: exactly one key naming a host, a declared fake service, or `env`. A custom `act(w, a)` decides which send, service reply or clock move the action makes, not where it goes. Any other shape (for example `{ tag, action }`) fails the step as `unknownRoute` (`unknown-route`) before `act` runs.
+Routing reads the shape `choices` returns, not what `act` does: exactly one key naming a node, a declared fake service, or `env`. The key is the node's name, which is the host's key unless the host names its node (`effectHost({ name: "edge" })` is routed by `edge`, not by the key it is registered under). A custom `act(w, a)` decides which send, service reply or clock move the action makes, not where it goes. Any other shape (for example `{ tag, action }`) fails the step as `unknownRoute` (`unknown-route`) before `act` runs.
 
 Tags are route-qualified (`<route>/<kind>`), so `--weight client/esc=0` and failure identities stay per action.
 
