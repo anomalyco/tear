@@ -104,7 +104,7 @@ try connectAndServe(
 )
 ```
 
-`connectAndServe` dials the target (TCP with Nagle off before the first byte, or a Unix socket), sends the hello as `TEAR_HOST` (default `main`) carrying the run's token, serves every trial and **returns** when tear closes the connection. It never calls `exitProcess`, so an `XCTest` bundle keeps its result bundle and the app keeps running. `token:` overrides the token for a platform that can't set the app's environment; nil reads `TEAR_SOCKET_TOKEN`. `serveOnTCP(_:host:port:hostName:sendHello:token:)` is the same for the loopback case.
+`connectAndServe` dials the target (TCP with Nagle off before the first byte, or a Unix socket), sends the hello as its `hostName:` parameter (default `main`) carrying the run's token, serves every trial and **returns** when tear closes the connection. Pass `hostName:` to register a name other than `main`; only `serveTests` reads `TEAR_HOST`, so that variable does not reach this call. It never calls `exitProcess`, so an `XCTest` bundle keeps its result bundle and the app keeps running. `token:` overrides the token for a platform that can't set the app's environment; nil reads `TEAR_SOCKET_TOKEN`. `serveOnTCP(_:host:port:hostName:sendHello:token:)` is the same for the loopback case.
 
 ## Main-actor apps
 
