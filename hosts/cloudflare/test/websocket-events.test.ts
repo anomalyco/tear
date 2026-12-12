@@ -84,34 +84,80 @@ test("an abort listener that dispatches first sees the registration already gone
 });
 
 test("an abort listener that stops the abort event still drops the registration, as on EventTarget", () => {
-  const counts = bothWays((make) => {
-    const target = make();
-    let calls = 0;
-    const abort = new AbortController();
-    abort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
-    target.addEventListener("message", () => { calls += 1; }, { signal: abort.signal });
-    abort.abort();
-    target.dispatchEvent(new Event("message"));
-    return calls;
-  });
-  expect(counts).toEqual({ socket: 0, native: 0 });
+  const ws = new TearWebSocket("pair");
+  let calls = 0;
+  const abort = new AbortController();
+  abort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
+  ws.addEventListener("message", () => { calls += 1; }, { signal: abort.signal });
+  abort.abort();
+  // The target removed the wrapper; the map must let its entry go too, not hold every dead
+  // registration for the socket's life because the earlier listener stopped our hook.
+  expect(ws.listenerCount()).toBe(0);
+  ws.dispatchEvent(new Event("message"));
+  expect(calls).toBe(0);
+
+  const native = new EventTarget();
+  let nativeCalls = 0;
+  const nativeAbort = new AbortController();
+  nativeAbort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
+  native.addEventListener("message", () => { nativeCalls += 1; }, { signal: nativeAbort.signal });
+  nativeAbort.abort();
+  native.dispatchEvent(new Event("message"));
+  expect(nativeCalls).toBe(calls);
 });
 
 test("a stopped abort event leaves no stale registration to block a new one, as on EventTarget", () => {
-  const counts = bothWays((make) => {
-    const target = make();
-    let calls = 0;
+  const ws = new TearWebSocket("pair");
+  let calls = 0;
+  const abort = new AbortController();
+  abort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
+  const listener = () => { calls += 1; };
+  ws.addEventListener("message", listener, { signal: abort.signal });
+  abort.abort();
+  // Gone before the re-registration, whether or not anything looks at the map lazily: the new one
+  // is the only entry, not a duplicate of a stale one.
+  expect(ws.listenerCount()).toBe(0);
+  // The signal took its registration; a new one without it must run, and start counting here.
+  ws.addEventListener("message", listener);
+  expect(ws.listenerCount()).toBe(1);
+  ws.dispatchEvent(new Event("message"));
+  expect(calls).toBe(1);
+
+  const native = new EventTarget();
+  let nativeCalls = 0;
+  const nativeAbort = new AbortController();
+  nativeAbort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
+  const nativeListener = () => { nativeCalls += 1; };
+  native.addEventListener("message", nativeListener, { signal: nativeAbort.signal });
+  nativeAbort.abort();
+  native.addEventListener("message", nativeListener);
+  native.dispatchEvent(new Event("message"));
+  expect(nativeCalls).toBe(calls);
+});
+
+test("a thousand stopped aborts leave nothing in the map", () => {
+  const ws = new TearWebSocket("pair");
+  let calls = 0;
+  const aborts: AbortController[] = [];
+  for (let i = 0; i < 1000; i += 1) {
     const abort = new AbortController();
+    // Stopped before the socket's own hook, as an app's first abort listener may: none of these
+    // entries may stay in the map.
     abort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
-    const listener = () => { calls += 1; };
-    target.addEventListener("message", listener, { signal: abort.signal });
-    abort.abort();
-    // The signal took its registration; a new one without it must run, and start counting here.
-    target.addEventListener("message", listener);
-    target.dispatchEvent(new Event("message"));
-    return calls;
-  });
-  expect(counts).toEqual({ socket: 1, native: 1 });
+    ws.addEventListener("message", () => { calls += 1; }, { signal: abort.signal });
+    aborts.push(abort);
+  }
+  expect(ws.listenerCount()).toBe(1000);
+  for (const abort of aborts) abort.abort();
+  expect(ws.listenerCount()).toBe(0);
+  ws.dispatchEvent(new Event("message"));
+  expect(calls).toBe(0);
+
+  // The socket still dispatches, and drops, registrations made after all of that.
+  ws.addEventListener("message", () => { calls += 1; }, { once: true });
+  ws.dispatchEvent(new Event("message"));
+  expect(calls).toBe(1);
+  expect(ws.listenerCount()).toBe(0);
 });
 
 test("a once listener that re-registers itself during its run keeps that registration, as on EventTarget", () => {

@@ -168,8 +168,14 @@ export class TearWebSocket extends EventTarget {
     // Forgetting only: the target removes the wrapper on abort itself, so nothing is removed here.
     // This hitches a ride on the signal so the map lets go of the registration too, and only that
     // one: an entry the map holds for a later registration stays.
+    // The hook can't listen on `signal` itself: an earlier abort listener the app registered may
+    // call `stopImmediatePropagation`, which skips every listener after it, and then the entry
+    // would outlive the wrapper for the socket's life. A dependent signal aborts in `signal`'s own
+    // abort steps, before its abort event is dispatched, so nothing a listener does stops this one;
+    // `signal` still goes to the target, so native removal timing is unchanged.
     if (signal !== null) {
-      signal.addEventListener("abort", () => {
+      const watch = AbortSignal.any([signal]);
+      watch.addEventListener("abort", () => {
         if (entry !== null) this.drop(entry);
       }, { once: true });
     }
