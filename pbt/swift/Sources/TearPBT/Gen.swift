@@ -12,7 +12,13 @@ public struct Gen<Value>: Sendable {
     public func drawRoot(from source: ChoiceSource) throws -> Value {
         let sp = source.beginSpan(.arg)
         defer { source.endSpan(sp) }
-        return try generate(source)
+        let value = try generate(source)
+        // A draw can cross the span cap after its last atom, when no atom draw aborts. Errors
+        // from generate have already propagated above; only a successful draw is checked here.
+        if source.spansOverflowed {
+            throw ChoiceError.dataTooLarge
+        }
+        return value
     }
 
     /// Evaluates this generator directly without adding an outer Arg span.
