@@ -160,7 +160,7 @@ Different identities met while shrinking aren't thrown away. They're **harvested
 ## Several bugs at once
 
 - **Without `--keep-going`**, the run stops at the first failing trial. You get its shrunk failure plus any secondary failures harvested while shrinking it.
-- **With `--keep-going`**, the run continues. Each failing trial whose primary identity is new is shrunk and added; repeats are skipped. Add `--quiet-runs N` to stop after `N` trials with nothing new.
+- **With `--keep-going`**, the run continues. Each failing trial whose primary identity is new is shrunk and added; repeats are skipped. Add `--quiet-runs N` to stop after `N` trials with nothing new (single-host tests only: a system takes `--keep-going` alone).
 
 In the human output, the first failure is printed first, and every further one, from `failures` and `secondaryFailures` alike, follows an `also found:` line.
 

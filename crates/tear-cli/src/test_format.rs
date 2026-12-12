@@ -43,6 +43,7 @@ OPTIONS:
   --masks <MODE>      Known bugs: skip (default), stop or run
   --keep-going        Continue after a failure to collect distinct failure identities
   --quiet-runs <N>    With --keep-going, stop after N runs in a row with no new identity
+                      (single-host tests only; a system takes --keep-going without it)
   --no-shrink         Don't shrink failing runs
   --max-trials <N>    Maximum shrink trials
   --max-stalls <N>    Maximum consecutive non-improving shrink trials

@@ -145,7 +145,7 @@ Otherwise, with no positional at all, tear finds the tests under the current dir
 | `--concurrency [LEN]` | `3` when the flag is bare | Concurrent actions per step; `0` or `1` means none. Overrides the test's `concurrency`. |
 | `--masks <MODE>` | `skip` | What a `knownBug(name)` does: `skip` ends the trial cleanly and counts it (the verdict says `PASS (masked)`), `stop` does the same and stops the batch, `run` fails with `known-bug:{name}`. |
 | `--keep-going` | off | Continue after a failure to collect every distinct failure identity. |
-| `--quiet-runs <N>` | — | With `--keep-going`: stop after `N` runs in a row that found no new identity. |
+| `--quiet-runs <N>` | — | With `--keep-going`: stop after `N` runs in a row that found no new identity. Single-host tests only; a system doesn't take it. |
 | `--no-shrink` | off | Don't shrink failing runs. |
 | `--max-trials <N>` | shrinker default | Maximum shrink trials. |
 | `--max-stalls <N>` | shrinker default | Maximum consecutive shrink trials with no improvement. |

@@ -246,7 +246,7 @@ PASS replay two-host-chat (system chat.system.ts (hosts client, server))
 
 **`--twice`** runs the whole thing twice and compares every request and reply between tear and the hosts (hashed); if anything differs, it names the first exchange that did, which is where to look for a source of nondeterminism the adapters don't cover. It works for exploring runs, `--replay` and `--shrink`.
 
-**`--keep-going`** runs every trial of a batch instead of stopping at the first failure, keeps the first trial of each distinct [failure identity](/tear-docs/mbt/failures/), shrinks it, and reports each with its own replay command. **`--quiet-runs N`** stops after `N` trials with nothing new.
+**`--keep-going`** runs every trial of a batch instead of stopping at the first failure, keeps the first trial of each distinct [failure identity](/tear-docs/mbt/failures/), shrinks it, and reports each with its own replay command. A system takes `--keep-going` alone: `--quiet-runs N` is a single-host flag, and `tear test` refuses it for a system.
 
 With no file named, `tear test` finds `*.system.ts` files around the current directory and runs them with the other tests.
 
