@@ -64,6 +64,45 @@ fn a_token_the_choices_no_longer_fit_reports_a_stale_token_not_a_reproduction() 
 }
 
 #[test]
+fn replay_and_shrink_of_a_choices_failure_token_do_not_pass() {
+    let project = Project::new();
+    let edited = fixtures::COUNTER.replace(
+        "  choices: (w) => [\n    choice({ op: \"Inc\" }),\n    ...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),\n  ],",
+        "  choices: (w) => {\n    if (w.apps.counter.count >= 2) throw new Error(\"choices boom at two\");\n    return [\n      choice({ op: \"Inc\" }),\n      ...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),\n    ];\n  },",
+    );
+    assert_ne!(edited, fixtures::COUNTER);
+    project.install("counter.tear.ts", &edited);
+
+    let found = json(
+        &project.tear(&["test", "counter.tear.ts", "--runs", "20", "--seed", "1"]),
+        1,
+    );
+    assert_eq!(found["failure"]["kind"]["phase"], "choices", "{found}");
+    let token = found["failure"]["replayToken"].as_str().unwrap().to_owned();
+
+    let replay = json(
+        &project.tear(&["test", "counter.tear.ts", "--replay", &token]),
+        1,
+    );
+    assert_eq!(replay["reproducedFailure"], true, "{replay}");
+    assert_eq!(replay["failure"]["kind"]["phase"], "choices", "{replay}");
+
+    let twice = json(
+        &project.tear(&["test", "counter.tear.ts", "--replay", &token, "--twice"]),
+        1,
+    );
+    assert_eq!(twice["identical"], true, "{twice}");
+    assert_eq!(twice["reproducedFailure"], true, "{twice}");
+
+    let shrink = json(
+        &project.tear(&["test", "counter.tear.ts", "--shrink", &token]),
+        1,
+    );
+    assert_ne!(shrink["status"], "passed", "{shrink}");
+    assert_eq!(shrink["failure"]["kind"]["phase"], "choices", "{shrink}");
+}
+
+#[test]
 fn a_planted_bug_is_found_shrunk_and_replayed_and_the_fixed_app_passes() {
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
