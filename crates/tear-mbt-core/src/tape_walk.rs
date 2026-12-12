@@ -325,10 +325,16 @@ fn draw_round_peer(
         } else {
             candidates.remove(0)
         };
-        let action = draw_from_choice(&choices[idx].kind, asrc)?;
+        // Draw on a copy here too: a generated peer can be rejected after its draw has already
+        // recorded spans past the cap, and those spans must not stay on the step's args tape.
+        // Replay breaks out of the peer loop when a peer can't be drawn, so a leaked tape would
+        // be finished into the returned StepFrame and panic when the token is encoded.
+        let mut candidate = asrc.clone();
+        let action = draw_from_choice(&choices[idx].kind, &mut candidate)?;
         if routes_to_command(&action, is_command_route) {
             continue;
         }
+        *asrc = candidate;
         return Some((action, idx));
     }
     None
@@ -337,6 +343,7 @@ fn draw_round_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape::{encode_token, StatefulHeader, StatefulTape, Tape};
     use serde_json::json;
 
     fn choices() -> Vec<Choice> {
@@ -495,6 +502,58 @@ mod tests {
             }
         }
         assert!(rounds > 0, "some draws offered a peer");
+    }
+
+    /// A zero-atom action generator: a `len`-element vector of values wrapped in `nested`
+    /// tuple spans each. Every element adds one Elem span plus `nested` tuple spans, and no
+    /// atoms.
+    fn action_gen(nested: usize, len: usize) -> tear_pbt_core::gen::Gen<serde_json::Value> {
+        use tear_pbt_core::gen;
+        let mut elem = gen::constant(0u32);
+        for _ in 0..nested {
+            elem = gen::tuple((elem, gen::constant(0u8))).map(|(value, _)| value);
+        }
+        gen::vec(elem, len).map(|values| json!({ "kind": "big", "len": values.len() }))
+    }
+
+    #[test]
+    fn a_replay_round_peer_past_the_span_cap_leaves_an_encodable_frame() {
+        // Step 0's tape recorded the exact action 0 plus one peer at choice index 1, whose
+        // generator now crosses the span cap on its final zero-atom spans. Replay used to draw
+        // that peer straight into the step's source, so the rejected draw's spans stayed on the
+        // args tape and encoding the returned frame panicked.
+        let choices = vec![
+            Choice::exact(json!({ "kind": "call" })),
+            Choice::generated("big", action_gen(15, 4_096)),
+        ];
+        let frame = StepFrame {
+            phase: StepPhase::Fuzz,
+            action_choice: ChoiceAtom::new(0, choices.len() as u64, 0),
+            args_tape: tear_pbt_core::PlainTape::default(),
+            sched_tape: vec![
+                ChoiceAtom::new(1, 2, 0),
+                ChoiceAtom::new(1, choices.len() as u64, 0),
+            ],
+            streams: Vec::new(),
+        };
+        let (step, out_frame) = draw_step_frame(
+            &choices,
+            2,
+            &|_| false,
+            DrawCursor::Replaying { frame: &frame },
+        )
+        .expect("the exact first action still replays");
+
+        // The over-cap peer is dropped, as exploration drops a peer it cannot draw.
+        assert_eq!(step, TraceStep::Action(json!({ "kind": "call" })));
+        out_frame
+            .validate()
+            .expect("the replayed frame's tape stays valid");
+        let tape = Tape::Stateful(StatefulTape {
+            header: StatefulHeader::default(),
+            steps: vec![out_frame],
+        });
+        encode_token(1, &tape);
     }
 
     #[test]
