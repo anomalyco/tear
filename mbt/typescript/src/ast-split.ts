@@ -6,11 +6,11 @@
  *
  * 1. **Browser slice** (`extractBrowserSlice`): keeps `mount`, non-`@tear/*` side-effect imports
  *    (CSS), and only the declarations, components, types, and imports transitively referenced by
- *    `mount` — stripping the default `test(...)`, and all runtime `@tear/*` imports, and
+ *    `mount`, stripping the default `test(...)`, and all runtime `@tear/*` imports, and
  *    rewriting relative specifiers to forward-slash absolute paths.
  * 2. **Host slice** (`extractHostSlice`): keeps `default` (`test(...)`, with its hosts) and
  *    only its transitively referenced declarations/imports, with relative specifiers rewritten to
- *    forward-slash absolute paths — stripping `mount`, UI-only imports, and CSS side-effect
+ *    forward-slash absolute paths, stripping `mount`, UI-only imports, and CSS side-effect
  *    imports so Bun host/discovery processes never execute DOM-only module-level code.
  */
 
@@ -55,6 +55,18 @@ interface NamedExportItem {
   isTypeOnly: boolean;
 }
 
+interface VariableDeclaratorInfo {
+  index: number;
+  boundNames: Set<string>;
+  text: string;
+  kind: "const" | "let" | "var" | "using" | "await using";
+  isExported: boolean;
+  isDeclare: boolean;
+  valueRefs: Set<string>;
+  typeRefs: Set<string>;
+  hasJsx: boolean;
+}
+
 interface TopLevelInfo {
   index: number;
   stmt: ts.Statement;
@@ -74,6 +86,7 @@ interface TopLevelInfo {
   typeRefs: Set<string>;
   hasJsx: boolean;
   isTestDefault: boolean;
+  declarators: VariableDeclaratorInfo[];
 }
 
 function hasExportModifier(node: ts.Node): boolean {
@@ -210,6 +223,13 @@ function collectRefs(rootNode: ts.Node): { valueRefs: Set<string>; typeRefs: Set
     return out;
   }
 
+  function visitDecorators(node: ts.Node): void {
+    if (!ts.canHaveDecorators(node)) return;
+    const decorators = ts.getDecorators(node);
+    if (!decorators) return;
+    for (const decorator of decorators) visit(decorator, false);
+  }
+
   function visitFunctionLike(
     node:
       | ts.FunctionDeclaration
@@ -242,6 +262,10 @@ function collectRefs(rootNode: ts.Node): { valueRefs: Set<string>; typeRefs: Set
       ) {
         visit(node.name.expression, false);
       }
+      // Decorator expressions sit outside the parameter scope, so record their
+      // references here as well as in the Parameter branch below.
+      visitDecorators(node);
+      for (const p of node.parameters) visitDecorators(p);
       withValScope(vScope, () => {
         for (const p of node.parameters) visit(p, false);
         if (node.type) visit(node.type, true);
@@ -505,6 +529,7 @@ function collectRefs(rootNode: ts.Node): { valueRefs: Set<string>; typeRefs: Set
       return;
     }
     if (ts.isParameter(node)) {
+      visitDecorators(node);
       visitBindingDefaults(node.name);
       if (node.type) visit(node.type, true);
       if (node.initializer) visit(node.initializer, false);
@@ -612,6 +637,7 @@ function analyzeStatements(source: string, filePath: string): { sf: ts.SourceFil
     let isTearImport = false;
     let specifier: string | undefined;
     let isTestDefault = false;
+    const declarators: VariableDeclaratorInfo[] = [];
 
     if (ts.isImportDeclaration(stmt)) {
       isImport = true;
@@ -675,6 +701,7 @@ function analyzeStatements(source: string, filePath: string): { sf: ts.SourceFil
         typeRefs: new Set(),
         hasJsx: false,
         isTestDefault,
+        declarators,
       });
       continue;
     }
@@ -702,7 +729,23 @@ function analyzeStatements(source: string, filePath: string): { sf: ts.SourceFil
       isTestDefault = isCallNamed(stmt.expression, ["test"]);
     } else if (ts.isVariableStatement(stmt)) {
       const exp = hasExportModifier(stmt);
-      for (const decl of stmt.declarationList.declarations) {
+      const isDeclare =
+        ts.canHaveModifiers(stmt) &&
+        (ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword) ?? false);
+      const listFlags = stmt.declarationList.flags;
+      // AwaitUsing is Const|Using, so it and Using must be checked before Const.
+      const kind: VariableDeclaratorInfo["kind"] =
+        (listFlags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing
+          ? "await using"
+          : (listFlags & ts.NodeFlags.Using) !== 0
+            ? "using"
+            : (listFlags & ts.NodeFlags.Const) !== 0
+              ? "const"
+              : (listFlags & ts.NodeFlags.Let) !== 0
+                ? "let"
+                : "var";
+      for (let declIndex = 0; declIndex < stmt.declarationList.declarations.length; declIndex++) {
+        const decl = stmt.declarationList.declarations[declIndex]!;
         const names = new Set<string>();
         collectBindingNames(decl.name, names);
         for (const n of names) {
@@ -712,6 +755,18 @@ function analyzeStatements(source: string, filePath: string): { sf: ts.SourceFil
             valueExportedNames.add(n);
           }
         }
+        const refs = collectRefs(decl);
+        declarators.push({
+          index: declIndex,
+          boundNames: names,
+          text: source.slice(decl.getStart(sf), decl.getEnd()),
+          kind,
+          isExported: exp,
+          isDeclare,
+          valueRefs: refs.valueRefs,
+          typeRefs: refs.typeRefs,
+          hasJsx: refs.hasJsx,
+        });
       }
     } else if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
       const exp = hasExportModifier(stmt);
@@ -765,6 +820,7 @@ function analyzeStatements(source: string, filePath: string): { sf: ts.SourceFil
       typeRefs,
       hasJsx,
       isTestDefault,
+      declarators,
     });
   }
 
@@ -784,6 +840,35 @@ function buildDefMap(infos: readonly TopLevelInfo[]): Map<string, number[]> {
     }
   }
   return map;
+}
+
+function activeDeclarators(
+  info: TopLevelInfo,
+  needed: ReadonlyMap<number, ReadonlySet<number>>,
+): VariableDeclaratorInfo[] {
+  const set = needed.get(info.index);
+  if (!set || set.size === 0) return info.declarators;
+  return info.declarators.filter((d) => set.has(d.index));
+}
+
+function formatVariableDeclarator(decl: VariableDeclaratorInfo): string {
+  const exportPrefix = decl.isExported ? "export " : "";
+  const declarePrefix = decl.isDeclare ? "declare " : "";
+  return `${exportPrefix}${declarePrefix}${decl.kind} ${decl.text};`;
+}
+
+function findExportStar(infos: readonly TopLevelInfo[]): TopLevelInfo | undefined {
+  return infos.find((info) => {
+    if (!ts.isExportDeclaration(info.stmt)) return false;
+    return !info.stmt.exportClause && !info.stmt.isTypeOnly;
+  });
+}
+
+function exportStarError(filePath: string, info: TopLevelInfo): Error {
+  const fromClause = info.specifier !== undefined ? ` from ${JSON.stringify(info.specifier)}` : "";
+  return new Error(
+    `${filePath}: export *${fromClause} cannot be split to find mount; use a named re-export such as export { mount } from "./impl" instead`,
+  );
 }
 
 function isRelativeSpecifier(specifier: string): boolean {
@@ -906,8 +991,13 @@ export interface ComponentAnalysis {
 /** Inspects a `*.tear.tsx` / `*.tear.jsx` file via TypeScript AST without running it. */
 export function analyzeComponentSource(source: string, filePath: string): ComponentAnalysis {
   const { infos } = analyzeStatements(source, filePath);
+  const hasMount = infos.some((i) => !i.isTypeOnlyStmt && i.valueExportedNames.has("mount"));
+  if (!hasMount) {
+    const star = findExportStar(infos);
+    if (star) throw exportStarError(filePath, star);
+  }
   return {
-    hasMount: infos.some((i) => !i.isTypeOnlyStmt && i.valueExportedNames.has("mount")),
+    hasMount,
     hasTestDefault: infos.some((i) => i.isTestDefault),
   };
 }
@@ -931,19 +1021,68 @@ export function extractBrowserSlice(source: string, filePath: string): BrowserSl
 
   const mountRoots = infos.filter((i) => !i.isTypeOnlyStmt && i.valueExportedNames.has("mount"));
   if (mountRoots.length === 0) {
+    const star = findExportStar(infos);
+    if (star) throw exportStarError(filePath, star);
     throw new Error(`${filePath}: export function mount(root: HTMLElement, ctx: MountContext) { ... } (it runs in the page)`);
   }
 
   const kept = new Set<number>();
+  const neededDeclarators = new Map<number, Set<number>>();
   const queue: number[] = [];
-  const enqueue = (idx: number) => {
+  const enqueue = (idx: number, declaratorIndex?: number) => {
+    if (declaratorIndex !== undefined) {
+      let set = neededDeclarators.get(idx);
+      if (!set) {
+        set = new Set<number>();
+        neededDeclarators.set(idx, set);
+      }
+      const isNew = !set.has(declaratorIndex);
+      set.add(declaratorIndex);
+      if (!kept.has(idx)) {
+        kept.add(idx);
+        queue.push(idx);
+      } else if (isNew) {
+        queue.push(idx);
+      }
+      return;
+    }
     if (!kept.has(idx)) {
       kept.add(idx);
       queue.push(idx);
     }
   };
+  const enqueueName = (name: string) => {
+    for (const defIdx of defMap.get(name) ?? []) {
+      const defInfo = infos[defIdx]!;
+      if (defInfo.declarators.length === 0) {
+        enqueue(defIdx);
+        continue;
+      }
+      let matched = false;
+      for (const decl of defInfo.declarators) {
+        if (decl.boundNames.has(name)) {
+          matched = true;
+          enqueue(defIdx, decl.index);
+        }
+      }
+      if (!matched) enqueue(defIdx);
+    }
+  };
 
-  for (const root of mountRoots) enqueue(root.index);
+  for (const root of mountRoots) {
+    if (root.declarators.length === 0) {
+      enqueue(root.index);
+      continue;
+    }
+    let matched = false;
+    for (const decl of root.declarators) {
+      if (decl.boundNames.has("mount")) {
+        matched = true;
+        enqueue(root.index, decl.index);
+      }
+    }
+    if (!matched) enqueue(root.index);
+  }
   // Keep all non-@tear/* side-effect imports (e.g. CSS stylesheets).
   for (const info of infos) {
     if (info.isSideEffectImport && !info.isTearImport) {
@@ -955,22 +1094,29 @@ export function extractBrowserSlice(source: string, filePath: string): BrowserSl
   while (queue.length > 0) {
     const idx = queue.shift()!;
     const info = infos[idx]!;
-    if (info.hasJsx) anyJsx = true;
+    if (info.declarators.length > 0) {
+      if (activeDeclarators(info, neededDeclarators).some((d) => d.hasJsx)) anyJsx = true;
+    } else if (info.hasJsx) {
+      anyJsx = true;
+    }
     if (info.isImport) continue;
     if (!info.isExportFrom && info.namedExports.length > 0) {
       for (const item of info.namedExports) {
         if (item.exportedName === "mount") {
-          for (const defIdx of defMap.get(item.localName) ?? []) enqueue(defIdx);
+          enqueueName(item.localName);
         }
       }
       continue;
     }
-    for (const ref of info.valueRefs) {
-      for (const defIdx of defMap.get(ref) ?? []) enqueue(defIdx);
+    if (info.declarators.length > 0) {
+      for (const decl of activeDeclarators(info, neededDeclarators)) {
+        for (const ref of decl.valueRefs) enqueueName(ref);
+        for (const ref of decl.typeRefs) enqueueName(ref);
+      }
+      continue;
     }
-    for (const ref of info.typeRefs) {
-      for (const defIdx of defMap.get(ref) ?? []) enqueue(defIdx);
-    }
+    for (const ref of info.valueRefs) enqueueName(ref);
+    for (const ref of info.typeRefs) enqueueName(ref);
   }
 
   // If JSX is present in the browser slice, keep any React import for classic JSX runtimes.
@@ -991,6 +1137,13 @@ export function extractBrowserSlice(source: string, filePath: string): BrowserSl
           if (item.isTypeOnly) allTypeRefs.add(item.localName);
           else allValueRefs.add(item.localName);
         }
+      }
+      continue;
+    }
+    if (info.declarators.length > 0) {
+      for (const decl of activeDeclarators(info, neededDeclarators)) {
+        for (const r of decl.valueRefs) allValueRefs.add(r);
+        for (const r of decl.typeRefs) allTypeRefs.add(r);
       }
       continue;
     }
@@ -1063,6 +1216,13 @@ export function extractBrowserSlice(source: string, filePath: string): BrowserSl
       continue;
     }
 
+    if (info.declarators.length > 0) {
+      for (const decl of activeDeclarators(info, neededDeclarators)) {
+        out.push(formatVariableDeclarator(decl));
+      }
+      continue;
+    }
+
     out.push(info.text);
   }
 
@@ -1079,7 +1239,7 @@ export interface HostSlice {
 /**
  * Extracts the host/discovery slice of a `*.tear.tsx` / `*.tear.jsx` file: keeps `default`
  * (`test(...)`, and with it the hosts) plus only its transitively referenced declarations,
- * types, and imports — stripping `mount`, UI-only imports (React, components, Vite aliases), and
+ * types, and imports, stripping `mount`, UI-only imports (React, components, Vite aliases), and
  * side-effect CSS imports so Bun discovery and host processes never execute DOM-only
  * module-level code. Relative imports are rewritten to forward-slash absolute paths.
  */
@@ -1107,11 +1267,46 @@ export function extractHostSlice(source: string, filePath: string): HostSlice {
   const wantedExports = new Set<string>(["default"]);
 
   const kept = new Set<number>();
+  const neededDeclarators = new Map<number, Set<number>>();
   const queue: number[] = [];
-  const enqueue = (idx: number) => {
-    if (!kept.has(idx) && !excluded.has(idx)) {
+  const enqueue = (idx: number, declaratorIndex?: number) => {
+    if (excluded.has(idx)) return;
+    if (declaratorIndex !== undefined) {
+      let set = neededDeclarators.get(idx);
+      if (!set) {
+        set = new Set<number>();
+        neededDeclarators.set(idx, set);
+      }
+      const isNew = !set.has(declaratorIndex);
+      set.add(declaratorIndex);
+      if (!kept.has(idx)) {
+        kept.add(idx);
+        queue.push(idx);
+      } else if (isNew) {
+        queue.push(idx);
+      }
+      return;
+    }
+    if (!kept.has(idx)) {
       kept.add(idx);
       queue.push(idx);
+    }
+  };
+  const enqueueName = (name: string) => {
+    for (const defIdx of defMap.get(name) ?? []) {
+      const defInfo = infos[defIdx]!;
+      if (defInfo.declarators.length === 0) {
+        enqueue(defIdx);
+        continue;
+      }
+      let matched = false;
+      for (const decl of defInfo.declarators) {
+        if (decl.boundNames.has(name)) {
+          matched = true;
+          enqueue(defIdx, decl.index);
+        }
+      }
+      if (!matched) enqueue(defIdx);
     }
   };
 
@@ -1123,7 +1318,18 @@ export function extractHostSlice(source: string, filePath: string): HostSlice {
     }
     for (const exp of info.exportedNames) {
       if (wantedExports.has(exp)) {
-        enqueue(info.index);
+        if (info.declarators.length === 0) {
+          enqueue(info.index);
+        } else {
+          let matched = false;
+          for (const decl of info.declarators) {
+            if (decl.boundNames.has(exp)) {
+              matched = true;
+              enqueue(info.index, decl.index);
+            }
+          }
+          if (!matched) enqueue(info.index);
+        }
         break;
       }
     }
@@ -1136,17 +1342,20 @@ export function extractHostSlice(source: string, filePath: string): HostSlice {
     if (!info.isExportFrom && info.namedExports.length > 0) {
       for (const item of info.namedExports) {
         if (item.exportedName !== "mount") {
-          for (const defIdx of defMap.get(item.localName) ?? []) enqueue(defIdx);
+          enqueueName(item.localName);
         }
       }
       continue;
     }
-    for (const ref of info.valueRefs) {
-      for (const defIdx of defMap.get(ref) ?? []) enqueue(defIdx);
+    if (info.declarators.length > 0) {
+      for (const decl of activeDeclarators(info, neededDeclarators)) {
+        for (const ref of decl.valueRefs) enqueueName(ref);
+        for (const ref of decl.typeRefs) enqueueName(ref);
+      }
+      continue;
     }
-    for (const ref of info.typeRefs) {
-      for (const defIdx of defMap.get(ref) ?? []) enqueue(defIdx);
-    }
+    for (const ref of info.valueRefs) enqueueName(ref);
+    for (const ref of info.typeRefs) enqueueName(ref);
   }
 
   const allValueRefs = new Set<string>();
@@ -1160,6 +1369,13 @@ export function extractHostSlice(source: string, filePath: string): HostSlice {
           if (item.isTypeOnly) allTypeRefs.add(item.localName);
           else allValueRefs.add(item.localName);
         }
+      }
+      continue;
+    }
+    if (info.declarators.length > 0) {
+      for (const decl of activeDeclarators(info, neededDeclarators)) {
+        for (const r of decl.valueRefs) allValueRefs.add(r);
+        for (const r of decl.typeRefs) allTypeRefs.add(r);
       }
       continue;
     }
@@ -1202,6 +1418,12 @@ export function extractHostSlice(source: string, filePath: string): HostSlice {
       const relEnd = modNode.getEnd() - stmt.getStart(sf);
       const rewritten = info.text.slice(0, relStart) + JSON.stringify(spec) + info.text.slice(relEnd);
       out.push(rewritten);
+      continue;
+    }
+    if (info.declarators.length > 0) {
+      for (const decl of activeDeclarators(info, neededDeclarators)) {
+        out.push(formatVariableDeclarator(decl));
+      }
       continue;
     }
     out.push(info.text);
