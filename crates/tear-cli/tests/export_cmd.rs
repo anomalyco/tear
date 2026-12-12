@@ -4,7 +4,7 @@
 
 mod support;
 
-use support::{assert_valid_ts, fixtures, json, said, Project};
+use support::{assert_strict_ts, assert_valid_ts, fixtures, json, said, Project};
 
 fn capture_token_for(project: &Project, file: &str, args: &[&str]) -> String {
     let mut full = vec!["test", file];
@@ -254,7 +254,7 @@ fn a_single_host_export_fails_on_the_bug_and_passes_fixed() {
     assert_valid_ts(code);
     assert!(code.contains("import { test } from \"vitest\";"), "{code}");
     assert!(
-        code.contains("import { dst, openTest } from \"@anomaly/tear/dst\";"),
+        code.contains("import { currentDstController, dst, openTest } from \"@anomaly/tear/dst\";"),
         "{code}"
     );
     assert!(
@@ -412,9 +412,38 @@ fn export_runners_change_only_the_test_import() {
         assert_valid_ts(code);
         assert!(code.contains(import), "{runner}: {code}");
         assert!(
-            code.contains("import { dst, openTest } from \"@anomaly/tear/dst\";"),
+            code.contains(
+                "import { currentDstController, dst, openTest } from \"@anomaly/tear/dst\";"
+            ),
             "{runner}: {code}"
         );
+    }
+}
+
+#[test]
+fn exported_tests_are_strict_typescript_without_explicit_any() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+
+    for runner in ["vitest", "jest", "bun"] {
+        let meta = json(
+            &project.tear(&[
+                "export",
+                "counter.tear.ts",
+                "--plant-bug",
+                "--include-bug",
+                "--replay",
+                &token,
+                "--runner",
+                runner,
+            ]),
+            0,
+        );
+        assert_eq!(meta["runner"], runner, "{meta}");
+        let code = meta["code"].as_str().unwrap();
+        assert_valid_ts(code);
+        assert_strict_ts(&project, code);
     }
 }
 
