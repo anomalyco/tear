@@ -249,8 +249,12 @@ fn resolve_target_dir(manifest: &Path) -> PathBuf {
 /// another crate with the same binary name, is rebuilt. Entries under the target directory are
 /// not inputs: cargo writes them after linking, even when a build script names the crate root.
 fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
+    bins_are_fresh_in(manifest, &resolve_target_dir(manifest), bins)
+}
+
+/// Whether every binary is fresh against `target_dir`, which cargo built it into.
+fn bins_are_fresh_in(manifest: &Path, target_dir: &Path, bins: &[PathBuf]) -> bool {
     let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
-    let target_dir = resolve_target_dir(manifest);
     // Cargo's list leaves out the manifest, and a build script's inputs when it names none:
     // cargo then reruns it for any change in the package, so the crate's `src/` is watched.
     // The lockfile is not: a touch that keeps its content builds nothing, so the binary would
@@ -258,7 +262,7 @@ fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
     let mut own = vec![manifest.to_path_buf()];
     own.extend(Some(dir.join("src")).filter(|src| src.is_dir()));
     bins.iter().all(|bin| {
-        let Some(built) = newest_mtime(bin, &target_dir) else {
+        let Some(built) = newest_mtime(bin, target_dir) else {
             return false;
         };
         let Ok(dep_info) = fs::read_to_string(bin.with_extension("d")) else {
@@ -266,12 +270,12 @@ fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
         };
         let read = dep_info_paths(&dep_info);
         read.iter()
-            .any(|p| p.starts_with(dir) && !p.starts_with(&target_dir))
+            .any(|p| p.starts_with(dir) && !p.starts_with(target_dir))
             && read
                 .iter()
                 .chain(&own)
-                .filter(|p| !p.starts_with(&target_dir))
-                .all(|p| newest_mtime(p, &target_dir).is_some_and(|t| t <= built))
+                .filter(|p| !p.starts_with(target_dir))
+                .all(|p| newest_mtime(p, target_dir).is_some_and(|t| t <= built))
     })
 }
 
@@ -403,6 +407,7 @@ mod tests {
         fs::create_dir_all(krate.join("src")).unwrap();
         fs::create_dir_all(lib.parent().unwrap()).unwrap();
         let manifest = krate.join("Cargo.toml");
+        let target_dir = krate.join("target");
         let main = krate.join("src/main.rs");
         for f in [&manifest, &main, &lib] {
             fs::write(f, "").unwrap();
@@ -419,11 +424,19 @@ mod tests {
             set_mtime(f, t0);
         }
         let bin = built_bin(&krate, &[&main, &lib, &data], later);
-        assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
 
         // A file inside that directory, edited in place: the directory's own mtime stays.
         set_mtime(&input, later + std::time::Duration::from_secs(1));
-        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(!bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
         set_mtime(&input, t0);
 
         // A file in the crate's `src/` that only a build script without `rerun-if-changed`
@@ -432,20 +445,40 @@ mod tests {
         fs::write(&generated, "1").unwrap();
         set_mtime(&generated, later + std::time::Duration::from_secs(1));
         set_mtime(&src, t0);
-        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(!bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
         set_mtime(&generated, t0);
-        assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
 
         // A path dependency outside the crate, edited after the build.
         set_mtime(&lib, later + std::time::Duration::from_secs(1));
-        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(!bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
         set_mtime(&lib, t0);
 
         // The manifest, which cargo's list leaves out.
         set_mtime(&manifest, later + std::time::Duration::from_secs(1));
-        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(!bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
         set_mtime(&manifest, t0);
-        assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
 
         // A binary of the same name that another crate built into the shared target dir.
         let other = dir.path().join("other");
@@ -454,15 +487,23 @@ mod tests {
         fs::write(&other_manifest, "").unwrap();
         set_mtime(&other_manifest, t0);
         set_mtime(&other.join("src"), t0);
-        assert!(!bins_are_fresh(&other_manifest, std::slice::from_ref(&bin)));
+        assert!(!bins_are_fresh_in(
+            &other_manifest,
+            &other.join("target"),
+            std::slice::from_ref(&bin)
+        ));
 
         // A file the build read is gone.
         fs::remove_file(&lib).unwrap();
-        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(!bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
 
         // No dep-info: cargo decides.
         fs::remove_file(bin.with_extension("d")).unwrap();
-        assert!(!bins_are_fresh(&manifest, &[bin]));
+        assert!(!bins_are_fresh_in(&manifest, &target_dir, &[bin]));
     }
 
     #[test]
@@ -471,6 +512,7 @@ mod tests {
         let host = tmp.path().join("host");
         let src = write_at(&host.join("src/main.rs"), "", at(100));
         let manifest = write_at(&host.join("Cargo.toml"), "", at(100));
+        let target_dir = host.join("target");
         let bin = write_at(&host.join("target/debug/host"), "", at(300));
         // `rerun-if-changed=.` puts the crate root in the dep-info.
         write_at(
@@ -487,13 +529,17 @@ mod tests {
         );
         set_mtime(&host, at(100));
         assert!(
-            bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
             "files cargo writes into the target dir are not inputs, even when a build script names the crate root"
         );
 
         // A file under the listed directory that is not under `target` still rebuilds.
         write_at(&host.join("src/main.rs"), "fn main() {}", at(500));
-        assert!(!bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(!bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
     }
 
     #[test]
@@ -530,15 +576,17 @@ mod tests {
     }
 
     /// A crate at `root/host` whose binary is `root/host/target/debug/host`, with a dep-info
-    /// naming `dep_files` as the files its build read.
-    fn crate_with_dep_info(root: &Path, dep_files: &[PathBuf]) -> (PathBuf, PathBuf) {
+    /// naming `dep_files` as the files its build read: its manifest, its target directory and
+    /// its binary.
+    fn crate_with_dep_info(root: &Path, dep_files: &[PathBuf]) -> (PathBuf, PathBuf, PathBuf) {
         fs::create_dir_all(root.join(".git")).unwrap();
         let manifest = write_at(
             &root.join("host/Cargo.toml"),
             "[package]\nname = \"host\"\n",
             at(100),
         );
-        let bin = write_at(&root.join("host/target/debug/host"), "", at(300));
+        let target_dir = root.join("host/target");
+        let bin = write_at(&target_dir.join("debug/host"), "", at(300));
         let deps = dep_files
             .iter()
             .map(|p| p.display().to_string())
@@ -546,7 +594,7 @@ mod tests {
             .join(" ");
         let dep_info = format!("{}: {deps}\n", bin.display());
         write_at(&bin.with_extension("d"), &dep_info, at(300));
-        (manifest, bin)
+        (manifest, target_dir, bin)
     }
 
     #[test]
@@ -555,9 +603,9 @@ mod tests {
         let root = tmp.path();
         let src = write_at(&root.join("host/src/main.rs"), "", at(100));
         let dep = write_at(&root.join("lib/src/lib.rs"), "", at(100));
-        let (manifest, bin) = crate_with_dep_info(root, &[src, dep]);
+        let (manifest, target_dir, bin) = crate_with_dep_info(root, &[src, dep]);
         let bins = [bin];
-        assert!(bins_are_fresh(&manifest, &bins));
+        assert!(bins_are_fresh_in(&manifest, &target_dir, &bins));
 
         write_at(
             &root.join("lib/src/lib.rs"),
@@ -565,7 +613,7 @@ mod tests {
             at(400),
         );
         assert!(
-            !bins_are_fresh(&manifest, &bins),
+            !bins_are_fresh_in(&manifest, &target_dir, &bins),
             "a path dependency newer than the binary must rebuild it"
         );
     }
@@ -578,19 +626,19 @@ mod tests {
         let src = write_at(&root.join("host/src/main.rs"), "", at(100));
         let app = write_at(&root.join("app.rs"), "", at(100));
         let build = write_at(&root.join("host/build.rs"), "", at(100));
-        let (manifest, bin) = crate_with_dep_info(root, &[src, app, build]);
+        let (manifest, target_dir, bin) = crate_with_dep_info(root, &[src, app, build]);
         let bins = [bin];
-        assert!(bins_are_fresh(&manifest, &bins));
+        assert!(bins_are_fresh_in(&manifest, &target_dir, &bins));
 
         write_at(&root.join("app.rs"), "fn app() {}", at(400));
         assert!(
-            !bins_are_fresh(&manifest, &bins),
+            !bins_are_fresh_in(&manifest, &target_dir, &bins),
             "a #[path] module newer than the binary must rebuild it"
         );
         write_at(&root.join("app.rs"), "", at(100));
         write_at(&root.join("host/build.rs"), "fn main() {}", at(401));
         assert!(
-            !bins_are_fresh(&manifest, &bins),
+            !bins_are_fresh_in(&manifest, &target_dir, &bins),
             "build.rs newer than the binary must rebuild it"
         );
     }
@@ -599,9 +647,9 @@ mod tests {
     fn a_binary_without_dep_info_from_this_crate_is_not_fresh() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let (manifest, bin) = crate_with_dep_info(root, &[]);
+        let (manifest, target_dir, bin) = crate_with_dep_info(root, &[]);
         assert!(
-            !bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
             "a dep-info that names nothing in the crate did not build this crate's binary"
         );
 
@@ -612,13 +660,13 @@ mod tests {
             at(300),
         );
         assert!(
-            !bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
             "a same-named binary other crates built into the target dir is not this crate's"
         );
 
         fs::remove_file(bin.with_extension("d")).unwrap();
         assert!(
-            !bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
             "no dep-info leaves the binary's sources unknown"
         );
 
@@ -628,10 +676,14 @@ mod tests {
             &format!("{}: {}\n", bin.display(), src.display()),
             at(300),
         );
-        assert!(bins_are_fresh(&manifest, std::slice::from_ref(&bin)));
+        assert!(bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
         fs::remove_file(&src).unwrap();
         assert!(
-            !bins_are_fresh(&manifest, std::slice::from_ref(&bin)),
+            !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
             "a file its build read that is gone means the binary is stale"
         );
     }
