@@ -15,7 +15,7 @@ js({ engine: \"node\" }) hosts; swift runs Swift hosts and TearPBT; ffmpeg lets 
 --video; java runs Kotlin/JVM hosts; adb is the tool you drive Android devices and emulators
 with (its `adb reverse` is the device's way back to tear's listener); simctl is the tool you
 drive iOS simulators with (macOS only, via xcrun simctl). tear itself invokes neither adb nor
-simctl; it reports whether they are there. A missing toolchain is reported, never a failure.
+simctl; it reports whether they are there. Also summarizes per-layer readiness (which test layers can run with the toolchains found). A missing toolchain is reported, never a failure.
 
 USAGE:
   tear doctor [--json] [--out FILE]
@@ -53,10 +53,12 @@ pub fn report() -> CliResult<Outcome> {
         if supported { "" } else { " (untested)" }
     )];
     let mut toolchains = Map::new();
+    let mut found_map = std::collections::HashMap::new();
     for tool in tools() {
         let (probe, program) = probe_tool(&tool);
         let version = probe.clone().flatten();
         let found = probe.is_some();
+        found_map.insert(tool.name, found);
         let command = command_label(&tool, &program);
         lines.push(tool_line(&tool, &command, &probe));
         toolchains.insert(
@@ -70,12 +72,16 @@ pub fn report() -> CliResult<Outcome> {
             }),
         );
     }
+    let (layer_lines, layers) = layer_readiness(&found_map);
+    lines.push("Layers:".to_owned());
+    lines.extend(layer_lines.into_iter().map(|line| format!("  {line}")));
     let doc = json!({
         "operation": "doctor",
         "os": os,
         "arch": arch,
         "supported": supported,
         "toolchains": Value::Object(toolchains),
+        "layers": Value::Object(layers),
     });
     let verdict = if supported {
         Verdict::Pass
@@ -89,6 +95,77 @@ pub fn report() -> CliResult<Outcome> {
         human,
         json: doc,
     })
+}
+
+
+struct LayerSpec {
+    key: &'static str,
+    label: &'static str,
+    requires: &'static [&'static str],
+}
+
+const LAYERS: &[LayerSpec] = &[
+    LayerSpec {
+        key: "ts_models",
+        label: "TypeScript model & system tests",
+        requires: &["bun"],
+    },
+    LayerSpec {
+        key: "rust_hosts",
+        label: "Rust hosts & property tests",
+        requires: &["cargo", "rustc"],
+    },
+    LayerSpec {
+        key: "node_hosts",
+        label: "Node JS hosts",
+        requires: &["node"],
+    },
+    LayerSpec {
+        key: "swift_hosts",
+        label: "Swift hosts & TearPBT",
+        requires: &["swift"],
+    },
+    LayerSpec {
+        key: "jvm_hosts",
+        label: "Kotlin/JVM hosts",
+        requires: &["java"],
+    },
+    LayerSpec {
+        key: "video_export",
+        label: "Video export",
+        requires: &["ffmpeg"],
+    },
+];
+
+fn layer_readiness(
+    found: &std::collections::HashMap<&str, bool>,
+) -> (Vec<String>, Map<String, Value>) {
+    let mut lines = Vec::with_capacity(LAYERS.len());
+    let mut map = Map::new();
+    for layer in LAYERS {
+        let missing: Vec<&str> = layer
+            .requires
+            .iter()
+            .copied()
+            .filter(|tool| !found.get(tool).copied().unwrap_or(false))
+            .collect();
+        let ready = missing.is_empty();
+        let line = if ready {
+            format!("{}: ready", layer.label)
+        } else {
+            format!("{}: needs {}", layer.label, missing.join(", "))
+        };
+        lines.push(line);
+        map.insert(
+            layer.key.to_owned(),
+            json!({
+                "label": layer.label,
+                "ready": ready,
+                "missing": missing,
+            }),
+        );
+    }
+    (lines, map)
 }
 
 fn tools() -> Vec<Tool> {
@@ -515,5 +592,41 @@ sleep 30
             elapsed < Duration::from_secs(3),
             "probe took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn layer_readiness_reports_ready_and_missing_toolchains_per_layer() {
+        let mut found = std::collections::HashMap::new();
+        found.insert("node", true);
+        found.insert("bun", false);
+        found.insert("cargo", true);
+        found.insert("rustc", false);
+        found.insert("swift", false);
+        found.insert("java", false);
+        found.insert("ffmpeg", true);
+
+        let (lines, map) = layer_readiness(&found);
+        assert!(
+            lines.iter().any(|l| l == "TypeScript model & system tests: needs bun"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "Rust hosts & property tests: needs rustc"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "Node JS hosts: ready"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "Video export: ready"),
+            "{lines:?}"
+        );
+        assert_eq!(map["ts_models"]["ready"], json!(false));
+        assert_eq!(map["ts_models"]["missing"], json!(["bun"]));
+        assert_eq!(map["rust_hosts"]["ready"], json!(false));
+        assert_eq!(map["rust_hosts"]["missing"], json!(["rustc"]));
+        assert_eq!(map["node_hosts"]["ready"], json!(true));
+        assert_eq!(map["node_hosts"]["missing"], json!([]));
     }
 }
