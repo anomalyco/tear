@@ -106,7 +106,9 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
+          # Both macOS slices cross-compile on Apple Silicon. macos-15-intel
+          # runners are never assigned anymore, so those jobs queued forever.
+          - runner: blacksmith-6vcpu-macos-15
             target: x86_64-apple-darwin
           - runner: blacksmith-6vcpu-macos-15
             target: aarch64-apple-darwin
@@ -125,6 +127,26 @@ jobs:
           rustup default stable
       - name: Build
         run: cargo build --locked --release --target "${{ matrix.target }}" -p tear-cli --bin tear
+      - name: Verify x86_64 architecture
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          # x86_64-apple-darwin is cross-compiled on an Apple Silicon runner, so
+          # a mis-selected target could silently ship an arm64 binary.
+          binary="target/${{ matrix.target }}/release/tear"
+          file "$binary"
+          archs="$(lipo -archs "$binary")"
+          echo "lipo -archs: $archs"
+          if [ "$archs" != "x86_64" ]; then
+            echo "::error::$binary has arch '$archs', expected a thin x86_64 binary."
+            exit 1
+          fi
+          if ! file "$binary" | grep -q 'Mach-O 64-bit executable x86_64'; then
+            echo "::error::file does not report $binary as an x86_64 Mach-O executable."
+            exit 1
+          fi
+      - name: Install Rosetta
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: sudo softwareupdate --install-rosetta --agree-to-license
       - name: Smoke test
         run: |
           binary="target/${{ matrix.target }}/release/tear"
