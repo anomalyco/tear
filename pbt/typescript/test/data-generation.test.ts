@@ -98,21 +98,6 @@ describe("sample and regenerate (§5.5)", () => {
   });
 
   test("a draw past MAX_TAPE_SPANS is a SampleError in sample and a DataTooLarge health check in a property", () => {
-    const wide = gen.array(gen.tuple(gen.constant(0), gen.constant(0)), {
-      minLength: 40_000,
-      maxLength: 40_000,
-    });
-    expect(() => sample(wide, { seed: 1, count: 1 })).toThrow(SampleError);
-    let code: string | undefined;
-    try {
-      property(wide, () => {}).check({ seed: 1, maxRuns: 1, env: ENV });
-    } catch (err) {
-      code = err instanceof HealthCheckError ? err.code : undefined;
-    }
-    expect(code).toBe("DataTooLarge");
-  });
-
-  test("a draw past MAX_TAPE_SPANS is a SampleError in sample and a DataTooLarge health check in a property", () => {
     // Each element draws one atom and two spans (Elem plus tuple Custom), so 40000
     // elements stay under the atom cap while crossing the span cap.
     const overSpan = gen.array(gen.tuple(gen.constant(0), gen.constant(0)), {
@@ -120,9 +105,13 @@ describe("sample and regenerate (§5.5)", () => {
       maxLength: 40000,
     });
     expect(() => sample(overSpan, { seed: 1, count: 1 })).toThrow(SampleError);
-    expect(() =>
-      property(overSpan, () => {}).check({ seed: 1, maxRuns: 1, env: ENV }),
-    ).toThrow(HealthCheckError);
+    let code: string | undefined;
+    try {
+      property(overSpan, () => {}).check({ seed: 1, maxRuns: 1, env: ENV });
+    } catch (err) {
+      code = err instanceof HealthCheckError ? err.code : undefined;
+    }
+    expect(code).toBe("DataTooLarge");
     const atCap = gen.array(gen.tuple(gen.constant(0), gen.constant(0)), {
       minLength: 32767,
       maxLength: 32767,
