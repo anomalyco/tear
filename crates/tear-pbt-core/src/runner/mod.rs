@@ -773,11 +773,16 @@ fn draw_trial<G: PropInput>(gen: &G, examples: &[PinnedExample<G::Value>], case:
                     fallback: None,
                 } => ChoiceSource::replaying(tape),
             };
-            match gen.draw_args(&mut src) {
-                Ok(_value) if src.spans_overflowed() => Drawn::Aborted(Trial::new(
+            let drawn = gen.draw_args(&mut src);
+            // Overflow wins over success and over an error: a draw that crossed the span cap is
+            // too large even if its filter then rejected the value.
+            if src.spans_overflowed() {
+                return Drawn::Aborted(Trial::new(
                     Outcome::Aborted(DrawAbort::DataTooLarge),
                     src.finish(),
-                )),
+                ));
+            }
+            match drawn {
                 Ok(value) => {
                     let labels = src.labels().to_vec();
                     let mut trial = Trial::new(Outcome::Passed, src.finish());

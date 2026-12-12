@@ -1,6 +1,8 @@
 //! A draw that records more spans than `MAX_TAPE_SPANS` aborts as `DataTooLarge` instead of
 //! panicking when its tape is encoded, including a draw that crosses the cap on its last span.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tear_pbt_core::{gen, property, regenerate, sample, HealthCheck, SampleError};
 
 fn over_span_gen() -> tear_pbt_core::Gen<Vec<(u32, u32)>> {
@@ -25,8 +27,8 @@ fn sample_at_the_span_cap_still_works() {
 
 #[test]
 fn a_failing_property_past_the_span_cap_reports_data_too_large() {
-    let err = property(over_span_gen(), |_cx, _xs| {
-        assert!(!_xs.is_empty(), "always fails");
+    let err = property(over_span_gen(), |_cx, xs| {
+        assert!(xs.is_empty(), "the body must not run for an over-cap draw");
     })
     .seed(1)
     .runs(1)
@@ -57,6 +59,28 @@ fn a_draw_crossing_the_cap_on_its_last_span_is_data_too_large() {
         gen::constant(()),
     ));
     assert_eq!(sample(&g, 1, 1).unwrap_err(), SampleError::DataTooLarge);
+}
+
+#[test]
+fn a_zero_atom_filter_stops_at_the_span_cap_and_reports_data_too_large() {
+    // constant(0) draws no atoms, so only the span cap can stop the retry loop: 1 Arg + one Alt
+    // per attempt. Overflow must win over the FilterRejected the exhausted loop would return,
+    // and the loop must not keep opening spans or calling the predicate past the cap.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let never = gen::constant(0u32).filter_with_tries(70_000, move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        false
+    });
+    let err = property(never, |_cx, _v| {})
+        .seed(1)
+        .runs(1)
+        .run()
+        .expect_err("an over-span filter must report DataTooLarge, not FilterRejected");
+    assert_eq!(err.health_check, Some(HealthCheck::DataTooLarge));
+    // 1 Arg span, then an Alt per attempt: the 65,536th span (attempt 65,535) is the crossing
+    // one, and its predicate is never called.
+    assert_eq!(calls.load(Ordering::Relaxed), 65_535);
 }
 
 #[test]

@@ -888,6 +888,39 @@
         "statistics": [],
         "saved": []
       }
+    },
+    {
+      "id": "loop_19_span_overflow_wins_over_filter_rejection",
+      "description": "a zero-atom filter crossing the span cap aborts as DataTooLarge, not FilterRejected (\u00a72.6, \u00a78.2)",
+      "testId": "loop_19_span_overflow_wins_over_filter_rejection",
+      "seed": "1",
+      "replay": null,
+      "maxRuns": 5,
+      "maxShrinkTrials": 1000,
+      "generator": {
+        "kind": "filter",
+        "gen": {
+          "kind": "constant",
+          "value": 0
+        },
+        "maxTries": 70000,
+        "pred": {
+          "op": "ne",
+          "value": 0
+        }
+      },
+      "failurePredicate": null,
+      "assumePredicate": null,
+      "saved": [],
+      "expected": {
+        "verdict": "DataTooLarge",
+        "runs": 0,
+        "rejected": 0,
+        "token": null,
+        "minimalValue": null,
+        "statistics": [],
+        "saved": []
+      }
     }
   ]
 }

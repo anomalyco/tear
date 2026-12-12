@@ -252,6 +252,17 @@ def build_loop_fixtures() -> Dict[str, object]:
             },
             max_runs=5,
         ),
+        case(
+            "loop_19_span_overflow_wins_over_filter_rejection",
+            "a zero-atom filter crossing the span cap aborts as DataTooLarge, not FilterRejected (§2.6, §8.2)",
+            {
+                "kind": "filter",
+                "gen": {"kind": "constant", "value": 0},
+                "maxTries": 70_000,
+                "pred": {"op": "ne", "value": 0},
+            },
+            max_runs=5,
+        ),
     ]
     return {"family": "loop", "version": 1, "cases": cases}
 
