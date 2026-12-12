@@ -74,6 +74,16 @@ fn help_lists_the_commands_and_flags_the_cli_has() {
     ] {
         assert!(test.contains(flag), "test --help missing {flag}:\n{test}");
     }
+    let quiet_runs: String = test
+        .lines()
+        .skip_while(|line| !line.contains("--quiet-runs"))
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        quiet_runs.contains("single-host") && quiet_runs.contains("system"),
+        "test --help must say --quiet-runs is for single-host tests, not systems:\n{quiet_runs}"
+    );
     for gone in [
         "--manifest",
         "--novelty",

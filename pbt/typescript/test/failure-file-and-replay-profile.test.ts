@@ -5,7 +5,7 @@ import { encodeToken } from "../src/core/token.ts";
 import { ChoiceAtom } from "../src/engine/atom.ts";
 import { type FailureDbEntry } from "../src/engine/failure-db.ts";
 import { PlainTape } from "../src/engine/tape.ts";
-import { FailureFile, PropertyFailureError, gen, property } from "../src/index.ts";
+import { FailureFile, PropertyFailureError, gen, property, resolveFailureDir } from "../src/index.ts";
 
 const entry: FailureDbEntry = {
   v: 1,
@@ -295,6 +295,38 @@ describe("the saved failure order is a total order on origin", () => {
 describe("a shared failure file keeps every test id (§8.1.3)", () => {
   test("save orders entries by origin, then test id", () => {
     checkSharedFileOrder();
+  });
+});
+
+describe('failureDir "none" makes a run hermetic', () => {
+  test("a failing property saves nothing and reports no saved path", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let error: unknown;
+      try {
+        property(gen.int({ min: 0, max: 3 }), () => {
+          throw new Error("boom");
+        }).check({ seed: 9n, maxRuns: 3, maxShrinkTrials: 5, failureDir: "none", env: {} });
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(PropertyFailureError);
+      const failure = error as PropertyFailureError;
+      // The report still has the failure and its token; only the disk write is gone.
+      expect(failure.token).not.toBeNull();
+      expect(failure.details.savedPath ?? null).toBeNull();
+      expect(failure.message).not.toContain("Saved to");
+      expect(warn).not.toHaveBeenCalled();
+
+      // "none" resolves to no directory, and a FailureFile with none never opens a path.
+      expect(resolveFailureDir("none")).toBeNull();
+      const file = new FailureFile("hermetic", null);
+      expect(file.path).toBeNull();
+      expect(file.save([entry])).toBeNull();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

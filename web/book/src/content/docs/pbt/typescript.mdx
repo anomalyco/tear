@@ -145,6 +145,8 @@ propTest(
 
 Ten `a`s is the smallest input with a two-digit run. Copy the `PBT_REPLAY=…` line to rerun exactly this case; its `-t` filter runs only this property, so other tests in the suite don't try to replay the token. Run `bun test` again without it and the saved failure is tried first. [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) explains each line.
 
+To keep a suite from writing into the repository at all, as a hermetic file-system guard requires, pass `failureDir: "none"` to the property or its adapter (`propTest(name, { failureDir: "none" }, prop)`, or `.check({ failureDir: "none" })`). The failure still prints with its replay token, but nothing is saved and no `.tear-failures/` directory is created. `PBT_FAILURE_DIR=none` does the same for every property in the run; being an environment variable, it wins over the option.
+
 <Aside type="caution">
 Plain string generators rarely produce ten equal characters in a row: the same test with `gen.string({ charset: "alphanumeric" })` passed 100 runs, and even an even mix of `"a"` and `"b"` (`gen.oneOf`) found the bug in only 2 of 15 runs. Weighting `"a"` 4 to 1 finds it every time. Shape your generators toward the cases that matter, and use `cx.collect` to check what you're really generating.
 </Aside>
@@ -381,7 +383,7 @@ propTest("parser round-trips", { profile: "nightly", seed: 42n, timeout: 60_000 
 | `maxRuns`, `targetSteps`, `maxShrinkTrials`, `maxShrinkStalls` | Override the profile's budgets |
 | `replay` | A `tpbt2_…` token to rerun exactly that case, once, without shrinking (the same as `PBT_REPLAY`) |
 | `slowCaseMs` | The `TooSlow` limit for one case: the third case slower than this fails the run. `null` turns the check off, and leaving it out keeps the profile's limit |
-| `failureDir` | Where saved failures go; `"none"` turns saving off |
+| `failureDir` | Where saved failures go; `"none"` turns saving off, so nothing is written |
 | `showStats` | Print the `collect` table on passing runs |
 | `cover` | Coverage requirements, `{ label: minPercent }`; also `.cover(label, minPercent)` on the property ([details](/tear-docs/pbt/data-generation/#requiring-coverage)) |
 | `suppressHealthChecks` | e.g. `["TooSlow"]`; only `FilterTooMuch`, `DataTooLarge` and `TooSlow` (the `SuppressibleHealthCheckCode` type) are accepted, and another code throws a `RangeError` |
