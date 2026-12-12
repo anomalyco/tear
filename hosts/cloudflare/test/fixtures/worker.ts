@@ -20,6 +20,7 @@ interface Env {
   readonly PROBE: DurableObjectNamespace;
   readonly EFX: DurableObjectNamespace;
   readonly GATED: DurableObjectNamespace;
+  readonly LIVE: DurableObjectNamespace;
   readonly GREETING: string;
   readonly PAYMENTS_URL: string;
   readonly KV: KVNamespace;
@@ -70,6 +71,12 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
       const ns = env.PROBE;
       return ns.get(ns.idFromName(q.get("name") ?? "w")).fetch(`http://do.internal/ws?tag=${q.get("tag") ?? "t"}`, { headers: req.headers });
     }
+    case "/ws/live": {
+      const ns = env.LIVE;
+      // `async` makes the object's listeners async and throwing (message, close or both).
+      const mode = q.get("async");
+      return ns.get(ns.idFromName(q.get("name") ?? "e")).fetch(`http://do.internal/ws${mode === null ? "" : `?async=${mode}`}`, { headers: req.headers });
+    }
   }
   return null;
 }
@@ -82,7 +89,7 @@ export default {
     const [, binding, name, ...rest] = url.pathname.split("/");
     if (binding === "hello") return new Response(env.GREETING);
     if (binding === "unique") return Response.json({ a: env.COUNTER.newUniqueId().toString(), b: env.COUNTER.newUniqueId().toString() });
-    const ns = binding === "counter" ? env.COUNTER : binding === "probe" ? env.PROBE : binding === "efx" ? env.EFX : null;
+    const ns = binding === "counter" ? env.COUNTER : binding === "probe" ? env.PROBE : binding === "efx" ? env.EFX : binding === "echo" ? env.LIVE : null;
     if (ns === null || name === undefined) return new Response("no such binding", { status: 404 });
     const stub = ns.get(ns.idFromName(name));
     const body = req.method === "GET" ? undefined : await req.text();
@@ -344,6 +351,126 @@ export class Probe {
     log.push(`ws-close:${code}:${reason}:${wasClean}`);
     await this.state.storage.put("closed", { code, reason, wasClean });
   }
+}
+
+/**
+ * An echo object that accepts with the ordinary WebSocket API: `server.accept()` on a
+ * `WebSocketPair` end, its frames read with listeners (not the hibernation handlers).
+ */
+export class Echo {
+  readonly state: DurableObjectState;
+  readonly env: Env;
+
+  constructor(
+    state: DurableObjectState,
+    env: Env,
+  ) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    if (url.pathname === "/ws") {
+      const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, LiveWebSocket] }).WebSocketPair();
+      const [client, server] = [pair[0], pair[1]];
+      server.accept();
+      server.addEventListener("message", (ev) => {
+        const msg = (ev as MessageEvent).data as string;
+        log.push(`live:message:${msg}`);
+        if (msg === "close") {
+          server.close(4000, "bye");
+          return;
+        }
+        if (msg === "timer") {
+          // A timer the listener starts belongs to the object that accepted the socket.
+          log.push("live:timer:set");
+          setTimeout(() => log.push("live:timer"), 1000);
+          return;
+        }
+        server.send(`echo:${msg}`);
+      });
+      server.addEventListener("close", (ev) => {
+        const e = ev as Event & { code: number; reason: string; wasClean: boolean };
+        log.push(`live:close:${e.code}:${e.reason}:${e.wasClean}`);
+      });
+      // Async listeners that reject: their rejection is the event's failure, not Bun's exit.
+      const asyncMode = url.searchParams.get("async");
+      if (asyncMode === "message" || asyncMode === "both") {
+        server.addEventListener("message", async () => {
+          await Promise.resolve();
+          throw new Error("async message boom");
+        });
+      }
+      if (asyncMode === "close" || asyncMode === "both") {
+        server.addEventListener("close", async () => {
+          // Rejects once the close dispatch has ended: the object's timer fires it later.
+          await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+          throw new Error("async close boom");
+        });
+      }
+      if (asyncMode === "late") {
+        // The message's rejection lands on a timer, after the close has had its own dispatch and
+        // reporter; it must still be reported as the message's failure.
+        server.addEventListener("message", async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+          throw new Error("late message boom");
+        });
+        server.addEventListener("close", () => {
+          throw new Error("close boom");
+        });
+      }
+      return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: client });
+    }
+    if (url.pathname === "/sockets") {
+      return Response.json({ all: this.state.getWebSockets().length });
+    }
+    if (url.pathname === "/ws/apis") {
+      // Each order of the two accept APIs: the second one workerd rejects.
+      const pair = new (globalThis as unknown as { WebSocketPair: new () => [LiveWebSocket, LiveWebSocket] }).WebSocketPair();
+      const server = pair[1];
+      const steps: [string, () => void][] =
+        url.searchParams.get("order") === "hibernate-first"
+          ? [
+              ["acceptWebSocket", () => this.state.acceptWebSocket(server as unknown as HibernatableWebSocket, ["t"])],
+              ["accept", () => server.accept()],
+            ]
+          : [
+              ["accept", () => server.accept()],
+              ["acceptWebSocket", () => this.state.acceptWebSocket(server as unknown as HibernatableWebSocket, ["t"])],
+            ];
+      const results: Record<string, string> = {};
+      for (const [name, run] of steps) {
+        try {
+          run();
+          results[name] = "ok";
+        } catch (err) {
+          results[name] = `${(err as Error).name}: ${(err as Error).message}`;
+        }
+      }
+      return Response.json({ results });
+    }
+    if (url.pathname === "/enter") {
+      log.push("live:enter");
+      return new Response("ok");
+    }
+    if (url.pathname === "/block") {
+      await this.state.blockConcurrencyWhile(async () => {
+        log.push("live:block:enter");
+        await fetch(`${this.env.PAYMENTS_URL}/load`, { method: "POST" });
+        log.push("live:block:exit");
+      });
+      return new Response("ok");
+    }
+    return new Response("no such path", { status: 404 });
+  }
+}
+
+/** The listener side of a live pair end, as the fixture uses it. */
+interface LiveWebSocket extends EventTarget {
+  accept(): void;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
 }
 
 /** Run as Effect when wired; a plain class otherwise (unused). */

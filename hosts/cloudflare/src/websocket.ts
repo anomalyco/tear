@@ -54,6 +54,21 @@ export class WebSocketRequestResponsePair {
   }
 }
 
+/** A listener as `addEventListener` takes it (there is no DOM lib here, so the pair is spelled out). */
+type SocketListener = EventListener | EventListenerObject;
+
+/** A listener as it was registered, with the wrapper that catches what it throws. */
+interface RegisteredListener {
+  readonly listener: SocketListener;
+  readonly type: string;
+  readonly capture: boolean;
+  readonly wrapped: EventListener;
+  /** The signal the registration was made with, if any: the target removes it when that aborts. */
+  readonly signal: AbortSignal | null;
+  /** False once the target no longer has the wrapper: its `once` fired, or its signal aborted. */
+  live: boolean;
+}
+
 /** One end of a WebSocket. */
 export class TearWebSocket extends EventTarget {
   readyState = READY_CONNECTING;
@@ -70,6 +85,19 @@ export class TearWebSocket extends EventTarget {
   private localAttachment: unknown = null;
   /** For the end a Worker holds: `accept()` was called, so incoming frames go to its listeners. */
   accepted = false;
+  /**
+   * The listeners the target still has, with their catching wrappers: a registration leaves when
+   * its `once` fires, its signal aborts, or it is removed, so a long-lived socket doesn't keep a
+   * callback (and its closures) per one-shot registration.
+   */
+  private readonly registered = new Map<SocketListener, RegisteredListener[]>();
+  /** What the listeners threw since `captureListenerErrors`; `null` reports it as Bun would. */
+  private listenerErrors: unknown[] | null = null;
+  /**
+   * Where an async listener's rejection goes even after its dispatch ended (and its errors were
+   * taken): the owner keeps reporting for the socket, so a late rejection is still its failure.
+   */
+  private reportListenerError: ((err: unknown) => void) | null = null;
 
   static readonly CONNECTING = READY_CONNECTING;
   static readonly OPEN = READY_OPEN;
@@ -87,6 +115,134 @@ export class TearWebSocket extends EventTarget {
     return this.hibernatable !== null ? [...this.hibernatable.tags] : [];
   }
 
+  /**
+   * Registers a listener behind a wrapper: Bun reports an exception thrown by an EventTarget
+   * listener outside `dispatchEvent`, where the object's runtime can't catch it. A live socket's
+   * owner asks for what its listeners threw (`captureListenerErrors`); otherwise it throws on, as
+   * before. A promise an async listener returns gets the same treatment when it rejects.
+   *
+   * `signal`, `once` and `capture` go to the target as they are, so it drops the wrapper when it
+   * says: an earlier abort listener that dispatches or stops the abort event sees native timing,
+   * since no removal is replayed on this side.
+   */
+  override addEventListener(type: string, listener: SocketListener | null, options?: boolean | AddEventListenerOptions): void {
+    if (listener === null) return;
+    const capture = typeof options === "boolean" ? options : options?.capture === true;
+    const optionsObject = typeof options === "object" ? options : undefined;
+    const signal = optionsObject?.signal ?? null;
+    if (signal?.aborted === true) return;
+    const once = optionsObject?.once === true;
+    const entries = this.registered.get(listener) ?? [];
+    const found = entries.findIndex((e) => e.type === type && e.capture === capture);
+    if (found !== -1) {
+      // The same listener, type and capture is registered: native's no-op, unless the target has
+      // already dropped that wrapper (its `once` fired or its signal aborted). Then the stale entry
+      // gives way, and only it: a registration made since is a different entry and stays.
+      const old = entries[found]!;
+      if (old.live && old.signal?.aborted !== true) return;
+      this.drop(old);
+      super.removeEventListener(old.type, old.wrapped, old.capture);
+    }
+    let entry: RegisteredListener | null = null;
+    const wrapped: EventListener = (ev) => {
+      // The target dropped this wrapper before invoking it: forget the registration now, by identity,
+      // so a re-registration made inside the listener stays.
+      if (once && entry !== null) this.drop(entry);
+      // Where this invocation's async rejection goes, captured now: by the time it rejects, a
+      // later event's dispatch may have replaced the socket's reporter, and the failure must keep
+      // the name of the event that invoked the listener.
+      const rejected = this.listenerRejecter();
+      try {
+        const result: unknown = typeof listener === "function" ? listener.call(this, ev) : listener.handleEvent(ev);
+        if (result !== null && (typeof result === "object" || typeof result === "function") && typeof (result as PromiseLike<unknown>).then === "function") {
+          // An async listener: its rejection is Bun's uncaught one unless it goes where a throw does.
+          void Promise.resolve(result).then(undefined, rejected);
+        }
+      } catch (err) {
+        this.listenerFailed(err);
+      }
+    };
+    entry = { listener, type, capture, wrapped, signal, live: true };
+    entries.push(entry);
+    this.registered.set(listener, entries);
+    // Forgetting only: the target removes the wrapper on abort itself, so nothing is removed here.
+    // This hitches a ride on the signal so the map lets go of the registration too, and only that
+    // one: an entry the map holds for a later registration stays.
+    // The hook can't listen on `signal` itself: an earlier abort listener the app registered may
+    // call `stopImmediatePropagation`, which skips every listener after it, and then the entry
+    // would outlive the wrapper for the socket's life. A dependent signal aborts in `signal`'s own
+    // abort steps, before its abort event is dispatched, so nothing a listener does stops this one;
+    // `signal` still goes to the target, so native removal timing is unchanged.
+    if (signal !== null) {
+      const watch = AbortSignal.any([signal]);
+      watch.addEventListener("abort", () => {
+        if (entry !== null) this.drop(entry);
+      }, { once: true });
+    }
+    super.addEventListener(type, wrapped, optionsObject === undefined ? capture : optionsObject);
+  }
+
+  override removeEventListener(type: string, listener: SocketListener | null, options?: boolean | Bun.EventListenerOptions): void {
+    if (listener === null) return;
+    const capture = typeof options === "boolean" ? options : options?.capture === true;
+    const entries = this.registered.get(listener);
+    const entry = entries?.find((e) => e.type === type && e.capture === capture);
+    if (entry === undefined) return;
+    this.drop(entry);
+    super.removeEventListener(type, entry.wrapped, capture);
+  }
+
+  /**
+   * Forgets a registration the target already dropped. It goes by identity: the map may hold a
+   * different entry for the same listener, made since, and that one stays.
+   */
+  private drop(entry: RegisteredListener): void {
+    entry.live = false;
+    const entries = this.registered.get(entry.listener);
+    if (entries === undefined) return;
+    const at = entries.indexOf(entry);
+    if (at === -1) return;
+    entries.splice(at, 1);
+    if (entries.length === 0) this.registered.delete(entry.listener);
+  }
+
+  /** How many registrations the socket keeps, for tests: one the target dropped must not linger. */
+  listenerCount(): number {
+    let n = 0;
+    for (const entries of this.registered.values()) n += entries.length;
+    return n;
+  }
+
+  /** Where an async listener's rejection goes: the reporter its dispatch was run with. */
+  private listenerRejecter(): (err: unknown) => void {
+    const report = this.reportListenerError;
+    return report ?? ((err) => { throw err; });
+  }
+
+  /** A listener's throw: kept for its dispatch, reported to its owner, or thrown on as Bun's. */
+  private listenerFailed(err: unknown): void {
+    if (this.listenerErrors !== null) this.listenerErrors.push(err);
+    else if (this.reportListenerError !== null) this.reportListenerError(err);
+    else throw err;
+  }
+
+  /**
+   * Keeps what the socket's listeners throw, until `takeListenerErrors`, and reports an async
+   * listener's rejection to `report`: it can land long after its own dispatch has ended, so each
+   * listener invocation keeps the reporter of the dispatch that ran it.
+   */
+  captureListenerErrors(report?: (err: unknown) => void): void {
+    this.listenerErrors = [];
+    if (report !== undefined) this.reportListenerError = report;
+  }
+
+  /** The exceptions the listeners threw since `captureListenerErrors`, and stops keeping them. */
+  takeListenerErrors(): unknown[] {
+    const errors = this.listenerErrors ?? [];
+    this.listenerErrors = null;
+    return errors;
+  }
+
   /** Binds the socket to its connection; frames sent before are sent now, in order. */
   bind(conn: string, sink: SocketSink): void {
     this.conn = conn;
@@ -102,12 +258,18 @@ export class TearWebSocket extends EventTarget {
     return this.sink !== null;
   }
 
-  /** A non-hibernating `accept()`: only the end a Worker gets from a stub (it reads frames with listeners). */
+  /**
+   * A non-hibernating `accept()`: a Durable Object's pair end, or the end a Worker gets from a
+   * stub. Its frames go to its listeners, and it never hibernates.
+   */
   accept(): void {
-    if (this.role !== "proxy") {
-      throw new Error("@tear/cloudflare supports a Durable Object's WebSockets through the hibernation API (ctx.acceptWebSocket), not ws.accept()");
+    if (this.role !== "proxy" && this.role !== "pair") {
+      throw new Error("accept() takes a WebSocketPair end or a stub's WebSocket");
     }
+    // workerd: an end accepted for hibernation (ctx.acceptWebSocket) can't also be accepted here.
+    if (this.hibernatable !== null) throw new TypeError("this WebSocket was already accepted");
     this.accepted = true;
+    this.readyState = READY_OPEN;
   }
 
   send(data: string | ArrayBuffer | ArrayBufferView): void {
@@ -136,13 +298,13 @@ export class TearWebSocket extends EventTarget {
     return this.sink?.attachment !== undefined ? this.sink.attachment.get() : this.localAttachment;
   }
 
-  /** An incoming frame for a Worker-held end: its `message` listeners run. */
+  /** An incoming frame: its `message` listeners run, each behind a wrapper that can keep a throw. */
   receive(body: Body): void {
     const ev = new MessageEvent("message", { data: frameData(body) });
     this.dispatchEvent(ev);
   }
 
-  /** The peer closed: `close` listeners run. */
+  /** The peer closed: `close` listeners run, each behind a wrapper that can keep a throw. */
   closed(code: number, reason: string, wasClean: boolean): void {
     this.readyState = READY_CLOSED;
     const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };
