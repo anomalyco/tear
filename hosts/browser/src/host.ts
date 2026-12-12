@@ -52,6 +52,11 @@ export class BrowserHost<Snap = unknown, App = unknown, Action = unknown> {
       }
       this.maxTrials = options.maxTrials;
     }
+    if (options.deviceScaleFactor !== undefined) {
+      if (!Number.isFinite(options.deviceScaleFactor) || options.deviceScaleFactor <= 0) {
+        throw new Error(`browser({ deviceScaleFactor }): deviceScaleFactor must be a positive number, got ${String(options.deviceScaleFactor)}`);
+      }
+    }
   }
 
   /** The context the hooks get. */

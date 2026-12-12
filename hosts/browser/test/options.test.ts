@@ -1,7 +1,7 @@
 /** Options: observe must only observe, failOnPageError, and maxTrials. */
 import { afterAll, describe, expect, test } from "bun:test";
 import { browser, closeSharedBrowser } from "../src/index.ts";
-import { harness } from "./helpers.ts";
+import { harness, ok } from "./helpers.ts";
 
 afterAll(() => closeSharedBrowser());
 
@@ -34,6 +34,28 @@ describe("options", () => {
       }
       await h.close();
     }
+  });
+
+  test("deviceScaleFactor sets the page devicePixelRatio, default 1", async () => {
+    for (const [option, expected] of [[undefined, 1], [1.5, 1.5], [3, 3]] as const) {
+      const host = browser<number, null>({
+        html: PAGE,
+        ...(option === undefined ? {} : { deviceScaleFactor: option }),
+        act: (page) => page.evaluate(() => (globalThis as unknown as { devicePixelRatio: number }).devicePixelRatio),
+      });
+      const h = harness(host);
+      await h.open();
+      const r = ok(await h.act(null));
+      expect(r.result).toBe(expected);
+      await h.close();
+    }
+  });
+
+  test("deviceScaleFactor must be a positive number", () => {
+    expect(() => browser({ html: PAGE, deviceScaleFactor: 0 })).toThrow("positive number");
+    expect(() => browser({ html: PAGE, deviceScaleFactor: -1.5 })).toThrow("positive number");
+    expect(() => browser({ html: PAGE, deviceScaleFactor: Number.NaN })).toThrow("positive number");
+    expect(() => browser({ html: PAGE, deviceScaleFactor: Number.POSITIVE_INFINITY })).toThrow("positive number");
   });
 
   test("maxTrials is checked and passed to tear", () => {
