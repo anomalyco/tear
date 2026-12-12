@@ -1,10 +1,16 @@
 /**
- * A WebSocket listener's registration, and what it throws: aborting the signal a registration was
- * made with removes only that registration, and an async listener's rejection is kept for its
- * owner to report.
+ * A WebSocket listener's registration, and what it throws: the socket registers and drops a
+ * listener exactly when a native EventTarget does (once, removeEventListener, an aborted signal,
+ * whatever an earlier abort listener did), and an async listener's rejection is reported for the
+ * dispatch that invoked it.
  */
 import { expect, test } from "bun:test";
 import { TearWebSocket } from "../src/websocket.ts";
+
+/** Runs a scenario on the socket and on a native target: both must count the same calls. */
+function bothWays(run: (make: () => EventTarget) => number): { socket: number; native: number } {
+  return { socket: run(() => new TearWebSocket("pair")), native: run(() => new EventTarget()) };
+}
 
 /** Registers with a signal, drops the registration one way, re-registers without one, aborts. */
 function afterAbort(target: EventTarget, drop: "once" | "remove"): number {
@@ -22,11 +28,90 @@ function afterAbort(target: EventTarget, drop: "once" | "remove"): number {
   return calls;
 }
 
+test("a once listener runs once, as EventTarget's", () => {
+  const counts = bothWays((make) => {
+    const target = make();
+    let calls = 0;
+    target.addEventListener("message", () => { calls += 1; }, { once: true });
+    target.dispatchEvent(new Event("message"));
+    target.dispatchEvent(new Event("message"));
+    return calls;
+  });
+  expect(counts).toEqual({ socket: 1, native: 1 });
+});
+
+test("removeEventListener drops the registration, capture included, as EventTarget's", () => {
+  const dropped = bothWays((make) => {
+    const target = make();
+    let calls = 0;
+    const listener = () => { calls += 1; };
+    target.addEventListener("message", listener, { capture: true });
+    target.removeEventListener("message", listener, { capture: true });
+    target.dispatchEvent(new Event("message"));
+    return calls;
+  });
+  expect(dropped).toEqual({ socket: 0, native: 0 });
+  const wrongCapture = bothWays((make) => {
+    const target = make();
+    let calls = 0;
+    const listener = () => { calls += 1; };
+    target.addEventListener("message", listener, { capture: true });
+    target.removeEventListener("message", listener, { capture: false });
+    target.dispatchEvent(new Event("message"));
+    return calls;
+  });
+  expect(wrongCapture).toEqual({ socket: 1, native: 1 });
+});
+
 test("aborting the signal of a dropped registration leaves a later one on the socket, as EventTarget's", () => {
   for (const drop of ["once", "remove"] as const) {
-    expect(afterAbort(new TearWebSocket("pair"), drop)).toBe(2);
-    expect(afterAbort(new EventTarget(), drop)).toBe(2);
+    expect({ socket: afterAbort(new TearWebSocket("pair"), drop), native: afterAbort(new EventTarget(), drop) }).toEqual({ socket: 2, native: 2 });
   }
+});
+
+test("an abort listener that dispatches first sees the registration already gone, as on EventTarget", () => {
+  const counts = bothWays((make) => {
+    const target = make();
+    let calls = 0;
+    const abort = new AbortController();
+    abort.signal.addEventListener("abort", () => { target.dispatchEvent(new Event("message")); });
+    target.addEventListener("message", () => { calls += 1; }, { signal: abort.signal });
+    abort.abort();
+    target.dispatchEvent(new Event("message"));
+    return calls;
+  });
+  expect(counts).toEqual({ socket: 0, native: 0 });
+});
+
+test("an abort listener that stops the abort event still drops the registration, as on EventTarget", () => {
+  const counts = bothWays((make) => {
+    const target = make();
+    let calls = 0;
+    const abort = new AbortController();
+    abort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
+    target.addEventListener("message", () => { calls += 1; }, { signal: abort.signal });
+    abort.abort();
+    target.dispatchEvent(new Event("message"));
+    return calls;
+  });
+  expect(counts).toEqual({ socket: 0, native: 0 });
+});
+
+test("a stopped abort event leaves no stale registration to block a new one, as on EventTarget", () => {
+  const counts = bothWays((make) => {
+    const target = make();
+    let calls = 0;
+    const abort = new AbortController();
+    abort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
+    const listener = () => { calls += 1; };
+    target.addEventListener("message", listener, { signal: abort.signal });
+    abort.abort();
+    // The signal took its registration; a new one without it must run, and start counting here.
+    target.addEventListener("message", listener);
+    target.dispatchEvent(new Event("message"));
+    return calls;
+  });
+  expect(counts).toEqual({ socket: 1, native: 1 });
 });
 
 test("an async listener's rejection reaches the reporter kept after its dispatch ended", async () => {
@@ -42,4 +127,31 @@ test("an async listener's rejection reaches the reporter kept after its dispatch
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(failed).toHaveLength(1);
   expect(String(failed[0])).toContain("async boom");
+});
+
+test("a late rejection keeps the reporter of the dispatch that invoked its listener", async () => {
+  const ws = new TearWebSocket("pair");
+  const failed: string[] = [];
+  let failMessage!: (err: Error) => void;
+  let failClose!: (err: Error) => void;
+  const messageDone = new Promise<never>((_, reject) => { failMessage = reject; });
+  const closeDone = new Promise<never>((_, reject) => { failClose = reject; });
+  ws.captureListenerErrors((err) => failed.push(`message:${String(err)}`));
+  ws.addEventListener("message", () => messageDone);
+  ws.dispatchEvent(new MessageEvent("message", { data: "x" }));
+  expect(ws.takeListenerErrors()).toEqual([]);
+
+  // A later dispatch replaces the socket's reporter before the first listener rejects.
+  ws.captureListenerErrors((err) => failed.push(`close:${String(err)}`));
+  ws.addEventListener("close", () => closeDone);
+  ws.dispatchEvent(new Event("close"));
+  expect(ws.takeListenerErrors()).toEqual([]);
+
+  failClose(new Error("close boom"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(failed).toEqual(["close:Error: close boom"]);
+
+  failMessage(new Error("late message boom"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(failed).toEqual(["close:Error: close boom", "message:Error: late message boom"]);
 });

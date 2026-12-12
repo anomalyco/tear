@@ -409,6 +409,17 @@ export class Echo {
           throw new Error("async close boom");
         });
       }
+      if (asyncMode === "late") {
+        // The message's rejection lands on a timer, after the close has had its own dispatch and
+        // reporter; it must still be reported as the message's failure.
+        server.addEventListener("message", async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+          throw new Error("late message boom");
+        });
+        server.addEventListener("close", () => {
+          throw new Error("close boom");
+        });
+      }
       return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: client });
     }
     if (url.pathname === "/sockets") {

@@ -362,3 +362,33 @@ test("an async listener's rejection is the event's failure, recorded even after 
   await r.close();
 });
 
+test("a message listener's late rejection keeps the message's name after the close's own failure", async () => {
+  const r = new Rig(fixtureHost());
+  await r.open();
+  const ws = r.wsOpen("/ws/live?name=e&async=late");
+  await r.run();
+
+  r.wsSend(ws, "hi");
+  const sent = await r.run();
+  expect(sent.every((x) => x.ok)).toBe(true);
+  expect(r.frames(ws)).toEqual(["ws-accept", "echo:hi"]);
+
+  r.wsClose(ws, 1000, "bye");
+  const closed = await r.run();
+  expect(closed.every((x) => x.ok)).toBe(true);
+  expect(r.frames(ws)).toEqual(["ws-accept", "echo:hi", "close:1000:bye"]);
+  // The close listener's own throw is the close's failure, and only that.
+  const failedByClose = closed.flatMap((x) => x.events).filter((e) => e.name.endsWith(".failed"));
+  expect(failedByClose.map((e) => e.name)).toEqual(["webSocketClose.failed"]);
+  expect(String(failedByClose[0]!.data)).toContain("close boom");
+
+  // The message listener's timer fires now, long after both dispatches: its failure is the
+  // message's, even though the close's reporter replaced the socket's in between.
+  const timer = await r.timers(NODE, T0 + 2000n * MS);
+  expect(timer.ok).toBe(true);
+  const failedLate = [...closed, timer].flatMap((x) => x.events).filter((e) => e.name.endsWith(".failed"));
+  expect(failedLate.map((e) => e.name)).toEqual(["webSocketClose.failed", "webSocketMessage.failed"]);
+  expect(String(failedLate[1]!.data)).toContain("late message boom");
+  await r.close();
+});
+
