@@ -154,7 +154,13 @@ internal class GenericTrial<S>(
     }
 
     override val stateJson: JsonValue?
-        get() = test.encodeState(state)
+        get() = try {
+            test.encodeState(state)
+        } catch (error: Throwable) {
+            // A state that won't encode is an assertion named "state", the way the Rust helper
+            // reports it, so it fails the reply instead of riding along as a missing state.
+            throw TestFailure(FailureWire(name = "state", message = messageOf(error)))
+        }
 
     override fun choices(calls: List<OpenCall>, nowNs: ULong, step: Int, beginStep: Boolean): List<ChoiceWire> {
         prepare(calls, nowNs, beginStep)
@@ -337,11 +343,7 @@ internal class GenericTrial<S>(
         var forced = 0uL
         for ((name, _) in entries) {
             val app = apps[name] ?: continue
-            val scheduler = try {
-                app.scheduler()
-            } catch (_: Throwable) {
-                null
-            } ?: continue
+            val scheduler = app.scheduler() ?: continue
             val log = scheduler.log()
             decisions.addAll(log.decisions)
             labels.putAll(log.labels)
@@ -362,11 +364,7 @@ internal class GenericTrial<S>(
         var earliest: ULong? = null
         for ((name, _) in entries) {
             val app = apps[name] ?: continue
-            val timer = try {
-                app.nextTimerNs()
-            } catch (_: Throwable) {
-                null
-            } ?: continue
+            val timer = app.nextTimerNs() ?: continue
             if (earliest == null || timer < earliest) earliest = timer
         }
         return earliest
@@ -522,11 +520,7 @@ internal class GenericTrial<S>(
         val next = LinkedHashMap<String, JsonValue>()
         for ((name, _) in entries) {
             val app = apps[name] ?: continue
-            val snapshot = try {
-                app.observe()
-            } catch (_: Throwable) {
-                continue
-            }
+            val snapshot = app.observe()
             if (snapshot != JsonNull) next[name] = snapshot
         }
         if (progress() > before || clock.nextTimerNs() != beforeTimer) {
@@ -565,11 +559,7 @@ internal class GenericTrial<S>(
         reportedForced = 0uL
         for ((name, _) in entries) {
             val app = apps[name] ?: continue
-            val scheduler: StepScheduler = try {
-                app.scheduler()
-            } catch (_: Throwable) {
-                null
-            } ?: continue
+            val scheduler: StepScheduler = app.scheduler() ?: continue
             scheduler.begin(schedule)
         }
     }
@@ -579,11 +569,7 @@ internal class GenericTrial<S>(
         var total = 0L
         for ((name, _) in entries) {
             val app = apps[name] ?: continue
-            val scheduler = try {
-                app.scheduler()
-            } catch (_: Throwable) {
-                null
-            } ?: continue
+            val scheduler = app.scheduler() ?: continue
             val log = scheduler.log()
             total += log.decisions.size.toLong() + log.forced.toLong()
         }
@@ -610,6 +596,15 @@ internal fun messageOf(error: Throwable): String = error.message ?: error.toStri
 
 /** A queued act of a concurrent round, waiting for the rest of its acts to arrive. */
 private class QueuedAct(val id: Long, val action: JsonValue, val nowNs: ULong)
+
+/** What a reply carries besides its outcome, read through the trial's hooks as it is written. */
+private class ReplyParts(
+    val events: List<WireEvent> = emptyList(),
+    val nextTimerNs: ULong? = null,
+    val state: JsonValue? = null,
+    val decisions: StreamDecisions = StreamDecisions(),
+    val failure: Throwable? = null,
+)
 
 /** One open trial, as the serve loop keeps it: its step, clock, and pending round. */
 private class Session(val test: Int, val trial: Trial, val node: String) {
@@ -837,16 +832,7 @@ internal class ServeLoop(
         opened.nowNs = request.nowNs
         session = opened
         calls = emptyList()
-        val events = trial.takeEvents()
-        reply(
-            opened,
-            id,
-            ReplyOutcome.Plain,
-            events = events,
-            nextTimerNs = trial.nextTimerNs(),
-            state = stateOrNull(trial),
-            decisions = StreamDecisions(),
-        )
+        reply(opened, id, ReplyOutcome.Plain, decisions = false)
     }
 
     private fun act(id: Long, open: Session, request: WireRequest.Act) {
@@ -885,26 +871,9 @@ internal class ServeLoop(
         val (step, beginStep) = open.beginStep()
         try {
             val outcome = open.trial.act(action, calls, open.nowNs, step, beginStep, schedule)
-            reply(
-                open,
-                id,
-                ReplyOutcome.Result(outcome.result),
-                events = open.trial.takeEvents(),
-                nextTimerNs = open.trial.nextTimerNs(),
-                commands = outcome.commands,
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, ReplyOutcome.Result(outcome.result), commands = outcome.commands)
         } catch (error: Throwable) {
-            reply(
-                open,
-                id,
-                failureOutcome(error),
-                events = eventsOrEmpty(open.trial),
-                nextTimerNs = timerOrNull(open.trial),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, failureOutcome(error))
         }
     }
 
@@ -927,38 +896,20 @@ internal class ServeLoop(
                     "the round returned " + outcomes.size + " replies for " + acts.size + " actions",
                 )
             }
-            val events = current.trial.takeEvents()
-            val decisions = current.trial.takeDecisions()
-            val state = stateOrNull(current.trial)
-            val timer = current.trial.nextTimerNs()
             for ((index, queued) in acts.withIndex()) {
                 reply(
                     current,
                     queued.id,
                     ReplyOutcome.Result(outcomes[index].result),
-                    events = if (index == 0) events else emptyList(),
-                    nextTimerNs = timer,
                     commands = if (index == 0) outcomes[index].commands else emptyList(),
-                    state = state,
-                    decisions = if (index == 0) decisions else StreamDecisions(),
+                    events = index == 0,
+                    decisions = index == 0,
                 )
             }
         } catch (error: Throwable) {
-            val events = eventsOrEmpty(current.trial)
-            val decisions = current.trial.takeDecisions()
-            val state = stateOrNull(current.trial)
-            val timer = timerOrNull(current.trial)
             val outcome = failureOutcome(error)
             for ((index, queued) in acts.withIndex()) {
-                reply(
-                    current,
-                    queued.id,
-                    outcome,
-                    events = if (index == 0) events else emptyList(),
-                    nextTimerNs = timer,
-                    state = state,
-                    decisions = if (index == 0) decisions else StreamDecisions(),
-                )
+                reply(current, queued.id, outcome, events = index == 0, decisions = index == 0)
             }
         }
     }
@@ -969,25 +920,9 @@ internal class ServeLoop(
         val (step, opened) = open.beginChoices()
         try {
             val list = open.trial.choices(request.calls, open.nowNs, step, opened)
-            reply(
-                open,
-                id,
-                ReplyOutcome.Result(ReplyCodec.encodeChoicesResult(list)),
-                events = open.trial.takeEvents(),
-                nextTimerNs = open.trial.nextTimerNs(),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, ReplyOutcome.Result(ReplyCodec.encodeChoicesResult(list)))
         } catch (error: Throwable) {
-            reply(
-                open,
-                id,
-                failureOutcome(error),
-                events = eventsOrEmpty(open.trial),
-                nextTimerNs = timerOrNull(open.trial),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, failureOutcome(error))
         }
     }
 
@@ -997,25 +932,9 @@ internal class ServeLoop(
         open.stepOpen = false
         try {
             open.trial.check(request.calls, open.nowNs, open.step)
-            reply(
-                open,
-                id,
-                ReplyOutcome.Plain,
-                events = open.trial.takeEvents(),
-                nextTimerNs = open.trial.nextTimerNs(),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, ReplyOutcome.Plain)
         } catch (error: Throwable) {
-            reply(
-                open,
-                id,
-                failureOutcome(error),
-                events = eventsOrEmpty(open.trial),
-                nextTimerNs = timerOrNull(open.trial),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, failureOutcome(error))
         }
     }
 
@@ -1024,25 +943,9 @@ internal class ServeLoop(
         calls = request.calls
         try {
             open.trial.reply(request.calls, open.nowNs, open.step)
-            reply(
-                open,
-                id,
-                ReplyOutcome.Plain,
-                events = open.trial.takeEvents(),
-                nextTimerNs = open.trial.nextTimerNs(),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, ReplyOutcome.Plain)
         } catch (error: Throwable) {
-            reply(
-                open,
-                id,
-                failureOutcome(error),
-                events = eventsOrEmpty(open.trial),
-                nextTimerNs = timerOrNull(open.trial),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, failureOutcome(error))
         }
     }
 
@@ -1054,15 +957,7 @@ internal class ServeLoop(
         open.nowNs = maxOf(open.nowNs, request.nowNs)
         try {
             open.trial.turn(calls, open.nowNs, open.step, request.schedules.runtime)
-            reply(
-                open,
-                id,
-                ReplyOutcome.Plain,
-                events = open.trial.takeEvents(),
-                nextTimerNs = open.trial.nextTimerNs(),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, ReplyOutcome.Plain)
         } catch (error: Throwable) {
             val outcome = if (error is TestFailure) {
                 failureOutcome(error)
@@ -1074,15 +969,7 @@ internal class ServeLoop(
                 }
                 ReplyOutcome.Failed(ReplyError(kind, messageOf(error)))
             }
-            reply(
-                open,
-                id,
-                outcome,
-                events = eventsOrEmpty(open.trial),
-                nextTimerNs = timerOrNull(open.trial),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, outcome)
         }
     }
 
@@ -1090,25 +977,9 @@ internal class ServeLoop(
         open.nowNs = maxOf(open.nowNs, request.nowNs)
         try {
             val snapshot = open.trial.settle(calls, open.nowNs, open.step)
-            reply(
-                open,
-                id,
-                ReplyOutcome.Result(snapshot),
-                events = open.trial.takeEvents(),
-                nextTimerNs = open.trial.nextTimerNs(),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, ReplyOutcome.Result(snapshot))
         } catch (error: Throwable) {
-            reply(
-                open,
-                id,
-                failureOutcome(error),
-                events = eventsOrEmpty(open.trial),
-                nextTimerNs = timerOrNull(open.trial),
-                state = stateOrNull(open.trial),
-                decisions = open.trial.takeDecisions(),
-            )
+            reply(open, id, failureOutcome(error))
         }
     }
 
@@ -1116,63 +987,47 @@ internal class ServeLoop(
         session = null
         calls = emptyList()
         // The reply carries the trial's state and events as they were before close ran.
-        val events = eventsOrEmpty(open.trial)
-        val state = stateOrNull(open.trial)
-        val decisions = open.trial.takeDecisions()
-        val timer = timerOrNull(open.trial)
+        val parts = finish(open, events = true, decisions = true)
         try {
             open.trial.close()
-            reply(
-                open,
-                id,
-                ReplyOutcome.Plain,
-                events = events,
-                nextTimerNs = timer,
-                state = state,
-                decisions = decisions,
-            )
+            reply(open, id, ReplyOutcome.Plain, parts = parts)
         } catch (error: Throwable) {
-            reply(
-                open,
-                id,
-                failureOutcome(error),
-                events = events,
-                nextTimerNs = timer,
-                state = state,
-                decisions = decisions,
-            )
+            reply(open, id, failureOutcome(error), parts = parts)
         }
     }
 
     // MARK: - replies
 
+    /**
+     * Answers a request. Besides its outcome a reply carries the trial's state, this step's
+     * events, the host's next timer and the request's scheduling decisions, each read through a
+     * hook: a hook that throws turns an ok reply into that failure (its own kind and message),
+     * the way the Rust helper reports a state it can't encode. A broken test model or app fails
+     * its request, never passing silently on a field that quietly went missing.
+     */
     private fun reply(
         open: Session,
         id: Long,
         outcome: ReplyOutcome,
-        events: List<HostEvent> = emptyList(),
-        nextTimerNs: ULong? = null,
         commands: List<CommandWire> = emptyList(),
-        state: JsonValue? = null,
-        decisions: StreamDecisions = StreamDecisions(),
+        events: Boolean = true,
+        decisions: Boolean = true,
+        parts: ReplyParts = finish(open, events, decisions),
     ) {
-        val wireEvents = events.map { event ->
-            WireEvent(
-                node = open.node,
-                name = event.name,
-                tNs = open.nowNs,
-                data = if (event.data == JsonNull) null else event.data,
-            )
+        var final = outcome
+        val failure = parts.failure
+        if (failure != null && (final is ReplyOutcome.Result || final is ReplyOutcome.Plain)) {
+            final = failureOutcome(failure)
         }
         val payload = ReplyPayload(
-            outcome = outcome,
-            nextTimerNs = nextTimerNs,
-            timers = mapOf(open.node to nextTimerNs),
-            events = wireEvents,
-            decisions = decisions,
+            outcome = final,
+            nextTimerNs = parts.nextTimerNs,
+            timers = mapOf(open.node to parts.nextTimerNs),
+            events = parts.events,
+            decisions = parts.decisions,
             commands = commands,
             nowNs = open.nowNs,
-            state = state,
+            state = parts.state,
         )
         val frame = try {
             ReplyCodec.encode(id, payload)
@@ -1183,12 +1038,59 @@ internal class ServeLoop(
                     outcome = ReplyOutcome.Failed(
                         ReplyError(HostErrorKind.PROTOCOL, "the reply couldn't be encoded: " + messageOf(error)),
                     ),
-                    timers = mapOf(open.node to nextTimerNs),
+                    timers = mapOf(open.node to parts.nextTimerNs),
                     nowNs = open.nowNs,
                 ),
             )
         }
         send(frame)
+    }
+
+    /**
+     * Reads what a reply carries besides its outcome. The first hook that throws is kept, so its
+     * reply fails with it even when the request's own hook already succeeded.
+     */
+    private fun finish(open: Session, events: Boolean, decisions: Boolean): ReplyParts {
+        var failure: Throwable? = null
+        fun note(error: Throwable) {
+            if (failure == null) failure = error
+        }
+        var wireEvents: List<WireEvent> = emptyList()
+        if (events) {
+            try {
+                wireEvents = open.trial.takeEvents().map { event ->
+                    WireEvent(
+                        node = open.node,
+                        name = event.name,
+                        tNs = open.nowNs,
+                        data = if (event.data == JsonNull) null else event.data,
+                    )
+                }
+            } catch (error: Throwable) {
+                note(error)
+            }
+        }
+        var nextTimerNs: ULong? = null
+        try {
+            nextTimerNs = open.trial.nextTimerNs()
+        } catch (error: Throwable) {
+            note(error)
+        }
+        var state: JsonValue? = null
+        try {
+            state = open.trial.stateJson
+        } catch (error: Throwable) {
+            note(error)
+        }
+        var taken: StreamDecisions = StreamDecisions()
+        if (decisions) {
+            try {
+                taken = open.trial.takeDecisions()
+            } catch (error: Throwable) {
+                note(error)
+            }
+        }
+        return ReplyParts(wireEvents, nextTimerNs, state, taken, failure)
     }
 
     private fun bareFailure(id: Long, kind: HostErrorKind, message: String): String {
@@ -1228,24 +1130,6 @@ internal class ServeLoop(
     private fun info(open: Session): TestInfo = tests[open.test].info
 
     private fun openConcurrency(open: Session): Int = info(open).concurrency ?: 0
-
-    private fun stateOrNull(trial: Trial): JsonValue? = try {
-        trial.stateJson
-    } catch (error: Throwable) {
-        null
-    }
-
-    private fun eventsOrEmpty(trial: Trial): List<HostEvent> = try {
-        trial.takeEvents()
-    } catch (_: Throwable) {
-        emptyList()
-    }
-
-    private fun timerOrNull(trial: Trial): ULong? = try {
-        trial.nextTimerNs()
-    } catch (_: Throwable) {
-        null
-    }
 
     private fun nodeOf(request: WireRequest): String? = when (request) {
         is WireRequest.Act -> request.node

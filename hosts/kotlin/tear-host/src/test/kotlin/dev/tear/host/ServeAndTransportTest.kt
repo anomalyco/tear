@@ -84,6 +84,36 @@ class ServeAndTransportTest {
         override fun act(w: World<Int>, action: JsonValue) {}
     }
 
+    /** An app whose snapshot throws: observing it must fail the request, not be skipped. */
+    private class BrokenObserveApp : TearHostApp {
+        override fun act(action: JsonValue): JsonValue = jsonInt(0)
+        override fun observe(): JsonValue = throw IllegalStateException("the snapshot won't encode")
+    }
+
+    private class BrokenObserveTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "broken-observe", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> BrokenObserveApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(dev.tear.host.json.JsonNull))
+        override fun act(w: World<Int>, action: JsonValue) {}
+    }
+
+    /** A test whose state won't encode once it has stepped: every later reply must fail. */
+    private class BrokenStateTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "broken-state", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(jsonObj("inc" to jsonInt(1))))
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.state += 1
+        }
+
+        override fun encodeState(state: Int): JsonValue? {
+            if (state > 0) throw IllegalStateException("the state won't encode")
+            return jsonObj("count" to jsonInt(state))
+        }
+    }
+
     // ---- a scripted peer on the other end of serveTestsOn ------------------------------------
 
     private class Peer(private val tests: List<TearTest<*>>) {
@@ -211,6 +241,47 @@ class ServeAndTransportTest {
             ((guard.entries["error"] as JsonObject).entries["kind"] as dev.tear.host.json.JsonString).value,
         )
         close(peer, id = 4)
+    }
+
+    @Test
+    fun aStateThatWillNotEncodeFailsTheReply() {
+        val peer = Peer(listOf(BrokenStateTest()))
+        described(peer)
+        open(peer, id = 2)
+        peer.send("""{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val failed = json(peer.next())
+        assertFalse("a state that won't encode fails its reply", failed.bool("ok"))
+        val error = failed.entries["error"] as JsonObject
+        assertEquals("assert", (error.entries["kind"] as dev.tear.host.json.JsonString).value)
+        val failure = error.entries["failure"] as JsonObject
+        assertEquals("state", (failure.entries["name"] as dev.tear.host.json.JsonString).value)
+        assertTrue(
+            "the failure says what broke: " + error.entries["message"],
+            (error.entries["message"] as dev.tear.host.json.JsonString).value.contains("the state won't encode"),
+        )
+        peer.send("""{"v":4,"id":4,"op":"close"}""")
+        assertFalse("a close still fails on the state it can't encode", json(peer.next()).bool("ok"))
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun anObserveThatThrowsFailsTheRequest() {
+        val peer = Peer(listOf(BrokenObserveTest()))
+        described(peer)
+        peer.send(
+            """{"v":4,"id":2,"op":"open","seed":"0","nowNs":"0","nodes":["client"],"urls":{},"dataDir":"/tmp/w08","bug":null,"restart":false}""",
+        )
+        val failed = json(peer.next())
+        assertFalse("an observe that throws doesn't open silently", failed.bool("ok"))
+        val error = failed.entries["error"] as JsonObject
+        assertEquals("defect", (error.entries["kind"] as dev.tear.host.json.JsonString).value)
+        assertTrue(
+            "the failure says what broke: " + error.entries["message"],
+            (error.entries["message"] as dev.tear.host.json.JsonString).value.contains("the snapshot won't encode"),
+        )
+        peer.endInput()
+        peer.awaitExit()
     }
 
     // ---- real sockets ------------------------------------------------------------------------
