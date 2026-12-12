@@ -172,7 +172,7 @@ Otherwise, with no positional at all, tear finds the tests under the current dir
 |---|---|---|
 | `TEAR_CALL_TIMEOUT_MS` | `10000` | How long tear waits for each host reply, in milliseconds, capped at 24 hours. A MySQL host's liveness bound defaults to half of it. |
 | `TEAR_OPEN_TIMEOUT_MS` | `120000` | How long a freshly started host process gets for its first `open`, its own startup included (an owned `mysqld`'s data-directory copy, start and migrations). Its later opens get 30 seconds while the process stays up, whatever this says; a process tear has to start again gets this time again. |
-| `TEAR_PASSTHROUGH_ENV` | unset | Comma-separated names of tear's environment variables to pass to every host child, after the values tear sets itself (so a listed name wins); a name with no value is skipped. `BUN_OPTIONS` is appended to tear's own options instead of replacing either. Off when unset or blank. Applies to `tear test` and `openSystem()` alike. |
+| `TEAR_PASSTHROUGH_ENV` | unset | Comma-separated names of tear's environment variables to pass to every host child, after the values tear sets itself (so a listed name wins); a name with no value is skipped. `BUN_OPTIONS`, `LD_PRELOAD` and `DYLD_INSERT_LIBRARIES` are lists joined to the value tear already built, dropping entries it has, so a parent's preload keeps the native shim. Off when unset or blank. Applies to `tear test` and `openSystem()` alike. |
 
 ### What a run finds
 

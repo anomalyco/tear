@@ -681,7 +681,7 @@ class ChildHostTransport implements HostTransport {
       args.push(cliPath, "system-host", absFile, host.name);
     }
 
-    Object.assign(env, passthroughEnv(process.env));
+    Object.assign(env, passthroughEnv(process.env, env));
 
     if (process.platform === "win32") {
       const server = net.createServer();

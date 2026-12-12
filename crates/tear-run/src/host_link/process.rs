@@ -690,17 +690,20 @@ impl HostLink for ProcessLink {
             }
         }
         if let Ok(list) = std::env::var(crate::host_env::PASSTHROUGH_ENV) {
-            let own_bun_options = self
-                .cmd
-                .env
-                .iter()
-                .find(|(k, _)| k == "BUN_OPTIONS")
-                .map(|(_, v)| v.as_str());
-            for (k, v) in crate::host_env::passthrough_env(
+            // A list-valued variable joins the value already on the command (tear's own, plus a
+            // parent preload tear combined into it) instead of replacing it.
+            let passed = crate::host_env::passthrough_env(
                 &list,
                 |name| std::env::var(name).ok(),
-                own_bun_options,
-            ) {
+                |name| {
+                    command
+                        .get_envs()
+                        .filter(|(k, _)| *k == std::ffi::OsStr::new(name))
+                        .last()
+                        .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                },
+            );
+            for (k, v) in passed {
                 command.env(k, v);
             }
         }
