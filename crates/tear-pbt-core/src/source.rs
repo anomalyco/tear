@@ -2,7 +2,7 @@
 
 use crate::prng::SplitMix64;
 use crate::tape::{
-    rank_to_value, ChoiceAtom, DrawAbort, PlainTape, Span, SpanKind, MAX_TAPE_ATOMS,
+    rank_to_value, ChoiceAtom, DrawAbort, PlainTape, Span, SpanKind, MAX_TAPE_ATOMS, MAX_TAPE_SPANS,
 };
 
 #[derive(Clone)]
@@ -23,6 +23,7 @@ enum SourceMode {
 pub struct ChoiceSource {
     mode: SourceMode,
     max_atoms: usize,
+    spans_overflowed: bool,
     output: PlainTape,
     open_spans: Vec<(usize, SpanKind, u32)>,
     labels: Vec<String>,
@@ -34,6 +35,7 @@ impl ChoiceSource {
         Self {
             mode: SourceMode::Exploring { rng, bias_enabled },
             max_atoms: MAX_TAPE_ATOMS,
+            spans_overflowed: false,
             output: PlainTape::default(),
             open_spans: Vec::new(),
             labels: Vec::new(),
@@ -49,6 +51,7 @@ impl ChoiceSource {
                 fallback_rng: None,
             },
             max_atoms: MAX_TAPE_ATOMS,
+            spans_overflowed: false,
             output: PlainTape::default(),
             open_spans: Vec::new(),
             labels: Vec::new(),
@@ -64,6 +67,7 @@ impl ChoiceSource {
                 fallback_rng: Some(fallback_rng),
             },
             max_atoms: MAX_TAPE_ATOMS,
+            spans_overflowed: false,
             output: PlainTape::default(),
             open_spans: Vec::new(),
             labels: Vec::new(),
@@ -74,6 +78,13 @@ impl ChoiceSource {
     pub fn with_max_atoms(mut self, max_atoms: usize) -> Self {
         self.max_atoms = max_atoms;
         self
+    }
+
+    /// Whether a span was opened past the span cap. The draw aborts as `DataTooLarge` on the
+    /// next atom, and callers that finish without drawing another atom must check this before
+    /// encoding the tape.
+    pub fn spans_overflowed(&self) -> bool {
+        self.spans_overflowed
     }
 
     #[inline]
@@ -144,8 +155,14 @@ impl ChoiceSource {
     #[inline]
     pub fn begin_span(&mut self, kind: SpanKind) -> usize {
         let handle = self.open_spans.len();
-        let idx = self.output.spans.len();
         let start = self.output.atoms.len() as u32;
+        if self.output.spans.len() >= MAX_TAPE_SPANS {
+            // Record the span anyway: the next atom draw aborts as DataTooLarge, and a caller
+            // that misses the flag still fails loud at encode validation instead of silently
+            // encoding a truncated tape.
+            self.spans_overflowed = true;
+        }
+        let idx = self.output.spans.len();
         self.output.spans.push(Span {
             kind,
             start,
@@ -164,6 +181,10 @@ impl ChoiceSource {
             idx <= self.output.spans.len(),
             "invalid reserved span index"
         );
+        let handle = self.open_spans.len();
+        if self.output.spans.len() >= MAX_TAPE_SPANS {
+            self.spans_overflowed = true;
+        }
         self.output.spans.insert(
             idx,
             Span {
@@ -177,7 +198,6 @@ impl ChoiceSource {
                 *open_idx += 1;
             }
         }
-        let handle = self.open_spans.len();
         self.open_spans.push((idx, kind, start_atom));
         handle
     }
@@ -201,6 +221,9 @@ impl ChoiceSource {
 
     /// Truncates atoms and spans back to a checkpoint (e.g. if needed internally).
     pub fn draw_atom(&mut self, width: u64, shrink_toward: u64) -> Result<u64, DrawAbort> {
+        if self.spans_overflowed {
+            return Err(DrawAbort::DataTooLarge);
+        }
         if self.output.atoms.len() >= self.max_atoms {
             return Err(DrawAbort::DataTooLarge);
         }
@@ -242,6 +265,9 @@ impl ChoiceSource {
         width: u64,
         shrink_toward: u64,
     ) -> Result<u64, DrawAbort> {
+        if self.spans_overflowed {
+            return Err(DrawAbort::DataTooLarge);
+        }
         if self.output.atoms.len() >= self.max_atoms {
             return Err(DrawAbort::DataTooLarge);
         }

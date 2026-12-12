@@ -9,6 +9,12 @@ public enum ChoiceError: Error, Sendable, Equatable {
 /// Unified choice source for seeded exploration and tape replay/shrinking (§2.6, §4.1).
 public final class ChoiceSource {
     public static let maxTapeAtoms = 65_536
+    public static let maxTapeSpans = 65_536
+
+    /// Whether a span was opened past `maxTapeSpans`. The next atom draw throws
+    /// `ChoiceError.dataTooLarge`; a draw that finishes without another atom after
+    /// crossing the cap must be treated as too large by the caller before its tape is encoded.
+    public private(set) var spansOverflowed = false
 
     public var rng: SplitMix64?
     public let replayTape: PlainTape?
@@ -66,8 +72,14 @@ public final class ChoiceSource {
     @discardableResult
     public func beginSpan(_ kind: SpanKind) -> Int {
         let handle = openSpans.count
-        let idx = output.spans.count
         let start = UInt32(output.atoms.count)
+        if output.spans.count >= Self.maxTapeSpans {
+            // Record the span anyway: the next atom draw throws dataTooLarge, and a caller
+            // that misses the flag still fails loud at encode validation instead of silently
+            // encoding a truncated tape.
+            spansOverflowed = true
+        }
+        let idx = output.spans.count
         output.spans.append(Span(kind: kind, start: start, end: start))
         openSpans.append(OpenSpan(idx: idx, kind: kind, start: start))
         return handle
@@ -78,6 +90,9 @@ public final class ChoiceSource {
     /// Like `beginSpan`, the returned handle is a logical stack depth.
     @discardableResult
     public func insertOpenSpanAt(_ idx: Int, kind: SpanKind, start: UInt32) -> Int {
+        if output.spans.count >= Self.maxTapeSpans {
+            spansOverflowed = true
+        }
         output.spans.insert(Span(kind: kind, start: start, end: start), at: idx)
         for i in openSpans.indices where openSpans[i].idx >= idx {
             openSpans[i].idx += 1
@@ -101,6 +116,9 @@ public final class ChoiceSource {
     @discardableResult
     public func drawAtom(width: UInt64, shrinkToward: UInt64 = 0) throws -> UInt64 {
         precondition(width == 0 || shrinkToward < width, "drawAtom shrinkToward \(shrinkToward) out of width \(width)")
+        if spansOverflowed {
+            throw ChoiceError.dataTooLarge
+        }
         if output.atoms.count >= maxAtoms {
             throw ChoiceError.dataTooLarge
         }
@@ -129,6 +147,9 @@ public final class ChoiceSource {
     /// Appends an exploration-biased choice as an ordinary ChoiceAtom (§4.1).
     @discardableResult
     package func recordExploredAtom(value: UInt64, width: UInt64, shrinkToward: UInt64 = 0) throws -> UInt64 {
+        if spansOverflowed {
+            throw ChoiceError.dataTooLarge
+        }
         if output.atoms.count >= maxAtoms {
             throw ChoiceError.dataTooLarge
         }

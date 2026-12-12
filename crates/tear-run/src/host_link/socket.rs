@@ -837,10 +837,11 @@ mod tests {
         dial: impl FnOnce() -> S + Send + 'static,
         shutdown: impl Fn(&S),
     ) {
+        let hello = Hello::host("main").with_token(link.token());
         let host = thread::spawn(move || {
             let mut stream = dial();
             stream
-                .write_all(&encode_hello(&Hello::host("main")))
+                .write_all(&encode_hello(&hello))
                 .expect("it says hello");
             stream // and never reads again
         });

@@ -201,3 +201,5 @@ When drawing `(requested_width, requested_shrink_toward)` against a recorded `Pl
    - If `output_tape.atoms.len() >= MAX_TAPE_ATOMS` (`65_536`), abort the trial with `OverrunAbort::DataTooLarge` (treated as `Invalid` during shrinking).
    - **Replay / Shrinking mode:** Let `v = requested_shrink_toward` (rank `0`). Record and return `v`.
    - **Exploration / Targeting mode:** Draw `v = below(fallback_rng, requested_width)`. Record and return `v`.
+
+In any mode, beginning a span (including an inserted span) when `output_tape.spans.len() >= MAX_TAPE_SPANS` (`65_536`) aborts the trial as `DataTooLarge`.

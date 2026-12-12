@@ -235,6 +235,34 @@ def build_loop_fixtures() -> Dict[str, object]:
             include_seed=True,
             requires=["loop-test-ids", "loop-seed"],
         ),
+        case(
+            "loop_18_data_too_large_when_spans_cross_the_cap",
+            "a draw crossing the span cap aborts as DataTooLarge before any trial runs (§2.6, §8.2)",
+            {
+                "kind": "array",
+                "elem": {
+                    "kind": "tuple",
+                    "items": [
+                        {"kind": "constant", "value": 0},
+                        {"kind": "constant", "value": 0},
+                    ],
+                },
+                "minLen": 40000,
+                "maxLen": 40000,
+            },
+            max_runs=5,
+        ),
+        case(
+            "loop_19_span_overflow_wins_over_filter_rejection",
+            "a zero-atom filter crossing the span cap aborts as DataTooLarge, not FilterRejected (§2.6, §8.2)",
+            {
+                "kind": "filter",
+                "gen": {"kind": "constant", "value": 0},
+                "maxTries": 70_000,
+                "pred": {"op": "ne", "value": 0},
+            },
+            max_runs=5,
+        ),
     ]
     return {"family": "loop", "version": 1, "cases": cases}
 
