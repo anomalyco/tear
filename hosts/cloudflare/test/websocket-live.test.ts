@@ -334,3 +334,31 @@ test("a listener that throws on a queued frame is recorded as a failure, not an 
   expect(failed).toHaveLength(1);
   expect(String(failed[0]!.data)).toContain("send() after close()");
 });
+
+test("an async listener's rejection is the event's failure, recorded even after its dispatch ended", async () => {
+  const r = new Rig(fixtureHost());
+  await r.open();
+  const ws = r.wsOpen("/ws/live?name=e&async=both");
+  await r.run();
+
+  r.wsSend(ws, "hi");
+  const sent = await r.run();
+  expect(sent.every((x) => x.ok)).toBe(true);
+  expect(r.frames(ws)).toEqual(["ws-accept", "echo:hi"]);
+  const messageFailed = sent.flatMap((x) => x.events).filter((e) => e.name === "webSocketMessage.failed");
+  expect(messageFailed).toHaveLength(1);
+  expect(String(messageFailed[0]!.data)).toContain("async message boom");
+
+  r.wsClose(ws, 1000, "bye");
+  const closed = await r.run();
+  expect(closed.every((x) => x.ok)).toBe(true);
+  expect(r.frames(ws)).toEqual(["ws-accept", "echo:hi", "close:1000:bye"]);
+  // The close listener's rejection comes from its timer, once the close dispatch has ended.
+  const timer = await r.timers(NODE, T0 + 2000n * MS);
+  expect(timer.ok).toBe(true);
+  const closeFailed = [...closed, timer].flatMap((x) => x.events).filter((e) => e.name === "webSocketClose.failed");
+  expect(closeFailed).toHaveLength(1);
+  expect(String(closeFailed[0]!.data)).toContain("async close boom");
+  await r.close();
+});
+

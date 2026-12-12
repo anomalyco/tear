@@ -1594,7 +1594,8 @@ export class CloudflarePlatform implements PlatformAdapter {
    * Runs a live socket's EventTarget listener on the object's runtime. A throw is recorded as the
    * event's failure: a live socket has no `webSocketError` handler to hand it to. Bun reports a
    * throw from a listener outside `dispatchEvent`, so the socket keeps those and they're recorded
-   * here too.
+   * here too. The socket keeps this reporter after the call, so an async listener that rejects
+   * later is still this event's failure.
    */
   private async liveCall(t: Trial, d: DoNode, name: string, ws: TearWebSocket, run: () => void): Promise<void> {
     const failed = (err: unknown) => t.events.push({ node: d.name, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) });
@@ -1602,7 +1603,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       t.runtime.run(
         d.name,
         () => {
-          ws.captureListenerErrors();
+          ws.captureListenerErrors(failed);
           run();
         },
         t.clock.nowNs(),

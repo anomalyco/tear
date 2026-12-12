@@ -73,7 +73,9 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
     }
     case "/ws/live": {
       const ns = env.LIVE;
-      return ns.get(ns.idFromName(q.get("name") ?? "e")).fetch("http://do.internal/ws", { headers: req.headers });
+      // `async` makes the object's listeners async and throwing (message, close or both).
+      const mode = q.get("async");
+      return ns.get(ns.idFromName(q.get("name") ?? "e")).fetch(`http://do.internal/ws${mode === null ? "" : `?async=${mode}`}`, { headers: req.headers });
     }
   }
   return null;
@@ -392,6 +394,21 @@ export class Echo {
         const e = ev as Event & { code: number; reason: string; wasClean: boolean };
         log.push(`live:close:${e.code}:${e.reason}:${e.wasClean}`);
       });
+      // Async listeners that reject: their rejection is the event's failure, not Bun's exit.
+      const asyncMode = url.searchParams.get("async");
+      if (asyncMode === "message" || asyncMode === "both") {
+        server.addEventListener("message", async () => {
+          await Promise.resolve();
+          throw new Error("async message boom");
+        });
+      }
+      if (asyncMode === "close" || asyncMode === "both") {
+        server.addEventListener("close", async () => {
+          // Rejects once the close dispatch has ended: the object's timer fires it later.
+          await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+          throw new Error("async close boom");
+        });
+      }
       return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: client });
     }
     if (url.pathname === "/sockets") {
