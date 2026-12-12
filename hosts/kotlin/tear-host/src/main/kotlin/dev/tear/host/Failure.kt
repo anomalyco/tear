@@ -29,7 +29,10 @@ public class TestFailure(public val wire: FailureWire) : RuntimeException(wire.m
             return TestFailure(FailureWire(name = name, message = message ?: name))
         }
 
-        /** Fails because [observed] isn't [expected], under the assertion named [name]. */
+        /**
+         * Fails because [observed] isn't [expected], under the assertion named [name]. The message
+         * reads `observed != expected`, as the Rust helper's does.
+         */
         public fun mismatch(
             name: String,
             expected: JsonValue,
@@ -40,7 +43,7 @@ public class TestFailure(public val wire: FailureWire) : RuntimeException(wire.m
             return TestFailure(
                 FailureWire(
                     name = name,
-                    message = message ?: ("expected " + preview(expected) + ", observed " + preview(observed)),
+                    message = message ?: (preview(observed) + " != " + preview(expected)),
                     expected = expected,
                     observed = observed,
                 ),
@@ -49,13 +52,17 @@ public class TestFailure(public val wire: FailureWire) : RuntimeException(wire.m
 
         /**
          * Marks the step as a known bug: the engine skips or stops per --masks. The issue that
-         * tracks it rides along when given.
+         * tracks it rides along when given; an empty issue is no issue, as in the Rust helper.
          */
         public fun knownBug(name: String, issue: String? = null): TestFailure {
             require(name.isNotEmpty()) { "knownBug needs a non-empty name" }
-            require(issue == null || issue.isNotEmpty()) { "a knownBug issue needs a non-empty name" }
             return TestFailure(
-                FailureWire(name = name, message = "known bug: " + name, knownBug = true, issue = issue),
+                FailureWire(
+                    name = name,
+                    message = "known bug: " + name,
+                    knownBug = true,
+                    issue = issue?.takeIf { it.isNotEmpty() },
+                ),
             )
         }
     }
