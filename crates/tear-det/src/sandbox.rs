@@ -2,6 +2,18 @@
 
 use std::process::Command;
 
+/// Printed by the pre-exec hook when `unshare()` is denied: the hook runs before `exec`, where
+/// formatting can't allocate, so it's one static string naming the option each entry point takes.
+#[cfg(target_os = "linux")]
+pub(crate) const NAMESPACE_DENIED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() was denied; namespace isolation is unavailable here (container seccomp profile or missing CAP_SYS_ADMIN/user namespaces); skip it with --no-namespaces (tear det exec) or TEAR_DET=0 (tear test)\n";
+
+/// Guidance appended under a failed spawn when a sandboxed `unshare()` is denied.
+#[cfg(target_os = "linux")]
+const NAMESPACE_DENIED_HINT: &str = concat!(
+    "  note: tear's deterministic sandbox called unshare() to isolate namespaces, and the kernel denied it (EPERM): the container's seccomp profile (RuntimeDefault denies unshare() without CAP_SYS_ADMIN) or disabled user namespaces are the usual causes\n",
+    "  help: set TEAR_DET=0 to run with Ring-2 determinism only -- no namespace isolation, no ASLR disabling and no Ring-1 native shim (deterministic clock, entropy, stat/readdir ordering); TZ, LC_ALL, OPENSSL_* and the Bun/Node flags stay on",
+);
+
 /// Ring-0 pre-exec isolation settings.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SandboxConfig {
@@ -56,7 +68,7 @@ pub fn try_apply_in_current_process(cfg: &SandboxConfig) -> std::io::Result<()> 
             }
             if rc != 0 {
                 let err = first_err.unwrap_or_else(std::io::Error::last_os_error);
-                let msg = b"tear-det: unshare() failed to isolate namespaces; pass --no-namespaces to disable namespace isolation\n";
+                let msg = NAMESPACE_DENIED_HOOK_MESSAGE;
                 let _ = libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len());
                 return Err(err);
             }
@@ -120,6 +132,24 @@ pub fn apply_to_command(cmd: &mut Command, cfg: &SandboxConfig) {
 #[cfg(not(target_os = "linux"))]
 pub fn apply_to_command(_cmd: &mut Command, _cfg: &SandboxConfig) {}
 
+/// Explains a spawn failure that is the Ring-0 hook's `unshare()` answered with `EPERM`.
+///
+/// A caller that spawns the sandboxed process with `pre_exec` (rather than exec'ing in place,
+/// as `tear det exec` does) only sees the failed spawn; this turns it into the cause and the
+/// way out. `None` for any other error, or when the sandbox didn't ask for namespaces.
+#[cfg(target_os = "linux")]
+pub fn namespace_denied_hint(err: &std::io::Error, cfg: &SandboxConfig) -> Option<&'static str> {
+    if !(cfg.isolate_network || cfg.isolate_uts) || err.raw_os_error() != Some(libc::EPERM) {
+        return None;
+    }
+    Some(NAMESPACE_DENIED_HINT)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn namespace_denied_hint(_err: &std::io::Error, _cfg: &SandboxConfig) -> Option<&'static str> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 unsafe fn write_proc_raw(path_nul: &[u8], data: &[u8]) {
     let fd = libc::open(
@@ -164,6 +194,60 @@ fn fmt_id_map(id: u32, out: &mut [u8; 48]) -> usize {
         pos += 1;
     }
     pos
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn sandbox(isolate_namespaces: bool) -> SandboxConfig {
+        SandboxConfig {
+            isolate_network: isolate_namespaces,
+            isolate_uts: isolate_namespaces,
+            ..SandboxConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_denied_unshare_spawn_explains_the_container_and_the_way_out() {
+        let err = std::io::Error::from_raw_os_error(libc::EPERM);
+        let hint =
+            namespace_denied_hint(&err, &sandbox(true)).expect("a hint for a denied unshare");
+        for expected in [
+            "unshare()",
+            "EPERM",
+            "seccomp",
+            "CAP_SYS_ADMIN",
+            "TEAR_DET=0",
+            "Ring-1",
+        ] {
+            assert!(
+                hint.contains(expected),
+                "hint is missing {expected:?}: {hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_spawn_failures_and_sandboxes_get_no_hint() {
+        let eperm = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert!(namespace_denied_hint(&eperm, &sandbox(false)).is_none());
+        let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
+        assert!(namespace_denied_hint(&missing, &sandbox(true)).is_none());
+    }
+
+    #[test]
+    fn the_hook_message_names_the_option_each_entry_point_takes() {
+        let msg = std::str::from_utf8(NAMESPACE_DENIED_HOOK_MESSAGE).unwrap();
+        assert!(
+            msg.contains("--no-namespaces") && msg.contains("tear det exec"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("TEAR_DET=0") && msg.contains("tear test"),
+            "{msg}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

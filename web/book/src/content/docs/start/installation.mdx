@@ -246,6 +246,22 @@ Non-browser process hosts launched by `tear test`, workers launched by `@anomaly
 
 Ring 1 is a desktop feature. A host inside an iOS or Android app gets no native sandbox and no injected shims: a mobile run's determinism is what the host provides (its virtual clock, its task scheduler) and the platform's own scheduling. That is why the [mobile page](/tear-docs/mbt/mobile/) talks about host-side determinism rather than rings.
 
+### In containers
+
+Ring 0 isolates a host in new Linux user, network and UTS namespaces with `unshare()`. A container that runs under a seccomp profile denying it (Kubernetes and containerd's `RuntimeDefault`, a pod without `CAP_SYS_ADMIN`) or with user namespaces disabled makes `unshare()` return `EPERM`, and `tear test` stops before the first step with:
+
+```text
+error: failed to spawn "bun": Operation not permitted (os error 1)
+  note: tear's deterministic sandbox called unshare() to isolate namespaces, and the kernel denied it (EPERM): ...
+  help: set TEAR_DET=0 to run with Ring-2 determinism only -- ...
+```
+
+Ways forward, depending on how much determinism you need:
+
+- `TEAR_DET=0 tear test …` keeps the run on Ring 2: no namespace isolation, no ASLR disabling and no Ring-1 native shim, while `TZ`, `LC_ALL`, `OPENSSL_*` and the engine's deterministic flags stay on. Searches, replay tokens and planted bugs behave as usual. `tear test` has no flag for this; it is the environment variable, and it also affects the hosts a system starts.
+- Run the container with a seccomp profile that allows `unshare()` and the needed capabilities, which keeps Ring 1 including its namespaces.
+- For a single command, `tear det exec --no-namespaces -- <cmd>` keeps Ring 1's shim and ASLR setting and skips only `unshare()`. `tear test` does not accept this flag.
+
 ## Check your machine
 
 ```sh

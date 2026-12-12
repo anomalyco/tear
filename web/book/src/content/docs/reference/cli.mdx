@@ -172,6 +172,7 @@ Otherwise, with no positional at all, tear finds the tests under the current dir
 |---|---|---|
 | `TEAR_CALL_TIMEOUT_MS` | `10000` | How long tear waits for each host reply, in milliseconds, capped at 24 hours. A MySQL host's liveness bound defaults to half of it. |
 | `TEAR_OPEN_TIMEOUT_MS` | `120000` | How long a freshly started host process gets for its first `open`, its own startup included (an owned `mysqld`'s data-directory copy, start and migrations). Its later opens get 30 seconds while the process stays up, whatever this says; a process tear has to start again gets this time again. |
+| `TEAR_DET` | unset | How much native determinism the host processes `tear test` starts get: `0` keeps them on Ring 2 only — no Ring-1 shim (`libtear_det`'s deterministic clock, entropy and `stat`/`readdir` ordering), no ASLR disabling and no Linux namespaces — while `TZ`, `LC_ALL`, `OPENSSL_*` and the engine's flags still apply; `1` turns Ring 1 on for hosts that default to Ring 2 (`--host` commands and local-host tests). Unset or any other value leaves each host's default: on for `*.system.ts` and `*.tear.tsx` hosts, off otherwise. A host with an explicit Ring-2-only setting (a `browser()` host) isn't overridden, and `tear det exec` doesn't read the variable. See [Native determinism](/tear-docs/start/installation/#native-determinism-ring-1) for what each ring contains. |
 
 ### What a run finds
 
