@@ -65,6 +65,7 @@ fn help_lists_the_commands_and_flags_the_cli_has() {
         "--twice",
         "--test",
         "--host-stderr",
+        "--no-namespaces",
         "--no-build",
         "--record",
         "--jobs",

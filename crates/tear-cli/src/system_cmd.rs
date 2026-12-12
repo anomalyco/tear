@@ -428,7 +428,8 @@ impl SystemFile {
             data_root,
         )
         .with_driver(DriverProcess::new(self.driver_command()))
-        .with_host_stderr(opts.host_stderr);
+        .with_host_stderr(opts.host_stderr)
+        .with_no_namespaces(opts.no_namespaces);
         if let Some(root) = record_root {
             hosts = hosts.with_record_dir(root);
         }
@@ -2025,6 +2026,8 @@ pub struct SystemOpts {
     bug: BugChoice,
     twice: bool,
     host_stderr: bool,
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only Linux `unshare()`.
+    pub no_namespaces: bool,
     shrink: ShrinkConfig,
     weights: Vec<ActionWeight>,
     masks: Masks,
@@ -2115,6 +2118,7 @@ impl SystemOpts {
             bug: BugChoice::None,
             twice: false,
             host_stderr: false,
+            no_namespaces: false,
             shrink: ShrinkConfig::default(),
             weights: Vec::new(),
             masks: Masks::Skip,
@@ -2273,6 +2277,11 @@ impl SystemOpts {
                     i += 1;
                     continue;
                 }
+                "--no-namespaces" => {
+                    o.no_namespaces = true;
+                    i += 1;
+                    continue;
+                }
                 "--no-build" => {
                     o.no_build = true;
                     i += 1;
@@ -2288,7 +2297,7 @@ impl SystemOpts {
                 }
                 other => {
                     return Err(CliError::new(format!(
-                        "'tear test' doesn't take {other} for a system; it takes --runs, --time, --progress, --seed, --seeds, --max-steps, --schedule, --weight, --masks, --plant-bug, --bug-name, --fixed, --twice, --keep-going, --host-stderr, --record, --no-build, --no-shrink, --max-trials, --max-stalls, --replay and --shrink"
+                        "'tear test' doesn't take {other} for a system; it takes --runs, --time, --progress, --seed, --seeds, --max-steps, --schedule, --weight, --masks, --plant-bug, --bug-name, --fixed, --twice, --keep-going, --host-stderr, --no-namespaces, --record, --no-build, --no-shrink, --max-trials, --max-stalls, --replay and --shrink"
                     )))
                 }
             }
@@ -2486,6 +2495,21 @@ mod tests {
         assert!(said.contains("service(...)"), "{said}");
         assert!(said.contains("env.*"), "{said}");
         assert!(said.contains("custom act doesn't change routing"), "{said}");
+    }
+
+    #[test]
+    fn no_namespaces_is_accepted_by_explore_replay_and_shrink() {
+        for mode in [
+            SystemMode::Explore,
+            SystemMode::Replay("tpbt1_demo".into()),
+            SystemMode::Shrink("tpbt1_demo".into()),
+        ] {
+            let o = SystemOpts::parse(mode.clone(), &s(&["--no-namespaces"]))
+                .unwrap_or_else(|e| panic!("{mode:?}: {}", e.message));
+            assert!(o.no_namespaces, "{mode:?}");
+        }
+        let o = SystemOpts::parse(SystemMode::Explore, &s(&[])).unwrap();
+        assert!(!o.no_namespaces);
     }
 
     #[test]

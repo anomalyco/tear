@@ -207,6 +207,11 @@ impl DetConfig {
     }
 }
 
+/// Whether a `TEAR_NO_NAMESPACES` value asks for the `--no-namespaces` behaviour: `1` does.
+pub fn no_namespaces_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 /// Concrete environment variables, prepended runtime args, and Ring-0 sandbox config to apply to a
 /// spawned [`Command`].
 #[derive(Clone, Debug, Default)]
@@ -625,6 +630,30 @@ mod tests {
                 preload_list(shim, Some(&format!("{tracer}  {shim}\t/opt/other.so"))),
                 format!("{shim}:{tracer}:/opt/other.so")
             );
+        }
+    }
+
+    #[test]
+    fn no_namespaces_keeps_ring1s_shim_and_aslr_and_only_drops_unshare() {
+        // Exactly what `--no-namespaces` asks a spawn configuration for: only `enable_namespaces`
+        // off (the spawn path in `tear-run` sets the field; this checks what it becomes).
+        let cfg = DetConfig {
+            enable_namespaces: false,
+            ..DetConfig::for_engine(EngineKind::Bun, 7)
+        };
+        assert!(!cfg.enable_namespaces);
+        assert!(cfg.enable_preload, "Ring 1's shim stays on");
+        assert!(cfg.disable_aslr, "the ASLR setting stays on");
+        let sandbox = DetEnv::build(&cfg, None).sandbox;
+        assert!(!sandbox.isolate_network && !sandbox.isolate_uts);
+        assert!(sandbox.disable_aslr);
+    }
+
+    #[test]
+    fn only_tear_no_namespaces_one_asks_for_it() {
+        assert!(no_namespaces_requested(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some(" 1 ")] {
+            assert!(!no_namespaces_requested(value), "{value:?}");
         }
     }
 
