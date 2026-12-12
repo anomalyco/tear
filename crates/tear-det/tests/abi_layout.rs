@@ -42,6 +42,130 @@ fn tear_shm_sync_trial_and_temp_cleanup() {
     assert!(!path.exists(), "temp TearShm file must be removed on drop");
 }
 
+fn read_u64_at(path: &std::path::Path, offset: u64) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).expect("open shm file");
+    f.seek(SeekFrom::Start(offset)).expect("seek shm file");
+    let mut buf = [0u8; 8];
+    f.read_exact(&mut buf).expect("read shm file");
+    u64::from_le_bytes(buf)
+}
+
+fn read_u32_at(path: &std::path::Path, offset: u64) -> u32 {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).expect("open shm file");
+    f.seek(SeekFrom::Start(offset)).expect("seek shm file");
+    let mut buf = [0u8; 4];
+    f.read_exact(&mut buf).expect("read shm file");
+    u32::from_le_bytes(buf)
+}
+
+fn write_u64_at(path: &std::path::Path, offset: u64, value: u64) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open shm file for write");
+    f.seek(SeekFrom::Start(offset)).expect("seek shm file");
+    f.write_all(&value.to_le_bytes()).expect("write shm file");
+    f.flush().expect("flush shm file");
+}
+
+fn write_u32_at(path: &std::path::Path, offset: u64, value: u32) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open shm file for write");
+    f.seek(SeekFrom::Start(offset)).expect("seek shm file");
+    f.write_all(&value.to_le_bytes()).expect("write shm file");
+    f.flush().expect("flush shm file");
+}
+
+#[test]
+fn tear_shm_sync_trial_resets_pid_allocators_and_root() {
+    let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create temp shm");
+    let path = shm.path().to_path_buf();
+
+    // Non-default root vpid, so the allocator reset must derive from the
+    // current vpid field instead of a hardcoded creation constant.
+    shm.set_vpid(12345);
+    assert_eq!(
+        read_u64_at(&path, offset_of!(TearShmRaw, vpid) as u64),
+        12345
+    );
+
+    // Advance both allocators and dirty root and pid_map state.
+    write_u64_at(&path, offset_of!(TearShmRaw, vpid_alloc) as u64, 99999);
+    write_u64_at(&path, offset_of!(TearShmRaw, vtid_alloc) as u64, 777);
+    write_u64_at(&path, offset_of!(TearShmRaw, root_real_pid) as u64, 12345);
+    let pid_map_off = offset_of!(TearShmRaw, pid_map) as u64;
+    write_u32_at(&path, pid_map_off, 5555);
+    write_u32_at(&path, pid_map_off + 4, 4243);
+    write_u32_at(&path, pid_map_off + 8, 6666);
+    write_u32_at(&path, pid_map_off + 12, 4244);
+
+    // Dirty per-node slot counters through the public slot API.
+    shm.activate_node_slot(1, 0x1111_2222, 42);
+    shm.activate_node_slot(2, 0x3333_4444, 43);
+
+    shm.sync_trial(99, 1_700_000_000_000_000_000);
+
+    assert_eq!(shm.seed(), 99);
+    assert_eq!(shm.realtime_ns(), 1_700_000_000_000_000_000);
+    assert_eq!(
+        read_u64_at(&path, offset_of!(TearShmRaw, vpid) as u64),
+        12345,
+        "sync_trial must preserve the current vpid"
+    );
+    assert_eq!(
+        read_u64_at(&path, offset_of!(TearShmRaw, vpid_alloc) as u64),
+        12346,
+        "vpid_alloc must reset to current vpid + 1"
+    );
+    assert_eq!(
+        read_u64_at(&path, offset_of!(TearShmRaw, vtid_alloc) as u64),
+        1,
+        "vtid_alloc must reset to 1"
+    );
+    assert_eq!(
+        read_u64_at(&path, offset_of!(TearShmRaw, root_real_pid) as u64),
+        0,
+        "root_real_pid must reset to 0"
+    );
+    for i in 0..32u64 {
+        assert_eq!(
+            read_u64_at(&path, pid_map_off + i * 8),
+            0,
+            "pid_map entry {i} must be cleared"
+        );
+    }
+    let slots_off = offset_of!(TearShmRaw, slots) as u64;
+    assert_eq!(
+        read_u32_at(&path, offset_of!(TearShmRaw, active_slot) as u64),
+        0,
+        "active_slot must reset to direct mode"
+    );
+    assert_eq!(
+        read_u64_at(&path, slots_off + 8),
+        0,
+        "slot 1 rng_counter must reset to 0"
+    );
+    assert_eq!(
+        read_u64_at(&path, slots_off + 16 + 8),
+        0,
+        "slot 2 rng_counter must reset to 0"
+    );
+    assert_eq!(
+        read_u64_at(&path, slots_off),
+        0x1111_2222,
+        "slot 1 seed must be preserved for warm hosts that re-activate a pinned slot"
+    );
+}
+
 #[test]
 fn tear_shm_dynamic_net_controls_and_open() {
     let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)

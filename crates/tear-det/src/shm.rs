@@ -470,7 +470,12 @@ impl TearShm {
 
     /// Resets `TEAR_SHM` for a new trial: sets `epoch_ns`, `realtime_ns`, `seed`,
     /// resets `rng_counter`, `priv_rng_counter`, `active_slot`, and `next_timer_ns`,
-    /// and wakes waiters.
+    /// resets the PID/TID allocators per trial (`vpid_alloc` to current `vpid` + 1,
+    /// `vtid_alloc` to 1, `pid_map` cleared, `root_real_pid` to 0, and per-node
+    /// slot RNG counters to 0 while preserving slot seeds), and wakes waiters.
+    /// The current `vpid` is preserved; callers that assign a new root vpid
+    /// after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc` from
+    /// that argument, so the ordering does not double-reset.
     pub fn sync_trial(&self, seed: u64, epoch_ns: u64) {
         let raw = self.raw();
         raw.epoch_ns.store(epoch_ns, Ordering::SeqCst);
@@ -480,6 +485,25 @@ impl TearShm {
         raw.priv_rng_counter.store(0, Ordering::SeqCst);
         raw.active_slot.store(0, Ordering::SeqCst);
         raw.next_timer_ns.store(0, Ordering::SeqCst);
+        let vpid = raw.vpid.load(Ordering::SeqCst);
+        raw.vpid_alloc
+            .store(vpid.saturating_add(1), Ordering::SeqCst);
+        raw.vtid_alloc.store(1, Ordering::SeqCst);
+        raw.root_real_pid.store(0, Ordering::SeqCst);
+        // SAFETY: `pid_map` entries are plain words in the shared page, treated
+        // as single atomic words by the C shim; sync_trial runs between trials
+        // from the parent, so zeroing the whole map here cannot race a live
+        // trial lookup.
+        unsafe {
+            std::ptr::write_bytes(
+                std::ptr::addr_of!(raw.pid_map).cast_mut().cast::<u8>(),
+                0,
+                std::mem::size_of::<[TearPidMapEntry; TEAR_SHM_PID_MAP_LEN]>(),
+            );
+        }
+        for slot in &raw.slots {
+            slot.rng_counter.store(0, Ordering::SeqCst);
+        }
         raw.trial_gen.fetch_add(1, Ordering::SeqCst);
         self.wake_waiters();
     }
