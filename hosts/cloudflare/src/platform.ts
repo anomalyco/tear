@@ -246,6 +246,8 @@ type DoInstance =
 interface SocketState {
   readonly conn: string;
   readonly peer: string;
+  /** A non-hibernating `server.accept()`: kept in memory only, closed on eviction. */
+  readonly live?: boolean;
   readonly tags: readonly string[];
   readonly url: string | null;
   readonly protocol: string | null;
@@ -711,6 +713,13 @@ export class CloudflarePlatform implements PlatformAdapter {
         const method = item.kind === "ws-open" ? "WS" : item.method;
         d.inbox.push({ id: d.nextEvent++, kind: "request", msg: item, label: `gate do:${d.className}/*: ${method} ${pathPattern(item.url)}` });
       } else if (d.sockets.has(item.conn)) {
+        const socket = d.sockets.get(item.conn);
+        if (socket !== undefined && socket.live === true) {
+          this.liveSocketEvent(t, d, socket, item);
+          await this.settleNode(t, node);
+          this.raiseFailures(t);
+          return;
+        }
         // T74: Check WebSocket auto-response BEFORE waking a hibernated Durable Object!
         if (item.kind === "ws-message" && "text" in item.body) {
           const auto = this.getAutoResponse(d);
@@ -892,10 +901,21 @@ export class CloudflarePlatform implements PlatformAdapter {
       for (const s of d.sockets.values()) {
         d.wire.markClosed(s.conn);
         t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
+        if (s.live === true) d.wrappers.get(s.conn)?.closed(1006, "Connection ended", false);
       }
       d.inbox = [];
       d.sockets.clear();
       d.store.clearSockets();
+    } else {
+      for (const s of [...d.sockets.values()]) {
+        if (s.live === true) {
+          d.wire.markClosed(s.conn);
+          t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "evicted" });
+          d.wrappers.get(s.conn)?.closed(1006, "evicted", false);
+          d.sockets.delete(s.conn);
+          d.wrappers.delete(s.conn);
+        }
+      }
     }
     t.events.push({ node: d.name, name: reason === "evicted" ? "evicted" : "aborted", tNs: t.clock.nowNs(), ...(reason === "evicted" ? {} : { data: reason }) });
   }
@@ -1440,21 +1460,43 @@ export class CloudflarePlatform implements PlatformAdapter {
   /** An object answered a `ws-open` with `101` and a WebSocket it accepted: the socket is its now. */
   private acceptUpgrade(t: Trial, d: DoNode, conn: string, to: string, res: Response): boolean {
     const server = webSocketOf(res)?.partner;
-    if (server === undefined || server === null || server.hibernatable === null) return false;
+    if (server === undefined || server === null) return false;
+    const hibernatable = server.hibernatable;
+    const live = hibernatable === null;
+    if (live && !server.accepted) return false;
     const url = d.pendingWsUrls.get(conn) ?? null;
     const protocol = res.headers.get("sec-websocket-protocol");
     d.pendingWsUrls.delete(conn);
-    const s: SocketState = { conn, peer: to, tags: server.hibernatable.tags, url, protocol };
+    const tags = hibernatable === null ? [] : hibernatable.tags;
+    const s: SocketState = { conn, peer: to, tags, url, protocol, ...(live ? { live: true } : {}) };
     server.url = url;
     server.protocol = protocol;
     d.sockets.set(conn, s);
-    d.store.addSocket(conn, to, s.tags, url, protocol);
-    const pending = server.deserializeAttachment();
+    if (!live) d.store.addSocket(conn, to, tags, url, protocol);
+    const pending = live ? null : server.deserializeAttachment();
     this.doSend(t, d, { conn, from: d.name, to, kind: "ws-accept", protocol });
     this.bindSocket(t, d, server, s);
     if (pending !== null) server.serializeAttachment(pending);
     d.wrappers.set(conn, server);
     return true;
+  }
+
+  /** A frame or close on a non-hibernating socket: the object's EventTarget listeners see it. */
+  private liveSocketEvent(t: Trial, d: DoNode, s: SocketState, item: WireMessage): void {
+    const ws = d.wrappers.get(s.conn);
+    if (ws === undefined) return;
+    if (item.kind === "ws-message") {
+      ws.receive(item.body);
+      return;
+    }
+    if (item.kind === "ws-close") {
+      ws.closed(item.code, item.reason, true);
+      if (s.closing !== true) this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: item.code, reason: item.reason });
+    } else if (item.kind === "reset") {
+      ws.closed(1006, item.reason, false);
+    }
+    d.sockets.delete(s.conn);
+    d.wrappers.delete(s.conn);
   }
 
   /** The Worker answered its caller's `ws-open` with a stub's `101`: it proxies the socket's frames. */

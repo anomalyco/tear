@@ -62,6 +62,12 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
     case "/bg/wait-until":
       ctx.waitUntil(fetch(`${env.PAYMENTS_URL}/background`, { method: "POST", body: "wu" }).then(() => log.push("wu:done")));
       return new Response("returned");
+    case "/ws-live": {
+      const liveNs = env.PROBE;
+      return liveNs
+        .get(liveNs.idFromName(q.get("name") ?? "w"))
+        .fetch("http://do.internal/ws-live", { headers: req.headers });
+    }
     case "/ws/gated": {
       const ns = env.GATED;
       return ns.get(ns.idFromName(q.get("name") ?? "g")).fetch("http://do.internal/ws", { headers: req.headers });
@@ -301,6 +307,15 @@ export class Probe {
       }
       case "/kv-get":
         return Response.json({ value: await this.env.KV.get(url.searchParams.get("key")!) });
+      case "/ws-live": {
+        const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, { accept(): void; addEventListener(type: string, listener: (event: { data: unknown }) => void): void; send(data: string): void }] }).WebSocketPair();
+        const server = pair[1];
+        server.accept();
+        server.addEventListener("message", (event) => {
+          server.send(JSON.stringify({ live: event.data }));
+        });
+        return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: pair[0] });
+      }
       case "/ws": {
         const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, { serializeAttachment(v: unknown): void }] }).WebSocketPair();
         this.state.acceptWebSocket(pair[1], [url.searchParams.get("tag") ?? "t"]);

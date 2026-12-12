@@ -104,8 +104,8 @@ export class TearWebSocket extends EventTarget {
 
   /** A non-hibernating `accept()`: only the end a Worker gets from a stub (it reads frames with listeners). */
   accept(): void {
-    if (this.role !== "proxy") {
-      throw new Error("@tear/cloudflare supports a Durable Object's WebSockets through the hibernation API (ctx.acceptWebSocket), not ws.accept()");
+    if (this.role !== "proxy" && this.role !== "pair") {
+      throw new Error("accept() takes the server end of a WebSocketPair");
     }
     this.accepted = true;
   }

@@ -114,3 +114,12 @@ test("ctx.abort disconnects the object's sockets with 1006", async () => {
   expect(rig.frames(ws).at(-1)).toBe("close:1006:Connection ended");
   expect((await sockets()).all).toBe(0);
 });
+
+test("a non-hibernating server.accept() echoes frames through the Worker proxy", async () => {
+  const ws = rig.wsOpen("/ws-live?name=w");
+  await rig.run();
+  expect(rig.frames(ws)).toEqual(["ws-accept"]);
+  rig.wsSend(ws, "hi");
+  await rig.run();
+  expect(rig.frames(ws).at(-1)).toBe(JSON.stringify({ live: "hi" }));
+});
