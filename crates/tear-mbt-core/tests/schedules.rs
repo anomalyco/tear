@@ -492,3 +492,157 @@ fn a_host_without_a_scheduler_is_never_sent_one() {
     assert!(report.is_ok(), "{:?}", report.failure);
     assert_eq!(host.0.schedules_seen, 0);
 }
+
+/// A host whose single-task steps report `forced: 1` with `decisions: []` (as sent over
+/// `HostScheduleChannel`) and whose 7-task race fails when the last pair swaps at choice point 5.
+#[derive(Default)]
+struct ForcedBeforeRace {
+    script: Vec<usize>,
+    step: usize,
+    bug: bool,
+    ready: bool,
+    swapped: bool,
+    points_seen: Vec<Option<u32>>,
+}
+
+const FORCED_PCT_BUG: &str = "late-swap";
+
+impl ForcedBeforeRace {
+    fn run_tasks(sched: &mut StepScheduler, count: usize) -> Vec<usize> {
+        let mut remaining: Vec<(usize, Task)> = (0..count)
+            .map(|i| {
+                (
+                    i,
+                    Task::new((i + 1).to_string()).labeled(format!("task-{i}")),
+                )
+            })
+            .collect();
+        let mut order = Vec::with_capacity(count);
+        while !remaining.is_empty() {
+            let tasks: Vec<Task> = remaining.iter().map(|(_, t)| t.clone()).collect();
+            let (idx, _) = remaining.remove(sched.pick(&tasks));
+            order.push(idx);
+        }
+        order
+    }
+}
+
+impl FakeApp for ForcedBeforeRace {
+    fn test(&self) -> TestInfo {
+        TestInfo {
+            bug: Some(FORCED_PCT_BUG.to_owned()),
+            ..single::info("forced-before-race", 4)
+        }
+    }
+
+    fn caps(&self) -> HostCaps {
+        HostCaps { schedules: true }
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, bug: Option<&str>) -> Result<Opened, HostError> {
+        self.bug = bug == Some(FORCED_PCT_BUG);
+        self.step = 0;
+        self.ready = false;
+        self.swapped = false;
+        Ok(Opened::default())
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        if !self.script.is_empty() {
+            return Ok(self.script.get(self.step).map_or_else(Vec::new, |&n| {
+                vec![choice(json!({ "kind": "step", "tasks": n }))]
+            }));
+        }
+        Ok(if !self.ready {
+            vec![choice(json!({ "kind": "prepare", "tasks": 1 }))]
+        } else {
+            vec![
+                choice(json!({ "kind": "single", "tasks": 1 })),
+                choice(json!({ "kind": "race", "tasks": 7 })),
+            ]
+        })
+    }
+
+    fn act(&mut self, action: &Value, schedule: Option<&Schedule>) -> Result<Did, HostError> {
+        if let Some(Schedule::Strategy { points, .. }) = schedule {
+            self.points_seen.push(*points);
+        }
+        let mut sched = StepScheduler::new(StepSchedulerOptions::default());
+        sched.begin(schedule.cloned());
+        let tasks = action["tasks"].as_u64().expect("tasks") as usize;
+        match action["kind"].as_str() {
+            Some("prepare") => self.ready = true,
+            Some("race") => self.ready = false,
+            _ => {}
+        }
+        let order = Self::run_tasks(&mut sched, tasks);
+        self.step += 1;
+        self.swapped |= order == [0, 1, 2, 3, 4, 6, 5];
+        let log = sched.log();
+        let log =
+            (!log.decisions.is_empty() || log.forced > 0 || !log.labels.is_empty()).then_some(log);
+        Ok(Did {
+            result: json!({ "order": order }),
+            log,
+            ..Did::default()
+        })
+    }
+
+    fn check(&mut self) -> Vec<FailureWire> {
+        if self.bug && self.swapped {
+            return vec![mismatch("late-swap", &json!(false), &json!(true))];
+        }
+        Vec::new()
+    }
+}
+
+fn forced_pct_config() -> GuidedConfig<'static> {
+    GuidedConfig::new()
+        .with_test("forced-before-race")
+        .with_seed(11)
+        .with_runs(60)
+        .with_max_steps(4)
+        .with_bug(Some(FORCED_PCT_BUG.to_owned()))
+        .with_schedule(ScheduleStrategy::pct(2))
+}
+
+#[test]
+fn pct_keeps_its_estimate_across_steps_with_only_forced_picks() {
+    let mut host = single::Adapter::new(ForcedBeforeRace::default());
+    let failure = run_guided(&mut host, &forced_pct_config())
+        .failure
+        .expect("pct reaches choice point 5 after a forced-only setup step");
+    assert!(failure.origin.operator.starts_with("assert:late-swap"));
+    assert_eq!(failure.steps.len(), 2);
+    assert_eq!(deviations(&failure.replay_token), 1);
+
+    let mut replay = single::Adapter::new(ForcedBeforeRace::default());
+    let again =
+        replay_guided(&mut replay, &failure.replay_token, &forced_pct_config()).expect("a token");
+    assert_eq!(again.failure.map(|f| f.origin), Some(failure.origin));
+
+    let mut clean = single::Adapter::new(ForcedBeforeRace::default());
+    assert!(run_guided(&mut clean, &forced_pct_config().with_bug(None)).is_ok());
+}
+
+#[test]
+fn pct_sends_the_choice_points_of_the_last_step_that_had_any() {
+    let mut host = single::Adapter::new(ForcedBeforeRace {
+        script: vec![1, 7, 1, 6, 1, 6],
+        ..ForcedBeforeRace::default()
+    });
+    let report = run_guided(
+        &mut host,
+        &GuidedConfig::new()
+            .with_test("forced-before-race")
+            .with_seed(11)
+            .with_runs(1)
+            .with_max_steps(6)
+            .with_schedule(ScheduleStrategy::pct(2)),
+    );
+    assert!(report.is_ok(), "{:?}", report.failure);
+    assert_eq!(
+        host.0.points_seen,
+        vec![None, None, Some(6), Some(6), Some(5), Some(5)]
+    );
+}
