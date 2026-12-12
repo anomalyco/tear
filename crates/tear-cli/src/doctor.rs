@@ -58,12 +58,7 @@ pub fn report() -> CliResult<Outcome> {
         let version = probe.clone().flatten();
         let found = probe.is_some();
         let command = command_label(&tool, &program);
-        let kind = if tool.optional { "optional" } else { "core" };
-        lines.push(match (&version, found) {
-            (Some(v), _) => format!("{}: {v}", tool.name),
-            (None, true) => format!("{}: {command} (installed)", tool.name),
-            (None, false) => format!("{}: not found ({kind}; {})", tool.name, tool.role),
-        });
+        lines.push(tool_line(&tool, &command, &probe));
         toolchains.insert(
             tool.name.to_owned(),
             json!({
@@ -169,9 +164,26 @@ fn tools() -> Vec<Tool> {
     ]
 }
 
+/// The line doctor prints for one tool: its version when it reports one, the command that
+/// answered when it is installed without a version, or why it is missing.
+fn tool_line(tool: &Tool, command: &str, probe: &Probe) -> String {
+    let kind = if tool.optional { "optional" } else { "core" };
+    match (probe.clone().flatten(), probe.is_some()) {
+        (Some(version), _) => format!("{}: {version}", tool.name),
+        (None, true) => format!("{}: {command} (installed)", tool.name),
+        (None, false) => format!("{}: not found ({kind}; {})", tool.name, tool.role),
+    }
+}
+
 /// `adb` is usually on PATH, but the Android SDK also ships one when it isn't.
 fn adb_programs() -> Vec<String> {
-    let from_env = |var: &str| std::env::var(var).ok().filter(|s| !s.is_empty());
+    adb_programs_from(|var| std::env::var(var).ok())
+}
+
+/// The candidates in preference order. The environment is read through `from_env`, so the
+/// order and paths are testable without touching the real one (Windows has no HOME).
+fn adb_programs_from(from_env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let from_env = |var: &str| from_env(var).filter(|s| !s.is_empty());
     let mut programs = Vec::new();
     if let Some(program) = from_env("TEAR_ADB") {
         programs.push(program);
@@ -394,16 +406,76 @@ mod tests {
             "{:?}",
             by_name("adb").programs
         );
-        let android_home = std::env::var("HOME").unwrap_or_default();
-        assert!(
-            by_name("adb")
-                .programs
-                .iter()
-                .any(|p| p.ends_with("platform-tools/adb")),
-            "{:?}",
-            by_name("adb").programs
+    }
+
+    #[test]
+    fn adb_candidates_prefer_configured_programs_and_include_the_sdks() {
+        assert_eq!(adb_programs_from(|_| None), vec!["adb".to_owned()]);
+        assert_eq!(
+            adb_programs_from(|var| match var {
+                "TEAR_ADB" => Some("/opt/adb".to_owned()),
+                "ANDROID_HOME" => Some("/opt/android".to_owned()),
+                "HOME" => Some("/Users/me".to_owned()),
+                _ => None,
+            }),
+            vec![
+                "/opt/adb".to_owned(),
+                "adb".to_owned(),
+                "/opt/android/platform-tools/adb".to_owned(),
+                "/Users/me/Library/Android/sdk/platform-tools/adb".to_owned(),
+            ]
         );
-        assert!(!android_home.is_empty() || cfg!(windows));
+        assert_eq!(
+            adb_programs_from(|_| Some(String::new())),
+            vec!["adb".to_owned()],
+            "an empty variable is not a program"
+        );
+    }
+
+    #[test]
+    fn a_tool_installed_without_a_version_names_the_command_that_answered() {
+        let simctl = tools().into_iter().find(|t| t.name == "simctl").unwrap();
+        assert_eq!(
+            tool_line(&simctl, "xcrun simctl", &Some(None)),
+            "simctl: xcrun simctl (installed)"
+        );
+        assert!(
+            tool_line(&simctl, "xcrun simctl", &None).starts_with("simctl: not found (optional; "),
+            "{:?}",
+            tool_line(&simctl, "xcrun simctl", &None)
+        );
+    }
+
+    /// java prints its version on stderr, so that is where the probe has to look.
+    #[cfg(unix)]
+    #[test]
+    fn java_reports_the_version_it_writes_to_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let java = tmp.path().join("java");
+        std::fs::write(
+            &java,
+            r#"#!/bin/sh
+echo 'openjdk version "17.0.9" 2023-10-17' >&2
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&java).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&java, perms).unwrap();
+
+        let version =
+            version_of_with_timeout("java", java.to_str().unwrap(), Duration::from_secs(5));
+        assert_eq!(
+            version.as_deref(),
+            Some(r#"openjdk version "17.0.9" 2023-10-17"#)
+        );
+        let java_tool = tools().into_iter().find(|t| t.name == "java").unwrap();
+        assert_eq!(
+            tool_line(&java_tool, "java", &Some(version)),
+            r#"java: openjdk version "17.0.9" 2023-10-17"#
+        );
     }
 
     #[test]
