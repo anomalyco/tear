@@ -3,6 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "build/macos_arch.rs"]
+mod macos_arch;
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -45,12 +48,24 @@ fn run_cc(cmd: &mut Command, what: &str) {
     assert!(status.success(), "compiler failed while building {what}");
 }
 
+/// Runs a compiler command that is allowed to fail (an optional artifact).
+/// Returns whether it succeeded; a required command panics through run_cc.
+fn run_cc_optional(cmd: &mut Command, what: &str, optional: bool) -> bool {
+    if optional {
+        cmd.status().is_ok_and(|s| s.success())
+    } else {
+        run_cc(cmd, what);
+        true
+    }
+}
+
 fn build_tmath_unix(
     cc: &str,
     c_dir: &Path,
     obj_dir: &Path,
     is_macos: bool,
-    arch: Option<&str>,
+    flags: &[String],
+    optional: bool,
 ) -> Option<Vec<PathBuf>> {
     fs::create_dir_all(obj_dir).expect("create tmath obj dir");
     let tmath_dir = c_dir.join("tmath");
@@ -68,9 +83,7 @@ fn build_tmath_unix(
         let stem = src.file_stem().expect("stem").to_string_lossy();
         let obj = obj_dir.join(format!("{stem}.o"));
         let mut cmd = Command::new(cc);
-        if let Some(a) = arch {
-            cmd.args(["-arch", a]);
-        }
+        cmd.args(flags);
         cmd.args([
             "-O2",
             "-fPIC",
@@ -92,12 +105,8 @@ fn build_tmath_unix(
             .arg(&src)
             .arg("-o")
             .arg(&obj);
-        if arch.is_some() {
-            if !cmd.status().is_ok_and(|s| s.success()) {
-                return None;
-            }
-        } else {
-            run_cc(&mut cmd, &format!("tmath/{stem}.c"));
+        if !run_cc_optional(&mut cmd, &format!("tmath/{stem}.c"), optional) {
+            return None;
         }
         objs.push(obj);
     }
@@ -106,7 +115,8 @@ fn build_tmath_unix(
 
 fn build_linux(c_dir: &Path, out_dir: &Path) {
     let cc = env::var("CC").unwrap_or_else(|_| "cc".to_owned());
-    let tmath_objs = build_tmath_unix(&cc, c_dir, &out_dir.join("tmath"), false, None).unwrap();
+    let tmath_objs =
+        build_tmath_unix(&cc, c_dir, &out_dir.join("tmath"), false, &[], false).unwrap();
 
     // 1. libtear_audit.so (-nostdlib child execve bootstrap)
     let audit_src = c_dir.join("linux/libtear_audit.c");
@@ -158,36 +168,31 @@ fn build_macos_dylib_slice(
     c_dir: &Path,
     slice_dir: &Path,
     out_dylib: &Path,
-    arch: Option<&str>,
+    flags: &[String],
+    optional: bool,
 ) -> bool {
-    let Some(tmath_objs) = build_tmath_unix(cc, c_dir, &slice_dir.join("tmath"), true, arch) else {
+    let Some(tmath_objs) =
+        build_tmath_unix(cc, c_dir, &slice_dir.join("tmath"), true, flags, optional)
+    else {
         return false;
     };
 
     let url_src = c_dir.join("macos/urlsession_swizzle.m");
     let url_obj = slice_dir.join("urlsession_swizzle.o");
     let mut cmd = Command::new(cc);
-    if let Some(a) = arch {
-        cmd.args(["-arch", a]);
-    }
+    cmd.args(flags);
     cmd.args(["-O2", "-fPIC", "-fobjc-arc", "-c"])
         .arg(&url_src)
         .arg("-o")
         .arg(&url_obj);
-    if arch.is_some() {
-        if !cmd.status().is_ok_and(|s| s.success()) {
-            return false;
-        }
-    } else {
-        run_cc(&mut cmd, "urlsession_swizzle.o");
+    if !run_cc_optional(&mut cmd, "urlsession_swizzle.o", optional) {
+        return false;
     }
 
     let det_src = c_dir.join("macos/libtear_det_mac.c");
     let det_obj = slice_dir.join("libtear_det_mac.o");
     let mut cmd = Command::new(cc);
-    if let Some(a) = arch {
-        cmd.args(["-arch", a]);
-    }
+    cmd.args(flags);
     cmd.args([
         "-O2",
         "-fPIC",
@@ -202,11 +207,11 @@ fn build_macos_dylib_slice(
     .arg(&det_src)
     .arg("-o")
     .arg(&det_obj);
+    // The first attempt is expected to fail on SDKs without the nocancel variants;
+    // only the retry decides whether the slice could be built.
     if !cmd.status().is_ok_and(|s| s.success()) {
         let mut retry = Command::new(cc);
-        if let Some(a) = arch {
-            retry.args(["-arch", a]);
-        }
+        retry.args(flags);
         retry
             .args([
                 "-O2",
@@ -223,19 +228,13 @@ fn build_macos_dylib_slice(
             .arg(&det_src)
             .arg("-o")
             .arg(&det_obj);
-        if arch.is_some() {
-            if !retry.status().is_ok_and(|s| s.success()) {
-                return false;
-            }
-        } else {
-            run_cc(&mut retry, "libtear_det_mac.o (TEAR_NO_NOCANCEL)");
+        if !run_cc_optional(&mut retry, "libtear_det_mac.o (TEAR_NO_NOCANCEL)", optional) {
+            return false;
         }
     }
 
     let mut link = Command::new(cc);
-    if let Some(a) = arch {
-        link.args(["-arch", a]);
-    }
+    link.args(flags);
     link.arg("-dynamiclib")
         .arg("-o")
         .arg(out_dylib)
@@ -259,21 +258,21 @@ fn build_macos_dylib_slice(
         "-framework",
         "SystemConfiguration",
     ]);
-    if arch.is_some() {
-        link.status().is_ok_and(|s| s.success())
-    } else {
-        run_cc(&mut link, "libtear_det.dylib");
-        true
-    }
+    run_cc_optional(&mut link, "libtear_det.dylib", optional)
 }
 
 fn build_macos(c_dir: &Path, out_dir: &Path) {
     let cc = env::var("CC").unwrap_or_else(|_| "clang".to_owned());
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let deployment_target = env::var("MACOSX_DEPLOYMENT_TARGET").ok();
+    // Every native artifact here is embedded in the Rust binary, so it is built
+    // for the Rust target's architecture, not the host's.
+    let flags = macos_arch::macos_target_flags(&target_arch, deployment_target.as_deref())
+        .unwrap_or_else(|| panic!("no macOS helper build flags for target arch '{target_arch}'"));
     let det_dylib = out_dir.join("libtear_det.dylib");
 
     assert!(build_macos_dylib_slice(
-        &cc, c_dir, out_dir, &det_dylib, None
+        &cc, c_dir, out_dir, &det_dylib, &flags, false
     ));
 
     // On Apple Silicon (aarch64), also compile an arm64e slice and lipo into a fat arm64+arm64e
@@ -282,7 +281,8 @@ fn build_macos(c_dir: &Path, out_dir: &Path) {
         let arm64e_dir = out_dir.join("arm64e");
         let arm64e_dylib = out_dir.join("libtear_det_arm64e.dylib");
         let fat_dylib = out_dir.join("libtear_det_fat.dylib");
-        if build_macos_dylib_slice(&cc, c_dir, &arm64e_dir, &arm64e_dylib, Some("arm64e"))
+        let arm64e_flags = macos_arch::macos_slice_flags("arm64e", deployment_target.as_deref());
+        if build_macos_dylib_slice(&cc, c_dir, &arm64e_dir, &arm64e_dylib, &arm64e_flags, true)
             && Command::new("lipo")
                 .args(["-create", "-output"])
                 .arg(&fat_dylib)
@@ -304,6 +304,7 @@ fn build_macos(c_dir: &Path, out_dir: &Path) {
     let spawn_src = c_dir.join("macos/tear_spawn.c");
     let spawn_bin = out_dir.join("tear_spawn");
     let mut scmd = Command::new(&cc);
+    scmd.args(&flags);
     scmd.args(["-O2", "-I"])
         .arg(c_dir)
         .arg("-o")
