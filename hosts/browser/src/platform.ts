@@ -68,6 +68,8 @@ export interface BrowserOptions<App = void, Action = unknown, Snap = unknown> {
   readonly url?: string | ((ctx: BrowserContext) => string);
   /** Viewport size (default `{ width: 1280, height: 800 }`). */
   readonly viewport?: { readonly width: number; readonly height: number };
+  /** Device scale factor (default 1), for testing at real display densities such as 1.5 or 3. */
+  readonly deviceScaleFactor?: number;
   /** An extra init script, run after tear's determinism shim and before the app's scripts. */
   readonly initScript?: string | ((ctx: BrowserContext) => string);
   /** Seeds or sets up the app once the page has loaded and gone quiet. */
@@ -352,7 +354,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     // so block them at the BrowserContext level and refuse navigator.serviceWorker.register loudly.
     const context = await browser.newContext({
       viewport: o.viewport ?? DEFAULT_VIEWPORT,
-      deviceScaleFactor: 1,
+      deviceScaleFactor: o.deviceScaleFactor ?? 1,
       timezoneId: "UTC",
       locale: "en-US",
       colorScheme: "light",

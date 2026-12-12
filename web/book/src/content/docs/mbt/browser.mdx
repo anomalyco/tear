@@ -77,6 +77,7 @@ The planted bug adds the message from the `POST` response without checking wheth
 | `spa` | Serve `index.html` for unknown paths without an extension (client-side routing). Default `false`: an unknown path is a 404. |
 | `url` | The page to open, relative to `http://<node>.tear.localhost/`: a string or `(ctx) => string` (default `"/"`). Pass the peers' addresses here (`?server=…`) or in `initScript`. |
 | `viewport` | The page's size (default `{ width: 1280, height: 800 }`), also the size of its screenshots. |
+| `deviceScaleFactor` | The page's device scale factor (default `1`), for testing at real display densities such as 1.5 or 3. |
 | `initScript` | Extra JavaScript (a string, or `(ctx) => string`) run in every document after tear's shim and before the app's scripts: configuration globals, a stub for something the page expects from its shell. |
 | `start(page, ctx)` | Runs once the page has loaded and gone quiet: seed data, log in. Its result is the `app` the other hooks get. |
 | `act(page, action, ctx, app)` | Performs one action with Playwright (`page.click`, `page.fill`, `page.evaluate`, …); its return value is the action's result. |
