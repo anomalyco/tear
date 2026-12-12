@@ -4,7 +4,7 @@ use crate::tape::{StepFrame, StepPhase, MAX_STEP_ATOMS};
 use crate::test::{route_of, Choice, ChoiceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tear_pbt_core::{rank_to_value, ChoiceAtom, ChoiceSource, SpanKind, SplitMix64};
+use tear_pbt_core::{rank_to_value, ChoiceAtom, ChoiceSource, SplitMix64};
 
 /// Step in a trace or guided run: either a single sequential action or a concurrent round.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,10 +253,9 @@ fn draw_from_choice(kind: &ChoiceKind, asrc: &mut ChoiceSource) -> Option<Value>
     match kind {
         ChoiceKind::Exact(action) => Some(action.clone()),
         ChoiceKind::Generated { gen, .. } => {
-            let sp = asrc.begin_span(SpanKind::Arg);
-            let res = gen.draw(asrc);
-            asrc.end_span(sp);
-            res.ok()
+            // Use the checked top-level draw: a generated action can cross the span cap on its
+            // final zero-atom spans, after which encoding its StepFrame would panic.
+            gen.draw_arg(asrc).ok()
         }
     }
 }
