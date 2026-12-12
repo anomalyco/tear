@@ -261,14 +261,32 @@ fn build_macos_dylib_slice(
     run_cc_optional(&mut link, "libtear_det.dylib", optional)
 }
 
+/// Fails the build when an artifact was built for another architecture.
+fn verify_macos_arch(path: &Path, arch: &str) {
+    let output = Command::new("lipo")
+        .arg("-archs")
+        .arg(path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run lipo on {}: {e}", path.display()));
+    assert!(output.status.success(), "lipo failed on {}", path.display());
+    let archs = String::from_utf8_lossy(&output.stdout);
+    let archs = archs.trim();
+    assert!(
+        archs.split_whitespace().any(|found| found == arch),
+        "{} is built for '{archs}', not '{arch}': embedded helpers must match the target",
+        path.display()
+    );
+}
+
 fn build_macos(c_dir: &Path, out_dir: &Path) {
     let cc = env::var("CC").unwrap_or_else(|_| "clang".to_owned());
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let deployment_target = env::var("MACOSX_DEPLOYMENT_TARGET").ok();
     // Every native artifact here is embedded in the Rust binary, so it is built
     // for the Rust target's architecture, not the host's.
-    let flags = macos_arch::macos_target_flags(&target_arch, deployment_target.as_deref())
-        .unwrap_or_else(|| panic!("no macOS helper build flags for target arch '{target_arch}'"));
+    let (target_clang_arch, flags) =
+        macos_arch::macos_target_flags(&target_arch, deployment_target.as_deref())
+            .unwrap_or_else(|| panic!("unsupported macOS target arch '{target_arch}'"));
     let det_dylib = out_dir.join("libtear_det.dylib");
 
     assert!(build_macos_dylib_slice(
@@ -315,6 +333,11 @@ fn build_macos(c_dir: &Path, out_dir: &Path) {
         .args(["-s", "-", "--force"])
         .arg(&spawn_bin)
         .status();
+
+    // include_bytes! hides these inside the Rust binary, so a helper built for
+    // the wrong architecture only fails at run time on the target machine.
+    verify_macos_arch(&det_dylib, target_clang_arch);
+    verify_macos_arch(&spawn_bin, target_clang_arch);
 
     println!("cargo:rustc-env=TEAR_DET_LIB_PATH={}", det_dylib.display());
     println!("cargo:rustc-env=TEAR_AUDIT_LIB_PATH=");

@@ -7,11 +7,15 @@ mod macos_arch;
 
 use macos_arch::{macos_slice_flags, macos_target_flags};
 
+fn arch_flags(arch: &str) -> Vec<String> {
+    vec!["-arch".to_owned(), arch.to_owned()]
+}
+
 #[test]
 fn x86_64_target_builds_x86_64_artifacts() {
     assert_eq!(
         macos_target_flags("x86_64", None),
-        Some(vec!["-arch".to_owned(), "x86_64".to_owned()])
+        Some(("x86_64", arch_flags("x86_64")))
     );
 }
 
@@ -19,32 +23,25 @@ fn x86_64_target_builds_x86_64_artifacts() {
 fn aarch64_target_builds_arm64_artifacts() {
     assert_eq!(
         macos_target_flags("aarch64", None),
-        Some(vec!["-arch".to_owned(), "arm64".to_owned()])
+        Some(("arm64", arch_flags("arm64")))
     );
 }
 
 #[test]
 fn deployment_target_is_matched_when_set() {
+    let mut flags = arch_flags("x86_64");
+    flags.push("-mmacosx-version-min=11.0".to_owned());
     assert_eq!(
         macos_target_flags("x86_64", Some("11.0")),
-        Some(vec![
-            "-arch".to_owned(),
-            "x86_64".to_owned(),
-            "-mmacosx-version-min=11.0".to_owned(),
-        ])
+        Some(("x86_64", flags))
     );
 }
 
 #[test]
 fn the_arm64e_slice_keeps_its_own_arch() {
-    assert_eq!(
-        macos_slice_flags("arm64e", Some("11.0")),
-        vec![
-            "-arch".to_owned(),
-            "arm64e".to_owned(),
-            "-mmacosx-version-min=11.0".to_owned(),
-        ]
-    );
+    let mut flags = arch_flags("arm64e");
+    flags.push("-mmacosx-version-min=11.0".to_owned());
+    assert_eq!(macos_slice_flags("arm64e", Some("11.0")), flags);
 }
 
 #[test]

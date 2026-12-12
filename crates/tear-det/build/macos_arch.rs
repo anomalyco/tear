@@ -29,14 +29,13 @@ pub fn macos_slice_flags(arch: &str, deployment_target: Option<&str>) -> Vec<Str
     flags
 }
 
-/// The flags every clang invocation for `target_arch` (Cargo's target arch)
-/// gets, or `None` when it is not a macOS architecture.
+/// The Mach-O architecture and the flags every clang invocation for
+/// `target_arch` (Cargo's target arch) gets, or `None` when it is not a macOS
+/// architecture.
 pub fn macos_target_flags(
     target_arch: &str,
     deployment_target: Option<&str>,
-) -> Option<Vec<String>> {
-    Some(macos_slice_flags(
-        clang_arch(target_arch)?,
-        deployment_target,
-    ))
+) -> Option<(&'static str, Vec<String>)> {
+    let arch = clang_arch(target_arch)?;
+    Some((arch, macos_slice_flags(arch, deployment_target)))
 }
