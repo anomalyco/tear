@@ -238,7 +238,7 @@ The bridge is [AutoCloseable](https://developer.android.com/reference/java/lang/
 - **Milliseconds, not nanoseconds.** `MainTestClock` has 1 ms resolution, so `ComposeClockBridge.nowNs` is `currentTime * 1_000_000` measured from the Compose clock's own zero, not from tear's epoch: a host that reports it to tear adds the trial's epoch (`ctx.nowNs` at open), or tear sees timestamps near zero. Frames are 16 ms apart by default, and the protocol's decimal-string fields are unchanged.
 - **A never-idle UI fails fast.** `clock.advanceUntil(timeoutMs) { condition }` returns `false` when the condition never holds, so the host can fail the step as `no-quiet` instead of hanging to the request timeout.
 
-A host that doesn't drive Compose reports real looper time and refuses to be advanced: an app on the real main looper fails `no-quiet` rather than pretending to be virtual. `AndroidScreenshotHook` writes a PNG and a `frames.jsonl` line per recorded step under the trial's `recordDir` when `--record` is on. `tear view` does not show them yet: it finds frames through the `artifacts.json` a host declares, which the hook does not write (a follow-up).
+A host that doesn't drive Compose reports real looper time and refuses to be advanced: an app on the real main looper fails `no-quiet` rather than pretending to be virtual. `AndroidScreenshotHook` writes a PNG, a `frames.jsonl` line stamped with the trial clock, and the `artifacts.json` entry that declares the series per recorded step under the trial's `recordDir` when `--record` is on, so `tear view` shows the device's frames beside the trial's steps.
 
 ## What tear sees, and what it doesn't
 

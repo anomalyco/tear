@@ -21,6 +21,7 @@ hosts/kotlin/
   gradle.properties                 caching, parallel builds, no JDK auto-download
   tear-host/                        the pure Kotlin/JVM 17 library
     src/main/kotlin/dev/tear/host/json/   strict JSON model, parser, writer, codecs
+    src/main/kotlin/dev/tear/host/record/ a host's recording: frames, frames.jsonl, artifacts.json
 ```
 
 ## Build
@@ -108,5 +109,5 @@ cd hosts/kotlin && ./gradlew -Ptear.android=false check
 scaffolds one, and `tear test --listen 127.0.0.1:9000` runs it from an app.
 See the book's [mobile page](../../../web/book/src/content/docs/mbt/mobile.mdx).
 
-Known gaps: the trial clock a host gets is not advanced from the protocol's `nowNs` yet, and the
-screenshot hook writes frames without the `artifacts.json` that `tear view` reads.
+Known gaps: none. The trial clock follows each request's `nowNs`, and the screenshot hook
+declares its frames in `artifacts.json`, so `tear view` shows them.

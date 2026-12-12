@@ -1061,6 +1061,52 @@ mod tests {
         assert_eq!(frames[1].t_ns, 9);
     }
 
+    /// A recording from the Android screenshot hook (`hosts/kotlin/tear-host-android`): the single
+    /// host's own directory holds `frames/`, `frames.jsonl` and the `artifacts.json` entry that
+    /// declares the series, which tear view finds on the host's lane. Frames with no declaration
+    /// are invisible, which is what the hook wrote before it declared them.
+    #[test]
+    fn a_single_hosts_declared_android_frames_are_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("host/frames")).unwrap();
+        std::fs::write(dir.join("host/frames/0000.png"), "png").unwrap();
+        std::fs::write(
+            dir.join("host/frames.jsonl"),
+            "{\"seq\":0,\"tNs\":\"1700000000000000000\",\"file\":\"frames/0000.png\",\"w\":8,\"h\":6}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("host/artifacts.json"),
+            "[{\"node\":\"host\",\"kind\":\"frame-series\",\"mime\":\"application/vnd.tear.frame-series+jsonl\",\"path\":\"frames.jsonl\",\"meta\":{\"width\":8,\"height\":6,\"frames\":1}}]",
+        )
+        .unwrap();
+        let hosts = [SINGLE_HOST.to_owned()];
+        let artifacts = collect_artifacts(dir, &hosts);
+        assert_eq!(
+            artifacts,
+            [json!({
+                "node": "host",
+                "kind": FRAME_SERIES,
+                "mime": "application/vnd.tear.frame-series+jsonl",
+                "path": "host/frames.jsonl",
+                "host": "host",
+                "meta": {"width": 8, "height": 6, "frames": 1},
+            })]
+        );
+        let manifest = json!({ "artifacts": artifacts });
+        let found = series(dir, &manifest, Some(SINGLE_HOST));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.len(), 1);
+        assert_eq!(found[0].1[0].file, "host/frames/0000.png");
+        assert_eq!(found[0].1[0].t_ns, 1_700_000_000_000_000_000);
+
+        // The frames alone declare nothing: what the hook wrote before it wrote artifacts.json.
+        std::fs::remove_file(dir.join("host/artifacts.json")).unwrap();
+        let bare = json!({ "artifacts": collect_artifacts(dir, &hosts) });
+        assert!(series(dir, &bare, None).is_empty());
+    }
+
     /// A manifest from elsewhere can't make tear read outside the recording: no absolute paths,
     /// no .., no symlinks out of it, for an index or for a frame.
     #[test]
