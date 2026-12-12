@@ -28,7 +28,10 @@ import java.util.concurrent.ConcurrentHashMap
  *   `frames/0001.png`, ... and `frames.jsonl`, one line per image (`{"seq","tNs","file","w","h"}`)
  *   stamped with the trial clock's time when the frame was taken;
  * - any other node gets its own `frames-<node>/0000.png`, ... and `frames-<node>.jsonl`, with
- *   `<node>` a file name: letters, digits, `-` and `_` kept, anything else `_`.
+ *   `<node>` encoded as a file name (`fileSlug`): letters, digits and `-` kept, every
+ *   other character written `_` then its UTF-8 bytes in lowercase hex, so `app` stays
+ *   `app`, `app.one` becomes `app_2eone` and `app_one` becomes `app_5fone`. The encoding
+ *   is injective, so two nodes never share a series.
  *
  * Either way `artifacts.json` declares the series
  * (`{"node","kind":"frame-series","mime","path","meta":{"width","height","frames"}}`), and a
@@ -214,12 +217,29 @@ public class FrameSeriesWriter(
         /** The lock that serializes the index and declaration of the recording at [root]. */
         private fun lockFor(root: File): Any = LOCKS.computeIfAbsent(root.absolutePath) { Any() }
 
-        /** [node] as a file name, the way tear names a host's directory. */
-        private fun fileSlug(node: String): String = node
-            .map { c ->
-                if (c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '_') c else '_'
+        /**
+         * [node] as a file name, for the `frames-<slug>/` directory and `frames-<slug>.jsonl`
+         * index: letters, digits and `-` are kept, and every other character (the underscore
+         * included) is written as `_` and its UTF-8 bytes in lowercase hex, so `app` stays
+         * `app`, `app.one` becomes `app_2eone` and `app_one` becomes `app_5fone`.
+         * Distinct nodes get distinct names, so their series can't overwrite each other; an empty
+         * node, which no name encodes to, becomes `_`.
+         */
+        private fun fileSlug(node: String): String {
+            val out = StringBuilder()
+            for (byte in node.toByteArray(Charsets.UTF_8)) {
+                val value = byte.toInt() and 0xFF
+                val c = value.toChar()
+                if (c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-') {
+                    out.append(c)
+                } else {
+                    out.append('_').append(HEX[value shr 4]).append(HEX[value and 0x0F])
+                }
             }
-            .joinToString("")
-            .ifEmpty { "_" }
+            return if (out.isEmpty()) "_" else out.toString()
+        }
+
+        /** The lowercase hex digits [fileSlug] writes a byte's two halves as. */
+        private const val HEX: String = "0123456789abcdef"
     }
 }

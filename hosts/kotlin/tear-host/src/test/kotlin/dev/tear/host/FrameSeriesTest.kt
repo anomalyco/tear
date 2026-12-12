@@ -140,6 +140,53 @@ class FrameSeriesTest {
         assertEquals(3L, appEntry["meta"]!!.asObject!!["width"]!!.asLong)
     }
 
+    /**
+     * Nodes whose names differ but whose file names used to agree still get separate series.
+     * Before, every character outside `[A-Za-z0-9-]` became `_`, so `app.one` and `app_one` both
+     * wrote `frames-app_one/` and `frames-app_one.jsonl`: the second step 0 replaced the first's
+     * image, both index lines pointed at it, and one declaration replaced the other. Now each
+     * other character is escaped as `_` plus its UTF-8 bytes, so the names stay distinct.
+     */
+    @Test
+    fun nodes_whose_names_collide_as_plain_slugs_keep_their_own_series() {
+        val dir = tempDir()
+        val dotted = FrameSeriesWriter(ctx(dir), "app.one")
+        val underscored = FrameSeriesWriter(ctx(dir), "app_one")
+        val accented = FrameSeriesWriter(ctx(dir), "appé")
+
+        val files = mapOf(
+            "app.one" to dotted.capture(0, 2, 2) { file -> file.writeBytes(byteArrayOf(0x11)); true },
+            "app_one" to underscored.capture(0, 3, 3) { file -> file.writeBytes(byteArrayOf(0x22)); true },
+            "appé" to accented.capture(0, 4, 4) { file -> file.writeBytes(byteArrayOf(0x33)); true },
+        )
+
+        assertEquals(File(dir, "frames-app_2eone/0000.png"), files["app.one"])
+        assertEquals(File(dir, "frames-app_5fone/0000.png"), files["app_one"])
+        assertEquals(File(dir, "frames-app_c3_a9/0000.png"), files["appé"])
+        assertArrayEquals(byteArrayOf(0x11), File(dir, "frames-app_2eone/0000.png").readBytes())
+        assertArrayEquals(byteArrayOf(0x22), File(dir, "frames-app_5fone/0000.png").readBytes())
+        assertArrayEquals(byteArrayOf(0x33), File(dir, "frames-app_c3_a9/0000.png").readBytes())
+
+        val lines = mapOf(
+            "frames-app_2eone.jsonl" to "frames-app_2eone/0000.png",
+            "frames-app_5fone.jsonl" to "frames-app_5fone/0000.png",
+            "frames-app_c3_a9.jsonl" to "frames-app_c3_a9/0000.png",
+        )
+        for ((index, frame) in lines) {
+            val line = JsonParser.parse(File(dir, index).readLines().single()).asObject!!
+            assertEquals(frame, line["file"]!!.asString)
+            assertEquals(0L, line["seq"]!!.asLong)
+        }
+
+        val byPath = entries(dir).map { it.asObject!! }.associateBy { it["path"]!!.asString }
+        assertEquals(lines.keys, byPath.keys)
+        assertEquals(listOf("app.one", "app_one", "appé"), byPath.values.map { it["node"]!!.asString }.sortedBy { it })
+        assertEquals(
+            listOf(2L, 3L, 4L),
+            byPath.entries.sortedBy { it.key }.map { it.value["meta"]!!.asObject!!["width"]!!.asLong },
+        )
+    }
+
     @Test
     fun without_a_record_dir_nothing_is_written() {
         val writer = FrameSeriesWriter(ctx(null))
