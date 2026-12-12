@@ -390,6 +390,64 @@ mod tests {
         assert!(test_ts.contains("choices: () =>"), "{test_ts}");
     }
 
+    // The README sits beside the scaffold and its first command is `bun install`, so its
+    // commands run from that directory: relative paths. A scaffold on the npm package goes
+    // through `bunx`, which finds the local `tear` binary; a checkout installs only the
+    // libraries, so it names the `tear` CLI built from that checkout instead.
+    #[test]
+    fn scaffold_test_readme_runs_from_the_scaffold_directory() {
+        let npm = tempfile::tempdir().unwrap();
+        scaffold_test(npm.path(), "my-test", None).unwrap();
+        let readme = fs::read_to_string(npm.path().join("README.md")).unwrap();
+        assert!(
+            readme.contains("bunx tear test my-test.tear.ts\n"),
+            "{readme}"
+        );
+        assert!(
+            readme.contains("bunx tear test my-test.tear.ts --plant-bug\n"),
+            "{readme}"
+        );
+        for line in readme.lines().filter(|l| l.contains("tear test")) {
+            assert!(line.trim_start().starts_with("bunx "), "{line}");
+        }
+        // No path from the machine that ran `tear init`.
+        assert!(
+            !readme.contains(&npm.path().to_string_lossy().to_string()),
+            "{readme}"
+        );
+
+        let checkout = tempfile::tempdir().unwrap();
+        for sub in ["mbt/typescript", "hosts/typescript"] {
+            fs::create_dir_all(checkout.path().join(sub)).unwrap();
+        }
+        let local = tempfile::tempdir().unwrap();
+        scaffold_test(local.path(), "my-test", Some(checkout.path())).unwrap();
+        let readme = fs::read_to_string(local.path().join("README.md")).unwrap();
+        assert!(readme.contains("tear test my-test.tear.ts\n"), "{readme}");
+        assert!(
+            readme.contains("tear test my-test.tear.ts --plant-bug\n"),
+            "{readme}"
+        );
+        // A checkout's `@tear/mbt` and `@tear/host` install no `tear` binary, so `bunx tear`
+        // would fetch an unrelated npm package.
+        assert!(!readme.contains("bunx"), "{readme}");
+        assert!(
+            readme.contains("tear checkout this project depends on"),
+            "{readme}"
+        );
+        for line in readme.lines().filter(|l| l.contains("tear test")) {
+            assert!(line.trim_start().starts_with("tear "), "{line}");
+        }
+        assert!(
+            !readme.contains(&local.path().to_string_lossy().to_string()),
+            "{readme}"
+        );
+        assert!(
+            !readme.contains(&checkout.path().to_string_lossy().to_string()),
+            "{readme}"
+        );
+    }
+
     #[test]
     fn scaffold_pbt_ts_without_checkout_uses_anomaly_tear() {
         let dir = tempfile::tempdir().unwrap();

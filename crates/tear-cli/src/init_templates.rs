@@ -21,7 +21,12 @@ pub fn scaffold_test(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliRe
     let local = repo_root
         .map(|r| (r.join("mbt/typescript"), r.join("hosts/typescript")))
         .filter(|(m, h)| m.is_dir() && h.is_dir());
-    let (pkg, mbt_mod) = match local {
+    // The README's commands run from the scaffold's own directory, so its paths are relative.
+    // The npm package ships a `tear` binary and `bunx` finds the one `bun install` puts in
+    // node_modules. A checkout installs only the `@tear/mbt` and `@tear/host` libraries, which
+    // ship no binary: `bunx tear` there would fetch an unrelated npm package, so that branch
+    // names the `tear` CLI built from the checkout instead.
+    let (pkg, mbt_mod, run) = match local {
         Some((m, h)) => {
             let mbt = format!("file:{}", m.display());
             let host = format!("file:{}", h.display());
@@ -39,6 +44,9 @@ pub fn scaffold_test(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliRe
                     "overrides": { "@tear/host": host },
                 }),
                 "@tear/mbt",
+                format!(
+                    "Install:\n  bun install\n\nRun with the `tear` CLI built from the tear checkout this project depends on\n(`bun install` only installs its libraries, not a `tear` binary):\n  tear test {name}.tear.ts\n  tear test {name}.tear.ts --plant-bug\n"
+                ),
             )
         }
         None => (
@@ -51,6 +59,9 @@ pub fn scaffold_test(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliRe
                 }
             }),
             "@anomaly/tear/mbt",
+            format!(
+                "Install and run:\n  bun install\n  bunx tear test {name}.tear.ts\n  bunx tear test {name}.tear.ts --plant-bug\n"
+            ),
         ),
     };
     let test_ts = format!(
@@ -99,15 +110,7 @@ export default test<Action, State>({{
     )
     .map_err(err)?;
     fs::write(dest.join(format!("{name}.tear.ts")), test_ts).map_err(err)?;
-    fs::write(
-        dest.join("README.md"),
-        format!(
-            "# {name}\n\nInstall and run:\n  bun install\n  tear test {}/{name}.tear.ts\n  tear test {}/{name}.tear.ts --plant-bug\n",
-            dest.display(),
-            dest.display()
-        ),
-    )
-    .map_err(err)?;
+    fs::write(dest.join("README.md"), format!("# {name}\n\n{run}")).map_err(err)?;
     Ok(())
 }
 
