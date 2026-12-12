@@ -6,7 +6,7 @@ mod single;
 
 use serde_json::{json, Value};
 use single::{choice, known, named, Did, FakeApp};
-use tear_mbt_core::run::{HostError, Opened};
+use tear_mbt_core::run::{HostError, Idle, Opened};
 use tear_mbt_core::tape::{encode_token, StatefulHeader, StatefulTape, StepFrame, StepPhase, Tape};
 use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, TestInfo};
 use tear_mbt_core::{
@@ -107,6 +107,7 @@ enum LateChoices {
     KnownBug,
     Empty,
     Go,
+    OversizedDrawThenThrow,
 }
 
 /// Offers a go choice for its first `succeed` choices calls since open, then does `late`.
@@ -145,6 +146,19 @@ impl FakeApp for ProbeApp {
             LateChoices::KnownBug => Err(HostError::assertion(known("latechoices"))),
             LateChoices::Empty => Ok(Vec::new()),
             LateChoices::Go => Ok(vec![choice(json!({ "kind": "go" }))]),
+            LateChoices::OversizedDrawThenThrow => {
+                if self.choices_calls == self.succeed + 1 {
+                    Ok(vec![ChoiceWire::Generated {
+                        weight: None,
+                        name: "huge".to_owned(),
+                        gen: single::raw(
+                            &json!({ "kind": "string", "minLen": 5000, "maxLen": 5000 }),
+                        ),
+                    }])
+                } else {
+                    Err(HostError::other("choices broke after the exhausted draw"))
+                }
+            }
         }
     }
 
@@ -337,6 +351,81 @@ fn a_replay_probes_choices_exactly_once_after_its_last_frame() {
     assert!(report.is_ok(), "{:?}", report.failure);
     assert_eq!(report.total_steps, 3);
     assert_eq!(host.0.choices_calls, 4);
+}
+
+#[test]
+fn a_replay_whose_only_frame_draw_is_exhausted_passes_without_probing_choices() {
+    let mut host = probe_host(0, LateChoices::OversizedDrawThenThrow);
+    let report =
+        replay_guided(&mut host, &probe_token(1), &probe_config()).expect("a stateful token");
+    assert!(report.is_ok(), "{:?}", report.failure);
+    assert_eq!(report.total_steps, 0);
+    assert_eq!(host.0.choices_calls, 1);
+}
+
+/// Offers a go choice, then throws once it has acted and choices carries an open call. Its
+/// reply reports that call, so the boundary probe must see the calls the last reply carried.
+struct BoundaryCallsApp {
+    acted: bool,
+    call_lens: Vec<usize>,
+}
+
+impl FakeApp for BoundaryCallsApp {
+    fn test(&self) -> TestInfo {
+        single::info("probe", 4)
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, _bug: Option<&str>) -> Result<Opened, HostError> {
+        self.acted = false;
+        self.call_lens.clear();
+        Ok(Opened::default())
+    }
+
+    fn choices(&mut self, _now_ns: u64, calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        self.call_lens.push(calls.len());
+        if self.acted && !calls.is_empty() {
+            return Err(HostError::other(
+                "choices broke with an open call at the boundary",
+            ));
+        }
+        Ok(vec![choice(json!({ "kind": "go" }))])
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        self.acted = true;
+        Ok(Did::null())
+    }
+
+    fn reply(&mut self) -> Result<Idle, HostError> {
+        Ok(Idle {
+            calls: if self.acted {
+                vec![single::open_call("call-1", "svc", "do", "/x")]
+            } else {
+                Vec::new()
+            },
+            ..Idle::default()
+        })
+    }
+}
+
+#[test]
+fn a_guided_boundary_probe_sees_the_calls_the_last_reply_carried() {
+    let mut host = single::Adapter::new(BoundaryCallsApp {
+        acted: false,
+        call_lens: Vec::new(),
+    });
+    let report =
+        replay_guided(&mut host, &probe_token(1), &probe_config()).expect("a stateful token");
+    let failure = report
+        .failure
+        .expect("the boundary choices call fails with the reply's open call in hand");
+    assert_eq!(failure.origin.operator, "error:choices");
+    assert_eq!(failure.step, Some(1));
+    assert_eq!(host.0.call_lens, vec![0, 1]);
 }
 
 /// Offers a go choice for its first `succeed` choices calls since open, then throws. Its act
@@ -818,14 +907,21 @@ fn a_stepper_replay_whose_choice_is_no_longer_offered_fails_with_a_hint() {
 // failure at that boundary is the failure the token records, not a pass.
 
 /// A one-host system driver whose choices can fail at a chosen world step, offer an invalid
-/// choice there, report a known bug there, or fail once the arm action has run.
+/// choice there, report a known bug there, or fail once the arm action has run. It can also
+/// offer an oversized generated choice first, and settle with a snapshot counting node acts.
 #[derive(Default)]
 struct SystemChoicesProbe {
     throw_at_world_step: Option<u64>,
     invalid_at_world_step: Option<u64>,
     known_bug: bool,
     throw_when_armed: bool,
+    throw_at_world_step_two_with_count_one: bool,
+    oversized_first_choices: bool,
+    counting_snapshots: bool,
     armed: bool,
+    acts: usize,
+    driver_choices_calls: usize,
+    seen_snapshots: Vec<Value>,
 }
 
 impl SystemChoicesProbe {
@@ -845,25 +941,65 @@ impl SystemAdapter for SystemChoicesProbe {
                 Ok(SystemAnswer::Host(HostReply::quiet()))
             }
             SystemNeed::Act { .. } => {
+                self.acts += 1;
                 let mut reply = HostReply::quiet();
                 reply.result = Some(json!({}));
                 Ok(SystemAnswer::Host(reply))
             }
             SystemNeed::Settle { .. } => {
                 let mut reply = HostReply::quiet();
-                reply.result = Some(json!({}));
+                reply.result = Some(if self.counting_snapshots {
+                    json!({ "count": self.acts })
+                } else {
+                    json!({})
+                });
                 Ok(SystemAnswer::Host(reply))
             }
             SystemNeed::DriverOpen { .. } => {
                 self.armed = false;
+                self.acts = 0;
+                self.driver_choices_calls = 0;
+                self.seen_snapshots.clear();
                 quiet_driver()
             }
             SystemNeed::DriverReply { .. }
             | SystemNeed::DriverCheck { .. }
             | SystemNeed::DriverClose => quiet_driver(),
             SystemNeed::DriverChoices { world } => {
+                self.driver_choices_calls += 1;
+                let snapshot: Option<Value> = world
+                    .snapshots
+                    .get("app")
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok());
+                if let Some(snapshot) = &snapshot {
+                    self.seen_snapshots.push(snapshot.clone());
+                }
+                if self.oversized_first_choices {
+                    if self.driver_choices_calls == 1 {
+                        return Self::driver_result(&json!({
+                            "choices": [{
+                                "name": "huge",
+                                "gen": { "kind": "string", "minLen": 5000, "maxLen": 5000 }
+                            }]
+                        }));
+                    }
+                    return Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                            kind: tear_protocol::ErrorKind::Defect,
+                            message: "choices broke after the oversized draw".to_owned(),
+                            stack: None,
+                            phase: None,
+                            failure: None,
+                        }),
+                        state: None,
+                    }));
+                }
                 let throws = self.throw_at_world_step == Some(world.step)
-                    || (self.throw_when_armed && self.armed);
+                    || (self.throw_when_armed && self.armed)
+                    || (self.throw_at_world_step_two_with_count_one
+                        && world.step == 2
+                        && snapshot == Some(json!({ "count": 1 })));
                 if throws {
                     if self.known_bug {
                         return Ok(SystemAnswer::Driver(DriverReply {
@@ -924,7 +1060,18 @@ impl SystemAdapter for SystemChoicesProbe {
                 {
                     self.armed = true;
                 }
-                Self::driver_result(&json!({ "commands": [] }))
+                let commands = if self.counting_snapshots {
+                    vec![json!({
+                        "send": {
+                            "host": "app",
+                            "action": { "kind": "ping" },
+                            "id": "app#1"
+                        }
+                    })]
+                } else {
+                    Vec::new()
+                };
+                Self::driver_result(&json!({ "commands": commands }))
             }
             other => panic!("unexpected need {other:?}"),
         }
@@ -1079,4 +1226,49 @@ fn system_shrink_candidate_keeps_a_boundary_choices_failure() {
     assert_eq!(failure.origin.operator, "error:choices");
     let tags: Vec<&str> = failure.steps.iter().map(|s| s.tag.as_str()).collect();
     assert_eq!(tags, ["app/arm"], "{:?}", failure.steps);
+}
+
+#[test]
+fn a_system_replay_whose_only_frame_draw_is_exhausted_passes_without_probing_choices() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![probe_frame(0, 1)],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe {
+        oversized_first_choices: true,
+        ..SystemChoicesProbe::default()
+    };
+    let report = probe_replay(&sys, &rc, &token, &mut hosts);
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert!(report.steps.is_empty(), "{:?}", report.steps);
+    assert_eq!(hosts.driver_choices_calls, 1);
+}
+
+#[test]
+fn a_system_boundary_probe_sees_the_post_step_settled_snapshot() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![probe_frame(0, 1)],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe {
+        counting_snapshots: true,
+        throw_at_world_step_two_with_count_one: true,
+        ..SystemChoicesProbe::default()
+    };
+    let report = probe_replay(&sys, &rc, &token, &mut hosts);
+    let (origin, failure) = report
+        .failure
+        .expect("the boundary choices call fails on the post-step snapshot");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
+    assert_eq!(
+        hosts.seen_snapshots,
+        vec![json!({ "count": 0 }), json!({ "count": 1 })]
+    );
 }
