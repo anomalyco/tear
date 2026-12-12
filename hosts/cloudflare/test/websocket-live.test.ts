@@ -308,3 +308,29 @@ test("a frame arriving during blockConcurrencyWhile waits at the gate, and the o
   const replay: Schedule = { replay: addressed(first.decisions) };
   expect(await duringBlock(replay)).toEqual(first);
 });
+
+test("a listener that throws on a queued frame is recorded as a failure, not an uncaught exception", async () => {
+  const r = new Rig(fixtureHost());
+  await r.open();
+  const ws = r.wsOpen("/ws/live?name=e");
+  await r.run();
+  r.send("/echo/e/block");
+  await r.run();
+  expect(r.payments).toHaveLength(1);
+  // The first queued frame closes the socket; the second's listener then sends on a closed one.
+  r.wsSend(ws, "close");
+  await r.run();
+  r.wsSend(ws, "late");
+  await r.run();
+  expect(r.platform.inspect(NODE)!.queued).toEqual(["live do:Echo/*: message", "live do:Echo/*: message"]);
+  r.pay(r.payments[0]!);
+  const replies = await r.run();
+  await r.close();
+  expect(replies.every((x) => x.ok)).toBe(true);
+  expect(r.frames(ws)).toEqual(["ws-accept", "close:4000:bye"]);
+  // Both listeners ran: the throw is the socket's failure, recorded like a live handler's.
+  expect(log).toEqual(["live:block:enter", "live:block:exit", "live:message:close", "live:message:late"]);
+  const failed = replies.flatMap((x) => x.events).filter((e) => e.name === "webSocketMessage.failed");
+  expect(failed).toHaveLength(1);
+  expect(String(failed[0]!.data)).toContain("send() after close()");
+});

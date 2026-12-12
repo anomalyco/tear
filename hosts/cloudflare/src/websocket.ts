@@ -54,6 +54,16 @@ export class WebSocketRequestResponsePair {
   }
 }
 
+/** A listener as `addEventListener` takes it (there is no DOM lib here, so the pair is spelled out). */
+type SocketListener = EventListener | EventListenerObject;
+
+/** A listener as it was registered, with the wrapper that catches what it throws. */
+interface RegisteredListener {
+  readonly type: string;
+  readonly capture: boolean;
+  readonly wrapped: EventListener;
+}
+
 /** One end of a WebSocket. */
 export class TearWebSocket extends EventTarget {
   readyState = READY_CONNECTING;
@@ -70,6 +80,10 @@ export class TearWebSocket extends EventTarget {
   private localAttachment: unknown = null;
   /** For the end a Worker holds: `accept()` was called, so incoming frames go to its listeners. */
   accepted = false;
+  /** The listeners registered with `addEventListener`, with their catching wrappers. */
+  private readonly registered = new Map<SocketListener, RegisteredListener[]>();
+  /** What the listeners threw since `captureListenerErrors`; `null` reports it as Bun would. */
+  private listenerErrors: unknown[] | null = null;
 
   static readonly CONNECTING = READY_CONNECTING;
   static readonly OPEN = READY_OPEN;
@@ -85,6 +99,65 @@ export class TearWebSocket extends EventTarget {
 
   get tags(): string[] {
     return this.hibernatable !== null ? [...this.hibernatable.tags] : [];
+  }
+
+  /**
+   * Registers a listener behind a wrapper: Bun reports an exception thrown by an EventTarget
+   * listener outside `dispatchEvent`, where the object's runtime can't catch it. A live socket's
+   * owner asks for what its listeners threw (`captureListenerErrors`); otherwise it throws on, as
+   * before.
+   */
+  override addEventListener(type: string, listener: SocketListener | null, options?: boolean | AddEventListenerOptions): void {
+    if (listener === null) return;
+    const capture = typeof options === "boolean" ? options : options?.capture === true;
+    const optionsObject = typeof options === "object" ? options : undefined;
+    if (optionsObject?.signal?.aborted === true) return;
+    const entries = this.registered.get(listener) ?? [];
+    if (entries.some((e) => e.type === type && e.capture === capture)) return;
+    const once = optionsObject?.once === true;
+    const wrapped: EventListener = (ev) => {
+      if (once) this.unregister(type, listener, capture);
+      try {
+        if (typeof listener === "function") listener.call(this, ev);
+        else listener.handleEvent(ev);
+      } catch (err) {
+        if (this.listenerErrors === null) throw err;
+        this.listenerErrors.push(err);
+      }
+    };
+    entries.push({ type, capture, wrapped });
+    this.registered.set(listener, entries);
+    optionsObject?.signal?.addEventListener("abort", () => this.removeEventListener(type, listener, options), { once: true });
+    super.addEventListener(type, wrapped, options);
+  }
+
+  override removeEventListener(type: string, listener: SocketListener | null, options?: boolean | Bun.EventListenerOptions): void {
+    if (listener === null) return;
+    const capture = typeof options === "boolean" ? options : options?.capture === true;
+    const entry = this.registered.get(listener)?.find((e) => e.type === type && e.capture === capture);
+    if (entry !== undefined) super.removeEventListener(type, entry.wrapped, capture);
+    this.unregister(type, listener, capture);
+  }
+
+  private unregister(type: string, listener: SocketListener, capture: boolean): void {
+    const entries = this.registered.get(listener);
+    if (entries === undefined) return;
+    const i = entries.findIndex((e) => e.type === type && e.capture === capture);
+    if (i === -1) return;
+    entries.splice(i, 1);
+    if (entries.length === 0) this.registered.delete(listener);
+  }
+
+  /** Keeps what the socket's listeners throw, until `takeListenerErrors`. */
+  captureListenerErrors(): void {
+    this.listenerErrors = [];
+  }
+
+  /** The exceptions the listeners threw since `captureListenerErrors`, and stops keeping them. */
+  takeListenerErrors(): unknown[] {
+    const errors = this.listenerErrors ?? [];
+    this.listenerErrors = null;
+    return errors;
   }
 
   /** Binds the socket to its connection; frames sent before are sent now, in order. */
@@ -142,13 +215,13 @@ export class TearWebSocket extends EventTarget {
     return this.sink?.attachment !== undefined ? this.sink.attachment.get() : this.localAttachment;
   }
 
-  /** An incoming frame for a Worker-held end: its `message` listeners run. */
+  /** An incoming frame: its `message` listeners run, each behind a wrapper that can keep a throw. */
   receive(body: Body): void {
     const ev = new MessageEvent("message", { data: frameData(body) });
     this.dispatchEvent(ev);
   }
 
-  /** The peer closed: `close` listeners run. */
+  /** The peer closed: `close` listeners run, each behind a wrapper that can keep a throw. */
   closed(code: number, reason: string, wasClean: boolean): void {
     this.readyState = READY_CLOSED;
     const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };

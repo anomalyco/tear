@@ -1574,7 +1574,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (ws === undefined) return;
     if (ev.kind === "ws-message") {
       const data = typeof ev.data === "string" ? { text: ev.data } : { bytes: Buffer.from(new Uint8Array(ev.data)).toString("base64") };
-      await this.liveCall(t, d, "webSocketMessage", () => ws.receive(data));
+      await this.liveCall(t, d, "webSocketMessage", ws, () => ws.receive(data));
       return;
     }
     // The peer closed first: the socket stays the object's while its listener runs, and the object
@@ -1585,22 +1585,31 @@ export class CloudflarePlatform implements PlatformAdapter {
       d.sockets.delete(s.conn);
       ws.readyState = 3;
     }
-    await this.liveCall(t, d, "webSocketClose", () => ws.closed(ev.code, ev.reason, ev.wasClean));
+    await this.liveCall(t, d, "webSocketClose", ws, () => ws.closed(ev.code, ev.reason, ev.wasClean));
     if (s.answering !== undefined) this.answerClose(t, d, s, ws);
     else d.wrappers.delete(s.conn);
   }
 
   /**
    * Runs a live socket's EventTarget listener on the object's runtime. A throw is recorded as the
-   * event's failure: a live socket has no `webSocketError` handler to hand it to.
+   * event's failure: a live socket has no `webSocketError` handler to hand it to. Bun reports a
+   * throw from a listener outside `dispatchEvent`, so the socket keeps those and they're recorded
+   * here too.
    */
-  private async liveCall(t: Trial, d: DoNode, name: string, run: () => void): Promise<void> {
-    const ran = await this.invoke<void>(() => t.runtime.run(d.name, run, t.clock.nowNs()));
-    follow(
-      ran,
-      () => {},
-      (err) => t.events.push({ node: d.name, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) }),
+  private async liveCall(t: Trial, d: DoNode, name: string, ws: TearWebSocket, run: () => void): Promise<void> {
+    const failed = (err: unknown) => t.events.push({ node: d.name, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) });
+    const ran = await this.invoke<void>(() =>
+      t.runtime.run(
+        d.name,
+        () => {
+          ws.captureListenerErrors();
+          run();
+        },
+        t.clock.nowNs(),
+      ),
     );
+    follow(ran, () => {}, failed);
+    for (const err of ws.takeListenerErrors()) failed(err);
   }
 
   /** A frame or close on one of the object's hibernated sockets: an event at its gate. */
