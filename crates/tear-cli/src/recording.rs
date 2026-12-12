@@ -1111,6 +1111,59 @@ mod tests {
         assert!(series(dir, &bare, None).is_empty());
     }
 
+    /// A host that records two nodes writes the default node's `frames/` + `frames.jsonl` as
+    /// before and the other node's own `frames-<node>/` + `frames-<node>.jsonl` (the Kotlin
+    /// `FrameSeriesWriter`): tear finds both series, each with its own image.
+    #[test]
+    fn a_hosts_two_node_series_are_both_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("host/frames")).unwrap();
+        std::fs::create_dir_all(dir.join("host/frames-app")).unwrap();
+        std::fs::write(dir.join("host/frames/0000.png"), "png").unwrap();
+        std::fs::write(dir.join("host/frames-app/0000.png"), "png").unwrap();
+        std::fs::write(
+            dir.join("host/frames.jsonl"),
+            "{\"seq\":0,\"tNs\":\"10\",\"file\":\"frames/0000.png\",\"w\":8,\"h\":6}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("host/frames-app.jsonl"),
+            "{\"seq\":0,\"tNs\":\"20\",\"file\":\"frames-app/0000.png\",\"w\":4,\"h\":3}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("host/artifacts.json"),
+            r#"[
+                {"node":"host","kind":"frame-series","mime":"application/vnd.tear.frame-series+jsonl","path":"frames.jsonl","meta":{"width":8,"height":6,"frames":1}},
+                {"node":"app","kind":"frame-series","mime":"application/vnd.tear.frame-series+jsonl","path":"frames-app.jsonl","meta":{"width":4,"height":3,"frames":1}}
+            ]"#,
+        )
+        .unwrap();
+        let hosts = [SINGLE_HOST.to_owned()];
+        let artifacts = collect_artifacts(dir, &hosts);
+        assert_eq!(artifacts.len(), 2, "{artifacts:?}");
+        assert_eq!(
+            (&artifacts[0]["node"], &artifacts[0]["path"]),
+            (&json!("host"), &json!("host/frames.jsonl"))
+        );
+        assert_eq!(
+            (&artifacts[1]["node"], &artifacts[1]["path"]),
+            (&json!("app"), &json!("host/frames-app.jsonl"))
+        );
+        let manifest = json!({ "artifacts": artifacts });
+        let mut found: Vec<(String, Vec<Frame>)> = series(dir, &manifest, None)
+            .into_iter()
+            .map(|(a, frames)| (a["node"].as_str().unwrap_or_default().to_owned(), frames))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, "app");
+        assert_eq!(found[0].1[0].file, "host/frames-app/0000.png");
+        assert_eq!(found[1].0, "host");
+        assert_eq!(found[1].1[0].file, "host/frames/0000.png");
+    }
+
     /// A manifest from elsewhere can't make tear read outside the recording: no absolute paths,
     /// no .., no symlinks out of it, for an index or for a frame.
     #[test]

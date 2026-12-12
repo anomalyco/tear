@@ -15,21 +15,26 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The `frame-series` a host records into its recording directory (`tear test --record`), the
  * shape `tear view` reads.
  *
- * The host's recording directory ([HostCtx.recordDir], `<record dir>/<host>`) holds
- * `frames/0000.png`, `frames/0001.png`, ..., one `frames.jsonl` line per image
- * (`{"seq","tNs","file","w","h"}`) stamped with the trial clock's time when the frame was taken,
- * and the `artifacts.json` entry declaring the series
- * (`{"node","kind":"frame-series","mime","path":"frames.jsonl","meta":{"width","height","frames"}}`).
- * tear finds frames only through that declaration: a directory of images alone shows nothing.
+ * The host's recording directory ([HostCtx.recordDir], `<record dir>/<host>`) holds one series
+ * per node:
  *
- * [node] is the lane the frames show on; a single-host recording calls its one host
- * [DEFAULT_NODE]. A recording holds one series, so a host that composes several nodes records
- * them into one lane.
+ * - [DEFAULT_NODE], the lane a single-host recording gives its one host, keeps `frames/0000.png`,
+ *   `frames/0001.png`, ... and `frames.jsonl`, one line per image (`{"seq","tNs","file","w","h"}`)
+ *   stamped with the trial clock's time when the frame was taken;
+ * - any other node gets its own `frames-<node>/0000.png`, ... and `frames-<node>.jsonl`, with
+ *   `<node>` a file name: letters, digits, `-` and `_` kept, anything else `_`.
+ *
+ * Either way `artifacts.json` declares the series
+ * (`{"node","kind":"frame-series","mime","path","meta":{"width","height","frames"}}`), and a
+ * writer replaces only its own node's entry, so two hooks sharing a recording directory keep both
+ * series. tear finds frames only through that declaration: a directory of images alone shows
+ * nothing.
  *
  * Every call does nothing when [HostCtx.recordDir] is null (tear isn't recording), so a host can
  * capture unconditionally on every step. Capturing is safe from any thread: the index and the
@@ -43,6 +48,14 @@ public class FrameSeriesWriter(
     private val ctx: HostCtx,
     private val node: String = DEFAULT_NODE,
 ) {
+    private val slug: String = fileSlug(node)
+
+    /** This node's images directory, inside the host's recording directory. */
+    private val imagesDirName: String = if (node == DEFAULT_NODE) FRAMES_DIR else NODE_PREFIX + slug
+
+    /** This node's index, inside the host's recording directory. */
+    private val indexFileName: String =
+        if (node == DEFAULT_NODE) INDEX_FILE else NODE_PREFIX + slug + ".jsonl"
 
     /** The host's recording directory, or null when tear is not recording. */
     public val dir: File? = ctx.recordDir?.takeIf { it.isNotBlank() }?.let(::File)
@@ -65,11 +78,11 @@ public class FrameSeriesWriter(
     private var frames: Int = 0
 
     /**
-     * Records the image for [step] by calling [write] with its file
-     * (`<record dir>/frames/NNNN.png`), then appends its index line at the trial clock's now and
-     * declares the series. Returns the file written, or null when recording is off, the record
-     * directory couldn't be created (see [unavailable]), or [write] reported that it wrote
-     * nothing.
+     * Records the image for [step] by calling [write] with its file (the node's images
+     * directory: `frames/NNNN.png` for [DEFAULT_NODE], `frames-<node>/NNNN.png` otherwise), then
+     * appends its index line at the trial clock's now and declares the series. Returns the file
+     * written, or null when recording is off, the record directory couldn't be created (see
+     * [unavailable]), or [write] reported that it wrote nothing.
      */
     public fun capture(
         step: Int,
@@ -82,9 +95,10 @@ public class FrameSeriesWriter(
             "a frame is at least one pixel, got " + frameWidth + "x" + frameHeight
         }
         val root = dir ?: return null
-        val images = File(root, FRAMES_DIR)
+        val lock = lockFor(root)
+        val images = File(root, imagesDirName)
         if (!images.isDirectory && !images.mkdirs() && !images.isDirectory) {
-            synchronized(this) {
+            synchronized(lock) {
                 unavailable = "can't create the record directory " + images.path
             }
             return null
@@ -95,7 +109,7 @@ public class FrameSeriesWriter(
             file.delete()
             return null
         }
-        synchronized(this) {
+        synchronized(lock) {
             unavailable = null
             width = maxOf(width, frameWidth)
             height = maxOf(height, frameHeight)
@@ -112,12 +126,12 @@ public class FrameSeriesWriter(
             jsonObj(
                 "seq" to jsonInt(step),
                 "tNs" to jsonStr(ctx.clock.nowNs.toString()),
-                "file" to jsonStr(FRAMES_DIR + "/" + name),
+                "file" to jsonStr(imagesDirName + "/" + name),
                 "w" to jsonInt(frameWidth),
                 "h" to jsonInt(frameHeight),
             ),
         ) + "\n"
-        FileOutputStream(File(root, INDEX_FILE), true).use { out ->
+        FileOutputStream(File(root, indexFileName), true).use { out ->
             out.write(line.toByteArray(Charsets.UTF_8))
         }
     }
@@ -126,13 +140,13 @@ public class FrameSeriesWriter(
     private fun declare(root: File) {
         val file = File(root, ARTIFACTS_FILE)
         val entries = readEntries(file)
-        entries.removeAll { entry -> entry.asObject?.get("path")?.asString == INDEX_FILE }
+        entries.removeAll { entry -> entry.asObject?.get("path")?.asString == indexFileName }
         entries.add(
             jsonObj(
                 "node" to jsonStr(node),
                 "kind" to jsonStr(FRAME_SERIES),
                 "mime" to jsonStr(FRAME_SERIES_MIME),
-                "path" to jsonStr(INDEX_FILE),
+                "path" to jsonStr(indexFileName),
                 "meta" to jsonObj(
                     "width" to jsonInt(width),
                     "height" to jsonInt(height),
@@ -179,6 +193,12 @@ public class FrameSeriesWriter(
         /** The series' index, a line per image, inside the host's recording directory. */
         public const val INDEX_FILE: String = "frames.jsonl"
 
+        /**
+         * The prefix of another node's images directory (`frames-<node>`) and index
+         * (`frames-<node>.jsonl`) in the host's recording directory.
+         */
+        public const val NODE_PREFIX: String = "frames-"
+
         /** The declarations `tear view` finds a host's artifacts through. */
         public const val ARTIFACTS_FILE: String = "artifacts.json"
 
@@ -187,5 +207,19 @@ public class FrameSeriesWriter(
 
         /** The MIME of a `frame-series` index; the format every host records. */
         public const val FRAME_SERIES_MIME: String = "application/vnd.tear.frame-series+jsonl"
+
+        /** One lock per recording directory, so writers sharing one merge `artifacts.json` safely. */
+        private val LOCKS = ConcurrentHashMap<String, Any>()
+
+        /** The lock that serializes the index and declaration of the recording at [root]. */
+        private fun lockFor(root: File): Any = LOCKS.computeIfAbsent(root.absolutePath) { Any() }
+
+        /** [node] as a file name, the way tear names a host's directory. */
+        private fun fileSlug(node: String): String = node
+            .map { c ->
+                if (c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '_') c else '_'
+            }
+            .joinToString("")
+            .ifEmpty { "_" }
     }
 }

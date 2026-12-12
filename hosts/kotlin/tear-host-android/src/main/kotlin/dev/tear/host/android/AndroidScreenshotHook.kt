@@ -11,10 +11,11 @@ import java.io.FileOutputStream
  *
  * tear records a trial by handing the host a `recordDir` (`tear test --record`); nothing in it
  * is part of the trial, so a host may write whatever helps a person watch it back. This hook
- * keeps the shape the viewer reads: one PNG per recorded step under the host's `frames/`,
- * numbered by step, a `frames.jsonl` line stamped with the trial clock's time, and the
- * `artifacts.json` entry `tear view` finds the series through. When [HostCtx.recordDir] is null
- * the hook does nothing and returns null, so a host can call it unconditionally on every step.
+ * keeps the shape the viewer reads: one PNG per recorded step under the host's `frames/`
+ * (`frames-<node>/` for a node other than the default), numbered by step, a `frames.jsonl`
+ * (`frames-<node>.jsonl`) line stamped with the trial clock's time, and the `artifacts.json`
+ * entry `tear view` finds the series through. When [HostCtx.recordDir] is null the hook does
+ * nothing and returns null, so a host can call it unconditionally on every step.
  *
  * [HostCtx.recordDir] is a path on tear's machine, so these files reach `tear view` only when
  * this process shares that filesystem. A device dialing in over `--listen` doesn't: `adb reverse`

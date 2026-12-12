@@ -103,6 +103,43 @@ class FrameSeriesTest {
         assertEquals("frames.jsonl", entries[1].asObject!!["path"]!!.asString)
     }
 
+    /**
+     * Two nodes sharing one recording directory keep their own images and index, and both keep
+     * their declaration. Before, both wrote `frames/0000.png` and `frames.jsonl`: the second
+     * node's step 0 replaced the first's image and left both index lines pointing at it, and its
+     * `artifacts.json` entry replaced the first node's.
+     */
+    @Test
+    fun nodes_sharing_a_record_dir_keep_their_own_frames_and_declarations() {
+        val dir = tempDir()
+        val host = FrameSeriesWriter(ctx(dir))
+        val app = FrameSeriesWriter(ctx(dir), "app")
+
+        val hostFrame = host.capture(0, 2, 2) { file -> file.writeBytes(byteArrayOf(0x11)); true }
+        val appFrame = app.capture(0, 3, 3) { file -> file.writeBytes(byteArrayOf(0x22)); true }
+
+        assertEquals(File(dir, "frames/0000.png"), hostFrame)
+        assertEquals(File(dir, "frames-app/0000.png"), appFrame)
+        assertArrayEquals(byteArrayOf(0x11), File(dir, "frames/0000.png").readBytes())
+        assertArrayEquals(byteArrayOf(0x22), File(dir, "frames-app/0000.png").readBytes())
+
+        val hostLine = JsonParser.parse(File(dir, "frames.jsonl").readLines().single()).asObject!!
+        assertEquals("frames/0000.png", hostLine["file"]!!.asString)
+        val appLine = JsonParser.parse(File(dir, "frames-app.jsonl").readLines().single()).asObject!!
+        assertEquals("frames-app/0000.png", appLine["file"]!!.asString)
+
+        val byPath = entries(dir).map { it.asObject!! }.associateBy { it["path"]!!.asString }
+        assertEquals(setOf("frames.jsonl", "frames-app.jsonl"), byPath.keys)
+        val hostEntry = byPath.getValue("frames.jsonl")
+        assertEquals("host", hostEntry["node"]!!.asString)
+        assertEquals(1L, hostEntry["meta"]!!.asObject!!["frames"]!!.asLong)
+        assertEquals(2L, hostEntry["meta"]!!.asObject!!["width"]!!.asLong)
+        val appEntry = byPath.getValue("frames-app.jsonl")
+        assertEquals("app", appEntry["node"]!!.asString)
+        assertEquals(1L, appEntry["meta"]!!.asObject!!["frames"]!!.asLong)
+        assertEquals(3L, appEntry["meta"]!!.asObject!!["width"]!!.asLong)
+    }
+
     @Test
     fun without_a_record_dir_nothing_is_written() {
         val writer = FrameSeriesWriter(ctx(null))
