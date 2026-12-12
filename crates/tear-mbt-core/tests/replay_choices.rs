@@ -393,3 +393,271 @@ fn a_stepper_replay_whose_choice_is_no_longer_offered_fails_with_a_hint() {
         }
     }
 }
+
+// System choices probe tests: grouped together at the end of this file. A token ends after its
+// last recorded step, so replay and shrink candidates must still ask choices there; a choices
+// failure at that boundary is the failure the token records, not a pass.
+
+/// A one-host system driver whose choices can fail at a chosen world step, offer an invalid
+/// choice there, report a known bug there, or fail once the arm action has run.
+#[derive(Default)]
+struct SystemChoicesProbe {
+    throw_at_world_step: Option<u64>,
+    invalid_at_world_step: Option<u64>,
+    known_bug: bool,
+    throw_when_armed: bool,
+    armed: bool,
+}
+
+impl SystemChoicesProbe {
+    fn driver_result(result: &Value) -> SystemReply {
+        Ok(SystemAnswer::Driver(DriverReply {
+            id: 0,
+            outcome: DriverReplyOutcome::Result(single::raw(result)),
+            state: None,
+        }))
+    }
+}
+
+impl SystemAdapter for SystemChoicesProbe {
+    fn answer(&mut self, need: SystemNeed) -> SystemReply {
+        match need {
+            SystemNeed::Open { .. } | SystemNeed::Turn { .. } | SystemNeed::Close { .. } => {
+                Ok(SystemAnswer::Host(HostReply::quiet()))
+            }
+            SystemNeed::Act { .. } => {
+                let mut reply = HostReply::quiet();
+                reply.result = Some(json!({}));
+                Ok(SystemAnswer::Host(reply))
+            }
+            SystemNeed::Settle { .. } => {
+                let mut reply = HostReply::quiet();
+                reply.result = Some(json!({}));
+                Ok(SystemAnswer::Host(reply))
+            }
+            SystemNeed::DriverOpen { .. } => {
+                self.armed = false;
+                quiet_driver()
+            }
+            SystemNeed::DriverReply { .. }
+            | SystemNeed::DriverCheck { .. }
+            | SystemNeed::DriverClose => quiet_driver(),
+            SystemNeed::DriverChoices { world } => {
+                let throws = self.throw_at_world_step == Some(world.step)
+                    || (self.throw_when_armed && self.armed);
+                if throws {
+                    if self.known_bug {
+                        return Ok(SystemAnswer::Driver(DriverReply {
+                            id: 0,
+                            outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                                kind: tear_protocol::ErrorKind::Assert,
+                                message: "known bug boundary-known".to_owned(),
+                                stack: None,
+                                phase: None,
+                                failure: Some(tear_protocol::FailureWire {
+                                    name: Some("boundary-known".to_owned()),
+                                    message: "known bug boundary-known".to_owned(),
+                                    expected: None,
+                                    observed: None,
+                                    pattern: None,
+                                    known_bug: true,
+                                    issue: None,
+                                }),
+                            }),
+                            state: None,
+                        }));
+                    }
+                    return Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                            kind: tear_protocol::ErrorKind::Defect,
+                            message: "choices broke at the boundary".to_owned(),
+                            stack: None,
+                            phase: None,
+                            failure: None,
+                        }),
+                        state: None,
+                    }));
+                }
+                if self.invalid_at_world_step == Some(world.step) {
+                    return Self::driver_result(
+                        &json!({ "choices": [{ "name": "bad", "gen": { "nope": 1 } }] }),
+                    );
+                }
+                let actions: Vec<Value> = if self.throw_when_armed {
+                    vec![
+                        json!({ "app": { "kind": "ping" } }),
+                        json!({ "app": { "kind": "arm" } }),
+                    ]
+                } else {
+                    vec![json!({ "app": { "kind": "ping" } })]
+                };
+                let choices: Vec<Value> = actions
+                    .into_iter()
+                    .map(|action| json!({ "action": action }))
+                    .collect();
+                Self::driver_result(&json!({ "choices": choices }))
+            }
+            SystemNeed::DriverAct { actions, .. } => {
+                if actions
+                    .iter()
+                    .any(|action| action == &json!({ "app": { "kind": "arm" } }))
+                {
+                    self.armed = true;
+                }
+                Self::driver_result(&json!({ "commands": [] }))
+            }
+            other => panic!("unexpected need {other:?}"),
+        }
+    }
+}
+
+fn probe_frame(choice: u64, among: u64) -> StepFrame {
+    StepFrame::new(
+        StepPhase::Fuzz,
+        ChoiceAtom::new(choice, among, 0),
+        PlainTape::default(),
+        Vec::new(),
+    )
+}
+
+fn probe_replay(
+    sys: &SystemConfig,
+    rc: &SystemRunConfig<'_>,
+    token: &str,
+    hosts: &mut SystemChoicesProbe,
+) -> tear_mbt_core::SystemTrialReport {
+    drive_system(
+        replay_system(sys, rc, token).expect("a stateful token"),
+        hosts,
+    )
+}
+
+#[test]
+fn system_choices_throw_after_last_step_explore_and_replay_fail_the_same_way() {
+    let sys = one_host();
+    let rc = system_config();
+    let mut hosts = SystemChoicesProbe {
+        throw_at_world_step: Some(2),
+        ..SystemChoicesProbe::default()
+    };
+    let report = drive_system(tear_mbt_core::explore_system(&sys, &rc), &mut hosts);
+    let explored = report
+        .failure
+        .expect("explore fails in choices after its one step");
+    assert_eq!(explored.origin.operator, "error:choices");
+    assert_eq!(explored.steps.len(), 1, "{:?}", explored.steps);
+
+    let mut replay_hosts = SystemChoicesProbe {
+        throw_at_world_step: Some(2),
+        ..SystemChoicesProbe::default()
+    };
+    let replay = probe_replay(&sys, &rc, &explored.replay_token, &mut replay_hosts);
+    let (origin, failure) = replay
+        .failure
+        .expect("replay of the token fails in choices, not a pass");
+    assert_eq!(origin.operator, explored.origin.operator);
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
+    assert!(
+        failure.message().contains("choices broke at the boundary"),
+        "{}",
+        failure.message()
+    );
+}
+
+#[test]
+fn system_boot_choices_failure_replays_from_empty_token_at_step_zero() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: Vec::new(),
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe {
+        throw_at_world_step: Some(1),
+        ..SystemChoicesProbe::default()
+    };
+    let report = probe_replay(&sys, &rc, &token, &mut hosts);
+    let (origin, failure) = report
+        .failure
+        .expect("an empty token still fails when boot choices throw");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(0), "{failure:?}");
+    assert!(
+        failure.message().contains("choices broke at the boundary"),
+        "{}",
+        failure.message()
+    );
+    assert!(report.steps.is_empty(), "{:?}", report.steps);
+}
+
+#[test]
+fn system_boundary_invalid_choice_replay_fails_in_choices() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![probe_frame(0, 1)],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe {
+        invalid_at_world_step: Some(2),
+        ..SystemChoicesProbe::default()
+    };
+    let report = probe_replay(&sys, &rc, &token, &mut hosts);
+    let (origin, failure) = report
+        .failure
+        .expect("an invalid choice at the boundary fails, not a pass");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
+    assert!(failure.message().contains("bad"), "{}", failure.message());
+}
+
+#[test]
+fn system_masked_known_bug_choices_at_boundary_counts_once_on_replay() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![probe_frame(0, 1)],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe {
+        throw_at_world_step: Some(2),
+        known_bug: true,
+        ..SystemChoicesProbe::default()
+    };
+    let report = probe_replay(&sys, &rc, &token, &mut hosts);
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert_eq!(report.steps.len(), 1, "{:?}", report.steps);
+    let counted: Vec<(&str, usize)> = report
+        .masked
+        .iter()
+        .map(|(name, count)| (name.as_ref(), *count))
+        .collect();
+    assert_eq!(counted, [("boundary-known", 1)]);
+}
+
+#[test]
+fn system_shrink_candidate_keeps_a_boundary_choices_failure() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![probe_frame(0, 2), probe_frame(1, 2), probe_frame(0, 2)],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe {
+        throw_when_armed: true,
+        ..SystemChoicesProbe::default()
+    };
+    let shrunk = drive_system(
+        tear_mbt_core::shrink_system(&sys, &rc, &token).expect("a stateful token"),
+        &mut hosts,
+    );
+    let failure = shrunk.expect("the boundary choices failure shrinks, not vanishes");
+    assert_eq!(failure.origin.operator, "error:choices");
+    let tags: Vec<&str> = failure.steps.iter().map(|s| s.tag.as_str()).collect();
+    assert_eq!(tags, ["app/arm"], "{:?}", failure.steps);
+}

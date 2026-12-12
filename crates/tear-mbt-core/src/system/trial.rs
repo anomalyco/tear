@@ -1664,7 +1664,30 @@ pub(crate) async fn run_trial(
             Source::Replay { tape } | Source::Candidate { tape } => tape.steps.get(index).cloned(),
             Source::Explore { .. } => None,
         };
+        let at_boundary = match &source {
+            Source::Replay { tape } | Source::Candidate { tape } => {
+                trial.failure.is_none()
+                    && !trial.masked_clean
+                    && !trial.stop_batch
+                    && steps.len() == tape.steps.len()
+            }
+            Source::Explore { .. } => false,
+        };
         if !matches!(source, Source::Explore { .. }) && recorded.is_none() {
+            // The token ends here, so this boundary is where its last step's choices were
+            // asked. Probe once: a failure there is the recorded failure, not a pass. A masked
+            // known bug is already counted inside driver_choices and ends the trial clean.
+            if at_boundary {
+                match trial.driver_choices(&boot_snapshot).await {
+                    Err(f) => trial.failure = Some(*f),
+                    Ok(choices) if !trial.masked_clean => {
+                        if let Err(failure) = drawable_choices(&choices, Some(steps.len())) {
+                            trial.failure = Some(failure);
+                        }
+                    }
+                    Ok(_) => {}
+                }
+            }
             break;
         }
         let choices = match trial.driver_choices(&boot_snapshot).await {
