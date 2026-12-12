@@ -5,15 +5,15 @@
 mod single;
 
 use serde_json::{json, Value};
-use single::{choice, named, Did, FakeApp};
+use single::{choice, known, named, Did, FakeApp};
 use tear_mbt_core::run::{HostError, Opened};
 use tear_mbt_core::tape::{encode_token, StatefulHeader, StatefulTape, StepFrame, StepPhase, Tape};
 use tear_mbt_core::test::{ChoiceWire, OpenCall, TestInfo};
 use tear_mbt_core::{
-    drive_system, replay_guided, replay_system, run_guided, ActionWeight, GuidedConfig,
-    HostAdapter, HostReply, StepCommand, StepNext, SystemAdapter, SystemAnswer, SystemConfig,
-    SystemNeed, SystemReply, SystemRunConfig, SystemStepCommand, SystemStepNext, SystemStepper,
-    TestStepper,
+    drive_system, replay_guided, replay_system, run_guided, shrink_token, ActionWeight,
+    GuidedConfig, HostAdapter, HostReply, Masks, StepCommand, StepNext, SystemAdapter,
+    SystemAnswer, SystemConfig, SystemNeed, SystemReply, SystemRunConfig, SystemStepCommand,
+    SystemStepNext, SystemStepper, TestStepper,
 };
 use tear_pbt_core::{ChoiceAtom, PlainTape};
 use tear_protocol::{DriverReply, DriverReplyOutcome};
@@ -96,6 +96,247 @@ fn a_token_whose_choice_is_still_offered_replays() {
     let report = replay_guided(&mut host, &token, &config()).expect("a stateful token");
     assert!(report.is_ok(), "{:?}", report.failure);
     assert_eq!(report.total_steps, 1);
+}
+
+/// What `choices()` does once its first `succeed` calls since open have offered a go choice.
+#[derive(Clone, Copy)]
+enum LateChoices {
+    Throw,
+    Assert,
+    BadDrawable,
+    KnownBug,
+    Empty,
+    Go,
+}
+
+/// Offers a go choice for its first `succeed` choices calls since open, then does `late`.
+struct ProbeApp {
+    succeed: usize,
+    late: LateChoices,
+    choices_calls: usize,
+}
+
+impl FakeApp for ProbeApp {
+    fn test(&self) -> TestInfo {
+        single::info("probe", 4)
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, _bug: Option<&str>) -> Result<Opened, HostError> {
+        self.choices_calls = 0;
+        Ok(Opened::default())
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        self.choices_calls += 1;
+        if self.choices_calls <= self.succeed {
+            return Ok(vec![choice(json!({ "kind": "go" }))]);
+        }
+        match self.late {
+            LateChoices::Throw => Err(HostError::other("choices broke after the recorded steps")),
+            LateChoices::Assert => Err(HostError::assertion(named(
+                "ChoicesBoom",
+                "choices assertion after the recorded steps",
+            ))),
+            LateChoices::BadDrawable => Ok(vec![ChoiceWire::Generated {
+                weight: None,
+                name: "bad".to_owned(),
+                gen: single::raw(&json!({ "kind": "nope" })),
+            }]),
+            LateChoices::KnownBug => Err(HostError::assertion(known("latechoices"))),
+            LateChoices::Empty => Ok(Vec::new()),
+            LateChoices::Go => Ok(vec![choice(json!({ "kind": "go" }))]),
+        }
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        _schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        Ok(Did::null())
+    }
+}
+
+fn probe_host(succeed: usize, late: LateChoices) -> single::Adapter<ProbeApp> {
+    single::Adapter::new(ProbeApp {
+        succeed,
+        late,
+        choices_calls: 0,
+    })
+}
+
+fn probe_config() -> GuidedConfig<'static> {
+    GuidedConfig::new()
+        .with_test("probe")
+        .with_seed(1)
+        .with_runs(1)
+        .with_max_steps(4)
+        .without_shrinking()
+}
+
+fn probe_token(frames: usize) -> String {
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: (0..frames)
+            .map(|_| {
+                StepFrame::new(
+                    StepPhase::Fuzz,
+                    ChoiceAtom::new(0, 1, 0),
+                    PlainTape::default(),
+                    Vec::new(),
+                )
+            })
+            .collect(),
+    };
+    encode_token(1, &Tape::Stateful(tape))
+}
+
+#[test]
+fn a_choices_failure_after_the_last_frame_replays() {
+    let mut host = probe_host(2, LateChoices::Throw);
+    let report = run_guided(&mut host, &probe_config());
+    let failure = report
+        .failure
+        .clone()
+        .expect("explore fails in choices after two steps");
+    assert_eq!(failure.origin.operator, "error:choices");
+    assert_eq!(failure.step, Some(2));
+
+    let mut replay = probe_host(2, LateChoices::Throw);
+    let again = replay_guided(&mut replay, &failure.replay_token, &probe_config())
+        .expect("a stateful token");
+    let replayed = again
+        .failure
+        .expect("the token replays the choices failure instead of passing");
+    assert_eq!(replayed.origin, failure.origin);
+    assert_eq!(replayed.step, failure.step);
+}
+
+#[test]
+fn a_choices_assertion_after_the_last_frame_replays_as_an_assertion() {
+    let mut host = probe_host(2, LateChoices::Assert);
+    let report = run_guided(&mut host, &probe_config());
+    let failure = report
+        .failure
+        .clone()
+        .expect("explore fails with a choices assertion after two steps");
+    assert_eq!(failure.origin.operator, "assert:ChoicesBoom");
+    assert_eq!(failure.step, Some(2));
+
+    let mut replay = probe_host(2, LateChoices::Assert);
+    let again = replay_guided(&mut replay, &failure.replay_token, &probe_config())
+        .expect("a stateful token");
+    let replayed = again
+        .failure
+        .expect("the token replays the choices assertion instead of passing");
+    assert_eq!(replayed.origin.operator, "assert:ChoicesBoom");
+    assert_eq!(replayed.step, Some(2));
+}
+
+#[test]
+fn a_boot_choices_failure_replays_from_an_empty_token() {
+    let mut host = probe_host(0, LateChoices::Throw);
+    let report =
+        replay_guided(&mut host, &probe_token(0), &probe_config()).expect("a stateful token");
+    let failure = report
+        .failure
+        .expect("the empty token replays the boot choices failure");
+    assert_eq!(failure.origin.operator, "error:choices");
+    assert_eq!(failure.step, Some(0));
+    assert_eq!(host.0.choices_calls, 1);
+}
+
+#[test]
+fn an_invalid_choice_after_the_last_frame_replays_as_a_choices_failure() {
+    let mut host = probe_host(1, LateChoices::BadDrawable);
+    let report = run_guided(&mut host, &probe_config());
+    let failure = report
+        .failure
+        .clone()
+        .expect("explore fails on the invalid choice after one step");
+    assert_eq!(failure.origin.operator, "error:choices");
+    assert_eq!(failure.step, Some(1));
+
+    let mut replay = probe_host(1, LateChoices::BadDrawable);
+    let again = replay_guided(&mut replay, &failure.replay_token, &probe_config())
+        .expect("a stateful token");
+    let replayed = again
+        .failure
+        .expect("the token replays the invalid choice instead of passing");
+    assert_eq!(replayed.origin.operator, "error:choices");
+    assert_eq!(replayed.step, Some(1));
+}
+
+#[test]
+fn a_known_bug_in_choices_after_the_last_frame_fails_under_run_masks() {
+    let mut host = probe_host(2, LateChoices::KnownBug);
+    let report = replay_guided(
+        &mut host,
+        &probe_token(2),
+        &probe_config().with_masks(Masks::Run),
+    )
+    .expect("a stateful token");
+    let failure = report
+        .failure
+        .expect("the known bug in choices fails under run masks");
+    assert_eq!(failure.origin.operator, "known-bug:latechoices");
+    assert_eq!(failure.step, Some(2));
+    assert!(report.masked_bugs.is_empty(), "{:?}", report.masked_bugs);
+}
+
+#[test]
+fn a_known_bug_in_choices_after_the_last_frame_counts_once_under_skip_masks() {
+    let mut host = probe_host(2, LateChoices::KnownBug);
+    let report =
+        replay_guided(&mut host, &probe_token(2), &probe_config()).expect("a stateful token");
+    assert!(report.is_ok(), "{:?}", report.failure);
+    assert_eq!(report.masked_bugs.len(), 1, "{:?}", report.masked_bugs);
+    assert_eq!(report.masked_bugs.get("latechoices").copied(), Some(1));
+    assert_eq!(host.0.choices_calls, 3);
+}
+
+#[test]
+fn empty_choices_after_the_last_frame_replays_as_passing() {
+    let mut host = probe_host(1, LateChoices::Empty);
+    let report = run_guided(&mut host, &probe_config());
+    assert!(report.is_ok(), "{:?}", report.failure);
+    let token = report
+        .last_replay_token
+        .clone()
+        .expect("explore records a token");
+
+    let mut replay = probe_host(1, LateChoices::Empty);
+    let again = replay_guided(&mut replay, &token, &probe_config()).expect("a stateful token");
+    assert!(again.is_ok(), "{:?}", again.failure);
+    assert_eq!(again.total_steps, 1);
+    assert_eq!(replay.0.choices_calls, 2);
+}
+
+#[test]
+fn shrink_token_finds_a_failure_in_choices_after_the_last_frame() {
+    let mut host = probe_host(2, LateChoices::Throw);
+    let report = run_guided(&mut host, &probe_config());
+    let failure = report
+        .failure
+        .clone()
+        .expect("explore fails in choices after two steps");
+
+    let mut shrink_host = probe_host(2, LateChoices::Throw);
+    let shrunk = shrink_token(&mut shrink_host, &failure.replay_token, &probe_config())
+        .expect("a stateful token")
+        .expect("shrink finds the choices phase failure instead of passing");
+    assert_eq!(shrunk.origin.operator, "error:choices");
+    assert_eq!(shrunk.step, Some(2));
+}
+
+#[test]
+fn a_replay_probes_choices_exactly_once_after_its_last_frame() {
+    let mut host = probe_host(3, LateChoices::Go);
+    let report =
+        replay_guided(&mut host, &probe_token(3), &probe_config()).expect("a stateful token");
+    assert!(report.is_ok(), "{:?}", report.failure);
+    assert_eq!(report.total_steps, 3);
+    assert_eq!(host.0.choices_calls, 4);
 }
 
 /// Offers one more choice after each act: the last one is always the real action, so every
