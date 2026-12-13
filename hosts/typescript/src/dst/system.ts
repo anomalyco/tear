@@ -1149,12 +1149,18 @@ class SystemSessionImpl implements DstSystemSession {
     if (key === "env") {
       if (typeof inner !== "object" || inner === null || Array.isArray(inner)) throw new Error("act: env is an object with a kind");
       const change = inner as { kind?: unknown };
+      const formedLink = (c: { link?: unknown; from?: unknown; to?: unknown }): string =>
+        typeof c.link === "string"
+          ? c.link
+          : c.link === undefined && typeof c.from === "string" && typeof c.to === "string"
+            ? c.from + ">" + c.to
+            : String(c.link);
       switch (change.kind) {
         case "hold":
-          this.worldView.env.hold(String((inner as { link?: unknown }).link));
+          this.worldView.env.hold(formedLink(inner as { link?: unknown; from?: unknown; to?: unknown }));
           return;
         case "release":
-          this.worldView.env.release(String((inner as { link?: unknown }).link));
+          this.worldView.env.release(formedLink(inner as { link?: unknown; from?: unknown; to?: unknown }));
           return;
         case "advance": {
           const by = inner as { by?: unknown; ms?: unknown; ns?: unknown };
