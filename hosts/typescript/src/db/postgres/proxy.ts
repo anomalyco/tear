@@ -10,6 +10,7 @@ import {
   ProtocolError,
   buildAuthenticationCleartextPassword,
   buildBackendKeyData,
+  buildCancelRequest,
   buildErrorResponse,
   buildNegotiateProtocolVersion,
   buildQuery,
@@ -34,6 +35,13 @@ import { isTimeoutTrigger, splitStatements, watchedTimeout, WATCHED_TIMEOUTS } f
 const SYNTHETIC_PID_BASE = 2 ** 30;
 const REFUSE_ENCRYPTION = Buffer.from("N");
 const MAX_PASSWORD_MESSAGE = 10_000;
+const UNSUPPORTED_FRONTEND: Readonly<Record<string, string>> = {
+  F: "FunctionCall",
+  H: "Flush before Sync",
+  d: "CopyData",
+  c: "CopyDone",
+  f: "CopyFail",
+};
 // Ring 3: this bounds a client or a server that never finishes the startup, outside the schedule.
 const STARTUP_DEADLINE_MS = 30_000;
 
@@ -114,7 +122,7 @@ export interface PostgresProxyOptions {
 
 /** What the connections of one trial are registered with. */
 export type PostgresProxyBinding =
-  | { readonly gates: DbGates; readonly probe: Omit<ScopedLockProbe, "stopInterrupts"> }
+  | { readonly gates: DbGates; readonly probe: Omit<ScopedLockProbe, "stopInterrupts">; readonly onRefusal?: (message: string) => void }
   | { readonly gates?: undefined; readonly probe?: Pick<ScopedLockProbe, "track" | "untrack"> };
 
 /** A unit that waits for its turn: a batch with its steps, or a simple `Query`. */
@@ -159,6 +167,7 @@ type Phase =
   | { kind: "password"; packet: Buffer }
   | { kind: "upstream-startup"; upstream: net.Socket; realKey?: BackendKey; serverMajor?: number }
   | RelayPhase
+  | { kind: "cancel" }
   | { kind: "closed" };
 
 class RelayConnection {
@@ -187,6 +196,10 @@ class RelayConnection {
   private exited: (() => void) | undefined;
   private readonly gone: () => void;
   private readonly confirmExit: (pid: number) => Promise<void> | undefined;
+  private readonly syntheticSecret = randomBytes(4);
+  private readonly cancels = new Set<net.Socket>();
+  private readonly cancel: (key: BackendKey) => Promise<void> | undefined;
+  private releaseStartup: (() => void) | undefined;
 
   constructor(
     client: net.Socket,
@@ -197,11 +210,17 @@ class RelayConnection {
     leaving: (untracked: Promise<void>) => void,
     gone: () => void,
     confirmExit: (pid: number) => Promise<void> | undefined,
+    cancel: (key: BackendKey) => Promise<void> | undefined,
   ) {
     this.gone = gone;
     this.confirmExit = confirmExit;
+    this.cancel = cancel;
     this.client = client;
     this.binding = binding;
+    if (binding.gates !== undefined) {
+      const pending = new Promise<void>((resolve) => { this.releaseStartup = resolve; });
+      void binding.gates.track("PostgreSQL startup or cancel", pending);
+    }
     this.leaving = leaving;
     const startupMs = options.startupDeadlineMs ?? STARTUP_DEADLINE_MS;
     this.startupDeadline = raw.setTimeout(
@@ -238,6 +257,45 @@ class RelayConnection {
     return phase.kind === "relay" || phase.kind === "upstream-startup" ? phase.realKey?.processId : undefined;
   }
 
+  cancelTarget(key: BackendKey, binding: PostgresProxyBinding): Promise<void> | undefined {
+    if (this.binding !== binding || key.processId !== this.syntheticPid) return;
+    const secret = Buffer.alloc(4);
+    secret.writeInt32BE(key.secret);
+    if (!timingSafeEqual(secret, this.syntheticSecret)) return;
+    const phase = this.phase;
+    if (phase.kind !== "relay" || phase.gated === undefined || this.left || phase.unit?.state !== "sent") return;
+    const unit = phase.unit;
+    const upstream = net.connect({ path: this.options.socketPath });
+    this.cancels.add(upstream);
+    let sent = false;
+    let ended = false;
+    const abort = () => upstream.destroy();
+    const deadline = raw.setTimeout(abort, this.options.startupDeadlineMs ?? STARTUP_DEADLINE_MS);
+    upstream.once("connect", () => {
+      if (this.phase !== phase || phase.unit !== unit || unit.state !== "sent" || this.left) {
+        upstream.destroy();
+        return;
+      }
+      sent = true;
+      upstream.write(buildCancelRequest(phase.realKey));
+    });
+    upstream.once("data", abort);
+    upstream.once("error", abort);
+    upstream.once("end", () => {
+      ended = true;
+      upstream.end();
+    });
+    return new Promise<void>((resolve) => {
+      upstream.once("close", (hadError) => {
+        raw.clearTimeout(deadline);
+        if (sent && (!ended || hadError)) this.destroy();
+        this.cancels.delete(upstream);
+        if (this.phase === phase) this.sendNext();
+        resolve();
+      });
+    });
+  }
+
   private upstream(): net.Socket | undefined {
     const phase = this.phase;
     if (phase.kind === "upstream-startup" || phase.kind === "relay") return phase.upstream;
@@ -250,6 +308,9 @@ class RelayConnection {
     const upstream = this.upstream();
     const pid = this.backendPid;
     this.phase = { kind: "closed" };
+    this.releaseStartup?.();
+    this.releaseStartup = undefined;
+    for (const socket of this.cancels) socket.destroy();
     if (phase.kind === "relay") {
       phase.asserted?.release?.();
       phase.gated?.close(new Error("tear: PostgreSQL connection closed"));
@@ -290,6 +351,7 @@ class RelayConnection {
    */
   private leave(): void {
     const phase = this.phase;
+    if (phase.kind === "cancel") return;
     if (phase.kind !== "relay" || phase.gated === undefined) {
       this.destroy();
       return;
@@ -323,13 +385,28 @@ class RelayConnection {
 
   private fatal(code: string, message: string): void {
     if (this.phase.kind === "closed") return;
+    const detail = "tear: " + message;
+    if (code === "0A000" && this.phase.kind === "relay" && this.binding.gates !== undefined) {
+      this.binding.onRefusal?.(detail);
+    }
     // Inside a backend message the client would read the FATAL as part of that message.
     if (this.partialReply) {
       this.destroy();
       return;
     }
-    this.client.write(buildErrorResponse({ severity: "FATAL", code, message: "tear: " + message }));
+    this.client.write(buildErrorResponse({ severity: "FATAL", code, message: detail }));
     this.finish();
+  }
+
+  private refuseStatement(statements: ReturnType<typeof splitStatements>): boolean {
+    for (const [first] of statements) {
+      if (first?.kind !== "word") continue;
+      const verb = first.text.toUpperCase();
+      if (verb !== "COPY" && verb !== "LISTEN") continue;
+      this.fatal("0A000", verb + " is not supported; use ordinary queries instead");
+      return true;
+    }
+    return false;
   }
 
   private onClientData(chunk: Buffer): void {
@@ -339,7 +416,7 @@ class RelayConnection {
         if (remainder === undefined) return;
         chunk = remainder;
       }
-      if (this.phase.kind === "closed") return;
+      if (this.phase.kind === "closed" || this.phase.kind === "cancel") return;
       for (const span of this.frontend.push(chunk)) {
         this.onFrontendSpan(span);
         if (this.client.writableEnded || this.left) return;
@@ -364,6 +441,14 @@ class RelayConnection {
       }
       const { packet, end } = result;
       bytes = bytes.subarray(end);
+      if (packet.kind === "CancelRequest") {
+        raw.clearTimeout(this.startupDeadline);
+        this.phase = { kind: "cancel" };
+        const pending = this.cancel(packet);
+        if (pending === undefined) this.finish();
+        else void pending.then(() => this.finish());
+        return;
+      }
       if (packet.kind === "SSLRequest" || packet.kind === "GSSENCRequest") {
         this.client.write(REFUSE_ENCRYPTION);
         continue;
@@ -372,6 +457,9 @@ class RelayConnection {
         this.fatal("0A000", "unsupported PostgreSQL startup packet");
         return;
       }
+
+      this.releaseStartup?.();
+      this.releaseStartup = undefined;
 
       const { parameters } = packet;
       const values = new Map(parameters);
@@ -432,6 +520,7 @@ class RelayConnection {
         if (this.binding.gates !== undefined) {
           const sql = readQuery(message.subarray(5));
           const statements = splitStatements(sql);
+          if (this.refuseStatement(statements)) return;
           const timeoutTrigger = statements.some(isTimeoutTrigger);
           if (timeoutTrigger && statements.length > 1) {
             this.fatal("0A000", "a multi-statement Query with a timeout trigger is not supported; send the SET as its own query");
@@ -454,11 +543,16 @@ class RelayConnection {
       case "S": {
         const sync = this.frontendMessage.push(span);
         if (sync === undefined) break;
-        this.enqueue(this.batches.end(sync));
+        const unit = this.batches.end(sync);
+        if (this.binding.gates !== undefined && unit.steps.some((step) =>
+          step.type === "P" && this.refuseStatement(splitStatements(step.sql)))) return;
+        this.enqueue(unit);
         break;
       }
-      default:
-        this.fatal("0A000", "only Query, Parse, Bind, Describe, Execute, Close, Sync and Terminate messages are supported");
+      default: {
+        const feature = UNSUPPORTED_FRONTEND[span.type] ?? "unknown frontend message";
+        this.fatal("0A000", feature + " is not supported; send Query or a batch ending with Sync instead");
+      }
     }
   }
 
@@ -481,7 +575,7 @@ class RelayConnection {
 
   private sendNext(): void {
     const phase = this.phase;
-    if (phase.kind !== "relay" || !phase.ready || this.left || phase.unit !== undefined || phase.asserted !== undefined) return;
+    if (phase.kind !== "relay" || !phase.ready || this.left || this.cancels.size > 0 || phase.unit !== undefined || phase.asserted !== undefined) return;
     // Only the free connection can re-assert. In particular, a late cancel must have returned.
     // In status E, an idle timeout can still fire until the client rolls back.
     if (phase.needsTimeoutAssert && phase.status !== "E") {
@@ -594,13 +688,17 @@ class RelayConnection {
     const starting = this.phase.kind === "upstream-startup";
     try {
       for (const span of this.backend.push(chunk)) {
+        const copy = span.type === "G" || span.type === "H" || span.type === "W";
+        if (copy || (span.type === "A" && this.binding.gates !== undefined)) {
+          if (this.phase.kind === "relay" && this.phase.unit !== undefined) this.phase.unit.error ??= "0A000";
+          this.partialReply = partial;
+          if (writes.length > 0 && !this.left) this.client.write(Buffer.concat(writes));
+          this.fatal("0A000", copy
+            ? "COPY is not supported; use ordinary queries instead"
+            : "NotificationResponse is not supported; use queries to read changes instead");
+          return;
+        }
         switch (span.type) {
-          case "G":
-          case "H":
-          case "W":
-            writes.push(buildErrorResponse({ severity: "FATAL", code: "0A000", message: "tear: COPY is not supported" }));
-            close = true;
-            break;
           case "R":
           case "S":
           case "K":
@@ -716,7 +814,7 @@ class RelayConnection {
       case "K":
         if (phase.kind !== "upstream-startup") throw new ProtocolError("unexpected BackendKeyData");
         phase.realKey = readBackendKeyData(body);
-        message = buildBackendKeyData({ processId: this.syntheticPid, secret: randomBytes(4).readInt32BE() });
+        message = buildBackendKeyData({ processId: this.syntheticPid, secret: this.syntheticSecret.readInt32BE() });
         break;
       case "Z": {
         const status = readReadyForQuery(body);
@@ -799,6 +897,18 @@ export class PostgresProxyListener {
           const work = this.retireBackends?.([pid]);
           if (work !== undefined) this.trackExit(work);
           return work;
+        },
+        (key) => {
+          if (this.binding === binding && binding.gates !== undefined) {
+            for (const target of this.connections) {
+              const pending = target.cancelTarget(key, binding);
+              if (pending !== undefined) {
+                this.trackExit(pending);
+                return pending;
+              }
+            }
+          }
+          return undefined;
         },
       );
       this.connections.add(relay);

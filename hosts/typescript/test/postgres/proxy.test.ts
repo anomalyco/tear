@@ -1,14 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import net from "node:net";
-import { join } from "node:path";
 import { Client } from "pg";
 import { postgresServer, type PostgresHost, type PostgresTrial } from "../../src/db/index.ts";
-import { DbGates } from "../../src/db/gates.ts";
+import type { DbGates } from "../../src/db/gates.ts";
 import {
-  buildAuthenticationOk,
-  buildBackendKeyData,
   buildBind,
   buildClose,
   buildDescribe,
@@ -24,11 +18,8 @@ import {
   buildTerminate,
   readErrorResponse,
   readParameterStatus,
-  readQuery,
-  readStartupPacket,
 } from "../../src/db/postgres/protocol.ts";
-import { PostgresProxyListener } from "../../src/db/postgres/proxy.ts";
-import { postgresDialect } from "../../src/db/postgres/sql.ts";
+import { readPeerQuery, withPeer } from "./peer.ts";
 import { Wire } from "./wire.ts";
 
 const describePostgres = process.env["TEAR_POSTGRES"] ? describe : describe.skip;
@@ -648,76 +639,6 @@ describePostgres("PostgreSQL extended query gates (requires TEAR_POSTGRES)", () 
     expect(released(trial.gates)).toEqual(["c1: UPDATE accounts; SELECT accounts"]);
   });
 });
-
-/** A PostgreSQL peer whose replies the test controls at each unit boundary. */
-async function withPeer(
-  run: (client: Wire, peer: Wire, socket: net.Socket, gates: DbGates) => Promise<void>,
-  options: {
-    readonly waiting?: () => boolean;
-    readonly interrupted?: (serverId: string) => void;
-    readonly quietWindowMs?: number;
-  } = {},
-): Promise<void> {
-  const dir = mkdtempSync(join(process.env["TMPDIR"] || "/tmp", "peer-"));
-  const socketPath = join(dir, "pg.sock");
-  const upstream = net.createServer();
-  const gates = new DbGates({ dialect: postgresDialect, quietWindowMs: options.quietWindowMs });
-  const proxy = new PostgresProxyListener({ socketPath, user: "app", database: "app", password: "test" });
-  let client: Wire | undefined;
-  let socket: net.Socket | undefined;
-  try {
-    upstream.listen(socketPath);
-    await once(upstream, "listening");
-    const accepted = once(upstream, "connection");
-    proxy.beginTrial({
-      gates,
-      probe: {
-        track: async () => {},
-        untrack: async () => {},
-        snapshot: async () => ({ waiting: new Set(options.waiting?.() ? ["4321"] : []), edges: [] }),
-        interrupt: async (serverId) => {
-          options.interrupted?.(serverId);
-          return "sent";
-        },
-        pendingInterrupt: () => undefined,
-        close: () => {},
-      },
-    });
-    client = await Wire.connect(await proxy.listen());
-    client.send(buildStartupMessage([["user", "app"], ["database", "app"]]));
-    expect((await client.next()).type).toBe("R");
-    client.send(buildPasswordMessage("test"));
-
-    [socket] = await accepted as [net.Socket];
-    socket.setTimeout(2_500, () => socket?.destroy(new Error("Peer: socket timed out")));
-    const peer = new Wire(socket);
-    expect(readStartupPacket(await peer.startup())?.packet.kind).toBe("StartupMessage");
-    peer.send(Buffer.concat([
-      buildAuthenticationOk(),
-      buildBackendKeyData({ processId: 4321, secret: 84 }),
-      buildReadyForQuery("I"),
-    ]));
-    // The proxy's session-start assert: the client is ready when the server answered it.
-    await readPeerQuery(peer);
-    peer.send(buildReadyForQuery("I"));
-    for (const type of ["R", "K", "Z"]) expect((await client.next()).type).toBe(type);
-
-    await run(client, peer, socket, gates);
-  } finally {
-    client?.destroy();
-    socket?.destroy();
-    await proxy.close();
-    gates.teardown();
-    await new Promise<void>((resolve) => upstream.close(() => resolve()));
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-async function readPeerQuery(peer: Wire): Promise<string> {
-  const { type, body } = await peer.next();
-  expect(type).toBe("Q");
-  return readQuery(body);
-}
 
 const COMMAND_COMPLETE = Buffer.from("430000000d53454c454354203100", "hex");
 

@@ -212,7 +212,7 @@ What `result` holds by op:
 | `settle` | The node's snapshot as raw JSON (or `null`). |
 | `open`, `turn`, `evict`, `close` | none (`ok: true`). |
 
-`TestInfo` is `{ id, description?, maxSteps?, bug?, services?: string[], hosts: string[], concurrency?, allowPending?, processes? }`. `id` is required and unique in a `describe`; `hosts` names every host the test composes, in declaration order; `maxSteps` is at least 1; `concurrency` is 2 or more when present; `processes` is at least 1 and says how many processes a run holds: the host process plus anything it declares beside itself, such as a `mysqlServer()` host's owned `mysqld` (absent is 1). `tear test --jobs` counts a test as that many processes.
+`TestInfo` is `{ id, description?, maxSteps?, bug?, services?: string[], hosts: string[], concurrency?, allowPending?, processes? }`. `id` is required and unique in a `describe`; `hosts` names every host the test composes, in declaration order; `maxSteps` is at least 1; `concurrency` is 2 or more when present; `processes` is at least 1 and says how many processes a run holds: the host process plus anything it declares beside itself, such as a `mysqlServer()` host's `mysqld` or a `postgresServer()` host's postmaster and guard (absent is 1). `tear test --jobs` counts a test as that many processes.
 
 `ChoiceWire` is one of:
 

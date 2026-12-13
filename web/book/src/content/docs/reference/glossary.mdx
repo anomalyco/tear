@@ -29,7 +29,7 @@ Short definitions of the terms used across this book, in alphabetical order. Eac
 
 **Ctx.** What a host's hooks see of the trial: the seed, the planted bug, the fake services' URLs, the data, shared and record directories, and (for a virtual clock) the clock. The test's own hooks see the [World](/tear-docs/mbt/writing-tests/#the-world-w), not `ctx`. See [Writing a test](/tear-docs/mbt/writing-tests/#the-world-w) and [Rust API](/tear-docs/reference/rust-api/#hostctx).
 
-**Database gate.** A choice point at a statement the app's database client is about to send: `DbGates` from `@anomaly/tear/host/db` holds each statement at the head of its connection until tear picks it, on the `db` decision stream (`db:app` for a local host). A MySQL proxy host (`mysqlServer()`) supplies the gates and the server; `gateMysql2` applies the same gates in a client. See [Database races](/tear-docs/mbt/databases/).
+**Database gate.** `DbGates` from `@anomaly/tear/host/db` holds the next gated unit on each connection until tear picks it. The choice goes on the `db` decision stream (`db:app` for a local host). A MySQL (`mysqlServer()`) or PostgreSQL (`postgresServer()`) proxy host supplies the gates and the server; `gateMysql2` applies the same gates in a client. See [Database races](/tear-docs/mbt/databases/).
 
 **Deterministic system.** Several process hosts run as one program on one clock, one seed and one switch: a `*.system.ts` test. See [Deterministic systems](/tear-docs/mbt/systems/).
 
@@ -67,6 +67,8 @@ Short definitions of the terms used across this book, in alphabetical order. Eac
 
 **MySQL proxy host.** `mysqlServer()` from `@anomaly/tear/host/db`: a host that owns an unmodified `mysqld` and runs a MySQL wire proxy in the host process, so the app connects to `trial.url` and every statement on every connection becomes a `db` choice point. The app's client is not patched. See [Database races](/tear-docs/mbt/databases/).
 
+**PostgreSQL proxy host.** `postgresServer()` from `@anomaly/tear/host/db` owns an unmodified PostgreSQL server and runs a wire proxy in the host process. The app connects to `trial.url` with its usual client. Each nonempty simple `Query` or extended batch through `Sync` containing `Execute` gives one `db` choice. See [Database races](/tear-docs/mbt/databases/).
+
 **Node.** One app inside a system, such as `client`, `server` or `do:Inventory/concert-42`. A host holds one or more nodes. See [Nodes and hosts](/tear-docs/mbt/systems/).
 
 **Observation guard.** The read-only context `choices`, `check` and `observe` run in: a virtual clock only reads the trial's time, and scheduling work there fails with `settle-did-work`. See [Quiet and observation](/tear-docs/mbt/systems/).
@@ -78,6 +80,8 @@ Short definitions of the terms used across this book, in alphabetical order. Eac
 **Optional state.** The reference state a test may keep, `w.state` (Rust `World::state`, Swift `World.state`): made by `state()` at open, updated by `act` and `reply`, compared in `check`. Omit it when the app itself is oracle enough. See [Optional state](/tear-docs/mbt/writing-tests/#optional-state).
 
 **Owned server.** The unmodified `mysqld` a MySQL proxy host starts for its host process: found through `TEAR_MYSQLD` or on `PATH`, 8.4.3 or newer, on tmpfs, one database per trial reset at `open`, and an ungated admin URL for seeding and observation. See [The owned server](/tear-docs/mbt/databases/#the-owned-server).
+
+**PostgreSQL server.** The unmodified PostgreSQL server a PostgreSQL proxy host starts for its host process: found through `TEAR_POSTGRES` or the `binary` option, version 16 or newer, with a database for each trial. See [Database races](/tear-docs/mbt/databases/).
 
 **PCT.** Probabilistic concurrency testing: a schedule that deviates at a bounded number of choice points drawn early in a step. `--schedule pct` or `pct:<depth>`. See [Schedules](/tear-docs/mbt/hosts/).
 

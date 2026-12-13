@@ -264,12 +264,17 @@ describePostgres("PostgreSQL trial end", () => {
       wire.send(Buffer.from([0x46, 0, 0, 0, 4]));
       expect((await wire.next()).type).toBe("E");
       expect(await wire.nextOrClose()).toBeNull();
-      expect(await trial.gates.settle()).toMatchObject({ settled: false, pendingIo: ["c1: retire"] });
+      const refusal = "tear: FunctionCall is not supported; send Query or a batch ending with Sync instead";
+      expect(await trial.gates.settle()).toMatchObject({
+        settled: false,
+        reason: "io",
+        pendingIo: [refusal, "c1: retire"],
+      });
       expect(await appBackends(directory)).toEqual([pid!]);
       process.kill(pid!, "SIGCONT");
       stopped = undefined;
       trial.gates.resume();
-      expect(await trial.gates.settle()).toMatchObject({ settled: true, pendingIo: [] });
+      expect(await trial.gates.settle()).toMatchObject({ settled: false, reason: "io", pendingIo: [refusal] });
       expect(await appBackends(directory)).toEqual([]);
     } finally {
       if (stopped !== undefined && alive(stopped)) process.kill(stopped, "SIGCONT");

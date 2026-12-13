@@ -34,7 +34,7 @@ Set `TEAR_BIN=/path/to/tear` to override the bundled platform binary.
 | `@anomaly/tear/pbt` | Property-based testing (`gen`, `property`, `checkProperty`) + `/pbt/bun`, `/pbt/vitest`, `/pbt/jest`, `/pbt/node` |
 | `@anomaly/tear/mbt` | Writing tests: `test`, `host`, `env`, `service`, `choice`, `g`, `expect`, `assert`, `knownBug`, `reply` |
 | `@anomaly/tear/host` | Test runtime, generators and adapters (`/host/test`, `/host/gen`, `/host/js`, `/host/builtins`, `/host/effect`, `/host/system`, `/host/record`) |
-| `@anomaly/tear/host/db` | Database scheduling: `mysqlServer` (an owned MySQL server behind a gated proxy), `dbGates` and `gateMysql2` |
+| `@anomaly/tear/host/db` | Database scheduling: `mysqlServer` (an owned MySQL server behind a gated proxy), `postgresServer` (an owned PostgreSQL server behind a gated proxy), `dbGates` and `gateMysql2` |
 | `@anomaly/tear/dst` | DST runtime (`dst`, `openTest(test)` over local hosts, `openSystem`, `openComponent`) |
 | `@anomaly/tear/bun` | Bun `bun test` DST runner (`preload = ["@anomaly/tear/bun/preload"]` in `bunfig.toml`) |
 | `@anomaly/tear/vitest` | Vitest 5 custom DST pool (`tearPool()`) |

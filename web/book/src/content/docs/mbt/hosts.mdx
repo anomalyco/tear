@@ -103,7 +103,7 @@ A host written with another language's helper is a process host too: a Rust crat
 |---|---|---|---|
 | Virtual clock for the app's timers | `clock: "virtual"`, `env.advance` | yes | yes, through `horizonMs` and `env.advance` |
 | Scheduler for the app's own tasks | `scheduler(app)` | yes | yes, from the adapter |
-| Order of database statements | `scheduler(app)` with a MySQL proxy host (`mysqlServer`) | yes | no: the `db` stream is on the wire, its adapters don't gate yet |
+| Order of database statements | `scheduler(app)` with a MySQL (`mysqlServer`) or PostgreSQL (`postgresServer`) proxy host | yes | no: the `db` stream is on the wire, its adapters don't gate yet |
 | A server the host owns, counted by `--jobs` | `declareExtraProcesses(n)` from `@anomaly/tear/host` | yes | yes |
 | Concurrent steps | `concurrency`, `round` | yes | yes |
 | Wait for work the helper can't see | `settle(app, ctx)` | yes | adapter-specific |
@@ -310,7 +310,7 @@ Swift hosts don't take a scheduler. An app that needs its own task order should 
 
 ### Database gates
 
-`DbGates` from `@anomaly/tear/host/db` orders the app's database statements instead of its tasks: its stream is `db`. `mysqlServer()` is the host that puts one in front of an app: it starts an unmodified MySQL server tear owns, runs a wire proxy in the host process, and gives each trial a URL and fresh gates. Every gated statement at the head of a physical connection becomes a choice point, and a statement the server blocks on a lock is noticed through `performance_schema` rather than hanging the trial.
+`DbGates` from `@anomaly/tear/host/db` orders the app's database work instead of its tasks: its stream is `db`. `mysqlServer()` starts an unmodified MySQL server tear owns, runs a wire proxy in the host process, and gives each trial a URL and fresh gates. Every gated command at the head of a physical connection becomes a choice point, and a statement the server blocks on a lock is noticed through `performance_schema` rather than hanging the trial. `postgresServer()` provides the same host-owned server shape for PostgreSQL. It schedules a nonempty simple `Query` or an extended batch through `Sync` containing `Execute` as one unit.
 
 ```ts title="examples/mysql-host-ts/bank.tear.ts (excerpt)"
 import { mysqlServer } from "@anomaly/tear/host/db";
@@ -333,7 +333,7 @@ export const bankHost = host<Bank, Action, Reply, Snap>({
 });
 ```
 
-It doesn't run the app's tasks, so it may be returned alone with `clock: "virtual"`, or beside a task scheduler: `scheduler: (app) => [app.tasks, app.trial.gates]`. For a server you do not own, `dbGates()` and `gateMysql2(pool, gates)` gate a mysql2 client in place instead. The [database races page](/tear-docs/mbt/databases/) covers the model, the labels, the owned server and the MySQL requirements.
+It doesn't run the app's tasks, so it may be returned alone with `clock: "virtual"`, or beside a task scheduler: `scheduler: (app) => [app.tasks, app.trial.gates]`. For a server you do not own, `dbGates()` and `gateMysql2(pool, gates)` gate a mysql2 client in place instead. The [database races page](/tear-docs/mbt/databases/) covers the model, the labels, the owned server and the MySQL and PostgreSQL requirements.
 
 ## Concurrency
 

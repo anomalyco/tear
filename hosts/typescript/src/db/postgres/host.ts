@@ -8,6 +8,7 @@
  * observation use `trial.adminUrl` or `trial.query`, which are never a choice point.
  */
 import { randomBytes } from "node:crypto";
+import type { SchedulerSettle } from "../../index.ts";
 import { declareExtraProcesses } from "../../processes.ts";
 import { raw } from "../../system/raw.ts";
 import { DbGates, DEFAULT_DEADLOCK_GRACE_MS, defaultIoDeadlineMs, type DbGatesOptions } from "../gates.ts";
@@ -137,6 +138,16 @@ export function postgresServer(options: PostgresHostOptions = {}): PostgresHost 
   return new PostgresHost(options);
 }
 
+class PostgresGates extends DbGates {
+  refusal?: string;
+
+  override async settle(): Promise<SchedulerSettle> {
+    const outcome = await super.settle();
+    if (this.refusal === undefined || outcome.reason === "teardown") return outcome;
+    return { settled: false, reason: "io", pendingIo: [this.refusal, ...outcome.pendingIo], nextTimerNs: null };
+  }
+}
+
 export class PostgresHost {
   private readonly options: PostgresHostOptions;
   private readonly database: string;
@@ -179,7 +190,7 @@ export class PostgresHost {
     // The reset saw no session on the template. Setup is over, so none can come after this.
     await running.template.endTrial();
 
-    const gates = new DbGates(gatesOptions);
+    const gates = new PostgresGates(gatesOptions);
     const deadlineMs = gatesOptions.ioDeadlineMs ?? defaultIoDeadlineMs(process.env);
     const probe = scopedLockProbe({
       socketPath: running.target.socketPath,
@@ -187,7 +198,7 @@ export class PostgresHost {
       ioDeadlineMs: deadlineMs,
       onOutcomeUnknown: (serverId) => running.gated.retire(serverId),
     });
-    running.gated.beginTrial({ gates, probe });
+    running.gated.beginTrial({ gates, probe, onRefusal: (message) => { gates.refusal ??= message; } });
     running.admin.beginTrial();
 
     const generation = ++this.generation;

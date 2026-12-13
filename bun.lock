@@ -104,6 +104,20 @@
         "typescript": "5.9.3",
       },
     },
+    "examples/postgres-host-ts": {
+      "name": "tear-example-postgres-host-ts",
+      "version": "0.1.0",
+      "dependencies": {
+        "@anomaly/tear": "workspace:*",
+        "drizzle-orm": "0.45.4",
+        "pg": "8.16.3",
+      },
+      "devDependencies": {
+        "@types/bun": "1.4.2",
+        "@types/pg": "8.16.0",
+        "typescript": "5.9.3",
+      },
+    },
     "examples/query-cache-ts": {
       "name": "tear-example-query-cache-ts",
       "version": "0.1.0",
@@ -1230,6 +1244,8 @@
     "tear-example-mysql-host-ts": ["tear-example-mysql-host-ts@workspace:examples/mysql-host-ts"],
 
     "tear-example-node-http-race": ["tear-example-node-http-race@workspace:examples/node-http-race"],
+
+    "tear-example-postgres-host-ts": ["tear-example-postgres-host-ts@workspace:examples/postgres-host-ts"],
 
     "tear-example-query-cache-ts": ["tear-example-query-cache-ts@workspace:examples/query-cache-ts"],
 

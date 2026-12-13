@@ -21,7 +21,7 @@ The examples are the reference for the shapes a test takes:
 
 ## Local-host tests in TypeScript
 
-These open the real app in a local host, read it in `choices`, send actions, assert each reply, and keep optional state only where it is the oracle (`w.state`). `examples/db-gates-ts` also needs a MySQL 8 server; point `TEAR_MYSQL_URL` at a scratch database. `examples/mysql-host-ts` needs no server: `mysqlServer()` owns one, found through `TEAR_MYSQLD` or on `PATH` (MySQL 8.4.3 or newer).
+These open the real app in a local host, read it in `choices`, send actions, assert each reply, and keep optional state only where it is the oracle (`w.state`). `examples/db-gates-ts` also needs a MySQL 8 server; point `TEAR_MYSQL_URL` at a scratch database. `examples/mysql-host-ts` needs no server: `mysqlServer()` owns one, found through `TEAR_MYSQLD` or on `PATH` (MySQL 8.4.3 or newer). `examples/postgres-host-ts` needs no server: `postgresServer()` owns one, found through `TEAR_POSTGRES`.
 
 | Example | Test ids | What it demonstrates |
 |---|---|---|
@@ -33,6 +33,7 @@ These open the real app in a local host, read it in `choices`, send actions, ass
 | `examples/ledger/hosts/typescript` | `ledger-ts` | The ledger test in TypeScript, beside the TypeScript ledger. `concurrency: 2` starts two deposits together, and `check` compares the balance with the oracle, catching the lost update. |
 | `examples/db-gates-ts` | `bank-db-gates` | A bank on mysql2 with drizzle on top, against a real MySQL server. `DbGates` from `@anomaly/tear/host/db` schedules the statements of two withdrawals in one step: with a plain `SELECT` both pass the balance check (`double-spend`), and with `SELECT ... FOR UPDATE` the second waits on the server. Needs `TEAR_MYSQL_URL`. |
 | `examples/mysql-host-ts` | `bank-mysql-host` | The same bank through the MySQL proxy host. `mysqlServer()` owns an unmodified `mysqld`, gives each trial a gated URL and a reset database, and returns `trial.gates` from the host's `scheduler`. The app is a drizzle/mysql2 pool on `trial.url`; nothing in it is patched. The planted `double-spend` is found, shrunk and replayed through the proxy. Needs `TEAR_MYSQLD` or `mysqld` on `PATH` (8.4.3 or newer). |
+| `examples/postgres-host-ts` | `bank-postgres-host` | The bank through the PostgreSQL proxy host. `postgresServer()` owns an unmodified PostgreSQL server, gives each trial a gated URL and reset database, and returns `trial.gates` from the host's `scheduler`. The app uses `pg` on `trial.url`; nothing in it is patched. The planted `double-spend` is found, shrunk and replayed through the proxy. Needs PostgreSQL 16 or newer through `TEAR_POSTGRES`. |
 
 ```sh
 tear test examples/rare-path-ts/rare-path.tear.ts --seed 3 --runs 300 --plant-bug
@@ -44,6 +45,7 @@ export TEAR_MYSQL_URL=mysql://root:tear@127.0.0.1:3306/tear
 tear test examples/db-gates-ts/bank.tear.ts --plant-bug --schedule pct --runs 100
 export TEAR_MYSQLD=/opt/mysql-8.4/bin/mysqld
 tear test examples/mysql-host-ts/bank.tear.ts --plant-bug --schedule random --runs 100
+tear test examples/postgres-host-ts/bank.tear.ts --plant-bug --schedule random --runs 100
 tear test examples/mysql-host-ts/bank.tear.ts --fixed --schedule random --runs 100
 ```
 

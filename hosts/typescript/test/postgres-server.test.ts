@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { connectPostgres } from "../src/db/postgres/client.ts";
 import {
   PostgresServer,
   signalSetupGroup,
@@ -113,14 +114,19 @@ describePostgres("owned PostgreSQL server (requires TEAR_POSTGRES)", () => {
 
   // Catches: postgres opens a TCP listener, even if the configuration file disables it
   test("starts a live postgres with a Unix socket in a private directory and no TCP listener", async () => {
-    const { pid, directory, socketPath } = await start(makeServer());
+    const { pid, directory, socketPath, user } = await start(makeServer());
     expect(alive(pid)).toBe(true);
     expect(path.dirname(socketPath)).toBe(directory);
     expect(statSync(directory).mode & 0o777).toBe(0o700);
     expect(statSync(socketPath).isSocket()).toBe(true);
     expect(statSync(socketPath).mode & 0o777).toBe(0o700);
-    const settings = readFileSync(path.join(directory, "data", "postgresql.conf"), "utf8");
-    expect(settings.split("\n").filter((line) => line.startsWith("listen_addresses"))).toEqual(["listen_addresses = ''"]);
+    const client = await connectPostgres({ socketPath, user, database: "postgres" });
+    try {
+      const [settings] = await client.query("SHOW listen_addresses");
+      expect(settings.rows).toEqual([[""]]);
+    } finally {
+      await client.close();
+    }
     const pidFile = readFileSync(path.join(directory, "data", "postmaster.pid"), "utf8").split("\n");
     expect(pidFile[5]).toBe(""); // Line 6 records the effective TCP listen address.
   });
