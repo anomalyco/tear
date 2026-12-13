@@ -498,7 +498,7 @@ impl SystemFile {
         };
         let sys = self.config()?;
         let mut peers: Vec<&SystemConfig> = opts.schedule_systems.iter().collect();
-        if !peers.iter().any(|s| *s == &sys) {
+        if !peers.contains(&&sys) {
             peers.push(&sys);
         }
         validate_schedule_nodes(&opts.schedule, &peers).map_err(|e| {
