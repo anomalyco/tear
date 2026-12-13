@@ -893,23 +893,33 @@ pub(crate) async fn run_single_trial(
                             Some(index),
                             HostError::assertion(failure.clone()),
                         );
-                        if let Some(kind_ref) = &kind {
-                            if matches!(kind_ref, GuidedFailureKind::KnownBug { .. }) {
-                                step_failures = vec![step_failure(kind_ref)];
-                            } else {
-                                step_failures = checked
-                                    .failures
-                                    .iter()
-                                    .map(|f| {
+                        if kind.is_some() {
+                            step_failures = checked
+                                .failures
+                                .iter()
+                                .map(|f| {
+                                    if f.known_bug {
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .filter(|n| !n.is_empty())
+                                            .unwrap_or_else(|| "check".to_owned());
+                                        let issue = f.issue.clone().filter(|i| !i.is_empty());
+                                        step_failure(&GuidedFailureKind::KnownBug {
+                                            step: Some(index),
+                                            name,
+                                            issue,
+                                        })
+                                    } else {
                                         let info = failure_info("check", "check", f);
                                         StepFailure {
                                             name: info.name,
                                             operator: info.operators[0].clone(),
                                             message: f.message.clone(),
                                         }
-                                    })
-                                    .collect();
-                            }
+                                    }
+                                })
+                                .collect();
                         }
                         step_failure_kind = kind;
                     }

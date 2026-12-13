@@ -5,7 +5,7 @@
 mod single;
 
 use serde_json::{json, Value};
-use single::{choice, known, known_with_issue, Did, FakeApp};
+use single::{choice, known, known_with_issue, named, Did, FakeApp};
 use tear_mbt_core::guided::GuidedFailureKind;
 use tear_mbt_core::run::{HostError, Idle, Opened};
 use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, TestInfo};
@@ -62,6 +62,7 @@ impl FakeApp for Late {
 struct LateInPhase {
     phase: &'static str,
     acted: bool,
+    mixed_check: bool,
 }
 
 impl FakeApp for LateInPhase {
@@ -114,7 +115,11 @@ impl FakeApp for LateInPhase {
 
     fn check(&mut self) -> Vec<FailureWire> {
         if self.phase == "check" && self.acted {
-            vec![known("late-check")]
+            let mut failures = vec![known("late-check")];
+            if self.mixed_check {
+                failures.push(named("ordinary-check", "the ordinary check failed"));
+            }
+            failures
         } else {
             Vec::new()
         }
@@ -299,6 +304,34 @@ fn run_labels_a_check_known_bug_step_like_its_origin() {
         failure.steps[0].failures[0].operator, failure.origin.operator,
         "the step operator matches the origin"
     );
+}
+
+#[test]
+fn run_records_mixed_check_failures_in_order_keeping_the_known_bug_origin() {
+    let mut host = single::Adapter::new(LateInPhase {
+        phase: "check",
+        mixed_check: true,
+        ..LateInPhase::default()
+    });
+    let report = run_guided(
+        &mut host,
+        &config().with_masks(Masks::Run).without_shrinking(),
+    );
+    let failure = report.failure.expect("a known bug under run fails");
+    assert_eq!(failure.origin.operator, "known-bug:late-check");
+    assert_eq!(failure.steps.len(), 1, "{:?}", failure.steps);
+    let operators: Vec<&str> = failure.steps[0]
+        .failures
+        .iter()
+        .map(|f| f.operator.as_str())
+        .collect();
+    assert_eq!(
+        operators,
+        ["known-bug:late-check", "assert:ordinary-check"],
+        "{:?}",
+        failure.steps[0].failures
+    );
+    assert_eq!(failure.steps[0].failures[1].name, "ordinary-check");
 }
 
 #[test]

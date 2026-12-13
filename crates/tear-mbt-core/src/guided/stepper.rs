@@ -491,23 +491,33 @@ async fn run_stepper(mut port: Port, ctrl: CtrlExchange, cfg: &GuidedConfig<'_>,
                             Some(index),
                             HostError::assertion(f.clone()),
                         );
-                        if let Some(kind_ref) = &kind {
-                            if matches!(kind_ref, GuidedFailureKind::KnownBug { .. }) {
-                                step_failures = vec![step_failure(kind_ref)];
-                            } else {
-                                step_failures = checked
-                                    .failures
-                                    .iter()
-                                    .map(|f| {
+                        if kind.is_some() {
+                            step_failures = checked
+                                .failures
+                                .iter()
+                                .map(|f| {
+                                    if f.known_bug {
+                                        let name = f
+                                            .name
+                                            .clone()
+                                            .filter(|n| !n.is_empty())
+                                            .unwrap_or_else(|| "check".to_owned());
+                                        let issue = f.issue.clone().filter(|i| !i.is_empty());
+                                        step_failure(&GuidedFailureKind::KnownBug {
+                                            step: Some(index),
+                                            name,
+                                            issue,
+                                        })
+                                    } else {
                                         let info = failure_info("check", "check", f);
                                         StepFailure {
                                             name: info.name,
                                             operator: info.operators[0].clone(),
                                             message: f.message.clone(),
                                         }
-                                    })
-                                    .collect();
-                            }
+                                    }
+                                })
+                                .collect();
                         }
                         failure = kind;
                     }
@@ -671,6 +681,7 @@ mod tests {
         done: bool,
         break_check: bool,
         known_check: bool,
+        mixed_check: bool,
         fail_boot_check: bool,
         bad_boot_choice: bool,
         masked_boot_choice: bool,
@@ -716,6 +727,22 @@ mod tests {
                     issue: None,
                 }
             }
+        }
+
+        fn check_failures(&self) -> Vec<crate::test::FailureWire> {
+            let mut failures = vec![self.check_failure()];
+            if self.mixed_check {
+                failures.push(crate::test::FailureWire {
+                    name: Some("ordinary-check".to_owned()),
+                    message: "the ordinary check failed".to_owned(),
+                    expected: None,
+                    observed: None,
+                    pattern: None,
+                    known_bug: false,
+                    issue: None,
+                });
+            }
+            failures
         }
     }
 
@@ -804,7 +831,7 @@ mod tests {
                 })),
                 Need::Check { .. } => HostReplyKind::Checked(Ok(Checked {
                     failures: if self.check_fails() {
-                        vec![self.check_failure()]
+                        self.check_failures()
                     } else {
                         Vec::new()
                     },
@@ -983,6 +1010,38 @@ mod tests {
             failure.origin("one").operator,
             "the step operator matches the origin"
         );
+    }
+
+    #[test]
+    fn a_mixed_step_check_keeps_the_ordinary_assertion_after_a_known_bug() {
+        let cfg = GuidedConfig::new()
+            .with_test("one")
+            .with_masks(crate::guided::Masks::Run);
+        let mut stepper = TestStepper::new(&cfg, 1);
+        let mut host = OneStep {
+            break_check: true,
+            known_check: true,
+            mixed_check: true,
+            ..OneStep::default()
+        };
+        let booted = boot(&mut stepper, &mut host);
+        assert!(booted.failure.is_none(), "{:?}", booted.failure);
+        let stepped = step(&mut stepper, &mut host);
+        let failure = stepped.failure.expect("the known bug fails under run");
+        assert_eq!(failure.origin("one").operator, "known-bug:late");
+        let operators: Vec<&str> = stepped
+            .step
+            .failures
+            .iter()
+            .map(|f| f.operator.as_str())
+            .collect();
+        assert_eq!(
+            operators,
+            ["known-bug:late", "assert:ordinary-check"],
+            "{:?}",
+            stepped.step.failures
+        );
+        assert_eq!(stepped.step.failures[1].name, "ordinary-check");
     }
 
     #[test]
