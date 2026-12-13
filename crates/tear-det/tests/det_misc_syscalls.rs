@@ -97,6 +97,14 @@ static int mode_rand(int bad) {
         printf("badflags_sys_len0 r=%ld errno=%d\n", sr, e);
         errno = 0; r = getrandom(bb, 0, 0x9999); e = errno;
         printf("badflags_libc_len0 r=%zd errno=%d\n", r, e);
+        errno = 0; r = getrandom(bb, 16, 0x6); e = errno;
+        printf("combo_libc r=%zd errno=%d\n", r, e);
+        errno = 0; sr = syscall(SYS_getrandom, bb, 16, 0x6); e = errno;
+        printf("combo_sys r=%ld errno=%d\n", sr, e);
+        errno = 0; sr = syscall(SYS_getrandom, bb, 0, 0x6); e = errno;
+        printf("combo_sys_len0 r=%ld errno=%d\n", sr, e);
+        errno = 0; r = getrandom(bb, 0, 0x6); e = errno;
+        printf("combo_libc_len0 r=%zd errno=%d\n", r, e);
     }
     errno = 0; r = getrandom(b2, 8, 0); e = errno;
     printf("draw2 r=%zd errno=%d hex=", r, e); hex8(b2); printf("\n");
@@ -163,6 +171,7 @@ static int mode_vdso(void) {
     if (cr) { errno = 0; r = cr(999, NULL); e = errno; printf("vdso_getres999null r=%ld errno=%d\n", r, e); }
     if (cg) { errno = 0; r = cg(CLOCK_MONOTONIC, &tp); e = errno; printf("vdso_gettime_mono r=%ld errno=%d\n", r, e); }
     if (gr) { unsigned char buf[16]; errno = 0; r = gr(buf, 16, 0x9999, NULL, 0); e = errno; printf("vdso_getrandom_badflags r=%ld errno=%d\n", r, e); }
+    if (gr) { unsigned char buf[16]; errno = 0; r = gr(buf, 16, 0x6, NULL, 0); e = errno; printf("vdso_getrandom_combo r=%ld errno=%d\n", r, e); }
     clockid_t dyn = 0; pthread_getcpuclockid(pthread_self(), &dyn);
     if (cg) { errno = 0; r = cg(dyn, &tp); e = errno; printf("vdso_gettime_dyn r=%ld errno=%d\n", r, e); }
     return 0;
@@ -463,6 +472,7 @@ fn det_clock_ids_and_getrandom_flags_return_einval() {
         "vdso_getres999null r=-22 errno=0",
         "vdso_gettime_mono r=0 errno=0",
         "vdso_getrandom_badflags r=-22 errno=0",
+        "vdso_getrandom_combo r=-22 errno=0",
         "vdso_gettime_dyn r=0 errno=0",
     ] {
         assert!(
@@ -478,6 +488,10 @@ fn det_clock_ids_and_getrandom_flags_return_einval() {
         "badflags_sys r=-1 errno=22",
         "badflags_sys_len0 r=-1 errno=22",
         "badflags_libc_len0 r=-1 errno=22",
+        "combo_libc r=-1 errno=22",
+        "combo_sys r=-1 errno=22",
+        "combo_sys_len0 r=-1 errno=22",
+        "combo_libc_len0 r=-1 errno=22",
     ] {
         assert!(
             bad.contains(needle),

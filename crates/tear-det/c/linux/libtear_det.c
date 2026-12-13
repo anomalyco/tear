@@ -594,10 +594,15 @@ static int fill_det_clock_getres(clockid_t clk_id, struct timespec *tp) {
 
 // getrandom flag validation: only GRND_NONBLOCK (0x1), GRND_RANDOM (0x2),
 // and GRND_INSECURE (0x4) are defined; any other bit is EINVAL on the host,
-// including for zero-length calls (probed). Reject before filling so a bad
-// call never advances the deterministic stream.
+// including for zero-length calls (probed). GRND_RANDOM and GRND_INSECURE
+// together are also EINVAL (both bits set, probed for lengths 0 and 4 on
+// the host). Reject before filling in every path that shares this helper
+// (libc wrapper, seccomp trap, vdso hook) so a rejected call, including a
+// zero-length one, never advances the deterministic stream.
 static bool det_getrandom_flags_valid(unsigned int flags) {
-    return (flags & ~0x7u) == 0;
+    if ((flags & ~0x7u) != 0) return false;
+    if ((flags & 0x2u) != 0 && (flags & 0x4u) != 0) return false;
+    return true;
 }
 
 static int fill_det_gettimeofday(struct timeval *tv, void *tz) {
