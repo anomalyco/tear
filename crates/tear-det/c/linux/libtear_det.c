@@ -5571,8 +5571,19 @@ pid_t getpgid(pid_t pid) {
     return (pid_t)r;
 }
 
-int sched_getattr(pid_t pid, tear_sched_attr_t *attr, unsigned int size, unsigned int flags) {
-    long r = det_sched_getattr(pid, attr, size, flags);
+// glibc 2.44 <sched.h> declares sched_getattr with struct sched_attr *.
+// Declaring the tag here is compatible in both worlds: where the header
+// already defined the struct this is a redundant forward declaration, and
+// where it did not (older glibc) the tag stays incomplete and this wrapper
+// never dereferences it as struct sched_attr. The layout that is actually
+// filled is the private tear_sched_attr_t above, reached by a cast through
+// void *, so no header-provided layout is assumed. _GNU_SOURCE is defined
+// at the top of this file before <sched.h>, which is what makes the glibc
+// declaration visible there.
+struct sched_attr;
+
+int sched_getattr(pid_t pid, struct sched_attr *attr, unsigned int size, unsigned int flags) {
+    long r = det_sched_getattr(pid, (tear_sched_attr_t *)(void *)attr, size, flags);
     if (r < 0) { errno = (int)(-r); return -1; }
     return 0;
 }
