@@ -494,10 +494,32 @@ static uint64_t v_clock_ns(clockid_t clk_id) {
     }
 }
 
+// Clock id validation matching the host kernel (probed on Linux):
+// accepted fixed ids are 0..9 and 11 (CLOCK_TAI); 10 is undefined and the
+// kernel returns EINVAL for it, as it does for other positive ids outside
+// the fixed set except the 16..23 device range, which we also reject here
+// with EINVAL (host clock_gettime there returns ENODEV and clock_getres
+// succeeds; no glibc API generates those ids). Accepted dynamic ids are
+// negative: glibc encodes per-thread and per-process CPU clock ids as
+// -(tid<<3)-2 (pthread_getcpuclockid) and -(pid<<3)-6 (clock_getcpuclockid,
+// with pid 0 giving -6 for the caller), so the low 3 bits of the magnitude
+// are 2, 3, 6, or 7 (subclock 2/3 with or without the per-thread bit 4).
+// The pid/tid part is not resolved against host tasks: virtual tids have no
+// host task to look up, so any dynamic id with valid type bits is served
+// from the fixed virtual CPU clock. Everything else returns EINVAL.
+static bool det_clockid_valid(clockid_t clk_id) {
+    int32_t id = (int32_t)clk_id;
+    if (id >= 0) return id <= 9 || id == 11;
+    uint32_t mag = (uint32_t)(-(int64_t)id);
+    uint32_t type = mag & 7u;
+    return type == 2u || type == 3u || type == 6u || type == 7u;
+}
+
 static int fill_det_clock(clockid_t clk_id, struct timespec *tp) {
     if (__builtin_expect(is_passthrough(), 0)) {
         return (int)tear_raw_syscall6(SYS_clock_gettime, clk_id, (long)tp, 0, 0, 0, 0);
     }
+    if (!det_clockid_valid(clk_id)) return -EINVAL;
     if (clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE) {
         CNT_MAIN_RT_CLK();
     }
@@ -506,6 +528,20 @@ static int fill_det_clock(clockid_t clk_id, struct timespec *tp) {
     tp->tv_sec  = (time_t)(ns / 1000000000ULL);
     tp->tv_nsec = (long)(ns % 1000000000ULL);
     return 0;
+}
+
+static int fill_det_clock_getres(clockid_t clk_id, struct timespec *tp) {
+    if (!det_clockid_valid(clk_id)) return -EINVAL;
+    if (tp) { tp->tv_sec = 0; tp->tv_nsec = 1; }
+    return 0;
+}
+
+// getrandom flag validation: only GRND_NONBLOCK (0x1), GRND_RANDOM (0x2),
+// and GRND_INSECURE (0x4) are defined; any other bit is EINVAL on the host,
+// including for zero-length calls (probed). Reject before filling so a bad
+// call never advances the deterministic stream.
+static bool det_getrandom_flags_valid(unsigned int flags) {
+    return (flags & ~0x7u) == 0;
 }
 
 static int fill_det_gettimeofday(struct timeval *tv, void *tz) {
@@ -528,9 +564,7 @@ static int vdso_clock_gettime_hook(clockid_t clk, struct timespec *tp) {
     return fill_det_clock(clk, tp);
 }
 static int vdso_clock_getres_hook(clockid_t clk, struct timespec *tp) {
-    (void)clk;
-    if (tp) { tp->tv_sec = 0; tp->tv_nsec = 1; }
-    return 0;
+    return fill_det_clock_getres(clk, tp);
 }
 static int vdso_gettimeofday_hook(struct timeval *tv, void *tz) {
     CNT(cnt_vdso_clock);
@@ -554,6 +588,7 @@ static ssize_t vdso_getrandom_hook(void *buf, size_t len, unsigned int flags, vo
     if (__builtin_expect(is_passthrough(), 0)) {
         return (ssize_t)tear_raw_syscall6(SYS_getrandom, (long)buf, (long)len, flags, 0, 0, 0);
     }
+    if (!det_getrandom_flags_valid(flags)) return -EINVAL;
     CNT(cnt_vdso_rand);
     CNT_MAIN_RND();
     return fill_det_random(buf, len);
@@ -3947,8 +3982,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
             break;
 
         case SYS_clock_getres:
-            if (a2) { ((struct timespec *)a2)->tv_sec = 0; ((struct timespec *)a2)->tv_nsec = 1; }
-            ret = 0;
+            ret = fill_det_clock_getres((clockid_t)a1, (struct timespec *)a2);
             break;
 
         case SYS_gettimeofday:
@@ -3982,6 +4016,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
                 break;
             }
+            if (!det_getrandom_flags_valid((unsigned int)a3)) { ret = -EINVAL; break; }
             CNT(cnt_seccomp_rand);
             CNT_MAIN_RND();
             if ((size_t)a2 == 1 && ((unsigned int)a3 & 0x0001U /* GRND_NONBLOCK */) && !tls_is_main) {
@@ -5318,8 +5353,8 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
 }
 
 int clock_getres(clockid_t clk_id, struct timespec *tp) {
-    (void)clk_id;
-    if (tp) { tp->tv_sec = 0; tp->tv_nsec = 1; }
+    int r = fill_det_clock_getres(clk_id, tp);
+    if (r < 0) { errno = -r; return -1; }
     return 0;
 }
 
@@ -5349,6 +5384,7 @@ ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
         if (r < 0) { errno = (int)(-r); return -1; }
         return (ssize_t)r;
     }
+    if (!det_getrandom_flags_valid(flags)) { errno = EINVAL; return -1; }
     CNT(cnt_libc_rand);
     CNT_MAIN_RND();
     ssize_t r = fill_det_random(buf, buflen);

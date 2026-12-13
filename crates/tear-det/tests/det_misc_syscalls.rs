@@ -64,9 +64,99 @@ static int mode_ids(void) {
     return 0;
 }
 
+static void hex8(const unsigned char *b) { for (int i = 0; i < 8; i++) printf("%02x", b[i]); }
+
+static int mode_rand(int bad) {
+    unsigned char b1[8] = {0}, bb[16] = {0}, b2[8] = {0};
+    errno = 0; ssize_t r = getrandom(b1, 8, 0); int e = errno;
+    printf("draw1 r=%zd errno=%d hex=", r, e); hex8(b1); printf("\n");
+    if (bad) {
+        errno = 0; r = getrandom(bb, 16, 0x9999); e = errno;
+        printf("badflags_libc r=%zd errno=%d\n", r, e);
+        errno = 0; long sr = syscall(SYS_getrandom, bb, 16, 0x9999); e = errno;
+        printf("badflags_sys r=%ld errno=%d\n", sr, e);
+        errno = 0; sr = syscall(SYS_getrandom, bb, 0, 0x9999); e = errno;
+        printf("badflags_sys_len0 r=%ld errno=%d\n", sr, e);
+        errno = 0; r = getrandom(bb, 0, 0x9999); e = errno;
+        printf("badflags_libc_len0 r=%zd errno=%d\n", r, e);
+    }
+    errno = 0; r = getrandom(b2, 8, 0); e = errno;
+    printf("draw2 r=%zd errno=%d hex=", r, e); hex8(b2); printf("\n");
+    return 0;
+}
+
+static int mode_clocks(void) {
+    struct timespec tp; long r; int e;
+    errno = 0; r = clock_gettime(999, &tp); e = errno; printf("libc_gettime999 r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_getres(999, &tp); e = errno; printf("libc_getres999 r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_getres(999, NULL); e = errno; printf("libc_getres999null r=%ld errno=%d\n", r, e);
+    errno = 0; r = syscall(SYS_clock_gettime, 999, &tp); e = errno; printf("sys_gettime999 r=%ld errno=%d\n", r, e);
+    errno = 0; r = syscall(SYS_clock_getres, 999, &tp); e = errno; printf("sys_getres999 r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_gettime(CLOCK_MONOTONIC, &tp); e = errno; printf("libc_gettime_mono r=%ld errno=%d sec=%ld\n", r, e, (long)tp.tv_sec);
+    clockid_t dyn = 0, dynp = 0;
+    errno = 0; int pr = pthread_getcpuclockid(pthread_self(), &dyn); e = errno;
+    printf("pthread_getcpuclockid r=%d errno=%d neg=%d\n", pr, e, (long)dyn < 0 ? 1 : 0);
+    errno = 0; r = clock_gettime(dyn, &tp); e = errno; printf("libc_gettime_dyn r=%ld errno=%d\n", r, e);
+    errno = 0; r = syscall(SYS_clock_gettime, (long)dyn, &tp); e = errno; printf("sys_gettime_dyn r=%ld errno=%d\n", r, e);
+    errno = 0; pr = clock_getcpuclockid(0, &dynp); e = errno;
+    printf("clock_getcpuclockid0 r=%d errno=%d neg=%d\n", pr, e, (long)dynp < 0 ? 1 : 0);
+    errno = 0; r = clock_gettime(dynp, &tp); e = errno; printf("libc_gettime_dynp r=%ld errno=%d\n", r, e);
+    errno = 0; r = syscall(SYS_clock_getres, (long)dyn, &tp); e = errno; printf("sys_getres_dyn r=%ld errno=%d\n", r, e);
+    return 0;
+}
+
+typedef int (*vdso_clock_fn)(clockid_t, struct timespec *);
+typedef ssize_t (*vdso_rand_fn)(void *, size_t, unsigned int, void *, size_t);
+static void *find_vdso(const char *name) {
+    uintptr_t vdso = getauxval(AT_SYSINFO_EHDR);
+    if (!vdso) return NULL;
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)vdso;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG)) return NULL;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(vdso + eh->e_phoff);
+    uintptr_t load_bias = vdso; const Elf64_Dyn *dyn = NULL;
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_LOAD) load_bias = vdso - ph[i].p_vaddr;
+        else if (ph[i].p_type == PT_DYNAMIC) dyn = (const Elf64_Dyn *)(load_bias + ph[i].p_vaddr);
+    }
+    if (!dyn) return NULL;
+    const Elf64_Sym *syms = NULL; const char *strs = NULL; const uint32_t *hash = NULL;
+    for (const Elf64_Dyn *d = dyn; d->d_tag; d++) {
+        uintptr_t p = d->d_un.d_ptr; if (p < vdso) p += load_bias;
+        if (d->d_tag == DT_SYMTAB) syms = (const Elf64_Sym *)p;
+        else if (d->d_tag == DT_STRTAB) strs = (const char *)p;
+        else if (d->d_tag == DT_HASH) hash = (const uint32_t *)p;
+    }
+    if (!syms || !strs) return NULL;
+    size_t n = hash ? hash[1] : ((uintptr_t)strs - (uintptr_t)syms) / sizeof(Elf64_Sym);
+    for (size_t j = 0; j < n; j++) {
+        if (!strcmp(strs + syms[j].st_name, name)) return (void *)(load_bias + syms[j].st_value);
+    }
+    return NULL;
+}
+
+static int mode_vdso(void) {
+    struct timespec tp; long r; int e;
+    vdso_clock_fn cg = (vdso_clock_fn)find_vdso("__vdso_clock_gettime");
+    vdso_clock_fn cr = (vdso_clock_fn)find_vdso("__vdso_clock_getres");
+    vdso_rand_fn gr = (vdso_rand_fn)find_vdso("__vdso_getrandom");
+    printf("vdso_found cg=%d cr=%d gr=%d\n", cg ? 1 : 0, cr ? 1 : 0, gr ? 1 : 0);
+    if (cg) { errno = 0; r = cg(999, &tp); e = errno; printf("vdso_gettime999 r=%ld errno=%d\n", r, e); }
+    if (cr) { errno = 0; r = cr(999, &tp); e = errno; printf("vdso_getres999 r=%ld errno=%d\n", r, e); }
+    if (cr) { errno = 0; r = cr(999, NULL); e = errno; printf("vdso_getres999null r=%ld errno=%d\n", r, e); }
+    if (cg) { errno = 0; r = cg(CLOCK_MONOTONIC, &tp); e = errno; printf("vdso_gettime_mono r=%ld errno=%d\n", r, e); }
+    if (gr) { unsigned char buf[16]; errno = 0; r = gr(buf, 16, 0x9999, NULL, 0); e = errno; printf("vdso_getrandom_badflags r=%ld errno=%d\n", r, e); }
+    clockid_t dyn = 0; pthread_getcpuclockid(pthread_self(), &dyn);
+    if (cg) { errno = 0; r = cg(dyn, &tp); e = errno; printf("vdso_gettime_dyn r=%ld errno=%d\n", r, e); }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "";
     if (!strcmp(m, "ids")) return mode_ids();
+    if (!strcmp(m, "clocks")) return mode_clocks();
+    if (!strcmp(m, "vdso")) return mode_vdso();
+    if (!strcmp(m, "rand_bad")) return mode_rand(1);
+    if (!strcmp(m, "rand_clean")) return mode_rand(0);
     printf("unknown mode\n");
     return 2;
 }
@@ -143,4 +233,83 @@ fn det_ids_virtual_session_pgid_sched_getattr_and_pidfd() {
             "ids probe missing {needle:?}; full output:\n{first}"
         );
     }
+}
+
+#[test]
+fn det_clock_ids_and_getrandom_flags_return_einval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+
+    let clocks = run_det(&bin, "clocks");
+    for needle in [
+        "libc_gettime999 r=-1 errno=22",
+        "libc_getres999 r=-1 errno=22",
+        "libc_getres999null r=-1 errno=22",
+        "sys_gettime999 r=-1 errno=22",
+        "sys_getres999 r=-1 errno=22",
+        "libc_gettime_mono r=0 errno=0 sec=1",
+        "pthread_getcpuclockid r=0 errno=0 neg=1",
+        "libc_gettime_dyn r=0 errno=0",
+        "sys_gettime_dyn r=0 errno=0",
+        "clock_getcpuclockid0 r=0 errno=0 neg=1",
+        "libc_gettime_dynp r=0 errno=0",
+        "sys_getres_dyn r=0 errno=0",
+    ] {
+        assert!(
+            clocks.contains(needle),
+            "clocks probe missing {needle:?}; full output:\n{clocks}"
+        );
+    }
+
+    let vdso = run_det(&bin, "vdso");
+    for needle in [
+        "vdso_found cg=1 cr=1 gr=1",
+        "vdso_gettime999 r=-22 errno=0",
+        "vdso_getres999 r=-22 errno=0",
+        "vdso_getres999null r=-22 errno=0",
+        "vdso_gettime_mono r=0 errno=0",
+        "vdso_getrandom_badflags r=-22 errno=0",
+        "vdso_gettime_dyn r=0 errno=0",
+    ] {
+        assert!(
+            vdso.contains(needle),
+            "vdso probe missing {needle:?}; full output:\n{vdso}"
+        );
+    }
+
+    let bad = run_det(&bin, "rand_bad");
+    let clean = run_det(&bin, "rand_clean");
+    for needle in [
+        "badflags_libc r=-1 errno=22",
+        "badflags_sys r=-1 errno=22",
+        "badflags_sys_len0 r=-1 errno=22",
+        "badflags_libc_len0 r=-1 errno=22",
+    ] {
+        assert!(
+            bad.contains(needle),
+            "rand_bad probe missing {needle:?}; full output:\n{bad}"
+        );
+    }
+    let draw1 = |s: &str| {
+        s.lines()
+            .find(|l| l.starts_with("draw1"))
+            .expect("draw1 line")
+            .to_owned()
+    };
+    let draw2 = |s: &str| {
+        s.lines()
+            .find(|l| l.starts_with("draw2"))
+            .expect("draw2 line")
+            .to_owned()
+    };
+    assert_eq!(
+        draw1(&bad),
+        draw1(&clean),
+        "first deterministic draw must match across modes"
+    );
+    assert_eq!(
+        draw2(&bad),
+        draw2(&clean),
+        "rejected getrandom calls must not advance the deterministic stream (planted bug: bad-flag draws consumed stream words before the fix)"
+    );
 }
