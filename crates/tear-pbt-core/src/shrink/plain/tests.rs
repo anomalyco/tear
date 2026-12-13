@@ -33,6 +33,7 @@ fn session<'a, T, F>(
         },
         run_candidate: Answered(run),
         trials: 0,
+        duplicates: 0,
         stalls: 0,
         accepted_in_sweep: false,
         secondary: BTreeMap::new(),

@@ -165,6 +165,33 @@ pub fn delete_elems_candidate(
     cand
 }
 
+/// Whether deleting the interval `cur` from `tape` yields the same
+/// candidate as deleting the interval `prev` did, where `prev` was the
+/// immediately preceding position of the same delete scan (so
+/// `prev.0 >= cur.0` and `prev.1 >= cur.1`, and the tape has not changed
+/// between the two positions).
+///
+/// Both candidates are `tape` with one interval spliced out (plus, for a
+/// full collection, the same terminator atom at the same collection end).
+/// Writing `d = prev.0 - cur.0`, the two splices are equal exactly when
+/// `tape[cur.0..prev.0] == tape[cur.1..prev.1]`: the suffix after `prev.1`
+/// is shared, and the middle segment of the earlier deletion aligns with
+/// the head of the later one. In particular the deleted intervals must
+/// have the same length, which the slice lengths already require. The
+/// comparison touches only the gap between the two positions, so a scan
+/// over one collection costs O(collection length) of comparisons in
+/// total, however many positions repeat a candidate. When this holds,
+/// the earlier candidate is already in the session's seen set, so the
+/// later one would be rejected as a duplicate without running: skipping
+/// its construction cannot change the shrink outcome.
+pub fn delete_candidate_matches<T: PartialEq>(
+    tape: &[T],
+    prev: (usize, usize),
+    cur: (usize, usize),
+) -> bool {
+    tape[cur.0..prev.0] == tape[cur.1..prev.1]
+}
+
 /// Builds adaptive halving chunk sizes [m / 2, ..., 1] (§6.2 Pass 1 & Pass 3).
 pub fn halving_chunks(len: usize) -> Vec<usize> {
     let mut chunks = Vec::new();
@@ -289,6 +316,41 @@ mod tests {
                     Some(collection_elems_by_containment(&tape.spans)),
                     "seed {seed}"
                 );
+            }
+        }
+    }
+
+    fn deleted(tape: &[u64], interval: (usize, usize)) -> Vec<u64> {
+        tape[..interval.0]
+            .iter()
+            .chain(&tape[interval.1..])
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn delete_candidate_matches_agrees_with_splice_equality() {
+        let tapes: Vec<Vec<u64>> = vec![
+            vec![7, 7, 7, 7, 7],
+            vec![1, 9, 1, 9],
+            vec![1, 2, 3, 1, 2, 3],
+            vec![5, 5, 1, 5, 5],
+            vec![1, 1, 2, 1, 1],
+        ];
+        for tape in &tapes {
+            for chunk in 1..=tape.len() {
+                let mut prev: Option<(usize, usize)> = None;
+                for start in (0..=tape.len() - chunk).rev() {
+                    let cur = (start, start + chunk);
+                    if let Some(prev) = prev {
+                        assert_eq!(
+                            delete_candidate_matches(tape, prev, cur),
+                            deleted(tape, prev) == deleted(tape, cur),
+                            "tape {tape:?} prev {prev:?} cur {cur:?}"
+                        );
+                    }
+                    prev = Some(cur);
+                }
             }
         }
     }

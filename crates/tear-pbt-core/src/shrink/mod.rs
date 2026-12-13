@@ -68,6 +68,26 @@ impl Default for ShrinkConfig {
     }
 }
 
+impl ShrinkConfig {
+    /// Bound on duplicate candidate proposals that reach the seen check in
+    /// one shrink session (§6.3).
+    ///
+    /// A duplicate charges neither `trials` nor `stalls`, because no
+    /// property run happens for it, but the candidate was still constructed
+    /// (an O(tape) copy) before the seen check. Without a bound here, a
+    /// pass over a large tape with many identical elements constructs a
+    /// fresh copy per position per chunk and the total work grows with the
+    /// input size alone. Duplicates are in-memory work only, so the bound
+    /// is a constant multiple of the run budgets: four per allowed trial
+    /// and twenty per allowed stall, whichever is larger (4000 at the
+    /// default budgets).
+    pub fn duplicate_budget(&self) -> usize {
+        self.max_trials
+            .saturating_mul(4)
+            .max(self.max_stalls.saturating_mul(20))
+    }
+}
+
 /// Result of re-running one candidate tape during shrinking.
 pub enum CandidateOutcome<Tap, T> {
     /// Candidate passed or was rejected by assume/filter/overrun.

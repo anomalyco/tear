@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::failure_db::FailureOrigin;
 use crate::shrink::common::{
-    delete_elems_candidate, direct_collection_elems, halving_chunks, minimize_single_atom, AtomSlot,
+    delete_candidate_matches, delete_elems_candidate, direct_collection_elems, halving_chunks,
+    minimize_single_atom, AtomSlot,
 };
 use crate::shrink::{
     CandidateOutcome, HarvestedBug, RunCandidate, ShrinkConfig, ShrinkResult, MAX_SECONDARY_BUGS,
@@ -23,6 +24,7 @@ pub(crate) struct PlainSession<'a, T, F> {
     pub run_candidate: F,
     pub seen: HashSet<Vec<ChoiceAtom>>,
     pub trials: usize,
+    pub duplicates: usize,
     pub stalls: usize,
     pub accepted_in_sweep: bool,
     pub secondary: BTreeMap<FailureOrigin, HarvestedBug<PlainTape, T>>,
@@ -31,13 +33,26 @@ pub(crate) struct PlainSession<'a, T, F> {
 impl<T, F: RunCandidate<T>> PlainSession<'_, T, F> {
     #[inline]
     pub fn budget_ok(&self) -> bool {
-        self.trials < self.cfg.max_trials && self.stalls < self.cfg.max_stalls
+        self.trials < self.cfg.max_trials
+            && self.stalls < self.cfg.max_stalls
+            && self.duplicates < self.cfg.duplicate_budget()
     }
 
     pub async fn try_atoms(&mut self, cand_atoms: Vec<ChoiceAtom>) -> bool {
-        if !self.budget_ok() || !self.seen.insert(cand_atoms.clone()) {
+        if !self.budget_ok() {
             return false;
         }
+        // Look the candidate up by slice, so a duplicate costs a hash of
+        // the atoms already built rather than a second full clone. A
+        // duplicate still charges the duplicate budget (§6.3): it charges
+        // neither trials nor stalls, but bounding it bounds the candidate
+        // constructions a pass can make before the budget checks in the
+        // pass loops stop it.
+        if self.seen.contains(cand_atoms.as_slice()) {
+            self.duplicates += 1;
+            return false;
+        }
+        self.seen.insert(cand_atoms.clone());
         self.trials += 1;
         match self
             .run_candidate
@@ -119,8 +134,24 @@ impl<T, F: RunCandidate<T>> PlainSession<'_, T, F> {
             for (col, elems) in direct_collection_elems(&self.best_tape.spans) {
                 for chunk in halving_chunks(elems.len()) {
                     let mut i_plus = elems.len() + 1 - chunk;
+                    // The deleted atom interval of the previous position in
+                    // this scan. Positions whose candidate repeats the
+                    // previous position's candidate (identical elements)
+                    // are skipped before construction; the tape does not
+                    // change during the scan unless a candidate is
+                    // accepted, which breaks out of it.
+                    let mut prev_del: Option<(usize, usize)> = None;
                     while i_plus >= 1 && self.budget_ok() {
                         let i = i_plus - 1;
+                        let cur_del = (elems[i].start as usize, elems[i + chunk - 1].end as usize);
+                        if prev_del.is_some_and(|prev| {
+                            delete_candidate_matches(&self.best_tape.atoms, prev, cur_del)
+                        }) {
+                            prev_del = Some(cur_del);
+                            i_plus -= 1;
+                            continue;
+                        }
+                        prev_del = Some(cur_del);
                         let cand =
                             delete_elems_candidate(&self.best_tape.atoms, &col, &elems, i, chunk);
                         if self.try_atoms(cand).await {
@@ -230,6 +261,7 @@ where
         run_candidate,
         seen,
         trials: 0,
+        duplicates: 0,
         stalls: 0,
         accepted_in_sweep: false,
         secondary: BTreeMap::new(),
