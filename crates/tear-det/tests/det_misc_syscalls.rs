@@ -23,6 +23,8 @@ const PROBE_C: &str = r#"
 #include <sys/types.h>
 #include <sys/auxv.h>
 #include <sys/random.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <elf.h>
 #include <linux/sched/types.h>
 
@@ -155,11 +157,53 @@ static int mode_vdso(void) {
     return 0;
 }
 
+static void query_all_child(const char *label, pid_t h) {
+    long r; int e;
+    errno=0; r=syscall(SYS_getsid,h); e=errno; printf("%s getsid_sys h=%d r=%ld errno=%d\n",label,(int)h,r,e);
+    errno=0; r=syscall(SYS_getpgid,h); e=errno; printf("%s getpgid_sys h=%d r=%ld errno=%d\n",label,(int)h,r,e);
+    errno=0; pid_t lr=getpgid(h); e=errno; printf("%s getpgid_libc h=%d r=%d errno=%d\n",label,(int)h,(int)lr,e);
+    struct sched_attr sa; memset(&sa,0,sizeof(sa));
+    errno=0; r=syscall(SYS_sched_getattr,h,&sa,sizeof(sa),0); e=errno; printf("%s sched_sys h=%d r=%ld errno=%d\n",label,(int)h,r,e);
+    if (sched_getattr) { memset(&sa,0,sizeof(sa)); errno=0; int sr=sched_getattr(h,&sa,sizeof(sa),0); e=errno; printf("%s sched_libc h=%d r=%d errno=%d\n",label,(int)h,sr,e); }
+    errno=0; r=syscall(SYS_pidfd_open,h,0); e=errno; printf("%s pidfd_sys h=%d ok=%d errno=%d\n",label,(int)h,r>=0?1:0,e); if (r>=0) close((int)r);
+    if (pidfd_open) { errno=0; int fd=pidfd_open(h,0); e=errno; printf("%s pidfd_libc h=%d ok=%d errno=%d\n",label,(int)h,fd>=0?1:0,e); if(fd>=0) close(fd); }
+}
+
+static int mode_child(void) {
+    int pfd[2];
+    if (pipe(pfd) != 0) { printf("child pipe_failed\n"); return 2; }
+    pid_t real_handle = fork();
+    if (real_handle == 0) {
+        pid_t vp = getpid();
+        close(pfd[0]);
+        (void)!write(pfd[1], &vp, sizeof(vp));
+        close(pfd[1]);
+        for (;;) pause();
+    }
+    if (real_handle < 0) { printf("child fork_failed errno=%d\n", errno); return 2; }
+    close(pfd[1]);
+    pid_t vp = 0; size_t got = 0;
+    while (got < sizeof(vp)) { ssize_t n = read(pfd[0], (char *)&vp + got, sizeof(vp) - got); if (n <= 0) break; got += (size_t)n; }
+    close(pfd[0]);
+    printf("child_virtual=%d child_real=%d\n", (int)vp, (int)real_handle);
+    fflush(stdout);
+    query_all_child("alive_virtual", vp);
+    query_all_child("alive_real", real_handle);
+    long kr = syscall(SYS_kill, real_handle, SIGKILL);
+    int st = 0; pid_t w = waitpid(real_handle, &st, 0);
+    printf("child_kill r=%ld waitpid=%d reaped=%d\n", kr, (int)w, (int)real_handle);
+    fflush(stdout);
+    query_all_child("reaped_virtual", vp);
+    query_all_child("reaped_real", real_handle);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "";
     if (!strcmp(m, "ids")) return mode_ids();
     if (!strcmp(m, "clocks")) return mode_clocks();
     if (!strcmp(m, "vdso")) return mode_vdso();
+    if (!strcmp(m, "child")) return mode_child();
     if (!strcmp(m, "rand_bad")) return mode_rand(1);
     if (!strcmp(m, "rand_clean")) return mode_rand(0);
     if (!strcmp(m, "bad_sys_random")) { errno = 0; long r = syscall(SYS_getrandom, (void *)1, 16, 0); printf("bad_sys_random r=%ld errno=%d survived\n", r, errno); return 0; }
@@ -355,5 +399,72 @@ fn det_bad_user_pointers_return_efault_and_survive() {
             out.contains(needle),
             "bad-pointer mode {mode} missing {needle:?}; full output:\n{out}"
         );
+    }
+}
+
+#[test]
+fn det_child_handles_resolve_alive_and_esrch_after_reap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    // The real handle is the host pid returned by fork() in the parent, so it
+    // differs between runs; parse both handles from the probe output instead
+    // of pinning the virtual number. fork() returning the real pid while
+    // getpid() in the child returns the virtual pid is the planted bug: the
+    // parent only knows the real handle for getsid/getpgid/sched/pidfd.
+    for run in 0..2 {
+        let out = run_det(&bin, "child");
+        let parse_field = |key: &str| -> String {
+            let line = out
+                .lines()
+                .find(|l| l.starts_with("child_virtual="))
+                .expect("child_virtual line");
+            line.split_whitespace()
+                .find_map(|tok| tok.strip_prefix(key))
+                .expect("child handle field")
+                .to_owned()
+        };
+        let vp = parse_field("child_virtual=");
+        let rp = parse_field("child_real=");
+        assert!(
+            vp.parse::<i64>().expect("virtual handle") > 0
+                && rp.parse::<i64>().expect("real handle") > 0,
+            "child handles must be positive on run {run}; full output:\n{out}"
+        );
+        for needle in [
+            format!("alive_virtual getsid_sys h={vp} r=4242 errno=0"),
+            format!("alive_virtual getpgid_sys h={vp} r=4242 errno=0"),
+            format!("alive_virtual getpgid_libc h={vp} r=4242 errno=0"),
+            format!("alive_virtual sched_sys h={vp} r=0 errno=0"),
+            format!("alive_virtual sched_libc h={vp} r=0 errno=0"),
+            format!("alive_virtual pidfd_sys h={vp} ok=1 errno=0"),
+            format!("alive_virtual pidfd_libc h={vp} ok=1 errno=0"),
+            format!("alive_real getsid_sys h={rp} r=4242 errno=0"),
+            format!("alive_real getpgid_sys h={rp} r=4242 errno=0"),
+            format!("alive_real getpgid_libc h={rp} r=4242 errno=0"),
+            format!("alive_real sched_sys h={rp} r=0 errno=0"),
+            format!("alive_real sched_libc h={rp} r=0 errno=0"),
+            format!("alive_real pidfd_sys h={rp} ok=1 errno=0"),
+            format!("alive_real pidfd_libc h={rp} ok=1 errno=0"),
+            format!("child_kill r=0 waitpid={rp} reaped={rp}"),
+            format!("reaped_virtual getsid_sys h={vp} r=-1 errno=3"),
+            format!("reaped_virtual getpgid_sys h={vp} r=-1 errno=3"),
+            format!("reaped_virtual getpgid_libc h={vp} r=-1 errno=3"),
+            format!("reaped_virtual sched_sys h={vp} r=-1 errno=3"),
+            format!("reaped_virtual sched_libc h={vp} r=-1 errno=3"),
+            format!("reaped_virtual pidfd_sys h={vp} ok=0 errno=3"),
+            format!("reaped_virtual pidfd_libc h={vp} ok=0 errno=3"),
+            format!("reaped_real getsid_sys h={rp} r=-1 errno=3"),
+            format!("reaped_real getpgid_sys h={rp} r=-1 errno=3"),
+            format!("reaped_real getpgid_libc h={rp} r=-1 errno=3"),
+            format!("reaped_real sched_sys h={rp} r=-1 errno=3"),
+            format!("reaped_real sched_libc h={rp} r=-1 errno=3"),
+            format!("reaped_real pidfd_sys h={rp} ok=0 errno=3"),
+            format!("reaped_real pidfd_libc h={rp} ok=0 errno=3"),
+        ] {
+            assert!(
+                out.contains(&needle),
+                "child lifecycle run {run} missing {needle:?}; full output:\n{out}"
+            );
+        }
     }
 }

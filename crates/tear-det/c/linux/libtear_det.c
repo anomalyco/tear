@@ -3834,17 +3834,98 @@ static pid_t virtual_root_vpid(void) {
     return (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED);
 }
 
-static bool is_known_virtual_pid(pid_t pid) {
-    if (pid <= 0) return false;
-    if (pid == current_vpid()) return true;
-    if (pid == virtual_root_vpid()) return true;
-    if (pid == (pid_t)__atomic_load_n(&g_shm->vppid, __ATOMIC_RELAXED)) return true;
+// Lazy liveness check for pid_map entries, in the same style as the
+// register_pid_map slot reuse pass and the /proc readdir pid filter above:
+// the shim does not trap wait4 and installs no SIGCHLD handler, so there is
+// no event that clears an entry when a child dies. Instead, every query
+// that resolves a mapped pid first checks the real pid with kill(real, 0);
+// ESRCH means the process is gone (reaped, or dead and reaped by someone
+// else), the stale entry is cleared in place, and the pid resolves as
+// unknown. This also covers a warm reset that leaves dead entries from an
+// earlier trial in the same SHM: they fail this check on first use and are
+// cleared without needing a reset hook. Limits, stated plainly: a zombie
+// (exited but not yet reaped) still passes kill(pid, 0), so it resolves as
+// known until it is reaped, matching task existence rather than exit; and
+// if the host reuses a dead child's real pid for an unrelated process
+// before the next query, kill(pid, 0) cannot tell the two apart.
+static bool det_real_pid_exists(pid_t real_pid) {
+    if (real_pid <= 0) return false;
+    return tear_raw_syscall6(SYS_kill, real_pid, 0, 0, 0, 0, 0) != -ESRCH;
+}
+
+static bool det_clear_pid_map_slot(int idx, uint64_t expected) {
+    uint64_t cur = expected;
+    return __atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[idx], &cur, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+}
+
+// Resolve a caller supplied pid handle to its virtual and real pids.
+// Two handle spellings are accepted for a mapped process: its virtual pid
+// (returned by getpid in that process) and its real pid (returned by
+// fork() and posix_spawn() in the parent, which this shim does not
+// translate). Virtual matches win when a number is both a virtual pid and
+// a different process's real pid, preserving the pre-existing meaning of
+// virtual numbers. Map entries are validated for liveness as described
+// above and cleared when stale. The root vpid and the root parent sentinel
+// (shm.vppid) keep their existing virtual-only resolution when they have
+// no live map entry, with real_out left 0 for the sentinel: callers that
+// need a real target (pidfd_open) must reject that case.
+// Returns true when the handle is known, with any requested outputs set.
+static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
+    if (virt_out) *virt_out = 0;
+    if (real_out) *real_out = 0;
+    if (pid <= 0 || !g_shm) return false;
+    pid_t my_vp = current_vpid();
+    pid_t my_rp = g_cached_real_pid > 0
+        ? g_cached_real_pid
+        : (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    if (pid == my_vp) {
+        if (virt_out) *virt_out = pid;
+        if (real_out) *real_out = my_rp;
+        return true;
+    }
+    bool stale_virtual_match = false;
     for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
         tear_pid_map_u64_t u;
         u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-        if (u.e.virt_pid != 0 && u.e.real_pid != 0 && (pid_t)u.e.virt_pid == pid) return true;
+        if (u.e.virt_pid == 0 || u.e.real_pid == 0 || (pid_t)u.e.virt_pid != pid) continue;
+        if (det_real_pid_exists((pid_t)u.e.real_pid)) {
+            if (virt_out) *virt_out = pid;
+            if (real_out) *real_out = (pid_t)u.e.real_pid;
+            return true;
+        }
+        stale_virtual_match = true;
+        det_clear_pid_map_slot(i, u.u64);
+    }
+    // Real handle spellings, checked only after every virtual match above.
+    if (pid == my_rp) {
+        if (virt_out) *virt_out = my_vp;
+        if (real_out) *real_out = my_rp;
+        return true;
+    }
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.virt_pid == 0 || u.e.real_pid == 0 || (pid_t)u.e.real_pid != pid) continue;
+        if (det_real_pid_exists((pid_t)u.e.real_pid)) {
+            if (virt_out) *virt_out = (pid_t)u.e.virt_pid;
+            if (real_out) *real_out = pid;
+            return true;
+        }
+        det_clear_pid_map_slot(i, u.u64);
+    }
+    if (!stale_virtual_match && pid == virtual_root_vpid()) {
+        if (virt_out) *virt_out = pid;
+        return true;
+    }
+    if (pid == (pid_t)__atomic_load_n(&g_shm->vppid, __ATOMIC_RELAXED)) {
+        if (virt_out) *virt_out = pid;
+        return true;
     }
     return false;
+}
+
+static bool is_known_virtual_pid(pid_t pid) {
+    return det_resolve_pid(pid, NULL, NULL);
 }
 
 typedef struct {
@@ -3897,27 +3978,17 @@ static long det_pidfd_open(pid_t pid, unsigned int flags) {
     // Unlike getsid/getpgid/sched_getattr, pidfd_open does not accept 0 as
     // the calling process: the host kernel returns EINVAL for pid <= 0.
     if (pid <= 0) return -EINVAL;
-    // Require a pid_map entry (or the calling process itself) before opening
-    // a host pidfd. translate_vpid_to_real falls back to its argument on a
-    // miss, so using it here would open a host process for an unmapped
-    // virtual pid: pidfd_open(1) opened host pid 1 instead of failing.
-    pid_t my_vp = current_vpid();
+    // Require a resolved, live mapping before opening a host pidfd.
+    // translate_vpid_to_real falls back to its argument on a miss, so using
+    // it here would open a host process for an unmapped virtual pid:
+    // pidfd_open(1) opened host pid 1 instead of failing. det_resolve_pid
+    // accepts both the virtual pid and the real pid returned by fork() to
+    // the parent, validates the mapped real pid is still alive, clears
+    // stale entries, and leaves real_pid 0 for the virtual parent sentinel,
+    // which has no real process to open.
+    pid_t virt_pid = 0;
     pid_t real_pid = 0;
-    if (pid == my_vp) {
-        real_pid = g_cached_real_pid > 0
-            ? g_cached_real_pid
-            : (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-    } else {
-        for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
-            tear_pid_map_u64_t u;
-            u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-            if (u.e.virt_pid != 0 && u.e.real_pid != 0 && (pid_t)u.e.virt_pid == pid) {
-                real_pid = (pid_t)u.e.real_pid;
-                break;
-            }
-        }
-    }
-    if (real_pid <= 0) return -ESRCH;
+    if (!det_resolve_pid(pid, &virt_pid, &real_pid) || real_pid <= 0) return -ESRCH;
     return tear_raw_syscall6(SYS_pidfd_open, real_pid, flags, 0, 0, 0, 0);
 }
 
