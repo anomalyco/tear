@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tear_mbt_core::guided::{ActionWeight, Masks};
 use tear_mbt_core::schedule::ScheduleStrategy;
+use tear_mbt_core::system::SystemConfig;
 use tear_mbt_core::test::TestInfo;
 use tear_pbt_core::shrink::ShrinkConfig;
 use tear_run::test::{BatchConfig, SingleTest};
@@ -75,6 +76,9 @@ struct Opts {
     tests: Vec<String>,
     /// Every flag `SystemOpts::parse` reads, with its value.
     flags: Vec<String>,
+    /// The configs of every selected system, so a `--schedule` override naming a node is
+    /// validated against the selected systems together, not one run at a time.
+    schedule_systems: Vec<SystemConfig>,
 }
 
 impl Default for Opts {
@@ -107,6 +111,7 @@ impl Default for Opts {
             progress: false,
             tests: Vec::new(),
             flags: Vec::new(),
+            schedule_systems: Vec::new(),
         }
     }
 }
@@ -215,6 +220,13 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             plans.len()
         )));
     }
+    opts.schedule_systems = plans
+        .iter()
+        .filter_map(|p| match &p.kind {
+            PlanKind::System(sys) => sys.config().ok(),
+            _ => None,
+        })
+        .collect();
     let started = Instant::now();
     if plans.len() == 1 {
         let plan = &plans[0];
@@ -928,6 +940,7 @@ fn run_system(sys: &SystemFile, opts: &Opts, one: bool, budget: &Budget) -> CliR
     };
     let system_opts = SystemOpts::parse(mode, &opts.flags)?
         .with_progress(opts.progress)
+        .with_schedule_systems(opts.schedule_systems.clone())
         .with_budget(budget.clone());
     let system_opts = if one {
         system_opts.with_jobs(opts.jobs)

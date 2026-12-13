@@ -650,6 +650,33 @@ fn systems_are_discovered_and_run_when_nothing_is_named() {
     }
 }
 
+/// A multi-system run validates an exact-stream override against the selected systems together:
+/// `runtime:server` exists in chat-race and pids but not in restart (which only has store), so
+/// the run passes; an override no selected system has still exits 3.
+#[test]
+fn a_schedule_override_naming_a_node_in_only_one_selected_system_passes() {
+    let p = systems_only();
+    let (code, r) = tear(
+        p.path(),
+        &["test", "--runs", "1", "--schedule", "runtime:server=pct"],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    let ids: Vec<&str> = r["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["test"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["chat-race", "pids", "restart"], "{r}");
+
+    let (code, out, err) = tear_out(
+        p.path(),
+        &["test", "--runs", "1", "--schedule", "runtime:nope=pct"],
+    );
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(format!("{out}{err}").contains("runtime:nope"), "{out}{err}");
+}
+
 #[test]
 fn unnamed_runs_of_systems_take_twice_and_per_stream_schedules() {
     let p = systems_only();

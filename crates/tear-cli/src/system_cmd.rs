@@ -497,7 +497,11 @@ impl SystemFile {
             None => None,
         };
         let sys = self.config()?;
-        validate_schedule_nodes(&opts.schedule, &sys).map_err(|e| {
+        let mut peers: Vec<&SystemConfig> = opts.schedule_systems.iter().collect();
+        if !peers.iter().any(|s| *s == &sys) {
+            peers.push(&sys);
+        }
+        validate_schedule_nodes(&opts.schedule, &peers).map_err(|e| {
             CliError::new(match &opts.schedule_text {
                 Some(text) => format!("--schedule {text:?}: {e}"),
                 None => format!("--schedule: {e}"),
@@ -2034,6 +2038,10 @@ pub struct SystemOpts {
     max_steps: Option<usize>,
     schedule: ScheduleSpec,
     schedule_text: Option<String>,
+    /// The configs of every system this invocation selected, so an exact-stream schedule
+    /// override is validated against them together (in a multi-system run a node one system
+    /// has is enough). Empty when only this system was selected.
+    schedule_systems: Vec<SystemConfig>,
     bug: BugChoice,
     twice: bool,
     host_stderr: bool,
@@ -2059,12 +2067,15 @@ pub struct SystemOpts {
 }
 
 /// An exact-stream schedule override (`platform:<node>`, `runtime:<node>` or `db:<node>`) must
-/// name a node this system has: a static node, or a node matching a declared dynamic pattern
-/// (a pattern override naming that pattern matches too). A class override (`platform=pct`)
-/// names no node. Anything else would silently never apply, so it is refused naming the stream.
-fn validate_schedule_nodes(schedule: &ScheduleSpec, sys: &SystemConfig) -> Result<(), String> {
-    fn joined<'a>(items: impl Iterator<Item = &'a str>) -> String {
-        let items: Vec<&str> = items.collect();
+/// name a node one of the selected systems has: a static node, or a node matching a declared
+/// dynamic pattern (a pattern override naming that pattern matches too). A class override
+/// (`platform=pct`) names no node. Anything else would silently never apply in every selected
+/// system, so it is refused naming the stream.
+fn validate_schedule_nodes(
+    schedule: &ScheduleSpec,
+    systems: &[&SystemConfig],
+) -> Result<(), String> {
+    fn joined(items: Vec<&str>) -> String {
         if items.is_empty() {
             "none".to_owned()
         } else {
@@ -2079,16 +2090,32 @@ fn validate_schedule_nodes(schedule: &ScheduleSpec, sys: &SystemConfig) -> Resul
             continue;
         }
         let known = !node.is_empty()
-            && (sys.static_nodes().any(|n| n == node)
-                || sys
-                    .dynamic
-                    .iter()
-                    .any(|(_, p)| glob_match(p, node) || glob_match(node, p)));
+            && systems.iter().any(|sys| {
+                sys.static_nodes().any(|n| n == node)
+                    || sys
+                        .dynamic
+                        .iter()
+                        .any(|(_, p)| glob_match(p, node) || glob_match(node, p))
+            });
         if !known {
+            let mut statics: Vec<&str> = Vec::new();
+            let mut dynamics: Vec<&str> = Vec::new();
+            for sys in systems {
+                for n in sys.static_nodes() {
+                    if !statics.contains(&n) {
+                        statics.push(n);
+                    }
+                }
+                for (_, p) in &sys.dynamic {
+                    if !dynamics.contains(&p.as_str()) {
+                        dynamics.push(p.as_str());
+                    }
+                }
+            }
             return Err(format!(
-                "stream {stream:?} names node {node:?}, which this system does not have (static nodes: {}; dynamic patterns: {})",
-                joined(sys.static_nodes()),
-                joined(sys.dynamic.iter().map(|(_, p)| p.as_str())),
+                "stream {stream:?} names node {node:?}, which none of the selected systems has (static nodes: {}; dynamic patterns: {})",
+                joined(statics),
+                joined(dynamics),
             ));
         }
     }
@@ -2107,6 +2134,13 @@ impl SystemOpts {
     #[must_use]
     pub const fn with_progress(mut self, progress: bool) -> Self {
         self.progress = progress;
+        self
+    }
+
+    /// The configs of every system this invocation selected, for validating `--schedule` nodes.
+    #[must_use]
+    pub fn with_schedule_systems(mut self, systems: Vec<SystemConfig>) -> Self {
+        self.schedule_systems = systems;
         self
     }
 
@@ -2163,6 +2197,7 @@ impl SystemOpts {
             max_steps: None,
             schedule: ScheduleSpec::default(),
             schedule_text: None,
+            schedule_systems: Vec::new(),
             bug: BugChoice::None,
             twice: false,
             host_stderr: false,
@@ -2665,7 +2700,7 @@ mod tests {
             "platform:do:Inventory/*=pct",
         ] {
             let spec = ScheduleSpec::parse(good).unwrap();
-            assert!(validate_schedule_nodes(&spec, &sys).is_ok(), "{good}");
+            assert!(validate_schedule_nodes(&spec, &[&sys]).is_ok(), "{good}");
         }
         for bad in [
             "platform:nope=pct",
@@ -2674,9 +2709,14 @@ mod tests {
             "platform:=pct",
         ] {
             let spec = ScheduleSpec::parse(bad).unwrap();
-            let e = validate_schedule_nodes(&spec, &sys).unwrap_err();
+            let e = validate_schedule_nodes(&spec, &[&sys]).unwrap_err();
             assert!(e.contains("nope") || e.contains("platform:"), "{bad}: {e}");
         }
+        // Selected together, a node only the second system has is known; alone it is not.
+        let other = SystemConfig::new([("vault", vec!["vault"])], ["llm"]);
+        let spec = ScheduleSpec::parse("platform:vault=pct").unwrap();
+        assert!(validate_schedule_nodes(&spec, &[&sys, &other]).is_ok());
+        assert!(validate_schedule_nodes(&spec, &[&sys]).is_err());
     }
 
     #[test]
