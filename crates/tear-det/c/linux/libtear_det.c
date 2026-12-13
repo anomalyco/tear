@@ -3897,7 +3897,27 @@ static long det_pidfd_open(pid_t pid, unsigned int flags) {
     // Unlike getsid/getpgid/sched_getattr, pidfd_open does not accept 0 as
     // the calling process: the host kernel returns EINVAL for pid <= 0.
     if (pid <= 0) return -EINVAL;
-    pid_t real_pid = translate_vpid_to_real(pid);
+    // Require a pid_map entry (or the calling process itself) before opening
+    // a host pidfd. translate_vpid_to_real falls back to its argument on a
+    // miss, so using it here would open a host process for an unmapped
+    // virtual pid: pidfd_open(1) opened host pid 1 instead of failing.
+    pid_t my_vp = current_vpid();
+    pid_t real_pid = 0;
+    if (pid == my_vp) {
+        real_pid = g_cached_real_pid > 0
+            ? g_cached_real_pid
+            : (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    } else {
+        for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+            tear_pid_map_u64_t u;
+            u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+            if (u.e.virt_pid != 0 && u.e.real_pid != 0 && (pid_t)u.e.virt_pid == pid) {
+                real_pid = (pid_t)u.e.real_pid;
+                break;
+            }
+        }
+    }
+    if (real_pid <= 0) return -ESRCH;
     return tear_raw_syscall6(SYS_pidfd_open, real_pid, flags, 0, 0, 0, 0);
 }
 

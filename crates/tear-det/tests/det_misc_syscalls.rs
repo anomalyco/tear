@@ -58,6 +58,11 @@ static int mode_ids(void) {
     printf("pidfd_sysv ok=%d errno=%d\n", r>=0?1:0, e); if (r>=0) close((int)r);
     errno=0; r=syscall(SYS_pidfd_open,0,0); e=errno;
     printf("pidfd_sys0 r=%ld errno=%d\n",r,e);
+    errno=0; r=syscall(SYS_pidfd_open,1,0); e=errno;
+    printf("pidfd_sys1 r=%ld errno=%d\n",r,e); if (r>=0) close((int)r);
+    if (pidfd_open) {
+        errno=0; int fd1=pidfd_open(1,0); e=errno; printf("pidfd_libc1 r=%d errno=%d\n",fd1,e); if(fd1>=0) close(fd1);
+    } else printf("pidfd_libc1 missing\n");
     if (pidfd_open) {
         errno=0; int fd=pidfd_open(vp,0); e=errno; printf("pidfd_libcv ok=%d errno=%d\n",fd>=0?1:0,e); if(fd>=0) close(fd);
     } else printf("pidfd_libcv missing\n");
@@ -234,6 +239,8 @@ fn det_ids_virtual_session_pgid_sched_getattr_and_pidfd() {
         "sched_libcv r=0 errno=0 size=56 policy=0 run=0",
         "pidfd_sysv ok=1 errno=0",
         "pidfd_sys0 r=-1 errno=22",
+        "pidfd_sys1 r=-1 errno=3",
+        "pidfd_libc1 r=-1 errno=3",
         "pidfd_libcv ok=1 errno=0",
     ] {
         assert!(
