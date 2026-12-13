@@ -160,11 +160,31 @@ static void *find_vdso(const char *name) {
     return NULL;
 }
 
+// Resolve a vdso entry by suffix across the spellings hosts actually use,
+// in arch-preferred order: x86_64 exports __vdso_*, aarch64 exports
+// __kernel_*, and the shim patcher in libtear_det.c accepts those plus the
+// bare name. Older kernels may lack some entries entirely (__vdso_getrandom
+// arrived after the clock entries), so callers must treat NULL as absent.
+static void *find_vdso_suffix(const char *suffix) {
+#if defined(__aarch64__)
+    const char *prefixes[] = { "__kernel_", "__vdso_", "" };
+#else
+    const char *prefixes[] = { "__vdso_", "__kernel_", "" };
+#endif
+    char name[64];
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        snprintf(name, sizeof(name), "%s%s", prefixes[i], suffix);
+        void *p = find_vdso(name);
+        if (p) return p;
+    }
+    return NULL;
+}
+
 static int mode_vdso(void) {
     struct timespec tp; long r; int e;
-    vdso_clock_fn cg = (vdso_clock_fn)find_vdso("__vdso_clock_gettime");
-    vdso_clock_fn cr = (vdso_clock_fn)find_vdso("__vdso_clock_getres");
-    vdso_rand_fn gr = (vdso_rand_fn)find_vdso("__vdso_getrandom");
+    vdso_clock_fn cg = (vdso_clock_fn)find_vdso_suffix("clock_gettime");
+    vdso_clock_fn cr = (vdso_clock_fn)find_vdso_suffix("clock_getres");
+    vdso_rand_fn gr = (vdso_rand_fn)find_vdso_suffix("getrandom");
     printf("vdso_found cg=%d cr=%d gr=%d\n", cg ? 1 : 0, cr ? 1 : 0, gr ? 1 : 0);
     if (cg) { errno = 0; r = cg(999, &tp); e = errno; printf("vdso_gettime999 r=%ld errno=%d\n", r, e); }
     if (cr) { errno = 0; r = cr(999, &tp); e = errno; printf("vdso_getres999 r=%ld errno=%d\n", r, e); }
@@ -303,8 +323,8 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "bad_libc_random")) { errno = 0; ssize_t r = getrandom((void *)1, 16, 0); printf("bad_libc_random r=%zd errno=%d survived\n", r, errno); return 0; }
     if (!strcmp(m, "bad_libc_clock")) { errno = 0; int r = clock_gettime(CLOCK_MONOTONIC, (void *)1); printf("bad_libc_clock r=%d errno=%d survived\n", r, errno); return 0; }
     if (!strcmp(m, "bad_libc_getres")) { errno = 0; int r = clock_getres(CLOCK_MONOTONIC, (void *)1); printf("bad_libc_getres r=%d errno=%d survived\n", r, errno); return 0; }
-    if (!strcmp(m, "bad_vdso_random")) { vdso_rand_fn gr = (vdso_rand_fn)find_vdso("__vdso_getrandom"); if (!gr) { printf("bad_vdso_random missing\n"); return 0; } errno = 0; ssize_t r = gr((void *)1, 16, 0, NULL, 0); printf("bad_vdso_random r=%zd errno=%d survived\n", r, errno); return 0; }
-    if (!strcmp(m, "bad_vdso_getres")) { vdso_clock_fn cr = (vdso_clock_fn)find_vdso("__vdso_clock_getres"); if (!cr) { printf("bad_vdso_getres missing\n"); return 0; } errno = 0; int r = cr(CLOCK_MONOTONIC, (void *)1); printf("bad_vdso_getres r=%d errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_vdso_random")) { vdso_rand_fn gr = (vdso_rand_fn)find_vdso_suffix("getrandom"); if (!gr) { printf("bad_vdso_random missing\n"); return 0; } errno = 0; ssize_t r = gr((void *)1, 16, 0, NULL, 0); printf("bad_vdso_random r=%zd errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_vdso_getres")) { vdso_clock_fn cr = (vdso_clock_fn)find_vdso_suffix("clock_getres"); if (!cr) { printf("bad_vdso_getres missing\n"); return 0; } errno = 0; int r = cr(CLOCK_MONOTONIC, (void *)1); printf("bad_vdso_getres r=%d errno=%d survived\n", r, errno); return 0; }
     printf("unknown mode\n");
     return 2;
 }
@@ -465,20 +485,62 @@ fn det_clock_ids_and_getrandom_flags_return_einval() {
     }
 
     let vdso = run_det(&bin, "vdso");
-    for needle in [
-        "vdso_found cg=1 cr=1 gr=1",
-        "vdso_gettime999 r=-22 errno=0",
-        "vdso_getres999 r=-22 errno=0",
-        "vdso_getres999null r=-22 errno=0",
-        "vdso_gettime_mono r=0 errno=0",
-        "vdso_getrandom_badflags r=-22 errno=0",
-        "vdso_getrandom_combo r=-22 errno=0",
-        "vdso_gettime_dyn r=0 errno=0",
-    ] {
-        assert!(
-            vdso.contains(needle),
-            "vdso probe missing {needle:?}; full output:\n{vdso}"
-        );
+    // Each vdso sub-assertion is tied to the symbol it calls: if that symbol
+    // (under either the __vdso_* or __kernel_* spelling) is absent on this
+    // host, skip that sub-assertion by name instead of failing the test.
+    // On x86_64 hosts with all three symbols present the asserted lines are
+    // exactly the ones checked before this split.
+    let vdso_found = |key: &str| -> bool {
+        let line = vdso
+            .lines()
+            .find(|l| l.starts_with("vdso_found "))
+            .expect("vdso_found line");
+        let prefix = format!("{key}=");
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix(&prefix))
+            .expect("vdso_found field")
+            .parse::<i32>()
+            .expect("vdso_found value")
+            == 1
+    };
+    let vdso_groups: [(&str, &str, &[&str]); 3] = [
+        (
+            "cg",
+            "vdso_clock_gettime",
+            &[
+                "vdso_gettime999 r=-22 errno=0",
+                "vdso_gettime_mono r=0 errno=0",
+                "vdso_gettime_dyn r=0 errno=0",
+            ],
+        ),
+        (
+            "cr",
+            "vdso_clock_getres",
+            &[
+                "vdso_getres999 r=-22 errno=0",
+                "vdso_getres999null r=-22 errno=0",
+            ],
+        ),
+        (
+            "gr",
+            "vdso_getrandom",
+            &[
+                "vdso_getrandom_badflags r=-22 errno=0",
+                "vdso_getrandom_combo r=-22 errno=0",
+            ],
+        ),
+    ];
+    for (key, symbol_name, needles) in vdso_groups {
+        if !vdso_found(key) {
+            eprintln!("skipping {symbol_name} vdso sub-assertions: symbol absent on this host");
+            continue;
+        }
+        for needle in needles {
+            assert!(
+                vdso.contains(needle),
+                "vdso probe missing {needle:?}; full output:\n{vdso}"
+            );
+        }
     }
 
     let bad = run_det(&bin, "rand_bad");
@@ -540,10 +602,33 @@ fn det_bad_user_pointers_return_efault_and_survive() {
         ("bad_libc_random", "bad_libc_random r=-1 errno=14 survived"),
         ("bad_libc_clock", "bad_libc_clock r=-1 errno=14 survived"),
         ("bad_libc_getres", "bad_libc_getres r=-1 errno=14 survived"),
-        ("bad_vdso_random", "bad_vdso_random r=-14 errno=0 survived"),
-        ("bad_vdso_getres", "bad_vdso_getres r=-14 errno=0 survived"),
     ] {
         let out = run_det(&bin, mode);
+        assert!(
+            out.contains(needle),
+            "bad-pointer mode {mode} missing {needle:?}; full output:\n{out}"
+        );
+    }
+    // The vdso modes are optional per symbol: on hosts whose vdso lacks the
+    // entry under either spelling the probe prints missing, and that
+    // sub-assertion is skipped by name rather than failing the test.
+    for (mode, needle, symbol_name) in [
+        (
+            "bad_vdso_random",
+            "bad_vdso_random r=-14 errno=0 survived",
+            "vdso_getrandom",
+        ),
+        (
+            "bad_vdso_getres",
+            "bad_vdso_getres r=-14 errno=0 survived",
+            "vdso_clock_getres",
+        ),
+    ] {
+        let out = run_det(&bin, mode);
+        if out.contains("missing") {
+            eprintln!("skipping {mode} sub-assertion: {symbol_name} absent on this host");
+            continue;
+        }
         assert!(
             out.contains(needle),
             "bad-pointer mode {mode} missing {needle:?}; full output:\n{out}"
