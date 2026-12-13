@@ -815,6 +815,7 @@ const fn error_kind(k: ErrorKind) -> HostErrorKind {
         ErrorKind::NotOpen => HostErrorKind::NotOpen,
         ErrorKind::UnhookedTraffic => HostErrorKind::UnhookedTraffic,
         ErrorKind::UnhookedTime => HostErrorKind::UnhookedTime,
+        ErrorKind::WebgpuRefused => HostErrorKind::WebgpuRefused,
         ErrorKind::Protocol => HostErrorKind::Protocol,
         // A system host is the app, not the test: an assertion it throws is an app defect.
         ErrorKind::Assert => HostErrorKind::Defect,

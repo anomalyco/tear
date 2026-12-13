@@ -365,6 +365,11 @@ impl<'a> Trial<'a> {
                 node,
                 reason: message,
             },
+            HostErrorKind::WebgpuRefused => SystemFailureKind::WebgpuRefused {
+                step,
+                node,
+                reason: message,
+            },
             HostErrorKind::Defect
             | HostErrorKind::UnknownNode
             | HostErrorKind::NotOpen

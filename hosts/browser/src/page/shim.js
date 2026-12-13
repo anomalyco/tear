@@ -297,6 +297,7 @@
   W.__tearReport = report;
   const escape = (api, destination) => report({ t: "escape", kind: "unhooked-traffic", api, destination });
   const escapeTime = (api, destination) => report({ t: "escape", kind: "unhooked-time", api, destination });
+  const escapeWebGpu = () => report({ t: "escape", kind: "webgpu-refused", api: "WebGPU", destination: "navigator.gpu" });
   W.__tearEscapeTime = escapeTime;
   const failure = (err) => report({ t: "error", message: err && typeof err === "object" && "message" in err ? String(err.message) : String(err), stack: err && typeof err === "object" && "stack" in err ? String(err.stack) : "" });
   W.__tearFail = failure;
@@ -2833,14 +2834,14 @@
   if (W.navigator) {
     const webgpu = cfg.webgpu || "gpu-less";
     if (webgpu === "refuse") {
-      if ("gpu" in W.navigator) getter(W.navigator, "gpu", () => { escape("WebGPU", "navigator.gpu"); throw new DOMException("WebGPU is blocked by tear", "SecurityError"); });
+      if ("gpu" in W.navigator) getter(W.navigator, "gpu", () => { escapeWebGpu(); throw new DOMException("the page used WebGPU (navigator.gpu), which webgpu: \"refuse\" refuses", "SecurityError"); });
     } else if (webgpu === "absent") {
       try { if (W.Navigator && W.Navigator.prototype) delete W.Navigator.prototype.gpu; } catch {}
       if ("gpu" in W.navigator) getter(W.navigator, "gpu", () => undefined);
     } else {
       define(W.navigator, "gpu", Object.freeze({
         requestAdapter: () => Promise.resolve(null),
-        getPreferredCanvasFormat: () => "bgra8unorm",
+        getPreferredCanvasFormat: () => "rgba8unorm",
         wgslLanguageFeatures: new Set(),
       }));
     }

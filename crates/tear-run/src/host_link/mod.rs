@@ -398,6 +398,7 @@ fn error_kind(k: ErrorKind) -> &'static str {
         ErrorKind::NotOpen => "not-open",
         ErrorKind::UnhookedTraffic => "unhooked-traffic",
         ErrorKind::UnhookedTime => "unhooked-time",
+        ErrorKind::WebgpuRefused => "webgpu-refused",
         ErrorKind::Protocol => "protocol",
         ErrorKind::Assert => "assert",
     }

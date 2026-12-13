@@ -93,12 +93,12 @@ describe("UDP peers, sendBeacon, and WebGPU", () => {
     const h = harness(host);
     await h.open();
     const r = await h.act(
-      "log.push(String('gpu' in navigator)); navigator.gpu.requestAdapter().then((a) => log.push(String(a)));",
+      "log.push(String('gpu' in navigator), navigator.gpu.getPreferredCanvasFormat(), String(navigator.gpu.wgslLanguageFeatures.size)); navigator.gpu.requestAdapter().then((a) => log.push(String(a)));",
     );
     expect(r.ok).toBe(true);
     const log = await h.observe<string[]>();
     await h.close();
-    expect(log).toEqual(["true", "null"]);
+    expect(log).toEqual(["true", "rgba8unorm", "0", "null"]);
   });
   test('webgpu: "absent" removes navigator.gpu', async () => {
     const absent = browser<void, string, string[]>({
@@ -114,7 +114,7 @@ describe("UDP peers, sendBeacon, and WebGPU", () => {
     await h.close();
     expect(log).toEqual(["false", "undefined"]);
   });
-  test('webgpu: "refuse" fails navigator.gpu access as unhooked-traffic', async () => {
+  test('webgpu: "refuse" fails navigator.gpu access as webgpu-refused', async () => {
     const refuse = browser<void, string, string[]>({
       files: { "index.html": "<!doctype html><script>window.log = [];</script>" },
       webgpu: "refuse",
@@ -126,8 +126,9 @@ describe("UDP peers, sendBeacon, and WebGPU", () => {
     const r = await h.act("try { void navigator.gpu; } catch (e) { log.push(e.name); }");
     expect(r.ok).toBe(false);
     if (!r.ok) {
-      expect(r.error.kind).toBe("unhooked-traffic");
-      expect(r.error.message).toContain("WebGPU");
+      expect(r.error.kind).toBe("webgpu-refused");
+      expect(r.error.message).toContain('the page used WebGPU (navigator.gpu), which webgpu: "refuse" refuses');
+      expect(r.error.message).not.toContain("escapes tear's network");
     }
     await h.close();
   });
