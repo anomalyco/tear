@@ -2185,20 +2185,34 @@ DYLD_INTERPOSE(t_getpwuid_r, getpwuid_r)
 
 // Virtual thread ID mapping (first-seen order)
 #define MAX_VTIDS 256
-static struct { pthread_t pt; uint64_t vtid; } g_vtids[MAX_VTIDS];
+// Each cache entry is stamped with the trial_gen it was allocated in.
+// sync_trial resets vtid_alloc to 1 and bumps trial_gen, so an entry from a
+// previous trial is stale: a surviving warm thread must reallocate under
+// the new generation instead of keeping its old id while a new thread is
+// handed the same id by the reset allocator.
+static struct { pthread_t pt; uint64_t vtid; uint32_t gen; } g_vtids[MAX_VTIDS];
 static pthread_mutex_t g_vtid_mu = PTHREAD_MUTEX_INITIALIZER;
 static int t_pthread_threadid_np(pthread_t thread, uint64_t *thread_id) {
     if (!READY() || !g_hook_tid) return pthread_threadid_np(thread, thread_id);
     if (!thread) thread = pthread_self();
     uint64_t out = 0;
     pthread_mutex_lock(&g_vtid_mu);
+    uint32_t cur_gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    int first_reusable = -1;
+    int match = -1;
     for (int i = 0; i < MAX_VTIDS; i++) {
-        if (g_vtids[i].vtid != 0 && pthread_equal(g_vtids[i].pt, thread)) { out = g_vtids[i].vtid; break; }
-        if (g_vtids[i].vtid == 0) {
-            g_vtids[i].pt = thread;
+        if (g_vtids[i].vtid != 0 && pthread_equal(g_vtids[i].pt, thread)) { match = i; break; }
+        if (first_reusable < 0 && (g_vtids[i].vtid == 0 || g_vtids[i].gen != cur_gen)) first_reusable = i;
+    }
+    if (match >= 0 && g_vtids[match].gen == cur_gen) {
+        out = g_vtids[match].vtid;
+    } else {
+        int slot = match >= 0 ? match : first_reusable;
+        if (slot >= 0) {
             out = __atomic_fetch_add(&g_shm->vtid_alloc, 1, __ATOMIC_RELAXED);
-            g_vtids[i].vtid = out;
-            break;
+            g_vtids[slot].pt = thread;
+            g_vtids[slot].vtid = out;
+            g_vtids[slot].gen = cur_gen;
         }
     }
     pthread_mutex_unlock(&g_vtid_mu);

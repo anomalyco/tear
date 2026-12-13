@@ -93,6 +93,34 @@ fn r5_05_windows_custom_env_and_launcher_propagate_determinism_baseline() {
     }
 }
 
+#[test]
+fn macos_vtid_cache_is_trial_gen_stamped() {
+    // Source-level pin only: the macOS shim cannot execute on the Linux
+    // hosts running this suite. The behaviour it pins is the duplicate-id
+    // guard for a warm reset, where sync_trial resets vtid_alloc to 1 and
+    // bumps trial_gen in the same step.
+    assert!(
+        MAC_C.contains("struct { pthread_t pt; uint64_t vtid; uint32_t gen; } g_vtids[MAX_VTIDS];"),
+        "macOS g_vtids entries must carry the trial_gen they were allocated in"
+    );
+    let body = extract_fn_body(MAC_C, "static int t_pthread_threadid_np(");
+    for needle in [
+        "pthread_mutex_lock(&g_vtid_mu)",
+        "__atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE)",
+        "g_vtids[match].gen == cur_gen",
+        "__atomic_fetch_add(&g_shm->vtid_alloc, 1, __ATOMIC_RELAXED)",
+        "g_vtids[slot].gen = cur_gen",
+    ] {
+        assert!(
+            body.contains(needle),
+            "macOS t_pthread_threadid_np must coordinate g_vtids with trial_gen under its mutex: missing {needle}"
+        );
+    }
+    let lock_at = body.find("pthread_mutex_lock(&g_vtid_mu)").expect("lock");
+    let gen_at = body.find("trial_gen").expect("trial_gen load");
+    assert!(lock_at < gen_at, "trial_gen must be read under g_vtid_mu");
+}
+
 #[cfg(target_os = "linux")]
 mod linux_r5_01 {
     use std::process::Command;
