@@ -301,25 +301,38 @@ export class Wire {
   respond(conn: string, res: Response): void {
     const to = this.inbound.get(conn);
     if (to === undefined) return;
-    if (res.status === 101) {
-      this.inbound.delete(conn);
-      this.inboundControllers.delete(conn);
-      if (this.opts.upgrade?.(conn, to, res) === true) return;
-      this.inbound.set(conn, to);
-      this.respondError(conn, new Error("a 101 response needs a WebSocket the platform accepted (ctx.acceptWebSocket, or a stub's)"));
+    if (!(res instanceof Response)) {
+      this.respondError(conn, new Error("the fetch handler didn't return a Response"));
       return;
     }
-    const headers = headerMapOf(res.headers);
-    this.track(
-      res.arrayBuffer().then(
-        (buf) => {
-          if (this.inbound.get(conn) !== to) return;
+    let headers: ReturnType<typeof headerMapOf>;
+    try {
+      if (res.status === 101) {
+        if (this.opts.upgrade?.(conn, to, res) === true) {
           this.inbound.delete(conn);
           this.inboundControllers.delete(conn);
-          this.emit({ conn, from: this.node, to, kind: "response", status: res.status, headers, body: bodyOf(new Uint8Array(buf)) });
-        },
-        (err: unknown) => this.respondError(conn, err),
-      ),
+          return;
+        }
+        this.respondError(conn, new Error("a 101 response needs a WebSocket the platform accepted (ctx.acceptWebSocket, or a stub's)"));
+        return;
+      }
+      headers = headerMapOf(res.headers);
+    } catch (err) {
+      this.respondError(conn, err);
+      return;
+    }
+    this.track(
+      Promise.resolve()
+        .then(() => res.arrayBuffer())
+        .then(
+          (buf) => {
+            if (this.inbound.get(conn) !== to) return;
+            this.inbound.delete(conn);
+            this.inboundControllers.delete(conn);
+            this.emit({ conn, from: this.node, to, kind: "response", status: res.status, headers, body: bodyOf(new Uint8Array(buf)) });
+          },
+          (err: unknown) => this.respondError(conn, err),
+        ),
     );
   }
 

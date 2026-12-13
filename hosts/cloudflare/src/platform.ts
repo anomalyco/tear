@@ -682,11 +682,16 @@ export class CloudflarePlatform implements PlatformAdapter {
     try {
       ran = await t.runtime.run(this.workerNode, () => this.workerFetch(t, request), t.clock.nowNs());
     } catch (err) {
-      this.end(t);
-      throw err;
+      if (err instanceof SystemFailure) {
+        this.end(t);
+        throw err;
+      }
+      // Like the client-request path: a handler that threw is a 500 answer, not a failed act.
+      ran = { done: false, result: Promise.reject(err) };
     }
     const settled = (ran.done ? Promise.resolve(ran.value) : ran.result)
       .then(async (res) => {
+        if (!(res instanceof Response)) return { status: 500, body: "the fetch handler didn't return a Response" };
         const text = await res.text();
         let parsed: unknown = text;
         try {
@@ -695,6 +700,10 @@ export class CloudflarePlatform implements PlatformAdapter {
           // Plain text stays text.
         }
         return { status: res.status, body: parsed };
+      })
+      .catch((err: unknown) => {
+        if (err instanceof SystemFailure) throw err;
+        return { status: 500, body: err instanceof Error ? err.message : String(err) };
       })
       .finally(() => this.end(t));
     settled.then(

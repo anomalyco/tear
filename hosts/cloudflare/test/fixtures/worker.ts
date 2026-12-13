@@ -37,6 +37,10 @@ interface Ctx {
 async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Response | null> {
   const q = url.searchParams;
   switch (url.pathname) {
+    case "/bad-return":
+      return "not a response" as unknown as Response;
+    case "/throw":
+      throw new Error("worker boom");
     case "/module":
       moduleCounter += 1;
       return Response.json({ module: moduleCounter });
@@ -178,6 +182,7 @@ export class Probe {
     const url = new URL(req.url);
     const tag = url.searchParams.get("tag") ?? "?";
     const storage = this.state.storage;
+    if (url.pathname === "/bad-return") return "not a response" as unknown as Response;
     const pay = () => fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST", body: tag });
     switch (url.pathname) {
       case "/enter":
