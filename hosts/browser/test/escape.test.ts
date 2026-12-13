@@ -4,7 +4,9 @@
  *   DetSharedWorker), so their network calls still go through tear's switch and external fetches
  *   fail loudly as `unhooked-traffic`.
  * - Unvirtualizable hardware / UDP / side-channel APIs (RTCPeerConnection, WebTransport,
- *   navigator.sendBeacon, WebGPU) fail loudly as `unhooked-traffic`.
+ *   navigator.sendBeacon) fail loudly as `unhooked-traffic`. WebGPU is the exception: probing
+ *   `navigator.gpu` is read-only feature detection, so by default the page sees a GPU-less
+ *   machine (`requestAdapter()` resolves null) and only `webgpu: "refuse"` fails loudly.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { browser, closeSharedBrowser } from "../src/index.ts";
@@ -87,14 +89,46 @@ describe("UDP peers, sendBeacon, and WebGPU", () => {
   });
   test("navigator.sendBeacon fails as unhooked-traffic", () =>
     refused("navigator.sendBeacon('https://example.com/beacon', 'x');", "navigator.sendBeacon"));
-  test("navigator.gpu (WebGPU) fails as unhooked-traffic where present", async () => {
+  test("navigator.gpu probing sees a GPU-less machine by default", async () => {
     const h = harness(host);
     await h.open();
-    await h.act("log.push(String('gpu' in navigator));");
-    const [hasGpu] = await h.observe<string[]>();
+    const r = await h.act(
+      "log.push(String('gpu' in navigator)); navigator.gpu.requestAdapter().then((a) => log.push(String(a)));",
+    );
+    expect(r.ok).toBe(true);
+    const log = await h.observe<string[]>();
     await h.close();
-    if (hasGpu === "true") {
-      await refused("try { void navigator.gpu; } catch (e) { log.push(e.name); }", "WebGPU");
+    expect(log).toEqual(["true", "null"]);
+  });
+  test('webgpu: "absent" removes navigator.gpu', async () => {
+    const absent = browser<void, string, string[]>({
+      files: { "index.html": "<!doctype html><script>window.log = [];</script>" },
+      webgpu: "absent",
+      act: (page, code) => page.evaluate((c) => void (0, eval)(c), code),
+      observe: (page) => page.evaluate(() => (globalThis as unknown as { log: string[] }).log),
+    });
+    const h = harness(absent);
+    await h.open();
+    await h.act("log.push(String('gpu' in navigator), String(navigator.gpu));");
+    const log = await h.observe<string[]>();
+    await h.close();
+    expect(log).toEqual(["false", "undefined"]);
+  });
+  test('webgpu: "refuse" fails navigator.gpu access as unhooked-traffic', async () => {
+    const refuse = browser<void, string, string[]>({
+      files: { "index.html": "<!doctype html><script>window.log = [];</script>" },
+      webgpu: "refuse",
+      act: (page, code) => page.evaluate((c) => void (0, eval)(c), code),
+      observe: (page) => page.evaluate(() => (globalThis as unknown as { log: string[] }).log),
+    });
+    const h = harness(refuse);
+    await h.open();
+    const r = await h.act("try { void navigator.gpu; } catch (e) { log.push(e.name); }");
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.kind).toBe("unhooked-traffic");
+      expect(r.error.message).toContain("WebGPU");
     }
+    await h.close();
   });
 });

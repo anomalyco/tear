@@ -85,6 +85,7 @@ The planted bug adds the message from the `POST` response without checking wheth
 | `record` | Take screenshots under `tear test --record` (default `true`). |
 | `maxTrials` | Trials one host process serves before tear starts a fresh one, as for [`js()`](/tear-docs/mbt/adapters/). |
 | `failOnPageError` | An uncaught exception or unhandled rejection in the page fails the request as a `defect` (default `true`). |
+| `webgpu` | How the page sees WebGPU (default `"gpu-less"`): `navigator.gpu` stays present and `requestAdapter()` resolves `null`, like a machine with no GPU, so feature detection takes the app's CPU fallback. `"absent"` removes `navigator.gpu` entirely, for apps that branch on `'gpu' in navigator`; `"refuse"` fails the trial as `unhooked-traffic` on any `navigator.gpu` access. Real GPU execution is not available under `browser()`. |
 
 `ctx` has `node`, `appUrl` (`http://<node>.tear.localhost/`), `urls` (the peers' and fake services' base URLs), `dataDir`, `sharedDir`, `recordDir`, `bug`, `seed`, `restart`, `nowNs()` (tear's clock), `emit(name, data)` (a history event) and `frame(label)` (a screenshot into the recording now).
 

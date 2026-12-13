@@ -84,6 +84,15 @@ export interface BrowserOptions<App = void, Action = unknown, Snap = unknown> {
   readonly maxTrials?: number;
   /** Uncaught errors and unhandled rejections in the page fail the request as a defect (default true). */
   readonly failOnPageError?: boolean;
+  /**
+   * How the page sees WebGPU (default `"gpu-less"`): `"gpu-less"` keeps
+   * `navigator.gpu` present with `requestAdapter()` resolving `null`, like a
+   * machine with no GPU, so feature detection falls back instead of failing
+   * the trial; `"absent"` removes `navigator.gpu` entirely, for apps that
+   * branch on `'gpu' in navigator`; `"refuse"` restores the loud
+   * `unhooked-traffic` failure on any `navigator.gpu` access.
+   */
+  readonly webgpu?: "gpu-less" | "absent" | "refuse";
 }
 
 /** One report from the page, through the `__tear_send` binding. */
@@ -380,6 +389,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       appOrigin: this.appOrigin(),
       routes,
       macMode: !beginFrameControlEnabled(),
+      webgpu: o.webgpu ?? "gpu-less",
     };
     await context.addInitScript({ content: `(${shimScript()})(${JSON.stringify(cfg)});` });
     const extra = typeof o.initScript === "function" ? o.initScript(this.ctx) : o.initScript;
