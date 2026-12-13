@@ -1791,7 +1791,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       const conn = ev.msg.conn;
       const signal = d.wire.accept(conn, ev.msg.from);
       if (ev.msg.kind === "ws-open") d.pendingWsUrls.set(conn, ev.msg.url);
-      const request = toRequest(ev.msg, signal, false);
+      const request = toRequest(ev.msg, signal, true);
       // T71: Workers RPC dispatch when called via stub.<method>(...args).
       const rpcMatch = ev.msg.kind === "request" ? /^http:\/\/do\.internal\/__tear_rpc\/(.+)$/.exec(ev.msg.url) : null;
       const ran = await this.invoke<Response>(() => {

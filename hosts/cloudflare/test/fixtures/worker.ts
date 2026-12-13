@@ -41,6 +41,27 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
       return "not a response" as unknown as Response;
     case "/throw":
       throw new Error("worker boom");
+    case "/data-fetch": {
+      try {
+        const r = await fetch("data:text/plain,hello%20data");
+        return new Response(await r.text());
+      } catch (err) {
+        return new Response(`caught:${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    case "/blob-fetch": {
+      try {
+        const url = URL.createObjectURL(new Blob(["hello blob"]));
+        try {
+          const r = await fetch(url);
+          return new Response(await r.text());
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      } catch (err) {
+        return new Response(`caught:${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     case "/module":
       moduleCounter += 1;
       return Response.json({ module: moduleCounter });
@@ -183,6 +204,10 @@ export class Probe {
     const tag = url.searchParams.get("tag") ?? "?";
     const storage = this.state.storage;
     if (url.pathname === "/bad-return") return "not a response" as unknown as Response;
+    if (url.pathname === "/cf") {
+      const cf = (req as Request & { cf?: { colo?: string } }).cf;
+      return Response.json({ colo: cf?.colo ?? null, hasCf: cf != null });
+    }
     const pay = () => fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST", body: tag });
     switch (url.pathname) {
       case "/enter":

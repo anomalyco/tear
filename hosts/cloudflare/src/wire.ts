@@ -5,7 +5,7 @@
  * response is a message the platform hands to tear, and responses come back through
  * {@link Wire.deliver}. Bodies are read whole (no streaming in this spike).
  */
-import { SystemFailure, headerMapOf, headerOf, webHeaders } from "@tear/host/system";
+import { SystemFailure, headerMapOf, headerOf, raw, webHeaders } from "@tear/host/system";
 import type { Body, Message, WireMessage } from "@tear/host/system";
 import { PlatformResponse, type TearWebSocket } from "./websocket.ts";
 
@@ -111,7 +111,8 @@ export class Wire {
 
   private track(p: Promise<unknown>): void {
     this.local.add(p);
-    void p.finally(() => this.local.delete(p));
+    const done = () => this.local.delete(p);
+    void p.then(done, done);
   }
 
   private emit(m: Message): void {
@@ -122,10 +123,22 @@ export class Wire {
   readonly fetch = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
     let origin: string | null = null;
+    let protocol: string | null = null;
     try {
-      origin = new URL(url).origin;
+      const parsed = new URL(url);
+      origin = parsed.origin;
+      protocol = parsed.protocol;
     } catch {
       origin = null;
+    }
+    if (protocol === "data:" || protocol === "blob:") {
+      // Pure in-memory decodings with no network traffic, as the js() host treats them (its T34
+      // case): pass them to the raw fetch, tracked as local work so the node is not quiet until
+      // they settle, and record no failure. Whether workerd itself accepts data: fetches was not
+      // verified against a deployed Worker; parity with js() is the claim here.
+      const local = raw.fetch(input, init);
+      this.track(local);
+      return local;
     }
     const to = this.origins.find(([o]) => o === origin)?.[1];
     if (to === undefined) {
@@ -192,7 +205,7 @@ export class Wire {
         if (upgrade) {
           const protocols = (headerOf(headers, "sec-websocket-protocol") ?? "").split(",").map((p) => p.trim()).filter((p) => p !== "");
           this.emit({ conn, from: this.node, to, kind: "ws-open", url, protocols });
-        } else this.emit({ conn, from: this.node, to, kind: "request", method, url, headers, body: body === null ? null : bodyOf(body) });
+        } else this.emit({ conn, from: this.node, to, kind: "request", method, url, headers, body: body === null || body.length === 0 ? null : bodyOf(body) });
       };
       const fail = (err: unknown) => {
         if (state !== "reading") return;
