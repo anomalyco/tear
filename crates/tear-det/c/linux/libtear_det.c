@@ -3298,6 +3298,27 @@ static bool parse_pid_pair(const char *s, pid_t *out_a, pid_t *out_b) {
     return true;
 }
 
+// Claim the root slot for `real_pid`, or reclaim it when the recorded holder
+// has exited. Returns true only when this process owns the slot afterwards.
+// An empty slot is claimed with CAS; a slot held by a live other process is
+// never taken, so a warm child cannot steal the live root identity. Retries
+// are bounded: a lost CAS race reloads the holder and rechecks liveness.
+static bool try_claim_root_slot(pid_t real_pid) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint64_t holder = __atomic_load_n(&g_shm->root_real_pid, __ATOMIC_ACQUIRE);
+        if (holder == (uint64_t)real_pid) return true;
+        if (holder != 0) {
+            if (holder > 0x7fffffffULL) return false;
+            if (tear_raw_syscall6(SYS_kill, (pid_t)holder, 0, 0, 0, 0, 0) != -ESRCH) return false;
+        }
+        uint64_t expected = holder;
+        if (__atomic_compare_exchange_n(&g_shm->root_real_pid, &expected, (uint64_t)real_pid, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return __atomic_load_n(&g_shm->root_real_pid, __ATOMIC_ACQUIRE) == (uint64_t)real_pid;
+}
+
 static long handle_execve_common(bool is_at, int dirfd, const char *filename, char *const argv[], char *const envp[], int flags) {
     if (g_strict_exec) {
         CNT(cnt_execve_blocked);
@@ -3417,9 +3438,7 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
                 // vfork() / clone(CLONE_VM|CLONE_VFORK) children are not trapped on clone/vfork,
                 // so assign their vpid synchronously here while the parent is still CLONE_VFORK-suspended,
                 // without touching parent globals shared under CLONE_VM (idempotent across execvp retries).
-                uint64_t expected = 0;
-                if (__atomic_compare_exchange_n(&g_shm->root_real_pid, &expected, (uint64_t)my_rp, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) ||
-                    expected == (uint64_t)my_rp) {
+                if (try_claim_root_slot(my_rp)) {
                     vp_for_child = (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED);
                 } else {
                     vp_for_child = alloc_next_vpid();
@@ -3605,31 +3624,37 @@ static void ensure_vpid(void) {
         return;
     }
     pid_t real_ppid = (pid_t)tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
-    uint64_t expected = 0;
-    if (__atomic_compare_exchange_n(&g_shm->root_real_pid, &expected, (uint64_t)real_pid, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) ||
-        expected == (uint64_t)real_pid) {
+    pid_t root_vpid_shm = (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED);
+    // Reuse pre-registered pid_map entry (written synchronously by parent on fork/clone/posix_spawn)
+    // or parent-supplied TEAR_ASSIGNED_VPID / TEAR_PENDING_VPID env var to eliminate spawn-time races (R5-01).
+    // This must be resolved BEFORE claiming the root slot: on a warm reset the
+    // root slot may be empty (or its holder gone) while this process was
+    // already assigned a child vpid, and it must never claim the root instead.
+    pid_t existing_vp = lookup_pid_map(real_pid);
+    if (existing_vp == 0) {
+        const char *ev = getenv("TEAR_ASSIGNED_VPID");
+        pid_t e_rp = 0, e_vp = 0;
+        if (ev && parse_pid_pair(ev, &e_rp, &e_vp) && e_rp == real_pid) {
+            existing_vp = e_vp;
+        }
+    }
+    if (existing_vp == 0) {
+        const char *ev = getenv("TEAR_PENDING_VPID");
+        pid_t e_ppid = 0, e_vp = 0;
+        if (ev && parse_pid_pair(ev, &e_ppid, &e_vp) && e_ppid == real_ppid) {
+            existing_vp = e_vp;
+        }
+    }
+    bool claimed_root = false;
+    if (existing_vp == 0 || existing_vp == root_vpid_shm) {
+        claimed_root = try_claim_root_slot(real_pid);
+    }
+    if (claimed_root) {
         g_is_root_proc = true;
         g_my_vpid = (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED);
         g_my_vppid = (pid_t)__atomic_load_n(&g_shm->vppid, __ATOMIC_RELAXED);
     } else {
         g_is_root_proc = false;
-        // Reuse pre-registered pid_map entry (written synchronously by parent on fork/clone/posix_spawn)
-        // or parent-supplied TEAR_ASSIGNED_VPID / TEAR_PENDING_VPID env var to eliminate spawn-time races (R5-01).
-        pid_t existing_vp = lookup_pid_map(real_pid);
-        if (existing_vp == 0) {
-            const char *ev = getenv("TEAR_ASSIGNED_VPID");
-            pid_t e_rp = 0, e_vp = 0;
-            if (ev && parse_pid_pair(ev, &e_rp, &e_vp) && e_rp == real_pid) {
-                existing_vp = e_vp;
-            }
-        }
-        if (existing_vp == 0) {
-            const char *ev = getenv("TEAR_PENDING_VPID");
-            pid_t e_ppid = 0, e_vp = 0;
-            if (ev && parse_pid_pair(ev, &e_ppid, &e_vp) && e_ppid == real_ppid) {
-                existing_vp = e_vp;
-            }
-        }
         if (existing_vp != 0) {
             g_my_vpid = existing_vp;
         } else {

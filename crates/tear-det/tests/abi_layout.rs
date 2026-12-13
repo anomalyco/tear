@@ -85,7 +85,7 @@ fn write_u32_at(path: &std::path::Path, offset: u64, value: u32) {
 }
 
 #[test]
-fn tear_shm_sync_trial_resets_pid_allocators_and_root() {
+fn tear_shm_sync_trial_resets_pid_allocators_and_preserves_live_root() {
     let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
         .expect("create temp shm");
     let path = shm.path().to_path_buf();
@@ -98,15 +98,24 @@ fn tear_shm_sync_trial_resets_pid_allocators_and_root() {
         12345
     );
 
-    // Advance both allocators and dirty root and pid_map state.
+    // Advance both allocators and dirty root and pid_map state. The recorded
+    // root is this test process, which is live, so sync_trial must keep the
+    // root slot and its mapping for the warm next trial.
+    let live_root_pid = std::process::id();
     write_u64_at(&path, offset_of!(TearShmRaw, vpid_alloc) as u64, 99999);
     write_u64_at(&path, offset_of!(TearShmRaw, vtid_alloc) as u64, 777);
-    write_u64_at(&path, offset_of!(TearShmRaw, root_real_pid) as u64, 12345);
+    write_u64_at(
+        &path,
+        offset_of!(TearShmRaw, root_real_pid) as u64,
+        u64::from(live_root_pid),
+    );
     let pid_map_off = offset_of!(TearShmRaw, pid_map) as u64;
-    write_u32_at(&path, pid_map_off, 5555);
-    write_u32_at(&path, pid_map_off + 4, 4243);
-    write_u32_at(&path, pid_map_off + 8, 6666);
-    write_u32_at(&path, pid_map_off + 12, 4244);
+    write_u32_at(&path, pid_map_off, live_root_pid);
+    write_u32_at(&path, pid_map_off + 4, 12345);
+    write_u32_at(&path, pid_map_off + 8, 5555);
+    write_u32_at(&path, pid_map_off + 12, 4243);
+    write_u32_at(&path, pid_map_off + 16, 6666);
+    write_u32_at(&path, pid_map_off + 20, 4244);
 
     // Dirty per-node slot counters through the public slot API.
     shm.activate_node_slot(1, 0x1111_2222, 42);
@@ -133,14 +142,24 @@ fn tear_shm_sync_trial_resets_pid_allocators_and_root() {
     );
     assert_eq!(
         read_u64_at(&path, offset_of!(TearShmRaw, root_real_pid) as u64),
-        0,
-        "root_real_pid must reset to 0"
+        u64::from(live_root_pid),
+        "a live root_real_pid must be preserved across a warm sync_trial"
     );
-    for i in 0..32u64 {
+    assert_eq!(
+        read_u32_at(&path, pid_map_off),
+        live_root_pid,
+        "the live root pid_map entry must be preserved"
+    );
+    assert_eq!(
+        read_u32_at(&path, pid_map_off + 4),
+        12345,
+        "the live root pid_map entry must keep the current root vpid"
+    );
+    for i in 1..32u64 {
         assert_eq!(
             read_u64_at(&path, pid_map_off + i * 8),
             0,
-            "pid_map entry {i} must be cleared"
+            "non-root pid_map entry {i} must be cleared"
         );
     }
     let slots_off = offset_of!(TearShmRaw, slots) as u64;
@@ -164,6 +183,48 @@ fn tear_shm_sync_trial_resets_pid_allocators_and_root() {
         0x1111_2222,
         "slot 1 seed must be preserved for warm hosts that re-activate a pinned slot"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn tear_shm_sync_trial_clears_dead_root() {
+    let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create temp shm");
+    let path = shm.path().to_path_buf();
+
+    // A real pid that has already exited, recorded as the previous root.
+    let mut exited = std::process::Command::new("/bin/true")
+        .spawn()
+        .expect("spawn short-lived child");
+    let dead_root_pid = exited.id();
+    let status = exited.wait().expect("wait short-lived child");
+    assert!(status.success(), "/bin/true must exit successfully");
+
+    write_u64_at(
+        &path,
+        offset_of!(TearShmRaw, root_real_pid) as u64,
+        u64::from(dead_root_pid),
+    );
+    let pid_map_off = offset_of!(TearShmRaw, pid_map) as u64;
+    write_u32_at(&path, pid_map_off, dead_root_pid);
+    write_u32_at(&path, pid_map_off + 4, 4242);
+    write_u32_at(&path, pid_map_off + 8, 5555);
+    write_u32_at(&path, pid_map_off + 12, 4243);
+
+    shm.sync_trial(99, 1_700_000_000_000_000_000);
+
+    assert_eq!(
+        read_u64_at(&path, offset_of!(TearShmRaw, root_real_pid) as u64),
+        0,
+        "a dead root_real_pid must be cleared so a new root can claim root_vpid"
+    );
+    for i in 0..32u64 {
+        assert_eq!(
+            read_u64_at(&path, pid_map_off + i * 8),
+            0,
+            "pid_map entry {i} must be cleared when the root is dead"
+        );
+    }
 }
 
 #[test]

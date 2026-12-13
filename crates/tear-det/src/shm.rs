@@ -37,6 +37,54 @@ pub struct TearPidMapEntry {
     pub virt_pid: u32,
 }
 
+/// Whether `pid` still names a live process (Unix `kill(pid, 0)` probe).
+/// `EPERM` means the process exists but is owned by another user, so it
+/// counts as live. Any other error (notably `ESRCH`) means no such process.
+#[cfg(unix)]
+fn pid_is_live(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: `kill` with signal 0 only probes for existence.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Whether `pid` still names a live process (Windows `OpenProcess` probe).
+#[cfg(windows)]
+fn pid_is_live(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: standard process handle queries; the handle is closed on all paths.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code = 0u32;
+        let queried = GetExitCodeProcess(handle, &mut exit_code);
+        let _ = CloseHandle(handle);
+        queried != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pid_is_live(pid: u32) -> bool {
+    pid != 0
+}
+
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct TearRngSlot {
@@ -460,22 +508,49 @@ impl TearShm {
     }
 
     /// Sets the root virtual PID (`vpid`), deriving `vppid = vpid - 1` and `vpid_alloc = vpid + 1`.
+    /// If a root mapping is recorded in `pid_map`, its virtual PID is updated
+    /// to match so ppid lookups for the live root stay correct after a
+    /// post-`sync_trial` `set_vpid` call.
     pub fn set_vpid(&self, vpid: u32) {
         let raw = self.raw();
         let vp = u64::from(vpid.max(2));
         raw.vpid.store(vp, Ordering::SeqCst);
         raw.vppid.store(vp - 1, Ordering::SeqCst);
         raw.vpid_alloc.store(vp + 1, Ordering::SeqCst);
+        let root_real_pid = raw.root_real_pid.load(Ordering::SeqCst);
+        if root_real_pid != 0 && root_real_pid <= u64::from(u32::MAX) {
+            for (i, entry) in raw.pid_map.iter().enumerate() {
+                if u64::from(entry.real_pid) == root_real_pid {
+                    // SAFETY: `pid_map` lives in the shared page; the virt_pid
+                    // word is rewritten in place for the recorded root entry.
+                    unsafe {
+                        std::ptr::write(
+                            std::ptr::addr_of!(raw.pid_map[i].virt_pid).cast_mut(),
+                            vp as u32,
+                        );
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     /// Resets `TEAR_SHM` for a new trial: sets `epoch_ns`, `realtime_ns`, `seed`,
     /// resets `rng_counter`, `priv_rng_counter`, `active_slot`, and `next_timer_ns`,
     /// resets the PID/TID allocators per trial (`vpid_alloc` to current `vpid` + 1,
-    /// `vtid_alloc` to 1, `pid_map` cleared, `root_real_pid` to 0, and per-node
-    /// slot RNG counters to 0 while preserving slot seeds), and wakes waiters.
-    /// The current `vpid` is preserved; callers that assign a new root vpid
-    /// after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc` from
-    /// that argument, so the ordering does not double-reset.
+    /// `vtid_alloc` to 1, `pid_map` cleared except for a live root mapping, and
+    /// per-node slot RNG counters to 0 while preserving slot seeds), and wakes
+    /// waiters. The current `vpid` is preserved; callers that assign a new root
+    /// vpid after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc`
+    /// from that argument, so the ordering does not double-reset.
+    ///
+    /// Root ownership: if `root_real_pid` still names a live process, that
+    /// process is the warm host root surviving into the next trial, so its
+    /// root slot and its `pid_map` entry (normalized to the current `vpid`)
+    /// are kept. Clearing the slot would let the next exec'd child claim the
+    /// root identity instead of its assigned child vpid. If the recorded
+    /// root pid is dead, the slot and the whole map are cleared so a
+    /// genuinely new root process can claim `root_vpid`.
     pub fn sync_trial(&self, seed: u64, epoch_ns: u64) {
         let raw = self.raw();
         raw.epoch_ns.store(epoch_ns, Ordering::SeqCst);
@@ -489,7 +564,29 @@ impl TearShm {
         raw.vpid_alloc
             .store(vpid.saturating_add(1), Ordering::SeqCst);
         raw.vtid_alloc.store(1, Ordering::SeqCst);
-        raw.root_real_pid.store(0, Ordering::SeqCst);
+        let root_real_pid = raw.root_real_pid.load(Ordering::SeqCst);
+        let live_root_real_pid = if root_real_pid != 0
+            && root_real_pid <= u64::from(u32::MAX)
+            && pid_is_live(root_real_pid as u32)
+        {
+            root_real_pid
+        } else {
+            0
+        };
+        let preserved_root_entry = if live_root_real_pid != 0 {
+            let real_pid = live_root_real_pid as u32;
+            let index = raw
+                .pid_map
+                .iter()
+                .position(|entry| entry.real_pid == real_pid && entry.virt_pid != 0)
+                .unwrap_or(0);
+            Some((index, real_pid, vpid as u32))
+        } else {
+            None
+        };
+        if live_root_real_pid == 0 {
+            raw.root_real_pid.store(0, Ordering::SeqCst);
+        }
         // SAFETY: `pid_map` entries are plain words in the shared page, treated
         // as single atomic words by the C shim; sync_trial runs between trials
         // from the parent, so zeroing the whole map here cannot race a live
@@ -500,6 +597,21 @@ impl TearShm {
                 0,
                 std::mem::size_of::<[TearPidMapEntry; TEAR_SHM_PID_MAP_LEN]>(),
             );
+        }
+        if let Some((index, real_pid, virt_pid)) = preserved_root_entry {
+            // SAFETY: the map was just zeroed above; restoring the single
+            // preserved root entry in place cannot alias a live lookup
+            // because sync_trial runs between trials.
+            unsafe {
+                std::ptr::write(
+                    std::ptr::addr_of!(raw.pid_map[index].real_pid).cast_mut(),
+                    real_pid,
+                );
+                std::ptr::write(
+                    std::ptr::addr_of!(raw.pid_map[index].virt_pid).cast_mut(),
+                    virt_pid,
+                );
+            }
         }
         for slot in &raw.slots {
             slot.rng_counter.store(0, Ordering::SeqCst);

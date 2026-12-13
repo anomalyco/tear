@@ -358,6 +358,97 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn r5_01_warm_trial_posix_spawn_child_keeps_assigned_vpid() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = compile_c(
+            dir.path(),
+            "r5_01_warm_spawn",
+            r#"
+#define _GNU_SOURCE
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--child") == 0) {
+        printf("%d %d\n", (int)getpid(), (int)getppid());
+        fflush(stdout);
+        return 0;
+    }
+    for (int trial = 0; trial < 3; trial++) {
+        pid_t c = 0;
+        char *cargv[] = { argv[0], "--child", NULL };
+        int rc = posix_spawn(&c, argv[0], NULL, NULL, cargv, environ);
+        if (rc != 0) return 21;
+        int st = 0;
+        if (waitpid(c, &st, 0) < 0) return 22;
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 23;
+        printf("TRIAL_END\n");
+        fflush(stdout);
+        if (trial < 2) {
+            if (getchar() == EOF) return 24;
+        }
+    }
+    return 0;
+}
+"#,
+        );
+        let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+            .expect("shm");
+        let mut cfg = DetConfig::for_engine(EngineKind::Generic, 7);
+        cfg.enable_namespaces = false;
+        let det = DetEnv::build(&cfg, Some(shm.path()));
+        let mut child = det
+            .build_command(&bin, &[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn warm root");
+        let stdout = child.stdout.take().expect("child stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut results: Vec<String> = Vec::new();
+        for trial in 0..3 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read child vpid line");
+            if n == 0 {
+                break;
+            }
+            results.push(line.trim().to_owned());
+            let mut end = String::new();
+            let n = reader.read_line(&mut end).expect("read trial end line");
+            if n == 0 {
+                break;
+            }
+            if trial < 2 {
+                shm.sync_trial(99, TEAR_DEFAULT_EPOCH_NS);
+                let stdin = child.stdin.as_mut().expect("child stdin");
+                stdin.write_all(b"x").expect("release warm root");
+                stdin.flush().expect("flush warm root release");
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            results,
+            vec![
+                "4243 4242".to_owned(),
+                "4243 4242".to_owned(),
+                "4243 4242".to_owned()
+            ],
+            "warm trial child vpid/ppid must match fresh trial and never claim the root vpid"
+        );
+    }
+
+    #[test]
     fn r5_01_concurrent_vfork_and_clone_vfork_deterministic_12x() {
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = compile_c(
