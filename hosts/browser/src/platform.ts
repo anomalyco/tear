@@ -1840,7 +1840,14 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
             const m = /^\s*<!doctype[^>]*>/i.exec(text);
             body = m ? text.slice(0, m[0].length) + tag + text.slice(m[0].length) : tag + text;
           }
-          await this.enqueueRoute(() => route.fulfill({ status: s.status, contentType: s.contentType, headers: s.headers, body }).catch(() => {}));
+          // A caller-set Content-Type (any casing) wins; Playwright would otherwise overwrite it
+          // with the inferred MIME type passed as `contentType`.
+          const callerContentType = Object.keys(s.headers ?? {}).some((name) => name.toLowerCase() === "content-type");
+          await this.enqueueRoute(() =>
+            route
+              .fulfill({ status: s.status, ...(callerContentType ? {} : { contentType: s.contentType }), headers: s.headers, body })
+              .catch(() => {}),
+          );
           return docSeq;
         };
         if (isHtmlDoc && frame !== null && parent !== null) {
