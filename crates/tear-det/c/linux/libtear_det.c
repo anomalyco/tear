@@ -2478,6 +2478,23 @@ static long handle_timerfd_settime(int fd, int flags, const struct itimerspec *n
         return tear_raw_syscall6(SYS_timerfd_settime, fd, flags, (long)new_val, (long)old_val, 0, 0);
     }
     if (!new_val) { spin_unlock(&g_vtfd_lk); return -EFAULT; }
+    // The user accesses below (old_val store, new_val load) run under
+    // g_vtfd_lk, so a fault there must not reach the whole handler guard in
+    // sigsys_handler: it would longjmp past the unlock and leave every
+    // later timerfd op spinning on the lock. This inner guard is the
+    // innermost tls_fault_guard, so it lands here first, restores the
+    // previous guard, releases the lock, and reports -EFAULT like the
+    // clock and random fills (which hold no spinlock, so their own inner
+    // guards need no unlock). No early return between _setjmp and the
+    // restore at the end of this function.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        spin_unlock(&g_vtfd_lk);
+        return -EFAULT;
+    }
     uint64_t now = v_clock_ns(g_vtfd[fd].clockid);
     if (old_val) {
         memset(old_val, 0, sizeof(*old_val));
@@ -2511,6 +2528,7 @@ static long handle_timerfd_settime(int fd, int flags, const struct itimerspec *n
         }
     }
     spin_unlock(&g_vtfd_lk);
+    tls_fault_guard = prev_guard;
     recompute_vtimerfd_next_ns();
     return 0;
 }
@@ -2525,6 +2543,18 @@ static long handle_timerfd_gettime(int fd, struct itimerspec *curr_val) {
         return tear_raw_syscall6(SYS_timerfd_gettime, fd, (long)curr_val, 0, 0, 0, 0);
     }
     if (!curr_val) { spin_unlock(&g_vtfd_lk); return -EFAULT; }
+    // Inner guard with unlock on fault, as in handle_timerfd_settime: the
+    // curr_val store runs under g_vtfd_lk, and a bad pointer must return
+    // -EFAULT with the lock released, not longjmp to the whole handler
+    // guard past the unlock.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        spin_unlock(&g_vtfd_lk);
+        return -EFAULT;
+    }
     memset(curr_val, 0, sizeof(*curr_val));
     uint64_t now = v_clock_ns(g_vtfd[fd].clockid);
     if (g_vtfd[fd].due_ns > now) {
@@ -2535,6 +2565,7 @@ static long handle_timerfd_gettime(int fd, struct itimerspec *curr_val) {
     curr_val->it_interval.tv_sec = (time_t)(g_vtfd[fd].interval_ns / 1000000000ULL);
     curr_val->it_interval.tv_nsec = (long)(g_vtfd[fd].interval_ns % 1000000000ULL);
     spin_unlock(&g_vtfd_lk);
+    tls_fault_guard = prev_guard;
     return 0;
 }
 
@@ -2807,10 +2838,14 @@ static long handle_ppoll_unified(struct pollfd *fds, nfds_t nfds, bool infinite_
         bool has_vtfd = false;
         uint64_t min_delta = UINT64_MAX;
         if (fds && nfds > 0) {
-            spin_lock(&g_vtfd_lk);
+            // Read each user pollfd outside g_vtfd_lk (see the timerfd
+            // handlers): a bad fds pointer faults with no spinlock held, so
+            // the handler fault guard cannot strand the lock.
             for (nfds_t i = 0; i < nfds; i++) {
                 int pfd = fds[i].fd;
-                if (pfd >= 0 && pfd < MAX_VTIMERFDS && g_vtfd[pfd].active) {
+                if (pfd < 0 || pfd >= MAX_VTIMERFDS) continue;
+                spin_lock(&g_vtfd_lk);
+                if (g_vtfd[pfd].active) {
                     has_vtfd = true;
                     if (g_vtfd[pfd].due_ns > 0) {
                         uint64_t now = v_clock_ns(g_vtfd[pfd].clockid);
@@ -2818,8 +2853,8 @@ static long handle_ppoll_unified(struct pollfd *fds, nfds_t nfds, bool infinite_
                         if (d < min_delta) min_delta = d;
                     }
                 }
+                spin_unlock(&g_vtfd_lk);
             }
-            spin_unlock(&g_vtfd_lk);
         }
         if (!has_vtfd) {
             return tear_raw_syscall6(SYS_ppoll, (long)fds, (long)nfds, 0, (long)sigmask, (long)sigsetsize, 0);
@@ -4723,10 +4758,13 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                 fd_set *rfds = (fd_set *)a2;
                 bool has_vtfd = false;
                 uint64_t min_delta = UINT64_MAX;
-                spin_lock(&g_vtfd_lk);
                 int lim = nfds < MAX_VTIMERFDS ? nfds : MAX_VTIMERFDS;
                 for (int fd = 0; fd < lim && fd < FD_SETSIZE; fd++) {
-                    if (FD_ISSET(fd, rfds) && g_vtfd[fd].active) {
+                    // FD_ISSET reads the user fd_set: keep it outside
+                    // g_vtfd_lk so a bad pointer faults with no lock held.
+                    if (!FD_ISSET(fd, rfds)) continue;
+                    spin_lock(&g_vtfd_lk);
+                    if (g_vtfd[fd].active) {
                         has_vtfd = true;
                         if (g_vtfd[fd].due_ns > 0) {
                             uint64_t now = v_clock_ns(g_vtfd[fd].clockid);
@@ -4734,8 +4772,8 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                             if (d < min_delta) min_delta = d;
                         }
                     }
+                    spin_unlock(&g_vtfd_lk);
                 }
-                spin_unlock(&g_vtfd_lk);
                 if (!has_vtfd) {
                     ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
                 } else {
@@ -4816,10 +4854,13 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                 fd_set *rfds = (fd_set *)a2;
                 bool has_vtfd = false;
                 uint64_t min_delta = UINT64_MAX;
-                spin_lock(&g_vtfd_lk);
                 int lim = nfds < MAX_VTIMERFDS ? nfds : MAX_VTIMERFDS;
                 for (int fd = 0; fd < lim && fd < FD_SETSIZE; fd++) {
-                    if (FD_ISSET(fd, rfds) && g_vtfd[fd].active) {
+                    // FD_ISSET reads the user fd_set: keep it outside
+                    // g_vtfd_lk so a bad pointer faults with no lock held.
+                    if (!FD_ISSET(fd, rfds)) continue;
+                    spin_lock(&g_vtfd_lk);
+                    if (g_vtfd[fd].active) {
                         has_vtfd = true;
                         if (g_vtfd[fd].due_ns > 0) {
                             uint64_t now = v_clock_ns(g_vtfd[fd].clockid);
@@ -4827,8 +4868,8 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                             if (d < min_delta) min_delta = d;
                         }
                     }
+                    spin_unlock(&g_vtfd_lk);
                 }
-                spin_unlock(&g_vtfd_lk);
                 if (!has_vtfd) {
                     ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, ps_a6);
                 } else {
@@ -5065,7 +5106,12 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
 // -EFAULT, matching the host kernel, instead of killing the process.
 // rdtsc faults and faults outside this guard keep the existing TSC and
 // app-handler chaining (see sigsegv_chain_or_die). Nested guards from the
-// fill helpers restore this buffer as their previous guard.
+// fill helpers restore this buffer as their previous guard. Lock audit for
+// this longjmp: the clock and random fills hold no spinlock, so their inner
+// guards suffice; the timerfd handlers take their own inner guard and
+// unlock g_vtfd_lk on fault because their user accesses run under that
+// lock; and the ppoll/select/pselect vtfd scans now read user memory
+// outside g_vtfd_lk. A fault recovered here must never skip an unlock.
 static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
     sigjmp_buf jb;
     sigjmp_buf *volatile prev_guard = tls_fault_guard;

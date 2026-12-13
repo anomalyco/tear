@@ -24,7 +24,9 @@ const PROBE_C: &str = r#"
 #include <sys/auxv.h>
 #include <sys/random.h>
 #include <sys/wait.h>
+#include <sys/timerfd.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <elf.h>
 #include <linux/sched/types.h>
 
@@ -198,12 +200,83 @@ static int mode_child(void) {
     return 0;
 }
 
+static int mode_bad_timerfd(void) {
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    printf("timerfd_create fd=%d errno=%d\n", fd, errno); fflush(stdout);
+    if (fd < 0) return 2;
+    struct itimerspec its; memset(&its, 0, sizeof(its));
+    its.it_value.tv_sec = 1; its.it_interval.tv_sec = 1;
+    errno = 0; long r = syscall(SYS_timerfd_settime, fd, 0, &its, NULL);
+    printf("timerfd_settime_valid r=%ld errno=%d\n", r, errno); fflush(stdout);
+    struct itimerspec out; memset(&out, 0, sizeof(out));
+    errno = 0; r = syscall(SYS_timerfd_gettime, fd, (void *)1);
+    printf("timerfd_gettime_bad r=%ld errno=%d survived\n", r, errno); fflush(stdout);
+    errno = 0; r = syscall(SYS_timerfd_gettime, fd, &out);
+    printf("timerfd_gettime_valid r=%ld errno=%d survived\n", r, errno); fflush(stdout);
+    errno = 0; r = syscall(SYS_timerfd_settime, fd, 0, (const void *)1, NULL);
+    printf("timerfd_settime_badnew r=%ld errno=%d survived\n", r, errno); fflush(stdout);
+    errno = 0; r = syscall(SYS_timerfd_settime, fd, 0, &its, (void *)1);
+    printf("timerfd_settime_badold r=%ld errno=%d survived\n", r, errno); fflush(stdout);
+    memset(&out, 0, sizeof(out));
+    errno = 0; r = syscall(SYS_timerfd_gettime, fd, &out);
+    printf("timerfd_gettime_valid2 r=%ld errno=%d survived\n", r, errno); fflush(stdout);
+    return 0;
+}
+
+static sigjmp_buf app_segv_jb;
+static void app_segv_handler(int sig) { (void)sig; siglongjmp(app_segv_jb, 1); }
+static volatile unsigned char *app_fault_ptr;
+static void fault_outside_guards(void) {
+    volatile unsigned char *p = app_fault_ptr;
+    *p = 1;
+}
+static int mode_segv_app(void) {
+    struct sigaction sa; memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = app_segv_handler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, NULL) != 0) { printf("segv_app install_failed errno=%d\n", errno); return 2; }
+    if (sigsetjmp(app_segv_jb, 1) == 0) {
+        fault_outside_guards();
+        printf("segv_app no_fault\n");
+        return 3;
+    }
+    printf("segv_app recovered=1\n"); fflush(stdout);
+    struct timespec tp;
+    errno = 0; long r = clock_gettime(CLOCK_MONOTONIC, &tp);
+    printf("segv_app clock_after r=%ld errno=%d survived\n", r, errno); fflush(stdout);
+    if (sigsetjmp(app_segv_jb, 1) == 0) {
+        fault_outside_guards();
+        printf("segv_app no_fault2\n");
+        return 4;
+    }
+    printf("segv_app recovered=2 survived\n"); fflush(stdout);
+    return 0;
+}
+
+static int mode_segv_rdtsc(void) {
+#if defined(__x86_64__)
+    unsigned int lo = 0, hi = 0, aux = 0;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    unsigned long long ticks = ((unsigned long long)hi << 32) | (unsigned long long)lo;
+    unsigned int lo2 = 0, hi2 = 0;
+    __asm__ volatile("rdtscp" : "=a"(lo2), "=d"(hi2), "=c"(aux));
+    unsigned long long ticks2 = ((unsigned long long)hi2 << 32) | (unsigned long long)lo2;
+    printf("rdtsc_ticks=%llu rdtscp_ticks=%llu aux=%u\n", ticks, ticks2, aux);
+#else
+    printf("rdtsc_ticks unsupported\n");
+#endif
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "";
     if (!strcmp(m, "ids")) return mode_ids();
     if (!strcmp(m, "clocks")) return mode_clocks();
     if (!strcmp(m, "vdso")) return mode_vdso();
     if (!strcmp(m, "child")) return mode_child();
+    if (!strcmp(m, "bad_timerfd")) return mode_bad_timerfd();
+    if (!strcmp(m, "segv_app")) return mode_segv_app();
+    if (!strcmp(m, "segv_rdtsc")) return mode_segv_rdtsc();
     if (!strcmp(m, "rand_bad")) return mode_rand(1);
     if (!strcmp(m, "rand_clean")) return mode_rand(0);
     if (!strcmp(m, "bad_sys_random")) { errno = 0; long r = syscall(SYS_getrandom, (void *)1, 16, 0); printf("bad_sys_random r=%ld errno=%d survived\n", r, errno); return 0; }
@@ -253,6 +326,54 @@ fn run_det(bin: &Path, mode: &str) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn run_det_external_timeout(bin: &Path, mode: &str, timeout: std::time::Duration) -> String {
+    use std::io::Read;
+    let shm = TearShm::create_temp(
+        12345,
+        TEAR_DEFAULT_EPOCH_NS,
+        DetMode::Patch,
+        TimerMode::External,
+    )
+    .expect("create shm");
+    let mut cfg = DetConfig::for_engine(EngineKind::Generic, 12345);
+    cfg.timer_mode = TimerMode::External;
+    cfg.enable_namespaces = false;
+    let det_env = DetEnv::build(&cfg, Some(shm.path()));
+    let mut child = det_env
+        .build_command(bin, &[mode.to_owned()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn det probe");
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait det probe") {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "det probe {mode} timed out after {timeout:?} (planted bug: a spinlock was left held after an EFAULT return and the next timerfd op spins forever)"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_string(&mut stdout);
+    }
+    if let Some(mut se) = child.stderr.take() {
+        let _ = se.read_to_string(&mut stderr);
+    }
+    assert!(
+        status.success(),
+        "det probe {mode} failed: status={status:?} stdout={stdout} stderr={stderr}"
+    );
+    stdout
 }
 
 #[test]
@@ -467,4 +588,78 @@ fn det_child_handles_resolve_alive_and_esrch_after_reap() {
             );
         }
     }
+}
+
+#[test]
+fn det_bad_timerfd_pointers_return_efault_without_holding_its_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    // Virtual timerfd requires TIMER_EXTERNAL. On the planted bug each bad
+    // pointer faults inside handle_timerfd_* while g_vtfd_lk is held, the
+    // whole handler guard longjmps past the unlock, and the next timerfd
+    // op spins on the lock forever. The timeout in run_det_external_timeout
+    // turns that spin into a test failure instead of a hung suite.
+    let out = run_det_external_timeout(&bin, "bad_timerfd", std::time::Duration::from_secs(5));
+    for needle in [
+        "timerfd_settime_valid r=0 errno=0",
+        "timerfd_gettime_bad r=-1 errno=14 survived",
+        "timerfd_gettime_valid r=0 errno=0 survived",
+        "timerfd_settime_badnew r=-1 errno=14 survived",
+        "timerfd_settime_badold r=-1 errno=14 survived",
+        "timerfd_gettime_valid2 r=0 errno=0 survived",
+    ] {
+        assert!(
+            out.contains(needle),
+            "bad timerfd probe missing {needle:?}; full output:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn det_segv_app_handler_recovers_outside_guards_and_rdtsc_is_virtual() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    // A genuine app fault outside any fault guard must chain to the app
+    // SIGSEGV handler (here sigsetjmp/siglongjmp recovery), twice, and the
+    // process must keep working afterwards.
+    let app = run_det(&bin, "segv_app");
+    for needle in [
+        "segv_app recovered=1",
+        "segv_app clock_after r=0 errno=0 survived",
+        "segv_app recovered=2 survived",
+    ] {
+        assert!(
+            app.contains(needle),
+            "segv_app probe missing {needle:?}; full output:\n{app}"
+        );
+    }
+    // rdtsc/rdtscp must still return virtual ticks after the guard work:
+    // identical nonzero ticks across two fresh-SHM runs (real ticks differ
+    // per process start). Skipped by name where the instruction is absent.
+    let first = run_det(&bin, "segv_rdtsc");
+    if first.contains("rdtsc_ticks unsupported") {
+        eprintln!("skipping rdtsc sub-assertion: rdtsc instruction unavailable on this arch");
+        return;
+    }
+    let second = run_det(&bin, "segv_rdtsc");
+    let ticks_of = |s: &str| -> String {
+        s.lines()
+            .find(|l| l.starts_with("rdtsc_ticks="))
+            .expect("rdtsc_ticks line")
+            .to_owned()
+    };
+    assert_eq!(
+        ticks_of(&first),
+        ticks_of(&second),
+        "rdtsc must return identical virtual ticks across fresh runs"
+    );
+    let first_ticks = ticks_of(&first);
+    let ticks: u64 = first_ticks
+        .trim_start_matches("rdtsc_ticks=")
+        .split_whitespace()
+        .next()
+        .expect("ticks value")
+        .parse()
+        .expect("parse rdtsc ticks");
+    assert!(ticks > 0, "rdtsc virtual ticks must be nonzero: {first}");
 }
