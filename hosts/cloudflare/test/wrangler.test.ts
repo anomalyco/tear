@@ -42,6 +42,7 @@ describe("wrangler.toml", () => {
       { name: "COUNTER", className: "Counter" },
       { name: "PROBE", className: "Probe" },
       { name: "GATED", className: "Gated" },
+      { name: "LIVE", className: "Echo" },
       { name: "EFX", className: "Efx" },
     ]);
     expect(cfg.vars).toEqual({ GREETING: "hi" });

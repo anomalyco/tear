@@ -19,6 +19,10 @@ name = "GATED"
 class_name = "Gated"
 
 [[durable_objects.bindings]]
+name = "LIVE"
+class_name = "Echo"
+
+[[durable_objects.bindings]]
 name = "EFX"
 class_name = "Efx"
 

@@ -3,6 +3,8 @@ import { type Reader, type Writer } from "../core/codec.ts";
 
 /** Maximum atoms on one tape (§2.6, §7.4). */
 export const MAX_TAPE_ATOMS = 65_536;
+/** Maximum spans on one tape (§2.6, §7.4). */
+export const MAX_TAPE_SPANS = 65_536;
 
 export interface PlainTapeBodyJson {
   atoms: ChoiceAtomJson[];

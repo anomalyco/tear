@@ -77,7 +77,7 @@ export {
 export { ChoiceSource, FilterRejectedError, OverrunAbortError } from "./engine/source.ts";
 export { ChoiceRng } from "./core/prng.ts";
 
-export { MAX_TAPE_ATOMS, PlainTape, type PlainTapeJson } from "./engine/tape.ts";
+export { MAX_TAPE_ATOMS, MAX_TAPE_SPANS, PlainTape, type PlainTapeJson } from "./engine/tape.ts";
 
 export {
   type DecodedToken,

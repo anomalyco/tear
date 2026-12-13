@@ -64,7 +64,7 @@ export function sample<T>(g: Gen<T>, opts: SampleOptions): Sample<T>[] {
     } catch (err) {
       if (err instanceof FilterRejectedError) continue;
       if (err instanceof OverrunAbortError) {
-        throw new SampleError("a sampled value exceeded MAX_TAPE_ATOMS choices");
+        throw new SampleError("a sampled value exceeded the tape atom or span limit");
       }
       throw err;
     }
@@ -90,7 +90,7 @@ export function regenerate<T>(g: Gen<T>, token: string): T {
       throw new SampleError("token does not match this generator (a filter rejected the replayed value)");
     }
     if (err instanceof OverrunAbortError) {
-      throw new SampleError("a sampled value exceeded MAX_TAPE_ATOMS choices");
+      throw new SampleError("a sampled value exceeded the tape atom or span limit");
     }
     throw err;
   }

@@ -823,3 +823,68 @@ describe("openSystem() on Node engine (examples/node-http-race/orders.system.ts)
     }
   });
 });
+
+describe("openSystem() host environment", () => {
+  const envSystem = path.join(import.meta.dir, "fixtures/env.system.ts");
+  const preload = path.join(import.meta.dir, "fixtures/env-preload.ts");
+
+  interface Seen {
+    probe: string | null;
+    tz: string | null;
+    bunOptions: string | null;
+    preload: string | null;
+  }
+
+  test("a listed variable passes through, and a preload runs in the host child", async () => {
+    const previous = {
+      probe: process.env["TEAR_PROBE"],
+      tz: process.env["TZ"],
+      bun: process.env["BUN_OPTIONS"],
+      list: process.env["TEAR_PASSTHROUGH_ENV"],
+    };
+    const restore = (key: string, value: string | undefined): void => {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    };
+    const bunOptions = `--conditions=@custom/source --preload=${preload}`;
+    process.env["TEAR_PROBE"] = "hello";
+    // The parent's tracer, as issue #68's Stamp injects itself: a preload named only in
+    // BUN_OPTIONS, which leaves a marker the child can read once it has run.
+    process.env["BUN_OPTIONS"] = bunOptions;
+    try {
+      process.env["TZ"] = "Pacific/Auckland";
+      process.env["TEAR_PASSTHROUGH_ENV"] = "TEAR_PROBE,BUN_OPTIONS,TZ";
+      const listed = await openSystem(envSystem, { seed: 1n });
+      try {
+        expect(await listed.observe<Seen>("app")).toEqual({
+          probe: "hello",
+          tz: "Pacific/Auckland",
+          bunOptions,
+          preload: "tear-preload-ran",
+        });
+      } finally {
+        await listed.close();
+      }
+
+      // A host child inherits every variable tear does not set, so the preload still runs
+      // without the allowlist; what the allowlist changes is a canonical value like TZ.
+      delete process.env["TEAR_PASSTHROUGH_ENV"];
+      const unset = await openSystem(envSystem, { seed: 1n });
+      try {
+        expect(await unset.observe<Seen>("app")).toEqual({
+          probe: "hello",
+          tz: "UTC",
+          bunOptions,
+          preload: "tear-preload-ran",
+        });
+      } finally {
+        await unset.close();
+      }
+    } finally {
+      restore("TEAR_PROBE", previous.probe);
+      restore("TZ", previous.tz);
+      restore("BUN_OPTIONS", previous.bun);
+      restore("TEAR_PASSTHROUGH_ENV", previous.list);
+    }
+  });
+});

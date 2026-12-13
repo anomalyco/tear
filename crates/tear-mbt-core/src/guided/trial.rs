@@ -531,6 +531,7 @@ pub(crate) async fn run_single_trial(
             tape.steps.iter().cloned().map(Some).collect()
         }
     };
+    let frames_to_run_len = frames_to_run.len();
 
     for recorded in frames_to_run {
         let index = steps.len();
@@ -816,6 +817,28 @@ pub(crate) async fn run_single_trial(
         }
         if masking.masked_clean {
             break;
+        }
+    }
+
+    if matches!(
+        source,
+        StepSource::Replay { .. } | StepSource::Candidate { .. }
+    ) && failure.is_none()
+        && !masking.masked_clean
+        && !masking.stop
+        && steps.len() == frames_to_run_len
+    {
+        let index = steps.len();
+        match port.choices(session.now_ns, &session.calls).await {
+            Ok(reply) => {
+                session.state = reply.state.or(session.state.clone());
+                if let Err(message) = drawable_choices(&reply.choices) {
+                    failure = Some(masking.error("choices", Some(index), message));
+                }
+            }
+            Err(e) => {
+                failure = masking.classify("choices", "choices", Some(index), e);
+            }
         }
     }
 

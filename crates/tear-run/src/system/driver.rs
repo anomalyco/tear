@@ -59,6 +59,11 @@ impl DriverProcess {
         self.link.set_det(det);
     }
 
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only `unshare()`.
+    pub fn set_no_namespaces(&mut self, enabled: bool) {
+        self.link.set_no_namespaces(enabled);
+    }
+
     /// The running driver's process id.
     pub fn pid(&self) -> Option<u32> {
         self.link.pid()

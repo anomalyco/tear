@@ -1,4 +1,11 @@
 buildscript {
+    // A module's buildscript classpath resolves from its own repositories; the settings' plugin
+    // management only covers the plugins DSL, so AGP's built-in Kotlin needs these here.
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
     dependencies {
         // AGP 9.4.1's built-in Kotlin compiles .kt sources with whatever Kotlin Gradle plugin the
         // build puts on its classpath. The host library is built by Kotlin 2.4.21, whose metadata a

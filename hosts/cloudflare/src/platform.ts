@@ -249,6 +249,8 @@ interface SocketState {
   readonly tags: readonly string[];
   readonly url: string | null;
   readonly protocol: string | null;
+  /** Accepted with `ws.accept()`: the object's instance holds it, it never hibernates or persists. */
+  readonly live?: boolean;
   /** The object closed it and waits for the peer's close (then `webSocketClose` runs). */
   closing?: boolean;
   /**
@@ -287,6 +289,12 @@ interface DoNode {
   readonly scheduler: StepScheduler;
   /** Hibernatable WebSockets, by connection: they outlive the instance. */
   readonly sockets: Map<string, SocketState>;
+  /**
+   * Live connections a past eviction retired. They outlive every wire replacement: the client's
+   * close answer (and frames still crossing the eviction) may arrive after the object was evicted
+   * again, and must be dropped on the wire rather than fail as a connection it doesn't have.
+   */
+  readonly retired: Set<string>;
   /** The socket objects the current instance holds, by connection. */
   wrappers: Map<string, TearWebSocket>;
   /** URL of inbound ws-open connections before they are accepted. */
@@ -711,23 +719,32 @@ export class CloudflarePlatform implements PlatformAdapter {
         const method = item.kind === "ws-open" ? "WS" : item.method;
         d.inbox.push({ id: d.nextEvent++, kind: "request", msg: item, label: `gate do:${d.className}/*: ${method} ${pathPattern(item.url)}` });
       } else if (d.sockets.has(item.conn)) {
-        // T74: Check WebSocket auto-response BEFORE waking a hibernated Durable Object!
-        if (item.kind === "ws-message" && "text" in item.body) {
-          const auto = this.getAutoResponse(d);
-          if (auto !== null && item.body.text === auto.request) {
-            const s = d.sockets.get(item.conn)!;
-            this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body: { text: auto.response } });
-            await this.settleNode(t, node);
-            this.raiseFailures(t);
-            return;
+        const sock = d.sockets.get(item.conn)!;
+        if (sock.live === true) {
+          // A live socket's frames wait at the instance's gate like any other input, then run on it.
+          this.liveSocketEvent(d, item);
+        } else {
+          // T74: Check WebSocket auto-response BEFORE waking a hibernated Durable Object!
+          if (item.kind === "ws-message" && "text" in item.body) {
+            const auto = this.getAutoResponse(d);
+            if (auto !== null && item.body.text === auto.request) {
+              const s = d.sockets.get(item.conn)!;
+              this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body: { text: auto.response } });
+              await this.settleNode(t, node);
+              this.raiseFailures(t);
+              return;
+            }
           }
+          // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
+          // the gate before the frame can go through it, as workerd does.
+          await this.wake(t, d);
+          this.socketEvent(d, item);
         }
-        // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
-        // the gate before the frame can go through it, as workerd does.
-        await this.wake(t, d);
-        this.socketEvent(d, item);
       } else {
-        // A response (or frame) on the object's own outbound connection: never gated.
+        // A response (or frame) on the object's own outbound connection: never gated. Late traffic
+        // on a connection an eviction retired is dropped by the wire, which already marks it closed;
+        // a close or reset is the last word on it, so it needn't stay marked on later wires.
+        if (d.retired.has(item.conn) && (item.kind === "ws-close" || item.kind === "reset")) d.retired.delete(item.conn);
         await t.runtime.run(node, () => d.wire.deliver(item), t.clock.nowNs());
       }
       await this.settleNode(t, node);
@@ -857,6 +874,20 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.held = [];
     // A close the peer began while webSocketClose ran still gets its answer: the handler is gone.
     for (const s of [...d.sockets.values()]) if (s.answering !== undefined) this.answerClose(t, d, s, null);
+    // Live sockets belong to the instance being dropped: they are not persisted, so they close
+    // with the object (a hibernated socket stays). A close the object already sent is on its way;
+    // the peer's answer to it arrives on the replacement wire, so the connection stays closed
+    // there, and on every wire after it while the object is evicted again before it arrives.
+    // A reset already queued at the gate ended its connection: eviction sends no close for it.
+    const resetConns = new Set(d.inbox.flatMap((e) => (e.kind === "ws-close" && !e.wasClean ? [e.conn] : [])));
+    for (const s of [...d.sockets.values()]) {
+      if (s.live !== true) continue;
+      d.sockets.delete(s.conn);
+      d.retired.add(s.conn);
+      const ws = d.wrappers.get(s.conn);
+      if (ws !== undefined) ws.readyState = 3;
+      if (s.closing !== true && !resetConns.has(s.conn)) t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
+    }
     for (const ev of d.inbox) {
       if (ev.kind === "request") t.out.push({ conn: ev.msg.conn, from: d.name, to: ev.msg.from, kind: "reset", reason });
     }
@@ -879,6 +910,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.io = [];
     d.tx = { owner: null, waiters: [] };
     d.wire.close(true, reason);
+    // The replacement wire already marks every retired live connection closed.
     d.wire = this.newWire(t, d.name);
     if (d.store.db.inTransaction) d.store.db.run("rollback");
     d.gate.storage = 0;
@@ -969,6 +1001,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     queued: string[];
     connections: { inbound: string[]; outbound: string[] };
     sockets: string[];
+    wrappers: string[];
   } | null {
     const d = this.trial?.dos.get(node);
     if (d === undefined) return null;
@@ -979,6 +1012,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       queued: d.inbox.map((e) => e.label),
       connections: d.wire.openConnections(),
       sockets: [...d.sockets.keys()],
+      wrappers: [...d.wrappers.keys()],
     };
   }
 
@@ -1046,6 +1080,8 @@ export class CloudflarePlatform implements PlatformAdapter {
         return end;
       },
     });
+    // Retired live connections stay closed across wire replacements: their late traffic may still come.
+    for (const conn of d()?.retired ?? []) wire.markClosed(conn);
     if (t.runtime instanceof EffectRuntimeAdapter) t.runtime.bindFetch(node, wire.fetch);
     else t.wires.set(node, wire);
     return wire;
@@ -1272,6 +1308,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       nextEvent: 1,
       scheduler: new StepScheduler(),
       sockets: new Map(store.sockets().map((r) => [r.conn, { conn: r.conn, peer: r.peer, tags: r.tags, url: r.url, protocol: r.protocol }])),
+      retired: new Set(),
       wrappers: new Map(),
       pendingWsUrls: new Map(),
       pendingCalls: new Set(),
@@ -1346,12 +1383,15 @@ export class CloudflarePlatform implements PlatformAdapter {
       },
       acceptWebSocket: (ws, tags) => {
         if (!(ws instanceof TearWebSocket) || ws.role !== "pair") throw new TypeError("acceptWebSocket() takes the server end of a WebSocketPair");
-        if (ws.hibernatable !== null || ws.bound) throw new TypeError("this WebSocket was already accepted");
+        // An end accepted with ws.accept() (or before) can't also be accepted for hibernation.
+        if (ws.hibernatable !== null || ws.accepted || ws.bound) throw new TypeError("this WebSocket was already accepted");
         if (tags.length > 10) throw new Error("A WebSocket can have at most 10 tags.");
         ws.hibernatable = { tags: [...tags], owner: d };
       },
       getWebSockets: (tag) =>
-        [...d.sockets.values()].filter((s) => s.closing !== true && (tag === undefined || s.tags.includes(tag))).map((s) => this.socketFor(t, d, s)),
+        [...d.sockets.values()]
+          .filter((s) => s.live !== true && s.closing !== true && (tag === undefined || s.tags.includes(tag)))
+          .map((s) => this.socketFor(t, d, s)),
       getTags: (ws) => {
         if (!(ws instanceof TearWebSocket)) throw new TypeError("getTags() takes a WebSocket");
         if (ws.hibernatable !== null) return [...ws.hibernatable.tags];
@@ -1440,13 +1480,25 @@ export class CloudflarePlatform implements PlatformAdapter {
   /** An object answered a `ws-open` with `101` and a WebSocket it accepted: the socket is its now. */
   private acceptUpgrade(t: Trial, d: DoNode, conn: string, to: string, res: Response): boolean {
     const server = webSocketOf(res)?.partner;
-    if (server === undefined || server === null || server.hibernatable === null) return false;
+    if (server === undefined || server === null) return false;
+    const hibernatable = server.hibernatable;
+    const live = hibernatable === null && server.accepted && server.role === "pair";
+    if (hibernatable === null && !live) return false;
     const url = d.pendingWsUrls.get(conn) ?? null;
     const protocol = res.headers.get("sec-websocket-protocol");
     d.pendingWsUrls.delete(conn);
-    const s: SocketState = { conn, peer: to, tags: server.hibernatable.tags, url, protocol };
     server.url = url;
     server.protocol = protocol;
+    if (hibernatable === null) {
+      // A live socket: the object's instance holds it, it never hibernates or persists.
+      const s: SocketState = { conn, peer: to, tags: [], url, protocol, live: true };
+      d.sockets.set(conn, s);
+      this.doSend(t, d, { conn, from: d.name, to, kind: "ws-accept", protocol });
+      this.bindLiveSocket(t, d, server, s);
+      d.wrappers.set(conn, server);
+      return true;
+    }
+    const s: SocketState = { conn, peer: to, tags: hibernatable.tags, url, protocol };
     d.sockets.set(conn, s);
     d.store.addSocket(conn, to, s.tags, url, protocol);
     const pending = server.deserializeAttachment();
@@ -1455,6 +1507,21 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (pending !== null) server.serializeAttachment(pending);
     d.wrappers.set(conn, server);
     return true;
+  }
+
+  /** Binds a live socket to its connection: no attachment store, since it is never persisted. */
+  private bindLiveSocket(t: Trial, d: DoNode, ws: TearWebSocket, s: SocketState): void {
+    ws.bind(s.conn, {
+      send: (body) => {
+        if (d.sockets.has(s.conn)) this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body });
+      },
+      close: (code, reason) => {
+        const live = d.sockets.get(s.conn);
+        if (live === undefined || live.closing === true) return;
+        live.closing = true;
+        this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code, reason });
+      },
+    });
   }
 
   /** The Worker answered its caller's `ws-open` with a stub's `101`: it proxies the socket's frames. */
@@ -1483,8 +1550,67 @@ export class CloudflarePlatform implements PlatformAdapter {
         t.wsLinks.delete(item.conn);
         t.wsLinks.delete(link.conn);
       }
-      t.out.push(item.kind === "ws-close" ? { ...base, kind: "ws-close", code: item.code, reason: item.reason } : { ...base, kind: "ws-close", code: 1006, reason: item.reason });
+      // A reset stays a reset: the other end reports an abnormal close (1006, wasClean false), and
+      // a dead connection is never answered with a close.
+      t.out.push(item.kind === "ws-close" ? { ...base, kind: "ws-close", code: item.code, reason: item.reason } : { ...base, kind: "reset", reason: item.reason });
     }
+  }
+
+  /** A frame or close on one of the object's live sockets: an event at its gate, like a hibernated one. */
+  private liveSocketEvent(d: DoNode, item: WireMessage): void {
+    const label = (what: string) => `live do:${d.className}/*: ${what}`;
+    if (item.kind === "ws-message") d.inbox.push({ id: d.nextEvent++, kind: "ws-message", conn: item.conn, data: frameData(item.body), label: label("message") });
+    else if (item.kind === "ws-close") d.inbox.push({ id: d.nextEvent++, kind: "ws-close", conn: item.conn, code: item.code, reason: item.reason, wasClean: true, label: label("close") });
+    else if (item.kind === "reset") d.inbox.push({ id: d.nextEvent++, kind: "ws-close", conn: item.conn, code: 1006, reason: "", wasClean: false, label: label("close") });
+  }
+
+  /**
+   * A queued frame or close on a live socket: its listeners run on the object's runtime, as
+   * `webSocketMessage`/`webSocketClose` do, so the timers and fibers they start are the object's
+   * and go with its eviction; the platform answers a peer's clean close, and nothing answers a reset.
+   */
+  private async liveSocketDispatch(t: Trial, d: DoNode, s: SocketState, ev: Extract<GateEvent, { kind: "ws-message" | "ws-close" }>): Promise<void> {
+    const ws = d.wrappers.get(s.conn);
+    if (ws === undefined) return;
+    if (ev.kind === "ws-message") {
+      const data = typeof ev.data === "string" ? { text: ev.data } : { bytes: Buffer.from(new Uint8Array(ev.data)).toString("base64") };
+      await this.liveCall(t, d, "webSocketMessage", ws, () => ws.receive(data));
+      return;
+    }
+    // The peer closed first: the socket stays the object's while its listener runs, and the object
+    // answers for it if the listener doesn't (the handshake ends either way). A reply to the
+    // object's own close, and a reset, end the socket here; nothing answers either.
+    if (ev.wasClean && s.closing !== true) s.answering = { code: ev.code, reason: ev.reason };
+    else {
+      d.sockets.delete(s.conn);
+      ws.readyState = 3;
+    }
+    await this.liveCall(t, d, "webSocketClose", ws, () => ws.closed(ev.code, ev.reason, ev.wasClean));
+    if (s.answering !== undefined) this.answerClose(t, d, s, ws);
+    else d.wrappers.delete(s.conn);
+  }
+
+  /**
+   * Runs a live socket's EventTarget listener on the object's runtime. A throw is recorded as the
+   * event's failure: a live socket has no `webSocketError` handler to hand it to. Bun reports a
+   * throw from a listener outside `dispatchEvent`, so the socket keeps those and they're recorded
+   * here too. The socket keeps this reporter after the call, so an async listener that rejects
+   * later is still this event's failure.
+   */
+  private async liveCall(t: Trial, d: DoNode, name: string, ws: TearWebSocket, run: () => void): Promise<void> {
+    const failed = (err: unknown) => t.events.push({ node: d.name, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) });
+    const ran = await this.invoke<void>(() =>
+      t.runtime.run(
+        d.name,
+        () => {
+          ws.captureListenerErrors(failed);
+          run();
+        },
+        t.clock.nowNs(),
+      ),
+    );
+    follow(ran, () => {}, failed);
+    for (const err of ws.takeListenerErrors()) failed(err);
   }
 
   /** A frame or close on one of the object's hibernated sockets: an event at its gate. */
@@ -1571,7 +1697,16 @@ export class CloudflarePlatform implements PlatformAdapter {
    */
   private nextItem(d: DoNode): GateEvent | IoItem {
     const items: (GateEvent | IoItem)[] = [...d.inbox, ...d.io].sort((a, b) => a.id - b.id);
-    const chosen = this.pickOf(d, items);
+    // One connection's frames and its close are ordered, so only its oldest queued event is offered:
+    // the scheduler chooses among connections and other inputs, never within one connection.
+    const firstOf = new Set<string>();
+    const offered = items.filter((e) => {
+      if (!("kind" in e) || (e.kind !== "ws-message" && e.kind !== "ws-close")) return true;
+      if (firstOf.has(e.conn)) return false;
+      firstOf.add(e.conn);
+      return true;
+    });
+    const chosen = this.pickOf(d, offered);
     if ("run" in chosen) d.io.splice(d.io.indexOf(chosen), 1);
     else d.inbox.splice(d.inbox.indexOf(chosen), 1);
     return chosen;
@@ -1587,6 +1722,10 @@ export class CloudflarePlatform implements PlatformAdapter {
       const s = d.sockets.get(ev.conn);
       if (s === undefined) return;
       await this.wake(t, d);
+      if (s.live === true) {
+        await this.liveSocketDispatch(t, d, s, ev);
+        return;
+      }
       const ws = this.socketFor(t, d, s);
       let after: (() => void) | undefined;
       if (ev.kind === "ws-close") {
@@ -1744,6 +1883,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.sockets.delete(s.conn);
     d.store.removeSocket(s.conn);
     if (ws !== null) ws.readyState = 3;
+    // A closed live pair and its listeners go now, not with the next eviction.
+    if (s.live === true) d.wrappers.delete(s.conn);
   }
 
   /** Runs a handler; a failure that isn't tear's (the app threw) settles it as a rejection. */

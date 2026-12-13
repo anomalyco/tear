@@ -157,6 +157,14 @@ impl<T: 'static> Gen<T> {
         let sp = src.begin_span(SpanKind::Arg);
         let res = (self.runner)(src);
         src.end_span(sp);
+        // A draw can cross the span cap after its last atom (zero-atom spans at the end), in
+        // which case no draw_atom ever aborts. Report it here so every top-level caller
+        // (sample, property trials, regenerate) sees DataTooLarge instead of encoding the tape.
+        // Overflow also wins over an error: a filter that exhausts its tries after crossing the
+        // cap is too large, not merely rejected.
+        if src.spans_overflowed() {
+            return Err(DrawAbort::DataTooLarge);
+        }
         res
     }
 
@@ -191,8 +199,18 @@ impl<T: 'static> Gen<T> {
                 for _ in 0..max_tries {
                     let mark = src.labels().len();
                     let sp = src.begin_span(SpanKind::Alt);
+                    // The crossing span is recorded but begin_span cannot fail, so stop the
+                    // retry loop here: with zero-atom generators it would otherwise keep
+                    // allocating spans and calling the predicate past the cap.
+                    if src.spans_overflowed() {
+                        src.end_span(sp);
+                        return Err(DrawAbort::DataTooLarge);
+                    }
                     let res = inner.draw(src);
                     src.end_span(sp);
+                    if src.spans_overflowed() {
+                        return Err(DrawAbort::DataTooLarge);
+                    }
                     let val = res?;
                     if pred(&val) {
                         return Ok(val);

@@ -65,6 +65,7 @@ fn help_lists_the_commands_and_flags_the_cli_has() {
         "--twice",
         "--test",
         "--host-stderr",
+        "--no-namespaces",
         "--no-build",
         "--record",
         "--jobs",
@@ -283,4 +284,12 @@ fn doctor_and_its_json_agree() {
     }
     assert_eq!(doc["toolchains"]["cargo"]["found"], true);
     assert_eq!(doc["toolchains"]["node"]["optional"], true);
+    assert!(text.contains("Layers:"), "{text}");
+    assert_eq!(doc["layers"]["rust_hosts"]["ready"], true);
+    assert_eq!(
+        doc["layers"]["rust_hosts"]["missing"],
+        serde_json::json!([])
+    );
+    assert!(doc["layers"]["ts_property"]["ready"].is_boolean());
+    assert!(doc["layers"]["ts_models"]["ready"].is_boolean());
 }

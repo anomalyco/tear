@@ -7,10 +7,11 @@ from typing import Dict, List, Optional
 from .prng import MASK64, SplitMix64
 
 MAX_TAPE_ATOMS = 65_536
+MAX_TAPE_SPANS = 65_536
 
 
 class OverrunAbort(Exception):
-    """Raised when a replay/shrink draw exceeds MAX_TAPE_ATOMS or MAX_STEP_ATOMS."""
+    """Raised when a replay/shrink draw exceeds MAX_TAPE_ATOMS, MAX_TAPE_SPANS, or MAX_STEP_ATOMS."""
 
 
 class FilterRejected(Exception):
@@ -172,6 +173,8 @@ class ChoiceSource:
         return self.replay_tape is None and self.rng is not None
 
     def begin_span(self, kind: SpanKind) -> int:
+        if len(self.output.spans) >= MAX_TAPE_SPANS:
+            raise OverrunAbort("tape span limit exceeded")
         idx = len(self.output.spans)
         start = len(self.output.atoms)
         self.output.spans.append(Span(kind, start, start))
@@ -179,6 +182,8 @@ class ChoiceSource:
         return idx
 
     def insert_open_span_at(self, idx: int, kind: SpanKind, start: int) -> int:
+        if len(self.output.spans) >= MAX_TAPE_SPANS:
+            raise OverrunAbort("tape span limit exceeded")
         self.output.spans.insert(idx, Span(kind, start, start))
         self._open_spans.append((idx, kind, start))
         return idx

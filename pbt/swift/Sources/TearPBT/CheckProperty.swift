@@ -158,11 +158,22 @@ private final class PropertyDriver<Value: Sendable> {
             src = ChoiceSource(replayTape: PlainTape(words: atoms), fallbackRng: fallback.map { SplitMix64(seed: $0) })
         }
         do {
-            return .value(try gen.drawRoot(from: src), src)
+            let drawn = try gen.drawRoot(from: src)
+            if src.spansOverflowed {
+                return .aborted(.tooLarge, src)
+            }
+            return .value(drawn, src)
         } catch ChoiceError.dataTooLarge {
             return .aborted(.tooLarge, src)
         } catch ChoiceError.filterRejected {
-            return .aborted(.filtered, src)
+            // Overflow wins over the error that ended the draw: a filter that exhausted its
+            // tries after crossing the span cap is too large, not merely filtered.
+            return .aborted(src.spansOverflowed ? .tooLarge : .filtered, src)
+        } catch {
+            if src.spansOverflowed {
+                return .aborted(.tooLarge, src)
+            }
+            throw error
         }
     }
 

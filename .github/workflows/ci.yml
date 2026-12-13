@@ -75,3 +75,4 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-clippy-
       - run: cargo clippy --locked -p tear-mbt-core -p tear-cli --tests -- -D warnings
+      - run: cargo test --locked -p tear-run --lib

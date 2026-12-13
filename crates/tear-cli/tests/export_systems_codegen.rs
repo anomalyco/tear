@@ -91,6 +91,136 @@ fn a_system_export_replays_the_recorded_actions_through_open_system() {
 }
 
 #[test]
+fn a_system_export_refuses_a_boundary_choices_failure() {
+    let project = Project::new();
+    let edited = fixtures::SYSTEM.replace(
+        "  choices(w) {\n    const out: Choice<Act>[] = [",
+        "  choices(w) {\n    if (w.state.left + w.state.right >= 2) throw new Error(\"system choices boom at two\");\n    const out: Choice<Act>[] = [",
+    );
+    assert_ne!(edited, fixtures::SYSTEM);
+    project.install("explore.system.ts", &edited);
+
+    let rep = json(
+        &project.tear(&["test", "explore.system.ts", "--runs", "20", "--seed", "1"]),
+        1,
+    );
+    assert_eq!(rep["failure"]["kind"]["phase"], "choices", "{rep}");
+    assert_eq!(
+        rep["failure"]["origin"]["operator"], "error:choices",
+        "{rep}"
+    );
+    let token = rep["failure"]["replayToken"].as_str().unwrap().to_owned();
+
+    let out_file = project.path().join("system-choices.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "explore.system.ts",
+        "--replay",
+        &token,
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("error:choices"), "{text}");
+    assert!(
+        text.contains(
+            "a static export cannot encode a failure that occurs only in the post-step choices() call"
+        ),
+        "{text}"
+    );
+    assert!(
+        !out_file.exists(),
+        "export wrote {} on the refusal path",
+        out_file.display()
+    );
+}
+
+fn driver_disconnect_token(project: &Project) -> String {
+    let edited = fixtures::SYSTEM.replace(
+        "  choices(w) {\n    const out: Choice<Act>[] = [",
+        "  choices(w) {\n    if (w.state.left + w.state.right >= 2) process.exit(17);\n    const out: Choice<Act>[] = [",
+    );
+    assert_ne!(edited, fixtures::SYSTEM);
+    project.install("explore.system.ts", &edited);
+
+    let rep = json(
+        &project.tear(&["test", "explore.system.ts", "--runs", "20", "--seed", "1"]),
+        1,
+    );
+    assert_eq!(rep["failure"]["kind"]["phase"], "choices", "{rep}");
+    assert_eq!(
+        rep["failure"]["origin"]["operator"], "error:choices",
+        "{rep}"
+    );
+    rep["failure"]["replayToken"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_system_export_refuses_a_driver_disconnect_at_the_boundary_choices_probe() {
+    let project = Project::new();
+    let token = driver_disconnect_token(&project);
+
+    let out_file = project.path().join("system-choices-disconnect.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "explore.system.ts",
+        "--replay",
+        &token,
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("error:choices"), "{text}");
+    assert!(
+        text.contains(
+            "a static export cannot encode a failure that occurs only in the post-step choices() call"
+        ),
+        "{text}"
+    );
+    assert!(
+        !out_file.exists(),
+        "export wrote {} on the refusal path",
+        out_file.display()
+    );
+}
+
+#[test]
+fn a_system_pin_refuses_a_driver_disconnect_at_the_boundary_choices_probe() {
+    let project = Project::new();
+    let token = driver_disconnect_token(&project);
+
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let pins_path = project.path().join("tear.pins.json");
+    let before = std::fs::read(&pins_path).unwrap();
+    let out = project.tear_human(&[
+        "pin",
+        "explore.system.ts",
+        &token,
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("error:choices"), "{text}");
+    assert!(
+        text.contains(
+            "a static export cannot encode a failure that occurs only in the post-step choices() call"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pins file changed on the refusal path"
+    );
+}
+
+#[test]
 fn a_system_export_from_a_recording_needs_no_token() {
     let project = Project::new();
     project.install("explore.system.ts", fixtures::SYSTEM);

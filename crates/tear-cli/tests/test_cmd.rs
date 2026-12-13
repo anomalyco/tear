@@ -26,6 +26,15 @@ fn run_tear(cwd: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn run_tear_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(tear_bin());
+    command.arg("--json").args(args).current_dir(cwd);
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    command.output().unwrap()
+}
+
 fn operator(rep: &Value) -> &str {
     rep["failure"]["origin"]["operator"].as_str().unwrap_or("")
 }
@@ -61,6 +70,246 @@ fn a_token_the_choices_no_longer_fit_reports_a_stale_token_not_a_reproduction() 
     let text = said(&human);
     assert!(text.contains("replay — stale token"), "{text}");
     assert!(!text.contains("reproduced the failure"), "{text}");
+}
+
+#[test]
+fn replay_and_shrink_of_a_choices_failure_token_do_not_pass() {
+    let project = Project::new();
+    let edited = fixtures::COUNTER.replace(
+        "  choices: (w) => [\n    choice({ op: \"Inc\" }),\n    ...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),\n  ],",
+        "  choices: (w) => {\n    if (w.apps.counter.count >= 2) throw new Error(\"choices boom at two\");\n    return [\n      choice({ op: \"Inc\" }),\n      ...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),\n    ];\n  },",
+    );
+    assert_ne!(edited, fixtures::COUNTER);
+    project.install("counter.tear.ts", &edited);
+
+    let found = json(
+        &project.tear(&["test", "counter.tear.ts", "--runs", "20", "--seed", "1"]),
+        1,
+    );
+    assert_eq!(found["failure"]["kind"]["phase"], "choices", "{found}");
+    let token = found["failure"]["replayToken"].as_str().unwrap().to_owned();
+
+    let replay = json(
+        &project.tear(&["test", "counter.tear.ts", "--replay", &token]),
+        1,
+    );
+    assert_eq!(replay["status"], "fail", "{replay}");
+    assert_eq!(replay["verdict"], "fail", "{replay}");
+    assert_eq!(replay["reproducedFailure"], true, "{replay}");
+    assert_eq!(replay["staleToken"], false, "{replay}");
+    assert_eq!(replay["maskedBugs"], json!({}), "{replay}");
+    assert_eq!(replay["failure"]["kind"]["phase"], "choices", "{replay}");
+
+    let human = project.tear_human(&["test", "counter.tear.ts", "--replay", &token]);
+    assert_eq!(human.status.code(), Some(1), "{}", said(&human));
+    let text = said(&human);
+    assert!(text.contains("reproduced the failure"), "{text}");
+
+    let twice = json(
+        &project.tear(&["test", "counter.tear.ts", "--replay", &token, "--twice"]),
+        1,
+    );
+    assert_eq!(twice["status"], "fail", "{twice}");
+    assert_eq!(twice["verdict"], "fail", "{twice}");
+    assert_eq!(twice["identical"], true, "{twice}");
+    assert_eq!(twice["reproducedFailure"], true, "{twice}");
+
+    let shrink = json(
+        &project.tear(&["test", "counter.tear.ts", "--shrink", &token]),
+        1,
+    );
+    assert_eq!(shrink["status"], "shrunk", "{shrink}");
+    assert_eq!(shrink["verdict"], "fail", "{shrink}");
+    assert_eq!(shrink["unshrunkSteps"], 2, "{shrink}");
+    assert_eq!(shrink["shrunkSteps"], 2, "{shrink}");
+    assert_eq!(shrink["failure"]["kind"]["phase"], "choices", "{shrink}");
+}
+
+#[test]
+fn a_known_bug_in_choices_is_masked_on_replay_and_unknown_on_shrink_under_skip() {
+    let project = Project::new();
+    let edited = fixtures::COUNTER
+        .replace(
+            "import { assert, choice, host, test } from \"@tear/mbt\";",
+            "import { assert, choice, host, knownBug, test } from \"@tear/mbt\";",
+        )
+        .replace(
+            "  choices: (w) => [\n    choice({ op: \"Inc\" }),\n    ...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),\n  ],",
+            "  choices: (w) => {\n    if (w.apps.counter.count >= 2) knownBug(\"latechoices\");\n    return [\n      choice({ op: \"Inc\" }),\n      ...(w.apps.counter.count > 0 ? [choice<Act>({ op: \"Dec\" })] : []),\n    ];\n  },",
+        );
+    assert_ne!(edited, fixtures::COUNTER);
+    assert!(edited.contains("knownBug(\"latechoices\")"), "{edited}");
+    project.install("counter.tear.ts", &edited);
+
+    // The token comes from a run-mode exploration: under the default skip the
+    // known bug in choices is masked away and no failure is reported.
+    let found = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--runs",
+            "20",
+            "--seed",
+            "1",
+            "--masks",
+            "run",
+        ]),
+        1,
+    );
+    assert_eq!(found["status"], "fail", "{found}");
+    assert_eq!(found["maskedBugs"], json!({}), "{found}");
+    assert_eq!(operator(&found), "known-bug:latechoices", "{found}");
+    assert_eq!(found["failure"]["kind"]["kind"], "knownBug", "{found}");
+    assert_eq!(found["failure"]["kind"]["name"], "latechoices", "{found}");
+    let token = found["failure"]["replayToken"].as_str().unwrap().to_owned();
+
+    let explored_skip = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--runs",
+            "20",
+            "--seed",
+            "1",
+            "--masks",
+            "skip",
+        ]),
+        0,
+    );
+    assert_eq!(explored_skip["status"], "pass", "{explored_skip}");
+    assert_eq!(explored_skip["runs"], 20, "{explored_skip}");
+    assert_eq!(
+        explored_skip["maskedBugs"],
+        json!({ "latechoices": 16 }),
+        "{explored_skip}"
+    );
+
+    let explored_stop = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--runs",
+            "20",
+            "--seed",
+            "1",
+            "--masks",
+            "stop",
+        ]),
+        0,
+    );
+    assert_eq!(explored_stop["status"], "pass", "{explored_stop}");
+    assert_eq!(explored_stop["runs"], 1, "{explored_stop}");
+    assert_eq!(
+        explored_stop["maskedBugs"],
+        json!({ "latechoices": 1 }),
+        "{explored_stop}"
+    );
+
+    let replay_skip = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--masks",
+            "skip",
+        ]),
+        0,
+    );
+    assert_eq!(replay_skip["status"], "pass", "{replay_skip}");
+    assert_eq!(replay_skip["reproducedFailure"], false, "{replay_skip}");
+    assert_eq!(replay_skip["staleToken"], false, "{replay_skip}");
+    assert_eq!(replay_skip["masked"], true, "{replay_skip}");
+    assert_eq!(
+        replay_skip["maskedBugs"],
+        json!({ "latechoices": 1 }),
+        "{replay_skip}"
+    );
+
+    let replay_stop = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--masks",
+            "stop",
+        ]),
+        0,
+    );
+    assert_eq!(replay_stop["status"], "pass", "{replay_stop}");
+    assert_eq!(replay_stop["masked"], true, "{replay_stop}");
+    assert_eq!(
+        replay_stop["maskedBugs"],
+        json!({ "latechoices": 1 }),
+        "{replay_stop}"
+    );
+
+    let replay_run = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--masks",
+            "run",
+        ]),
+        1,
+    );
+    assert_eq!(replay_run["status"], "fail", "{replay_run}");
+    assert_eq!(replay_run["verdict"], "fail", "{replay_run}");
+    assert_eq!(replay_run["reproducedFailure"], true, "{replay_run}");
+    assert_eq!(replay_run["maskedBugs"], json!({}), "{replay_run}");
+    assert_eq!(
+        operator(&replay_run),
+        "known-bug:latechoices",
+        "{replay_run}"
+    );
+    assert_eq!(
+        replay_run["failure"]["kind"]["kind"], "knownBug",
+        "{replay_run}"
+    );
+    assert_eq!(
+        replay_run["failure"]["kind"]["name"], "latechoices",
+        "{replay_run}"
+    );
+
+    let twice_skip = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--twice",
+            "--masks",
+            "skip",
+        ]),
+        0,
+    );
+    assert_eq!(twice_skip["status"], "pass", "{twice_skip}");
+    assert_eq!(twice_skip["identical"], true, "{twice_skip}");
+    assert_eq!(
+        twice_skip["maskedBugs"],
+        json!({ "latechoices": 1 }),
+        "{twice_skip}: twice does not double the masked count"
+    );
+
+    // Current behavior, pinned as observed: shrinking the masked token under
+    // skip reports passed at exit 2, with an unknown verdict and no failure.
+    let shrink_skip = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--shrink",
+            &token,
+            "--masks",
+            "skip",
+        ]),
+        2,
+    );
+    assert_eq!(shrink_skip["status"], "passed", "{shrink_skip}");
+    assert_eq!(shrink_skip["verdict"], "unknown", "{shrink_skip}");
+    assert_eq!(shrink_skip["failure"], Value::Null, "{shrink_skip}");
 }
 
 #[test]
@@ -1027,6 +1276,61 @@ fn a_host_command_serves_its_tests_to_tear() {
         0,
     );
     assert_eq!(fixed["passed"], 3, "{fixed}");
+}
+
+#[test]
+fn a_host_inherits_the_parent_environment_and_passes_through_listed_variables() {
+    let root = repo_root();
+    let built = json(
+        &run_tear(
+            &root,
+            &[
+                "test",
+                rust_host_manifest().to_str().unwrap(),
+                "--test",
+                "rust-counter",
+                "--runs",
+                "1",
+            ],
+        ),
+        0,
+    );
+    assert_eq!(built["status"], "pass", "{built}");
+    let bin = rust_host_bin();
+    let command = bin.to_str().unwrap();
+    let parent = [
+        ("RUST_HOST_ENV_TESTS", "1"),
+        ("TEAR_PROBE", "hello"),
+        ("BUN_OPTIONS", "--preload=/tmp/tear-tracer.js"),
+    ];
+
+    // Unset: the child keeps inheriting the parent's variables, and tear's own values win.
+    let out = run_tear_env(
+        &root,
+        &["test", "--host", command, "rust-env-unset", "--runs", "1"],
+        &parent,
+    );
+    let rep = json(&out, 0);
+    assert_eq!(rep["testId"], "rust-env-unset", "{rep}");
+
+    // Set: the listed variables are applied over the values tear set itself.
+    let mut env = parent.to_vec();
+    env.push(("TEAR_PASSTHROUGH_ENV", "TEAR_PROBE,BUN_OPTIONS,TZ"));
+    env.push(("TZ", "Pacific/Auckland"));
+    let out = run_tear_env(
+        &root,
+        &[
+            "test",
+            "--host",
+            command,
+            "rust-env-passthrough",
+            "--runs",
+            "1",
+        ],
+        &env,
+    );
+    let rep = json(&out, 0);
+    assert_eq!(rep["testId"], "rust-env-passthrough", "{rep}");
 }
 
 #[cfg(unix)]

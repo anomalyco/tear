@@ -157,7 +157,9 @@ def run_loop_case(case: Dict[str, Any]) -> Dict[str, Any]:
         """('aborted' | 'rejected' | 'passed' | 'failed', origin, value)."""
         try:
             v = eval_gen_spec(src, gen_spec, top_level=True)
-        except (FilterRejected, OverrunAbort):
+        except OverrunAbort:
+            return "tooLarge", None, None
+        except FilterRejected:
             return "aborted", None, None
         if assume_pred is not None and eval_failure_predicate(v, assume_pred) is not None:
             return "rejected", None, v
@@ -179,7 +181,7 @@ def run_loop_case(case: Dict[str, Any]) -> Dict[str, Any]:
         kind, origin, value = trial(src)
         if _tape_mismatch(dec.tape, src.output) is not None:
             result["verdict"] = "ReplayMismatch"
-        elif kind == "aborted":
+        elif kind in ("aborted", "tooLarge"):
             result["verdict"] = "ReplayRejected"
         elif kind == "rejected":
             result["rejected"] = 1
@@ -235,6 +237,9 @@ def run_loop_case(case: Dict[str, Any]) -> Dict[str, Any]:
                 assert origin is not None
                 pending = (trial_seed, src.output, origin)
                 break
+            if kind == "tooLarge":
+                result["verdict"] = "DataTooLarge"
+                return finish()
             if kind == "passed":
                 result["runs"] += 1
                 for label in src.labels:

@@ -96,6 +96,42 @@ describe("sample and regenerate (§5.5)", () => {
     const token = sample(gen.constant(0), { seed: 1, count: 1 })[0]!.token;
     expect(() => regenerate(runaway, token)).toThrow(SampleError);
   });
+
+  test("a draw past MAX_TAPE_SPANS is a SampleError in sample and a DataTooLarge health check in a property", () => {
+    // Each element draws one atom and two spans (Elem plus tuple Custom), so 40000
+    // elements stay under the atom cap while crossing the span cap.
+    const overSpan = gen.array(gen.tuple(gen.constant(0), gen.constant(0)), {
+      minLength: 40000,
+      maxLength: 40000,
+    });
+    expect(() => sample(overSpan, { seed: 1, count: 1 })).toThrow(SampleError);
+    let code: string | undefined;
+    try {
+      property(overSpan, () => {}).check({ seed: 1, maxRuns: 1, env: ENV });
+    } catch (err) {
+      code = err instanceof HealthCheckError ? err.code : undefined;
+    }
+    expect(code).toBe("DataTooLarge");
+    const atCap = gen.array(gen.tuple(gen.constant(0), gen.constant(0)), {
+      minLength: 32767,
+      maxLength: 32767,
+    });
+    expect(sample(atCap, { seed: 1, count: 1 })[0]!.value.length).toBe(32767);
+  });
+
+  test("a zero-atom filter that crosses the span cap is DataTooLarge, not a filter rejection", () => {
+    // constant(0) draws no atoms, so only the span cap stops the retry loop: Arg + one Alt per
+    // attempt. Overflow must win over the FilterRejected an exhausted loop would report.
+    const never = gen.constant(0).filter(() => false, 70_000);
+    expect(() => sample(never, { seed: 1, count: 1 })).toThrow(SampleError);
+    let code: string | undefined;
+    try {
+      property(never, () => {}).check({ seed: 1, maxRuns: 1, env: ENV });
+    } catch (err) {
+      code = err instanceof HealthCheckError ? err.code : undefined;
+    }
+    expect(code).toBe("DataTooLarge");
+  });
 });
 
 describe("check() and run() return a report (§12.4)", () => {

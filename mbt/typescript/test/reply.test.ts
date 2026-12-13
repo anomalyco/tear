@@ -73,3 +73,35 @@ describe("reply: repeated headers (S3-08)", () => {
     );
   });
 });
+
+describe("reply: caller framing headers, like the Rust codecs", () => {
+  test("a caller's Content-Length is sent once, in any case", () => {
+    expect(response(200, "ok", { "content-length": "2" })).toBe(
+      "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    expect(response(200, "ok", { "CONTENT-LENGTH": "2" })).toBe(
+      "HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 2\r\nConnection: close\r\n\r\nok",
+    );
+    expect(response(200, "ok", { "Content-Length": [] })).toBe(
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+  });
+
+  test("a caller's Transfer-Encoding is sent once, in any case", () => {
+    expect(streamHead(200, { "transfer-encoding": "gzip, chunked" })).toBe(
+      "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\nConnection: close\r\n\r\n",
+    );
+    expect(streamHead(200, { "Transfer-Encoding": "chunked" })).toBe(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+  });
+
+  test("a caller's Connection is sent once, in response and streamHead", () => {
+    expect(response(200, "ok", { Connection: "keep-alive" })).toBe(
+      "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+    );
+    expect(streamHead(200, { CONNECTION: "keep-alive" })).toBe(
+      "HTTP/1.1 200 OK\r\nCONNECTION: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+  });
+});

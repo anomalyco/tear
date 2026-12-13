@@ -89,6 +89,76 @@ struct DataGenerationTests {
         }
     }
 
+    @Test("a draw past the span cap is SampleError.dataTooLarge in sample and a DataTooLarge health check in a property")
+    func spanCapSampleAndProperty() throws {
+        // Each element draws one Elem span and one tuple Custom span, plus Arg and Collection,
+        // so 40,000 elements cross the span cap while staying under the atom cap, and
+        // 32,767 elements is exactly at it.
+        let overSpan = Gen.array(Gen.tuple(Gen.constant(0), Gen.constant(0)), minLength: 40_000, maxLength: 40_000)
+        do {
+            _ = try overSpan.sample(seed: 1, count: 1)
+            Issue.record("expected SampleError.dataTooLarge")
+        } catch let error as SampleError {
+            #expect(error == .dataTooLarge)
+        }
+        var cfg = Self.noDB
+        cfg.seed = 1
+        cfg.profile = Profile(name: "one", maxRuns: 1)
+        do {
+            try checkProperty(overSpan, config: cfg) { _, _ in }
+            Issue.record("expected a DataTooLarge health check")
+        } catch let err as PropertyFailureError {
+            #expect(err.healthCheck == .dataTooLarge)
+        }
+        let atCap = Gen.array(Gen.tuple(Gen.constant(0), Gen.constant(0)), minLength: 32_767, maxLength: 32_767)
+        #expect(try atCap.sample(seed: 1, count: 1)[0].value.count == 32_767)
+    }
+
+    @Test("a zero-atom filter past the span cap is DataTooLarge, not a filter rejection")
+    func filterSpanCapIsDataTooLarge() throws {
+        // constant(0) draws no atoms, so only the span cap stops the retry loop: Arg + one Alt
+        // per attempt. Overflow must win over the FilterRejected an exhausted loop would throw.
+        let never = Gen.constant(0).filter(maxTries: 70_000) { _ in false }
+        do {
+            _ = try never.sample(seed: 1, count: 1)
+            Issue.record("expected SampleError.dataTooLarge")
+        } catch let error as SampleError {
+            #expect(error == .dataTooLarge)
+        }
+        var cfg = Self.noDB
+        cfg.seed = 1
+        cfg.profile = Profile(name: "one", maxRuns: 1)
+        do {
+            try checkProperty(never, config: cfg) { _, _ in }
+            Issue.record("expected a DataTooLarge health check")
+        } catch let err as PropertyFailureError {
+            #expect(err.healthCheck == .dataTooLarge)
+        }
+    }
+
+    @Test("regenerate and drawRoot crossing the span cap on the last span are dataTooLarge")
+    func regenerateSpanCapTrailingSpan() throws {
+        // The outer tuple adds spans but no atoms, so the replayed atoms still match the
+        // token tape exactly; only the completion check in drawRoot can catch the crossing,
+        // which happens after the last atom.
+        let atCap = Gen.array(Gen.tuple(Gen.constant(0), Gen.constant(0)), minLength: 32_767, maxLength: 32_767)
+        let token = try atCap.sample(seed: 1, count: 1)[0].token
+        let wider = Gen.tuple(atCap, Gen.constant(()))
+        do {
+            _ = try wider.regenerate(token)
+            Issue.record("expected SampleError.dataTooLarge")
+        } catch let error as SampleError {
+            #expect(error == .dataTooLarge)
+        }
+        let tape = try decodeToken(token).tape
+        do {
+            _ = try wider.drawRoot(from: ChoiceSource(replayTape: tape))
+            Issue.record("expected ChoiceError.dataTooLarge")
+        } catch let error as ChoiceError {
+            #expect(error == .dataTooLarge)
+        }
+    }
+
     @Test("sample skips filter rejections and gives up when nothing passes")
     func sampleFilters() throws {
         let even = Gen.int(in: 0...100).filter(maxTries: 1) { $0 % 2 == 0 }

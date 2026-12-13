@@ -122,7 +122,7 @@ A `--listen` run has one more deadline: the **dial-in accept timeout of 30 secon
 | `evict` | `node`, `nowNs` | Drop `node`'s memory and keep its storage, with no finalizers run (a Durable Object evicted). |
 | `close` | none | End the trial. The host waits for the next `open`; at end of input it exits with status 0. |
 
-`open`'s `test` names which of a local-host host's tests to open; a process host ignores it. `urls` maps every fake service and every peer node this host may reach to its address, and `dataDir` is empty when tear gives none. `sharedDir` is the directory every host of a trial shares; it's absent for a one-host test. `recordDir` is where a host may write its recording (`<record dir>/<host>`), and is absent when tear isn't recording.
+`open`'s `test` names which of a local-host host's tests to open; a process host ignores it. `urls` maps every fake service and every peer node this host may reach to its address, and `dataDir` is empty when tear gives none. `sharedDir` is the directory every host of a trial shares; it's absent for a one-host test. `recordDir` is where a host may write its recording (`<record dir>/<host>`), and is absent when tear isn't recording. It's a path on tear's machine: a host on another filesystem (a phone dialing in) has to put its files there itself, or tear finds nothing to show.
 
 `choices` and `check` carry the calls the stand-in services hold open, each as an `OpenCall`:
 
@@ -350,7 +350,7 @@ A process-host test runs its hooks in its own **driver** process, because its `s
 
 ## Recording
 
-With `tear test --record <DIR>`, every host's `open` carries `recordDir`, a fresh directory for that host inside the recording. A host may write anything there: frames, screenshots, terminal spans. Nothing in it is part of the trial. tear's own `manifest.json` records the steps, actions, replies, the test's optional `state`, every failure and the replay token; `tear view` reads both.
+With `tear test --record <DIR>`, every host's `open` carries `recordDir`, a fresh directory for that host inside the recording. A host may write anything there: frames, screenshots, terminal spans. Nothing in it is part of the trial. It's a directory on tear's own machine, read after the host exits, so a host whose filesystem isn't tear's (a phone dialing in over `--listen`) must transfer what it writes; tear doesn't pull it. tear's own `manifest.json` records the steps, actions, replies, the test's optional `state`, every failure and the replay token; `tear view` reads both.
 
 ## Protocol tests
 

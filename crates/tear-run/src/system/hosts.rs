@@ -167,6 +167,19 @@ impl SystemHosts {
         }
     }
 
+    /// `--no-namespaces`: every host and the driver keep Ring 1's shim and ASLR setting and
+    /// skip only `unshare()`.
+    #[must_use]
+    pub fn with_no_namespaces(mut self, enabled: bool) -> Self {
+        for host in &mut self.hosts {
+            host.link.set_no_namespaces(enabled);
+        }
+        if let Some(driver) = self.driver.as_mut() {
+            driver.set_no_namespaces(enabled);
+        }
+        self
+    }
+
     /// How long a host has for each reply (default 10 s) and for `open` (default 30 s, a first
     /// start included).
     #[must_use]

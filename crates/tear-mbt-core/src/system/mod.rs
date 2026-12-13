@@ -144,6 +144,10 @@ const fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// The shapes a system choice takes, as the `unknownRoute` failure and the CLI say them: a route
+/// keyed by a node name (a host's key unless it names its node), a declared service, or `env`.
+pub const UNKNOWN_ROUTE_HINT: &str = "a system choice must be keyed by a node name, usually the host key ({ <node>: action }), a service (service(...)) or env.*; a custom act doesn't change routing";
+
 /// Why a system trial failed.
 #[derive(Clone, Debug, Serialize)]
 #[allow(clippy::large_enum_variant)]
@@ -328,7 +332,10 @@ impl SystemFailureKind {
                 format!("node {node} did work while observed {}", at(*step))
             }
             Self::UnknownRoute { step, action } => {
-                format!("unknown route for {action} at step {}", step + 1)
+                format!(
+                    "unknown route for {action} at step {}: {UNKNOWN_ROUTE_HINT}",
+                    step + 1
+                )
             }
         }
     }
@@ -1663,6 +1670,41 @@ mod tests {
         }
     }
 
+    /// Offers a choice whose shape is not a route: a custom `act` does not decide routing.
+    #[derive(Default)]
+    struct BadRoute {
+        sends: u32,
+    }
+
+    impl SystemAdapter for BadRoute {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::Open { .. }
+                | SystemNeed::Act { .. }
+                | SystemNeed::Turn { .. }
+                | SystemNeed::Close { .. } => quiet_host(),
+                SystemNeed::Settle { .. } => {
+                    let mut r = HostReply::quiet();
+                    r.result = Some(json!({}));
+                    Ok(SystemAnswer::Host(r))
+                }
+                SystemNeed::DriverOpen { .. }
+                | SystemNeed::DriverReply { .. }
+                | SystemNeed::DriverCheck { .. }
+                | SystemNeed::DriverClose => quiet_driver(),
+                SystemNeed::DriverChoices { .. } => Ok(SystemAnswer::Driver(DriverReply {
+                    id: 0,
+                    outcome: DriverReplyOutcome::Result(raw(json!({
+                        "choices": [{ "action": { "tag": "client", "action": { "kind": "go" } } }]
+                    }))),
+                    state: None,
+                })),
+                SystemNeed::DriverAct { actions, .. } => send_all(&actions, &mut self.sends),
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+
     /// Fails an act with a non-JSON state, the way the driver reports it.
     #[derive(Default)]
     struct StatePhase;
@@ -1760,6 +1802,24 @@ mod tests {
         let failure = booted.failure.expect("choices() failed");
         assert_eq!(failure.origin("test").operator, "assert:choices");
         assert!(booted.choices.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_route_names_the_shapes_a_system_choice_takes() {
+        let sys = SystemConfig::new([("app", vec!["app"])], Vec::<String>::new());
+        let report = drive_system(explore_system(&sys, &rc()), &mut BadRoute::default());
+        let failure = report.failure.expect("a choice that is not a route fails");
+        assert_eq!(failure.origin.operator, "unknown-route");
+        let message = failure.kind.message();
+        assert!(message.contains("node name"), "{message}");
+        assert!(message.contains("usually the host key"), "{message}");
+        assert!(message.contains("{ <node>: action }"), "{message}");
+        assert!(message.contains("service(...)"), "{message}");
+        assert!(message.contains("env.*"), "{message}");
+        assert!(
+            message.contains("custom act doesn't change routing"),
+            "{message}"
+        );
     }
 
     #[test]

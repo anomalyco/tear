@@ -150,7 +150,7 @@ Some problems aren't bugs in your code but in the test. tear catches them and fa
 | Check | Fires when | Suppressible |
 |---|---|---|
 | `FilterTooMuch` | more than 90% of cases were discarded by `assume` or `filter` (or none was valid in the first 50) | yes |
-| `DataTooLarge` | one case needed more than 65,536 choices | yes |
+| `DataTooLarge` | one case needed more than 65,536 tape atoms or spans | yes |
 | `TooSlow` | one case took longer than the profile allows (2 s in `pr`), three times; the first time is a warning | yes |
 | `FlakyFailure` | a failure didn't reproduce on its immediate replay | no |
 | `UnexpectedPass` | an `xfail` example passed | no |

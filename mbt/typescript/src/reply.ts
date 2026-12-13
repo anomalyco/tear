@@ -31,11 +31,19 @@ function headerLines(headers: ReplyHeaders): string {
   return out;
 }
 
-/** A complete response with `Content-Length` and `Connection: close`. */
+/** Whether `headers` sends at least one line named `name` (lowercase). */
+const hasHeader = (headers: ReplyHeaders, name: string) =>
+  Object.entries(headers).some(([key, v]) => key.toLowerCase() === name && (typeof v === "string" || v.length > 0));
+
+/**
+ * A complete response with `Content-Length` and `Connection: close`, unless `headers` already
+ * has its own.
+ */
 export function response(status: number, body: string, headers: ReplyHeaders = {}): string {
   let out = statusLine(status) + headerLines(headers);
-  out += `Content-Length: ${utf8Length(body)}\r\nConnection: close\r\n\r\n${body}`;
-  return out;
+  if (!hasHeader(headers, "content-length")) out += `Content-Length: ${utf8Length(body)}\r\n`;
+  if (!hasHeader(headers, "connection")) out += "Connection: close\r\n";
+  return `${out}\r\n${body}`;
 }
 
 /**
@@ -53,9 +61,6 @@ export interface ResponseSpec {
 /** A response a stand-in service can answer with: a reply part, or a plain response. */
 export type ServicePart = ReplyPart | ResponseSpec;
 
-const hasHeader = (headers: ReplyHeaders, name: string) =>
-  Object.keys(headers).some((key) => key.toLowerCase() === name);
-
 /** The one-shot reply part a {@link ResponseSpec} stands for. */
 export function responsePart(spec: ResponseSpec): ReplyPart {
   if (typeof spec !== "object" || spec === null) throw new Error("a response must be an object");
@@ -67,7 +72,7 @@ export function responsePart(spec: ResponseSpec): ReplyPart {
   }
   const headers: Record<string, string | string[]> = {};
   for (const [key, value] of Object.entries(spec.headers ?? {})) {
-    // response() owns these two: a caller's copy would be sent twice.
+    // Dropped on purpose: a plain response always lets response() write these two.
     if (key.toLowerCase() === "content-length" || key.toLowerCase() === "connection") continue;
     headers[key] = typeof value === "string" ? value : [...value];
   }
@@ -98,9 +103,15 @@ export function normalizeReplyPart(part: ServicePart): ReplyPart {
   return responsePart(part as ResponseSpec);
 }
 
-/** A chunked response head; send its body with `chunk` parts and end it with `{ kind: "end" }`. */
+/**
+ * A chunked response head (`Transfer-Encoding: chunked` and `Connection: close`, unless `headers`
+ * already has its own); send its body with `chunk` parts and end it with `{ kind: "end" }`.
+ */
 export function streamHead(status: number, headers: ReplyHeaders = {}): string {
-  return statusLine(status) + headerLines(headers) + "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+  let out = statusLine(status) + headerLines(headers);
+  if (!hasHeader(headers, "transfer-encoding")) out += "Transfer-Encoding: chunked\r\n";
+  if (!hasHeader(headers, "connection")) out += "Connection: close\r\n";
+  return `${out}\r\n`;
 }
 
 /** One HTTP/1.1 chunk (empty for empty text, so it never ends the stream early). */

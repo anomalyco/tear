@@ -768,6 +768,46 @@ fn shrinking_a_passing_token_is_unknown_and_a_failing_one_stays_fail() {
     assert_eq!((code, s["status"].as_str()), (0, Some("pass")), "{s}");
 }
 
+/// A driver whose choices throw after a step: exploring fails in the choices phase, and the
+/// token replays, runs twice the same (the system shape has twice.same, no identical field),
+/// and shrinks to a failure. Built by editing the ergo counter driver, as the pid tests edit
+/// their fixture.
+#[test]
+fn replay_and_shrink_of_a_system_choices_failure_token_do_not_pass() {
+    let p = ergo_project();
+    let file = "ergo/counter.system.ts";
+    let path = p.path().join(file);
+    let sys = std::fs::read_to_string(&path).unwrap();
+    let edited = sys.replace(
+        "  choices: (): Choice<Act>[] => [choice({ counter: { kind: \"inc\" } }), choice({ counter: { kind: \"dec\" } })],",
+        "  choices: (w): Choice<Act>[] => {\n    if (w.step >= 2) throw new Error(\"choices boom at step two\");\n    return [choice({ counter: { kind: \"inc\" } }), choice({ counter: { kind: \"dec\" } })];\n  },",
+    );
+    assert_ne!(edited, sys);
+    std::fs::write(&path, edited).unwrap();
+
+    let (code, found) = tear(p.path(), &["test", file, "--runs", "20", "--seed", "1"]);
+    assert_eq!(code, 1, "{found}");
+    assert_eq!(found["status"], "fail", "{found}");
+    assert_eq!(found["failure"]["kind"]["phase"], "choices", "{found}");
+    let token = found["failure"]["replayToken"].as_str().unwrap().to_owned();
+
+    let (code, replay) = tear(p.path(), &["test", file, "--replay", &token]);
+    assert_eq!(code, 1, "{replay}");
+    assert_eq!(replay["reproducedFailure"], true, "{replay}");
+    assert_eq!(replay["failure"]["kind"]["phase"], "choices", "{replay}");
+
+    let (code, twice) = tear(p.path(), &["test", file, "--replay", &token, "--twice"]);
+    assert_eq!(code, 1, "{twice}");
+    assert_eq!(twice["reproducedFailure"], true, "{twice}");
+    assert_eq!(twice["twice"]["same"], true, "{}", twice["twice"]);
+    assert!(twice.get("identical").is_none(), "{twice}");
+
+    let (code, shrink) = tear(p.path(), &["test", file, "--shrink", &token]);
+    assert_eq!(code, 1, "{shrink}");
+    assert_eq!(shrink["status"], "fail", "{shrink}");
+    assert_eq!(shrink["failure"]["kind"]["phase"], "choices", "{shrink}");
+}
+
 /// A system batch that executed no trials is unknown, not a pass: one worker, a --seeds sweep,
 /// and --jobs 2 all report runs 0. With --record it stays an error (exit 3): there is no trial
 /// to record.

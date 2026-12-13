@@ -552,6 +552,13 @@ impl SingleTest<ProcessLink> {
         Self::new(LinkHost::new(ProcessLink::new(command)))
     }
 
+    /// `--no-namespaces`: keep Ring 1's shim and ASLR setting, skip only `unshare()`.
+    #[must_use]
+    pub fn with_no_namespaces(mut self, enabled: bool) -> Self {
+        self.host.link_mut().set_no_namespaces(enabled);
+        self
+    }
+
     /// Names the environment variable that carries the planted bug's name to the process.
     #[must_use]
     pub fn with_bug_env(mut self, env_var: impl Into<String>) -> Self {

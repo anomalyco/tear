@@ -246,13 +246,30 @@ Non-browser process hosts launched by `tear test`, workers launched by `@anomaly
 
 Ring 1 is a desktop feature. A host inside an iOS or Android app gets no native sandbox and no injected shims: a mobile run's determinism is what the host provides (its virtual clock, its task scheduler) and the platform's own scheduling. That is why the [mobile page](/tear-docs/mbt/mobile/) talks about host-side determinism rather than rings.
 
+### In containers
+
+Ring 0 isolates a host in new Linux user, network and UTS namespaces with `unshare()`. A container that runs under a seccomp profile denying it (Kubernetes and containerd's `RuntimeDefault`, a pod without `CAP_SYS_ADMIN`) or with user namespaces disabled makes `unshare()` return `EPERM`, and `tear test` stops before the first step with:
+
+```text
+error: failed to spawn "bun": Operation not permitted (os error 1)
+  note: tear's deterministic sandbox called unshare() to isolate namespaces, and the kernel denied it (EPERM): ...
+  help: pass --no-namespaces (or set TEAR_NO_NAMESPACES=1) to keep Ring-1 determinism and skip only unshare(); set TEAR_DET=0 ...
+```
+
+Ways forward, depending on how much determinism you need:
+
+- `tear test --no-namespaces …` keeps Ring 1 — its shim, the ASLR setting and everything else — and skips only `unshare()`. It applies to every host and driver `tear test` starts, a system's included, and is accepted with `--replay` and `--shrink`. For CI, `TEAR_NO_NAMESPACES=1` does the same. Both are Linux-only: on other platforms they are accepted and change nothing, so macOS keeps its Seatbelt network isolation.
+- `TEAR_DET=0 tear test …` keeps the run on Ring 2: no namespace isolation, no ASLR disabling and no Ring-1 native shim, while `TZ`, `LC_ALL`, `OPENSSL_*` and the engine's deterministic flags stay on. Searches, replay tokens and planted bugs behave as usual. Use it when Ring 1 itself doesn't work; it also affects the hosts a system starts.
+- Run the container with a seccomp profile that allows `unshare()` and the needed capabilities, which keeps Ring 1 including its namespaces.
+- For a single command, `tear det exec --no-namespaces -- <cmd>` keeps Ring 1's shim and ASLR setting and skips only `unshare()`.
+
 ## Check your machine
 
 ```sh
 tear doctor
 ```
 
-`tear doctor` reports your OS and architecture and which of the toolchains tear uses are on your `PATH`: `cargo` and `rustc` (Rust hosts and property tests), `bun` (TypeScript tests, hosts, systems and property tests; `TEAR_BUN` overrides it), and, optionally, `node` (`js({ engine: "node" })` hosts in systems; `TEAR_NODE` overrides it), `swift` (Swift hosts and `TearPBT`), `java` (Kotlin hosts), `adb` (Android Emulator/devices), `simctl` (iOS Simulator on macOS), and `ffmpeg` (`tear view --video`; `TEAR_FFMPEG` overrides it). A machine with everything installed prints lines like these:
+`tear doctor` reports your OS and architecture and which of the toolchains tear uses its probes can find, on your `PATH`, through a `TEAR_*` override, or, for `adb`, in the Android SDK: `cargo` and `rustc` (Rust hosts and property tests), `bun` (TypeScript tests, hosts, systems and property tests; `TEAR_BUN` overrides it), and, optionally, `node` (`js({ engine: "node" })` hosts in systems; `TEAR_NODE` overrides it), `swift` (Swift hosts and `TearPBT`), `java` (Kotlin hosts; `TEAR_JAVA` overrides it), `adb` (Android Emulator/devices; `TEAR_ADB` is the preferred candidate), `simctl` (iOS Simulator on macOS; `TEAR_XCRUN` overrides the `xcrun` launcher that runs it), and `ffmpeg` (`tear view --video`; `TEAR_FFMPEG` overrides it). Each probe tries its candidates in order and reports the first that answers, so `adb` is found through `TEAR_ADB`, then `adb` on your `PATH`, then the Android SDK's `platform-tools` under `$ANDROID_HOME` or `~/Library/Android/sdk`, and is reported even when `TEAR_ADB` points somewhere invalid. A machine with everything installed prints lines like these:
 
 ```text
 PASS tear doctor
@@ -266,9 +283,17 @@ PASS tear doctor
   adb: Android Debug Bridge version ...
   simctl: xcrun simctl (installed)
   ffmpeg: ffmpeg version ...
+  Layers:
+    TypeScript property tests: tool found
+    TypeScript model & system tests: tool found
+    Rust hosts & property tests: tools found
+    Node JS hosts: tools found
+    Swift hosts & TearPBT: tool found
+    Kotlin/JVM hosts: tool found
+    Video export: tool found
 ```
 
-A missing toolchain is listed as `not found`, with what it's for, and never fails the check: install only what the parts you use need. `tear doctor` exits with `0` on Linux, macOS and Windows, and with `2` on any other OS, where tear is untested. `tear doctor --json` reports the same as one JSON document, with a `toolchains` entry per tool.
+A missing toolchain is listed as `not found`, with what it's for, and never fails the check: install only what the parts you use need. The `Layers:` summary checks only whether doctor's toolchain probes found each layer's required executables (on `PATH` or through the `TEAR_*` overrides; it does not verify runtime version floors, Chromium, or mobile devices). `tear doctor` exits with `0` on Linux, macOS and Windows, and with `2` on any other OS, where tear is untested. `tear doctor --json` reports the same as one JSON document, with a `toolchains` entry per tool and a `layers` entry per layer (`label`, `ready`, `missing`).
 
 ## Next
 

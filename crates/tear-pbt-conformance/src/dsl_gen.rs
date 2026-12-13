@@ -28,6 +28,11 @@ pub fn eval_gen_spec(
     if let Some(sp) = arg_sp {
         src.end_span(sp);
     }
+    // A draw can cross the span cap after its last atom (zero-atom spans at the end), when no
+    // draw_atom aborts. Overflow wins over a filter rejection as well as over success.
+    if src.spans_overflowed() && res.is_ok() {
+        return Ok(Err(DrawAbort::DataTooLarge));
+    }
     res
 }
 
@@ -371,10 +376,20 @@ fn eval_combinator_dsl(
             for _ in 0..max_tries {
                 let mark = src.labels().len();
                 let sp = src.begin_span(SpanKind::Alt);
+                // The crossing span is recorded but begin_span cannot fail, so stop retrying
+                // here: zero-atom generators would otherwise keep opening spans past the cap.
+                if src.spans_overflowed() {
+                    src.end_span(sp);
+                    return Ok(Err(DrawAbort::DataTooLarge));
+                }
                 let res = eval_gen_inner(src, inner);
                 src.end_span(sp);
                 let val = match res? {
+                    Ok(_) if src.spans_overflowed() => return Ok(Err(DrawAbort::DataTooLarge)),
                     Ok(v) => v,
+                    Err(_) if src.spans_overflowed() => {
+                        return Ok(Err(DrawAbort::DataTooLarge));
+                    }
                     Err(abort) => return Ok(Err(abort)),
                 };
                 if eval_simple_filter(&val, pred)? {
