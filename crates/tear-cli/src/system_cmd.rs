@@ -2067,10 +2067,11 @@ pub struct SystemOpts {
 }
 
 /// An exact-stream schedule override (`platform:<node>`, `runtime:<node>` or `db:<node>`) must
-/// name a node one of the selected systems has: a static node, or a node matching a declared
-/// dynamic pattern (a pattern override naming that pattern matches too). A class override
-/// (`platform=pct`) names no node. Anything else would silently never apply in every selected
-/// system, so it is refused naming the stream.
+/// name one concrete node one of the selected systems has: a static node, or a node matching a
+/// declared dynamic pattern. A class override (`platform=pct`) names no node. A pattern
+/// override (`platform:do:Inventory/*=pct`) is refused too: streams match overrides by exact
+/// name, so a pattern would silently never apply. Anything else naming no known node is refused
+/// naming the stream.
 fn validate_schedule_nodes(
     schedule: &ScheduleSpec,
     systems: &[&SystemConfig],
@@ -2089,13 +2090,15 @@ fn validate_schedule_nodes(
         if !matches!(class, "platform" | "runtime" | "db") {
             continue;
         }
+        if node.contains('*') || node.contains('|') {
+            return Err(format!(
+                "stream {stream:?} is a pattern, not one node: exact-stream overrides name a single concrete node (a node matching a dynamic pattern works), or use the {class} class override"
+            ));
+        }
         let known = !node.is_empty()
             && systems.iter().any(|sys| {
                 sys.static_nodes().any(|n| n == node)
-                    || sys
-                        .dynamic
-                        .iter()
-                        .any(|(_, p)| glob_match(p, node) || glob_match(node, p))
+                    || sys.dynamic.iter().any(|(_, p)| glob_match(p, node))
             });
         if !known {
             let mut statics: Vec<&str> = Vec::new();
@@ -2697,7 +2700,6 @@ mod tests {
             "runtime:worker=default",
             "db:edge=none",
             "platform:do:Inventory/concert-42=pct",
-            "platform:do:Inventory/*=pct",
         ] {
             let spec = ScheduleSpec::parse(good).unwrap();
             assert!(validate_schedule_nodes(&spec, &[&sys]).is_ok(), "{good}");
@@ -2707,10 +2709,14 @@ mod tests {
             "runtime:nope=default",
             "db:nope=none",
             "platform:=pct",
+            "platform:do:Inventory/*=pct",
+            "platform:do:*=pct",
+            "db:edge|worker=none",
         ] {
             let spec = ScheduleSpec::parse(bad).unwrap();
             let e = validate_schedule_nodes(&spec, &[&sys]).unwrap_err();
-            assert!(e.contains("nope") || e.contains("platform:"), "{bad}: {e}");
+            let stream = bad.split('=').next().unwrap();
+            assert!(e.contains(stream), "{bad}: {e}");
         }
         // Selected together, a node only the second system has is known; alone it is not.
         let other = SystemConfig::new([("vault", vec!["vault"])], ["llm"]);

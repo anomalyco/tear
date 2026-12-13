@@ -615,6 +615,17 @@ fn an_exact_stream_schedule_for_an_unknown_node_is_refused() {
         format!("{out}{err}").contains("platform:nope"),
         "{out}{err}"
     );
+    // A pattern override names no one node and exact streams match exact names only, so it
+    // would silently never schedule anything: refused the same way, naming the override.
+    for bad in ["platform:do:Inventory/*=pct", "platform:*=pct"] {
+        let (code, out, err) =
+            tear_out(p.path(), &["test", file, "--schedule", bad, "--runs", "1"]);
+        assert_eq!(code, 3, "{bad}: {out}{err}");
+        assert!(
+            format!("{out}{err}").contains(bad.split('=').next().unwrap()),
+            "{bad}: {out}{err}"
+        );
+    }
     for good in ["platform=pct", "runtime:server=default", "db:tui=pct"] {
         let (code, r) = tear(p.path(), &["test", file, "--schedule", good, "--runs", "1"]);
         assert_eq!(
