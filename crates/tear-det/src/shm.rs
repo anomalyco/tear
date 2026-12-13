@@ -30,12 +30,68 @@ pub const TEAR_NET_STRICT_EXTERNAL: u32 = 1;
 /// Dynamic `net_strict` value: external + unallowlisted loopback + external Unix sockets blocked.
 pub const TEAR_NET_STRICT_ALL: u32 = 2;
 
+/// One `pid_map` slot in the shared page, accessed by the Linux shim and by
+/// this crate as a single atomic 64-bit word (see `tear_pid_map_u64_t` in
+/// `c/linux/libtear_det.c`). The byte layout is identical to the C struct
+/// `tear_pid_map_entry_t { uint32_t real_pid; uint32_t virt_pid; }`: the
+/// real pid occupies the first four bytes and the virtual pid the next
+/// four, packed into one `u64` whose numeric order follows target endianness.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct TearPidMapEntry {
-    pub real_pid: u32,
-    pub virt_pid: u32,
+    pub packed: AtomicU64,
 }
+
+impl TearPidMapEntry {
+    /// Packs a `(real_pid, virt_pid)` pair into the shared-page word layout.
+    pub fn pack(real_pid: u32, virt_pid: u32) -> u64 {
+        #[cfg(target_endian = "little")]
+        {
+            u64::from(real_pid) | (u64::from(virt_pid) << 32)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            (u64::from(real_pid) << 32) | u64::from(virt_pid)
+        }
+    }
+
+    /// The real pid half of a packed word.
+    pub fn unpack_real(packed: u64) -> u32 {
+        #[cfg(target_endian = "little")]
+        {
+            packed as u32
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            (packed >> 32) as u32
+        }
+    }
+
+    /// The virtual pid half of a packed word.
+    pub fn unpack_virt(packed: u64) -> u32 {
+        #[cfg(target_endian = "little")]
+        {
+            (packed >> 32) as u32
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            packed as u32
+        }
+    }
+
+    /// Real pid recorded in this entry (0 when empty).
+    pub fn real_pid(&self) -> u32 {
+        Self::unpack_real(self.packed.load(Ordering::SeqCst))
+    }
+
+    /// Virtual pid recorded in this entry (0 when empty).
+    pub fn virt_pid(&self) -> u32 {
+        Self::unpack_virt(self.packed.load(Ordering::SeqCst))
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<TearPidMapEntry>() == 8);
+const _: () = assert!(std::mem::align_of::<TearPidMapEntry>() == 8);
 
 /// Whether `pid` still names a live process (Unix `kill(pid, 0)` probe).
 /// `EPERM` means the process exists but is owned by another user, so it
@@ -519,16 +575,12 @@ impl TearShm {
         raw.vpid_alloc.store(vp + 1, Ordering::SeqCst);
         let root_real_pid = raw.root_real_pid.load(Ordering::SeqCst);
         if root_real_pid != 0 && root_real_pid <= u64::from(u32::MAX) {
-            for (i, entry) in raw.pid_map.iter().enumerate() {
-                if u64::from(entry.real_pid) == root_real_pid {
-                    // SAFETY: `pid_map` lives in the shared page; the virt_pid
-                    // word is rewritten in place for the recorded root entry.
-                    unsafe {
-                        std::ptr::write(
-                            std::ptr::addr_of!(raw.pid_map[i].virt_pid).cast_mut(),
-                            vp as u32,
-                        );
-                    }
+            for entry in &raw.pid_map {
+                if u64::from(entry.real_pid()) == root_real_pid {
+                    entry.packed.store(
+                        TearPidMapEntry::pack(root_real_pid as u32, vp as u32),
+                        Ordering::SeqCst,
+                    );
                     break;
                 }
             }
@@ -578,40 +630,26 @@ impl TearShm {
             let index = raw
                 .pid_map
                 .iter()
-                .position(|entry| entry.real_pid == real_pid && entry.virt_pid != 0)
+                .position(|entry| entry.real_pid() == real_pid && entry.virt_pid() != 0)
                 .unwrap_or(0);
-            Some((index, real_pid, vpid as u32))
+            Some((index, TearPidMapEntry::pack(real_pid, vpid as u32)))
         } else {
             None
         };
         if live_root_real_pid == 0 {
             raw.root_real_pid.store(0, Ordering::SeqCst);
         }
-        // SAFETY: `pid_map` entries are plain words in the shared page, treated
-        // as single atomic words by the C shim; sync_trial runs between trials
-        // from the parent, so zeroing the whole map here cannot race a live
-        // trial lookup.
-        unsafe {
-            std::ptr::write_bytes(
-                std::ptr::addr_of!(raw.pid_map).cast_mut().cast::<u8>(),
-                0,
-                std::mem::size_of::<[TearPidMapEntry; TEAR_SHM_PID_MAP_LEN]>(),
-            );
-        }
-        if let Some((index, real_pid, virt_pid)) = preserved_root_entry {
-            // SAFETY: the map was just zeroed above; restoring the single
-            // preserved root entry in place cannot alias a live lookup
-            // because sync_trial runs between trials.
-            unsafe {
-                std::ptr::write(
-                    std::ptr::addr_of!(raw.pid_map[index].real_pid).cast_mut(),
-                    real_pid,
-                );
-                std::ptr::write(
-                    std::ptr::addr_of!(raw.pid_map[index].virt_pid).cast_mut(),
-                    virt_pid,
-                );
-            }
+        // Each pid_map entry is one atomic word, matching the Linux shim.
+        // Clearing (or restoring the single live root entry) with atomic
+        // stores keeps concurrent sync_trial calls and shim lookups free of
+        // torn or non-atomic writes, even though sync_trial normally runs
+        // between trials from the parent.
+        for (index, entry) in raw.pid_map.iter().enumerate() {
+            let value = match preserved_root_entry {
+                Some((i, packed)) if i == index => packed,
+                _ => 0,
+            };
+            entry.packed.store(value, Ordering::SeqCst);
         }
         for slot in &raw.slots {
             slot.rng_counter.store(0, Ordering::SeqCst);

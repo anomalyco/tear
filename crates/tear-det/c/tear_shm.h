@@ -28,6 +28,13 @@
 #define TEAR_NET_STRICT_EXTERNAL 1u /* external blocked; loopback & Unix allowed */
 #define TEAR_NET_STRICT_ALL      2u /* external + unallowlisted loopback + external Unix blocked */
 
+/*
+ * One pid_map slot. The byte layout is two little-endian-ordered u32 words
+ * (real pid first, then virtual pid) and is exactly 8 bytes, so the Linux
+ * shim and the Rust TearShm view each slot as a single atomic uint64_t
+ * (see tear_pid_map_u64_t in c/linux/libtear_det.c and TearPidMapEntry in
+ * src/shm.rs). Keep sizeof == 8 or that packed view breaks.
+ */
 typedef struct {
     uint32_t real_pid;
     uint32_t virt_pid;
@@ -134,6 +141,9 @@ typedef struct {
 } tear_shm_t;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(tear_pid_map_entry_t) == 8, "tear_pid_map_entry_t must be one packed 8-byte word");
+_Static_assert(offsetof(tear_shm_t, pid_map) == 408, "pid_map offset must stay 408");
+_Static_assert(offsetof(tear_shm_t, slots) == 664, "slots offset must stay 664");
 _Static_assert(offsetof(tear_shm_t, trial_gen) == 1692, "trial_gen offset must stay 1692");
 _Static_assert(offsetof(tear_shm_t, net_strict) == 1696, "net_strict offset must be 1696");
 _Static_assert(offsetof(tear_shm_t, allow_loopback_ports_len) == 1700, "allow_loopback_ports_len offset must be 1700");

@@ -1,6 +1,7 @@
 //! Cross-OS ABI offset & config tests (compiles and runs on Linux, macOS, and Windows).
 
 use std::mem::offset_of;
+use tear_det::shm::TearPidMapEntry;
 use tear_det::{DetMode, TearShm, TearShmRaw, TimerMode, TEAR_DEFAULT_EPOCH_NS};
 
 #[test]
@@ -19,6 +20,13 @@ fn tear_shm_abi_offsets_match_c_header_all_platforms() {
     assert_eq!(offset_of!(TearShmRaw, next_timer_ns), 72);
     assert_eq!(offset_of!(TearShmRaw, cnt_main_realtime_clock), 120);
     assert_eq!(offset_of!(TearShmRaw, cnt_main_rand), 128);
+    // The packed atomic pid_map entry must keep the C layout byte for byte:
+    // one 8-byte slot at the same offset, with slots right after the map.
+    assert_eq!(std::mem::size_of::<TearPidMapEntry>(), 8);
+    assert_eq!(std::mem::align_of::<TearPidMapEntry>(), 8);
+    assert_eq!(offset_of!(TearPidMapEntry, packed), 0);
+    assert_eq!(offset_of!(TearShmRaw, pid_map), 408);
+    assert_eq!(offset_of!(TearShmRaw, slots), 664);
     assert_eq!(offset_of!(TearShmRaw, trial_gen), 1692);
     assert_eq!(offset_of!(TearShmRaw, net_strict), 1696);
     assert_eq!(offset_of!(TearShmRaw, allow_loopback_ports_len), 1700);
@@ -72,18 +80,6 @@ fn write_u64_at(path: &std::path::Path, offset: u64, value: u64) {
     f.flush().expect("flush shm file");
 }
 
-fn write_u32_at(path: &std::path::Path, offset: u64, value: u32) {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("open shm file for write");
-    f.seek(SeekFrom::Start(offset)).expect("seek shm file");
-    f.write_all(&value.to_le_bytes()).expect("write shm file");
-    f.flush().expect("flush shm file");
-}
-
 #[test]
 fn tear_shm_sync_trial_resets_pid_allocators_and_preserves_live_root() {
     let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
@@ -110,12 +106,13 @@ fn tear_shm_sync_trial_resets_pid_allocators_and_preserves_live_root() {
         u64::from(live_root_pid),
     );
     let pid_map_off = offset_of!(TearShmRaw, pid_map) as u64;
-    write_u32_at(&path, pid_map_off, live_root_pid);
-    write_u32_at(&path, pid_map_off + 4, 12345);
-    write_u32_at(&path, pid_map_off + 8, 5555);
-    write_u32_at(&path, pid_map_off + 12, 4243);
-    write_u32_at(&path, pid_map_off + 16, 6666);
-    write_u32_at(&path, pid_map_off + 20, 4244);
+    write_u64_at(
+        &path,
+        pid_map_off,
+        TearPidMapEntry::pack(live_root_pid, 12345),
+    );
+    write_u64_at(&path, pid_map_off + 8, TearPidMapEntry::pack(5555, 4243));
+    write_u64_at(&path, pid_map_off + 16, TearPidMapEntry::pack(6666, 4244));
 
     // Dirty per-node slot counters through the public slot API.
     shm.activate_node_slot(1, 0x1111_2222, 42);
@@ -206,10 +203,12 @@ fn tear_shm_sync_trial_clears_dead_root() {
         u64::from(dead_root_pid),
     );
     let pid_map_off = offset_of!(TearShmRaw, pid_map) as u64;
-    write_u32_at(&path, pid_map_off, dead_root_pid);
-    write_u32_at(&path, pid_map_off + 4, 4242);
-    write_u32_at(&path, pid_map_off + 8, 5555);
-    write_u32_at(&path, pid_map_off + 12, 4243);
+    write_u64_at(
+        &path,
+        pid_map_off,
+        TearPidMapEntry::pack(dead_root_pid, 4242),
+    );
+    write_u64_at(&path, pid_map_off + 8, TearPidMapEntry::pack(5555, 4243));
 
     shm.sync_trial(99, 1_700_000_000_000_000_000);
 
