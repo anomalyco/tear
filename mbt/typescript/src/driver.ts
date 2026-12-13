@@ -115,12 +115,15 @@ function encodeChoice(choice: Choice<unknown>): ChoiceWire {
 }
 
 /** The durations an `env.advance` action takes: a number of ms, `{ ms }`, `{ ns }` or `"next"`. */
-type AdvanceBy = number | { readonly ms: number } | { readonly ns: bigint | number | string } | "next";
+type AdvanceBy = number | { readonly ms: number } | { readonly ns: number | string } | "next";
+
+/** The largest ms whose nanoseconds stay below the engine's u64 clock limit. */
+const ADVANCE_MAX_MS = 18446744073709551616 / 1_000_000;
 
 /** The `env.advance` action for `by`, validated and passed through unchanged (the engine takes every form). */
 function advanceAction(by: unknown): EnvAction {
   if (typeof by === "number") {
-    if (!Number.isFinite(by) || by < 0) throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
+    if (!Number.isFinite(by) || by < 0 || by >= ADVANCE_MAX_MS) throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
     return { kind: "advance", by: { ms: by } };
   }
   if (by === "next") return { kind: "advance", by };
@@ -130,7 +133,7 @@ function advanceAction(by: unknown): EnvAction {
     const hasNs = typeof o.ns !== "undefined";
     if (hasMs && hasNs) throw new Error("env.advance: by takes one of { ms } or { ns }, not both");
     if (hasMs) {
-      if (typeof o.ms !== "number" || !Number.isFinite(o.ms) || o.ms < 0) {
+      if (typeof o.ms !== "number" || !Number.isFinite(o.ms) || o.ms < 0 || o.ms >= ADVANCE_MAX_MS) {
         throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
       }
       return { kind: "advance", by };
@@ -138,8 +141,7 @@ function advanceAction(by: unknown): EnvAction {
     if (hasNs) {
       const ns = o.ns;
       const valid =
-        (typeof ns === "bigint" && ns >= 0n) ||
-        (typeof ns === "number" && Number.isInteger(ns) && ns >= 0) ||
+        (typeof ns === "number" && Number.isSafeInteger(ns) && ns >= 0) ||
         (typeof ns === "string" && /^(0|[1-9][0-9]*)$/.test(ns) && BigInt(ns) <= 18446744073709551615n);
       if (!valid) throw new Error("env.advance: ns must be a whole number of nanoseconds, 0 or more");
       return { kind: "advance", by };
@@ -188,6 +190,9 @@ function defaultAct(w: World<any, any, any>, action: unknown): void {
         return w.env.release(linkOf(change));
       case "advance": {
         const raw = change as { by?: unknown; ms?: unknown; ns?: unknown };
+        if (!("by" in raw) && typeof raw.ms !== "undefined" && typeof raw.ns !== "undefined") {
+          throw new Error("env.advance: by takes one of { ms } or { ns }, not both");
+        }
         const by: unknown =
           "by" in raw ? raw.by : typeof raw.ms !== "undefined" ? raw.ms : typeof raw.ns !== "undefined" ? { ns: raw.ns } : raw.by;
         return (w.env.advance as (by: AdvanceBy) => void)(by as AdvanceBy);
