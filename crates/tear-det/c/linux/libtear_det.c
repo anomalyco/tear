@@ -3705,6 +3705,83 @@ static pid_t translate_vpid_to_real(pid_t pid) {
     return pid;
 }
 
+// Virtual session and process-group identity: every known virtual process
+// lives in the single session and process group led by the SHM root process,
+// so both virtual ids are the root vpid (shm.vpid, default 4242). This mirrors
+// getppid virtualization, where the root reports shm.vppid and children report
+// their parent vpid: the root terms in TEAR_SHM are the canonical virtual
+// identity anchors, never the host session or group leader.
+static pid_t virtual_root_vpid(void) {
+    return (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED);
+}
+
+static bool is_known_virtual_pid(pid_t pid) {
+    if (pid <= 0) return false;
+    if (pid == current_vpid()) return true;
+    if (pid == virtual_root_vpid()) return true;
+    if (pid == (pid_t)__atomic_load_n(&g_shm->vppid, __ATOMIC_RELAXED)) return true;
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.virt_pid != 0 && u.e.real_pid != 0 && (pid_t)u.e.virt_pid == pid) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    uint32_t size;
+    uint32_t sched_policy;
+    uint64_t sched_flags;
+    int32_t sched_nice;
+    uint32_t sched_priority;
+    uint64_t sched_runtime;
+    uint64_t sched_deadline;
+    uint64_t sched_period;
+    uint32_t sched_util_min;
+    uint32_t sched_util_max;
+} tear_sched_attr_t;
+_Static_assert(sizeof(tear_sched_attr_t) == 56, "tear_sched_attr_t must match struct sched_attr layout");
+
+static long det_getsid(pid_t pid) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_getsid, pid, 0, 0, 0, 0, 0);
+    if (pid == 0) return virtual_root_vpid();
+    if (pid < 0 || !is_known_virtual_pid(pid)) return -ESRCH;
+    return virtual_root_vpid();
+}
+
+static long det_getpgid(pid_t pid) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_getpgid, pid, 0, 0, 0, 0, 0);
+    if (pid == 0) return virtual_root_vpid();
+    if (pid < 0 || !is_known_virtual_pid(pid)) return -ESRCH;
+    return virtual_root_vpid();
+}
+
+static long det_sched_getattr(pid_t pid, tear_sched_attr_t *attr, unsigned int size, unsigned int flags) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_sched_getattr, pid, (long)attr, size, flags, 0, 0);
+    // Kernel order (probed on host): argument validation (flags, NULL attr,
+    // size below the legacy 48 byte struct) yields EINVAL before pid lookup;
+    // a negative pid is also EINVAL, an unknown positive pid is ESRCH.
+    if (flags != 0 || !attr || size < 48) return -EINVAL;
+    if (pid < 0) return -EINVAL;
+    if (pid != 0 && !is_known_virtual_pid(pid)) return -ESRCH;
+    tear_sched_attr_t a;
+    memset(&a, 0, sizeof(a));
+    a.size = size < sizeof(a) ? size : (uint32_t)sizeof(a);
+    a.sched_policy = 0; // SCHED_OTHER on the single virtual CPU
+    size_t copy_len = size < sizeof(a) ? size : sizeof(a);
+    memcpy(attr, &a, copy_len);
+    return 0;
+}
+
+static long det_pidfd_open(pid_t pid, unsigned int flags) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_pidfd_open, pid, flags, 0, 0, 0, 0);
+    // Unlike getsid/getpgid/sched_getattr, pidfd_open does not accept 0 as
+    // the calling process: the host kernel returns EINVAL for pid <= 0.
+    if (pid <= 0) return -EINVAL;
+    pid_t real_pid = translate_vpid_to_real(pid);
+    return tear_raw_syscall6(SYS_pidfd_open, real_pid, flags, 0, 0, 0, 0);
+}
+
 // ---------------- Safe FUTEX_WAIT_BITSET Virtual Abstime Conversion ----------------
 static long do_futex_wait_bitset(long a1, long a2, long a3, long a4, long a6) {
     uint32_t bitset = (uint32_t)a6;
@@ -4652,6 +4729,26 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
             if (is_passthrough()) { ret = tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0); break; }
             ret = current_vppid();
             break;
+#ifdef SYS_getsid
+        case SYS_getsid:
+            ret = det_getsid((pid_t)a1);
+            break;
+#endif
+#ifdef SYS_getpgid
+        case SYS_getpgid:
+            ret = det_getpgid((pid_t)a1);
+            break;
+#endif
+#ifdef SYS_sched_getattr
+        case SYS_sched_getattr:
+            ret = det_sched_getattr((pid_t)a1, (tear_sched_attr_t *)a2, (unsigned int)a3, (unsigned int)a4);
+            break;
+#endif
+#ifdef SYS_pidfd_open
+        case SYS_pidfd_open:
+            ret = det_pidfd_open((pid_t)a1, (unsigned int)a2);
+            break;
+#endif
         case SYS_kill:
             ret = tear_raw_syscall6(SYS_kill, translate_vpid_to_real((pid_t)a1), a2, 0, 0, 0, 0);
             break;
@@ -5090,6 +5187,18 @@ static void install_seccomp_trap(void) {
 #endif
     ADD_SC(SYS_getpid);
     ADD_SC(SYS_getppid);
+#ifdef SYS_getsid
+    ADD_SC(SYS_getsid);
+#endif
+#ifdef SYS_getpgid
+    ADD_SC(SYS_getpgid);
+#endif
+#ifdef SYS_sched_getattr
+    ADD_SC(SYS_sched_getattr);
+#endif
+#ifdef SYS_pidfd_open
+    ADD_SC(SYS_pidfd_open);
+#endif
     ADD_SC(SYS_kill);
     ADD_SC(SYS_tgkill);
     ADD_SC(SYS_tkill);
@@ -5272,6 +5381,30 @@ pid_t getppid(void) {
         return (pid_t)tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
     }
     return current_vppid();
+}
+
+pid_t getsid(pid_t pid) {
+    long r = det_getsid(pid);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
+pid_t getpgid(pid_t pid) {
+    long r = det_getpgid(pid);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
+int sched_getattr(pid_t pid, tear_sched_attr_t *attr, unsigned int size, unsigned int flags) {
+    long r = det_sched_getattr(pid, attr, size, flags);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int pidfd_open(pid_t pid, unsigned int flags) {
+    long r = det_pidfd_open(pid, flags);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (int)r;
 }
 
 int kill(pid_t pid, int sig) {
