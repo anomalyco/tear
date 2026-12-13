@@ -3993,10 +3993,18 @@ static long det_getpgid(pid_t pid) {
 
 static long det_sched_getattr(pid_t pid, tear_sched_attr_t *attr, unsigned int size, unsigned int flags) {
     if (is_passthrough()) return tear_raw_syscall6(SYS_sched_getattr, pid, (long)attr, size, flags, 0, 0);
-    // Kernel order (probed on host): argument validation (flags, NULL attr,
-    // size below the legacy 48 byte struct) yields EINVAL before pid lookup;
-    // a negative pid is also EINVAL, an unknown positive pid is ESRCH.
-    if (flags != 0 || !attr || size < 48) return -EINVAL;
+    // Kernel order (probed on host): argument validation yields EINVAL
+    // before pid lookup. That covers a nonzero flags argument, a NULL
+    // attr, a size below the legacy 48 byte struct, and a size above
+    // PAGE_SIZE (4096 on x86_64, probed: an unknown pid with size 4097
+    // returns EINVAL, not ESRCH, and size 8192 returns EINVAL). A negative
+    // pid is also EINVAL, an unknown positive pid is ESRCH, and only then
+    // does a bad destination pointer return EFAULT. getauxval reads the
+    // auxv cached at process start, so it is safe to call from the seccomp
+    // handler path as well as the libc wrapper.
+    unsigned long page_size = getauxval(AT_PAGESZ);
+    if (page_size == 0) page_size = 4096;
+    if (flags != 0 || !attr || size < 48 || (unsigned long)size > page_size) return -EINVAL;
     if (pid < 0) return -EINVAL;
     if (pid != 0 && !is_known_virtual_pid(pid)) return -ESRCH;
     tear_sched_attr_t a;
@@ -4004,7 +4012,20 @@ static long det_sched_getattr(pid_t pid, tear_sched_attr_t *attr, unsigned int s
     a.size = size < sizeof(a) ? size : (uint32_t)sizeof(a);
     a.sched_policy = 0; // SCHED_OTHER on the single virtual CPU
     size_t copy_len = size < sizeof(a) ? size : sizeof(a);
+    // Fault guard around the destination copy, as in the clock and random
+    // fills: the syscall path was already covered by the whole handler
+    // guard in sigsys_handler, but the libc wrapper reaches this memcpy
+    // with no guard and a bad destination killed the process. This fill
+    // holds no spinlock, so no unlock is needed on the fault path.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     memcpy(attr, &a, copy_len);
+    tls_fault_guard = prev_guard;
     return 0;
 }
 
