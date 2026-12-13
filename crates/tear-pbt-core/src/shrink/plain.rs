@@ -281,6 +281,7 @@ where
         best_tape: session.best_tape,
         best_value: session.best_value,
         trials: session.trials,
+        duplicates: session.duplicates,
         secondary: session.secondary,
     }
 }

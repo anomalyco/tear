@@ -113,7 +113,12 @@ pub struct HarvestedBug<Tap, T> {
 pub struct ShrinkResult<Tap, T> {
     pub best_tape: Tap,
     pub best_value: T,
+    /// Candidates actually run.
     pub trials: usize,
+    /// Constructed candidates rejected as already seen, without a run.
+    /// Delete positions skipped before construction because their
+    /// candidate repeats the preceding position's are not counted here.
+    pub duplicates: usize,
     pub secondary: BTreeMap<FailureOrigin, HarvestedBug<Tap, T>>,
 }
 

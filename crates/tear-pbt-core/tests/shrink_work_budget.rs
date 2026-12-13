@@ -48,8 +48,11 @@ fn constant_collection_delete_is_budget_bounded() {
     );
     let elapsed = started.elapsed();
     assert_eq!(res.best_tape.atoms.len(), n);
-    // One counted trial per halving chunk (11 for 3200).
+    // One counted trial per halving chunk (11 for 3200), and every other
+    // delete position repeats the previous position's candidate, so it is
+    // skipped before construction and never reaches the seen check.
     assert!(res.trials <= 16, "trials {}", res.trials);
+    assert_eq!(res.duplicates, 0);
     assert!(
         elapsed < Duration::from_secs(5),
         "constant collection shrink took {elapsed:?} for {n} elements"
