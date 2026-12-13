@@ -13,12 +13,17 @@ export interface StaticSource {
   readonly dir?: string | URL;
   readonly files?: Readonly<Record<string, string | Uint8Array>>;
   readonly spa?: boolean;
+  /** Send COOP/COEP on every response, so the page is cross-origin isolated (default false). */
+  readonly crossOriginIsolated?: boolean;
+  /** Extra response headers sent with every file served. */
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 /** A file to send back. */
 export interface Served {
   readonly status: number;
   readonly contentType: string;
+  readonly headers?: Readonly<Record<string, string>>;
   readonly body: string | Uint8Array;
 }
 
@@ -63,6 +68,7 @@ const NOT_FOUND: Served = { status: 404, contentType: "text/plain; charset=utf-8
 export class StaticSite {
   private readonly root: string | null;
   private readonly files: Map<string, string | Uint8Array>;
+  private readonly responseHeaders: Readonly<Record<string, string>> | undefined;
 
   private readonly source: StaticSource;
 
@@ -74,6 +80,7 @@ export class StaticSite {
     const dir = source.dir;
     this.root = dir === undefined ? null : realpathSync(dir instanceof URL || dir.startsWith("file:") ? fileURLToPath(dir) : isAbsolute(dir) ? dir : resolve(dir));
     this.files = new Map(Object.entries(source.files ?? {}).map(([k, v]) => [normalize(k), v]));
+    this.responseHeaders = responseHeadersOf(source);
   }
 
   lookup(pathname: string): Served {
@@ -81,12 +88,17 @@ export class StaticSite {
     try {
       path = normalize(decodeURIComponent(pathname));
     } catch {
-      return NOT_FOUND;
+      return this.withHeaders(NOT_FOUND);
     }
     const found = this.find(path) ?? (path.endsWith("/") || path === "" ? this.find(`${path}index.html`) : this.find(`${path}/index.html`));
-    if (found !== undefined) return found;
-    if (this.source.spa === true && extname(path) === "") return this.find("index.html") ?? NOT_FOUND;
-    return NOT_FOUND;
+    if (found !== undefined) return this.withHeaders(found);
+    if (this.source.spa === true && extname(path) === "") return this.withHeaders(this.find("index.html") ?? NOT_FOUND);
+    return this.withHeaders(NOT_FOUND);
+  }
+
+  /** Every response carries the configured headers, documents and worker scripts alike. */
+  private withHeaders(served: Served): Served {
+    return this.responseHeaders === undefined ? served : { ...served, headers: this.responseHeaders };
   }
 
   private find(path: string): Served | undefined {
@@ -177,4 +189,21 @@ function normalize(path: string): string {
     else out.push(p);
   }
   return out.join("/");
+}
+
+/**
+ * The headers every served response carries: COOP/COEP when cross-origin isolation is on, plus the
+ * caller's own headers (which win on a name clash, case-insensitively). `undefined` when neither
+ * is configured, so default serving is unchanged.
+ */
+function responseHeadersOf(source: StaticSource): Readonly<Record<string, string>> | undefined {
+  const headers = new Map<string, [string, string]>();
+  const set = (name: string, value: string) => headers.set(name.toLowerCase(), [name, value]);
+  if (source.crossOriginIsolated === true) {
+    set("Cross-Origin-Opener-Policy", "same-origin");
+    set("Cross-Origin-Embedder-Policy", "require-corp");
+  }
+  for (const [name, value] of Object.entries(source.headers ?? {})) set(name, value);
+  if (headers.size === 0) return undefined;
+  return Object.fromEntries([...headers.values()]);
 }

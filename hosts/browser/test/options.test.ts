@@ -36,6 +36,23 @@ describe("options", () => {
     }
   });
 
+  test("crossOriginIsolated boots the page cross-origin isolated, with SharedArrayBuffer", async () => {
+    for (const crossOriginIsolated of [true, false]) {
+      const host = browser<void, null, unknown[]>({
+        html: PAGE,
+        crossOriginIsolated,
+        observe: (page) =>
+          page.evaluate(() => [(globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated, typeof SharedArrayBuffer]),
+      });
+      const h = harness(host);
+      await h.open();
+      expect(await h.observe<unknown[]>()).toEqual(
+        crossOriginIsolated ? [true, "function"] : [false, "undefined"],
+      );
+      await h.close();
+    }
+  });
+
   test("maxTrials is checked and passed to tear", () => {
     expect(browser({ html: PAGE, maxTrials: 3 }).maxTrials).toBe(3);
     expect(browser({ html: PAGE }).maxTrials).toBeUndefined();

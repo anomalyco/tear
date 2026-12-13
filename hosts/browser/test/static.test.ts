@@ -50,4 +50,31 @@ describe("StaticSite", () => {
     expect(mimeOf("x.unknown")).toBe("application/octet-stream");
     expect(() => new StaticSite({})).toThrow("needs html, dir or files");
   });
+
+  test("no headers by default; crossOriginIsolated sends COOP/COEP on every response", () => {
+    expect(new StaticSite({ dir: site }).lookup("/").headers).toBeUndefined();
+    const isolated = new StaticSite({ dir: site, crossOriginIsolated: true });
+    const coopCoep = {
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "require-corp",
+    };
+    // Documents, scripts (a worker script on a COEP page needs the header itself) and 404s alike.
+    expect(isolated.lookup("/").headers).toEqual(coopCoep);
+    expect(isolated.lookup("/app.js").headers).toEqual(coopCoep);
+    expect(isolated.lookup("/missing").headers).toEqual(coopCoep);
+  });
+
+  test("headers are sent with every response and win over the isolation defaults", () => {
+    const s = new StaticSite({
+      dir: site,
+      crossOriginIsolated: true,
+      headers: { "x-app": "1", "cross-origin-embedder-policy": "credentialless" },
+    });
+    expect(s.lookup("/app.js").headers).toEqual({
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "cross-origin-embedder-policy": "credentialless",
+      "x-app": "1",
+    });
+    expect(new StaticSite({ dir: site, headers: { "x-app": "1" } }).lookup("/").headers).toEqual({ "x-app": "1" });
+  });
 });

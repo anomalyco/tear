@@ -64,6 +64,15 @@ export interface BrowserOptions<App = void, Action = unknown, Snap = unknown> {
   readonly files?: Readonly<Record<string, string | Uint8Array>>;
   /** Serve index.html for unknown paths without an extension under `http://<node>.tear.localhost/` (default false). */
   readonly spa?: boolean;
+  /**
+   * Serve the app cross-origin isolated (default false): every response from the app's own origin
+   * carries `Cross-Origin-Opener-Policy: same-origin` and
+   * `Cross-Origin-Embedder-Policy: require-corp`, so `crossOriginIsolated` is true and
+   * `SharedArrayBuffer` exists. Opt-in because isolation changes how apps feature-detect.
+   */
+  readonly crossOriginIsolated?: boolean;
+  /** Extra response headers sent with every file served from the app's own origin. */
+  readonly headers?: Readonly<Record<string, string>>;
   /** Initial URL path and query relative to `http://<node>.tear.localhost/` (default `"/"`). */
   readonly url?: string | ((ctx: BrowserContext) => string);
   /** Viewport size (default `{ width: 1280, height: 800 }`). */
@@ -1831,7 +1840,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
             const m = /^\s*<!doctype[^>]*>/i.exec(text);
             body = m ? text.slice(0, m[0].length) + tag + text.slice(m[0].length) : tag + text;
           }
-          await this.enqueueRoute(() => route.fulfill({ status: s.status, contentType: s.contentType, body }).catch(() => {}));
+          await this.enqueueRoute(() => route.fulfill({ status: s.status, contentType: s.contentType, headers: s.headers, body }).catch(() => {}));
           return docSeq;
         };
         if (isHtmlDoc && frame !== null && parent !== null) {
