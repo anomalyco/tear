@@ -114,13 +114,18 @@ function encodeChoice(choice: Choice<unknown>): ChoiceWire {
   return { ...head, name: choice.name, gen: gen.desc };
 }
 
-/** The durations an `env.advance` action takes: a number of ms, `{ ms }`, `{ ns }` or `"next"`. */
+/**
+ * The durations a raw driver `env.advance` action takes: a number of ms, `{ ms }`, `{ ns }` or
+ * `"next"`. Raw forms only: the `env.advance(ms)` builder and `EnvPort.advance(ms)` stay
+ * number-only, because local and guided hosts do not take `"next"` (the guided engine's
+ * `advance_delta_ns` has no next form, and the local host takes ms only).
+ */
 type AdvanceBy = number | { readonly ms: number } | { readonly ns: number | string } | "next";
 
 /** The largest ms whose nanoseconds stay below the engine's u64 clock limit. */
 const ADVANCE_MAX_MS = 18446744073709551616 / 1_000_000;
 
-/** The `env.advance` action for `by`, validated and passed through unchanged (the engine takes every form). */
+/** The raw `env.advance` action for `by`, validated and passed through unchanged (the system engine takes every form). */
 function advanceAction(by: unknown): EnvAction {
   if (typeof by === "number") {
     if (!Number.isFinite(by) || by < 0 || by >= ADVANCE_MAX_MS) throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
@@ -195,6 +200,7 @@ function defaultAct(w: World<any, any, any>, action: unknown): void {
         }
         const by: unknown =
           "by" in raw ? raw.by : typeof raw.ms !== "undefined" ? raw.ms : typeof raw.ns !== "undefined" ? { ns: raw.ns } : raw.by;
+        // Raw forms ("next", { ns }) reach only the system driver's env.advance here.
         return (w.env.advance as (by: AdvanceBy) => void)(by as AdvanceBy);
       }
       case "cut": {

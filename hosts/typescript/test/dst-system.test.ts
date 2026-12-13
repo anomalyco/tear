@@ -871,6 +871,33 @@ describe("openSystem() on Node engine (examples/node-http-race/orders.system.ts)
       await fixed.close();
     }
   });
+
+  test("drives hold/release with { from, to } through the default act and refuses an empty link part", async () => {
+    type OrdersSnap = { client: { statuses: string[]; inFlight: number }; server: { orders: number } };
+    const sys = await openSystem(nodeOrdersSystem, { seed: 7n });
+    try {
+      // This system defines no act, so the session's default act routes the env actions.
+      await sys.act("env", { kind: "hold", from: "client", to: "server" });
+      // While held, the order is placed but never reaches the server: the step's own check fails.
+      let failure: unknown = null;
+      try {
+        await sys.act("client", { kind: "place", item: "tea" });
+      } catch (err) {
+        failure = err;
+      }
+      expect(failure).toBeInstanceOf(TestFailure);
+      expect(await sys.observe<{ orders: number }>("server")).toEqual({ orders: 0 });
+      await sys.act("env", { kind: "release", from: "client", to: "server" });
+      expect(await sys.observe<OrdersSnap>()).toEqual({
+        client: { statuses: ["confirmed"], inFlight: 0 },
+        server: { orders: 1 },
+      });
+      // An empty node part forms no link the driver accepts on its side either.
+      await expect(sys.act("env", { kind: "hold", from: "client", to: "" })).rejects.toThrow(/env\.hold needs a link/);
+    } finally {
+      await sys.close();
+    }
+  });
 });
 
 describe("openSystem() host environment", () => {

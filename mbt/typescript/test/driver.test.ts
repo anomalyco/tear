@@ -160,7 +160,7 @@ describe("the driver protocol", () => {
     });
   });
 
-  test("act passes the documented advance and hold/release forms through unchanged", async () => {
+  test("act passes raw advance and hold/release forms through unchanged", async () => {
     const replies = await run(chat, [
       { op: "open", seed: 1n, bug: null },
       {

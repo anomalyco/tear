@@ -1078,9 +1078,13 @@ class SystemSessionImpl implements DstSystemSession {
       services,
       env: {
         hold(link: string) {
+          const at = typeof link === "string" ? link.indexOf(">") : -1;
+          if (at <= 0 || at === link.length - 1) throw new Error('env.hold needs a link "from>to", got ' + String(link));
           session.recordEnv({ kind: "hold", link });
         },
         release(link: string) {
+          const at = typeof link === "string" ? link.indexOf(">") : -1;
+          if (at <= 0 || at === link.length - 1) throw new Error('env.release needs a link "from>to", got ' + String(link));
           session.recordEnv({ kind: "release", link });
         },
         advance(ms: number) {
@@ -1235,7 +1239,7 @@ class SystemSessionImpl implements DstSystemSession {
       const l = s("link");
       if (l === undefined) return null;
       const at = l.indexOf(">");
-      return at <= 0 ? null : [l.slice(0, at), l.slice(at + 1)];
+      return at <= 0 || at === l.length - 1 ? null : [l.slice(0, at), l.slice(at + 1)];
     };
     switch (kind) {
       case "hold": {
