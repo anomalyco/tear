@@ -43,6 +43,7 @@
 #include <sys/eventfd.h>
 #include <sys/uio.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <spawn.h>
 #include <ucontext.h>
 #include <elf.h>
@@ -109,6 +110,21 @@ static bool g_strict_exec = false;
 static bool g_strict_sleep = false;
 static bool g_fixed_ino = false;
 static bool g_tsc_trap = false;
+static bool g_segv_handler_installed = false;
+// True when libtear_det owns the SIGSEGV disposition (the TSC emulator on
+// x86_64, or the fault guard handler installed with it): app handlers are
+// chained behind ours and SIGSEGV stays unblocked in emulated masks.
+static inline bool segv_owned(void) {
+    return g_tsc_trap || g_segv_handler_installed;
+}
+// Per-thread EFAULT fault guard (see the SIGSEGV handlers near the seccomp
+// trap): points at the innermost active setjmp buffer, or NULL. Guards use
+// _setjmp/longjmp, never sigsetjmp/siglongjmp: saving the signal mask makes
+// an rt_sigprocmask syscall, which this process seccomp-traps, so a
+// mask-saving guard inside the SIGSYS handler would recurse forever. The
+// handlers run with empty sa_masks and SA_NODEFER, so the interrupted mask
+// already matches what the guard needs to restore.
+static __thread sigjmp_buf *tls_fault_guard = NULL;
 static uint16_t g_switch_port = 0;
 static uint16_t g_udp_switch_port = 0;
 static uint16_t g_link_port = 0;
@@ -333,6 +349,17 @@ static inline uint64_t ensure_bg_rng_tag(void) {
 
 static ssize_t fill_det_random(void *buf, size_t buflen) {
     if (!buf && buflen > 0) return -EFAULT;
+    // Fault guard: a bad user buffer faults on the first memcpy store; the
+    // SIGSEGV handler longjmps here and the caller sees -EFAULT, matching
+    // the kernel getrandom contract instead of killing the process. This
+    // covers the libc, vdso, and seccomp callers of this fill.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     uint8_t *out = (uint8_t *)buf;
     size_t pos = 0;
     uint32_t slot = __atomic_load_n(&g_shm->active_slot, __ATOMIC_RELAXED);
@@ -363,11 +390,19 @@ static ssize_t fill_det_random(void *buf, size_t buflen) {
         memcpy(out + pos, &word, chunk);
         pos += chunk;
     }
+    tls_fault_guard = prev_guard;
     return (ssize_t)buflen;
 }
 
 static ssize_t fill_det_priv_random(void *buf, size_t buflen) {
     if (!buf && buflen > 0) return -EFAULT;
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     uint8_t *out = (uint8_t *)buf;
     size_t pos = 0;
     uint32_t slot = __atomic_load_n(&g_shm->active_slot, __ATOMIC_RELAXED);
@@ -393,6 +428,7 @@ static ssize_t fill_det_priv_random(void *buf, size_t buflen) {
         memcpy(out + pos, &word, chunk);
         pos += chunk;
     }
+    tls_fault_guard = prev_guard;
     return (ssize_t)buflen;
 }
 
@@ -524,15 +560,35 @@ static int fill_det_clock(clockid_t clk_id, struct timespec *tp) {
         CNT_MAIN_RT_CLK();
     }
     if (!tp) return -EFAULT;
+    // Fault guard around the user store (see fill_det_random): a bad tp
+    // returns -EFAULT instead of killing the process on the libc, vdso,
+    // and seccomp paths that share this fill.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     uint64_t ns = v_clock_ns(clk_id);
     tp->tv_sec  = (time_t)(ns / 1000000000ULL);
     tp->tv_nsec = (long)(ns % 1000000000ULL);
+    tls_fault_guard = prev_guard;
     return 0;
 }
 
 static int fill_det_clock_getres(clockid_t clk_id, struct timespec *tp) {
     if (!det_clockid_valid(clk_id)) return -EINVAL;
-    if (tp) { tp->tv_sec = 0; tp->tv_nsec = 1; }
+    if (!tp) return 0;
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
+    tp->tv_sec = 0; tp->tv_nsec = 1;
+    tls_fault_guard = prev_guard;
     return 0;
 }
 
@@ -549,12 +605,20 @@ static int fill_det_gettimeofday(struct timeval *tv, void *tz) {
         return (int)tear_raw_syscall6(SYS_gettimeofday, (long)tv, (long)tz, 0, 0, 0, 0);
     }
     CNT_MAIN_RT_CLK();
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     if (tz) memset(tz, 0, sizeof(struct timezone));
     if (tv) {
         uint64_t rt = v_real();
         tv->tv_sec  = (time_t)(rt / 1000000000ULL);
         tv->tv_usec = (suseconds_t)((rt / 1000ULL) % 1000000ULL);
     }
+    tls_fault_guard = prev_guard;
     return 0;
 }
 
@@ -2612,7 +2676,7 @@ static long handle_epoll_unified(pid_t tid, int epfd, struct epoll_event *events
         if (sigsetsize == 8) {
             memcpy(&safe_mask, sigmask, 8);
             safe_mask &= ~(1ULL << (SIGSYS - 1));
-            if (g_tsc_trap) safe_mask &= ~(1ULL << (SIGSEGV - 1));
+            if (segv_owned()) safe_mask &= ~(1ULL << (SIGSEGV - 1));
             sigmask = (const sigset_t *)&safe_mask;
         }
     }
@@ -2728,7 +2792,7 @@ static long handle_ppoll_unified(struct pollfd *fds, nfds_t nfds, bool infinite_
     } else if (sigsetsize == 8) {
         memcpy(&safe_mask, sigmask, 8);
         safe_mask &= ~(1ULL << (SIGSYS - 1));
-        if (g_tsc_trap) safe_mask &= ~(1ULL << (SIGSEGV - 1));
+        if (segv_owned()) safe_mask &= ~(1ULL << (SIGSEGV - 1));
         sigmask = (const sigset_t *)&safe_mask;
     }
     check_and_fire_vtimerfds();
@@ -3530,8 +3594,48 @@ static long handle_execve(const char *filename, char *const argv[], char *const 
 }
 
 // ---------------- PR_SET_TSC SIGSEGV Emulator (x86_64 rdtsc / rdtscp) ----------------
+// This SIGSEGV handler also implements the EFAULT fault guard:
+//   1. rdtsc/rdtscp faults are emulated (existing TSC behavior, unchanged).
+//   2. A fault on a thread with an active tls_fault_guard (a _setjmp in
+//      a fill helper or in the seccomp SIGSYS wrapper) longjmps back to the
+//      guard, which reports -EFAULT for that syscall instead of dying.
+//   3. Every other fault chains to the previously installed app handler,
+//      or dies with SIGSEGV exactly as before this handler existed.
+// The guard is per-thread, so a genuine fault on another thread, or in app
+// code on this thread outside a guarded region, never takes the longjmp.
 static struct sigaction g_chained_sigsegv;
 static bool g_has_chained_sigsegv = false;
+
+static void sigsegv_chain_or_die(int sig, siginfo_t *info, void *uctx) {
+    if (g_has_chained_sigsegv) {
+        if ((g_chained_sigsegv.sa_flags & SA_SIGINFO) && g_chained_sigsegv.sa_sigaction) {
+            g_chained_sigsegv.sa_sigaction(sig, info, uctx);
+            return;
+        }
+        if (g_chained_sigsegv.sa_handler == SIG_IGN && info && info->si_code <= 0) {
+            return;
+        }
+        if (g_chained_sigsegv.sa_handler != SIG_DFL && g_chained_sigsegv.sa_handler != SIG_IGN) {
+            g_chained_sigsegv.sa_handler(sig);
+            return;
+        }
+    }
+    g_tsc_trap = false;
+    g_segv_handler_installed = false;
+    struct {
+        void (*ksa_handler)(int);
+        unsigned long ksa_flags;
+        void (*ksa_restorer)(void);
+        uint64_t ksa_mask;
+    } dfl_ksa = {0};
+    dfl_ksa.ksa_handler = SIG_DFL;
+    tear_raw_syscall6(SYS_rt_sigaction, SIGSEGV, (long)&dfl_ksa, 0, 8, 0, 0);
+    if (info && info->si_code <= 0) {
+        long real_pid = tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        long real_tid = tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+        tear_raw_syscall6(SYS_tgkill, real_pid, real_tid, SIGSEGV, 0, 0, 0);
+    }
+}
 
 #if defined(__x86_64__)
 static void tsc_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
@@ -3558,33 +3662,13 @@ static void tsc_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             return;
         }
     }
-    if (g_has_chained_sigsegv) {
-        if ((g_chained_sigsegv.sa_flags & SA_SIGINFO) && g_chained_sigsegv.sa_sigaction) {
-            g_chained_sigsegv.sa_sigaction(sig, info, uctx);
-            return;
-        }
-        if (g_chained_sigsegv.sa_handler == SIG_IGN && info && info->si_code <= 0) {
-            return;
-        }
-        if (g_chained_sigsegv.sa_handler != SIG_DFL && g_chained_sigsegv.sa_handler != SIG_IGN) {
-            g_chained_sigsegv.sa_handler(sig);
-            return;
-        }
-    }
-    g_tsc_trap = false;
-    struct {
-        void (*ksa_handler)(int);
-        unsigned long ksa_flags;
-        void (*ksa_restorer)(void);
-        uint64_t ksa_mask;
-    } dfl_ksa = {0};
-    dfl_ksa.ksa_handler = SIG_DFL;
-    tear_raw_syscall6(SYS_rt_sigaction, SIGSEGV, (long)&dfl_ksa, 0, 8, 0, 0);
-    if (info && info->si_code <= 0) {
-        long real_pid = tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-        long real_tid = tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
-        tear_raw_syscall6(SYS_tgkill, real_pid, real_tid, SIGSEGV, 0, 0, 0);
-    }
+    if (tls_fault_guard) longjmp(*tls_fault_guard, 1);
+    sigsegv_chain_or_die(sig, info, uctx);
+}
+#else
+static void segv_fault_guard_handler(int sig, siginfo_t *info, void *uctx) {
+    if (tls_fault_guard) longjmp(*tls_fault_guard, 1);
+    sigsegv_chain_or_die(sig, info, uctx);
 }
 #endif
 
@@ -3878,7 +3962,7 @@ static long handle_adjtimex_common(struct timex *tx) {
     return TIME_OK;
 }
 
-static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
+static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
     (void)sig;
     if (info->si_code != 1 /* SYS_SECCOMP */) return;
     ucontext_t *uc = (ucontext_t *)uctx;
@@ -3936,7 +4020,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
             if (a1 == SIGSYS) {
                 if (a3 && a4) memset((void *)a3, 0, (size_t)a4);
                 ret = 0;
-            } else if (g_tsc_trap && a1 == SIGSEGV) {
+            } else if (segv_owned() && a1 == SIGSEGV) {
                 if (a3 && a4) memset((void *)a3, 0, (size_t)a4);
                 ret = 0;
             } else if ((uintptr_t)a2 >= 0x1000 && (uintptr_t)a2 < (uintptr_t)-4096ULL && a4 == 8) {
@@ -3948,7 +4032,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 } ksa;
                 memcpy(&ksa, (const void *)a2, sizeof(ksa));
                 ksa.ksa_mask &= ~(1ULL << (SIGSYS - 1));
-                if (g_tsc_trap) ksa.ksa_mask &= ~(1ULL << (SIGSEGV - 1));
+                if (segv_owned()) ksa.ksa_mask &= ~(1ULL << (SIGSEGV - 1));
                 ret = tear_raw_syscall6(nr, a1, (long)&ksa, a3, a4, a5, a6);
             } else {
                 ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
@@ -3968,7 +4052,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 else if (a1 == SIG_SETMASK) cur = req;
                 else { ret = -EINVAL; break; }
                 uint64_t keep = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) | (1ULL << (SIGSYS - 1));
-                if (g_tsc_trap) keep |= (1ULL << (SIGSEGV - 1));
+                if (segv_owned()) keep |= (1ULL << (SIGSEGV - 1));
                 cur &= ~keep;
                 memcpy(&uc->uc_sigmask, &cur, 8);
             }
@@ -4604,7 +4688,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 if (ps_copy.ss && ps_copy.ss_len == 8) {
                     memcpy(&ps_safe_mask, ps_copy.ss, 8);
                     ps_safe_mask &= ~(1ULL << (SIGSYS - 1));
-                    if (g_tsc_trap) ps_safe_mask &= ~(1ULL << (SIGSEGV - 1));
+                    if (segv_owned()) ps_safe_mask &= ~(1ULL << (SIGSEGV - 1));
                     ps_copy.ss = &ps_safe_mask;
                     ps_a6 = (long)&ps_copy;
                 }
@@ -4882,6 +4966,33 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
 #endif
 }
 
+// Seccomp trap entry point: wraps the whole handler body in a _setjmp
+// fault guard. Trapped syscalls run in user space here, so a bad user
+// pointer anywhere in the body (the fill_det_clock/fill_det_random style
+// stores and the other per-syscall fills) faults with SIGSEGV on this
+// thread; the SIGSEGV handler longjmps back here and the syscall returns
+// -EFAULT, matching the host kernel, instead of killing the process.
+// rdtsc faults and faults outside this guard keep the existing TSC and
+// app-handler chaining (see sigsegv_chain_or_die). Nested guards from the
+// fill helpers restore this buffer as their previous guard.
+static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        ucontext_t *uc = (ucontext_t *)uctx;
+#if defined(__x86_64__)
+        uc->uc_mcontext.gregs[REG_RAX] = -EFAULT;
+#elif defined(__aarch64__)
+        uc->uc_mcontext.regs[0] = (uint64_t)(-EFAULT);
+#endif
+        return;
+    }
+    sigsys_handler_body(sig, info, uctx);
+    tls_fault_guard = prev_guard;
+}
+
 // ---------------- Signal & pthread Interceptors ----------------
 static int g_sigsys_installed = 0;
 
@@ -4892,7 +5003,7 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
         if (old) memset(old, 0, sizeof(*old));
         return 0;
     }
-    if (sig == SIGSEGV && act && g_tsc_trap) {
+    if (sig == SIGSEGV && act && segv_owned()) {
         if (old) {
             if (g_has_chained_sigsegv) *old = g_chained_sigsegv;
             else memset(old, 0, sizeof(*old));
@@ -4901,10 +5012,10 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
         g_has_chained_sigsegv = true;
         return 0;
     }
-    if (act && (g_sigsys_installed || g_tsc_trap)) {
+    if (act && (g_sigsys_installed || segv_owned())) {
         struct sigaction sa_copy = *act;
         if (g_sigsys_installed) sigdelset(&sa_copy.sa_mask, SIGSYS);
-        if (g_tsc_trap) sigdelset(&sa_copy.sa_mask, SIGSEGV);
+        if (segv_owned()) sigdelset(&sa_copy.sa_mask, SIGSEGV);
         return real_sa(sig, &sa_copy, old);
     }
     return real_sa(sig, act, old);
@@ -4913,10 +5024,10 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
 int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
     static int (*real_spm)(int, const sigset_t *, sigset_t *);
     if (!real_spm) real_spm = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "sigprocmask");
-    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && (g_sigsys_installed || g_tsc_trap)) {
+    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && (g_sigsys_installed || segv_owned())) {
         sigset_t copy = *set;
         if (g_sigsys_installed) sigdelset(&copy, SIGSYS);
-        if (g_tsc_trap) sigdelset(&copy, SIGSEGV);
+        if (segv_owned()) sigdelset(&copy, SIGSEGV);
         return real_spm(how, &copy, oldset);
     }
     return real_spm(how, set, oldset);
@@ -4925,10 +5036,10 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
     static int (*real_psm)(int, const sigset_t *, sigset_t *);
     if (!real_psm) real_psm = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "pthread_sigmask");
-    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && (g_sigsys_installed || g_tsc_trap)) {
+    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && (g_sigsys_installed || segv_owned())) {
         sigset_t copy = *set;
         if (g_sigsys_installed) sigdelset(&copy, SIGSYS);
-        if (g_tsc_trap) sigdelset(&copy, SIGSEGV);
+        if (segv_owned()) sigdelset(&copy, SIGSEGV);
         return real_psm(how, &copy, oldset);
     }
     return real_psm(how, set, oldset);
@@ -5064,6 +5175,33 @@ static void find_ldso_rx_bounds(uintptr_t *lo_out, uintptr_t *hi_out) {
     tear_raw_syscall6(SYS_munmap, (long)buf, (long)cap, 0, 0, 0, 0);
 }
 
+// Installs the SIGSEGV handler that backs both the TSC emulator (x86_64)
+// and the EFAULT fault guard, if the constructor did not already. The
+// previously installed app handler (if any) is chained via
+// sigsegv_chain_or_die, so genuine faults keep their old disposition.
+static void ensure_segv_guard_handler(void) {
+    if (g_segv_handler_installed) return;
+    static int (*real_sa)(int, const struct sigaction *, struct sigaction *);
+    if (!real_sa) real_sa = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+    if (!real_sa) return;
+    struct sigaction old_segv = {0};
+    struct sigaction segv_sa = {0};
+#if defined(__x86_64__)
+    segv_sa.sa_sigaction = tsc_sigsegv_handler;
+#else
+    segv_sa.sa_sigaction = segv_fault_guard_handler;
+#endif
+    segv_sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&segv_sa.sa_mask);
+    if (real_sa(SIGSEGV, &segv_sa, &old_segv) == 0) {
+        if (old_segv.sa_handler != SIG_DFL && old_segv.sa_handler != SIG_IGN) {
+            g_chained_sigsegv = old_segv;
+            g_has_chained_sigsegv = true;
+        }
+        g_segv_handler_installed = true;
+    }
+}
+
 static void install_seccomp_trap(void) {
     // Check if an execve'd parent already installed our seccomp-bpf filter.
     long existing_seccomp = tear_raw_syscall6(SYS_prctl, PR_GET_SECCOMP, 0, 0, 0, 0, 0);
@@ -5086,12 +5224,13 @@ static void install_seccomp_trap(void) {
     sigemptyset(&sa.sa_mask);
     real_sa(SIGSYS, &sa, NULL);
     g_sigsys_installed = 1;
+    ensure_segv_guard_handler();
 
     // Make sure SIGSYS is unblocked right now
     sigset_t unblk;
     sigemptyset(&unblk);
     sigaddset(&unblk, SIGSYS);
-    if (g_tsc_trap) sigaddset(&unblk, SIGSEGV);
+    if (segv_owned()) sigaddset(&unblk, SIGSEGV);
     pthread_sigmask(SIG_UNBLOCK, &unblk, NULL);
 
     // If we are an execve'd child process, our parent's seccomp-bpf filter is ALREADY installed
@@ -5360,7 +5499,8 @@ int clock_getres(clockid_t clk_id, struct timespec *tp) {
 
 int gettimeofday(struct timeval *tv, void *tz) {
     CNT(cnt_libc_clock);
-    fill_det_gettimeofday(tv, tz);
+    int r = fill_det_gettimeofday(tv, tz);
+    if (r < 0) { errno = -r; return -1; }
     return 0;
 }
 
@@ -6736,6 +6876,7 @@ static void tear_det_init(void) {
                 g_chained_sigsegv = old_segv;
                 g_has_chained_sigsegv = true;
             }
+            g_segv_handler_installed = true;
             if (tear_raw_syscall6(SYS_prctl, PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0, 0) == 0) {
                 g_tsc_trap = true;
             }

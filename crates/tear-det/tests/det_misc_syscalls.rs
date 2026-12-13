@@ -157,6 +157,14 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "vdso")) return mode_vdso();
     if (!strcmp(m, "rand_bad")) return mode_rand(1);
     if (!strcmp(m, "rand_clean")) return mode_rand(0);
+    if (!strcmp(m, "bad_sys_random")) { errno = 0; long r = syscall(SYS_getrandom, (void *)1, 16, 0); printf("bad_sys_random r=%ld errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_sys_clock")) { errno = 0; long r = syscall(SYS_clock_gettime, CLOCK_MONOTONIC, (void *)1); printf("bad_sys_clock r=%ld errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_sys_getres")) { errno = 0; long r = syscall(SYS_clock_getres, CLOCK_MONOTONIC, (void *)1); printf("bad_sys_getres r=%ld errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_libc_random")) { errno = 0; ssize_t r = getrandom((void *)1, 16, 0); printf("bad_libc_random r=%zd errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_libc_clock")) { errno = 0; int r = clock_gettime(CLOCK_MONOTONIC, (void *)1); printf("bad_libc_clock r=%d errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_libc_getres")) { errno = 0; int r = clock_getres(CLOCK_MONOTONIC, (void *)1); printf("bad_libc_getres r=%d errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_vdso_random")) { vdso_rand_fn gr = (vdso_rand_fn)find_vdso("__vdso_getrandom"); if (!gr) { printf("bad_vdso_random missing\n"); return 0; } errno = 0; ssize_t r = gr((void *)1, 16, 0, NULL, 0); printf("bad_vdso_random r=%zd errno=%d survived\n", r, errno); return 0; }
+    if (!strcmp(m, "bad_vdso_getres")) { vdso_clock_fn cr = (vdso_clock_fn)find_vdso("__vdso_clock_getres"); if (!cr) { printf("bad_vdso_getres missing\n"); return 0; } errno = 0; int r = cr(CLOCK_MONOTONIC, (void *)1); printf("bad_vdso_getres r=%d errno=%d survived\n", r, errno); return 0; }
     printf("unknown mode\n");
     return 2;
 }
@@ -312,4 +320,33 @@ fn det_clock_ids_and_getrandom_flags_return_einval() {
         draw2(&clean),
         "rejected getrandom calls must not advance the deterministic stream (planted bug: bad-flag draws consumed stream words before the fix)"
     );
+}
+
+#[test]
+fn det_bad_user_pointers_return_efault_and_survive() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    // Each mode runs in a fresh det process: on unpatched code every one of
+    // these segfaulted the process (exit by SIGSEGV) instead of returning
+    // EFAULT. The syscall forms match the host kernel exactly (errno 14);
+    // vdso forms return the negative errno directly, as host vdso does.
+    // Note: direct vdso clock_gettime is a 5-byte thunk on this kernel and
+    // the pre-existing vdso patcher skips entries smaller than its jump, so
+    // that one entry keeps host vdso behavior and is not asserted here.
+    for (mode, needle) in [
+        ("bad_sys_random", "bad_sys_random r=-1 errno=14 survived"),
+        ("bad_sys_clock", "bad_sys_clock r=-1 errno=14 survived"),
+        ("bad_sys_getres", "bad_sys_getres r=-1 errno=14 survived"),
+        ("bad_libc_random", "bad_libc_random r=-1 errno=14 survived"),
+        ("bad_libc_clock", "bad_libc_clock r=-1 errno=14 survived"),
+        ("bad_libc_getres", "bad_libc_getres r=-1 errno=14 survived"),
+        ("bad_vdso_random", "bad_vdso_random r=-14 errno=0 survived"),
+        ("bad_vdso_getres", "bad_vdso_getres r=-14 errno=0 survived"),
+    ] {
+        let out = run_det(&bin, mode);
+        assert!(
+            out.contains(needle),
+            "bad-pointer mode {mode} missing {needle:?}; full output:\n{out}"
+        );
+    }
 }
