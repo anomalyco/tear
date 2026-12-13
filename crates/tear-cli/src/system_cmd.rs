@@ -33,7 +33,7 @@ use tear_mbt_core::system::{
     shrink_system, BatchPoints, BatchTrial, Links, SystemBatch, SystemConfig, SystemFailure,
     SystemReport, SystemRunConfig, SystemStep, SystemTrialReport, UNKNOWN_ROUTE_HINT,
 };
-use tear_mbt_core::test::TestInfo;
+use tear_mbt_core::test::{glob_match, TestInfo};
 use tear_pbt_core::shrink::ShrinkConfig;
 use tear_run::system::{drive, DriverProcess, SystemHostSpec, SystemHosts, Transcript};
 use tear_run::HostCommand;
@@ -497,6 +497,12 @@ impl SystemFile {
             None => None,
         };
         let sys = self.config()?;
+        validate_schedule_nodes(&opts.schedule, &sys).map_err(|e| {
+            CliError::new(match &opts.schedule_text {
+                Some(text) => format!("--schedule {text:?}: {e}"),
+                None => format!("--schedule: {e}"),
+            })
+        })?;
         let info = self.test_info();
         let bug = opts.bug.resolve(info);
         let max_steps = opts
@@ -2052,6 +2058,43 @@ pub struct SystemOpts {
     budget: Option<Budget>,
 }
 
+/// An exact-stream schedule override (`platform:<node>`, `runtime:<node>` or `db:<node>`) must
+/// name a node this system has: a static node, or a node matching a declared dynamic pattern
+/// (a pattern override naming that pattern matches too). A class override (`platform=pct`)
+/// names no node. Anything else would silently never apply, so it is refused naming the stream.
+fn validate_schedule_nodes(schedule: &ScheduleSpec, sys: &SystemConfig) -> Result<(), String> {
+    fn joined<'a>(items: impl Iterator<Item = &'a str>) -> String {
+        let items: Vec<&str> = items.collect();
+        if items.is_empty() {
+            "none".to_owned()
+        } else {
+            items.join(", ")
+        }
+    }
+    for (stream, _) in &schedule.overrides {
+        let Some((class, node)) = stream.split_once(':') else {
+            continue;
+        };
+        if !matches!(class, "platform" | "runtime" | "db") {
+            continue;
+        }
+        let known = !node.is_empty()
+            && (sys.static_nodes().any(|n| n == node)
+                || sys
+                    .dynamic
+                    .iter()
+                    .any(|(_, p)| glob_match(p, node) || glob_match(node, p)));
+        if !known {
+            return Err(format!(
+                "stream {stream:?} names node {node:?}, which this system does not have (static nodes: {}; dynamic patterns: {})",
+                joined(sys.static_nodes()),
+                joined(sys.dynamic.iter().map(|(_, p)| p.as_str())),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl SystemOpts {
     /// Runs an exploring batch's trials on up to `jobs` workers (`--jobs` given for one system).
     #[must_use]
@@ -2603,6 +2646,37 @@ mod tests {
             assert!(e.message.contains("--schedule"), "{}", e.message);
         }
         assert!(SystemOpts::parse(SystemMode::Explore, &s(&["--novelty"])).is_err());
+    }
+
+    #[test]
+    fn exact_stream_schedule_overrides_must_name_known_nodes() {
+        let sys = SystemConfig::new(
+            [("edge", vec!["edge"]), ("worker", vec!["worker"])],
+            ["llm"],
+        )
+        .dynamic("edge", "do:Inventory/*");
+        for good in [
+            "platform=pct",
+            "switch=pct",
+            "platform:edge=pct",
+            "runtime:worker=default",
+            "db:edge=none",
+            "platform:do:Inventory/concert-42=pct",
+            "platform:do:Inventory/*=pct",
+        ] {
+            let spec = ScheduleSpec::parse(good).unwrap();
+            assert!(validate_schedule_nodes(&spec, &sys).is_ok(), "{good}");
+        }
+        for bad in [
+            "platform:nope=pct",
+            "runtime:nope=default",
+            "db:nope=none",
+            "platform:=pct",
+        ] {
+            let spec = ScheduleSpec::parse(bad).unwrap();
+            let e = validate_schedule_nodes(&spec, &sys).unwrap_err();
+            assert!(e.contains("nope") || e.contains("platform:"), "{bad}: {e}");
+        }
     }
 
     #[test]

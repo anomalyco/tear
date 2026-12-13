@@ -593,6 +593,38 @@ fn per_stream_schedules_run_and_bad_ones_are_refused() {
     }
 }
 
+/// An exact-stream schedule override naming a node the system doesn't have is refused (exit 3,
+/// naming the override), while a class override and a real node's override still run.
+#[test]
+fn an_exact_stream_schedule_for_an_unknown_node_is_refused() {
+    let p = project();
+    let file = "chat/chat.system.ts";
+    let (code, out, err) = tear_out(
+        p.path(),
+        &[
+            "test",
+            file,
+            "--schedule",
+            "platform:nope=pct",
+            "--runs",
+            "1",
+        ],
+    );
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(
+        format!("{out}{err}").contains("platform:nope"),
+        "{out}{err}"
+    );
+    for good in ["platform=pct", "runtime:server=default", "db:tui=pct"] {
+        let (code, r) = tear(p.path(), &["test", file, "--schedule", good, "--runs", "1"]);
+        assert_eq!(
+            (code, r["status"].as_str()),
+            (0, Some("pass")),
+            "{good}: {r}"
+        );
+    }
+}
+
 /// A project with only the plain systems (no noisy one, no Node or Effect fixture).
 fn systems_only() -> tempfile::TempDir {
     let p = project();
