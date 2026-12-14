@@ -125,7 +125,7 @@ type AdvanceBy = number | { readonly ms: number } | { readonly ns: number | stri
 /** The largest ms whose nanoseconds stay below the engine's u64 clock limit. */
 const ADVANCE_MAX_MS = 18446744073709551616 / 1_000_000;
 
-/** The raw `env.advance` action for `by`, validated and passed through unchanged (the system engine takes every form). */
+/** The raw system-driver `env.advance` action for `by`, validated and passed through unchanged. The exported `env.advance` builder and `EnvPort.advance` stay number-only. */
 function advanceAction(by: unknown): EnvAction {
   if (typeof by === "number") {
     if (!Number.isFinite(by) || by < 0 || by >= ADVANCE_MAX_MS) throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
@@ -199,7 +199,7 @@ function defaultAct(w: World<any, any, any>, action: unknown): void {
           throw new Error("env.advance: by takes one of { ms } or { ns }, not both");
         }
         const by: unknown =
-          "by" in raw ? raw.by : typeof raw.ms !== "undefined" ? raw.ms : typeof raw.ns !== "undefined" ? { ns: raw.ns } : raw.by;
+          "by" in raw ? raw.by : typeof raw.ms !== "undefined" ? { ms: raw.ms } : typeof raw.ns !== "undefined" ? { ns: raw.ns } : raw.by;
         // Raw forms ("next", { ns }) reach only the system driver's env.advance here.
         return (w.env.advance as (by: AdvanceBy) => void)(by as AdvanceBy);
       }
