@@ -2840,10 +2840,12 @@
         escape("serviceWorker", String(u || ""));
         return Promise.reject(new DOMException("ServiceWorker is blocked by tear (unhooked-traffic)", "SecurityError"));
       };
-      define(W.navigator.serviceWorker, "register", register);
+      // Prototype first: a throwing instance define must not skip it (the instance patch is
+      // redundant once the prototype is patched).
       if (W.ServiceWorkerContainer && W.ServiceWorkerContainer.prototype) {
         define(W.ServiceWorkerContainer.prototype, "register", register);
       }
+      define(W.navigator.serviceWorker, "register", register);
     }
   } catch {}
   try {
