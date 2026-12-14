@@ -104,6 +104,7 @@ A deterministic system also reports failures the fabric itself detects. These ha
 | `noQuiet` | `no-quiet` | `noQuiet` | A system step needed more turns than the limit; the step never reached global quiet. The JSON kind carries `turns` and the last steps. |
 | `timerStorm` | `timer-storm` | `timerStorm` | An `env.advance` jump fired more catch-up timers than its budget. Carries `firings`, `limit` and `targetNs`. |
 | `unhookedTime` | `unhooked-time:{node}` | `unhookedTime` | A node read a clock or set a timer around tear's virtual clock. |
+| `webgpuRefused` | `webgpu-refused:{node}` | `webgpuRefused` | A browser page used WebGPU under `webgpu: "refuse"`. |
 | `nodeFailed` | `node:{node}` | `nodeFailed` | A host failed a request or its link broke. |
 | `pendingAct` | `pending-act:{host}:{tag}` | `pendingAct` | A send never got its reply, and nothing left in the trial could produce it. |
 | `settleDidWork` | `settle-did-work:{node}` | `settleDidWork` | A node did work while it was only being observed (in `choices`, `check` or `observe`). |

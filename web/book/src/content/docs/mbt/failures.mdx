@@ -100,6 +100,7 @@ A failure can have **several** identities, one per differing field. The first, i
 | `error` | `error:<phase>` | A hook threw something that isn't an assertion: `open`, `choices`, `act`, `reply`, `check`, `observe`, `settle` or `close`. |
 | `unhookedTraffic` | `unhooked-traffic:<from>><to>` | A system host sent traffic its `links` don't allow, or left the process. |
 | `unhookedTime` | `unhooked-time:<node>` | An Effect host read the clock, randomness or a timer directly. |
+| `webgpuRefused` | `webgpu-refused:<node>` | A browser page used WebGPU under `webgpu: "refuse"`. |
 | `noQuiet` | `no-quiet` | A step or observation never went quiet. |
 | `timerStorm` | `timer-storm` | Timers kept scheduling more timers without the clock advancing. |
 | `nodeFailed` | `node:<node>` | A host hook threw, or an adapter check failed; the node is named. |

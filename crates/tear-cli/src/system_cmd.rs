@@ -1924,7 +1924,7 @@ fn failure_head(f: &Value) -> Vec<String> {
                 k["step"].as_u64().unwrap_or(0) + 1
             ));
         }
-        Some("unhookedTime" | "settleDidWork") => {
+        Some("unhookedTime" | "webgpuRefused" | "settleDidWork") => {
             if let Some(node) = k["node"].as_str() {
                 lines.push(format!("    {node}"));
             }
@@ -2495,6 +2495,27 @@ mod tests {
         assert!(said.contains("service(...)"), "{said}");
         assert!(said.contains("env.*"), "{said}");
         assert!(said.contains("custom act doesn't change routing"), "{said}");
+    }
+
+    #[test]
+    fn a_webgpu_refused_failure_prints_the_node_and_reason() {
+        let f = json!({
+            "origin": { "operator": "webgpu-refused:web", "verdict": "webgpuRefused" },
+            "kind": {
+                "kind": "webgpuRefused",
+                "step": 0,
+                "node": "web",
+                "reason": "the page used WebGPU (navigator.gpu), which webgpu: \"refuse\" refuses",
+            },
+        });
+        assert_eq!(
+            failure_head(&f),
+            s(&[
+                "  failed: webgpu-refused:web (webgpuRefused)",
+                "    web",
+                "    the page used WebGPU (navigator.gpu), which webgpu: \"refuse\" refuses",
+            ])
+        );
     }
 
     #[test]
