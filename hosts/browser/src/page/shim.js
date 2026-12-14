@@ -2829,10 +2829,21 @@
   if (W.navigator && "gpu" in W.navigator) getter(W.navigator, "gpu", () => { escape("WebGPU", "navigator.gpu"); throw new DOMException("WebGPU is blocked by tear", "SecurityError"); });
   try {
     if (W.navigator && W.navigator.serviceWorker && typeof W.navigator.serviceWorker.register === "function") {
-      define(W.navigator.serviceWorker, "register", (u) => {
+      // "stub" (browser({ serviceWorkers: "stub" })): a best-effort registration the page catches
+      // rejects plainly and records no escape. The default records the escape before rejecting,
+      // so even a caught registration fails the trial. Define on the prototype too, so calling
+      // ServiceWorkerContainer.prototype.register directly is not a bypass.
+      const register = (u) => {
+        if (cfg.serviceWorkers === "stub") {
+          return Promise.reject(new DOMException("ServiceWorker is stubbed by tear (serviceWorkers: \"stub\")", "SecurityError"));
+        }
         escape("serviceWorker", String(u || ""));
         return Promise.reject(new DOMException("ServiceWorker is blocked by tear (unhooked-traffic)", "SecurityError"));
-      });
+      };
+      define(W.navigator.serviceWorker, "register", register);
+      if (W.ServiceWorkerContainer && W.ServiceWorkerContainer.prototype) {
+        define(W.ServiceWorkerContainer.prototype, "register", register);
+      }
     }
   } catch {}
   try {

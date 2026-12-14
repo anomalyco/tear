@@ -49,7 +49,29 @@ describe("workers inside sandbox", () => {
     expect(sec).toBe("true");
     if (kind !== "undefined") {
       await refused("navigator.serviceWorker.register('/w.js').catch((e) => log.push(e.name));", "serviceWorker");
+      // The prototype is not a bypass around the instance refusal.
+      await refused(
+        "ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/w.js').catch((e) => log.push(e.name));",
+        "serviceWorker",
+      );
     }
+  });
+  test("serviceWorkers: \"stub\" rejects register plainly, with no escape, for best-effort PWA shells", async () => {
+    const stubHost = browser<void, string, string[]>({
+      files: { "index.html": "<!doctype html><script>window.log = [];</script>" },
+      serviceWorkers: "stub",
+      act: (page, code) => page.evaluate((c) => void (0, eval)(c), code),
+      observe: (page) => page.evaluate(() => (globalThis as unknown as { log: string[] }).log),
+    });
+    const h = harness(stubHost);
+    await h.open();
+    const r = await h.act(
+      "navigator.serviceWorker.register('/sw.js').catch((e) => log.push(e.name));" +
+        "ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js').catch((e) => log.push(e.name));",
+    );
+    expect(r.ok).toBe(true);
+    expect(await h.observe<string[]>()).toEqual(["SecurityError", "SecurityError"]);
+    await h.close();
   });
 });
 
