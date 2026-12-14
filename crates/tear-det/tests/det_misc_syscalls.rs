@@ -291,6 +291,31 @@ static int mode_segv_app(void) {
     return 0;
 }
 
+static volatile sig_atomic_t explicit_segv_count;
+static volatile int explicit_segv_code;
+static void explicit_segv_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)sig; (void)uctx;
+    explicit_segv_count++;
+    if (info) explicit_segv_code = info->si_code;
+    // Return normally: sigreturn resumes the interrupted context, exactly
+    // as a natively delivered handler would. No sigsetjmp recovery here.
+}
+static int mode_segv_explicit(void) {
+    struct sigaction sa; memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = explicit_segv_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, NULL) != 0) { printf("segv_explicit install_failed errno=%d\n", errno); return 2; }
+    explicit_segv_count = 0;
+    explicit_segv_code = 999;
+    errno = 0; long r = syscall(SYS_kill, getpid(), SIGSEGV); int e = errno;
+    printf("segv_explicit kill r=%ld errno=%d count=%d code=%d\n", r, e, (int)explicit_segv_count, explicit_segv_code);
+    fflush(stdout);
+    struct timespec tp; errno = 0; long cr = clock_gettime(CLOCK_MONOTONIC, &tp);
+    printf("segv_explicit clock_after r=%ld errno=%d survived\n", cr, errno); fflush(stdout);
+    return 0;
+}
+
 static int mode_segv_rdtsc(void) {
 #if defined(__x86_64__)
     unsigned int lo = 0, hi = 0, aux = 0;
@@ -314,6 +339,7 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "child")) return mode_child();
     if (!strcmp(m, "bad_timerfd")) return mode_bad_timerfd();
     if (!strcmp(m, "segv_app")) return mode_segv_app();
+    if (!strcmp(m, "segv_explicit")) return mode_segv_explicit();
     if (!strcmp(m, "segv_rdtsc")) return mode_segv_rdtsc();
     if (!strcmp(m, "rand_bad")) return mode_rand(1);
     if (!strcmp(m, "rand_clean")) return mode_rand(0);
@@ -775,4 +801,26 @@ fn det_segv_app_handler_recovers_outside_guards_and_rdtsc_is_virtual() {
         .parse()
         .expect("parse rdtsc ticks");
     assert!(ticks > 0, "rdtsc virtual ticks must be nonzero: {first}");
+}
+
+#[test]
+fn det_explicit_kill_sigsegv_chains_to_app_handler() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    // An explicitly sent SIGSEGV (raw SYS_kill to self) must chain to the
+    // app handler and the kill must return 0, exactly as natively. The raw
+    // kill reaches the seccomp trap, whose whole-handler fault guard must
+    // not swallow a user-generated signal (si_code SI_USER, not a hardware
+    // SEGV fault code) as a spurious EFAULT (planted bug: kill returned
+    // -1/EFAULT and the handler never ran).
+    let out = run_det(&bin, "segv_explicit");
+    for needle in [
+        "segv_explicit kill r=0 errno=0 count=1",
+        "segv_explicit clock_after r=0 errno=0 survived",
+    ] {
+        assert!(
+            out.contains(needle),
+            "segv_explicit probe missing {needle:?}; full output:\n{out}"
+        );
+    }
 }

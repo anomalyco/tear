@@ -3636,15 +3636,68 @@ static long handle_execve(const char *filename, char *const argv[], char *const 
 // ---------------- PR_SET_TSC SIGSEGV Emulator (x86_64 rdtsc / rdtscp) ----------------
 // This SIGSEGV handler also implements the EFAULT fault guard:
 //   1. rdtsc/rdtscp faults are emulated (existing TSC behavior, unchanged).
-//   2. A fault on a thread with an active tls_fault_guard (a _setjmp in
-//      a fill helper or in the seccomp SIGSYS wrapper) longjmps back to the
-//      guard, which reports -EFAULT for that syscall instead of dying.
+//   2. A synchronous hardware fault on a thread with an active
+//      tls_fault_guard (a _setjmp in a fill helper or in the seccomp
+//      SIGSYS wrapper) longjmps back to the guard, which reports -EFAULT
+//      for that syscall instead of dying.
 //   3. Every other fault chains to the previously installed app handler,
-//      or dies with SIGSEGV exactly as before this handler existed.
+//      or dies with SIGSEGV exactly as before this handler existed. That
+//      includes user-generated signals (kill/tgkill/tkill/sigqueue carry a
+//      non-SEGV si_code such as SI_USER or SI_TKILL) even when a guard
+//      happens to be armed on this thread, for example the whole-handler
+//      guard in the seccomp trap around a forwarded kill: those must run
+//      the app handler and let the kill return 0, not be swallowed as a
+//      spurious EFAULT.
 // The guard is per-thread, so a genuine fault on another thread, or in app
 // code on this thread outside a guarded region, never takes the longjmp.
 static struct sigaction g_chained_sigsegv;
 static bool g_has_chained_sigsegv = false;
+
+#ifndef SEGV_MAPERR
+#define SEGV_MAPERR 1
+#endif
+#ifndef SEGV_ACCERR
+#define SEGV_ACCERR 2
+#endif
+
+// True only for a synchronous hardware memory fault: the faulting access
+// generated the signal, so si_code is a SEGV_* fault code. User-generated
+// signals carry a different si_code (SI_USER from kill, SI_TKILL from
+// tgkill/tkill, SI_QUEUE from sigqueue) and are not synchronous faults.
+static bool segv_is_synchronous_fault(const siginfo_t *info) {
+    if (!info) return false;
+    switch (info->si_code) {
+        case SEGV_MAPERR:
+        case SEGV_ACCERR:
+#ifdef SEGV_BNDERR
+        case SEGV_BNDERR:
+#endif
+#ifdef SEGV_PKUERR
+        case SEGV_PKUERR:
+#endif
+#ifdef SEGV_ACCADI
+        case SEGV_ACCADI:
+#endif
+#ifdef SEGV_ADIDERR
+        case SEGV_ADIDERR:
+#endif
+#ifdef SEGV_ADIPERR
+        case SEGV_ADIPERR:
+#endif
+#ifdef SEGV_MTEAERR
+        case SEGV_MTEAERR:
+#endif
+#ifdef SEGV_MTESERR
+        case SEGV_MTESERR:
+#endif
+#ifdef SEGV_CPERR
+        case SEGV_CPERR:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
 
 static void sigsegv_chain_or_die(int sig, siginfo_t *info, void *uctx) {
     if (g_has_chained_sigsegv) {
@@ -3702,12 +3755,12 @@ static void tsc_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             return;
         }
     }
-    if (tls_fault_guard) longjmp(*tls_fault_guard, 1);
+    if (tls_fault_guard && segv_is_synchronous_fault(info)) longjmp(*tls_fault_guard, 1);
     sigsegv_chain_or_die(sig, info, uctx);
 }
 #else
 static void segv_fault_guard_handler(int sig, siginfo_t *info, void *uctx) {
-    if (tls_fault_guard) longjmp(*tls_fault_guard, 1);
+    if (tls_fault_guard && segv_is_synchronous_fault(info)) longjmp(*tls_fault_guard, 1);
     sigsegv_chain_or_die(sig, info, uctx);
 }
 #endif
@@ -5130,8 +5183,12 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
 // stores and the other per-syscall fills) faults with SIGSEGV on this
 // thread; the SIGSEGV handler longjmps back here and the syscall returns
 // -EFAULT, matching the host kernel, instead of killing the process.
-// rdtsc faults and faults outside this guard keep the existing TSC and
-// app-handler chaining (see sigsegv_chain_or_die). Nested guards from the
+// Only synchronous hardware faults (SEGV_MAPERR/SEGV_ACCERR and kin)
+// recover here: a user-generated SIGSEGV forwarded by this body (an
+// explicit kill of self) chains to the app handler instead, so the kill
+// returns 0 with the handler run once. rdtsc faults and faults outside
+// this guard keep the existing TSC and app-handler chaining (see
+// sigsegv_chain_or_die). Nested guards from the
 // fill helpers restore this buffer as their previous guard. Lock audit for
 // this longjmp: the clock and random fills hold no spinlock, so their inner
 // guards suffice; the timerfd handlers take their own inner guard and
