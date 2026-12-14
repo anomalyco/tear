@@ -71,7 +71,7 @@ Within the `PlainTape`, snapshot `var_idxs = [idx for idx, a in enumerate(best_t
 ## §6.3 Termination, Memoization, and Trial/Stall Budgets
 
 - **Deduplication cache:** Maintain a hash set of canonical atom sequences already evaluated during the current shrink session; if a proposed candidate matches an already-rejected sequence, skip re-running it without charging `trials` or `stalls`.
-- **Budgets:** Stop shrinking when a full sweep of Passes 2–6 accepts `0` candidates, OR `trials >= profile.max_shrink_trials` (`1_000` in `pr`), OR `consecutive_stalls >= profile.max_shrink_stalls` (`200` in `pr`). Reset `consecutive_stalls = 0` on every accepted shrink.
+- **Budgets:** Stop shrinking when a full sweep of Passes 2–6 accepts `0` candidates, OR `trials >= profile.max_shrink_trials` (`1_000` in `pr`), OR `consecutive_stalls >= profile.max_shrink_stalls` (`200` in `pr`). Reset `consecutive_stalls = 0` on every accepted shrink. Duplicates charge neither `trials` nor `stalls` but charge a separate cumulative duplicate budget of `max(4*profile.max_shrink_trials, 20*profile.max_shrink_stalls)` that never resets, and shrinking stops when that budget is exhausted.
 - **Usage errors:** a candidate whose property run is a usage error (for example `target(NaN)` reached only by a smaller input) counts as non-failing: the shrinker keeps going rather than stopping the run *([D30](../DECISIONS.md#d30))*.
 
 ---
