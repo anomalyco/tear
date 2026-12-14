@@ -409,12 +409,12 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const initialNs = this.now();
     const cfg = {
       node,
+      serviceWorkers: o.serviceWorkers ?? "block",
       seed: req.seed.toString(),
       nowNs: initialNs.toString(),
       appOrigin: this.appOrigin(),
       routes,
       macMode: !beginFrameControlEnabled(),
-      serviceWorkers: o.serviceWorkers ?? "block",
       webgpu: o.webgpu ?? "gpu-less",
     };
     await context.addInitScript({ content: `(${shimScript()})(${JSON.stringify(cfg)});` });
