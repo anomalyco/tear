@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
-use tear_mbt_core::diff_values;
+use tear_mbt_core::{diff_values, FieldDiff};
 use tear_mbt_core::guided::{
     replay_guided, run_guided, shrink_token, ActionWeight, BatchProgress, FailureOccurrence,
     GuidedConfig, GuidedFailure, GuidedReport, ProgressCallback, StopCallback,
@@ -463,7 +463,13 @@ fn replay_divergence(
             }
             let diff = diff_values(&first_value, &second_value)
                 .into_iter()
-                .next()?;
+                .next()
+                .unwrap_or_else(|| FieldDiff {
+                    path: String::new(),
+                    expected: first_value,
+                    observed: second_value,
+                    variant: None,
+                });
             return Some(ReplayDivergence {
                 step: Some(i),
                 field: field.to_owned(),
@@ -503,7 +509,15 @@ fn replay_divergence(
         if a == b {
             continue;
         }
-        let diff = diff_values(&a, &b).into_iter().next()?;
+        let diff = diff_values(&a, &b)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| FieldDiff {
+                path: String::new(),
+                expected: a,
+                observed: b,
+                variant: None,
+            });
         let (_, path) = split_pointer(&diff.path);
         return Some(ReplayDivergence {
             step: None,
@@ -960,5 +974,18 @@ mod tests {
         assert_eq!(divergence.first, json!(1));
         assert_eq!(divergence.second, json!(2));
         assert_eq!(divergence.describe(), "step 1 reply.n: 1 -> 2");
+    }
+
+    #[test]
+    fn a_null_field_vs_missing_field_is_still_a_divergence() {
+        let mut first = report();
+        first.steps = vec![step(json!({ "a": null }))];
+        let mut second = report();
+        second.steps = vec![step(json!({}))];
+        let divergence =
+            replay_divergence(&first, &second, &[1], &[1]).expect("null vs missing key diverges");
+        assert_eq!(divergence.step, Some(0));
+        assert_eq!(divergence.field, "reply");
+        assert_eq!(divergence.path, "a");
     }
 }

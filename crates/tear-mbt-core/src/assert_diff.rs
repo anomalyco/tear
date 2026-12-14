@@ -187,9 +187,22 @@ fn diff_into(expected: &Value, observed: &Value, path: String, out: &mut Vec<Fie
                 child_path.push_str(&path);
                 child_path.push('/');
                 child_path.push_str(&escape_pointer_segment(k));
-                let ev = em.get(k).unwrap_or(&Value::Null);
-                let ov = om.get(k).unwrap_or(&Value::Null);
-                diff_into(ev, ov, child_path, out);
+                match (em.get(k), om.get(k)) {
+                    (Some(ev), Some(ov)) => diff_into(ev, ov, child_path, out),
+                    (Some(ev), None) => out.push(FieldDiff {
+                        path: child_path,
+                        expected: ev.clone(),
+                        observed: Value::Null,
+                        variant: None,
+                    }),
+                    (None, Some(ov)) => out.push(FieldDiff {
+                        path: child_path,
+                        expected: Value::Null,
+                        observed: ov.clone(),
+                        variant: None,
+                    }),
+                    (None, None) => {}
+                }
             }
         }
         (Value::Array(ea), Value::Array(oa)) if ea.len() == oa.len() => {
@@ -226,5 +239,16 @@ mod tests {
         let d = diff_pattern(&json!({ "busy": false }), &json!({ "busy": true, "x": 1 }));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].path, "/busy");
+    }
+
+    #[test]
+    fn a_null_field_differs_from_a_missing_field() {
+        let d1 = diff_values(&json!({ "a": null }), &json!({}));
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].path, "/a");
+
+        let d2 = diff_values(&json!({}), &json!({ "a": null }));
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].path, "/a");
     }
 }
