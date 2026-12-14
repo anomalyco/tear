@@ -190,7 +190,8 @@ pub fn failure_lines(f: &GuidedFailure, command: &str) -> Vec<String> {
                     .unwrap_or_default();
                 lines.push(format!(
                     "    at {path}: expected {}, observed {}{variant}",
-                    d.expected, d.observed
+                    d.display_expected(),
+                    d.display_observed(),
                 ));
             }
         }

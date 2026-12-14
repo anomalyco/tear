@@ -1399,8 +1399,8 @@ mod tests {
                 pattern: None,
                 diffs: vec![tear_mbt_core::FieldDiff {
                     path: "/committed".to_owned(),
-                    expected: json!(1),
-                    observed: json!(0),
+                    expected: Some(json!(1)),
+                    observed: Some(json!(0)),
                     variant: None,
                 }],
             },
