@@ -128,6 +128,24 @@ static int mode_clocks(void) {
     printf("clock_getcpuclockid0 r=%d errno=%d neg=%d\n", pr, e, (long)dynp < 0 ? 1 : 0);
     errno = 0; r = clock_gettime(dynp, &tp); e = errno; printf("libc_gettime_dynp r=%ld errno=%d\n", r, e);
     errno = 0; r = syscall(SYS_clock_getres, (long)dyn, &tp); e = errno; printf("sys_getres_dyn r=%ld errno=%d\n", r, e);
+    // CPUCLOCK_PROF dynamic ids: process form -(1<<3)-0 = -8 (magnitude
+    // residue 0) and current-thread form -(0<<3)-4 = -4 (residue 4), plus
+    // a task-part form built the same way from this process id. All three
+    // succeed natively for both clock_gettime and clock_getres.
+    clockid_t prof_proc = (clockid_t)-8;
+    clockid_t prof_thread = (clockid_t)-4;
+    clockid_t prof_tid = (clockid_t)(-(((int)getpid() << 3) + 4));
+    clockid_t prof_pid = (clockid_t)(-(((int)getpid() << 3)));
+    errno = 0; r = clock_gettime(prof_proc, &tp); e = errno; printf("libc_gettime_profproc r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_getres(prof_proc, &tp); e = errno; printf("libc_getres_profproc r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_gettime(prof_thread, &tp); e = errno; printf("libc_gettime_profthread r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_getres(prof_thread, &tp); e = errno; printf("libc_getres_profthread r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_gettime(prof_tid, &tp); e = errno; printf("libc_gettime_proftid r=%ld errno=%d\n", r, e);
+    errno = 0; r = syscall(SYS_clock_gettime, (long)prof_proc, &tp); e = errno; printf("sys_gettime_profproc r=%ld errno=%d\n", r, e);
+    errno = 0; r = syscall(SYS_clock_getres, (long)prof_thread, &tp); e = errno; printf("sys_getres_profthread r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_gettime(prof_pid, &tp); e = errno; printf("libc_gettime_profpid r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_gettime((clockid_t)-1, &tp); e = errno; printf("libc_gettime_neg1 r=%ld errno=%d\n", r, e);
+    errno = 0; r = clock_gettime((clockid_t)-5, &tp); e = errno; printf("libc_gettime_neg5 r=%ld errno=%d\n", r, e);
     return 0;
 }
 
@@ -503,6 +521,16 @@ fn det_clock_ids_and_getrandom_flags_return_einval() {
         "clock_getcpuclockid0 r=0 errno=0 neg=1",
         "libc_gettime_dynp r=0 errno=0",
         "sys_getres_dyn r=0 errno=0",
+        "libc_gettime_profproc r=0 errno=0",
+        "libc_getres_profproc r=0 errno=0",
+        "libc_gettime_profthread r=0 errno=0",
+        "libc_getres_profthread r=0 errno=0",
+        "libc_gettime_proftid r=0 errno=0",
+        "sys_gettime_profproc r=0 errno=0",
+        "sys_getres_profthread r=0 errno=0",
+        "libc_gettime_profpid r=0 errno=0",
+        "libc_gettime_neg1 r=-1 errno=22",
+        "libc_gettime_neg5 r=-1 errno=22",
     ] {
         assert!(
             clocks.contains(needle),

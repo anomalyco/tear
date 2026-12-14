@@ -540,15 +540,20 @@ static uint64_t v_clock_ns(clockid_t clk_id) {
 // -(tid<<3)-2 (pthread_getcpuclockid) and -(pid<<3)-6 (clock_getcpuclockid,
 // with pid 0 giving -6 for the caller), so the low 3 bits of the magnitude
 // are 2, 3, 6, or 7 (subclock 2/3 with or without the per-thread bit 4).
-// The pid/tid part is not resolved against host tasks: virtual tids have no
-// host task to look up, so any dynamic id with valid type bits is served
-// from the fixed virtual CPU clock. Everything else returns EINVAL.
+// CPUCLOCK_PROF uses subclock 0: the process form -(pid<<3)-0 (pid 1 gives
+// -8) and the per-thread form with bit 4 set (current thread gives -4), so
+// magnitude residues 0 and 4 are valid too (probed on the host for both
+// clock_gettime and clock_getres). Residues 1 and 5 (subclock 1) stay
+// EINVAL, matching the host. The pid/tid part is not resolved against
+// host tasks: virtual tids have no host task to look up, so any dynamic id
+// with valid type bits is served from the fixed virtual CPU clock.
+// Everything else returns EINVAL.
 static bool det_clockid_valid(clockid_t clk_id) {
     int32_t id = (int32_t)clk_id;
     if (id >= 0) return id <= 9 || id == 11;
     uint32_t mag = (uint32_t)(-(int64_t)id);
     uint32_t type = mag & 7u;
-    return type == 2u || type == 3u || type == 6u || type == 7u;
+    return type == 0u || type == 2u || type == 3u || type == 4u || type == 6u || type == 7u;
 }
 
 static int fill_det_clock(clockid_t clk_id, struct timespec *tp) {
