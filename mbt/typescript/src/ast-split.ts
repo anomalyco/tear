@@ -138,7 +138,10 @@ function collectHoistedVars(node: ts.Node, out: Set<string>): void {
   ) {
     return;
   }
-  if (ts.isVariableDeclarationList(node) && (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
+  if (
+    ts.isVariableDeclarationList(node) &&
+    (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) === 0
+  ) {
     for (const decl of node.declarations) {
       collectBindingNames(decl.name, out);
     }
@@ -150,7 +153,7 @@ function collectHoistedVars(node: ts.Node, out: Set<string>): void {
 function collectBlockBindings(statements: ts.NodeArray<ts.Statement>, out: Set<string>): void {
   for (const s of statements) {
     if (ts.isVariableStatement(s)) {
-      if ((s.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0) {
+      if ((s.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0) {
         for (const decl of s.declarationList.declarations) {
           collectBindingNames(decl.name, out);
         }
@@ -426,7 +429,7 @@ function collectRefs(rootNode: ts.Node): { valueRefs: Set<string>; typeRefs: Set
       if (
         node.initializer &&
         ts.isVariableDeclarationList(node.initializer) &&
-        (node.initializer.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
+        (node.initializer.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0
       ) {
         for (const decl of node.initializer.declarations) collectBindingNames(decl.name, lScope);
       }
@@ -442,7 +445,7 @@ function collectRefs(rootNode: ts.Node): { valueRefs: Set<string>; typeRefs: Set
       const lScope = new Set<string>();
       if (
         ts.isVariableDeclarationList(node.initializer) &&
-        (node.initializer.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
+        (node.initializer.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0
       ) {
         for (const decl of node.initializer.declarations) collectBindingNames(decl.name, lScope);
       }

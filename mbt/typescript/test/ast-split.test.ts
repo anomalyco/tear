@@ -414,6 +414,63 @@ export default test({ id: "using-multi", hosts: { app }, choices: () => [] });
     expect(hSlice.code).not.toContain("domOnly");
   });
 
+  test("keeps external references after a block scoped using shadow in both slices", () => {
+    const src = `
+import { host, test } from "@tear/mbt";
+import { thing } from "./thing";
+import { acquireThing, acquireMany } from "./acquire";
+function helper(): string {
+  { using thing = acquireThing(); void thing; }
+  for (using thing of acquireMany()) { void thing; }
+  return String(thing);
+}
+function hostHelper(): string {
+  { using thing = acquireThing(); void thing; }
+  for (using thing of acquireMany()) { void thing; }
+  return String(thing);
+}
+export function mount(root: HTMLElement) {
+  return helper() + root.textContent;
+}
+const app = host({ open: () => hostHelper(), act: () => 0 });
+export default test({ id: "using-scope", hosts: { app }, choices: () => [] });
+`;
+    const filePath = "/proj/using-scope.tear.tsx";
+
+    const bSlice = extractBrowserSlice(src, filePath);
+    expect(bSlice.code).toContain('import { thing } from "/proj/thing";');
+    expect(bSlice.code).toContain("using thing = acquireThing();");
+    expect(bSlice.code).toContain("for (using thing of acquireMany())");
+
+    const hSlice = extractHostSlice(src, filePath);
+    expect(hSlice.code).toContain('import { thing } from "file:///proj/thing";');
+    expect(hSlice.code).toContain("using thing = acquireThing();");
+    expect(hSlice.code).toContain("for (using thing of acquireMany())");
+  });
+
+  test("does not keep an external name only shadowed by using declarations", () => {
+    const src = `
+import { host, test } from "@tear/mbt";
+import { thing } from "./thing";
+import { acquireThing } from "./acquire";
+function helper(): string {
+  using thing = acquireThing();
+  return String(thing.value);
+}
+function nestedHelper(): string {
+  { using thing = acquireThing(); return String(thing.value); }
+}
+export function mount(root: HTMLElement) {
+  return helper() + nestedHelper() + root.textContent;
+}
+const app = host({ open: () => helper() + nestedHelper(), act: () => 0 });
+export default test({ id: "using-shadow", hosts: { app }, choices: () => [] });
+`;
+    const bSlice = extractBrowserSlice(src, "/proj/using-shadow.tear.tsx");
+    expect(bSlice.code).not.toContain('from "/proj/thing"');
+    expect(bSlice.code).toContain("using thing = acquireThing();");
+  });
+
   test("host-entry.ts isolates Bun discovery from DOM-only module top-level code in mount() imports", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "tear-host-dom-"));
     try {
