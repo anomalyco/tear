@@ -120,7 +120,10 @@ export function encodeStructured(value: unknown): unknown {
     const ref = seen.get(obj);
     if (ref !== undefined) return { [TAG]: "ref", id: ref };
 
-    if (obj instanceof Date) return { [TAG]: "date", v: obj.getTime() };
+    if (obj instanceof Date) {
+      const t = obj.getTime();
+      return { [TAG]: "date", v: Number.isNaN(t) ? "NaN" : t };
+    }
     if (obj instanceof RegExp) return { [TAG]: "regexp", s: obj.source, f: obj.flags };
     if (obj instanceof ArrayBuffer) return { [TAG]: "ab", v: toBase64(new Uint8Array(obj)) };
     if (Buffer.isBuffer(obj)) {
@@ -197,7 +200,7 @@ export function decodeStructured(raw: unknown): unknown {
       case "bigint":
         return BigInt(rec["v"] as string);
       case "date":
-        return new Date(rec["v"] as number);
+        return new Date(rec["v"] === "NaN" || rec["v"] === null ? NaN : (rec["v"] as number));
       case "regexp":
         return new RegExp(rec["s"] as string, rec["f"] as string);
       case "ab":
