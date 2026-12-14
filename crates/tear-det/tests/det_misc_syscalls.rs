@@ -59,9 +59,20 @@ static int mode_ids(void) {
         printf("sched_libcv r=%d errno=%d size=%u policy=%u run=%llu\n",sr,e,sa.size,sa.sched_policy,(unsigned long long)sa.sched_runtime);
     } else printf("sched_libcv missing\n");
     static unsigned char sched_big[16384];
-    errno=0; r=syscall(SYS_sched_getattr,0,sched_big,8192,0); e=errno; printf("sched_sys8192 r=%ld errno=%d\n",r,e);
-    errno=0; r=syscall(SYS_sched_getattr,0,sched_big,4097,0); e=errno; printf("sched_sys4097 r=%ld errno=%d\n",r,e);
-    errno=0; r=syscall(SYS_sched_getattr,999999,sched_big,4097,0); e=errno; printf("sched_sysbad4097 r=%ld errno=%d\n",r,e);
+    // Oversized means above the kernel page size: 4 KiB on x86_64, but 16
+    // or 64 KiB on arm64 kernels, where 4097 and 8192 are valid sizes.
+    // Derive the oversized inputs from AT_PAGESZ exactly as the shim does
+    // instead of hardcoding 4097/8192. On a 4 KiB page host page+1 is
+    // 4097 and 2*page is 8192, as before. The buffer is never written for
+    // these cases: size validation, and pid lookup for the unknown-pid
+    // valid-size case, reject before any copy.
+    unsigned long page_sz = getauxval(AT_PAGESZ);
+    if (page_sz == 0) page_sz = 4096;
+    printf("sched_pagesz=%lu\n", page_sz);
+    errno=0; r=syscall(SYS_sched_getattr,0,sched_big,2*page_sz,0); e=errno; printf("sched_sys2page r=%ld errno=%d\n",r,e);
+    errno=0; r=syscall(SYS_sched_getattr,0,sched_big,page_sz+1,0); e=errno; printf("sched_syspageplus1 r=%ld errno=%d\n",r,e);
+    errno=0; r=syscall(SYS_sched_getattr,999999,sched_big,page_sz+1,0); e=errno; printf("sched_sysbadpageplus1 r=%ld errno=%d\n",r,e);
+    errno=0; r=syscall(SYS_sched_getattr,999999,sched_big,sizeof(sa),0); e=errno; printf("sched_sysbadvalid r=%ld errno=%d\n",r,e);
     errno=0; r=syscall(SYS_sched_getattr,vp,(void *)1,sizeof(sa),0); e=errno; printf("sched_sysbadptr r=%ld errno=%d survived\n",r,e);
     if (sched_getattr) {
         errno=0; int sr=sched_getattr(vp,(struct sched_attr *)1,sizeof(sa),0); e=errno;
@@ -484,9 +495,10 @@ fn det_ids_virtual_session_pgid_sched_getattr_and_pidfd() {
         "sched_sysv r=0 errno=0 size=56 policy=0 run=0 utilmax=0",
         "sched_sys0 r=0 errno=0 size=56 policy=0 run=0",
         "sched_libcv r=0 errno=0 size=56 policy=0 run=0",
-        "sched_sys8192 r=-1 errno=22",
-        "sched_sys4097 r=-1 errno=22",
-        "sched_sysbad4097 r=-1 errno=22",
+        "sched_sys2page r=-1 errno=22",
+        "sched_syspageplus1 r=-1 errno=22",
+        "sched_sysbadpageplus1 r=-1 errno=22",
+        "sched_sysbadvalid r=-1 errno=3",
         "sched_sysbadptr r=-1 errno=14 survived",
         "sched_libcbadptr r=-1 errno=14 survived",
         "pidfd_sysv ok=1 errno=0",
@@ -500,6 +512,23 @@ fn det_ids_virtual_session_pgid_sched_getattr_and_pidfd() {
             "ids probe missing {needle:?}; full output:\n{first}"
         );
     }
+    // The oversized sched sizes above are derived from the host page size
+    // (AT_PAGESZ in the probe): on this host that is 4096, so page+1 and
+    // 2*page are the old 4097 and 8192 cases. Assert the reported page
+    // size is a sane power of two so a hardcoded-size regression on a
+    // 16/64 KiB page kernel would be visible here instead of passing by
+    // accident on 4 KiB page hosts only.
+    let pagesz: u64 = first
+        .lines()
+        .find_map(|l| l.strip_prefix("sched_pagesz="))
+        .expect("sched_pagesz line")
+        .trim()
+        .parse()
+        .expect("parse sched_pagesz");
+    assert!(
+        pagesz >= 4096 && pagesz.is_power_of_two(),
+        "sched_pagesz must be a power-of-two page size >= 4096, got {pagesz}; full output:\n{first}"
+    );
 }
 
 #[test]
