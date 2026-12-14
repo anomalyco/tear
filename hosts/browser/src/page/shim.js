@@ -297,6 +297,7 @@
   W.__tearReport = report;
   const escape = (api, destination) => report({ t: "escape", kind: "unhooked-traffic", api, destination });
   const escapeTime = (api, destination) => report({ t: "escape", kind: "unhooked-time", api, destination });
+  const escapeWebGpu = () => report({ t: "escape", kind: "webgpu-refused", api: "WebGPU", destination: "navigator.gpu" });
   W.__tearEscapeTime = escapeTime;
   const failure = (err) => report({ t: "error", message: err && typeof err === "object" && "message" in err ? String(err.message) : String(err), stack: err && typeof err === "object" && "stack" in err ? String(err.stack) : "" });
   W.__tearFail = failure;
@@ -2826,7 +2827,25 @@
   if ("AudioContext" in W) W.AudioContext = blockTimeCtor("AudioContext", () => "live Web Audio clock");
   if ("webkitAudioContext" in W) W.webkitAudioContext = blockTimeCtor("webkitAudioContext", () => "live Web Audio clock");
   if (W.navigator && "sendBeacon" in W.navigator) define(W.navigator, "sendBeacon", (u) => { escape("navigator.sendBeacon", String(u || "")); return false; });
-  if (W.navigator && "gpu" in W.navigator) getter(W.navigator, "gpu", () => { escape("WebGPU", "navigator.gpu"); throw new DOMException("WebGPU is blocked by tear", "SecurityError"); });
+  // WebGPU: real GPU work completes on real time outside the virtual clock, so it cannot run
+  // here. But merely probing for it is read-only feature detection: by default the page sees a
+  // GPU-less machine (`navigator.gpu` present, `requestAdapter()` resolves null) and takes its
+  // CPU fallback, instead of failing the trial before any step runs.
+  if (W.navigator) {
+    const webgpu = cfg.webgpu || "gpu-less";
+    if (webgpu === "refuse") {
+      if ("gpu" in W.navigator) getter(W.navigator, "gpu", () => { escapeWebGpu(); throw new DOMException("the page used WebGPU (navigator.gpu), which webgpu: \"refuse\" refuses", "SecurityError"); });
+    } else if (webgpu === "absent") {
+      try { if (W.Navigator && W.Navigator.prototype) delete W.Navigator.prototype.gpu; } catch {}
+      if ("gpu" in W.navigator) getter(W.navigator, "gpu", () => undefined);
+    } else {
+      define(W.navigator, "gpu", Object.freeze({
+        requestAdapter: () => Promise.resolve(null),
+        getPreferredCanvasFormat: () => "rgba8unorm",
+        wgslLanguageFeatures: new Set(),
+      }));
+    }
+  }
   try {
     if (W.navigator && W.navigator.serviceWorker && typeof W.navigator.serviceWorker.register === "function") {
       // "stub" (browser({ serviceWorkers: "stub" })): a best-effort registration the page catches

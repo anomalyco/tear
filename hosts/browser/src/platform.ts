@@ -102,12 +102,23 @@ export interface BrowserOptions<App = void, Action = unknown, Snap = unknown> {
   readonly maxTrials?: number;
   /** Uncaught errors and unhandled rejections in the page fail the request as a defect (default true). */
   readonly failOnPageError?: boolean;
+  /**
+   * How the page sees WebGPU (default `"gpu-less"`): `"gpu-less"` keeps
+   * `navigator.gpu` present with `requestAdapter()` resolving `null`, like a
+   * machine with no GPU, so feature detection falls back instead of failing
+   * the trial; `"absent"` removes `navigator.gpu` entirely, for apps that
+   * branch on `'gpu' in navigator`; `"refuse"` fails any `navigator.gpu`
+   * access as `webgpu-refused`, its own failure identity (not a network
+   * escape). The GPU-less profile is synthetic and fixed: preferred canvas
+   * format `rgba8unorm`, no WGSL language features.
+   */
+  readonly webgpu?: "gpu-less" | "absent" | "refuse";
 }
 
 /** One report from the page, through the `__tear_send` binding. */
 type Report =
   | { readonly t: "msg"; readonly pseq: number; readonly doc: string; readonly conn: number; readonly to: string; readonly m: Record<string, unknown> }
-  | { readonly t: "escape"; readonly pseq: number; readonly doc: string; readonly api: string; readonly destination: string; readonly kind?: "unhooked-traffic" | "unhooked-time" }
+  | { readonly t: "escape"; readonly pseq: number; readonly doc: string; readonly api: string; readonly destination: string; readonly kind?: "unhooked-traffic" | "unhooked-time" | "webgpu-refused" }
   | { readonly t: "error"; readonly pseq: number; readonly doc: string; readonly message: string; readonly stack: string };
 
 /** What the shim's `settled` / `deliver` reports. */
@@ -404,6 +415,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       routes,
       macMode: !beginFrameControlEnabled(),
       serviceWorkers: o.serviceWorkers ?? "block",
+      webgpu: o.webgpu ?? "gpu-less",
     };
     await context.addInitScript({ content: `(${shimScript()})(${JSON.stringify(cfg)});` });
     const extra = typeof o.initScript === "function" ? o.initScript(this.ctx) : o.initScript;
@@ -1297,7 +1309,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       error = err;
     }
     this.takeReports();
-    const failure = this.failures.find((f) => f.kind === "unhooked-traffic" || f.kind === "unhooked-time") ?? this.failures[0];
+    const failure = this.failures.find((f) => f.kind === "unhooked-traffic" || f.kind === "unhooked-time" || f.kind === "webgpu-refused") ?? this.failures[0];
     this.failures = [];
     if (failure !== undefined) throw failure;
     if (failed) throw error;
@@ -1751,7 +1763,16 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     }
   }
 
-  private escape(api: string, destination: string, kind: "unhooked-traffic" | "unhooked-time" = "unhooked-traffic"): void {
+  private escape(api: string, destination: string, kind: "unhooked-traffic" | "unhooked-time" | "webgpu-refused" = "unhooked-traffic"): void {
+    if (kind === "webgpu-refused") {
+      this.failures.push(
+        new SystemFailure(
+          "webgpu-refused",
+          `${this.node ?? "(no node)"}: the page used WebGPU (navigator.gpu), which webgpu: "refuse" refuses`,
+        ),
+      );
+      return;
+    }
     if (kind === "unhooked-time") {
       this.failures.push(
         new SystemFailure(

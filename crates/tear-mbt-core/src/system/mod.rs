@@ -219,6 +219,12 @@ pub enum SystemFailureKind {
         node: String,
         reason: String,
     },
+    /// A page used WebGPU under `webgpu: "refuse"`.
+    WebgpuRefused {
+        step: Option<usize>,
+        node: String,
+        reason: String,
+    },
     /// A node did work while being observed.
     SettleDidWork { step: Option<usize>, node: String },
     /// An action whose route is no node, fake service or env action.
@@ -246,6 +252,9 @@ impl SystemFailureKind {
             Self::TimerStorm { .. } => vec![o("timer-storm".to_owned(), "timerStorm")],
             Self::UnhookedTime { node, .. } => {
                 vec![o(format!("unhooked-time:{node}"), "unhookedTime")]
+            }
+            Self::WebgpuRefused { node, .. } => {
+                vec![o(format!("webgpu-refused:{node}"), "webgpuRefused")]
             }
             Self::NodeFailed { node, .. } => vec![o(format!("node:{node}"), "nodeFailed")],
             Self::PendingAct { host, tag, .. } => {
@@ -277,6 +286,7 @@ impl SystemFailureKind {
             | Self::TimerStorm { step, .. }
             | Self::NodeFailed { step, .. }
             | Self::UnhookedTime { step, .. }
+            | Self::WebgpuRefused { step, .. }
             | Self::SettleDidWork { step, .. } => *step,
             Self::PendingAct { step, .. } | Self::UnknownRoute { step, .. } => Some(*step),
         }
@@ -327,6 +337,9 @@ impl SystemFailureKind {
             }
             Self::UnhookedTime { step, node, reason } => {
                 format!("unhooked time on {node} {}: {reason}", at(*step))
+            }
+            Self::WebgpuRefused { step, node, reason } => {
+                format!("WebGPU refused on {node} {}: {reason}", at(*step))
             }
             Self::SettleDidWork { step, node } => {
                 format!("node {node} did work while observed {}", at(*step))
