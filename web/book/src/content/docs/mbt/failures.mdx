@@ -44,7 +44,7 @@ Line by line:
 | `failed: assert:reply@/committed (assert)` | The **primary identity**: the assertion named `reply` differed at the JSON Pointer `/committed`. |
 | `act assertion reply failed at step 6: …` | Where it failed: the phase (`open`, `choices`, `act`, `reply`, `check`, `observe`, `settle`, `close`) and the assertion's name and message. |
 | `expected: … / observed: …` | The two values, compactly, when the assertion compared two. |
-| `at /committed: expected 1, observed 0` | One line per differing path, in path order. |
+| `at /committed: expected 1, observed 0` | One line per differing path, in path order. An absent object key renders as `(missing)`, distinct from a JSON `null`. |
 | `shrunk from 22 to 6 steps in 50 trials` | The original failing trial's length, the shrinking trial count, and the result. Omitted when the run is already minimal, or `--no-shrink` was passed. |
 | `steps:` | The shrunk steps, each action and the test's optional state after it. |
 | `replay:` | The command that runs exactly these steps again. It names the target and the test id, then the token. |
@@ -263,7 +263,7 @@ Things to know when scripting against it:
 
 - Group failures by `origin.operator` (with `origin.property`), never by message text.
 - `failure` is `failures[0]` (the same object). Iterate `failures` and `secondaryFailures` to get everything; `occurrences` has every failing trial, including repeats, with its own unshrunk token.
-- `kind.kind` is `assert`, `knownBug` or `error`; a system built-in keeps its own kind. A `diffs` entry may carry `variant: [expected, observed]`.
+- `kind.kind` is `assert`, `knownBug` or `error`; a system built-in keeps its own kind. A `diffs` entry may carry `variant: [expected, observed]`. An omitted `expected` or `observed` in a `diffs` entry (or an omitted `first` or `second` in a `--twice` `divergence`) means that side's key was absent, distinct from a JSON `null`; human output renders it as `(missing)`.
 - With `--seeds A..B`, `seeds` has one entry per seed with its own `failure` and `lastReplayToken`.
 - The exit code is non-zero when the verdict is `fail`.
 

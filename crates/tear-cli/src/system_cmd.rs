@@ -1866,9 +1866,14 @@ fn failure_head(f: &Value) -> Vec<String> {
                     .filter(|v| v.len() == 2)
                     .map(|v| format!(" (variant {} -> {})", v[0], v[1]))
                     .unwrap_or_default();
+                let shown = |key: &str| {
+                    d.get(key)
+                        .map_or_else(|| "(missing)".to_owned(), |v| v.to_string())
+                };
                 lines.push(format!(
                     "    at {path}: expected {}, observed {}{variant}",
-                    d["expected"], d["observed"]
+                    shown("expected"),
+                    shown("observed"),
                 ));
             }
         }
@@ -2514,6 +2519,29 @@ mod tests {
                 "  failed: webgpu-refused:web (webgpuRefused)",
                 "    web",
                 "    the page used WebGPU (navigator.gpu), which webgpu: \"refuse\" refuses",
+            ])
+        );
+    }
+
+    #[test]
+    fn an_assert_diff_with_an_omitted_side_prints_missing() {
+        let f = json!({
+            "origin": { "operator": "assert:reply@/a", "verdict": "assert" },
+            "kind": {
+                "kind": "assert",
+                "phase": "check",
+                "diffs": [
+                    { "path": "/a", "expected": null },
+                    { "path": "/b", "observed": null },
+                ],
+            },
+        });
+        assert_eq!(
+            failure_head(&f),
+            s(&[
+                "  failed: assert:reply@/a (assert)",
+                "    at /a: expected null, observed (missing)",
+                "    at /b: expected (missing), observed null",
             ])
         );
     }

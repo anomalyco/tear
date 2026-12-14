@@ -150,7 +150,7 @@ A failure in a report is:
 }
 ```
 
-The `kind` object is tagged by `kind` (`assert`, `knownBug` or `error`) and keeps the engine's Rust field names in camelCase. A `knownBug` kind carries `step` and `name`; an `error` kind carries `step`, `phase` and `message`; a variant diff carries `"variant": ["Expected", "Observed"]`. A step's `failures` list names each failure that fired during that step with its `name`, `operator` and `message`.
+The `kind` object is tagged by `kind` (`assert`, `knownBug` or `error`) and keeps the engine's Rust field names in camelCase. A `knownBug` kind carries `step` and `name`; an `error` kind carries `step`, `phase` and `message`; a variant diff carries `"variant": ["Expected", "Observed"]`. In a `diffs` entry, an omitted `expected` or `observed` (and likewise an omitted `first` or `second` in a `--twice` `divergence`) means that side's key was absent — distinct from a JSON `null` — and renders as `(missing)` in human output. A step's `failures` list names each failure that fired during that step with its `name`, `operator` and `message`.
 
 ## Next
 
