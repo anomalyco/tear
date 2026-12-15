@@ -777,6 +777,22 @@ where
         store.save(self.test_id, &entries)
     }
 
+    async fn merge_failures(
+        &mut self,
+        updates: &[FailureDbEntry],
+        stale: &BTreeSet<FailureOrigin>,
+    ) -> Option<String> {
+        let store = self.env.store(self.store_location)?;
+        store.merge(self.test_id, updates, stale)
+    }
+
+    async fn prune_failures(&mut self, passed_tokens: &BTreeSet<String>) -> bool {
+        let Some(store) = self.env.store(self.store_location) else {
+            return false;
+        };
+        store.prune(self.test_id, passed_tokens)
+    }
+
     async fn timestamp(&mut self) -> String {
         self.env.timestamp()
     }

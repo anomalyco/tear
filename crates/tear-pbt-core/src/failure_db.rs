@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::token::{crc32c, decode_token};
 
@@ -60,6 +60,10 @@ pub struct FailureDbEntry {
 }
 
 fn is_new_token_simpler(new_tok: &str, old_tok: &str) -> bool {
+    // Byte-identical tokens are never simpler; skip decoding both on common re-saves.
+    if new_tok == old_tok {
+        return false;
+    }
     let Ok(new_dec) = decode_token(new_tok) else {
         return false;
     };
@@ -79,42 +83,75 @@ pub fn sort_entries(entries: &mut [FailureDbEntry]) {
     });
 }
 
-/// `existing` with `updates` merged in (§8.1.4): an update replaces the entry with the same test
-/// id and origin when that origin is stale or the update's tape is simpler, and adds one
+/// Merges `updates` into `existing` in place (§8.1.4): an update replaces the entry with the
+/// same test id and origin when that origin is stale or the update's tape is simpler, and adds one
 /// otherwise. Entries for other test ids sharing the file are kept. Sorted by origin, then test
 /// id.
-pub fn merge_entries(
-    mut existing: Vec<FailureDbEntry>,
+pub fn merge_into(
+    existing: &mut Vec<FailureDbEntry>,
     updates: &[FailureDbEntry],
     stale_origins: &BTreeSet<FailureOrigin>,
-) -> Vec<FailureDbEntry> {
+) {
+    let mut index: HashMap<(String, FailureOrigin), usize> = HashMap::with_capacity(existing.len());
+    for (i, entry) in existing.iter().enumerate() {
+        index
+            .entry((entry.test_id.clone(), entry.origin.clone()))
+            .or_insert(i);
+    }
     for upd in updates {
-        if let Some(slot) = existing
-            .iter_mut()
-            .find(|e| e.test_id == upd.test_id && e.origin == upd.origin)
-        {
+        let key = (upd.test_id.clone(), upd.origin.clone());
+        if let Some(&idx) = index.get(&key) {
+            let slot = &mut existing[idx];
             if stale_origins.contains(&upd.origin) || is_new_token_simpler(&upd.token, &slot.token)
             {
                 *slot = upd.clone();
             }
         } else {
+            let idx = existing.len();
             existing.push(upd.clone());
+            index.insert(key, idx);
         }
     }
-    sort_entries(&mut existing);
-    existing
+    sort_entries(existing);
+}
+
+/// `existing` with `updates` merged in (§8.1.4): an update replaces the entry with the same test
+/// id and origin when that origin is stale or the update's tape is simpler, and adds one
+/// otherwise. Entries for other test ids sharing the file are kept. Sorted by origin, then test
+/// id.
+pub fn merge_entries(
+    existing: Vec<FailureDbEntry>,
+    updates: &[FailureDbEntry],
+    stale_origins: &BTreeSet<FailureOrigin>,
+) -> Vec<FailureDbEntry> {
+    let mut v = existing;
+    merge_into(&mut v, updates, stale_origins);
+    v
+}
+
+/// Drops `test_id`'s entries whose tokens passed in Phase 2 in place (§8.1.4), sorts by origin
+/// then test id, and reports whether any entry was dropped.
+pub fn prune_into(
+    existing: &mut Vec<FailureDbEntry>,
+    test_id: &str,
+    passed_tokens: &BTreeSet<String>,
+) -> bool {
+    let before = existing.len();
+    existing.retain(|e| e.test_id != test_id || !passed_tokens.contains(&e.token));
+    sort_entries(existing);
+    existing.len() != before
 }
 
 /// `existing` without `test_id`'s entries whose tokens passed in Phase 2 (§8.1.4). Entries another
 /// test id left in a shared file are kept. Sorted by origin, then test id.
 pub fn prune_entries(
-    mut existing: Vec<FailureDbEntry>,
+    existing: Vec<FailureDbEntry>,
     test_id: &str,
     passed_tokens: &BTreeSet<String>,
 ) -> Vec<FailureDbEntry> {
-    existing.retain(|e| e.test_id != test_id || !passed_tokens.contains(&e.token));
-    sort_entries(&mut existing);
-    existing
+    let mut v = existing;
+    prune_into(&mut v, test_id, passed_tokens);
+    v
 }
 
 /// Sanitizes test_id into a deterministic safe filename stem (§8.1.2).
