@@ -455,11 +455,23 @@ impl DetEnv {
             cmd.env_remove("DYLD_INSERT_LIBRARIES");
         }
         cmd.env_remove("TZDIR");
+        // `build` only emits TEAR_SHM_PATH when an SHM path is in effect, and
+        // omits TEAR_SEED in that case so the seed comes from the SHM page.
+        // Remove any inherited TEAR_SEED so it cannot overwrite the SHM seed
+        // at shim init; with no SHM path the loop below sets the seed that
+        // `build` provided, unchanged.
+        let shm_in_effect = self.env.iter().any(|(k, _)| k == "TEAR_SHM_PATH");
+        if shm_in_effect {
+            cmd.env_remove("TEAR_SEED");
+        }
         for (k, v) in &self.env {
             if defer_dyld_to_tear_spawn && k == "DYLD_INSERT_LIBRARIES" {
                 continue;
             }
             if k == "TZDIR" {
+                continue;
+            }
+            if shm_in_effect && k == "TEAR_SEED" {
                 continue;
             }
             cmd.env(k, v);
@@ -682,6 +694,76 @@ mod tests {
             det_env.apply_to_command(&mut cmd);
             let out = cmd.output().expect("run sh");
             assert_eq!(String::from_utf8_lossy(&out.stdout), "UNSET");
+        }
+    }
+
+    #[test]
+    fn det_env_scrubs_ambient_tear_seed_when_shm_in_effect() {
+        #[cfg(unix)]
+        {
+            let shm = crate::shm::TearShm::create_temp(
+                42,
+                crate::shm::TEAR_DEFAULT_EPOCH_NS,
+                DetMode::Patch,
+                TimerMode::Off,
+            )
+            .expect("create temp shm");
+            let mut cfg = DetConfig::for_engine(EngineKind::Generic, 42);
+            cfg.net_policy = NetPolicy::Inherit;
+            cfg.enable_namespaces = false;
+            cfg.disable_aslr = false;
+            let det_env = DetEnv::build(&cfg, Some(shm.path()));
+            assert!(
+                det_env.env.iter().any(|(k, _)| k == "TEAR_SHM_PATH"),
+                "SHM path must be in effect for this test"
+            );
+            assert!(
+                !det_env.env.iter().any(|(k, _)| k == "TEAR_SEED"),
+                "DetEnv must not provide TEAR_SEED when SHM is in effect"
+            );
+            let mut cmd = det_env.new_command(
+                "/bin/sh",
+                &["-c".into(), "printf %s \"${TEAR_SEED-UNSET}\"".into()],
+            );
+            cmd.env("TEAR_SEED", "777");
+            det_env.apply_to_command(&mut cmd);
+            let out = cmd.output().expect("run sh");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "UNSET",
+                "ambient TEAR_SEED must be scrubbed when SHM is in effect"
+            );
+        }
+    }
+
+    #[test]
+    fn det_env_provides_tear_seed_when_no_shm() {
+        #[cfg(unix)]
+        {
+            let mut cfg = DetConfig::for_engine(EngineKind::Generic, 42);
+            cfg.net_policy = NetPolicy::Inherit;
+            cfg.enable_namespaces = false;
+            cfg.disable_aslr = false;
+            let det_env = DetEnv::build(&cfg, None);
+            assert!(
+                det_env
+                    .env
+                    .iter()
+                    .any(|(k, v)| k == "TEAR_SEED" && v == "42"),
+                "detached DetEnv must provide TEAR_SEED from cfg"
+            );
+            let mut cmd = det_env.new_command(
+                "/bin/sh",
+                &["-c".into(), "printf %s \"${TEAR_SEED-UNSET}\"".into()],
+            );
+            cmd.env("TEAR_SEED", "777");
+            det_env.apply_to_command(&mut cmd);
+            let out = cmd.output().expect("run sh");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "42",
+                "no-SHM DetEnv seed handling must stay unchanged"
+            );
         }
     }
 }

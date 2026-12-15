@@ -1,7 +1,7 @@
 import type { HostScheduler, SchedulerSettle } from "./index.ts";
 import type { Schedule, ScheduleLog } from "./protocol.ts";
 import { StepScheduler, type StepSchedulerOptions } from "./schedule.ts";
-import { rawMacrotask } from "./system/raw.ts";
+import { raw, rawMacrotask } from "./system/raw.ts";
 
 /** The virtual clock's start: 2026-01-01T00:00:00Z, in Unix-epoch milliseconds. */
 export const TASK_EPOCH_MS = 1_767_225_600_000;
@@ -15,6 +15,8 @@ export interface TaskHostSchedulerOptions extends StepSchedulerOptions {
   readonly settleHorizonMs?: number;
   /** A safety cap on scheduler quanta per `run` or `settle` (default 100 000). */
   readonly maxQuanta?: number;
+  /** How long `run()` waits, in real milliseconds, while its own work is pending and a picked task is in flight (default 2000). `settle()` reports idle immediately when no `run()` is active; when it joins an active `run()` whose picked task stalls, it waits with that run up to `ioDeadlineMs` and returns `{ settled: false, reason: "io", pendingIo: [active ∪ held labels] }`. */
+  readonly ioDeadlineMs?: number;
 }
 
 interface PendingTask {
@@ -31,7 +33,7 @@ interface Timer {
   readonly reject: (error: unknown) => void;
 }
 
-type DriverReason = "done" | "idle" | "quanta" | "teardown";
+type DriverReason = "done" | "idle" | "io" | "quanta" | "teardown";
 
 /**
  * Runs a plain promise-based app's tasks in-process, letting a `StepScheduler` decide which
@@ -57,7 +59,10 @@ export class TaskHostScheduler implements HostScheduler {
   readonly steps: StepScheduler;
   private readonly horizonMs: number;
   private readonly maxQuanta: number;
+  private readonly ioDeadlineMs: number;
   private readonly tasks = new Map<string, PendingTask>();
+  private readonly activeTasks = new Map<string, string>();
+  private readonly activityWaiters = new Set<() => void>();
   private timers: Timer[] = [];
   private held: string[] = [];
   private nextId = 0;
@@ -68,6 +73,8 @@ export class TaskHostScheduler implements HostScheduler {
   private settleWaiters = 0;
   private active = 0;
   private activity = 0;
+  /** Activity that marks real progress (a task finishing, deferred or picked, or a timer firing). */
+  private progress = 0;
   private idleActivity = -1;
   private generation = 0;
 
@@ -75,6 +82,7 @@ export class TaskHostScheduler implements HostScheduler {
     this.steps = new StepScheduler(opts);
     this.horizonMs = opts.settleHorizonMs ?? 60_000;
     this.maxQuanta = opts.maxQuanta ?? 100_000;
+    this.ioDeadlineMs = opts.ioDeadlineMs ?? 2_000;
   }
 
   /** The virtual clock, in Unix-epoch milliseconds. */
@@ -94,7 +102,8 @@ export class TaskHostScheduler implements HostScheduler {
     // A fire-and-forget task (a push, say) must not crash the host with an unhandled rejection.
     promise.catch(() => {});
     this.tasks.set(id, { id, label, run: fn, resolve: resolve as (value: unknown) => void, reject });
-    this.activity++;
+    this.progress++;
+    this.bump();
     return promise;
   }
 
@@ -120,7 +129,7 @@ export class TaskHostScheduler implements HostScheduler {
     // A fire-and-forget sleep must not crash the host with an unhandled rejection on teardown.
     promise.catch(() => {});
     this.timers.push({ due: this.clock + ms, resolve, reject });
-    this.activity++;
+    this.bump();
     return promise;
   }
 
@@ -146,7 +155,7 @@ export class TaskHostScheduler implements HostScheduler {
       counted = false;
       if (this.generation === gen) {
         this.waiters = Math.max(0, this.waiters - 1);
-        this.activity++;
+        this.bump();
       }
     };
     let notifyDone!: () => void;
@@ -154,7 +163,7 @@ export class TaskHostScheduler implements HostScheduler {
       notifyDone = () => resolve("work");
     });
     this.waiters++;
-    this.activity++;
+    this.bump();
     let result: Promise<T>;
     try {
       result = Promise.resolve(work());
@@ -203,7 +212,8 @@ export class TaskHostScheduler implements HostScheduler {
       if (reason === "teardown" || this.generation !== gen) {
         throw new Error("TaskHostScheduler: the trial was torn down");
       }
-      throw new Error(`TaskHostScheduler.run: the work is blocked (${reason})${this.pendingSummary()}`);
+      const after = reason === "io" ? ` after ${this.ioDeadlineMs} ms` : "";
+      throw new Error(`TaskHostScheduler.run: the work is blocked (${reason})${after}${this.pendingSummary()}`);
     } finally {
       releaseWaiter();
     }
@@ -234,7 +244,7 @@ export class TaskHostScheduler implements HostScheduler {
     } finally {
       if (this.generation === gen) {
         this.settleWaiters = Math.max(0, this.settleWaiters - 1);
-        this.activity++;
+        this.bump();
       }
     }
     if (reason === "teardown" || this.generation !== gen) {
@@ -245,10 +255,11 @@ export class TaskHostScheduler implements HostScheduler {
         nextTimerNs: null,
       };
     }
+    const io = reason === "io";
     return {
-      settled: reason !== "quanta",
+      settled: reason !== "quanta" && !io,
       reason,
-      pendingIo: this.heldLabels(),
+      pendingIo: io ? [...new Set([...this.activeLabels(), ...this.heldLabels()])] : this.heldLabels(),
       nextTimerNs: this.nextTimerNs(),
     };
   }
@@ -263,6 +274,7 @@ export class TaskHostScheduler implements HostScheduler {
     const tasks = [...this.tasks.values()];
     const timers = this.timers;
     this.tasks.clear();
+    this.activeTasks.clear();
     this.timers = [];
     this.held = [];
     this.driverPromise = null;
@@ -271,7 +283,7 @@ export class TaskHostScheduler implements HostScheduler {
     this.settleWaiters = 0;
     this.generation++;
     this.active = 0;
-    this.activity++;
+    this.bump();
     this.idleActivity = -1;
     const err = new Error("TaskHostScheduler: the trial was torn down");
     for (const task of tasks) task.reject(err);
@@ -303,26 +315,40 @@ export class TaskHostScheduler implements HostScheduler {
 
   private async pump(gen: number): Promise<DriverReason> {
     let timerFired = false;
+    let stallDeadline: number | null = null;
+    let seenProgress = this.progress;
+    const clearStallOnProgress = () => {
+      if (this.progress !== seenProgress) {
+        seenProgress = this.progress;
+        stallDeadline = null;
+      }
+    };
     for (let quantum = 0; quantum < this.maxQuanta; quantum++) {
       if (this.generation !== gen) return "teardown";
       if (this.waiters === 0 && this.settleWaiters === 0) return "done";
+      clearStallOnProgress();
       await this.drain(gen, timerFired);
       timerFired = false;
       if (this.generation !== gen) return "teardown";
       if (this.waiters === 0 && this.settleWaiters === 0) return "done";
+      clearStallOnProgress();
       const runnable = [...this.tasks.values()].filter((task) => !this.isHeld(task.label));
       if (runnable.length > 0) {
         const chosen = this.steps.pick(runnable.map((task) => ({ id: task.id, label: task.label })));
         const task = this.tasks.get(chosen.id)!;
         this.tasks.delete(task.id);
         this.active++;
+        this.activeTasks.set(task.id, task.label);
+        this.progress++;
         let finished = false;
         const finish = () => {
           if (finished) return;
           finished = true;
           if (this.generation === gen) {
             this.active = Math.max(0, this.active - 1);
-            this.activity++;
+            this.activeTasks.delete(task.id);
+            this.progress++;
+            this.bump();
           }
         };
         try {
@@ -348,6 +374,21 @@ export class TaskHostScheduler implements HostScheduler {
         timerFired = true;
         continue;
       }
+      if (this.active > 0 && this.waiters > 0 && this.tasks.size === 0 && next === null) {
+        clearStallOnProgress();
+        if (stallDeadline === null) stallDeadline = raw.performanceNow() + this.ioDeadlineMs;
+        const remaining = stallDeadline - raw.performanceNow();
+        if (remaining <= 0) return "io";
+        const waited = await this.waitActive(remaining);
+        if (this.generation !== gen) return "teardown";
+        clearStallOnProgress();
+        if (waited === "timeout") {
+          if (stallDeadline === null) continue;
+          if (this.active > 0 && this.waiters > 0 && this.tasks.size === 0 && this.earliestTimer() === null) return "io";
+        }
+        continue;
+      }
+      stallDeadline = null;
       this.idleActivity = this.activity;
       return "idle";
     }
@@ -355,11 +396,16 @@ export class TaskHostScheduler implements HostScheduler {
   }
 
   /**
-   * Lets pending promise continuations and macrotasks run until activity settles, with no real-time
-   * waiting. Tracks picked tasks, in-flight `run()` work, and freshly fired timers, requiring
-   * consecutive quiet macrotasks (more while work is active, bounded at `MAX_DRAIN_TURNS` so work
-   * awaiting another deferred task or timer yields back to `pump`). Work waiting on real I/O
-   * outside any task is not seen.
+   * Lets pending promise continuations and macrotasks run until activity settles. Tracks picked
+   * tasks, in-flight `run()` work, and freshly fired timers, requiring consecutive quiet macrotasks
+   * (more while work is active, bounded at `MAX_DRAIN_TURNS` so work awaiting another deferred
+   * task or timer yields back to `pump`). When nothing else can run and `run()` is awaiting its
+   * work while a picked task is pending with no held task or timer blocking it, `pump` waits for
+   * that task up to `ioDeadlineMs` instead of reporting idle. `settle()` reports idle
+   * immediately when no `run()` is active; when it joins an active `run()` whose picked task
+   * stalls, it waits with that run up to `ioDeadlineMs` and returns
+   * `{ settled: false, reason: "io", pendingIo: [active ∪ held labels] }`. Work waiting on real
+   * I/O outside any picked task is not seen.
    */
   private async drain(gen: number, timerFired: boolean): Promise<void> {
     let seen = this.activity;
@@ -386,7 +432,8 @@ export class TaskHostScheduler implements HostScheduler {
       if (next === null || next.due > target) break;
       this.timers = this.timers.filter((timer) => timer !== next);
       if (next.due > this.clock) this.clock = next.due;
-      this.activity++;
+      this.progress++;
+      this.bump();
       next.resolve();
     }
     if (target > this.clock) this.clock = target;
@@ -396,6 +443,38 @@ export class TaskHostScheduler implements HostScheduler {
     let earliest: Timer | null = null;
     for (const timer of this.timers) if (earliest === null || timer.due < earliest.due) earliest = timer;
     return earliest;
+  }
+
+  private bump(): void {
+    this.activity++;
+    if (this.activityWaiters.size === 0) return;
+    const waiters = [...this.activityWaiters];
+    this.activityWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+
+  /** Waits for the next activity bump or `ms`, whichever comes first. */
+  private async waitActive(ms: number): Promise<"changed" | "timeout"> {
+    let wake!: () => void;
+    const changed = new Promise<"changed">((resolve) => {
+      wake = () => resolve("changed");
+    });
+    this.activityWaiters.add(wake);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = raw.setTimeout(() => {
+        timedOut = true;
+        resolve("timeout");
+      }, ms);
+    });
+    try {
+      await Promise.race([changed, deadline]);
+    } finally {
+      this.activityWaiters.delete(wake);
+      if (timer !== undefined) raw.clearTimeout(timer);
+    }
+    return timedOut ? "timeout" : "changed";
   }
 
   private isHeld(label: string): boolean {
@@ -408,6 +487,10 @@ export class TaskHostScheduler implements HostScheduler {
     return [...labels];
   }
 
+  private activeLabels(): string[] {
+    return [...this.activeTasks.values()];
+  }
+
   private nextTimerNs(): bigint | null {
     const next = this.earliestTimer();
     return next === null ? null : BigInt(next.due) * 1_000_000n;
@@ -415,6 +498,8 @@ export class TaskHostScheduler implements HostScheduler {
 
   private pendingSummary(): string {
     const parts: string[] = [];
+    const active = this.activeLabels();
+    if (active.length > 0) parts.push(`active: ${active.join(", ")}`);
     const held = this.heldLabels();
     if (this.tasks.size > 0) {
       parts.push(`${this.tasks.size} task(s) pending${held.length === 0 ? "" : `, held: ${held.join(", ")}`}`);

@@ -6,9 +6,10 @@
  * `--remote-debugging-pipe` (fds 3/4): no TCP port is bound, so it works cleanly inside Linux
  * `CLONE_NEWNET`.
  */
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Browser } from "playwright-core";
 
 const KEY = Symbol.for("@tear/browser/chromium");
@@ -129,6 +130,82 @@ function launchEnv(): Record<string, string> {
   return env;
 }
 
+interface PlaywrightCoreInfo {
+  readonly cliPath: string;
+  readonly version?: string;
+  readonly revision?: string;
+}
+
+/** The playwright-core package that this copy of @anomaly/tear-browser resolves (it can be nested under it). */
+function resolvedPlaywrightCore(): PlaywrightCoreInfo | undefined {
+  try {
+    const require = createRequire(import.meta.url);
+    const pkgPath = require.resolve("playwright-core/package.json");
+    const dir = dirname(pkgPath);
+    let version: string | undefined;
+    let revision: string | undefined;
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { readonly version?: unknown };
+      if (typeof pkg.version === "string") version = pkg.version;
+    } catch {
+      // The version is only extra context; the cli path and revision still help.
+    }
+    try {
+      const browsers = JSON.parse(readFileSync(join(dir, "browsers.json"), "utf8")) as {
+        readonly browsers?: readonly { readonly name?: unknown; readonly revision?: unknown }[];
+      };
+      const shell = browsers.browsers?.find((b) => b.name === "chromium-headless-shell");
+      if (typeof shell?.revision === "string") revision = shell.revision;
+      else if (typeof shell?.revision === "number") revision = String(shell.revision);
+    } catch {
+      // Without browsers.json the original error still names the expected executable path.
+    }
+    return {
+      cliPath: join(dir, "cli.js"),
+      ...(version === undefined ? {} : { version }),
+      ...(revision === undefined ? {} : { revision }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Playwright's missing-executable error tells users to run `npx playwright install`, which installs
+ * the project's hoisted Playwright revision instead of the one @anomaly/tear-browser pins. Replace
+ * its banner with the exact command for tear-browser's own playwright-core, keeping the original
+ * error as the cause. Any other error is returned unchanged.
+ */
+export function launchErrorWithInstallHint(err: unknown): unknown {
+  if (!(err instanceof Error)) return err;
+  const match = /Executable doesn't exist at ([^\r\n]+)/.exec(err.message);
+  if (match === null) return err;
+  const expected = match[1]!.trim();
+  const firstLine = err.message.split(/\r?\n/, 1)[0] ?? `Executable doesn't exist at ${expected}`;
+  const core = resolvedPlaywrightCore();
+  const lines = [firstLine];
+  if (core?.revision !== undefined) {
+    const version = core.version === undefined ? "" : ` (${core.version})`;
+    lines.push(
+      `@anomaly/tear-browser's playwright-core${version} expects chromium-headless-shell revision ${core.revision} (browsers.json: chromium_headless_shell-${core.revision}). Expected executable: ${expected}`,
+    );
+  } else {
+    lines.push(`Expected executable: ${expected}`);
+  }
+  if (core === undefined) {
+    lines.push(
+      `Install it with the cli.js of the playwright-core resolved from @anomaly/tear-browser:`,
+      `    node "<path to playwright-core>/cli.js" install chromium-headless-shell`,
+    );
+  } else {
+    lines.push(
+      `Install it with the playwright-core that @anomaly/tear-browser uses:`,
+      `    node "${core.cliPath}" install chromium-headless-shell`,
+    );
+  }
+  return new Error(lines.join("\n"), { cause: err });
+}
+
 /** The process's Chromium, launched if it isn't running (reused across trials, each in a fresh BrowserContext). */
 export async function sharedBrowser(): Promise<Browser> {
   const s = shared();
@@ -140,14 +217,19 @@ export async function sharedBrowser(): Promise<Browser> {
   s.launching = (async () => {
     const { chromium } = await import("playwright-core");
     // Playwright launches chrome-headless-shell over --remote-debugging-pipe (fds 3/4) by default.
-    const browser = await chromium.launch({
-      headless: true,
-      args: chromiumArgs(),
-      env: launchEnv(),
-      handleSIGINT: false,
-      handleSIGTERM: false,
-      handleSIGHUP: false,
-    });
+    let browser: Browser;
+    try {
+      browser = await chromium.launch({
+        headless: true,
+        args: chromiumArgs(),
+        env: launchEnv(),
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
+      });
+    } catch (err) {
+      throw launchErrorWithInstallHint(err);
+    }
     s.launches += 1;
     s.browser = browser;
     browser.on("disconnected", () => {

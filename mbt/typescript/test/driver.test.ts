@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { runInNewContext } from "node:vm";
 import {
   FrameReassembler,
   decodeDriverReply,
@@ -158,6 +159,104 @@ describe("the driver protocol", () => {
       },
       state: { prompts: 0, last: null },
     });
+  });
+
+  test("act passes raw advance and hold/release forms through unchanged", async () => {
+    const replies = await run(chat, [
+      { op: "open", seed: 1n, bug: null },
+      {
+        op: "act",
+        world: world(1, { client: { busy: true }, server: { busy: true } }),
+        actions: [
+          { env: { kind: "advance", by: { ms: 250 } } },
+          { env: { kind: "advance", by: { ms: 1.5 } } },
+          { env: { kind: "advance", by: "next" } },
+          { env: { kind: "advance", by: { ns: 5_000_000 } } },
+          { env: { kind: "advance", by: { ns: "5000000" } } },
+          { env: { kind: "advance", by: { ns: 9007199254740991 } } },
+          { env: { kind: "advance", ms: 250 } },
+          { env: { kind: "advance", ms: 1.5 } },
+          { env: { kind: "hold", from: "client", to: "server" } },
+          { env: { kind: "release", from: "client", to: "server" } },
+        ],
+      },
+    ]);
+    expect(replies[1]).toMatchObject({
+      ok: true,
+      result: {
+        commands: [
+          { env: { kind: "advance", by: { ms: 250 } } },
+          { env: { kind: "advance", by: { ms: 1.5 } } },
+          { env: { kind: "advance", by: "next" } },
+          { env: { kind: "advance", by: { ns: 5_000_000 } } },
+          { env: { kind: "advance", by: { ns: "5000000" } } },
+          { env: { kind: "advance", by: { ns: 9007199254740991 } } },
+          { env: { kind: "advance", by: { ms: 250 } } },
+          { env: { kind: "advance", by: { ms: 1.5 } } },
+          { env: { kind: "hold", link: "client>server" } },
+          { env: { kind: "release", link: "client>server" } },
+        ],
+      },
+    });
+  });
+
+  test("act rejects invalid advance shapes and malformed hold links clearly", async () => {
+    const invalidAdvance: unknown[] = [
+      { env: { kind: "advance", by: "later" } },
+      { env: { kind: "advance", by: { us: 5 } } },
+      { env: { kind: "advance", by: { ms: -1 } } },
+      { env: { kind: "advance", by: { ms: "5" } } },
+      { env: { kind: "advance", by: { ns: -1 } } },
+      { env: { kind: "advance", by: { ns: 1.5 } } },
+      { env: { kind: "advance", by: { ms: 5, ns: 5 } } },
+      { env: { kind: "advance", by: {} } },
+      { env: { kind: "advance" } },
+      { env: { kind: "advance", ms: 5, ns: 7 } },
+      { env: { kind: "advance", ms: "next" } },
+      { env: { kind: "advance", ms: { ns: 25 } } },
+      { env: { kind: "advance", by: { ns: 18446744073709551615 } } },
+      { env: { kind: "advance", by: { ns: 18446744073709551616 } } },
+      { env: { kind: "advance", by: { ms: 1e20 } } },
+      { env: { kind: "advance", by: { ms: 2e19 } } },
+    ];
+    for (const action of invalidAdvance) {
+      const replies = await run(chat, [
+        { op: "open", seed: 1n, bug: null },
+        { op: "act", world: world(1), actions: [action] },
+      ]);
+      expect(replies[1]).toMatchObject({ ok: false });
+      expect((replies[1] as { error: { message: string } }).error.message).toContain("env.advance");
+    }
+    for (const action of [
+      { env: { kind: "hold", from: "client" } },
+      { env: { kind: "hold", from: "", to: "server" } },
+      { env: { kind: "hold", link: "clientserver" } },
+      { env: { kind: "release", to: "server" } },
+    ]) {
+      const replies = await run(chat, [
+        { op: "open", seed: 1n, bug: null },
+        { op: "act", world: world(1), actions: [action] },
+      ]);
+      expect(replies[1]).toMatchObject({ ok: false });
+      expect((replies[1] as { error: { message: string } }).error.message).toContain("env.");
+    }
+  });
+
+  test("a custom act advancing by a bigint ns is a clean env.advance defect", async () => {
+    const custom = declare({
+      id: "bigint-advance",
+      hosts: { client: host },
+      choices: () => [],
+      act(w) {
+        (w.env.advance as (by: unknown) => void)({ ns: 5000000n });
+      },
+    });
+    const replies = await run(custom, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "act", world: world(1), actions: [{ client: { kind: "send" } }] },
+    ]);
+    expect(replies[1]).toMatchObject({ ok: false });
+    expect((replies[1] as { error: { message: string } }).error.message).toContain("env.advance");
   });
 
   test("a custom act sends through the world's handles and returns its commands", async () => {
@@ -405,6 +504,64 @@ describe("the driver protocol", () => {
 
     const [closed] = await run(chat, [{ op: "check", world: world(0) }]);
     expect(closed).toMatchObject({ ok: false, error: { kind: "not-open" } });
+  });
+
+  test("a thrown error's cause chain is part of the defect's message", async () => {
+    const caused = declare({
+      id: "caused",
+      hosts: { a: host },
+      choices: () => {
+        throw new Error("Failed query: select 1", { cause: Object.assign(new Error("deadlock detected"), { code: "40P01" }) });
+      },
+    });
+    const replies = await run(caused, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "choices", world: world(0) },
+    ]);
+    expect(replies[1]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "Failed query: select 1\ncaused by: deadlock detected (code 40P01)" },
+    });
+  });
+
+  test("a defect's message with its causes stays within the cap", async () => {
+    const long = declare({
+      id: "long",
+      hosts: { a: host },
+      choices: () => {
+        throw new Error("x".repeat(5000), { cause: new Error("the cause") });
+      },
+    });
+    const replies = await run(long, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "choices", world: world(0) },
+    ]);
+    const message = (replies[1] as { error: { message: string } }).error.message;
+    expect(message).toHaveLength(4096);
+    expect(message.endsWith("…")).toBe(true);
+  });
+
+  test("a hook throwing a cross-realm error or a long plain object reads like any thrown value", async () => {
+    let thrown: unknown;
+    const throwing = declare({
+      id: "foreign",
+      hosts: { a: host },
+      choices: () => {
+        throw thrown;
+      },
+    });
+    const ops = [
+      { op: "open", seed: 1n, bug: null },
+      { op: "choices", world: world(0) },
+    ] as const;
+    thrown = runInNewContext('new TypeError("inner", { cause: new Error("root") })');
+    const foreign = await run(throwing, [...ops]);
+    expect(foreign[1]).toMatchObject({ ok: false, error: { kind: "defect", message: "TypeError: inner\ncaused by: root" } });
+    thrown = { message: "x".repeat(5000) };
+    const long = await run(throwing, [...ops]);
+    const message = (long[1] as { error: { message: string } }).error.message;
+    expect(message).toHaveLength(4096);
+    expect(message.endsWith("…")).toBe(true);
   });
 
   test("close ends the trial", async () => {

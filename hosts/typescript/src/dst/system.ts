@@ -1078,9 +1078,13 @@ class SystemSessionImpl implements DstSystemSession {
       services,
       env: {
         hold(link: string) {
+          const at = typeof link === "string" ? link.indexOf(">") : -1;
+          if (at <= 0 || at === link.length - 1) throw new Error('env.hold needs a link "from>to", got ' + String(link));
           session.recordEnv({ kind: "hold", link });
         },
         release(link: string) {
+          const at = typeof link === "string" ? link.indexOf(">") : -1;
+          if (at <= 0 || at === link.length - 1) throw new Error('env.release needs a link "from>to", got ' + String(link));
           session.recordEnv({ kind: "release", link });
         },
         advance(ms: number) {
@@ -1149,12 +1153,18 @@ class SystemSessionImpl implements DstSystemSession {
     if (key === "env") {
       if (typeof inner !== "object" || inner === null || Array.isArray(inner)) throw new Error("act: env is an object with a kind");
       const change = inner as { kind?: unknown };
+      const formedLink = (c: { link?: unknown; from?: unknown; to?: unknown }): string =>
+        typeof c.link === "string"
+          ? c.link
+          : c.link === undefined && typeof c.from === "string" && typeof c.to === "string"
+            ? c.from + ">" + c.to
+            : String(c.link);
       switch (change.kind) {
         case "hold":
-          this.worldView.env.hold(String((inner as { link?: unknown }).link));
+          this.worldView.env.hold(formedLink(inner as { link?: unknown; from?: unknown; to?: unknown }));
           return;
         case "release":
-          this.worldView.env.release(String((inner as { link?: unknown }).link));
+          this.worldView.env.release(formedLink(inner as { link?: unknown; from?: unknown; to?: unknown }));
           return;
         case "advance": {
           const by = inner as { by?: unknown; ms?: unknown; ns?: unknown };
@@ -1193,7 +1203,8 @@ class SystemSessionImpl implements DstSystemSession {
           first = false;
         }
       } else if ("serviceReply" in item.command) {
-        this.sw.replyService(item.command.serviceReply.call, item.command.serviceReply.part);
+        const { service, call, part } = item.command.serviceReply;
+        this.sw.replyService(service, call, part);
       } else {
         await this.applyEnv(item.command.env, opts);
       }
@@ -1228,7 +1239,7 @@ class SystemSessionImpl implements DstSystemSession {
       const l = s("link");
       if (l === undefined) return null;
       const at = l.indexOf(">");
-      return at <= 0 ? null : [l.slice(0, at), l.slice(at + 1)];
+      return at <= 0 || at === l.length - 1 ? null : [l.slice(0, at), l.slice(at + 1)];
     };
     switch (kind) {
       case "hold": {

@@ -1,0 +1,5 @@
+# The workspace tests/replay_command.rs runs each failure's printed replay command from. Its own
+# workspace, not a member of tear's. `ex-core` sits under `examples/`, like an example would.
+[workspace]
+members = ["app-core", "other", "examples/ex-core"]
+resolver = "2"

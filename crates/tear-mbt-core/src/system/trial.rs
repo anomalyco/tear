@@ -365,6 +365,11 @@ impl<'a> Trial<'a> {
                 node,
                 reason: message,
             },
+            HostErrorKind::WebgpuRefused => SystemFailureKind::WebgpuRefused {
+                step,
+                node,
+                reason: message,
+            },
             HostErrorKind::Defect
             | HostErrorKind::UnknownNode
             | HostErrorKind::NotOpen
@@ -1136,6 +1141,17 @@ impl<'a> Trial<'a> {
                 message: format!("no open call {call}"),
             }));
         };
+        // A reply may only be delivered through the service the call was opened on.
+        if state.service != service {
+            return Err(Box::new(SystemFailureKind::Error {
+                step: self.step,
+                phase: "act".to_owned(),
+                message: format!(
+                    "call {call} belongs to service {}, not {service}",
+                    state.service
+                ),
+            }));
+        }
         // Count at delivery time: previous deliveries cannot tell us which other calls are
         // open (they may have never received a reply, or have since been aborted).
         let occurrence = if self.capture_export {

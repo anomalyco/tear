@@ -10,8 +10,10 @@ tear doctor — check the host OS and architecture and the toolchains tear uses
 Reports the host's OS and architecture, and which of cargo, rustc, bun, node, swift, ffmpeg,
 java, adb and simctl are available (bun from TEAR_BUN, node from TEAR_NODE, ffmpeg from
 TEAR_FFMPEG, java from TEAR_JAVA, adb from TEAR_ADB and xcrun from TEAR_XCRUN when set).
-cargo, rustc and bun run Rust and TypeScript tests, hosts and property tests; node runs
-js({ engine: \"node\" }) hosts; swift runs Swift hosts and TearPBT; ffmpeg lets tear view write
+cargo, rustc and bun run Rust and TypeScript tests, hosts and property tests; node is optional;
+needed for js({ engine: \"node\" }) hosts and to run the npm package's `tear` launcher directly
+(Bun-only installs can use `bunx --bun tear` or `bun --bun x tear` instead, or the standalone
+binary); swift runs Swift hosts and TearPBT; ffmpeg lets tear view write
 --video; java runs Kotlin/JVM hosts; adb is the tool you drive Android devices and emulators
 with (its `adb reverse` is the device's way back to tear's listener); simctl is the tool you
 drive iOS simulators with (macOS only, via xcrun simctl). tear itself invokes neither adb nor
@@ -236,7 +238,7 @@ fn tools() -> Vec<Tool> {
         tool(
             "node",
             from_env("TEAR_NODE", "node"),
-            "runs js({ engine: \"node\" }) hosts in deterministic systems",
+            "needed for js({ engine: \"node\" }) hosts in deterministic systems, and to run the npm package's `tear` launcher directly (Bun-only installs can use `bunx --bun tear` or `bun --bun x tear` instead, or the standalone binary)",
             true,
         ),
         tool(
@@ -624,6 +626,39 @@ sleep 30
             elapsed < Duration::from_secs(3),
             "probe took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn node_is_optional_and_names_the_npm_launcher_and_bun_alternatives() {
+        let node = tools().into_iter().find(|t| t.name == "node").unwrap();
+        assert!(node.optional);
+        assert!(
+            tool_line(&node, "node", &None)
+                .starts_with("node: not found (optional; needed for js("),
+            "{:?}",
+            tool_line(&node, "node", &None)
+        );
+        for needle in [
+            "needed for",
+            "js({ engine: \"node\" })",
+            "npm",
+            "launcher",
+            "bunx --bun tear",
+            "bun --bun x tear",
+            "standalone binary",
+        ] {
+            assert!(
+                node.role.contains(needle),
+                "node role should contain {needle:?}: {:?}",
+                node.role
+            );
+        }
+        for needle in ["npm", "launcher", "bunx --bun tear", "bun --bun x tear"] {
+            assert!(
+                HELP.contains(needle),
+                "doctor help should mention {needle:?}"
+            );
+        }
     }
 
     #[test]

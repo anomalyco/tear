@@ -190,7 +190,8 @@ pub fn failure_lines(f: &GuidedFailure, command: &str) -> Vec<String> {
                     .unwrap_or_default();
                 lines.push(format!(
                     "    at {path}: expected {}, observed {}{variant}",
-                    d.expected, d.observed
+                    d.display_expected(),
+                    d.display_observed(),
                 ));
             }
         }
@@ -529,5 +530,64 @@ pub fn format_shrink(
         verdict,
         human: lines.join("\n"),
         json,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tear_mbt_core::guided::GuidedFailureKind;
+    use tear_mbt_core::FieldDiff;
+    use tear_pbt_core::FailureOrigin;
+
+    #[test]
+    fn failure_lines_renders_absent_diff_sides_as_missing() {
+        let failure = GuidedFailure {
+            seed: 1,
+            kind: GuidedFailureKind::Assert {
+                step: Some(0),
+                phase: "check".to_owned(),
+                name: "reply".to_owned(),
+                message: "mismatch".to_owned(),
+                expected: None,
+                observed: None,
+                pattern: None,
+                diffs: vec![
+                    FieldDiff {
+                        path: "/a".to_owned(),
+                        expected: Some(Value::Null),
+                        observed: None,
+                        variant: None,
+                    },
+                    FieldDiff {
+                        path: "/b".to_owned(),
+                        expected: None,
+                        observed: Some(Value::Null),
+                        variant: None,
+                    },
+                ],
+            },
+            origin: FailureOrigin {
+                property: "t".to_owned(),
+                operator: "assert:reply@/a".to_owned(),
+                verdict: "assert".to_owned(),
+            },
+            steps: Vec::new(),
+            replay_token: "tpbt1_demo".to_owned(),
+            unshrunk_steps: 1,
+            shrink_trials: 0,
+            run_index: 0,
+            step: Some(0),
+            elapsed_ms: 0,
+        };
+        let lines = failure_lines(&failure, "tear test t --replay tpbt1_demo");
+        assert!(
+            lines.contains(&"    at /a: expected null, observed (missing)".to_owned()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"    at /b: expected (missing), observed null".to_owned()),
+            "{lines:?}"
+        );
     }
 }

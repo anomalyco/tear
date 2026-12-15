@@ -92,11 +92,15 @@ where
     R: tear_pbt_core::runner::PropOutput,
     E: RunEnv,
 {
+    #[track_caller]
     fn check(self) -> PropertyReport
     where
         E: Default,
     {
-        block_on(self.check_async())
+        match block_on(self.run_async()) {
+            Ok(report) => report,
+            Err(report) => panic!("\n{report}"),
+        }
     }
 
     fn run(self) -> Result<PropertyReport, Box<FailureReport>>
@@ -106,8 +110,12 @@ where
         block_on(self.run_async())
     }
 
+    #[track_caller]
     fn check_in(self, env: &mut dyn RunEnv) -> PropertyReport {
-        block_on(self.check_async_in(env))
+        match block_on(self.run_async_in(env)) {
+            Ok(report) => report,
+            Err(report) => panic!("\n{report}"),
+        }
     }
 
     fn run_in(self, env: &mut dyn RunEnv) -> Result<PropertyReport, Box<FailureReport>> {

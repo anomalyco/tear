@@ -17,7 +17,7 @@ Follow this page once per machine. Install the CLI first: everything in the [Qui
 
 | You want to use | You need | Runs on |
 |---|---|---|
-| **The `tear` CLI & TypeScript SDK** (`@anomaly/tear`) | Bun or Node.js (installs the prebuilt native `tear` binary automatically); Rust and Cargo (stable) only to build from source | Linux, macOS, Windows |
+| **The `tear` CLI & TypeScript SDK** (`@anomaly/tear`) | Node.js 18+ on `PATH` for the npm package's `tear` launcher, even when installed with Bun; on a Bun-only machine run `bunx --bun tear` or `bun --bun x tear`, or use the standalone binary (the npm package installs the prebuilt native `tear` binary automatically; the standalone binary needs no JS runtime); Rust and Cargo (stable) only to build from source | Linux, macOS, Windows |
 | **Model-based tests in TypeScript** (`@anomaly/tear/mbt`: `*.tear.ts`, `*.system.ts`, `*.tear.tsx`) | The `tear` CLI and Bun; Node.js 26 or later only for `js({ engine: "node" })` hosts; `ffmpeg` only for `tear view --video` | Linux, macOS, Windows |
 | **Model-based tests in Rust** (`tear-host`) | Rust and Cargo; the test is a crate binary that calls `serve_tests`, built and run by `tear test` | Linux, macOS, Windows |
 | **Model-based tests in Swift** (`TearHost`) | Swift 6.0 or later; the test is a host binary that calls `serveTests` | Linux, macOS, iOS |
@@ -56,8 +56,10 @@ bun add -d @anomaly/tear-cloudflare  # Cloudflare Workers, Durable Objects, D1 a
 Verify the bundled CLI binary works:
 
 ```sh
-bunx tear --version
+bunx --bun tear --version
 ```
+
+The npm package's `tear` launcher is a Node.js script, so running `tear` directly needs Node.js 18+ on `PATH` even when you installed with Bun. On a Bun-only machine, run it with `bunx --bun tear` or `bun --bun x tear`, or install the standalone binary instead (below).
 
 ### Install the agent skill
 
@@ -269,7 +271,7 @@ Ways forward, depending on how much determinism you need:
 tear doctor
 ```
 
-`tear doctor` reports your OS and architecture and which of the toolchains tear uses its probes can find, on your `PATH`, through a `TEAR_*` override, or, for `adb`, in the Android SDK: `cargo` and `rustc` (Rust hosts and property tests), `bun` (TypeScript tests, hosts, systems and property tests; `TEAR_BUN` overrides it), and, optionally, `node` (`js({ engine: "node" })` hosts in systems; `TEAR_NODE` overrides it), `swift` (Swift hosts and `TearPBT`), `java` (Kotlin hosts; `TEAR_JAVA` overrides it), `adb` (Android Emulator/devices; `TEAR_ADB` is the preferred candidate), `simctl` (iOS Simulator on macOS; `TEAR_XCRUN` overrides the `xcrun` launcher that runs it), and `ffmpeg` (`tear view --video`; `TEAR_FFMPEG` overrides it). Each probe tries its candidates in order and reports the first that answers, so `adb` is found through `TEAR_ADB`, then `adb` on your `PATH`, then the Android SDK's `platform-tools` under `$ANDROID_HOME` or `~/Library/Android/sdk`, and is reported even when `TEAR_ADB` points somewhere invalid. A machine with everything installed prints lines like these:
+`tear doctor` reports your OS and architecture and which of the toolchains tear uses its probes can find, on your `PATH`, through a `TEAR_*` override, or, for `adb`, in the Android SDK: `cargo` and `rustc` (Rust hosts and property tests), `bun` (TypeScript tests, hosts, systems and property tests; `TEAR_BUN` overrides it), `node` (optional: runs `js({ engine: "node" })` hosts in systems, and is needed to run the npm package's `tear` launcher directly; `TEAR_NODE` overrides it), `swift` (Swift hosts and `TearPBT`), `java` (Kotlin hosts; `TEAR_JAVA` overrides it), `adb` (Android Emulator/devices; `TEAR_ADB` is the preferred candidate), `simctl` (iOS Simulator on macOS; `TEAR_XCRUN` overrides the `xcrun` launcher that runs it), and `ffmpeg` (`tear view --video`; `TEAR_FFMPEG` overrides it). Each probe tries its candidates in order and reports the first that answers, so `adb` is found through `TEAR_ADB`, then `adb` on your `PATH`, then the Android SDK's `platform-tools` under `$ANDROID_HOME` or `~/Library/Android/sdk`, and is reported even when `TEAR_ADB` points somewhere invalid. A machine with everything installed prints lines like these:
 
 ```text
 PASS tear doctor

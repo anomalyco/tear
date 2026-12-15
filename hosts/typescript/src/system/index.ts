@@ -15,7 +15,7 @@ export {
   createVirtualClock,
 } from "./contract.ts";
 export { SystemHostDispatcher, serveSystem, serveSystemOn } from "./dispatcher.ts";
-export { thrownMessage, thrownStack } from "./thrown.ts";
+export { thrownCauses, thrownMessage, thrownStack, withCauses } from "./thrown.ts";
 export type {
   EffectHostContext,
   EffectRuntimeAdapterOptions,

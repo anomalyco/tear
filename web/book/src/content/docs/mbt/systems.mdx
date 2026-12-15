@@ -328,13 +328,15 @@ Without `--schedule`, every stream runs its **default order** (messages delivere
 | Action | Effect |
 |---|---|
 | `{ env: { kind: "hold", link: "client>server" } }` | Messages from `client` to `server` aren't ready until released: a slow network, a request in flight while the user acts. (`from` and `to` fields work too.) |
-| `{ env: { kind: "release", link: "client>server" } }` | They're ready again, oldest first. |
+| `{ env: { kind: "release", link: "client>server" } }` | They're ready again, oldest first. (`from` and `to` fields work too.) |
 | `{ env: { kind: "cut", between: ["client", "server"] } }` | Resets every open connection between the two: each side sees an aborted request, a stream reset, or a WebSocket close with code 1006. |
-| `{ env: { kind: "advance", by: { ms: N } \| "next" } }` | Moves `T` forward by `N` ms, or to the earliest pending timer. |
+| `{ env: { kind: "advance", by: { ms: N } \| { ns: N } \| "next" } }` | Moves `T` forward by `N` ms, by `N` nanoseconds, or to the earliest pending timer. `N` nanoseconds may be a whole number or a digit string. |
 | `{ env: { kind: "evict", node: "do:Inventory/concert-42" } }` | Drops the node's memory and keeps its storage, with no finalizers run. Its connections are reset and its pending actions end. |
 | `{ env: { kind: "restart", host: "edge" } }` | Respawns the host's process (module-level state really starts over), keeps its `dataDir` and the trial's `sharedDir`, resets its connections, and drops its dynamic nodes, which it finds again from their storage when they're next addressed. |
 
-An `env` action names nodes and hosts the system knows; anything else fails as `unknown-route`. The `env.hold(link)`, `env.release(link)`, `env.advance(ms)`, `env.cut(link)`, `env.restart(host)` and `env.evict(node)` builders return the same action objects.
+An `env` action names nodes and hosts the system knows; anything else fails as `unknown-route`.
+
+Raw actions and the builders are not the same surface. A raw `{ env: { kind: "advance", by: ... } }` action takes a number of ms, `{ ms }`, `{ ns }` or `"next"`, and a raw hold or release takes a `link` string or separate `from` and `to` fields. The builders take less: `env.advance(ms)` takes a number of ms only, so `"next"`, `{ ms: 5 }` and `{ ns: 5 }` fail there, and `env.hold(link)` and `env.release(link)` take a `"from>to"` string. `EnvPort.advance(ms)` is number-only in the same way, so `"next"` and `{ ns }` belong in the raw action that `choices` returns and the default `act` reads. The other builders return the plain action objects in the table: `env.hold(link)`, `env.release(link)`, `env.cut(link)`, `env.restart(host)` and `env.evict(node)`.
 
 ### Files the hosts share
 

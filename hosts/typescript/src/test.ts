@@ -33,7 +33,7 @@ import type { Schedule, ScheduleLog } from "./protocol.ts";
 import { raw, rawMacrotask } from "./system/raw.ts";
 import { extraProcesses } from "./processes.ts";
 import { isRing1Active } from "./system/tear-shm.ts";
-import { thrownMessage, thrownStack } from "./system/thrown.ts";
+import { thrownMessage, thrownStack, withCauses } from "./system/thrown.ts";
 import type { TimerKind, VirtualHostClock } from "./virtual-clock.ts";
 import { createVirtualClock, type VirtualClock } from "./system/contract.ts";
 import { type Choice, type Gen, choice, g, generated, isGen } from "./gen.ts";
@@ -1653,11 +1653,10 @@ export class LocalTrial {
 // ---------------------------------------------------------------------------------------------
 // Small shared helpers
 
-/** What was thrown, as a message; never throws, whatever the value. */
+/** What was thrown, as a message with its `cause` chain; never throws, whatever the value. */
 function errorMessage(err: unknown): string {
   try {
-    if (err instanceof Error && typeof err.message === "string") return err.message;
-    if (typeof err === "object" && err !== null && "message" in err && err.message != null) return String(err.message);
+    if (err instanceof Error && typeof err.message === "string") return withCauses(err.message, err);
   } catch {
     // Unreadable: thrownMessage says what it can.
   }

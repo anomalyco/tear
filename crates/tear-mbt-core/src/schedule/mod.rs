@@ -123,6 +123,91 @@ pub fn decisions_from_log(log: &ScheduleLog) -> Vec<ReplayDecision> {
         .collect()
 }
 
+/// One labelled deviation as a comparable key: its occurrence of the runnable set, that
+/// set as a multiset, and the task it ran (by name, counting duplicate names before it in
+/// the default order). The choice point index is not part of the key: host label lookup
+/// ignores it, so a deviation applied after other choice points still matches.
+type LabelledKey = (u32, Vec<String>, String, usize);
+
+fn labelled_key(d: &ReplayDecision) -> Option<LabelledKey> {
+    let among = d.among.as_ref()?;
+    let nth = d.nth?;
+    let pick = d.pick as usize;
+    let target = among.get(pick)?.clone();
+    let dup = among[..pick]
+        .iter()
+        .filter(|n| n.as_str() == target.as_str())
+        .count();
+    let mut set = among.clone();
+    set.sort();
+    Some((nth, set, target, dup))
+}
+
+/// The applied decisions as labelled keys, pick 0 included.
+///
+/// [`ScheduleLog::addressed`] keeps deviations only, so it drops a recorded deviation
+/// that resolves to the first task in this host's default order (the order swapped, so
+/// the named task now runs at pick 0). That task did run, so its occurrence counts here.
+/// Occurrences count every decision, as `addressed` does, deviations and defaults alike.
+fn applied_labelled_keys(applied: &ScheduleLog) -> Vec<Option<LabelledKey>> {
+    let mut seen: std::collections::BTreeMap<Vec<String>, u32> = std::collections::BTreeMap::new();
+    applied
+        .decisions
+        .iter()
+        .map(|d| {
+            let names: Vec<String> = d
+                .runnable
+                .iter()
+                .map(|id| applied.name(id).to_owned())
+                .collect();
+            let mut set = names.clone();
+            set.sort();
+            let nth = seen.entry(set.clone()).or_insert(0);
+            *nth += 1;
+            let nth = *nth;
+            if names.len() < 2 || names.iter().any(|n| n.len() > MAX_TASK_NAME_BYTES) {
+                return None;
+            }
+            let pick = d.pick as usize;
+            let target = names.get(pick)?.clone();
+            let dup = names[..pick]
+                .iter()
+                .filter(|n| n.as_str() == target.as_str())
+                .count();
+            Some((nth, set, target, dup))
+        })
+        .collect()
+}
+
+/// The first recorded decision addressed by label that `applied` did not make, if any.
+///
+/// A recorded decision matches only an applied one at the same occurrence of the same
+/// runnable names, running the same named task; the choice point index does not count,
+/// matching host label lookup. Index-addressed recorded decisions are not checked here.
+/// If another host applies the identical labelled deviation at the same occurrence, set,
+/// and target, no miss is detected; total choice points are not in the token.
+pub(crate) fn unmatched_labelled<'a>(
+    recorded: &'a [ReplayDecision],
+    applied: &ScheduleLog,
+) -> Option<&'a ReplayDecision> {
+    let mut keys: Vec<Option<LabelledKey>> = applied_labelled_keys(applied);
+    recorded.iter().find(|d| {
+        if d.among.is_none() {
+            return false;
+        }
+        let Some(key) = labelled_key(d) else {
+            return true;
+        };
+        match keys.iter().position(|k| k.as_ref() == Some(&key)) {
+            Some(i) => {
+                keys[i] = None;
+                false
+            }
+            None => true,
+        }
+    })
+}
+
 /// Adds one request's log to a step's log: its task ids are prefixed with `ordinal`, so
 /// requests that address different tasks under the same ids stay apart, and the deviations keep
 /// their place in the step.

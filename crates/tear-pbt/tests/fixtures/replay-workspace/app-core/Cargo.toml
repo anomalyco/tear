@@ -1,0 +1,27 @@
+[package]
+name = "app-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+tear-pbt = { path = "../../../.." }
+
+# Three tests whose crate names collide (`custom_dupe`, twice) or nearly do, so no name derived from
+# the crate name can tell them apart. `custom_dupe` also swaps the hyphen with its file.
+[[test]]
+name = "custom-dupe"
+path = "tests/custom_path.rs"
+
+[[test]]
+name = "custom_dupe"
+path = "tests/custom-dupe.rs"
+
+[[test]]
+name = "customxdupe"
+path = "tests/dupe_x.rs"
+
+# An example at a path that could as well hold a bin.
+[[example]]
+name = "custom-example"
+path = "src/custom_example.rs"

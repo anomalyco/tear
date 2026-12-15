@@ -9,9 +9,13 @@ use serde_json::{json, Value};
 use single::{choice, mismatch, runtime_log, Did, FakeApp};
 use tear_mbt_core::run::{HostCaps, HostError, Idle, Opened};
 use tear_mbt_core::schedule::ScheduleStrategy;
-use tear_mbt_core::tape::{decode_token, Tape};
+use tear_mbt_core::tape::{decode_token, StatefulTape, StepFrame, StepPhase, Tape, HOST_STREAM};
 use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, TestInfo};
-use tear_mbt_core::{replay_guided, run_guided, GuidedConfig};
+use tear_mbt_core::{
+    encode_token, is_stale_token, replay_guided, run_guided, shrink_token, GuidedConfig,
+    GuidedFailureKind, ReplayDecision,
+};
+use tear_pbt_core::{ChoiceAtom, PlainTape};
 use tear_protocol::{Schedule, StepScheduler, StepSchedulerOptions, Task};
 
 #[derive(Default)]
@@ -491,4 +495,390 @@ fn a_host_without_a_scheduler_is_never_sent_one() {
     );
     assert!(report.is_ok(), "{:?}", report.failure);
     assert_eq!(host.0.schedules_seen, 0);
+}
+
+fn labelled_deviation(at: u32, pick: u32, among: &[&str], nth: u32) -> ReplayDecision {
+    ReplayDecision {
+        at,
+        pick,
+        among: Some(among.iter().map(|s| (*s).to_owned()).collect()),
+        nth: Some(nth),
+    }
+}
+
+fn token_with_deviation(decision: ReplayDecision) -> String {
+    token_with_deviations(vec![decision])
+}
+
+fn token_with_deviations(decisions: Vec<ReplayDecision>) -> String {
+    let mut frame = StepFrame::new(
+        StepPhase::Fuzz,
+        ChoiceAtom::new(0, 1, 0),
+        PlainTape::default(),
+        Vec::new(),
+    );
+    frame.set_stream(HOST_STREAM, decisions);
+    encode_token(
+        1,
+        &Tape::Stateful(StatefulTape {
+            header: Default::default(),
+            steps: vec![frame],
+        }),
+    )
+}
+
+fn assert_stale(report: &tear_mbt_core::GuidedReport) {
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("an unmatched recorded deviation must not pass cleanly");
+    assert_eq!(failure.origin.operator, "error:choices", "{failure:?}");
+    assert_eq!(failure.step, Some(0));
+    match &failure.kind {
+        GuidedFailureKind::Error { phase, message, .. } => {
+            assert!(is_stale_token(phase, message), "{message}");
+        }
+        other => panic!("expected a stale-token error, got {other:?}"),
+    }
+}
+
+/// Catches: replay reporting a pass when the recorded deviation's occurrence never happens
+/// on this host, because its scheduler quietly ran the default order instead.
+#[test]
+fn a_recorded_deviation_at_an_occurrence_the_host_never_reaches_is_stale() {
+    let token = token_with_deviation(labelled_deviation(0, 1, &["safe", "poison"], 2));
+    let mut host = single::Adapter::new(Poison::default());
+    let report = replay_guided(&mut host, &token, &config()).expect("a token");
+    assert_stale(&report);
+    let returned = report
+        .failure
+        .as_ref()
+        .expect("the stale failure")
+        .replay_token
+        .clone();
+    let mut again = single::Adapter::new(Poison::default());
+    let second = replay_guided(&mut again, &returned, &config()).expect("a token");
+    assert_stale(&second);
+}
+
+/// Catches: a replay whose second recorded occurrence is unreachable returning a token
+/// holding only the first deviation, which then passes on replay.
+#[test]
+fn a_replay_with_an_unreachable_second_occurrence_returns_a_token_that_is_still_stale() {
+    let token = token_with_deviations(vec![
+        labelled_deviation(0, 1, &["safe", "poison"], 1),
+        labelled_deviation(1, 1, &["safe", "poison"], 2),
+    ]);
+    let mut host = single::Adapter::new(Poison::default());
+    let report = replay_guided(&mut host, &token, &config().with_bug(None)).expect("a token");
+    assert_stale(&report);
+    let returned = report
+        .failure
+        .as_ref()
+        .expect("the stale failure")
+        .replay_token
+        .clone();
+    let mut again = single::Adapter::new(Poison::default());
+    let second = replay_guided(&mut again, &returned, &config().with_bug(None)).expect("a token");
+    assert_stale(&second);
+}
+
+/// Catches: shrink spending trials on a stale initial replay and returning a token
+/// that passes, because the unmatched deviation was dropped from the effective tape.
+#[test]
+fn shrinking_a_stale_token_spends_no_trials_and_returns_a_still_stale_token() {
+    let token = token_with_deviations(vec![
+        labelled_deviation(0, 1, &["safe", "poison"], 1),
+        labelled_deviation(1, 1, &["safe", "poison"], 2),
+    ]);
+    let mut host = single::Adapter::new(Poison::default());
+    let shrunk = shrink_token(&mut host, &token, &config().with_bug(None))
+        .expect("a token")
+        .expect("the stale failure is kept");
+    assert_eq!(shrunk.shrink_trials, 0, "{shrunk:?}");
+    match &shrunk.kind {
+        GuidedFailureKind::Error { phase, message, .. } => {
+            assert!(is_stale_token(phase, message), "{message}");
+        }
+        other => panic!("expected a stale-token error, got {other:?}"),
+    }
+    let mut again = single::Adapter::new(Poison::default());
+    let second =
+        replay_guided(&mut again, &shrunk.replay_token, &config().with_bug(None)).expect("a token");
+    assert_stale(&second);
+}
+
+/// Catches: a recorded deviation that resolves to pick 0 when this host's default
+/// order is swapped being reported stale, because the applied log drops pick 0.
+#[test]
+fn a_recorded_deviation_resolving_to_pick_zero_in_a_swapped_order_is_not_stale() {
+    let token = token_with_deviation(labelled_deviation(0, 1, &["poison", "safe"], 1));
+    let mut host = single::Adapter::new(Poison::default());
+    let report = replay_guided(&mut host, &token, &config()).expect("a token");
+    assert!(
+        report.is_ok(),
+        "the swapped order runs safe at pick 0: {:?}",
+        report.failure
+    );
+    assert!(!host.0.poisoned, "safe ran");
+}
+
+/// The matching control for the occurrence test above: the same host and token shape at the
+/// occurrence it does reach still reproduces the planted failure.
+#[test]
+fn a_matching_recorded_deviation_still_reproduces_its_failure() {
+    let token = token_with_deviation(labelled_deviation(0, 1, &["safe", "poison"], 1));
+    let mut host = single::Adapter::new(Poison::default());
+    let report = replay_guided(&mut host, &token, &config()).expect("a token");
+    let failure = report.failure.expect("the poison task runs");
+    assert_eq!(failure.origin.operator, "assert:poison-ran:variant:poison");
+    assert!(!matches!(
+        &failure.kind,
+        GuidedFailureKind::Error { phase, message, .. } if is_stale_token(phase, message)
+    ));
+}
+
+/// Catches: a renamed task label silently dropping the recorded deviation on replay.
+#[test]
+fn a_recorded_deviation_whose_label_was_renamed_is_stale() {
+    let token = token_with_deviation(labelled_deviation(0, 1, &["safe", "rebate"], 1));
+    let mut host = single::Adapter::new(Poison::default());
+    let report = replay_guided(&mut host, &token, &config()).expect("a token");
+    assert_stale(&report);
+}
+
+/// A host that presents an audit pair before the race pair its token recorded first.
+/// The audit and race tasks carry distinct ids, so neither pair overwrites the
+/// other's labels in the log.
+#[derive(Default)]
+struct AuditFirst {
+    closed: bool,
+    ran: String,
+}
+
+impl FakeApp for AuditFirst {
+    fn test(&self) -> TestInfo {
+        TestInfo {
+            id: "audit".to_owned(),
+            description: None,
+            max_steps: Some(3),
+            bug: None,
+            services: None,
+            hosts: vec!["app".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn caps(&self) -> HostCaps {
+        HostCaps { schedules: true }
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        Ok(vec![choice(json!({ "kind": "work" }))])
+    }
+
+    fn act(&mut self, _action: &Value, schedule: Option<&Schedule>) -> Result<Did, HostError> {
+        let mut sched = StepScheduler::new(StepSchedulerOptions::default());
+        sched.begin(schedule.cloned());
+        let audit = [
+            Task::new("a1").labeled("audit-a"),
+            Task::new("a2").labeled("audit-b"),
+        ];
+        sched.pick(&audit);
+        let race = [
+            Task::new("1").labeled("charge"),
+            Task::new("2").labeled("cashback"),
+        ];
+        let pick = sched.pick(&race);
+        self.ran = race[pick].label.clone().unwrap_or_default();
+        Ok(Did {
+            result: json!({ "ran": self.ran.clone() }),
+            log: Some(sched.log()),
+            ..Did::default()
+        })
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+    }
+}
+
+/// Catches: a labelled deviation the host applied at a later choice point, after an
+/// audit pair with distinct ids, being reported stale because its choice point index
+/// shifted. Host label lookup ignores that index, so the match must ignore it too.
+#[test]
+fn a_recorded_deviation_applied_at_a_later_choice_point_is_not_stale() {
+    let token = token_with_deviation(labelled_deviation(0, 1, &["charge", "cashback"], 1));
+    let mut host = single::Adapter::new(AuditFirst::default());
+    let report = replay_guided(
+        &mut host,
+        &token,
+        &GuidedConfig::new()
+            .with_test("audit")
+            .with_seed(1)
+            .with_runs(1)
+            .with_bug(None),
+    )
+    .expect("a token");
+    assert!(
+        report.is_ok(),
+        "the scheduler picks cashback by label: {:?}",
+        report.failure
+    );
+    assert_eq!(host.0.ran, "cashback");
+}
+/// A host whose single-task steps report `forced: 1` with `decisions: []` (as sent over
+/// `HostScheduleChannel`) and whose 7-task race fails when the last pair swaps at choice point 5.
+#[derive(Default)]
+struct ForcedBeforeRace {
+    script: Vec<usize>,
+    step: usize,
+    bug: bool,
+    ready: bool,
+    swapped: bool,
+    points_seen: Vec<Option<u32>>,
+}
+
+const FORCED_PCT_BUG: &str = "late-swap";
+
+impl ForcedBeforeRace {
+    fn run_tasks(sched: &mut StepScheduler, count: usize) -> Vec<usize> {
+        let mut remaining: Vec<(usize, Task)> = (0..count)
+            .map(|i| {
+                (
+                    i,
+                    Task::new((i + 1).to_string()).labeled(format!("task-{i}")),
+                )
+            })
+            .collect();
+        let mut order = Vec::with_capacity(count);
+        while !remaining.is_empty() {
+            let tasks: Vec<Task> = remaining.iter().map(|(_, t)| t.clone()).collect();
+            let (idx, _) = remaining.remove(sched.pick(&tasks));
+            order.push(idx);
+        }
+        order
+    }
+}
+
+impl FakeApp for ForcedBeforeRace {
+    fn test(&self) -> TestInfo {
+        TestInfo {
+            bug: Some(FORCED_PCT_BUG.to_owned()),
+            ..single::info("forced-before-race", 4)
+        }
+    }
+
+    fn caps(&self) -> HostCaps {
+        HostCaps { schedules: true }
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, bug: Option<&str>) -> Result<Opened, HostError> {
+        self.bug = bug == Some(FORCED_PCT_BUG);
+        self.step = 0;
+        self.ready = false;
+        self.swapped = false;
+        Ok(Opened::default())
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        if !self.script.is_empty() {
+            return Ok(self.script.get(self.step).map_or_else(Vec::new, |&n| {
+                vec![choice(json!({ "kind": "step", "tasks": n }))]
+            }));
+        }
+        Ok(if !self.ready {
+            vec![choice(json!({ "kind": "prepare", "tasks": 1 }))]
+        } else {
+            vec![
+                choice(json!({ "kind": "single", "tasks": 1 })),
+                choice(json!({ "kind": "race", "tasks": 7 })),
+            ]
+        })
+    }
+
+    fn act(&mut self, action: &Value, schedule: Option<&Schedule>) -> Result<Did, HostError> {
+        if let Some(Schedule::Strategy { points, .. }) = schedule {
+            self.points_seen.push(*points);
+        }
+        let mut sched = StepScheduler::new(StepSchedulerOptions::default());
+        sched.begin(schedule.cloned());
+        let tasks = action["tasks"].as_u64().expect("tasks") as usize;
+        match action["kind"].as_str() {
+            Some("prepare") => self.ready = true,
+            Some("race") => self.ready = false,
+            _ => {}
+        }
+        let order = Self::run_tasks(&mut sched, tasks);
+        self.step += 1;
+        self.swapped |= order == [0, 1, 2, 3, 4, 6, 5];
+        let log = sched.log();
+        let log =
+            (!log.decisions.is_empty() || log.forced > 0 || !log.labels.is_empty()).then_some(log);
+        Ok(Did {
+            result: json!({ "order": order }),
+            log,
+            ..Did::default()
+        })
+    }
+
+    fn check(&mut self) -> Vec<FailureWire> {
+        if self.bug && self.swapped {
+            return vec![mismatch("late-swap", &json!(false), &json!(true))];
+        }
+        Vec::new()
+    }
+}
+
+fn forced_pct_config() -> GuidedConfig<'static> {
+    GuidedConfig::new()
+        .with_test("forced-before-race")
+        .with_seed(11)
+        .with_runs(60)
+        .with_max_steps(4)
+        .with_bug(Some(FORCED_PCT_BUG.to_owned()))
+        .with_schedule(ScheduleStrategy::pct(2))
+}
+
+#[test]
+fn pct_keeps_its_estimate_across_steps_with_only_forced_picks() {
+    let mut host = single::Adapter::new(ForcedBeforeRace::default());
+    let failure = run_guided(&mut host, &forced_pct_config())
+        .failure
+        .expect("pct reaches choice point 5 after a forced-only setup step");
+    assert!(failure.origin.operator.starts_with("assert:late-swap"));
+    assert_eq!(failure.steps.len(), 2);
+    assert_eq!(deviations(&failure.replay_token), 1);
+
+    let mut replay = single::Adapter::new(ForcedBeforeRace::default());
+    let again =
+        replay_guided(&mut replay, &failure.replay_token, &forced_pct_config()).expect("a token");
+    assert_eq!(again.failure.map(|f| f.origin), Some(failure.origin));
+
+    let mut clean = single::Adapter::new(ForcedBeforeRace::default());
+    assert!(run_guided(&mut clean, &forced_pct_config().with_bug(None)).is_ok());
+}
+
+#[test]
+fn pct_sends_the_choice_points_of_the_last_step_that_had_any() {
+    let mut host = single::Adapter::new(ForcedBeforeRace {
+        script: vec![1, 7, 1, 6, 1, 6],
+        ..ForcedBeforeRace::default()
+    });
+    let report = run_guided(
+        &mut host,
+        &GuidedConfig::new()
+            .with_test("forced-before-race")
+            .with_seed(11)
+            .with_runs(1)
+            .with_max_steps(6)
+            .with_schedule(ScheduleStrategy::pct(2)),
+    );
+    assert!(report.is_ok(), "{:?}", report.failure);
+    assert_eq!(
+        host.0.points_seen,
+        vec![None, None, Some(6), Some(6), Some(5), Some(5)]
+    );
 }

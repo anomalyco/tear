@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { TASK_EPOCH_MS, TaskHostScheduler } from "../src/index.ts";
 import type { Schedule } from "../src/protocol.ts";
 import { addressed } from "../src/schedule.ts";
@@ -308,6 +311,123 @@ describe("TaskHostScheduler", () => {
     expect(await running).toBe("ok");
     expect(await settled).toEqual({ settled: true, reason: "idle", pendingIo: [], nextTimerNs: null });
     expect(done).toEqual(["main", "trailing"]);
+  });
+
+  test("a picked task may await local I/O (crypto.subtle.digest)", async () => {
+    const sched = new TaskHostScheduler();
+    const data = new Uint8Array(8 * 1024 * 1024);
+    const value = await sched.run(() =>
+      sched.defer("hash", async () => {
+        const digest = await crypto.subtle.digest("SHA-256", data);
+        return digest.byteLength;
+      }),
+    );
+    expect(value).toBe(32);
+  });
+
+  test("a picked task may await local I/O (fs.promises.readFile)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tear-tasks-"));
+    try {
+      const file = join(dir, "data");
+      const data = new Uint8Array(8 * 1024 * 1024);
+      await writeFile(file, data);
+      const sched = new TaskHostScheduler();
+      const size = await sched.run(() =>
+        sched.defer("read", async () => (await readFile(file)).byteLength),
+      );
+      expect(size).toBe(data.byteLength);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a picked task past the io deadline fails naming its label", async () => {
+    const sched = new TaskHostScheduler({ ioDeadlineMs: 25 });
+    const stuck = sched.defer("never-settles", () => new Promise<never>(() => {}));
+    await expect(sched.run(() => stuck)).rejects.toThrow(/never-settles/);
+  });
+
+  test("settle joining a run whose picked task hits the io deadline reports io unsettled", async () => {
+    const sched = new TaskHostScheduler({ ioDeadlineMs: 100 });
+    const stuck = sched.defer("stuck", () => new Promise<never>(() => {}));
+    const began = performance.now();
+    const running = sched.run(() => stuck);
+    const settling = sched.settle();
+    const [runErr, out] = await Promise.all([
+      running.then(
+        () => null,
+        (err: unknown) => err,
+      ),
+      settling,
+    ]);
+    expect(performance.now() - began).toBeGreaterThanOrEqual(90);
+    expect(runErr).toBeInstanceOf(Error);
+    expect((runErr as Error).message).toContain("blocked (io) after 100 ms: active: stuck");
+    expect(out).toEqual({ settled: false, reason: "io", pendingIo: ["stuck"], nextTimerNs: null });
+  });
+
+  test("run's io wait deadline is not reset by activity from another run", async () => {
+    const sched = new TaskHostScheduler({ ioDeadlineMs: 200 });
+    const stuck = sched.defer("stuck", () => new Promise<never>(() => {}));
+    const began = performance.now();
+    const slow = sched.run(() => stuck);
+    // A peer run settling on a real timer bumps activity partway through the stall.
+    const peer = sched.run(() => new Promise<void>((resolve) => setTimeout(resolve, 150)));
+    try {
+      const err = await slow.then(
+        () => null,
+        (e: unknown) => e,
+      );
+      const elapsed = performance.now() - began;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain("blocked (io) after 200 ms: active: stuck");
+      expect(elapsed).toBeLessThan(320);
+    } finally {
+      await peer;
+    }
+  });
+
+  test("settle returns idle immediately with a picked task awaiting a later gate", async () => {
+    const sched = new TaskHostScheduler();
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let started = false;
+    const task = sched.defer("waiter", async () => {
+      started = true;
+      await gate;
+      return "done";
+    });
+    const began = performance.now();
+    const out = await sched.settle();
+    expect(performance.now() - began).toBeLessThan(1_000);
+    expect(started).toBe(true);
+    expect(out).toEqual({ settled: true, reason: "idle", pendingIo: [], nextTimerNs: null });
+    open();
+    expect(await task).toBe("done");
+    expect(await sched.settle()).toEqual({ settled: true, reason: "idle", pendingIo: [], nextTimerNs: null });
+  });
+
+  test("settle returns idle immediately with a picked task awaiting a held task", async () => {
+    const sched = new TaskHostScheduler();
+    sched.hold("link:");
+    const held = sched.defer("link:delayed", () => 1);
+    void sched.defer("waiter", () => held);
+    const began = performance.now();
+    const out = await sched.settle();
+    expect(performance.now() - began).toBeLessThan(1_000);
+    expect(out).toEqual({ settled: true, reason: "idle", pendingIo: ["link:delayed"], nextTimerNs: null });
+  });
+
+  test("run fails blocked (idle) when a picked task awaits a held task", async () => {
+    const sched = new TaskHostScheduler();
+    sched.hold("link:");
+    const held = sched.defer("link:delayed", () => 1);
+    const waiter = sched.defer("waiter", () => held);
+    const began = performance.now();
+    await expect(sched.run(() => waiter)).rejects.toThrow("blocked (idle)");
+    expect(performance.now() - began).toBeLessThan(1_000);
   });
 
   test("teardown drops pending tasks and sleeps without unhandled rejections", async () => {

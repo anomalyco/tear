@@ -225,6 +225,52 @@ export function mount(root: HTMLElement) { root.textContent = ""; }
     expect(error).not.toBe("Bundle failed");
   });
 
+  test("a top-level await that throws is the listing's error, with its cause chain", async () => {
+    const file = put(
+      "startup.tear.ts",
+      'import { test } from "@tear/mbt";\n' +
+        'await Promise.reject(new Error("service did not start", { cause: Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" }) }));\n' +
+        'export default test({ id: "m", choices: () => [] });\n',
+    );
+    const { out } = await list(file);
+    expect(out["error"]).toBe("service did not start\ncaused by: connect refused (code ECONNREFUSED)");
+  });
+
+  test("an AggregateError thrown at load lists each error with its causes, then its own", async () => {
+    const file = put(
+      "aggregate.tear.ts",
+      'import { test } from "@tear/mbt";\n' +
+        'throw new AggregateError([new Error("one", { cause: new Error("why one") }), new Error("two")], "many failures", { cause: new Error("root cause") });\n' +
+        'export default test({ id: "m", choices: () => [] });\n',
+    );
+    const { out } = await list(file);
+    expect(out["error"]).toBe("one\ncaused by: why one\ntwo\ncaused by: root cause");
+  });
+
+  test("a failed build's logs keep each entry's cause", async () => {
+    const file = put(
+      "logs.tear.ts",
+      'import { test } from "@tear/mbt";\n' +
+        'throw { success: false, logs: [{ message: "bad import", cause: { message: "not found", code: "ENOENT" } }, { message: "second" }] };\n' +
+        'export default test({ id: "m", choices: () => [] });\n',
+    );
+    const { out } = await list(file);
+    expect(out["error"]).toBe("bad import\ncaused by: not found (code ENOENT)\nsecond");
+  });
+
+  test("a load error with a long message and a cause stays within the cap", async () => {
+    const file = put(
+      "long.tear.ts",
+      'import { test } from "@tear/mbt";\n' +
+        'throw new Error("x".repeat(5000), { cause: new Error("the cause") });\n' +
+        'export default test({ id: "m", choices: () => [] });\n',
+    );
+    const { out } = await list(file);
+    const error = out["error"] as string;
+    expect(error).toHaveLength(4096);
+    expect(error.endsWith("…")).toBe(true);
+  });
+
   test("a file with no tests says what to export", async () => {
     const file = put("empty.tear.ts", "export const helper = 1;\n");
     const { out } = await list(file);

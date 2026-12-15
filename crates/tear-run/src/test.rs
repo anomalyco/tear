@@ -187,16 +187,20 @@ pub struct ReplayDivergence {
     /// A JSON Pointer within `field`, when the difference is inside a value.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub path: String,
-    pub first: Value,
-    pub second: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second: Option<Value>,
 }
 
 impl ReplayDivergence {
     /// One line naming the first difference: its step (or frame) and the field that differed.
     pub fn describe(&self) -> String {
+        let first = format_divergence_value(self.first.as_ref());
+        let second = format_divergence_value(self.second.as_ref());
         if self.field == "replyFrame" {
             let frame = self.path.parse::<usize>().map_or(0, |i| i + 1);
-            return format!("reply frame {frame}: {} -> {}", self.first, self.second);
+            return format!("reply frame {frame}: {first} -> {second}");
         }
         let at = self
             .step
@@ -206,7 +210,14 @@ impl ReplayDivergence {
         } else {
             format!("{}.{}", self.field, self.path)
         };
-        format!("{at} {field}: {} -> {}", self.first, self.second)
+        format!("{at} {field}: {first} -> {second}")
+    }
+}
+
+fn format_divergence_value(value: Option<&Value>) -> String {
+    match value {
+        Some(v) => v.to_string(),
+        None => "(missing)".to_owned(),
     }
 }
 
@@ -478,8 +489,8 @@ fn replay_divergence(
             step: Some(shared),
             field: "steps".to_owned(),
             path: "length".to_owned(),
-            first: json!(first.steps.len()),
-            second: json!(second.steps.len()),
+            first: Some(json!(first.steps.len())),
+            second: Some(json!(second.steps.len())),
         });
     }
     for (field, a, b) in [
@@ -520,8 +531,8 @@ fn replay_divergence(
                 step: None,
                 field: "replyFrame".to_owned(),
                 path: i.to_string(),
-                first: json!(first_wire[i]),
-                second: json!(second_wire[i]),
+                first: Some(json!(first_wire[i])),
+                second: Some(json!(second_wire[i])),
             });
         }
     }
@@ -530,8 +541,8 @@ fn replay_divergence(
             step: None,
             field: "replyFrames".to_owned(),
             path: "length".to_owned(),
-            first: json!(first_wire.len()),
-            second: json!(second_wire.len()),
+            first: Some(json!(first_wire.len())),
+            second: Some(json!(second_wire.len())),
         });
     }
     None
@@ -957,8 +968,30 @@ mod tests {
         assert_eq!(divergence.step, Some(0));
         assert_eq!(divergence.field, "reply");
         assert_eq!(divergence.path, "n");
-        assert_eq!(divergence.first, json!(1));
-        assert_eq!(divergence.second, json!(2));
+        assert_eq!(divergence.first, Some(json!(1)));
+        assert_eq!(divergence.second, Some(json!(2)));
         assert_eq!(divergence.describe(), "step 1 reply.n: 1 -> 2");
+    }
+
+    #[test]
+    fn a_null_field_vs_missing_field_is_still_a_divergence() {
+        let mut first = report();
+        first.steps = vec![step(json!({ "a": null }))];
+        let mut second = report();
+        second.steps = vec![step(json!({}))];
+        let divergence =
+            replay_divergence(&first, &second, &[1], &[1]).expect("null vs missing key diverges");
+        assert_eq!(divergence.step, Some(0));
+        assert_eq!(divergence.field, "reply");
+        assert_eq!(divergence.path, "a");
+        assert_eq!(divergence.first, Some(Value::Null));
+        assert_eq!(divergence.second, None);
+        assert_eq!(divergence.describe(), "step 1 reply.a: null -> (missing)");
+
+        let reverse =
+            replay_divergence(&second, &first, &[1], &[1]).expect("missing key vs null diverges");
+        assert_eq!(reverse.first, None);
+        assert_eq!(reverse.second, Some(Value::Null));
+        assert_eq!(reverse.describe(), "step 1 reply.a: (missing) -> null");
     }
 }

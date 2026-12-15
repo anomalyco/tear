@@ -5,6 +5,8 @@
  * acknowledged batch (at-least-once delivery).
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { deserializeStructured, serializeStructured } from "../src/codec.ts";
+import { makeBatch } from "../src/queues.ts";
 import { log } from "./fixtures/log.ts";
 import { MS, Rig, T0, fixtureHost } from "./helpers.ts";
 
@@ -62,4 +64,32 @@ test("the model redelivers the last acknowledged batch: the consumer sees it aga
   expect(log).toEqual(["jobs:kv:1", "jobs:kv:2"]);
   const nothing = await rig.act("worker", { kind: "redeliver", queue: "jobs-dead" });
   expect(nothing.ok && "result" in nothing && nothing.result).toEqual({ redelivered: 0 });
+});
+
+test("bytes messages decode to an exact-length ArrayBuffer without slab leakage", () => {
+  const payload = new Uint8Array([1, 2, 3]);
+  const { batch } = makeBatch(
+    "jobs",
+    [
+      {
+        id: "1",
+        timestampMs: 0,
+        contentType: "bytes",
+        body: Buffer.from(payload).toString("base64"),
+        attempts: 1,
+      },
+    ],
+    0,
+  );
+  const body = batch.messages[0]!.body as ArrayBuffer;
+  expect(body).toBeInstanceOf(ArrayBuffer);
+  expect(body.byteLength).toBe(3);
+  expect(Array.from(new Uint8Array(body))).toEqual([1, 2, 3]);
+});
+
+test("structured clone preserves Invalid Date across JSON serialization", () => {
+  const encoded = serializeStructured(new Date(NaN));
+  const decoded = deserializeStructured(encoded) as Date;
+  expect(decoded).toBeInstanceOf(Date);
+  expect(Number.isNaN(decoded.getTime())).toBe(true);
 });

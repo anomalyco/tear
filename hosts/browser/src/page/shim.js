@@ -297,6 +297,7 @@
   W.__tearReport = report;
   const escape = (api, destination) => report({ t: "escape", kind: "unhooked-traffic", api, destination });
   const escapeTime = (api, destination) => report({ t: "escape", kind: "unhooked-time", api, destination });
+  const escapeWebGpu = () => report({ t: "escape", kind: "webgpu-refused", api: "WebGPU", destination: "navigator.gpu" });
   W.__tearEscapeTime = escapeTime;
   const failure = (err) => report({ t: "error", message: err && typeof err === "object" && "message" in err ? String(err.message) : String(err), stack: err && typeof err === "object" && "stack" in err ? String(err.stack) : "" });
   W.__tearFail = failure;
@@ -2826,13 +2827,44 @@
   if ("AudioContext" in W) W.AudioContext = blockTimeCtor("AudioContext", () => "live Web Audio clock");
   if ("webkitAudioContext" in W) W.webkitAudioContext = blockTimeCtor("webkitAudioContext", () => "live Web Audio clock");
   if (W.navigator && "sendBeacon" in W.navigator) define(W.navigator, "sendBeacon", (u) => { escape("navigator.sendBeacon", String(u || "")); return false; });
-  if (W.navigator && "gpu" in W.navigator) getter(W.navigator, "gpu", () => { escape("WebGPU", "navigator.gpu"); throw new DOMException("WebGPU is blocked by tear", "SecurityError"); });
+  // WebGPU: real GPU work completes on real time outside the virtual clock, so it cannot run
+  // here. But merely probing for it is read-only feature detection: by default the page sees a
+  // GPU-less machine (`navigator.gpu` present, `requestAdapter()` resolves null) and takes its
+  // CPU fallback, instead of failing the trial before any step runs.
+  if (W.navigator) {
+    const webgpu = cfg.webgpu || "gpu-less";
+    if (webgpu === "refuse") {
+      if ("gpu" in W.navigator) getter(W.navigator, "gpu", () => { escapeWebGpu(); throw new DOMException("the page used WebGPU (navigator.gpu), which webgpu: \"refuse\" refuses", "SecurityError"); });
+    } else if (webgpu === "absent") {
+      try { if (W.Navigator && W.Navigator.prototype) delete W.Navigator.prototype.gpu; } catch {}
+      if ("gpu" in W.navigator) getter(W.navigator, "gpu", () => undefined);
+    } else {
+      define(W.navigator, "gpu", Object.freeze({
+        requestAdapter: () => Promise.resolve(null),
+        getPreferredCanvasFormat: () => "rgba8unorm",
+        wgslLanguageFeatures: new Set(),
+      }));
+    }
+  }
   try {
     if (W.navigator && W.navigator.serviceWorker && typeof W.navigator.serviceWorker.register === "function") {
-      define(W.navigator.serviceWorker, "register", (u) => {
+      // "stub" (browser({ serviceWorkers: "stub" })): a best-effort registration the page catches
+      // rejects plainly and records no escape. The default records the escape before rejecting,
+      // so even a caught registration fails the trial. Define on the prototype too, so calling
+      // ServiceWorkerContainer.prototype.register directly is not a bypass.
+      const register = (u) => {
+        if (cfg.serviceWorkers === "stub") {
+          return Promise.reject(new DOMException("ServiceWorker is stubbed by tear (serviceWorkers: \"stub\")", "SecurityError"));
+        }
         escape("serviceWorker", String(u || ""));
         return Promise.reject(new DOMException("ServiceWorker is blocked by tear (unhooked-traffic)", "SecurityError"));
-      });
+      };
+      // Prototype first: a throwing instance define must not skip it (the instance patch is
+      // redundant once the prototype is patched).
+      if (W.ServiceWorkerContainer && W.ServiceWorkerContainer.prototype) {
+        define(W.ServiceWorkerContainer.prototype, "register", register);
+      }
+      define(W.navigator.serviceWorker, "register", register);
     }
   } catch {}
   try {

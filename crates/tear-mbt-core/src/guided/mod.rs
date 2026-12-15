@@ -410,6 +410,16 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
     report
 }
 
+/// Whether a failure is a replay stopping on a token that no longer fits, rather than
+/// a failure the token recorded.
+fn stale_failure(kind: &GuidedFailureKind) -> bool {
+    matches!(
+        kind,
+        GuidedFailureKind::Error { phase, message, .. }
+            if crate::tape_walk::is_stale_token(phase, message)
+    )
+}
+
 async fn replay_tape(
     port: &mut Port,
     cfg: &GuidedConfig<'_>,
@@ -440,7 +450,14 @@ async fn replay_tape(
     report.boot_snapshot = outcome.boot_snapshot;
     report.masked_bugs = outcome.masked_bugs;
     report.masked_issues = outcome.masked_issues;
-    let token = encode_token(seed, &Tape::Stateful(outcome.effective_tape));
+    // A stale replay keeps the recorded tape as its token: the effective tape holds
+    // only what this host applied, so encoding it would drop the part that did not
+    // fit and the returned token would pass on replay.
+    let token = if outcome.failure.as_ref().is_some_and(stale_failure) {
+        encode_token(seed, &Tape::Stateful(tape.clone()))
+    } else {
+        encode_token(seed, &Tape::Stateful(outcome.effective_tape))
+    };
     report.last_replay_token = Some(token);
     report.steps = outcome.steps;
     if let Some(kind) = outcome.failure {
@@ -490,6 +507,24 @@ async fn shrink_tape(
     let origin = kind.origin(&test_id);
     let unshrunk_steps = initial.steps.len();
     let found_step = kind.step();
+    if stale_failure(&kind) {
+        // A stale token has no recorded failure to shrink: every candidate is
+        // non-failing by construction, and the effective tape would drop the
+        // unmatched recorded deviation. Keep the stale failure, spend no trials,
+        // and return the recorded tape so its token is stale on replay again.
+        return Some(GuidedFailure {
+            seed,
+            kind,
+            origin,
+            steps: initial.steps,
+            replay_token: encode_token(seed, &Tape::Stateful(tape)),
+            unshrunk_steps,
+            shrink_trials: 0,
+            run_index: 0,
+            step: found_step,
+            elapsed_ms: 0,
+        });
+    }
     let (best, _, _) = shrink_trial(port, cfg, &info, seed, origin.clone(), initial).await;
     let best = best?;
     Some(GuidedFailure {
@@ -536,7 +571,7 @@ async fn shrink_trial(
         &origin,
         sched_budget,
         async |cand: &StatefulTape| {
-            eval_candidate(port, cfg, info, seed, max_steps, concurrency, &origin, cand).await
+            eval_candidate(port, cfg, info, seed, max_steps, concurrency, cand).await
         },
     )
     .await;
@@ -546,7 +581,7 @@ async fn shrink_trial(
         &origin,
         cfg.shrink_config,
         async |cand: &StatefulTape| {
-            eval_candidate(port, cfg, info, seed, max_steps, concurrency, &origin, cand).await
+            eval_candidate(port, cfg, info, seed, max_steps, concurrency, cand).await
         },
     )
     .await;
@@ -556,7 +591,7 @@ async fn shrink_trial(
         &origin,
         sched_budget,
         async |cand: &StatefulTape| {
-            eval_candidate(port, cfg, info, seed, max_steps, concurrency, &origin, cand).await
+            eval_candidate(port, cfg, info, seed, max_steps, concurrency, cand).await
         },
     )
     .await;
@@ -576,17 +611,7 @@ async fn shrink_trial(
             &sec_origin,
             sec_cfg,
             async |cand: &StatefulTape| {
-                eval_candidate(
-                    port,
-                    cfg,
-                    info,
-                    seed,
-                    max_steps,
-                    concurrency,
-                    &sec_origin,
-                    cand,
-                )
-                .await
+                eval_candidate(port, cfg, info, seed, max_steps, concurrency, cand).await
             },
         )
         .await;
@@ -596,17 +621,7 @@ async fn shrink_trial(
             &sec_origin,
             sec_cfg.max_trials / 4,
             async |cand: &StatefulTape| {
-                eval_candidate(
-                    port,
-                    cfg,
-                    info,
-                    seed,
-                    max_steps,
-                    concurrency,
-                    &sec_origin,
-                    cand,
-                )
-                .await
+                eval_candidate(port, cfg, info, seed, max_steps, concurrency, cand).await
             },
         )
         .await;
@@ -636,7 +651,6 @@ async fn eval_candidate(
     seed: u64,
     max_steps: usize,
     concurrency: usize,
-    target: &FailureOrigin,
     cand: &StatefulTape,
 ) -> CandidateOutcome<StatefulTape, ShrinkPayload> {
     let res = run_single_trial(
@@ -654,14 +668,17 @@ async fn eval_candidate(
             effective_tape: res.effective_tape,
         },
         Some(fk) => {
-            let origins = fk.origins(&info.id);
-            let cand_origin = if origins.contains(target) {
-                target.clone()
-            } else {
-                origins[0].clone()
-            };
+            // Any stale token did not reproduce the target failure; it is not a second
+            // bug to harvest. This intercept matches the stale error kind generally.
+            if stale_failure(&fk) {
+                return CandidateOutcome::NonFailing {
+                    effective_tape: res.effective_tape,
+                };
+            }
+            // The candidate's primary identity only. Rewriting it to a target that is
+            // merely also present would claim an origin the replayed token does not have.
             CandidateOutcome::Failed {
-                origin: cand_origin,
+                origin: fk.origin(&info.id),
                 effective_tape: res.effective_tape,
                 value: ShrinkPayload {
                     kind: fk,
@@ -848,12 +865,190 @@ mod tests {
         }
     }
 
+    /// Sabotage breaks `state` on /z only when armed and a > 0, on /a and /z when unarmed
+    /// with a > 0 and z > 0, and on /a only when unarmed with a > 0 and z == 0. With a == 0
+    /// it passes either way. The choices always offer the same four actions in the same
+    /// order, so a tape frame names an action in every state; only the weights steer
+    /// exploration toward inc-a, inc-z, arm, sabotage.
+    #[derive(Default)]
+    struct PrimaryShiftHost {
+        a: i64,
+        z: i64,
+        armed: bool,
+    }
+
+    impl PrimaryShiftHost {
+        fn state(&self) -> Value {
+            json!({ "a": self.a, "z": self.z, "armed": self.armed })
+        }
+
+        fn choices(&self) -> Vec<ChoiceWire> {
+            let weights = if self.armed {
+                [1, 1, 1, 1_000]
+            } else if self.a > 0 && self.z > 0 {
+                [1, 1, 1_000, 1]
+            } else if self.a > 0 {
+                [1, 1_000, 1, 1]
+            } else {
+                [1_000, 1, 1, 1]
+            };
+            ["inc-a", "inc-z", "arm", "sabotage"]
+                .iter()
+                .zip(weights)
+                .map(|(kind, weight)| ChoiceWire::Exact {
+                    weight: Some(weight),
+                    action: serde_json::value::to_raw_value(&json!({ "kind": kind })).unwrap(),
+                })
+                .collect()
+        }
+
+        fn sabotage_observed(&self) -> Option<Value> {
+            if self.armed {
+                (self.a > 0).then(|| json!({ "a": 0, "z": 1 }))
+            } else if self.a > 0 && self.z > 0 {
+                Some(json!({ "a": 1, "z": 1 }))
+            } else if self.a > 0 {
+                Some(json!({ "a": 1, "z": 0 }))
+            } else {
+                None
+            }
+        }
+    }
+
+    impl HostAdapter for PrimaryShiftHost {
+        #[allow(clippy::result_large_err)]
+        fn answer(&mut self, need: crate::run::Need) -> Reply {
+            use crate::run::Need;
+            match need {
+                Need::Describe => Reply::Described(Ok(vec![TestInfo {
+                    id: "primary-shift".to_owned(),
+                    description: None,
+                    max_steps: Some(12),
+                    bug: None,
+                    services: None,
+                    hosts: vec!["app".to_owned()],
+                    concurrency: None,
+                    allow_pending: None,
+                    processes: None,
+                }])),
+                Need::Open { .. } => {
+                    self.a = 0;
+                    self.z = 0;
+                    self.armed = false;
+                    Reply::Opened(Ok(Opened {
+                        caps: HostCaps::default(),
+                        state: Some(self.state()),
+                        ..Opened::default()
+                    }))
+                }
+                Need::Choices { .. } => Reply::Choices(Ok(crate::run::ChoicesReply {
+                    choices: self.choices(),
+                    state: Some(self.state()),
+                    ..crate::run::ChoicesReply::default()
+                })),
+                Need::Act { action, .. } => {
+                    let kind = action.get("kind").and_then(Value::as_str).unwrap_or("");
+                    match kind {
+                        "inc-a" => self.a += 1,
+                        "inc-z" => self.z += 1,
+                        "arm" => self.armed = true,
+                        "sabotage" => {
+                            if let Some(observed) = self.sabotage_observed() {
+                                return Reply::Acted(Err(crate::run::HostError::assertion(
+                                    FailureWire {
+                                        name: Some("state".to_owned()),
+                                        message: "state differs".to_owned(),
+                                        expected: Some(
+                                            serde_json::value::to_raw_value(
+                                                &json!({ "a": 0, "z": 0 }),
+                                            )
+                                            .unwrap(),
+                                        ),
+                                        observed: Some(
+                                            serde_json::value::to_raw_value(&observed).unwrap(),
+                                        ),
+                                        pattern: None,
+                                        known_bug: false,
+                                        issue: None,
+                                    },
+                                )));
+                            }
+                        }
+                        _ => {}
+                    }
+                    Reply::Acted(Ok(crate::run::Acted {
+                        result: Value::Null,
+                        commands: Vec::new(),
+                        state: Some(self.state()),
+                        events: Vec::new(),
+                        log: None,
+                    }))
+                }
+                Need::Round { actions, .. } => {
+                    let results = actions.iter().map(|_| Ok(Value::Null)).collect();
+                    Reply::Rounded(Ok(crate::run::RoundReply {
+                        results,
+                        commands: Vec::new(),
+                        state: Some(self.state()),
+                        events: Vec::new(),
+                        log: None,
+                    }))
+                }
+                Need::ServiceReply { .. } => Reply::ServiceReplied(Ok(())),
+                Need::Advance { .. } => Reply::Advanced(Ok(Idle {
+                    state: Some(self.state()),
+                    ..Idle::default()
+                })),
+                Need::Turn { .. } => Reply::Turned(Ok(Idle {
+                    state: Some(self.state()),
+                    ..Idle::default()
+                })),
+                Need::Settle => Reply::Settled(Ok(Idle {
+                    snapshot: Some(self.state()),
+                    state: Some(self.state()),
+                    ..Idle::default()
+                })),
+                Need::Reply { .. } => Reply::Replied(Ok(Idle {
+                    state: Some(self.state()),
+                    ..Idle::default()
+                })),
+                Need::Check { .. } => Reply::Checked(Ok(crate::run::Checked {
+                    failures: Vec::new(),
+                    state: Some(self.state()),
+                    ..crate::run::Checked::default()
+                })),
+                Need::Close => Reply::Done(Ok(())),
+            }
+        }
+    }
+
     fn cfg() -> GuidedConfig<'static> {
         GuidedConfig::new()
             .with_test("fake")
             .with_bug(Some("drop".to_owned()))
             .with_max_steps(40)
             .with_seed(3)
+    }
+
+    fn primary_shift_cfg() -> GuidedConfig<'static> {
+        GuidedConfig::new()
+            .with_test("primary-shift")
+            .with_max_steps(12)
+            .with_seed(3)
+    }
+
+    fn step_kinds(steps: &[GuidedStep]) -> Vec<String> {
+        steps
+            .iter()
+            .map(|s| match &s.step {
+                crate::tape_walk::TraceStep::Action(action) => action
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                crate::tape_walk::TraceStep::Round { .. } => "round".to_owned(),
+            })
+            .collect()
     }
 
     #[test]
@@ -926,5 +1121,49 @@ mod tests {
         );
         let failure = run.failure.expect("a known bug under run fails");
         assert_eq!(failure.origin.operator, "known-bug:late");
+    }
+
+    #[test]
+    fn a_shrunk_report_keeps_the_primary_identity_its_token_replays() {
+        let mut host = PrimaryShiftHost::default();
+        let report = run_guided(&mut host, &primary_shift_cfg());
+        let failure = report.failure.clone().expect("armed sabotage is found");
+        assert_eq!(
+            failure.origin.operator,
+            "assert:state@/z",
+            "exploration fails on /z only, shrunk steps {:?}",
+            step_kinds(&failure.steps)
+        );
+
+        let mut replay = PrimaryShiftHost::default();
+        let again = replay_guided(&mut replay, &failure.replay_token, &primary_shift_cfg())
+            .expect("a token");
+        let replayed = again.failure.expect("the token replays the failure");
+        assert_eq!(
+            replayed.origin,
+            failure.origin,
+            "shrunk steps {:?} under {} replay as {}",
+            step_kinds(&failure.steps),
+            failure.origin.operator,
+            replayed.origin.operator
+        );
+        assert_eq!(
+            step_kinds(&failure.steps),
+            ["inc-a", "arm", "sabotage"],
+            "only the armed sequence is a /z primary failure"
+        );
+        assert!(
+            report
+                .secondary_failures
+                .iter()
+                .any(|s| s.origin.operator == "assert:state@/a"
+                    && step_kinds(&s.steps) == ["inc-a", "sabotage"]),
+            "the /a candidates are harvested as a secondary, got {:?}",
+            report
+                .secondary_failures
+                .iter()
+                .map(|s| (s.origin.operator.clone(), step_kinds(&s.steps)))
+                .collect::<Vec<_>>()
+        );
     }
 }

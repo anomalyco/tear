@@ -1058,7 +1058,7 @@ function failureView(f, m) {
   const diffs = Array.isArray(k.diffs) ? k.diffs : k.mismatch && Array.isArray(k.mismatch.differences) ? k.mismatch.differences : [];
   for (const d of diffs.slice(0, 8)) {
     const where = d.path ? " " + d.path : "";
-    rows.push(["expected" + where, JSON.stringify(d.expected)], ["observed" + where, JSON.stringify(d.observed)]);
+    rows.push(["expected" + where, d.expected === undefined ? "(missing)" : JSON.stringify(d.expected)], ["observed" + where, d.observed === undefined ? "(missing)" : JSON.stringify(d.observed)]);
   }
   if (!diffs.length) {
     const expected = k.expected !== undefined ? k.expected : k.expect;
@@ -1899,7 +1899,7 @@ function failuresHtml(failures) {
     if (Array.isArray(f.diffs)) {
       for (const d of f.diffs) {
         const at = d.path ? " " + String(d.path) : "";
-        rows.push(["expected" + at, JSON.stringify(d.expected)], ["observed" + at, JSON.stringify(d.observed)]);
+        rows.push(["expected" + at, d.expected === undefined ? "(missing)" : JSON.stringify(d.expected)], ["observed" + at, d.observed === undefined ? "(missing)" : JSON.stringify(d.observed)]);
       }
     }
     if (!rows.length) {

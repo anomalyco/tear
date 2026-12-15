@@ -93,6 +93,34 @@ fn r5_05_windows_custom_env_and_launcher_propagate_determinism_baseline() {
     }
 }
 
+#[test]
+fn macos_vtid_cache_is_trial_gen_stamped() {
+    // Source-level pin only: the macOS shim cannot execute on the Linux
+    // hosts running this suite. The behaviour it pins is the duplicate-id
+    // guard for a warm reset, where sync_trial resets vtid_alloc to 1 and
+    // bumps trial_gen in the same step.
+    assert!(
+        MAC_C.contains("struct { pthread_t pt; uint64_t vtid; uint32_t gen; } g_vtids[MAX_VTIDS];"),
+        "macOS g_vtids entries must carry the trial_gen they were allocated in"
+    );
+    let body = extract_fn_body(MAC_C, "static int t_pthread_threadid_np(");
+    for needle in [
+        "pthread_mutex_lock(&g_vtid_mu)",
+        "__atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE)",
+        "g_vtids[match].gen == cur_gen",
+        "__atomic_fetch_add(&g_shm->vtid_alloc, 1, __ATOMIC_RELAXED)",
+        "g_vtids[slot].gen = cur_gen",
+    ] {
+        assert!(
+            body.contains(needle),
+            "macOS t_pthread_threadid_np must coordinate g_vtids with trial_gen under its mutex: missing {needle}"
+        );
+    }
+    let lock_at = body.find("pthread_mutex_lock(&g_vtid_mu)").expect("lock");
+    let gen_at = body.find("trial_gen").expect("trial_gen load");
+    assert!(lock_at < gen_at, "trial_gen must be read under g_vtid_mu");
+}
+
 #[cfg(target_os = "linux")]
 mod linux_r5_01 {
     use std::process::Command;
@@ -355,6 +383,97 @@ int main(int argc, char **argv) {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn r5_01_warm_trial_posix_spawn_child_keeps_assigned_vpid() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = compile_c(
+            dir.path(),
+            "r5_01_warm_spawn",
+            r#"
+#define _GNU_SOURCE
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--child") == 0) {
+        printf("%d %d\n", (int)getpid(), (int)getppid());
+        fflush(stdout);
+        return 0;
+    }
+    for (int trial = 0; trial < 3; trial++) {
+        pid_t c = 0;
+        char *cargv[] = { argv[0], "--child", NULL };
+        int rc = posix_spawn(&c, argv[0], NULL, NULL, cargv, environ);
+        if (rc != 0) return 21;
+        int st = 0;
+        if (waitpid(c, &st, 0) < 0) return 22;
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 23;
+        printf("TRIAL_END\n");
+        fflush(stdout);
+        if (trial < 2) {
+            if (getchar() == EOF) return 24;
+        }
+    }
+    return 0;
+}
+"#,
+        );
+        let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+            .expect("shm");
+        let mut cfg = DetConfig::for_engine(EngineKind::Generic, 7);
+        cfg.enable_namespaces = false;
+        let det = DetEnv::build(&cfg, Some(shm.path()));
+        let mut child = det
+            .build_command(&bin, &[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn warm root");
+        let stdout = child.stdout.take().expect("child stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut results: Vec<String> = Vec::new();
+        for trial in 0..3 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read child vpid line");
+            if n == 0 {
+                break;
+            }
+            results.push(line.trim().to_owned());
+            let mut end = String::new();
+            let n = reader.read_line(&mut end).expect("read trial end line");
+            if n == 0 {
+                break;
+            }
+            if trial < 2 {
+                shm.sync_trial(99, TEAR_DEFAULT_EPOCH_NS);
+                let stdin = child.stdin.as_mut().expect("child stdin");
+                stdin.write_all(b"x").expect("release warm root");
+                stdin.flush().expect("flush warm root release");
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            results,
+            vec![
+                "4243 4242".to_owned(),
+                "4243 4242".to_owned(),
+                "4243 4242".to_owned()
+            ],
+            "warm trial child vpid/ppid must match fresh trial and never claim the root vpid"
+        );
     }
 
     #[test]

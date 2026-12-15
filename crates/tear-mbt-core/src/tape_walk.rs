@@ -1,9 +1,11 @@
 //! Step-framed choice-tape action drawing, backed by tear-pbt.
 
+use crate::schedule::{describe_decision, unmatched_labelled, ScheduleLog};
 use crate::tape::{StepFrame, StepPhase, MAX_STEP_ATOMS};
 use crate::test::{route_of, Choice, ChoiceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use tear_pbt_core::{rank_to_value, ChoiceAtom, ChoiceSource, SplitMix64};
 
 /// Step in a trace or guided run: either a single sequential action or a concurrent round.
@@ -83,6 +85,26 @@ pub const STALE_TOKEN: &str = "the test's choices changed since this token was r
 /// than the failure the token recorded.
 pub fn is_stale_token(phase: &str, message: &str) -> bool {
     phase == "choices" && message.ends_with(STALE_TOKEN)
+}
+
+/// A hint when a recorded labelled schedule deviation was not made by the host log a replay
+/// actually produced, by stream. `applied` is the step's merged host log by stream name.
+pub(crate) fn stale_schedule(
+    frame: &StepFrame,
+    applied: &BTreeMap<String, ScheduleLog>,
+    step: usize,
+) -> Option<String> {
+    let empty = ScheduleLog::default();
+    frame.streams.iter().find_map(|stream| {
+        let log = applied.get(&stream.stream).unwrap_or(&empty);
+        unmatched_labelled(&stream.decisions, log).map(|d| {
+            format!(
+                "the token records a schedule deviation the host did not apply at step {}: {}: {STALE_TOKEN}",
+                step + 1,
+                describe_decision(d)
+            )
+        })
+    })
 }
 
 pub(crate) fn stale_choice(frame: &StepFrame, choices: &[Choice], step: usize) -> Option<String> {

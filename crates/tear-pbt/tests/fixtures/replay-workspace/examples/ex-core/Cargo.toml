@@ -1,0 +1,12 @@
+[package]
+name = "ex-core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+tear-pbt = { path = "../../../../.." }
+
+[[bin]]
+name = "custom-bin"
+path = "src/custom_bin.rs"

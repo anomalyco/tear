@@ -88,7 +88,10 @@ function encode(body: unknown, type: ContentType): unknown {
 
 function decode(e: Envelope): unknown {
   if (e.contentType === "text") return e.body;
-  if (e.contentType === "bytes") return Buffer.from(e.body as string, "base64").buffer;
+  if (e.contentType === "bytes") {
+    const buf = Buffer.from(e.body as string, "base64");
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  }
   if (e.contentType === "json") return e.body;
   return decodeStructured(e.body);
 }

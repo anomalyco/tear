@@ -270,6 +270,7 @@ Every op can fail with an assertion. The encoding is the same for hosts and driv
 | `not-open` | A request other than `describe` or `open` arrived outside a trial. |
 | `unhooked-traffic` | The app reached the network around the switch. |
 | `unhooked-time` | The app read a clock or set a timer around the virtual clock. |
+| `webgpu-refused` | The page used WebGPU under `webgpu: "refuse"`. |
 | `protocol` | A malformed frame or an impossible request. |
 
 The TypeScript helper replaces a reply it can't encode with `kind: "protocol"` naming why, rather than killing the host.

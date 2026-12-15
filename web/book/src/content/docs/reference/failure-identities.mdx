@@ -43,7 +43,7 @@ In JSON, a failure's `origin` field:
 ## How identities are used
 
 - **Distinct failures.** With `--keep-going`, a failure counts as new only if its primary identity hasn't been seen. `failures` holds one failure per primary identity; every failing run, repeats included, is also in `occurrences`.
-- **Shrinking stays on target.** A failure can have several identities (one per differing field, per assertion). The first is its **primary** identity. While shrinking, a smaller case is accepted only if *any* of its identities equals the target's primary identity, so shrinking can't slide from one bug to another, and doesn't stall when an unrelated extra violation disappears.
+- **Shrinking stays on target.** A failure can have several identities (one per differing field, per assertion). The first is its **primary** identity. While shrinking, a smaller case replaces the best failure only if its primary identity equals the target's primary identity, so shrinking can't slide from one bug to another. A candidate whose primary identity differs can still be harvested as a secondary failure in a guided run.
 - **Secondary failures.** A smaller case that fails with a different identity is kept as a separate finding, shrunk towards its own identity, and reported under `also found:` with its own token.
 - **Comparing runs.** Identities are stable across runs and seeds, so you can compare them between revisions. The identity names a symptom, not a root cause: two failures may share one identity for different reasons, or one root cause may show two identities.
 
@@ -87,6 +87,17 @@ Variant names are read from a string value or from a `kind`, `type` or `op` fiel
 
 `error:{phase}` names where it happened: `open`, `choices`, `act`, `reply`, `check`, `observe`, `settle` or `close`. A host link may also report `describe`, `turn` and `evict`. An error is not an assertion and has no expected or observed values.
 
+When the thrown error has a `cause`, its message is followed by the chain, one `caused by:` line per cause (up to eight), each with the cause's `code` when its message doesn't already contain it. A cause the message already ends with, such as a wrapper's `stop failed: TypeError: boom` over that `TypeError`, isn't repeated. A cause that isn't an `Error`, such as a driver's plain `{ message, code }` or an `Error` from another realm, is shown by its `message`, and its own `cause` is followed too. A database driver's error under an ORM's error reads like this. The identity stays `error:{phase}`, so the chain never changes how failures are grouped or shrunk. A test file whose top-level code throws reports its cause chain the same way, including each error of an `AggregateError`.
+
+`--replay --twice` compares the whole message, chain included. A cause whose text changes between runs, such as a pid or a port, can report `identical: false` while `reproducedFailure` stays `true` and the origin and token match.
+
+```text
+  failed: error:act (error)
+    act error at step 2: act (id 5): host error (defect): Failed query: update accounts set balance = $1
+params: 90
+caused by: deadlock detected (code 40P01)
+```
+
 A database step stuck behind locks uses `no-quiet` too. With `onStuck: "fail"`, or when a statement is neither answered nor waiting within the liveness bound, the message names each blocked statement and, where known, its holder: `c2: SELECT accounts FOR UPDATE waits on a lock held by c1`. The step's `db` decisions are kept on the tape, so the printed token replays the stuck step. See [Database races](/tear-docs/mbt/databases/#stuck-steps).
 
 ```text
@@ -104,6 +115,7 @@ A deterministic system also reports failures the fabric itself detects. These ha
 | `noQuiet` | `no-quiet` | `noQuiet` | A system step needed more turns than the limit; the step never reached global quiet. The JSON kind carries `turns` and the last steps. |
 | `timerStorm` | `timer-storm` | `timerStorm` | An `env.advance` jump fired more catch-up timers than its budget. Carries `firings`, `limit` and `targetNs`. |
 | `unhookedTime` | `unhooked-time:{node}` | `unhookedTime` | A node read a clock or set a timer around tear's virtual clock. |
+| `webgpuRefused` | `webgpu-refused:{node}` | `webgpuRefused` | A browser page used WebGPU under `webgpu: "refuse"`. |
 | `nodeFailed` | `node:{node}` | `nodeFailed` | A host failed a request or its link broke. |
 | `pendingAct` | `pending-act:{host}:{tag}` | `pendingAct` | A send never got its reply, and nothing left in the trial could produce it. |
 | `settleDidWork` | `settle-did-work:{node}` | `settleDidWork` | A node did work while it was only being observed (in `choices`, `check` or `observe`). |
@@ -149,7 +161,7 @@ A failure in a report is:
 }
 ```
 
-The `kind` object is tagged by `kind` (`assert`, `knownBug` or `error`) and keeps the engine's Rust field names in camelCase. A `knownBug` kind carries `step` and `name`; an `error` kind carries `step`, `phase` and `message`; a variant diff carries `"variant": ["Expected", "Observed"]`. A step's `failures` list names each failure that fired during that step with its `name`, `operator` and `message`.
+The `kind` object is tagged by `kind` (`assert`, `knownBug` or `error`) and keeps the engine's Rust field names in camelCase. A `knownBug` kind carries `step` and `name`; an `error` kind carries `step`, `phase` and `message`; a variant diff carries `"variant": ["Expected", "Observed"]`. In a `diffs` entry, an omitted `expected` or `observed` (and likewise an omitted `first` or `second` in a `--twice` `divergence`) means that side's key was absent — distinct from a JSON `null` — and renders as `(missing)` in human output. A step's `failures` list names each failure that fired during that step with its `name`, `operator` and `message`.
 
 ## Next
 

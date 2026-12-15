@@ -30,11 +30,115 @@ pub const TEAR_NET_STRICT_EXTERNAL: u32 = 1;
 /// Dynamic `net_strict` value: external + unallowlisted loopback + external Unix sockets blocked.
 pub const TEAR_NET_STRICT_ALL: u32 = 2;
 
+/// One `pid_map` slot in the shared page, accessed by the Linux shim and by
+/// this crate as a single atomic 64-bit word (see `tear_pid_map_u64_t` in
+/// `c/linux/libtear_det.c`). The byte layout is identical to the C struct
+/// `tear_pid_map_entry_t { uint32_t real_pid; uint32_t virt_pid; }`: the
+/// real pid occupies the first four bytes and the virtual pid the next
+/// four, packed into one `u64` whose numeric order follows target endianness.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct TearPidMapEntry {
-    pub real_pid: u32,
-    pub virt_pid: u32,
+    pub packed: AtomicU64,
+}
+
+impl TearPidMapEntry {
+    /// Packs a `(real_pid, virt_pid)` pair into the shared-page word layout.
+    pub fn pack(real_pid: u32, virt_pid: u32) -> u64 {
+        #[cfg(target_endian = "little")]
+        {
+            u64::from(real_pid) | (u64::from(virt_pid) << 32)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            (u64::from(real_pid) << 32) | u64::from(virt_pid)
+        }
+    }
+
+    /// The real pid half of a packed word.
+    pub fn unpack_real(packed: u64) -> u32 {
+        #[cfg(target_endian = "little")]
+        {
+            packed as u32
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            (packed >> 32) as u32
+        }
+    }
+
+    /// The virtual pid half of a packed word.
+    pub fn unpack_virt(packed: u64) -> u32 {
+        #[cfg(target_endian = "little")]
+        {
+            (packed >> 32) as u32
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            packed as u32
+        }
+    }
+
+    /// Real pid recorded in this entry (0 when empty).
+    pub fn real_pid(&self) -> u32 {
+        Self::unpack_real(self.packed.load(Ordering::SeqCst))
+    }
+
+    /// Virtual pid recorded in this entry (0 when empty).
+    pub fn virt_pid(&self) -> u32 {
+        Self::unpack_virt(self.packed.load(Ordering::SeqCst))
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<TearPidMapEntry>() == 8);
+const _: () = assert!(std::mem::align_of::<TearPidMapEntry>() == 8);
+
+/// Whether `pid` still names a live process (Unix `kill(pid, 0)` probe).
+/// `EPERM` means the process exists but is owned by another user, so it
+/// counts as live. Any other error (notably `ESRCH`) means no such process.
+#[cfg(unix)]
+fn pid_is_live(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: `kill` with signal 0 only probes for existence.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Whether `pid` still names a live process (Windows `OpenProcess` probe).
+#[cfg(windows)]
+fn pid_is_live(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: standard process handle queries; the handle is closed on all paths.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code = 0u32;
+        let queried = GetExitCodeProcess(handle, &mut exit_code);
+        let _ = CloseHandle(handle);
+        queried != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pid_is_live(pid: u32) -> bool {
+    pid != 0
 }
 
 #[repr(C)]
@@ -460,17 +564,45 @@ impl TearShm {
     }
 
     /// Sets the root virtual PID (`vpid`), deriving `vppid = vpid - 1` and `vpid_alloc = vpid + 1`.
+    /// If a root mapping is recorded in `pid_map`, its virtual PID is updated
+    /// to match so ppid lookups for the live root stay correct after a
+    /// post-`sync_trial` `set_vpid` call.
     pub fn set_vpid(&self, vpid: u32) {
         let raw = self.raw();
         let vp = u64::from(vpid.max(2));
         raw.vpid.store(vp, Ordering::SeqCst);
         raw.vppid.store(vp - 1, Ordering::SeqCst);
         raw.vpid_alloc.store(vp + 1, Ordering::SeqCst);
+        let root_real_pid = raw.root_real_pid.load(Ordering::SeqCst);
+        if root_real_pid != 0 && root_real_pid <= u64::from(u32::MAX) {
+            for entry in &raw.pid_map {
+                if u64::from(entry.real_pid()) == root_real_pid {
+                    entry.packed.store(
+                        TearPidMapEntry::pack(root_real_pid as u32, vp as u32),
+                        Ordering::SeqCst,
+                    );
+                    break;
+                }
+            }
+        }
     }
 
     /// Resets `TEAR_SHM` for a new trial: sets `epoch_ns`, `realtime_ns`, `seed`,
     /// resets `rng_counter`, `priv_rng_counter`, `active_slot`, and `next_timer_ns`,
-    /// and wakes waiters.
+    /// resets the PID/TID allocators per trial (`vpid_alloc` to current `vpid` + 1,
+    /// `vtid_alloc` to 1, `pid_map` cleared except for a live root mapping, and
+    /// per-node slot RNG counters to 0 while preserving slot seeds), and wakes
+    /// waiters. The current `vpid` is preserved; callers that assign a new root
+    /// vpid after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc`
+    /// from that argument, so the ordering does not double-reset.
+    ///
+    /// Root ownership: if `root_real_pid` still names a live process, that
+    /// process is the warm host root surviving into the next trial, so its
+    /// root slot and its `pid_map` entry (normalized to the current `vpid`)
+    /// are kept. Clearing the slot would let the next exec'd child claim the
+    /// root identity instead of its assigned child vpid. If the recorded
+    /// root pid is dead, the slot and the whole map are cleared so a
+    /// genuinely new root process can claim `root_vpid`.
     pub fn sync_trial(&self, seed: u64, epoch_ns: u64) {
         let raw = self.raw();
         raw.epoch_ns.store(epoch_ns, Ordering::SeqCst);
@@ -480,6 +612,48 @@ impl TearShm {
         raw.priv_rng_counter.store(0, Ordering::SeqCst);
         raw.active_slot.store(0, Ordering::SeqCst);
         raw.next_timer_ns.store(0, Ordering::SeqCst);
+        let vpid = raw.vpid.load(Ordering::SeqCst);
+        raw.vpid_alloc
+            .store(vpid.saturating_add(1), Ordering::SeqCst);
+        raw.vtid_alloc.store(1, Ordering::SeqCst);
+        let root_real_pid = raw.root_real_pid.load(Ordering::SeqCst);
+        let live_root_real_pid = if root_real_pid != 0
+            && root_real_pid <= u64::from(u32::MAX)
+            && pid_is_live(root_real_pid as u32)
+        {
+            root_real_pid
+        } else {
+            0
+        };
+        let preserved_root_entry = if live_root_real_pid != 0 {
+            let real_pid = live_root_real_pid as u32;
+            let index = raw
+                .pid_map
+                .iter()
+                .position(|entry| entry.real_pid() == real_pid && entry.virt_pid() != 0)
+                .unwrap_or(0);
+            Some((index, TearPidMapEntry::pack(real_pid, vpid as u32)))
+        } else {
+            None
+        };
+        if live_root_real_pid == 0 {
+            raw.root_real_pid.store(0, Ordering::SeqCst);
+        }
+        // Each pid_map entry is one atomic word, matching the Linux shim.
+        // Clearing (or restoring the single live root entry) with atomic
+        // stores keeps concurrent sync_trial calls and shim lookups free of
+        // torn or non-atomic writes, even though sync_trial normally runs
+        // between trials from the parent.
+        for (index, entry) in raw.pid_map.iter().enumerate() {
+            let value = match preserved_root_entry {
+                Some((i, packed)) if i == index => packed,
+                _ => 0,
+            };
+            entry.packed.store(value, Ordering::SeqCst);
+        }
+        for slot in &raw.slots {
+            slot.rng_counter.store(0, Ordering::SeqCst);
+        }
         raw.trial_gen.fetch_add(1, Ordering::SeqCst);
         self.wake_waiters();
     }

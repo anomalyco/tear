@@ -593,6 +593,49 @@ fn per_stream_schedules_run_and_bad_ones_are_refused() {
     }
 }
 
+/// An exact-stream schedule override naming a node the system doesn't have is refused (exit 3,
+/// naming the override), while a class override and a real node's override still run.
+#[test]
+fn an_exact_stream_schedule_for_an_unknown_node_is_refused() {
+    let p = project();
+    let file = "chat/chat.system.ts";
+    let (code, out, err) = tear_out(
+        p.path(),
+        &[
+            "test",
+            file,
+            "--schedule",
+            "platform:nope=pct",
+            "--runs",
+            "1",
+        ],
+    );
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(
+        format!("{out}{err}").contains("platform:nope"),
+        "{out}{err}"
+    );
+    // A pattern override names no one node and exact streams match exact names only, so it
+    // would silently never schedule anything: refused the same way, naming the override.
+    for bad in ["platform:do:Inventory/*=pct", "platform:*=pct"] {
+        let (code, out, err) =
+            tear_out(p.path(), &["test", file, "--schedule", bad, "--runs", "1"]);
+        assert_eq!(code, 3, "{bad}: {out}{err}");
+        assert!(
+            format!("{out}{err}").contains(bad.split('=').next().unwrap()),
+            "{bad}: {out}{err}"
+        );
+    }
+    for good in ["platform=pct", "runtime:server=default", "db:tui=pct"] {
+        let (code, r) = tear(p.path(), &["test", file, "--schedule", good, "--runs", "1"]);
+        assert_eq!(
+            (code, r["status"].as_str()),
+            (0, Some("pass")),
+            "{good}: {r}"
+        );
+    }
+}
+
 /// A project with only the plain systems (no noisy one, no Node or Effect fixture).
 fn systems_only() -> tempfile::TempDir {
     let p = project();
@@ -616,6 +659,33 @@ fn systems_are_discovered_and_run_when_nothing_is_named() {
     for t in r["tests"].as_array().unwrap() {
         assert_eq!(t["report"]["runs"], 5u64, "{t}");
     }
+}
+
+/// A multi-system run validates an exact-stream override against the selected systems together:
+/// `runtime:server` exists in chat-race and pids but not in restart (which only has store), so
+/// the run passes; an override no selected system has still exits 3.
+#[test]
+fn a_schedule_override_naming_a_node_in_only_one_selected_system_passes() {
+    let p = systems_only();
+    let (code, r) = tear(
+        p.path(),
+        &["test", "--runs", "1", "--schedule", "runtime:server=pct"],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    let ids: Vec<&str> = r["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["test"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["chat-race", "pids", "restart"], "{r}");
+
+    let (code, out, err) = tear_out(
+        p.path(),
+        &["test", "--runs", "1", "--schedule", "runtime:nope=pct"],
+    );
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(format!("{out}{err}").contains("runtime:nope"), "{out}{err}");
 }
 
 #[test]
@@ -692,6 +762,17 @@ fn masks_skip_masked_steps_in_exploring_replaying_and_shrinking_and_run_runs_the
     assert!(r["maskedBugs"]["known"].as_u64().unwrap() > 0, "{r}");
     let (code, r) = run(&["--masks", "stop"]);
     assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    assert_eq!(r["maskedBugs"]["known"], 1, "{r}");
+    assert!(
+        r["lastToken"].as_str().is_some_and(|t| !t.is_empty()),
+        "a stop masked batch reports the token of the trial it stopped on: {r}"
+    );
+    let stop_token = r["lastToken"].as_str().unwrap().to_owned();
+    let (code, r) = run(&["--masks", "stop", "--record", "rec-stop"]);
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    assert_eq!(r["lastToken"], stop_token, "{r}");
+    assert_eq!(r["recording"]["replayToken"], r["lastToken"], "{r}");
+    assert!(p.path().join("rec-stop/manifest.json").is_file(), "{r}");
 
     // --masks run explores it, and fails there.
     let (code, r) = run(&["--masks", "run"]);

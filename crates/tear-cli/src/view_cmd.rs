@@ -4,6 +4,7 @@
 use crate::output::{CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::recording::{
     inside, jump_text, read_manifest, series, timeline, Frame, CLOCK_JUMP_PAUSE_MS, FRAME_MS,
+    MAX_PACING_MS,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -39,8 +40,8 @@ OPTIONS:
   --no-open            Don't open a browser; just print the URL (the default without a display)
   --info               Print a summary: test, status, steps, artifacts, frames, clock jumps, token
   --video <OUT.mp4>    Render an H.264 MP4 (needs ffmpeg on PATH)
-  --frame-ms <N>       With --video: each frame's time on screen (default: 200)
-  --jump-pause-ms <N>  With --video: the extra pause after a clock jump (default: 600)
+  --frame-ms <N>       With --video: each frame's time on screen (default: 200, max: 86400000)
+  --jump-pause-ms <N>  With --video: the extra pause after a clock jump (default: 600, max: 86400000)
   --node <NAME>        With --video or --info: only this node's (or host's) frames
   --explore            Run the live on-demand state-tree server for a test, system, or component file
   --host <CMD>         With --explore: drive any host command instead of a file (a Rust crate binary,
@@ -102,8 +103,24 @@ fn parse(args: &[String], flags: &GlobalFlags) -> CliResult<ViewOpts> {
                     .map_err(|_| CliError::new("--port takes a port number (0-65535)"))?;
             }
             "--video" => o.video = Some(PathBuf::from(value()?)),
-            "--frame-ms" => o.frame_ms = number("a number of milliseconds")?.max(1),
-            "--jump-pause-ms" => o.jump_pause_ms = number("a number of milliseconds")?,
+            "--frame-ms" => {
+                let n = number("a number of milliseconds")?;
+                if n > MAX_PACING_MS {
+                    return Err(CliError::new(format!(
+                        "{flag} takes at most {MAX_PACING_MS} milliseconds (one day), got {n}"
+                    )));
+                }
+                o.frame_ms = n.max(1);
+            }
+            "--jump-pause-ms" => {
+                let n = number("a number of milliseconds")?;
+                if n > MAX_PACING_MS {
+                    return Err(CliError::new(format!(
+                        "{flag} takes at most {MAX_PACING_MS} milliseconds (one day), got {n}"
+                    )));
+                }
+                o.jump_pause_ms = n;
+            }
             "--node" => o.node = Some(value()?),
             "--no-open" | "--info" => {
                 if flag == "--info" {
@@ -338,7 +355,7 @@ fn info(dir: &Path, m: &Value, node: Option<&str>, frame_ms: u64, pause_ms: u64)
         "frameCount": frames.iter().map(Vec::len).sum::<usize>(),
         "moments": moments.len(),
         "clockJumps": jumps,
-        "playbackMs": moments.iter().map(|m| m.ms).sum::<u64>(),
+        "playbackMs": moments.iter().map(|m| m.ms).fold(0u64, u64::saturating_add),
         "pacing": { "frameMs": frame_ms, "clockJumpThresholdMs": crate::recording::CLOCK_JUMP_THRESHOLD_MS, "clockJumpPauseMs": pause_ms },
         "view": format!("tear view {}", crate::output::shell_word(&dir.to_string_lossy())),
     })
@@ -680,12 +697,12 @@ fn video(o: &ViewOpts, m: &Value, out: &Path) -> CliResult<Outcome> {
             filter.push_str(&format!(
                 ";[{current}][{input}:v]overlay=x=W-w-16:y=16:enable='between(t,{:.3},{:.3})'[{next}]",
                 start as f64 / 1000.0,
-                (start + mo.ms) as f64 / 1000.0
+                start.saturating_add(mo.ms) as f64 / 1000.0
             ));
             current = next;
             badges += 1;
         }
-        start += mo.ms;
+        start = start.saturating_add(mo.ms);
     }
     filter.push_str(&format!(";[{current}]format=yuv420p[out]"));
     cmd.args(["-filter_complex", &filter, "-map", "[out]"])
@@ -976,6 +993,94 @@ mod tests {
         assert_eq!(percent_decode("/50%"), "/50%");
         assert_eq!(content_type("tui/frames/0000.png"), "image/png");
         assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
+    }
+
+    #[test]
+    fn view_pacing_flags_reject_values_above_one_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let flags = GlobalFlags::default();
+        // One day in milliseconds is the largest accepted pacing value.
+        let cap = 86_400_000u64;
+        for flag in ["--frame-ms", "--jump-pause-ms"] {
+            for value in [u64::MAX.to_string(), (cap + 1).to_string()] {
+                let args = vec![dir.clone(), flag.to_owned(), value.clone()];
+                let e = match parse(&args, &flags) {
+                    Ok(_) => panic!("expected {flag} {value} to be rejected"),
+                    Err(e) => e,
+                };
+                assert!(
+                    e.message.contains(flag),
+                    "error for {flag} {value} should name the flag: {e}"
+                );
+                assert!(
+                    e.message.contains(&cap.to_string()),
+                    "error for {flag} {value} should name the cap: {e}"
+                );
+            }
+            let args = vec![dir.clone(), flag.to_owned(), cap.to_string()];
+            let opts = parse(&args, &flags).expect("the cap itself is accepted");
+            let got = if flag == "--frame-ms" {
+                opts.frame_ms
+            } else {
+                opts.jump_pause_ms
+            };
+            assert_eq!(got, cap, "{flag} at the cap");
+        }
+        // The exact repro values from the overflow reports are rejected at parse.
+        for (flag_a, val_a, flag_b, val_b) in [
+            ("--frame-ms", "18446744073709551615", "--jump-pause-ms", "1"),
+            ("--frame-ms", "9223372036854775808", "--jump-pause-ms", "0"),
+        ] {
+            let args = vec![
+                dir.clone(),
+                flag_a.to_owned(),
+                val_a.to_owned(),
+                flag_b.to_owned(),
+                val_b.to_owned(),
+            ];
+            let e = match parse(&args, &flags) {
+                Ok(_) => panic!("expected repro {flag_a} {val_a} to be rejected"),
+                Err(e) => e,
+            };
+            assert!(
+                e.message.contains("--frame-ms"),
+                "repro with {flag_a} {val_a} should be rejected naming --frame-ms: {e}"
+            );
+        }
+        // Zero handling is unchanged: --frame-ms 0 clamps to 1 at parse.
+        let args = vec![dir.clone(), "--frame-ms".to_owned(), "0".to_owned()];
+        assert_eq!(parse(&args, &flags).unwrap().frame_ms, 1);
+    }
+
+    #[test]
+    fn info_playback_ms_saturates_instead_of_overflowing() {
+        let rec = tempfile::tempdir().unwrap();
+        let frames_dir = rec.path().join("web").join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        std::fs::write(frames_dir.join("0000.png"), "png").unwrap();
+        std::fs::write(frames_dir.join("0001.png"), "png").unwrap();
+        let jsonl = concat!(
+            "{\"seq\":0,\"tNs\":\"0\",\"file\":\"frames/0000.png\",\"w\":10,\"h\":10}\n",
+            "{\"seq\":1,\"tNs\":\"2100000000\",\"file\":\"frames/0001.png\",\"w\":10,\"h\":10}\n",
+        );
+        std::fs::write(rec.path().join("web").join("frames.jsonl"), jsonl).unwrap();
+        let manifest = json!({
+            "testId": "overflow-info",
+            "status": "passed",
+            "epochNs": "0",
+            "steps": [],
+            "artifacts": [{
+                "host": "web",
+                "node": "web",
+                "kind": "frame-series",
+                "path": "web/frames.jsonl"
+            }]
+        });
+        let huge = info(rec.path(), &manifest, None, u64::MAX, 1);
+        assert_eq!(huge["playbackMs"].as_u64(), Some(u64::MAX));
+        let half = info(rec.path(), &manifest, None, 9_223_372_036_854_775_808, 0);
+        assert_eq!(half["playbackMs"].as_u64(), Some(u64::MAX));
     }
 
     #[test]

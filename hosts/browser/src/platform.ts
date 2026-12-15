@@ -64,6 +64,24 @@ export interface BrowserOptions<App = void, Action = unknown, Snap = unknown> {
   readonly files?: Readonly<Record<string, string | Uint8Array>>;
   /** Serve index.html for unknown paths without an extension under `http://<node>.tear.localhost/` (default false). */
   readonly spa?: boolean;
+  /**
+   * Serve the app cross-origin isolated (default false): every response from the app's own origin
+   * carries `Cross-Origin-Opener-Policy: same-origin` and
+   * `Cross-Origin-Embedder-Policy: require-corp`, so `crossOriginIsolated` is true and
+   * `SharedArrayBuffer` exists. Opt-in because isolation changes how apps feature-detect.
+   */
+  readonly crossOriginIsolated?: boolean;
+  /**
+   * How `navigator.serviceWorker.register` is refused (default `"block"`). A real service worker
+   * runs on its own OS thread, off tear's clock, so it is never run: `"block"` records the call as
+   * an `unhooked-traffic` escape and fails the trial even when the page catches the rejection.
+   * `"stub"` is for pages whose service worker is a best-effort shell (a PWA offline cache):
+   * `register` still rejects with a `SecurityError`, but records no escape, so a caught rejection
+   * is non-fatal (an unhandled one still fails as a page defect).
+   */
+  readonly serviceWorkers?: "block" | "stub";
+  /** Extra response headers sent with every file served from the app's own origin. */
+  readonly headers?: Readonly<Record<string, string>>;
   /** Initial URL path and query relative to `http://<node>.tear.localhost/` (default `"/"`). */
   readonly url?: string | ((ctx: BrowserContext) => string);
   /** Viewport size (default `{ width: 1280, height: 800 }`). */
@@ -84,12 +102,23 @@ export interface BrowserOptions<App = void, Action = unknown, Snap = unknown> {
   readonly maxTrials?: number;
   /** Uncaught errors and unhandled rejections in the page fail the request as a defect (default true). */
   readonly failOnPageError?: boolean;
+  /**
+   * How the page sees WebGPU (default `"gpu-less"`): `"gpu-less"` keeps
+   * `navigator.gpu` present with `requestAdapter()` resolving `null`, like a
+   * machine with no GPU, so feature detection falls back instead of failing
+   * the trial; `"absent"` removes `navigator.gpu` entirely, for apps that
+   * branch on `'gpu' in navigator`; `"refuse"` fails any `navigator.gpu`
+   * access as `webgpu-refused`, its own failure identity (not a network
+   * escape). The GPU-less profile is synthetic and fixed: preferred canvas
+   * format `rgba8unorm`, no WGSL language features.
+   */
+  readonly webgpu?: "gpu-less" | "absent" | "refuse";
 }
 
 /** One report from the page, through the `__tear_send` binding. */
 type Report =
   | { readonly t: "msg"; readonly pseq: number; readonly doc: string; readonly conn: number; readonly to: string; readonly m: Record<string, unknown> }
-  | { readonly t: "escape"; readonly pseq: number; readonly doc: string; readonly api: string; readonly destination: string; readonly kind?: "unhooked-traffic" | "unhooked-time" }
+  | { readonly t: "escape"; readonly pseq: number; readonly doc: string; readonly api: string; readonly destination: string; readonly kind?: "unhooked-traffic" | "unhooked-time" | "webgpu-refused" }
   | { readonly t: "error"; readonly pseq: number; readonly doc: string; readonly message: string; readonly stack: string };
 
 /** What the shim's `settled` / `deliver` reports. */
@@ -239,6 +268,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   readonly options: BrowserOptions<App, Action, Snap>;
 
   constructor(options: BrowserOptions<App, Action, Snap>) {
+    if (options.serviceWorkers !== undefined && options.serviceWorkers !== "block" && options.serviceWorkers !== "stub") {
+      throw new Error(
+        `browser({ serviceWorkers }): serviceWorkers must be "block" or "stub", got ${String(options.serviceWorkers)}`,
+      );
+    }
     this.options = options;
     this.runtime = new BrowserRuntime((node) => (node === this.node ? this.nextTimer : null));
     const self = this;
@@ -375,11 +409,13 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const initialNs = this.now();
     const cfg = {
       node,
+      serviceWorkers: o.serviceWorkers ?? "block",
       seed: req.seed.toString(),
       nowNs: initialNs.toString(),
       appOrigin: this.appOrigin(),
       routes,
       macMode: !beginFrameControlEnabled(),
+      webgpu: o.webgpu ?? "gpu-less",
     };
     await context.addInitScript({ content: `(${shimScript()})(${JSON.stringify(cfg)});` });
     const extra = typeof o.initScript === "function" ? o.initScript(this.ctx) : o.initScript;
@@ -1273,7 +1309,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       error = err;
     }
     this.takeReports();
-    const failure = this.failures.find((f) => f.kind === "unhooked-traffic" || f.kind === "unhooked-time") ?? this.failures[0];
+    const failure = this.failures.find((f) => f.kind === "unhooked-traffic" || f.kind === "unhooked-time" || f.kind === "webgpu-refused") ?? this.failures[0];
     this.failures = [];
     if (failure !== undefined) throw failure;
     if (failed) throw error;
@@ -1727,12 +1763,32 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     }
   }
 
-  private escape(api: string, destination: string, kind: "unhooked-traffic" | "unhooked-time" = "unhooked-traffic"): void {
+  private escape(api: string, destination: string, kind: "unhooked-traffic" | "unhooked-time" | "webgpu-refused" = "unhooked-traffic"): void {
+    if (kind === "webgpu-refused") {
+      this.failures.push(
+        new SystemFailure(
+          "webgpu-refused",
+          `${this.node ?? "(no node)"}: the page used WebGPU (navigator.gpu), which webgpu: "refuse" refuses`,
+        ),
+      );
+      return;
+    }
     if (kind === "unhooked-time") {
       this.failures.push(
         new SystemFailure(
           "unhooked-time",
           `${this.node ?? "(no node)"}: ${api} (${destination}) is blocked by tear (unhooked-time)`,
+        ),
+      );
+      return;
+    }
+    if (api === "serviceWorker") {
+      // No traffic happened: registration itself is refused, because a service worker would run
+      // on an unvirtualized OS thread. Name the stub opt-in for best-effort registrations.
+      this.failures.push(
+        new SystemFailure(
+          "unhooked-traffic",
+          `${this.node ?? "(no node)"}: serviceWorker register(${destination}) is blocked by tear: a service worker runs on an unvirtualized OS thread, off tear's clock (for a best-effort registration the page catches, pass serviceWorkers: "stub" to browser())`,
         ),
       );
       return;
@@ -1831,7 +1887,14 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
             const m = /^\s*<!doctype[^>]*>/i.exec(text);
             body = m ? text.slice(0, m[0].length) + tag + text.slice(m[0].length) : tag + text;
           }
-          await this.enqueueRoute(() => route.fulfill({ status: s.status, contentType: s.contentType, body }).catch(() => {}));
+          // A caller-set Content-Type (any casing) wins; Playwright would otherwise overwrite it
+          // with the inferred MIME type passed as `contentType`.
+          const callerContentType = Object.keys(s.headers ?? {}).some((name) => name.toLowerCase() === "content-type");
+          await this.enqueueRoute(() =>
+            route
+              .fulfill({ status: s.status, ...(callerContentType ? {} : { contentType: s.contentType }), headers: s.headers, body })
+              .catch(() => {}),
+          );
           return docSeq;
         };
         if (isHtmlDoc && frame !== null && parent !== null) {

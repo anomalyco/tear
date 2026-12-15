@@ -845,6 +845,40 @@ fn known_bugs_skip_stop_or_fail_by_masks() {
         "{skipped}"
     );
     assert_eq!(skipped["failure"], Value::Null, "{skipped}");
+    assert!(
+        skipped["totalSteps"].as_u64().unwrap() >= 3,
+        "each masked Risky step is counted: {skipped}"
+    );
+    let skipped_token = skipped["lastReplayToken"]
+        .as_str()
+        .expect("a token")
+        .to_owned();
+    let replayed = json(
+        &project.tear(&[
+            "test",
+            "masks.tear.ts",
+            "--plant-bug",
+            "--replay",
+            &skipped_token,
+        ]),
+        0,
+    );
+    assert_eq!(
+        replayed["maskedBugs"],
+        json!({ "known-flaky": 1 }),
+        "{replayed}"
+    );
+    assert!(
+        replayed["totalSteps"].as_u64().unwrap() >= 1,
+        "the masked Risky step replays: {replayed}"
+    );
+    let replayed_steps = replayed["steps"].as_array().unwrap();
+    assert!(!replayed_steps.is_empty(), "{replayed}");
+    assert_eq!(
+        replayed_steps.last().unwrap()["step"],
+        json!({ "op": "Risky" }),
+        "the replay ends at its masked step: {replayed}"
+    );
     let human = said(&project.tear_human(&["test", "masks.tear.ts", "--plant-bug", "--runs", "3"]));
     assert!(human.contains("PASS (masked) test masks-ts"), "{human}");
     assert!(
@@ -874,7 +908,10 @@ fn known_bugs_skip_stop_or_fail_by_masks() {
         json!({ "known-flaky": 1 }),
         "{stopped}"
     );
-
+    assert!(
+        stopped["totalSteps"].as_u64().unwrap() >= 1,
+        "the masked Risky step is counted: {stopped}"
+    );
     let run = json(
         &project.tear(&[
             "test",
@@ -1668,4 +1705,116 @@ fn recording_refuses_to_replace_unrelated_project_files() {
     );
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
     assert!(said(&out).contains("--record"), "{}", said(&out));
+}
+
+/// The fixture's wrapped driver error, and the same fixture with that cause taken off.
+const DRIVER_CAUSE: &str = r#", { cause: new DatabaseError("deadlock detected", "40P01") }"#;
+/// What an act failure from the fixture's host reads as on `dev`, before any cause.
+const QUERY_FAILED: &str =
+    "act (id 5): host error (defect): QueryError: Failed query: update accounts set balance = $1";
+
+/// `tear test <file> --runs 1` on the fixture: its error-kind failure, asserting the identity.
+fn act_error(project: &Project, file: &str) -> (String, String) {
+    let rep = json(&project.tear(&["test", file, "--runs", "1"]), 1);
+    assert_eq!(operator(&rep), "error:act", "{rep}");
+    assert_eq!(rep["failure"]["kind"]["phase"], "act", "{rep}");
+    let message = rep["failure"]["kind"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token = rep["failure"]["replayToken"].as_str().unwrap().to_owned();
+    (message, token)
+}
+
+#[test]
+fn a_host_error_shows_its_drivers_cause_and_code_under_the_orms_message() {
+    // An ORM's "Failed query" over a Postgres driver's `40P01`: the reason the step failed is the cause.
+    let project = Project::new();
+    assert!(
+        fixtures::CAUSE.contains(DRIVER_CAUSE),
+        "the fixture host changed"
+    );
+    project.install("cause.tear.ts", fixtures::CAUSE);
+
+    let (message, token) = act_error(&project, "cause.tear.ts");
+    assert_eq!(
+        message,
+        format!("{QUERY_FAILED}\ncaused by: DatabaseError: deadlock detected (code 40P01)"),
+        "the driver's error and its code must follow the ORM's message"
+    );
+
+    let human = project.tear_human(&["test", "cause.tear.ts", "--runs", "1"]);
+    assert_eq!(human.status.code(), Some(1), "{}", said(&human));
+    let text = said(&human);
+    assert!(
+        text.lines()
+            .any(|l| l == "caused by: DatabaseError: deadlock detected (code 40P01)"),
+        "{text}"
+    );
+
+    let replayed = json(
+        &project.tear(&["test", "cause.tear.ts", "--replay", &token]),
+        1,
+    );
+    assert_eq!(
+        replayed["failure"]["kind"]["message"].as_str(),
+        Some(message.as_str()),
+        "a replay must print the same chain: {replayed}"
+    );
+}
+
+#[test]
+fn a_host_error_without_a_cause_reads_as_before_with_the_same_identity_and_token() {
+    // The chain only adds lines: no cause, no change, and the cause never reaches the identity or the tape.
+    let project = Project::new();
+    assert!(
+        fixtures::CAUSE.contains(DRIVER_CAUSE),
+        "the fixture host changed"
+    );
+    project.install("cause.tear.ts", fixtures::CAUSE);
+    project.install("bare.tear.ts", &fixtures::CAUSE.replace(DRIVER_CAUSE, ""));
+
+    let (bare, bare_token) = act_error(&project, "bare.tear.ts");
+    assert_eq!(
+        bare, QUERY_FAILED,
+        "an error with no cause must read exactly as it did"
+    );
+    let (caused, caused_token) = act_error(&project, "cause.tear.ts");
+    assert!(caused.starts_with(&format!("{QUERY_FAILED}\n")), "{caused}");
+    assert_eq!(
+        caused_token, bare_token,
+        "a cause must not change the replay token"
+    );
+}
+
+#[test]
+fn a_test_file_that_throws_at_load_reports_its_cause_and_exits_3() {
+    // A module that connects at top level (`await db.connect()`) and is refused.
+    let project = Project::new();
+    let caused = r#"import { test } from "@tear/mbt";
+await Promise.reject(new Error("service did not start", { cause: Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" }) }));
+export default test({ id: "m", choices: () => [] });
+"#;
+    project.install("startup.tear.ts", caused);
+    let out = project.tear_human(&["test", "startup.tear.ts", "--runs", "1"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim_end(),
+        "error: service did not start\ncaused by: connect refused (code ECONNREFUSED)",
+        "{}",
+        said(&out)
+    );
+
+    let bare =
+        r#", { cause: Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" }) }"#;
+    assert!(caused.contains(bare), "the fixture module changed");
+    project.install("startup.tear.ts", &caused.replace(bare, ""));
+    let out = project.tear_human(&["test", "startup.tear.ts", "--runs", "1"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim_end(),
+        "error: service did not start",
+        "{}",
+        said(&out)
+    );
 }

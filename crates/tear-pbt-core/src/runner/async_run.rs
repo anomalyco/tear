@@ -81,12 +81,12 @@ where
             gen: &self.gen,
             check_fn: &mut self.check_fn,
             examples: &self.examples,
-            env,
+            env: &mut *env,
             store_location: store_location.as_deref(),
             test_id: &self.test_id,
         };
         let result = run_loop(&cfg, &mut driver).await;
-        self.reports(result, max_value_chars)
+        self.reports(env, result, max_value_chars)
     }
 }
 

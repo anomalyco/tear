@@ -7,6 +7,7 @@
 //! entropy, the clock and stdout.
 
 use crate::failure_db::FailureDbEntry;
+use crate::runner::cargo_target::{CargoReplay, CargoTarget};
 use crate::runner::profile::EnvOverrides;
 use std::panic::Location;
 
@@ -73,6 +74,20 @@ pub trait RunEnv {
     /// `None`: `file:line`.
     fn identity(&mut self, caller: &Location<'static>) -> Option<(String, String)> {
         let _ = caller;
+        None
+    }
+
+    /// The test id and `cargo test` replay of a property made at `caller` that wasn't given an
+    /// id, when the environment runs it as a cargo test. Tried before [`RunEnv::identity`].
+    fn cargo_identity(&mut self, caller: &Location<'static>) -> Option<(String, CargoReplay)> {
+        let _ = caller;
+        None
+    }
+
+    /// The cargo target that compiles `file` (a test's `file!()`), for the replay command of a
+    /// failure report: it's asked only once a property has failed. `None`: no target.
+    fn cargo_target(&mut self, file: &str) -> Option<CargoTarget> {
+        let _ = file;
         None
     }
 

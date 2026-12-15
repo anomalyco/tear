@@ -1502,6 +1502,8 @@ pub enum ErrorKind {
     UnhookedTraffic,
     /// The app read a clock or set a timer around the virtual clock.
     UnhookedTime,
+    /// The page used WebGPU under `webgpu: "refuse"`.
+    WebgpuRefused,
     /// A malformed frame.
     Protocol,
     /// A test assertion failed; `failure` says which and why.

@@ -6,15 +6,16 @@ mod single;
 
 use serde_json::{json, Value};
 use single::{choice, named, Did, FakeApp};
-use tear_mbt_core::run::{HostError, Idle, Opened};
-use tear_mbt_core::tape::{decode_token, StepFrame, StepPhase, Tape};
+use tear_mbt_core::run::{HostCaps, HostError, Idle, Opened};
+use tear_mbt_core::tape::{decode_token, StepFrame, StepPhase, Tape, HOST_STREAM};
 use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, TestInfo};
 use tear_mbt_core::HostAdapter;
 use tear_mbt_core::{
-    BootOutcome, GuidedConfig, GuidedFailureKind, Masks, StepCommand, StepNext, StepOutcome,
-    TestStepper, TraceStep,
+    is_stale_token, replay_guided, BootOutcome, GuidedConfig, GuidedFailureKind, Masks,
+    ReplayDecision, StepCommand, StepNext, StepOutcome, TestStepper, TraceStep,
 };
 use tear_pbt_core::{ChoiceAtom, PlainTape};
+use tear_protocol::{StepScheduler, StepSchedulerOptions, Task};
 
 #[derive(Default)]
 struct Branch {
@@ -425,4 +426,120 @@ fn a_live_stepper_masks_a_known_bug_from_the_reply_phase() {
         !host.0.check_after_act,
         "check is skipped for a masked reply failure"
     );
+}
+
+/// A poison-style host: a safe task and a poison task behind one choice point.
+#[derive(Default)]
+struct PoisonStepper {
+    closed: bool,
+}
+
+impl FakeApp for PoisonStepper {
+    fn test(&self) -> TestInfo {
+        TestInfo {
+            id: "poison-stepper".to_owned(),
+            description: None,
+            max_steps: Some(4),
+            bug: None,
+            services: None,
+            hosts: vec!["app".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn caps(&self) -> HostCaps {
+        HostCaps { schedules: true }
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        Ok(vec![choice(json!({ "kind": "work" }))])
+    }
+
+    fn act(
+        &mut self,
+        _action: &Value,
+        schedule: Option<&tear_protocol::Schedule>,
+    ) -> Result<Did, HostError> {
+        let mut sched = StepScheduler::new(StepSchedulerOptions::default());
+        sched.begin(schedule.cloned());
+        let tasks = [
+            Task::new("1").labeled("safe"),
+            Task::new("2").labeled("poison"),
+        ];
+        let pick = sched.pick(&tasks);
+        Ok(Did {
+            result: json!({ "ran": tasks[pick].label.clone().unwrap() }),
+            log: Some(sched.log()),
+            ..Did::default()
+        })
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+    }
+}
+
+/// Catches: a stepper replay passing cleanly when the recorded labelled deviation was at
+/// occurrence 2 of its runnable set, an occurrence this host never reaches.
+#[test]
+fn a_stepper_replay_with_an_unmatched_labelled_deviation_is_stale() {
+    let cfg = GuidedConfig::new().with_test("poison-stepper");
+    let mut host = single::Adapter::new(PoisonStepper::default());
+    let mut stepper = TestStepper::new(&cfg, 1);
+    let _ = boot(&mut stepper, &mut host);
+    let mut frame = StepFrame::new(
+        StepPhase::Fuzz,
+        ChoiceAtom::new(0, 1, 0),
+        PlainTape::default(),
+        Vec::new(),
+    );
+    frame.set_stream(
+        HOST_STREAM,
+        vec![ReplayDecision {
+            at: 0,
+            pick: 1,
+            among: Some(vec!["safe".to_owned(), "poison".to_owned()]),
+            nth: Some(2),
+        }],
+    );
+    stepper.send(StepCommand::Step {
+        choice: 0,
+        frame: Some(frame),
+    });
+    let stepped = step(&mut stepper, &mut host);
+    let failure = stepped
+        .failure
+        .as_ref()
+        .expect("an unmatched recorded deviation must not pass cleanly");
+    assert_eq!(failure.origin("poison-stepper").operator, "error:choices");
+    let GuidedFailureKind::Error {
+        step,
+        phase,
+        message,
+    } = failure
+    else {
+        panic!("expected a stale-token error, got {failure:?}");
+    };
+    assert_eq!(step, &Some(0));
+    assert_eq!(phase, "choices");
+    assert!(is_stale_token(phase, message), "{message}");
+    assert_eq!(stepped.step.index, 0);
+    assert_eq!(stepped.step.failures.len(), 1, "{stepped:?}");
+    assert_eq!(stepped.step.failures[0].operator, "error:choices");
+    // The token the stepper returns must carry the recorded deviation, so replaying
+    // it is stale again rather than passing on the applied decisions alone.
+    let mut again = single::Adapter::new(PoisonStepper::default());
+    let second = replay_guided(&mut again, &stepped.replay_token, &cfg).expect("a token");
+    let failure = second
+        .failure
+        .as_ref()
+        .expect("the stepper token is stale on replay");
+    match &failure.kind {
+        GuidedFailureKind::Error { phase, message, .. } => {
+            assert!(is_stale_token(phase, message), "{message}");
+        }
+        other => panic!("expected a stale-token error, got {other:?}"),
+    }
 }

@@ -24,6 +24,8 @@ import {
   type EnvAction,
   type SystemError,
   type SystemEvent,
+  thrownMessage,
+  withCauses,
 } from "@tear/host/system";
 import { testInfo, type Sent, type Test, type World } from "./test.ts";
 import { normalizeReplyPart, type ServicePart } from "./reply.ts";
@@ -45,9 +47,8 @@ export interface FailureWire {
 }
 
 function message(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === "object" && err !== null && "message" in err) return String((err as { message: unknown }).message);
-  return String(err);
+  if (err instanceof Error) return withCauses(err.message, err);
+  return thrownMessage(err);
 }
 
 function stackOf(err: unknown): string | undefined {
@@ -114,6 +115,57 @@ function encodeChoice(choice: Choice<unknown>): ChoiceWire {
   return { ...head, name: choice.name, gen: gen.desc };
 }
 
+/**
+ * The durations a raw driver `env.advance` action takes: a number of ms, `{ ms }`, `{ ns }` or
+ * `"next"`. Raw forms only: the `env.advance(ms)` builder and `EnvPort.advance(ms)` stay
+ * number-only, because local and guided hosts do not take `"next"` (the guided engine's
+ * `advance_delta_ns` has no next form, and the local host takes ms only).
+ */
+type AdvanceBy = number | { readonly ms: number } | { readonly ns: number | string } | "next";
+
+/** The largest ms whose nanoseconds stay below the engine's u64 clock limit. */
+const ADVANCE_MAX_MS = 18446744073709551616 / 1_000_000;
+
+/** The raw system-driver `env.advance` action for `by`, validated and passed through unchanged. The exported `env.advance` builder and `EnvPort.advance` stay number-only. */
+function advanceAction(by: unknown): EnvAction {
+  if (typeof by === "number") {
+    if (!Number.isFinite(by) || by < 0 || by >= ADVANCE_MAX_MS) throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
+    return { kind: "advance", by: { ms: by } };
+  }
+  if (by === "next") return { kind: "advance", by };
+  if (typeof by === "object" && by !== null && !Array.isArray(by)) {
+    const o = by as { ms?: unknown; ns?: unknown };
+    const hasMs = typeof o.ms !== "undefined";
+    const hasNs = typeof o.ns !== "undefined";
+    if (hasMs && hasNs) throw new Error("env.advance: by takes one of { ms } or { ns }, not both");
+    if (hasMs) {
+      if (typeof o.ms !== "number" || !Number.isFinite(o.ms) || o.ms < 0 || o.ms >= ADVANCE_MAX_MS) {
+        throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
+      }
+      return { kind: "advance", by };
+    }
+    if (hasNs) {
+      const ns = o.ns;
+      const valid =
+        (typeof ns === "number" && Number.isSafeInteger(ns) && ns >= 0) ||
+        (typeof ns === "string" && /^(0|[1-9][0-9]*)$/.test(ns) && BigInt(ns) <= 18446744073709551615n);
+      if (!valid) throw new Error("env.advance: ns must be a whole number of nanoseconds, 0 or more");
+      return { kind: "advance", by };
+    }
+  }
+  throw new Error('env.advance: by must be a number of ms, { ms }, { ns } or "next"');
+}
+
+/** The link a hold, release or cut action names: its `link`, or the link its `from` and `to` form. */
+function linkOf(change: Readonly<Record<string, unknown>>): string {
+  const link = change["link"];
+  if (typeof link === "string") return link;
+  const from = change["from"];
+  const to = change["to"];
+  if (link === undefined && typeof from === "string" && typeof to === "string") return `${from}>${to}`;
+  return String(link);
+}
+
 /** The default act: `{ <host>: action }` sends, `{ <service>: { call, part } }` replies, `{ env: change }` moves. */
 function defaultAct(w: World<any, any, any>, action: unknown): void {
   if (typeof action !== "object" || action === null || Array.isArray(action)) {
@@ -139,13 +191,18 @@ function defaultAct(w: World<any, any, any>, action: unknown): void {
     const change = inner as EnvAction;
     switch (change.kind) {
       case "hold":
-        return w.env.hold(String(change.link));
+        return w.env.hold(linkOf(change));
       case "release":
-        return w.env.release(String(change.link));
+        return w.env.release(linkOf(change));
       case "advance": {
-        const by = change.by as { ms?: unknown } | undefined;
-        const ms = by?.ms ?? (change as { ms?: unknown }).ms;
-        return w.env.advance(Number(ms));
+        const raw = change as { by?: unknown; ms?: unknown; ns?: unknown };
+        if (!("by" in raw) && typeof raw.ms !== "undefined" && typeof raw.ns !== "undefined") {
+          throw new Error("env.advance: by takes one of { ms } or { ns }, not both");
+        }
+        const by: unknown =
+          "by" in raw ? raw.by : typeof raw.ms !== "undefined" ? { ms: raw.ms } : typeof raw.ns !== "undefined" ? { ns: raw.ns } : raw.by;
+        // Raw forms ("next", { ns }) reach only the system driver's env.advance here.
+        return (w.env.advance as (by: AdvanceBy) => void)(by as AdvanceBy);
       }
       case "cut": {
         const between = change.between as readonly [string, string] | undefined;
@@ -237,12 +294,7 @@ export class Driver {
       if (kind === "cut") return { kind, between: [value.slice(0, at), value.slice(at + 1)] };
       return { kind, link: value };
     };
-    const advance = (ms: number): EnvAction => {
-      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
-        throw new Error("env.advance: ms must be a finite number of ms, 0 or more");
-      }
-      return { kind: "advance", by: { ms } };
-    };
+    const advance = (by: AdvanceBy): EnvAction => advanceAction(by);
     const name = (kind: "restart" | "evict", value: string): EnvAction => {
       if (typeof value !== "string" || value.length === 0) throw new Error(`env.${kind} needs a name`);
       return kind === "restart" ? { kind, host: value } : { kind, node: value };
@@ -263,7 +315,7 @@ export class Driver {
       env: {
         hold: (value: string) => runEnv(link("hold", value)),
         release: (value: string) => runEnv(link("release", value)),
-        advance: (ms: number) => runEnv(advance(ms)),
+        advance: (by: unknown) => runEnv(advance(by as AdvanceBy)),
         cut: (value: string) => runEnv(link("cut", value)),
         restart: (host: string) => runEnv(name("restart", host)),
         evict: (target: string) => runEnv(name("evict", target)),

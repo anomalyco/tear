@@ -146,6 +146,10 @@ fn build_attr_defaults_expr(cfg: &TestAttrArgs, fn_name: &syn::Ident) -> TokenSt
         ::tear_pbt::runner::AttrDefaults {
             test_id: #test_id,
             test_filter: ::core::option::Option::Some(#filter_expr),
+            package: ::core::option::Option::map(
+                ::core::option_env!("CARGO_PKG_NAME"),
+                ::std::string::String::from,
+            ),
             test_file: ::core::option::Option::Some(::std::string::String::from(::core::file!())),
             profile: #prof,
             runs: #runs,

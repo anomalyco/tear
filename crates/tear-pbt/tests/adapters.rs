@@ -309,6 +309,19 @@ fn root_builder_without_id() {
     .check();
 }
 
+#[test]
+fn plain_test_builder_without_id() {
+    let plant_bug = std::env::var("TEAR_TEST_PLANT_NO_ID_BUG").as_deref() == Ok("1");
+    property(gen::i32_range(0..=100), move |_cx, x| {
+        if plant_bug {
+            prop_assert!(x < 10, "x={x} >= 10");
+        }
+    })
+    .seed(42)
+    .failure_dir("none")
+    .check();
+}
+
 mod nested_suite {
     use tear_pbt::prelude::*;
 
@@ -338,7 +351,8 @@ fn extract_verdict_seed(report_text: &str) -> u64 {
     digits.parse::<u64>().expect("numeric seed")
 }
 
-fn extract_native_replay_tok_and_filter(report_text: &str) -> (String, String) {
+/// The token and the command after it on the `Replay natively:` line.
+fn extract_native_replay_tok_and_cmd(report_text: &str) -> (String, String) {
     let line = report_text
         .lines()
         .find(|l| l.trim_start().starts_with("Replay natively:"))
@@ -347,20 +361,30 @@ fn extract_native_replay_tok_and_filter(report_text: &str) -> (String, String) {
         .split("PBT_REPLAY=")
         .nth(1)
         .expect("PBT_REPLAY= assignment");
-    let (tok, rest) = rhs.split_once(' ').expect("space after token");
-    let filter = rest
-        .strip_prefix("cargo test ")
-        .unwrap_or_else(|| panic!("expected 'cargo test <filter>', got: {rest}"));
-    (tok.to_owned(), filter.trim().to_owned())
+    let (tok, cmd) = rhs.split_once(' ').expect("space after token");
+    (tok.to_owned(), cmd.trim().to_owned())
 }
 
 #[test]
 fn properties_without_id_emit_runnable_replay_commands_and_keep_seed_on_replay() {
     let exe = std::env::current_exe().expect("current test binary");
 
-    for expected_filter in [
-        "root_builder_without_id",
-        "nested_suite::builder_without_id",
+    // `#[tear_pbt::test]` knows its package and test target at compile time, so the command
+    // builds and runs this one test binary and only the test with exactly this name.
+    // A plain `#[test]` finds its target at run time, from the manifest and its test binary.
+    for (expected_filter, expected_cmd) in [
+        (
+            "root_builder_without_id",
+            "cargo test -p tear-pbt --test adapters root_builder_without_id -- --exact",
+        ),
+        (
+            "nested_suite::builder_without_id",
+            "cargo test -p tear-pbt --test adapters nested_suite::builder_without_id -- --exact",
+        ),
+        (
+            "plain_test_builder_without_id",
+            "cargo test -p tear-pbt --test adapters plain_test_builder_without_id -- --exact",
+        ),
     ] {
         // 1. Trigger initial failure in child test process
         let init_out = std::process::Command::new(&exe)
@@ -387,8 +411,8 @@ fn properties_without_id_emit_runnable_replay_commands_and_keep_seed_on_replay()
             "headline must use test name {expected_filter}:\n{init_combined}"
         );
 
-        let (tok, printed_filter) = extract_native_replay_tok_and_filter(&init_combined);
-        assert_eq!(printed_filter, expected_filter);
+        let (tok, printed_cmd) = extract_native_replay_tok_and_cmd(&init_combined);
+        assert_eq!(printed_cmd, expected_cmd);
         let orig_seed = extract_verdict_seed(&init_combined);
         let dec = tear_pbt::decode_token(&tok).expect("decode emitted token");
         assert_ne!(
@@ -398,7 +422,8 @@ fn properties_without_id_emit_runnable_replay_commands_and_keep_seed_on_replay()
 
         // 2. Run the printed filter via libtest with PBT_REPLAY=<tok> and verify it runs 1 test and keeps seed
         let replay_out = std::process::Command::new(&exe)
-            .arg(&printed_filter)
+            .arg(expected_filter)
+            .arg("--exact")
             .arg("--nocapture")
             .env("TEAR_TEST_PLANT_NO_ID_BUG", "1")
             .env("PBT_REPLAY", &tok)
@@ -412,7 +437,7 @@ fn properties_without_id_emit_runnable_replay_commands_and_keep_seed_on_replay()
         );
         assert!(
             replay_combined.contains("running 1 test"),
-            "printed filter '{printed_filter}' must select and run 1 test:\n{replay_combined}"
+            "printed filter '{expected_filter}' must select and run 1 test:\n{replay_combined}"
         );
         assert!(
             replay_combined.contains(

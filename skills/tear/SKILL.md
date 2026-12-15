@@ -67,17 +67,17 @@ propTest(
 ```
 
 - `property(gen1, gen2, …, (a, b, …, cx) => …)`; `propTest(name, options?, prop)` registers one test that runs pinned examples, saved failures, 100 random cases and the shrinker.
-- Generators: `gen.int({min,max})`, `gen.float64()`, `gen.bool()`, `gen.string({ maxLength, charset })`, `gen.stringOf(gen.char(), …)`, `gen.constantFrom(…)`, `gen.oneOf(…)`, `gen.array(g, { minLength, maxLength })`, `gen.uniqueArray`, `gen.tuple(…)`, `gen.record({ … })`, `gen.option(g)`, `g.map(f)`, `g.filter(p)`, `gen.recursive`. `assume(cond)` discards an input; `cx.collect(label)` reports the input mix.
+- Generators: `gen.int({min,max})`, `gen.float64()`, `gen.bool()`, `gen.string({ maxLength, charset })`, `gen.stringOf(gen.char(), …)`, `gen.constantFrom(…)`, `gen.oneOf(…)`, `gen.array(g, { minLength, maxLength })`, `gen.uniqueArray`, `gen.tuple(…)`, `gen.record({ … })`, `gen.option(g)`, `g.map(f)`, `g.filter(p)`, `gen.recursive`. `cx.assume(cond)` discards the case when `cond` is false; `cx.collect(label)` reports the input mix, and `.cover(label, 20.0)` on the property (in Swift, on a `PropertyConfig`) fails it with `InsufficientCoverage` unless tear can show that the label appears in at least 20% of valid cases: while unsure it runs more cases, up to 100× the run count, and a label still unsure there fails, so set the minimum well under the share you expect ([Requiring coverage](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/pbt/data-generation.mdx#requiring-coverage)).
 - Async properties work (`async (x) => { … }`). Options: `{ seed, maxRuns, timeout, profile }`.
 - Keep inputs **small** so collisions and boundaries happen often: integers in 0..10 for intervals or indexes, a handful of distinct keys for a cache or map, short lists. A range like 0..1,000,000 almost never produces two equal endpoints, so an off-by-one at the boundary survives. Build valid inputs with `map` rather than filtering most of them away.
 - Check the function's **whole contract**, not one symptom: for `mergeIntervals`, the output is sorted, non-overlapping, covers every input point *and* covers nothing outside the inputs.
 
 
-Rust (`tear-pbt`, `#[tear_pbt::test]` under `cargo test`): [pbt/rust.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/pbt/rust.mdx). Swift (`TearPBT` with Swift Testing or XCTest): [pbt/swift.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/pbt/swift.mdx).
+Rust (`tear-pbt`, `#[tear_pbt::test]` under `cargo test`): [pbt/rust.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/pbt/rust.mdx). Swift (`TearPBT` with Swift Testing or XCTest): [pbt/swift.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/pbt/swift.mdx). To discard an input, Rust uses the macro `assume!(cond)` (a bare `cx.assume(cond);` compiles with only an unused-`Result` warning and discards nothing) and Swift `try cx.assume(cond)`.
 
 ### Reading a property failure
 
-The runner shows `Verdict`, the seed, `Minimal counterexample`, `Saved to: .tear-failures/<test>.jsonl` and `Replay natively: PBT_REPLAY=tpbt2_… <runner command> -t '<name>$'`. Rerun that line to reproduce the one failing input; a token carries the property's identity and is refused by another property, so replay one property per process; `PBT_SEED=<seed>` reruns the whole search. Add `.tear-failures/` to `.gitignore`; once a bug is fixed, pin its minimal input with `.example([...])`. `PBT_PROFILE=nightly` runs 1,000 cases.
+The runner shows `Verdict`, the seed, `Minimal counterexample`, `Saved to: .tear-failures/<test>.jsonl` and `Replay natively: PBT_REPLAY=tpbt2_… <command>`, where each runner (TypeScript, Rust or Swift) prints its own command filtered to that one test. Rerun that line to reproduce the one failing input; a token carries the property's identity and is refused by another property, so replay one property per process; `PBT_SEED=<seed>` reruns the whole search. Add `.tear-failures/` to `.gitignore`; once a bug is fixed, pin its minimal input with `.example([...])` in TypeScript, `.example(value)` in Rust or `examples: [.case(value)]` in Swift. `PBT_PROFILE=nightly` runs 1,000 cases.
 
 ## Hosts
 
@@ -193,6 +193,7 @@ This is the real output of the example above against a queue whose `claimNext` a
 - **`choices` and `check` are read-only**, and `choices` is synchronous: read `w.snapshots` and `w.apps`, never await the app there.
 - **State is optional and JSON-only.** Use it only for what the real app can't tell you; change it only in `act` and `reply`.
 - **Determinism**: no wall clock, `Math.random` or real network in test code.
+- **The working directory is the test file's folder**, not where you ran `tear test`: a `*.tear.ts` test, and a `*.system.ts` driver and its hosts, run there. Build paths with `fileURLToPath(new URL("../migrations", import.meta.url))`, not `"./migrations"`.
 - **Pending sends** at trial end fail as `pending-act:<host>:<tag>` unless `allowPending: true`.
 - **Known, filed bugs**: `knownBug("name", { issue: "TICKET-1" })` ends the trial quietly (`--masks run` reports it), so runs keep exploring past it.
 

@@ -104,7 +104,16 @@ if (cd "$scratch/shop" && PBT_FAILURE_DIR=none cargo test --quiet --manifest-pat
   echo "the shop guide's property passed, but format_cents has the planted bug" >&2
   exit 1
 fi
-grep -q "parse_undoes_format" "$scratch/shop.log" || { cat "$scratch/shop.log" >&2; exit 1; }
+# The replay command the guide shows: this package, this test target, this exact test. Running
+# it builds and runs that one test binary, and only the failing test, which fails again.
+grep -q "cargo test -p shop --test money_props parse_undoes_format -- --exact" "$scratch/shop.log" || { cat "$scratch/shop.log" >&2; exit 1; }
+replay=$(grep -o 'PBT_REPLAY=tpbt2_[^ ]* cargo test .*' "$scratch/shop.log" | head -n 1)
+if (cd "$scratch/shop" && PBT_FAILURE_DIR=none env $replay >"$scratch/shop-replay.log" 2>&1); then
+  echo "the shop guide's printed replay command passed: $replay" >&2
+  exit 1
+fi
+[ "$(grep -c '^running ' "$scratch/shop-replay.log")" = 1 ] && grep -q '^running 1 test' "$scratch/shop-replay.log" \
+  || { echo "the printed replay command must run one test in one binary: $replay" >&2; cat "$scratch/shop-replay.log" >&2; exit 1; }
 checked=$((checked + 1))
 
 # The complete Test at the end of reference/rust-api.mdx: a crate's src/main.rs, built and started.

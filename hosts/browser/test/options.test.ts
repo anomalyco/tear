@@ -36,6 +36,37 @@ describe("options", () => {
     }
   });
 
+  test("crossOriginIsolated boots the page cross-origin isolated, with SharedArrayBuffer", async () => {
+    for (const crossOriginIsolated of [true, false]) {
+      const host = browser<void, null, unknown[]>({
+        html: PAGE,
+        crossOriginIsolated,
+        observe: (page) =>
+          page.evaluate(() => [(globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated, typeof SharedArrayBuffer]),
+      });
+      const h = harness(host);
+      await h.open();
+      expect(await h.observe<unknown[]>()).toEqual(
+        crossOriginIsolated ? [true, "function"] : [false, "undefined"],
+      );
+      await h.close();
+    }
+  });
+
+  test("a caller-set Content-Type header wins over the inferred MIME type", async () => {
+    for (const headers of [{ "CoNtEnT-TyPe": "text/html; charset=windows-1252" }, undefined]) {
+      const host = browser<void, null, string>({
+        html: PAGE,
+        headers,
+        observe: (page) => page.evaluate(() => (globalThis as unknown as { document: { characterSet: string } }).document.characterSet),
+      });
+      const h = harness(host);
+      await h.open();
+      expect(await h.observe<string>()).toBe(headers === undefined ? "UTF-8" : "windows-1252");
+      await h.close();
+    }
+  });
+
   test("maxTrials is checked and passed to tear", () => {
     expect(browser({ html: PAGE, maxTrials: 3 }).maxTrials).toBe(3);
     expect(browser({ html: PAGE }).maxTrials).toBeUndefined();

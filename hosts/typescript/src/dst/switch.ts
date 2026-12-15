@@ -1256,9 +1256,13 @@ export class ReplaySwitch {
     if (closed) req.open = false;
   }
 
-  /** Answers the open service call `call` with one reply part. */
-  replyService(call: string, part: unknown): void {
+  /** Answers the open service call `call` with one reply part, through the service that owns it. */
+  replyService(service: string, call: string, part: unknown): void {
     const req = this.requestById(call);
+    // A reply may only be delivered through the service the call was opened on.
+    if (req.service !== service) {
+      throw new Error(`call ${call} belongs to service ${req.service}, not ${service}`);
+    }
     if (typeof part !== "object" || part === null || Array.isArray(part)) {
       throw new Error(`service call ${call}: a reply part must be an object`);
     }

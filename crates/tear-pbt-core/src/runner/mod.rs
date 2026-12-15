@@ -1,6 +1,7 @@
 //! Plain property builder and 5-phase execution engine (§5, §8, §12).
 
 pub mod async_run;
+pub mod cargo_target;
 pub mod coverage;
 pub mod cx;
 pub mod drive;
@@ -11,6 +12,9 @@ pub mod run;
 pub mod run_report;
 pub mod target;
 
+pub use cargo_target::{
+    resolve_cargo_target, CargoReplay, CargoTarget, DeclaredTarget, TargetKind,
+};
 pub use coverage::{
     coverage_status, wilson, CoverageResult, CoverageStatus, COVERAGE_BATCH, COVERAGE_CAP_FACTOR,
     COVERAGE_TOLERANCE, COVERAGE_Z,
@@ -91,12 +95,12 @@ where
     G: PropInput,
 {
     let caller = std::panic::Location::caller();
-    let (test_id, replay_cmd, named) = match profile::attr_identity() {
-        Some((id, cmd)) => (id, cmd, true),
+    let (test_id, replay_cmd, cargo_replay, named) = match profile::attr_identity() {
+        Some((id, replay)) => (id, replay.command(None), Some(replay), true),
         None => {
             let id = format!("{}:{}", caller.file(), caller.line());
             let cmd = format!("cargo test {id}");
-            (id, cmd, false)
+            (id, cmd, None, false)
         }
     };
     let mut prop = Property {
@@ -105,6 +109,7 @@ where
         named,
         caller,
         replay_cmd: Some(replay_cmd),
+        cargo_replay,
         property_id: "default".to_owned(),
         title: String::new(),
         profile: Profile::pr_plain(),
@@ -201,6 +206,8 @@ pub struct Property<G: PropInput, F, E = NoEnv, K = SyncBody> {
     named: bool,
     caller: &'static std::panic::Location<'static>,
     pub(crate) replay_cmd: Option<String>,
+    /// How `#[tear_pbt::test]` replays this test, once the environment names its target.
+    cargo_replay: Option<CargoReplay>,
     property_id: String,
     title: String,
     profile: Profile,
@@ -234,6 +241,7 @@ where
 
     pub fn replay_command(mut self, cmd: impl Into<String>) -> Self {
         self.replay_cmd = Some(cmd.into());
+        self.cargo_replay = None;
         self
     }
 
@@ -392,6 +400,7 @@ where
             named: self.named,
             caller: self.caller,
             replay_cmd: self.replay_cmd,
+            cargo_replay: self.cargo_replay,
             property_id: self.property_id,
             title: self.title,
             profile: self.profile,
@@ -419,7 +428,8 @@ where
     R: PropOutput,
 {
     /// Runs the property in a fresh `E` and returns its report (§12.4); panics with the
-    /// canonical §12.2 failure report on failure.
+    /// canonical §12.2 failure report on failure, located at the caller.
+    #[track_caller]
     pub fn check(self) -> PropertyReport
     where
         E: RunEnv + Default,
@@ -436,7 +446,8 @@ where
     }
 
     /// Runs the property in `env` and returns its report (§12.4); panics with the canonical §12.2
-    /// failure report on failure.
+    /// failure report on failure, located at the caller.
+    #[track_caller]
     pub fn check_in(self, env: &mut dyn RunEnv) -> PropertyReport {
         match self.run_in(env) {
             Ok(report) => report,
@@ -457,13 +468,13 @@ where
             gen: &self.gen,
             check_fn: &mut self.check_fn,
             examples: &self.examples,
-            env,
+            env: &mut *env,
             store_location: store_location.as_deref(),
             test_id: &self.test_id,
         };
         // The property runs synchronously, so the loop never waits: one poll finishes it.
         let result = crate::shrink::ready(run_loop(&cfg, &mut driver));
-        self.reports(result, max_value_chars)
+        self.reports(env, result, max_value_chars)
     }
 }
 
@@ -472,14 +483,34 @@ where
     G: PropInput,
 {
     /// Gives the property its test id and replay command, when it has neither: the environment's
-    /// name for this call site, or the `file:line` id it was built with.
+    /// name for this call site, or the `file:line` id it was built with. A `cargo test` replay
+    /// gets its target later, and only for a failure ([`Self::report_replay_command`]).
     fn identify<Env: RunEnv + ?Sized>(&mut self, env: &mut Env) {
-        if !self.named {
-            if let Some((id, cmd)) = env.identity(self.caller) {
-                self.test_id = id;
-                self.replay_cmd = Some(cmd);
-            }
+        if self.named {
+            return;
         }
+        if let Some((id, replay)) = env.cargo_identity(self.caller) {
+            self.test_id = id;
+            self.replay_cmd = Some(replay.command(None));
+            self.cargo_replay = Some(replay);
+        } else if let Some((id, cmd)) = env.identity(self.caller) {
+            self.test_id = id;
+            self.replay_cmd = Some(cmd);
+        }
+    }
+
+    /// The failure report's replay command: a `cargo test` replay names the target the
+    /// environment finds for its file. Asked only for a failure, so a passing property never
+    /// reads the manifest.
+    fn report_replay_command<Env: RunEnv + ?Sized>(&self, env: &mut Env) -> Option<String> {
+        let Some(replay) = &self.cargo_replay else {
+            return self.replay_cmd.clone();
+        };
+        let target = replay
+            .file
+            .as_deref()
+            .and_then(|file| env.cargo_target(file));
+        Some(replay.command(target.as_ref()))
     }
 
     /// Where this run's failures are saved: the environment's override, then the property's.
@@ -526,7 +557,7 @@ where
             coverage: Vec::new(),
             failure: Some(failure),
         };
-        match self.reports(result, *max_value_chars) {
+        match self.reports(env, result, *max_value_chars) {
             Ok(_) => unreachable!("a usage error always has a failure report"),
             Err(report) => Err(report),
         }
@@ -610,8 +641,9 @@ where
     }
 
     /// The run's report, or its failure report with the run's report attached.
-    fn reports(
+    fn reports<Env: RunEnv + ?Sized>(
         &self,
+        env: &mut Env,
         result: RunResult<G::Value>,
         max_value_chars: usize,
     ) -> Result<PropertyReport, Box<FailureReport>> {
@@ -675,7 +707,7 @@ where
             saved_to: f.saved_to,
             max_value_chars,
             stats_table: f.stats_table,
-            replay_cmd: self.replay_cmd.clone(),
+            replay_cmd: self.report_replay_command(env),
             property_report: None,
         };
         report.status = ReportStatus::Failed;
@@ -1115,5 +1147,95 @@ mod profile_budget_tests {
             }))
             .expect("the env run budget applies");
         assert_eq!(report.runs, 11, "PBT_MAX_RUNS outranks per-property runs");
+    }
+}
+
+#[cfg(test)]
+mod replay_target_tests {
+    use super::*;
+
+    /// Runs every property as a cargo test of `my-pkg`'s `it-one`, and counts how often the
+    /// replay target is looked up.
+    #[derive(Default)]
+    struct CountingEnv {
+        lookups: usize,
+    }
+
+    impl RunEnv for CountingEnv {
+        fn cargo_identity(
+            &mut self,
+            caller: &std::panic::Location<'static>,
+        ) -> Option<(String, CargoReplay)> {
+            let replay = CargoReplay {
+                package: Some("my-pkg".to_owned()),
+                name: "plain_prop".to_owned(),
+                file: Some(caller.file().to_owned()),
+            };
+            Some(("plain_prop".to_owned(), replay))
+        }
+
+        fn cargo_target(&mut self, _file: &str) -> Option<CargoTarget> {
+            self.lookups += 1;
+            Some(CargoTarget {
+                kind: TargetKind::Test,
+                name: "it-one".to_owned(),
+            })
+        }
+    }
+
+    fn attr() -> AttrDefaults {
+        AttrDefaults {
+            test_id: Some("attr_prop".to_owned()),
+            test_filter: Some("attr_prop".to_owned()),
+            test_file: Some("tests/it-one.rs".to_owned()),
+            package: Some("my-pkg".to_owned()),
+            failure_dir: Some("none".to_owned()),
+            ..AttrDefaults::default()
+        }
+    }
+
+    #[test]
+    fn a_passing_property_never_looks_up_its_replay_target() {
+        let mut env = CountingEnv::default();
+        property(crate::gen::i32_range(0..=100), |_cx, _x| {})
+            .failure_dir("none")
+            .run_in(&mut env)
+            .expect("the property passes");
+        with_attr_defaults(attr(), || {
+            property(crate::gen::i32_range(0..=100), |_cx, _x| {})
+                .run_in(&mut env)
+                .expect("the property passes")
+        });
+        assert_eq!(
+            env.lookups, 0,
+            "a pass must not read the manifest or list the package"
+        );
+    }
+
+    #[test]
+    fn a_failure_report_names_the_target_it_looked_up_once() {
+        let mut env = CountingEnv::default();
+        let plain = property(crate::gen::i32_range(0..=100), |_cx, x| {
+            crate::prop_assert!(x < 10);
+        })
+        .failure_dir("none")
+        .run_in(&mut env)
+        .expect_err("the planted bug fails");
+        assert_eq!(
+            plain.replay_cmd.as_deref(),
+            Some("cargo test -p my-pkg --test it-one plain_prop -- --exact")
+        );
+        let attributed = with_attr_defaults(attr(), || {
+            property(crate::gen::i32_range(0..=100), |_cx, x| {
+                crate::prop_assert!(x < 10);
+            })
+            .run_in(&mut env)
+            .expect_err("the planted bug fails")
+        });
+        assert_eq!(
+            attributed.replay_cmd.as_deref(),
+            Some("cargo test -p my-pkg --test it-one attr_prop -- --exact")
+        );
+        assert_eq!(env.lookups, 2, "one lookup per failure report");
     }
 }

@@ -1,7 +1,8 @@
 /**
  * What a host reports about an error the app threw: its message, prefixed with its type when
- * that says more than `Error` (`TypeError: boom`), and a few frames of its stack, so a failing
- * `start`, `act`, `observe` or `stop` shows where it threw without --host-stderr.
+ * that says more than `Error` (`TypeError: boom`), followed by its `cause` chain, and a few frames
+ * of its stack, so a failing `start`, `act`, `observe` or `stop` shows where it threw and why
+ * without --host-stderr.
  *
  * Whatever was thrown, neither function throws: a value whose getters, `toString` or
  * `Symbol.toPrimitive` throw still gets a message.
@@ -13,6 +14,10 @@ const MAX_FRAMES = 8;
 const MAX_FRAME = 240;
 /** Characters kept of a message: an app's megabyte message mustn't outgrow a frame. */
 const MAX_MESSAGE = 4096;
+/** Causes kept under an error: a driver's error under a pool's under an ORM's, with room to spare. */
+const MAX_CAUSES = 8;
+/** Causes read under an error, kept or not: a `cause` getter can make a new error on every read. */
+const MAX_LINKS = 4 * MAX_CAUSES;
 
 /** What a thrown value that can't be read or turned into a string reports. */
 const UNREADABLE = "[unstringifiable thrown value]";
@@ -80,20 +85,66 @@ function stringOf(v: unknown): string {
 }
 
 /**
- * The message of what was thrown, at most `MAX_MESSAGE` characters: `TypeError: boom` (a plain
- * `Error`'s message alone, an `Error` with no message its name), or the value as a string.
+ * One error's own text: `TypeError: boom` (a plain `Error`'s message alone, an `Error` with no
+ * message its name), or the value as a string. An object that isn't an `Error` here (a driver's
+ * plain `{ message, code }`, an `Error` from another realm) reads the same when its `message` is
+ * a string.
  */
-export function thrownMessage(err: unknown): string {
-  if (!safely(() => err instanceof Error, false)) return cap(stringOf(err), MAX_MESSAGE);
-  const e = err as Error;
-  const rawName = safely(() => e.name as unknown, undefined);
+function ownText(err: unknown): string {
+  const isError = safely(() => err instanceof Error, false);
+  if (!isError && (typeof err !== "object" || err === null)) return stringOf(err);
+  const rawMessage = safely(() => (err as { message?: unknown }).message, undefined);
+  if (!isError && typeof rawMessage !== "string") return stringOf(err);
+  const rawName = safely(() => (err as { name?: unknown }).name, undefined);
   const name = typeof rawName === "string" ? rawName : "";
-  const rawMessage = safely(() => e.message as unknown, undefined);
   const message = rawMessage === undefined || rawMessage === null ? "" : stringOf(rawMessage);
-  let text: string;
-  if (message === "") text = name === "" ? "Error" : name;
-  else text = name === "" || name === "Error" ? message : `${name}: ${message}`;
-  return cap(text, MAX_MESSAGE);
+  if (message === "") return name === "" ? "Error" : name;
+  return name === "" || name === "Error" ? message : `${name}: ${message}`;
+}
+
+/** A cause's text, with its `code` (`deadlock detected (code 40P01)`) when the text doesn't already hold it. */
+function causeText(cause: unknown): string {
+  const text = ownText(cause);
+  const code = safely(() => (cause as { code?: unknown }).code, undefined);
+  const shown = typeof code === "string" ? code : typeof code === "number" && Number.isFinite(code) ? String(code) : "";
+  return shown === "" || text.includes(shown) ? text : `${text} (code ${shown})`;
+}
+
+/**
+ * The `cause` chain under `err` and under each object it leads to, one `\ncaused by: …` line
+ * per cause, at most `MAX_CAUSES` of
+ * `MAX_LINKS` read, or `""`. It stops at a cause seen before, and leaves out a cause whose whole
+ * text, code included, already ends what is written (`stop failed: TypeError: boom` over that
+ * `TypeError`), keeping that cause's own causes.
+ */
+export function thrownCauses(err: unknown): string {
+  const seen = new Set<unknown>([err]);
+  let written = ownText(err);
+  let out = "";
+  let link = err;
+  for (let read = 0, kept = 0; read < MAX_LINKS && kept < MAX_CAUSES; read++) {
+    if (typeof link !== "object" || link === null) break;
+    const cause = safely(() => (link as { cause?: unknown }).cause, undefined);
+    if (cause === undefined || cause === null || seen.has(cause)) break;
+    seen.add(cause);
+    link = cause;
+    const text = causeText(cause);
+    if (written.endsWith(text)) continue;
+    written = text;
+    out += "\ncaused by: " + text;
+    kept++;
+  }
+  return cap(out, MAX_MESSAGE);
+}
+
+/** `message` followed by the `cause` chain of `err`, at most `MAX_MESSAGE` characters. */
+export function withCauses(message: string, err: unknown): string {
+  return cap(message + thrownCauses(err), MAX_MESSAGE);
+}
+
+/** The message of what was thrown and its `cause` chain, at most `MAX_MESSAGE` characters. */
+export function thrownMessage(err: unknown): string {
+  return withCauses(ownText(err), err);
 }
 
 function own(frame: string): boolean {

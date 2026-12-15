@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 
 pub mod fixtures {
     pub const COUNTER: &str = include_str!("../fixtures/tests/counter.tear.ts");
+    pub const CAUSE: &str = include_str!("../fixtures/tests/cause.tear.ts");
     pub const SERVICE_EXPORT: &str = include_str!("../fixtures/tests/service-export.tear.ts");
     pub const KEEPGOING: &str = include_str!("../fixtures/tests/keepgoing.tear.ts");
     pub const MASKS: &str = include_str!("../fixtures/tests/masks.tear.ts");

@@ -370,6 +370,7 @@ export type SystemErrorKind =
   | "not-open"
   | "unhooked-traffic"
   | "unhooked-time"
+  | "webgpu-refused"
   | "protocol"
   | "assert";
 
@@ -381,6 +382,7 @@ export const SYSTEM_ERROR_KINDS: readonly SystemErrorKind[] = [
   "not-open",
   "unhooked-traffic",
   "unhooked-time",
+  "webgpu-refused",
   "protocol",
   "assert",
 ];

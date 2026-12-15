@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use super::cargo_target::CargoReplay;
+
 /// Execution profile configuration (§5.2).
 #[derive(Clone, Debug)]
 pub struct Profile {
@@ -111,6 +113,8 @@ pub fn lookup_profile(name: &str) -> Option<Profile> {
 pub struct AttrDefaults {
     pub test_id: Option<String>,
     pub test_filter: Option<String>,
+    /// The package the test was compiled in, for the replay command.
+    pub package: Option<String>,
     /// The macro's `file!()`, for the replay token's identity (§7.1.1).
     pub test_file: Option<String>,
     pub profile: Option<String>,
@@ -134,16 +138,16 @@ pub fn derive_test_id(module_path: &str, fn_name: &str) -> String {
     }
 }
 
-/// The test id and replay command `#[tear_pbt::test]` declared for the running test, if any.
-pub(crate) fn attr_identity() -> Option<(String, String)> {
+/// The test id `#[tear_pbt::test]` declared for the running test, and how to replay it, if any.
+pub(crate) fn attr_identity() -> Option<(String, CargoReplay)> {
     let defs = current_attr_defaults()?;
-    if let Some(tid) = defs.test_id {
-        let filter = defs.test_filter.unwrap_or_else(|| tid.clone());
-        return Some((tid, format!("cargo test {filter}")));
-    }
-    let filter = defs.test_filter?;
-    let cmd = format!("cargo test {filter}");
-    Some((filter, cmd))
+    let name = defs.test_filter.or_else(|| defs.test_id.clone())?;
+    let replay = CargoReplay {
+        package: defs.package,
+        name: name.clone(),
+        file: defs.test_file,
+    };
+    Some((defs.test_id.unwrap_or(name), replay))
 }
 
 thread_local! {

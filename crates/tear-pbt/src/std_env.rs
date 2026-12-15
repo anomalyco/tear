@@ -13,7 +13,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tear_pbt_core::failure_db::{sanitize_test_id, sort_entries};
 use tear_pbt_core::runner::profile::{parse_max_runs, parse_seed_str, EnvOverrides};
 use tear_pbt_core::runner::report::parse_max_value_chars;
-use tear_pbt_core::runner::ShrinkPanicGuard;
+use tear_pbt_core::runner::{
+    resolve_cargo_target, CargoReplay, CargoTarget, DeclaredTarget, ShrinkPanicGuard, TargetKind,
+};
 use tear_pbt_core::{FailureDbEntry, FailureStore, RunEnv};
 
 /// The Phase 3 wall-clock budget the `cargo test` environment gives a run, per run of the
@@ -129,13 +131,46 @@ impl RunEnv for StdEnv {
         claim_replay_token(token, test_id)
     }
 
-    fn identity(&mut self, caller: &Location<'static>) -> Option<(String, String)> {
-        if let Some(name) = std::thread::current()
+    fn cargo_target(&mut self, file: &str) -> Option<CargoTarget> {
+        // Cargo sets these for a test it runs; a binary run some other way gets no target.
+        let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
+        let package = std::env::var("CARGO_PKG_NAME").ok()?;
+        let manifest = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+        let file = package_relative(&dir, file)?;
+        let exe = std::env::current_exe().ok();
+        let exe_crate = exe.as_deref().and_then(exe_crate_name);
+        resolve_cargo_target(
+            &package,
+            &declared_targets(&manifest),
+            &file,
+            exe_crate.as_deref(),
+            |sub| {
+                fs::read_dir(dir.join(sub))
+                    .map(|entries| {
+                        entries
+                            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+        )
+    }
+
+    fn cargo_identity(&mut self, caller: &Location<'static>) -> Option<(String, CargoReplay)> {
+        // libtest names each test's thread after the test.
+        let name = std::thread::current()
             .name()
-            .filter(|n| !n.is_empty() && *n != "main")
-        {
-            return Some((name.to_owned(), format!("cargo test {name}")));
-        }
+            .filter(|n| !n.is_empty() && *n != "main")?
+            .to_owned();
+        let replay = CargoReplay {
+            package: std::env::var("CARGO_PKG_NAME").ok(),
+            name: name.clone(),
+            file: Some(caller.file().to_owned()),
+        };
+        Some((name, replay))
+    }
+
+    fn identity(&mut self, caller: &Location<'static>) -> Option<(String, String)> {
         let tid = format!("{}:{}", caller.file(), caller.line());
         let args: Vec<String> = std::env::args().map(|a| shell_quote_arg(&a)).collect();
         let cmd = if args.is_empty() {
@@ -145,6 +180,109 @@ impl RunEnv for StdEnv {
         };
         Some((tid, cmd))
     }
+}
+
+/// `file` (a `file!()` path: relative to the workspace root, or absolute) relative to the package
+/// in `dir`, `/`-separated. Of the ways to split a relative path, the one that names a file in the
+/// package wins, the longest prefix first.
+fn package_relative(dir: &Path, file: &str) -> Option<String> {
+    let path = Path::new(file);
+    let rel = if path.is_absolute() {
+        path.strip_prefix(dir).ok()?.to_path_buf()
+    } else {
+        let parts: Vec<_> = path.components().collect();
+        (0..parts.len()).rev().find_map(|i| {
+            let prefix: PathBuf = parts[..i].iter().collect();
+            let rest: PathBuf = parts[i..].iter().collect();
+            (dir.ends_with(&prefix) && dir.join(&rest).is_file()).then_some(rest)
+        })?
+    };
+    let parts: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<_>>()?;
+    Some(parts.join("/"))
+}
+
+/// The crate a cargo test binary was built from: `it_one` for `…/it_one-0123456789abcdef`.
+fn exe_crate_name(exe: &Path) -> Option<String> {
+    let stem = exe.file_stem()?.to_str()?;
+    let (name, hash) = stem.rsplit_once('-')?;
+    let is_hash = !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    is_hash.then(|| name.to_owned())
+}
+
+/// The targets a `Cargo.toml` declares: the `name` and `path` keys of its `[lib]`, `[[bin]]`,
+/// `[[test]]`, `[[bench]]` and `[[example]]` tables. Only those keys and tables, written one key
+/// per line; a manifest written otherwise reads as declaring fewer targets.
+fn declared_targets(manifest: &str) -> Vec<DeclaredTarget> {
+    let mut targets: Vec<DeclaredTarget> = Vec::new();
+    let mut in_target = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            let header: String = line
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let kind = match header.as_str() {
+                "[lib]" => Some(TargetKind::Lib),
+                "[[bin]]" => Some(TargetKind::Bin),
+                "[[test]]" => Some(TargetKind::Test),
+                "[[bench]]" => Some(TargetKind::Bench),
+                "[[example]]" => Some(TargetKind::Example),
+                _ => None,
+            };
+            in_target = kind.is_some();
+            if let Some(kind) = kind {
+                targets.push(DeclaredTarget {
+                    kind,
+                    name: None,
+                    path: None,
+                });
+            }
+            continue;
+        }
+        let (Some(target), true) = (targets.last_mut(), in_target) else {
+            continue;
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(value) = toml_string(value.trim()) else {
+            continue;
+        };
+        match key.trim().trim_matches('"') {
+            "name" => target.name = Some(value),
+            "path" => target.path = Some(value),
+            _ => {}
+        }
+    }
+    targets
+}
+
+/// A TOML basic (`"…"`) or literal (`'…'`) string at the start of `value`.
+fn toml_string(value: &str) -> Option<String> {
+    if let Some(rest) = value.strip_prefix('\'') {
+        return rest.split_once('\'').map(|(s, _)| s.to_owned());
+    }
+    let mut chars = value.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => out.push(match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                other => other,
+            }),
+            c => out.push(c),
+        }
+    }
+    None
 }
 
 fn shell_quote_arg(arg: &str) -> String {
@@ -381,5 +519,85 @@ mod tests {
             temp_files(&dir)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_manifest_reader_takes_each_targets_name_and_path() {
+        let manifest = r#"
+[package]
+name = "my-pkg" # not a target
+
+[lib]
+name = 'my_lib'
+
+[[ test ]]
+name = "custom-dupe"   # a comment
+path = "tests/custom_path.rs"
+
+[[bin]]
+path = "src/tools/x.rs"
+name = "x"
+
+[dependencies]
+name = "not-a-target"
+
+[[example]]
+name = "esc\"aped"
+"#;
+        let declared = |kind, name: &str, path: Option<&str>| DeclaredTarget {
+            kind,
+            name: Some(name.to_owned()),
+            path: path.map(str::to_owned),
+        };
+        assert_eq!(
+            declared_targets(manifest),
+            vec![
+                declared(TargetKind::Lib, "my_lib", None),
+                declared(
+                    TargetKind::Test,
+                    "custom-dupe",
+                    Some("tests/custom_path.rs")
+                ),
+                declared(TargetKind::Bin, "x", Some("src/tools/x.rs")),
+                declared(TargetKind::Example, "esc\"aped", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_test_binary_names_its_crate() {
+        let crate_of = |p: &str| exe_crate_name(Path::new(p));
+        assert_eq!(
+            crate_of("target/debug/deps/it_one-0123456789abcdef").as_deref(),
+            Some("it_one")
+        );
+        assert_eq!(
+            crate_of("target/debug/deps/custom_dupe-00ff.exe").as_deref(),
+            Some("custom_dupe")
+        );
+        // A binary run on its own, not a cargo test binary.
+        assert_eq!(crate_of("/usr/local/bin/my-tool"), None);
+    }
+
+    #[test]
+    fn a_file_path_is_taken_relative_to_its_package() {
+        let ws =
+            std::env::temp_dir().join(format!("tear-pbt-package-relative-{}", std::process::id()));
+        let pkg = ws.join("examples/ex-core");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(pkg.join("src/custom_bin.rs"), "").unwrap();
+        // `file!()` is relative to the workspace root, or absolute for a package outside it.
+        assert_eq!(
+            package_relative(&pkg, "examples/ex-core/src/custom_bin.rs").as_deref(),
+            Some("src/custom_bin.rs")
+        );
+        let absolute = pkg.join("src/custom_bin.rs");
+        assert_eq!(
+            package_relative(&pkg, absolute.to_str().unwrap()).as_deref(),
+            Some("src/custom_bin.rs")
+        );
+        // A path that names no file in the package.
+        assert_eq!(package_relative(&pkg, "crates/other/src/lib.rs"), None);
+        let _ = fs::remove_dir_all(&ws);
     }
 }
