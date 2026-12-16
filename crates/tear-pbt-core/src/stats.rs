@@ -1,6 +1,6 @@
 //! Health check definitions (§8.2) and collect() statistics table aggregation (§8.3).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// Health checks catching broken property setups (§8.2).
@@ -44,7 +44,7 @@ pub struct TagStat {
 #[derive(Clone, Debug, Default)]
 pub struct StatsCollector {
     categories: BTreeMap<String, BTreeMap<String, TagStat>>,
-    trial_hits: BTreeMap<(String, String), usize>,
+    trial_hits: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
 impl StatsCollector {
@@ -54,26 +54,49 @@ impl StatsCollector {
 
     /// Records one occurrence of (category, tag) in the current trial buffer.
     pub fn record(&mut self, category: &str, tag: &str) {
-        *self
-            .trial_hits
-            .entry((category.to_owned(), tag.to_owned()))
-            .or_insert(0) += 1;
+        if let Some(tags) = self.trial_hits.get_mut(category) {
+            if let Some(count) = tags.get_mut(tag) {
+                *count += 1;
+            } else {
+                tags.insert(tag.to_owned(), 1);
+            }
+        } else {
+            let mut tags = BTreeMap::new();
+            tags.insert(tag.to_owned(), 1);
+            self.trial_hits.insert(category.to_owned(), tags);
+        }
     }
 
     /// Commits buffered observations from a valid passing trial into batch totals (§8.3).
     pub fn commit_trial(&mut self) {
-        let hits = std::mem::take(&mut self.trial_hits);
-        let mut seen_in_trial = BTreeSet::new();
-        for ((cat, tag), count) in hits {
-            let entry = self
-                .categories
-                .entry(cat.clone())
-                .or_default()
-                .entry(tag.clone())
-                .or_default();
-            entry.total_hits += count;
-            if seen_in_trial.insert((cat, tag)) {
-                entry.runs_with_tag += 1;
+        for (cat, tags) in std::mem::take(&mut self.trial_hits) {
+            if let Some(cat_map) = self.categories.get_mut(&cat) {
+                for (tag, count) in tags {
+                    if let Some(entry) = cat_map.get_mut(&tag) {
+                        entry.total_hits += count;
+                        entry.runs_with_tag += 1;
+                    } else {
+                        cat_map.insert(
+                            tag,
+                            TagStat {
+                                runs_with_tag: 1,
+                                total_hits: count,
+                            },
+                        );
+                    }
+                }
+            } else {
+                let mut cat_map = BTreeMap::new();
+                for (tag, count) in tags {
+                    cat_map.insert(
+                        tag,
+                        TagStat {
+                            runs_with_tag: 1,
+                            total_hits: count,
+                        },
+                    );
+                }
+                self.categories.insert(cat, cat_map);
             }
         }
     }
@@ -121,5 +144,50 @@ impl StatsCollector {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_trial_counts_run_once_and_accumulates_hits() {
+        let mut collector = StatsCollector::new();
+        collector.record("size", "small");
+        collector.record("size", "small");
+        collector.record("size", "large");
+        collector.commit_trial();
+
+        collector.record("size", "small");
+        collector.commit_trial();
+
+        let size = &collector.categories()["size"];
+        assert_eq!(size["small"].runs_with_tag, 2);
+        assert_eq!(size["small"].total_hits, 3);
+        assert_eq!(size["large"].runs_with_tag, 1);
+        assert_eq!(size["large"].total_hits, 1);
+
+        let table = collector.format_table("prop", 2, 0);
+        assert!(table.contains("small : 100.0% (2/2 runs, 3 hits)"));
+        assert!(table.contains("large :  50.0% (1/2 runs, 1 hits)"));
+    }
+
+    #[test]
+    fn discard_trial_and_empty_commit_preserve_prior_state() {
+        let mut collector = StatsCollector::new();
+        collector.commit_trial();
+        assert!(collector.is_empty());
+
+        collector.record("cat", "kept");
+        collector.commit_trial();
+        collector.record("cat", "dropped");
+        collector.record("new_cat", "also_dropped");
+        collector.discard_trial();
+
+        assert_eq!(collector.categories().len(), 1);
+        assert!(!collector.categories()["cat"].contains_key("dropped"));
+        assert_eq!(collector.categories()["cat"]["kept"].runs_with_tag, 1);
+        assert_eq!(collector.categories()["cat"]["kept"].total_hits, 1);
     }
 }
