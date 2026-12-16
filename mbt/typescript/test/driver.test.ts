@@ -134,6 +134,25 @@ describe("the driver protocol", () => {
     });
   });
 
+  test("a state holding half a character fails open as protocol, and the driver still answers close", async () => {
+    // "hello👋".slice(0, 6) holds a lone surrogate, which no frame can carry; the driver says so instead of exiting.
+    const cut = declare<{ op: "Rename" }, { label: string }, { app: ProcessHost }>({
+      id: "cut-label",
+      maxSteps: 1,
+      hosts: { app: host },
+      state: () => ({ label: "hello\u{1F44B}".slice(0, 6) }),
+      choices: () => [choice({ op: "Rename" as const })],
+    });
+    const replies = await run(cut, [{ op: "open", seed: 1n, bug: null }, { op: "close" }]);
+    expect(replies.map((r) => [r.ok, r.ok ? undefined : r.error.kind])).toEqual([
+      [false, "protocol"],
+      [true, undefined],
+    ]);
+    expect(replies[0]).toMatchObject({
+      error: { message: 'the reply couldn\'t be encoded: the app string at key "label" holds half a character (a lone surrogate) and can\'t be sent as JSON: "hello\\ud83d"' },
+    });
+  });
+
   test("act performs the default act and returns the commands in action order", async () => {
     const replies = await run(chat, [
       { op: "open", seed: 1n, bug: null },

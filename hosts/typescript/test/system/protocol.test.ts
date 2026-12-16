@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { runInNewContext } from "node:vm";
 import {
   MESSAGE_KINDS,
   type Message,
@@ -507,6 +508,58 @@ describe("system protocol replies", () => {
     expect(JSON.parse(encodeSystemReply({ id: 15, ok: true, ...fields, commands: [] }))).not.toHaveProperty("commands");
   });
 
+  describe("half a character (a lone surrogate) is refused, never changed", () => {
+    // "hello👋".slice(0, 6) keeps the emoji's high surrogate alone; tear refuses `\ud83d` as a malformed frame.
+    const wave = "hello\u{1F44B}";
+    const cut = wave.slice(0, 6);
+    const reply = (result: unknown, state: unknown = null): SystemReply => ({ id: 1, ok: true, result, ...fields, state });
+    const refused = /holds half a character \(a lone surrogate\) and can't be sent as JSON: /;
+    const raw = (json: string): unknown => (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON(json);
+
+    test("in a reply's result, the message names its key and shows the string", () => {
+      expect(() => encodeSystemReply(reply({ label: cut }))).toThrow(
+        'the app string at key "label" holds half a character (a lone surrogate) and can\'t be sent as JSON: "hello\\ud83d"',
+      );
+    });
+
+    test("in state, an array and a lone low half", () => {
+      expect(() => encodeSystemReply(reply(null, { label: cut }))).toThrow(refused);
+      expect(() => encodeSystemReply(reply(["\uDC4B"]))).toThrow(refused);
+    });
+
+    test("in a boxed string, one from another realm, one whose toString JSON reads, and raw JSON, escaped or not", () => {
+      expect(() => encodeSystemReply(reply(new String(cut)))).toThrow(refused);
+      expect(() => encodeSystemReply(reply(runInNewContext("new String(cut)", { cut })))).toThrow(refused);
+      expect(() => encodeSystemReply(reply(Object.assign(new String("ok"), { toString: () => cut })))).toThrow(refused);
+      expect(() => encodeSystemReply(reply({ label: raw('"\\uD83D"') }))).toThrow(refused);
+      expect(() => encodeSystemReply(reply({ label: raw('"\uD800"') }))).toThrow(refused);
+      expect(() => encodeSystemReply(reply({ label: raw('"\uDC4B"') }))).toThrow(refused);
+    });
+
+    test("in a key, in either order next to a key holding U+FFFD", () => {
+      expect(() => encodeSystemReply(reply({ [cut]: 1, "hello\uFFFD": 2 }))).toThrow("an app key holds half a character");
+      expect(() => encodeSystemReply(reply({ "hello\uFFFD": 2, [cut]: 1 }))).toThrow("an app key holds half a character");
+    });
+
+    test("a long string's preview stops near 60 characters without splitting a pair", () => {
+      const long = "x".repeat(59) + "\u{1F44B}" + "y".repeat(1000) + cut;
+      expect(() => encodeSystemReply(reply({ long }))).toThrow(`can't be sent as JSON: "${"x".repeat(59)}"…`);
+    });
+
+    test("not in a whole emoji, an escaped pair, a key JSON drops, or text that spells an escape", () => {
+      const sent = reply({ label: wave, [wave]: [wave], text: "\\ud83d" });
+      expect(decodeSystemReply(encodeSystemReply(sent))).toEqual(sent);
+      expect(decodeSystemReply(encodeSystemReply(reply({ label: raw('"\\ud83d\\udc4b"') })))).toEqual(reply({ label: "\u{1F44B}" }));
+      expect(decodeSystemReply(encodeSystemReply(reply({ [cut]: undefined, keep: { toJSON: () => undefined } })))).toEqual(reply({}));
+    });
+
+    test("in an act request, and not in one with a whole emoji", () => {
+      const act = (to: string): SystemRequest => ({ op: "act", node: "a", nowNs: 1n, action: { to }, schedules: {} });
+      expect(() => encodeSystemRequest(1, act(cut))).toThrow(refused);
+      expect(decodeSystemRequest(encodeSystemRequest(1, act(wave))).request).toEqual(act(wave));
+    });
+  });
+
   test("replies are validated strictly", () => {
     const good = JSON.parse(encodeSystemReply({ id: 1, ok: true, ...fields }));
     const bad: [Record<string, unknown>, RegExp][] = [
@@ -773,6 +826,8 @@ describe("driver protocol", () => {
     expect(() => encodeDriverRequest(1, { op: "act", world, actions: [] })).toThrow(/must not be empty/);
     expect(() => encodeDriverRequest(1, { op: "reply", world, sent: { ...sent, id: "" }, reply: null })).toThrow(/must not be empty/);
     expect(() => encodeDriverRequest(1, { op: "reply", world, sent, reply: { n: 1n } })).toThrow(/bigint inside an app value/);
+    // An action built from cut text is refused, not changed into one the test never chose.
+    expect(() => encodeDriverRequest(1, { op: "act", world, actions: [{ to: "hello\u{1F44B}".slice(0, 6) }] })).toThrow(/holds half a character/);
   });
 
   test("driver replies round-trip results, state and assert failures", () => {

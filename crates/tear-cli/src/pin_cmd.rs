@@ -1033,7 +1033,7 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                 .map(|r| posix_path_relative_to(&manifest_dir, r));
             let stored_pin_out = pin_out
                 .as_ref()
-                .map(|p| posix_path_relative_to(&manifest_dir, p));
+                .map(|p| posix_path_relative_to(&manifest_dir, &manifest_dir.join(p)));
 
             let stored_bug = if let Some(bn) = bug_name {
                 Some(PinBug::Named(bn))

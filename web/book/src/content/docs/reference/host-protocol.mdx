@@ -104,7 +104,7 @@ A `--listen` run has one more deadline: the **dial-in accept timeout of 30 secon
 - **Clock and sequence values are decimal strings:** `seed`, `nowNs`, `tNs`, `nextTimerNs`, `timers` values and a message's `seq` are u64 values written as strings (`"1767225600000000000"`), because a JSON number loses precision past 2^53 in JavaScript. Digits only, no sign, no leading zeros.
 - **Time is tear's.** `nowNs` is tear's clock, Unix-epoch nanoseconds, starting at `1767225600000000000` (2026-01-01T00:00:00Z). A host reads it; it never moves its own clock past it, and it never goes backwards. A host that runs its own clock slightly ahead may report the node's `nowNs` in a reply, and tear catches up to it.
 - **App values travel as raw JSON:** an action, a result, a snapshot, an event's data. tear passes them on byte for byte. A request body's JSON is the exception: JSON with newlines is re-serialized compactly so it can never split a frame (see `body` below).
-- **Decoding is strict** on both sides: an unknown field, a missing one, a number where a decimal string belongs, a duplicate JSON key, `-0` or `__proto__` is a malformed frame. Lines may end in `\r\n`; leading and trailing ASCII whitespace is ignored.
+- **Decoding is strict** on both sides: an unknown field, a missing one, a number where a decimal string belongs, a duplicate JSON key, `-0` or `__proto__` is a malformed frame. The Rust, TypeScript and Swift helpers send an app value's `-0.0` as positive zero, as `JSON.stringify` does. Lines may end in `\r\n`; leading and trailing ASCII whitespace is ignored.
 - **Frames are capped** at 1 MiB and 64 levels of nesting. A larger frame may be split into `{"v":4,"chunk":{"id":"…","seq":0,"total":2,"data":"<base64>"}}` lines by either side; the helper reassembles them. A line that isn't a JSON object is stray output.
 
 ## Requests (tear → host)
@@ -189,6 +189,7 @@ Every reply carries the same envelope:
 | `commands` | On `act`: the service replies and environment changes the test recorded, in call order, for tear to perform before it settles. A local-host host performs its own sends and returns none of those. |
 | `nowNs` | Optional: the node's own clock when it runs ahead of the request's `nowNs`. |
 | `state` | Optional, on pass or fail: the test's state after the request, when it keeps one. |
+| `labels` | Optional: labels a `check` or `open` collected, as `[{ "tag": "…", "category": "…"? }]`. Allowed only on a successful `check` or `open` reply, never on a failed reply or another op. At most 64 entries, unique by (category, tag); `tag` is a non-empty string up to 1024 bytes and `category` a non-empty string up to 256 bytes. Omit `category` for the default `events` category; `category: "events"` is rejected. |
 
 A command is exactly one of:
 
@@ -212,7 +213,7 @@ What `result` holds by op:
 | `settle` | The node's snapshot as raw JSON (or `null`). |
 | `open`, `turn`, `evict`, `close` | none (`ok: true`). |
 
-`TestInfo` is `{ id, description?, maxSteps?, bug?, services?: string[], hosts: string[], concurrency?, allowPending?, processes? }`. `id` is required and unique in a `describe`; `hosts` names every host the test composes, in declaration order; `maxSteps` is at least 1; `concurrency` is 2 or more when present; `processes` is at least 1 and says how many processes a run holds: the host process plus anything it declares beside itself, such as a `mysqlServer()` host's `mysqld` or a `postgresServer()` host's postmaster and guard (absent is 1). `tear test --jobs` counts a test as that many processes.
+`TestInfo` is `{ id, description?, maxSteps?, bug?, services?: string[], hosts: string[], concurrency?, allowPending?, processes?, cover? }`. `id` is required and unique in a `describe`; `hosts` names every host the test composes, in declaration order; `maxSteps` is at least 1; `concurrency` is 2 or more when present; `processes` is at least 1 and says how many processes a run holds: the host process plus anything it declares beside itself, such as a `mysqlServer()` host's owned `mysqld` or a `postgresServer()` host's postmaster and guard (absent is 1). `cover` declares coverage requirements as `[{ "label": "…", "minPercent": 5 }]`, unique non-empty labels up to 1024 bytes with `minPercent` a finite number from 0 to 100; each label is matched in the default `events` category over passing trials, and 0 means at least one passing trial must hit it. `tear test --jobs` counts a test as that many processes.
 
 `ChoiceWire` is one of:
 
@@ -347,7 +348,7 @@ A process-host test runs its hooks in its own **driver** process, because its `s
 { "id": "client#1", "step": 2, "host": "client", "action": { "op": "pay" } }
 ```
 
-`step` is the step the send was made in, which may be earlier than the step whose reply arrived. The driver's reply is `{ v, id, ok, result?, error?, state? }`, with the same `FailureWire` encoding as a host. A driver has no `nodes`, `done`, `timers` or schedules: it never runs the app.
+`step` is the step the send was made in, which may be earlier than the step whose reply arrived. The driver's reply is `{ v, id, ok, result?, error?, state?, labels? }`, with the same `FailureWire` encoding as a host. A driver reply's `labels` has the same shape and limits as a host's and is allowed only on a successful `check` reply (not on `open`, `reply` or a failed reply). A driver has no `nodes`, `done`, `timers` or schedules: it never runs the app.
 
 ## Recording
 

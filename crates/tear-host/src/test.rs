@@ -12,7 +12,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use tear_protocol::{ChoiceWire, Command, OpenCall, StepScheduler};
+use tear_protocol::{ChoiceWire, Command, Label, OpenCall, StepScheduler};
 
 /// A history entry the test recorded with World::emit.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -70,7 +70,7 @@ pub struct HostCtx {
 ///
 /// open starts each trial afresh; act, round, settle, observe and close get the app it returned.
 pub trait Host: Send + Sync + 'static {
-    type App: Send + 'static;
+    type App: 'static;
     type Action: Serialize + DeserializeOwned + Send;
     type Reply: Serialize;
     /// The app's snapshot at quiet; None when the host has none.
@@ -193,12 +193,14 @@ pub(crate) enum Recorded {
     Env(Command),
 }
 
-/// Which hook is running: send, reply_service and env are only for act.
+/// Which hook is running: send, reply_service and env are only for act; collect is only for
+/// check.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Mode {
     #[default]
     Idle,
     Act,
+    Check,
 }
 
 /// What one request's act recorded, shared with the World.
@@ -207,6 +209,8 @@ pub(crate) struct Recorder {
     pub mode: Cell<Mode>,
     pub commands: RefCell<Vec<Recorded>>,
     pub error: RefCell<Option<Failure>>,
+    pub defect: RefCell<Option<String>>,
+    pub labels: RefCell<Vec<Label>>,
     pub sends: RefCell<BTreeMap<String, u64>>,
 }
 
@@ -215,15 +219,37 @@ impl Recorder {
         self.mode.set(Mode::Act);
         self.commands.borrow_mut().clear();
         self.error.borrow_mut().take();
-        self.sends.borrow_mut().clear();
+        self.defect.borrow_mut().take();
     }
 
     pub(crate) fn finish(&self) {
         self.mode.set(Mode::Idle);
     }
 
+    pub(crate) fn begin_check(&self) {
+        self.mode.set(Mode::Check);
+        self.labels.borrow_mut().clear();
+        self.error.borrow_mut().take();
+        self.defect.borrow_mut().take();
+    }
+
+    pub(crate) fn finish_check(&self) {
+        self.mode.set(Mode::Idle);
+    }
+
     pub(crate) fn take_error(&self) -> Option<Failure> {
         self.error.borrow_mut().take()
+    }
+
+    pub(crate) fn take_defect(&self) -> Option<String> {
+        self.defect.borrow_mut().take()
+    }
+
+    fn fail_defect(&self, message: String) {
+        let mut slot = self.defect.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(message);
+        }
     }
 
     fn fail(&self, failure: Failure) {
@@ -239,6 +265,43 @@ impl Recorder {
         }
         self.fail(Failure::assert("act", format!("{what} is only for act")));
         false
+    }
+
+    fn collect_label(&self, category: &str, tag: String) {
+        if self.mode.get() != Mode::Check {
+            self.fail_defect("collect is only available in check".to_owned());
+            return;
+        }
+        if tag.is_empty() || tag.len() > tear_protocol::MAX_LABEL_TAG_BYTES {
+            self.fail_defect(format!(
+                "collect: tag must be a non-empty string up to {} bytes",
+                tear_protocol::MAX_LABEL_TAG_BYTES
+            ));
+            return;
+        }
+        if category.is_empty() || category.len() > tear_protocol::MAX_LABEL_CATEGORY_BYTES {
+            self.fail_defect(format!(
+                "collect: category must be a non-empty string up to {} bytes",
+                tear_protocol::MAX_LABEL_CATEGORY_BYTES
+            ));
+            return;
+        }
+        let category = (category != "events").then(|| category.to_owned());
+        let mut labels = self.labels.borrow_mut();
+        if labels
+            .iter()
+            .any(|l| l.tag == tag && l.category == category)
+        {
+            return;
+        }
+        if labels.len() >= tear_protocol::MAX_LABELS_PER_CHECK {
+            self.fail_defect(format!(
+                "collect: more than {} labels in one check",
+                tear_protocol::MAX_LABELS_PER_CHECK
+            ));
+            return;
+        }
+        labels.push(Label { tag, category });
     }
 }
 
@@ -382,7 +445,7 @@ pub struct World<'a, S> {
     pub bug: Option<String>,
     pub now_ns: u64,
     pub snapshots: &'a BTreeMap<String, Value>,
-    pub apps: &'a BTreeMap<String, Box<dyn Any + Send>>,
+    pub apps: &'a BTreeMap<String, Box<dyn Any>>,
     pub calls: &'a [OpenCall],
     pub env: Env<'a>,
     events: &'a RefCell<Vec<Event>>,
@@ -399,7 +462,7 @@ impl<'a, S> World<'a, S> {
         bug: Option<String>,
         now_ns: u64,
         snapshots: &'a BTreeMap<String, Value>,
-        apps: &'a BTreeMap<String, Box<dyn Any + Send>>,
+        apps: &'a BTreeMap<String, Box<dyn Any>>,
         calls: &'a [OpenCall],
         events: &'a RefCell<Vec<Event>>,
         recorder: &'a Recorder,
@@ -437,6 +500,16 @@ impl<'a, S> World<'a, S> {
     /// The events emitted during the current step.
     pub fn events(&self) -> std::cell::Ref<'_, Vec<Event>> {
         self.events.borrow()
+    }
+
+    /// Collects a label in the default `events` category. Only available in `check`.
+    pub fn collect(&self, tag: impl Into<String>) {
+        self.recorder.collect_label("events", tag.into());
+    }
+
+    /// Collects a label in a category. Only available in `check`.
+    pub fn collect_in(&self, category: impl AsRef<str>, tag: impl Into<String>) {
+        self.recorder.collect_label(category.as_ref(), tag.into());
     }
 
     /// Records a history entry for the current step. Pass () for an event with no data.

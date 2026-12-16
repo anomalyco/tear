@@ -428,10 +428,10 @@ export function encodeBody(body: string | Uint8Array): Body {
   return { bytes: Buffer.from(body).toString("base64") };
 }
 
-function parseHttpResponse(text: string): { status: number; headers: Record<string, HeaderValue>; body: string } | null {
-  const split = text.indexOf("\r\n\r\n");
-  const head = split === -1 ? text : text.slice(0, split);
-  const body = split === -1 ? "" : text.slice(split + 4);
+function parseHttpResponse(bytes: Buffer): { status: number; headers: Record<string, HeaderValue>; body: Buffer } | null {
+  const split = bytes.indexOf("\r\n\r\n");
+  const head = (split === -1 ? bytes : bytes.subarray(0, split)).toString("utf8");
+  const body = split === -1 ? Buffer.alloc(0) : bytes.subarray(split + 4);
   const lines = head.split("\r\n");
   const first = lines.shift() ?? "";
   const status = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(first);
@@ -446,6 +446,65 @@ function parseHttpResponse(text: string): { status: number; headers: Record<stri
     headers[name] = before === undefined ? value : Array.isArray(before) ? [...before, value] : [before, value];
   }
   return { status: Number(status[1]), headers, body };
+}
+
+function isChunked(headers: Readonly<Record<string, HeaderValue>>): boolean {
+  const te = headers["transfer-encoding"];
+  const values = te === undefined ? [] : Array.isArray(te) ? te : [te];
+  return values.some((v) => v.toLowerCase().includes("chunked"));
+}
+
+/** Body bytes as the fabric sends them: text when they are UTF-8, bytes otherwise. */
+function bodyOf(bytes: Buffer): string | Uint8Array {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return bytes;
+  }
+}
+
+/**
+ * Takes every complete HTTP/1.1 chunk off the front of `buf`: their data, what is left, and
+ * whether the last chunk (and its trailer) came. Mirrors `dechunk` in the Rust fabric.
+ */
+function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
+  const data: Buffer[] = [];
+  let pos = 0;
+  let ended = false;
+  for (let eol = buf.indexOf("\r\n", pos); eol !== -1; eol = buf.indexOf("\r\n", pos)) {
+    let sizeText: string;
+    try {
+      sizeText = new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(pos, eol));
+    } catch {
+      throw new Error("bad chunk size");
+    }
+    const hex = sizeText.split(";")[0]!.trim();
+    // As Rust's `usize::from_str_radix`: hex digits, with an optional leading `+`.
+    const size = /^\+?[0-9a-fA-F]+$/.test(hex) ? Number.parseInt(hex, 16) : Number.NaN;
+    if (!Number.isSafeInteger(size)) throw new Error(`bad chunk size ${JSON.stringify(sizeText)}`);
+    const start = eol + 2;
+    if (size === 0) {
+      // The last chunk: optional trailer lines, then an empty line. Until that line has come,
+      // the last chunk stays in the buffer.
+      for (let at = start, end = buf.indexOf("\r\n", at); end !== -1; at = end + 2, end = buf.indexOf("\r\n", at)) {
+        if (end === at) {
+          ended = true;
+          pos = at + 2;
+          break;
+        }
+        const line = buf.subarray(at, end);
+        if (!line.includes(":")) throw new Error(`bad chunk trailer ${JSON.stringify(line.toString("utf8"))}`);
+      }
+      break;
+    }
+    if (buf.length < start + size + 2) break;
+    if (buf[start + size] !== 0x0d || buf[start + size + 1] !== 0x0a) {
+      throw new Error(`chunk of size ${JSON.stringify(sizeText)} isn't followed by CRLF`);
+    }
+    data.push(buf.subarray(start, start + size));
+    pos = start + size + 2;
+  }
+  return { data: Buffer.concat(data), rest: buf.subarray(pos), ended };
 }
 
 export class ReplaySwitch {
@@ -470,6 +529,8 @@ export class ReplaySwitch {
   private nextServiceConnId = 1;
   private readonly openServiceReqs: OpenServiceRequest[] = [];
   private readonly serviceCallCounts = new Map<string, number>();
+  /** Per streamed call, once its head is sent: whether it is chunked, and bytes not yet a whole chunk. */
+  private readonly framing = new Map<string, { readonly chunked: boolean; buf: Buffer }>();
 
   private readonly scheduler = new StepScheduler();
   /** What the switch delivered this step, in delivery order. */
@@ -1091,7 +1152,10 @@ export class ReplaySwitch {
       if (c) c.open = false;
       if (serviceConn !== null) {
         for (const req of this.openServiceReqs) {
-          if (req.serviceConn === serviceConn) req.open = false;
+          if (req.serviceConn === serviceConn) {
+            req.open = false;
+            this.framing.delete(req.id);
+          }
         }
       }
     }
@@ -1121,7 +1185,10 @@ export class ReplaySwitch {
       c.open = false;
       if (c.serviceConn !== null) {
         for (const req of this.openServiceReqs) {
-          if (req.serviceConn === c.serviceConn) req.open = false;
+          if (req.serviceConn === c.serviceConn) {
+            req.open = false;
+            this.framing.delete(req.id);
+          }
         }
       }
       this.dropQueued((q) => !(q.msg.conn === c.name && q.generation === gen));
@@ -1220,7 +1287,10 @@ export class ReplaySwitch {
       },
       req.generation,
     );
-    if (!stream) req.open = false;
+    if (!stream) {
+      req.open = false;
+      this.framing.delete(req.id);
+    }
   }
 
   /** Enqueues frames for an open service request. */
@@ -1230,6 +1300,7 @@ export class ReplaySwitch {
     for (const frame of frames) {
       if (frame.kind === "head") {
         req.streaming = true;
+        this.framing.set(req.id, { chunked: isChunked(normalizeHeaders(frame.headers)), buf: Buffer.alloc(0) });
         this.enqueue(
           {
             conn: c.name,
@@ -1253,7 +1324,46 @@ export class ReplaySwitch {
         closed = true;
       }
     }
-    if (closed) req.open = false;
+    if (closed) {
+      req.open = false;
+      this.framing.delete(req.id);
+    }
+  }
+
+  /**
+   * Streams one `send` part's HTTP/1.1 bytes to the caller as the Rust fabric does: a head first
+   * (it says whether the body is chunked), then the body, de-chunked when it is, ending the call
+   * at the terminating chunk.
+   */
+  private replySend(req: OpenServiceRequest, raw: Buffer): void {
+    let framing = this.framing.get(req.id);
+    let body = raw;
+    if (framing === undefined) {
+      const parsed = parseHttpResponse(raw);
+      if (parsed === null) {
+        // No head yet and none in this part: forwarded as it is.
+        this.enqueueFramesFor(req, [{ kind: "chunk", body: bodyOf(raw) }]);
+        return;
+      }
+      this.enqueueFramesFor(req, [{ kind: "head", status: parsed.status, headers: parsed.headers }]);
+      framing = this.framing.get(req.id)!;
+      body = parsed.body;
+    }
+    if (!framing.chunked) {
+      if (body.length > 0) this.enqueueFramesFor(req, [{ kind: "chunk", body: bodyOf(body) }]);
+      return;
+    }
+    let out: ReturnType<typeof dechunk>;
+    try {
+      out = dechunk(Buffer.concat([framing.buf, body]));
+    } catch (err) {
+      throw new Error(`service call ${req.id}: ${(err as Error).message}`);
+    }
+    framing.buf = out.rest;
+    this.enqueueFramesFor(req, [
+      ...(out.data.length > 0 ? [{ kind: "chunk" as const, body: bodyOf(out.data) }] : []),
+      ...(out.ended ? [{ kind: "end" as const }] : []),
+    ]);
   }
 
   /** Answers the open service call `call` with one reply part, through the service that owns it. */
@@ -1268,7 +1378,7 @@ export class ReplaySwitch {
     }
     const p = part as Record<string, unknown>;
     const kind = p["kind"];
-    const text = typeof p["text"] === "string" ? p["text"] : typeof p["bytes"] === "string" ? Buffer.from(p["bytes"], "base64").toString("utf8") : undefined;
+    const raw = typeof p["text"] === "string" ? Buffer.from(p["text"], "utf8") : typeof p["bytes"] === "string" ? Buffer.from(p["bytes"], "base64") : undefined;
     if (kind === "respond") {
       if (
         typeof p["json"] !== "undefined" ||
@@ -1290,25 +1400,25 @@ export class ReplaySwitch {
         this.enqueueResponseFor(req, typeof p["status"] === "number" ? p["status"] : 200, headers, body);
         return;
       }
-      if (text !== undefined) {
-        const parsed = parseHttpResponse(text);
+      if (raw !== undefined) {
+        const parsed = parseHttpResponse(raw);
         if (parsed === null) throw new Error(`service call ${call}: a respond part needs an HTTP response`);
-        this.enqueueResponseFor(req, parsed.status, parsed.headers, { text: parsed.body });
+        let body = parsed.body;
+        if (isChunked(parsed.headers)) {
+          try {
+            body = dechunk(body).data;
+          } catch (err) {
+            throw new Error(`service call ${call}: ${(err as Error).message}`);
+          }
+        }
+        this.enqueueResponseFor(req, parsed.status, parsed.headers, encodeBody(bodyOf(body)));
         return;
       }
       throw new Error(`service call ${call}: a respond part needs text, json or bytes`);
     }
     if (kind === "send") {
-      if (text === undefined) throw new Error(`service call ${call}: a send part needs text or bytes`);
-      const parsed = parseHttpResponse(text);
-      if (parsed !== null) {
-        this.enqueueFramesFor(req, [
-          { kind: "head", status: parsed.status, headers: parsed.headers },
-          ...(parsed.body.length > 0 ? [{ kind: "chunk" as const, body: parsed.body }] : []),
-        ]);
-      } else {
-        this.enqueueFramesFor(req, [{ kind: "chunk", body: text }]);
-      }
+      if (raw === undefined) throw new Error(`service call ${call}: a send part needs text or bytes`);
+      this.replySend(req, raw);
       return;
     }
     if (kind === "end") {

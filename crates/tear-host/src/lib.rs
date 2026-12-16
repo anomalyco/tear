@@ -21,7 +21,8 @@ pub use gen::{g, Charset, GenDesc};
 pub use serve::dial;
 pub use serve::{serve_tests, serve_tests_on, serve_tests_on_chunked};
 pub use tear_protocol::{
-    FailureWire, HeaderValue, OpenCall, ReplayDecision, Schedule, ScheduleDecision, ScheduleKind,
-    ScheduleLog, StepScheduler, StepSchedulerOptions, Task, TestInfo,
+    CoverRequirement, FailureWire, HeaderValue, Label, OpenCall, ReplayDecision, Schedule,
+    ScheduleDecision, ScheduleKind, ScheduleLog, StepScheduler, StepSchedulerOptions, Task,
+    TestInfo,
 };
 pub use test::{parallel_round, Choice, Event, Host, HostCtx, HostRng, Hosts, Sent, Test, World};

@@ -27,6 +27,7 @@ export {
   testInfo,
   type ActionOf,
   type AppOf,
+  type CheckWorld,
   type AppsOf,
   type DeepReadonly,
   type Host,

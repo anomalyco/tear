@@ -16,7 +16,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { HostScheduler, SchedulerSettle } from "../index.ts";
 import type { Schedule, ScheduleLog } from "../protocol.ts";
-import { StepScheduler, type StepSchedulerOptions } from "../schedule.ts";
+import { StepScheduler, type SchedulerProgress, type StepSchedulerOptions } from "../schedule.ts";
 import { raw, rawMacrotask } from "../system/raw.ts";
 import { mysqlDialect } from "./mysql/sql.ts";
 import type { ConnectionOptions, GatedConnection, LockProbe, LockSnapshot, SqlDialect, StatementHandle, Submission } from "./types.ts";
@@ -445,6 +445,11 @@ export class DbGatesCore implements HostScheduler {
   /** The step's decisions so far. */
   log(): ScheduleLog {
     return this.steps.log();
+  }
+
+  /** Cheap scheduling progress counters, without copying the log. */
+  progress(): SchedulerProgress {
+    return this.steps.progress();
   }
 
   /**

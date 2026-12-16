@@ -73,6 +73,7 @@ fn run_config(bug: Option<&str>) -> SystemRunConfig<'static> {
         test_id: "chat-two-nodes".to_owned(),
         should_stop: None,
         progress: None,
+        cover: Vec::new(),
     }
 }
 

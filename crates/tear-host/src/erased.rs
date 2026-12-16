@@ -83,7 +83,7 @@ pub struct ActOutcome {
 
 /// A host with its app type erased.
 pub trait ErasedHost: Send + Sync {
-    fn open(&self, ctx: &HostCtx) -> Result<Box<dyn Any + Send>, Failure>;
+    fn open(&self, ctx: &HostCtx) -> Result<Box<dyn Any>, Failure>;
     fn act(
         &self,
         app: &mut dyn Any,
@@ -100,11 +100,11 @@ pub trait ErasedHost: Send + Sync {
     fn settle(&self, app: &mut dyn Any, ctx: &HostCtx) -> Result<(), String>;
     fn scheduler<'a>(&'a self, app: &'a dyn Any) -> Option<&'a Mutex<StepScheduler>>;
     fn next_timer_ns(&self, app: &dyn Any) -> Option<u64>;
-    fn close(&self, app: Box<dyn Any + Send>, ctx: &HostCtx);
+    fn close(&self, app: Box<dyn Any>, ctx: &HostCtx);
 }
 
 impl<H: Host> ErasedHost for H {
-    fn open(&self, ctx: &HostCtx) -> Result<Box<dyn Any + Send>, Failure> {
+    fn open(&self, ctx: &HostCtx) -> Result<Box<dyn Any>, Failure> {
         Ok(Box::new(Host::open(self, ctx)?))
     }
 
@@ -158,7 +158,7 @@ impl<H: Host> ErasedHost for H {
         Host::next_timer_ns(self, app)
     }
 
-    fn close(&self, app: Box<dyn Any + Send>, ctx: &HostCtx) {
+    fn close(&self, app: Box<dyn Any>, ctx: &HostCtx) {
         let app = app.downcast::<H::App>().expect("a host's own app");
         Host::close(self, *app, ctx);
     }
@@ -195,7 +195,7 @@ impl HostEntry {
 /// process can serve tests with different app, action and state types.
 pub trait ErasedTest: Send + Sync {
     fn info(&self) -> TestInfo;
-    fn open(&self, open: &OpenParams) -> Result<Box<dyn Any + Send>, TestError>;
+    fn open(&self, open: &OpenParams) -> Result<Box<dyn Any>, TestError>;
     fn choices(
         &self,
         trial: &mut dyn Any,
@@ -224,13 +224,15 @@ pub trait ErasedTest: Send + Sync {
     fn settle(&self, trial: &mut dyn Any, request: &RequestInfo) -> Result<Value, TestError>;
     fn reply(&self, trial: &mut dyn Any, request: &RequestInfo) -> Result<(), TestError>;
     fn check(&self, trial: &mut dyn Any, request: &RequestInfo) -> Result<(), TestError>;
+    /// The labels the last check collected.
+    fn check_labels(&self, trial: &dyn Any) -> Vec<tear_protocol::Label>;
     /// The events emitted since the last call.
     fn events(&self, trial: &mut dyn Any) -> Vec<Event>;
     /// The trial's state as JSON; None when the test keeps none (State = ()).
     fn state(&self, trial: &dyn Any) -> Result<Option<Value>, TestError>;
     fn next_timer_ns(&self, trial: &dyn Any) -> Option<u64>;
     fn scheduler<'a>(&'a self, trial: &'a dyn Any) -> Option<&'a Mutex<StepScheduler>>;
-    fn close(&self, trial: Box<dyn Any + Send>);
+    fn close(&self, trial: Box<dyn Any>);
 }
 
 struct Entry {
@@ -241,7 +243,7 @@ struct Entry {
 struct Trial<T: Test> {
     state: T::State,
     entries: Vec<Entry>,
-    apps: BTreeMap<String, Box<dyn Any + Send>>,
+    apps: BTreeMap<String, Box<dyn Any>>,
     snapshots: BTreeMap<String, Value>,
     calls: Vec<OpenCall>,
     events: RefCell<Vec<Event>>,
@@ -271,8 +273,8 @@ impl<T: Test> Trial<T> {
             .min()
     }
 
-    /// Begins the step's schedule on every host that has one.
-    fn begin_schedule(&self, schedule: Option<Schedule>) {
+    /// Begins or continues a request's schedule on every host that has one.
+    fn begin_schedule(&self, schedule: Option<Schedule>, continuation: bool) {
         for entry in &self.entries {
             let Some(app) = self.apps.get(&entry.name) else {
                 continue;
@@ -281,7 +283,7 @@ impl<T: Test> Trial<T> {
                 scheduler
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .begin(schedule.clone());
+                    .begin_with_continuation(schedule.clone(), continuation);
             }
         }
     }
@@ -349,7 +351,7 @@ impl<T: Test> ErasedTest for T {
         info
     }
 
-    fn open(&self, open: &OpenParams) -> Result<Box<dyn Any + Send>, TestError> {
+    fn open(&self, open: &OpenParams) -> Result<Box<dyn Any>, TestError> {
         let ctx = HostCtx {
             seed: open.seed,
             bug: open.bug.clone(),
@@ -427,6 +429,9 @@ impl<T: Test> ErasedTest for T {
             let world = world(trial, request);
             Test::choices(self, &world)
         };
+        if let Some(defect) = trial.recorder.take_defect() {
+            return Err(TestError::Defect(defect));
+        }
         if let Some(failure) = trial.recorder.take_error() {
             return Err(TestError::Failure(failure));
         }
@@ -453,11 +458,15 @@ impl<T: Test> ErasedTest for T {
             Test::act(self, &mut world, action).map_err(TestError::Failure)?;
         }
         trial.recorder.finish();
+        if let Some(defect) = trial.recorder.take_defect() {
+            return Err(TestError::Defect(defect));
+        }
         if let Some(failure) = trial.recorder.take_error() {
             return Err(TestError::Failure(failure));
         }
-        trial.begin_schedule(schedule);
         let recorded = std::mem::take(&mut *trial.recorder.commands.borrow_mut());
+        check_command_order(&recorded, false)?;
+        trial.begin_schedule(schedule, false);
         let mut replies = Vec::new();
         let mut commands = Vec::new();
         for item in recorded {
@@ -518,11 +527,15 @@ impl<T: Test> ErasedTest for T {
             ranges.push(start..trial.recorder.commands.borrow().len());
         }
         trial.recorder.finish();
+        if let Some(defect) = trial.recorder.take_defect() {
+            return Err(TestError::Defect(defect));
+        }
         if let Some(failure) = trial.recorder.take_error() {
             return Err(TestError::Failure(failure));
         }
-        trial.begin_schedule(schedule);
         let recorded = std::mem::take(&mut *trial.recorder.commands.borrow_mut());
+        check_command_order(&recorded, true)?;
+        trial.begin_schedule(schedule, false);
         let mut sends: Vec<(usize, String, Value, String)> = Vec::new();
         let mut commands = Vec::new();
         for (index, item) in recorded.into_iter().enumerate() {
@@ -623,7 +636,7 @@ impl<T: Test> ErasedTest for T {
         let trial = trial_mut::<T>(trial);
         trial.prepare(request);
         trial.recorder.finish();
-        trial.begin_schedule(schedule);
+        trial.begin_schedule(schedule, true);
         trial.settle_hosts()
     }
 
@@ -647,9 +660,15 @@ impl<T: Test> ErasedTest for T {
                 let mut world = world(trial, request);
                 Test::reply(self, &mut world, &sent, reply)
             };
+            if let Some(defect) = trial.recorder.take_defect() {
+                return Err(TestError::Defect(defect));
+            }
             if let Err(failure) = called {
                 return Err(TestError::Failure(reply_failure(failure, &sent, &tag)));
             }
+        }
+        if let Some(defect) = trial.recorder.take_defect() {
+            return Err(TestError::Defect(defect));
         }
         if let Some(failure) = trial.recorder.take_error() {
             return Err(TestError::Failure(failure));
@@ -662,6 +681,10 @@ impl<T: Test> ErasedTest for T {
         trial.prepare(request);
         trial.recorder.finish();
         check(self, trial, request)
+    }
+
+    fn check_labels(&self, trial: &dyn Any) -> Vec<tear_protocol::Label> {
+        trial_ref::<T>(trial).recorder.labels.borrow().clone()
     }
 
     fn events(&self, trial: &mut dyn Any) -> Vec<Event> {
@@ -699,7 +722,7 @@ impl<T: Test> ErasedTest for T {
         None
     }
 
-    fn close(&self, trial: Box<dyn Any + Send>) {
+    fn close(&self, trial: Box<dyn Any>) {
         let trial = trial.downcast::<Trial<T>>().expect("a test's own trial");
         let Trial {
             entries,
@@ -732,13 +755,63 @@ fn world<'a, T: Test>(trial: &'a mut Trial<T>, request: &RequestInfo) -> World<'
 }
 
 fn check<T: Test>(test: &T, trial: &mut Trial<T>, request: &RequestInfo) -> Result<(), TestError> {
+    trial.recorder.begin_check();
     let checked = {
         let world = world(trial, request);
         Test::check(test, &world).map_err(TestError::Failure)
     };
+    trial.recorder.finish_check();
+    if let Some(defect) = trial.recorder.take_defect() {
+        return Err(TestError::Defect(defect));
+    }
     checked?;
     if let Some(failure) = trial.recorder.take_error() {
         return Err(TestError::Failure(failure));
+    }
+    Ok(())
+}
+
+/// Refuses command orders a local host can't keep: a concurrent round can't mix host sends
+/// with service replies or environment changes, and a sequential step can't send after a
+/// service reply or an environment change it returns to tear.
+fn check_command_order(recorded: &[Recorded], concurrent: bool) -> Result<(), TestError> {
+    let Some(last_send) = recorded
+        .iter()
+        .rposition(|item| matches!(item, Recorded::Send { .. }))
+    else {
+        return Ok(());
+    };
+    if concurrent
+        && recorded
+            .iter()
+            .any(|item| !matches!(item, Recorded::Send { .. }))
+    {
+        return Err(TestError::Defect(
+            "act: a concurrent step can't mix host sends with service replies or environment changes"
+                .to_owned(),
+        ));
+    }
+    if let Some(first_reply) = recorded
+        .iter()
+        .position(|item| matches!(item, Recorded::Service(_)))
+    {
+        if last_send > first_reply {
+            return Err(TestError::Defect(
+                "act: a local-host step can't send to a host after replying to a service; send first, or split the action in two"
+                    .to_owned(),
+            ));
+        }
+    }
+    if let Some(first_env) = recorded
+        .iter()
+        .position(|item| matches!(item, Recorded::Env(_)))
+    {
+        if last_send > first_env {
+            return Err(TestError::Defect(
+                "act: a local-host step can't send to a host after an environment change; send first, or split the action in two"
+                    .to_owned(),
+            ));
+        }
     }
     Ok(())
 }

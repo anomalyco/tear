@@ -39,7 +39,7 @@ FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 28/30 passe
   …
 ```
 
-- **`--max-steps N`** caps a trial. Without it, a test's own `maxSteps` is used, else 32.
+- **`--max-steps N`** caps a trial. Without it, a test's own `maxSteps` is used, else 32. `N` can be at most 16384, the most steps a replay token holds; a larger value is a usage error (exit 3).
 - **`--seed S`** and **`--seeds`** are mutually exclusive.
 
 The seed decides every random draw: which choice at each step, the generated action values, and the scheduling decisions when `--schedule` is on.

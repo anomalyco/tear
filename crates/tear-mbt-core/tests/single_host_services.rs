@@ -41,6 +41,7 @@ impl FakeApp for Services {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -149,6 +150,7 @@ impl FakeApp for Commands {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -247,6 +249,7 @@ impl FakeApp for CommandFails {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -310,6 +313,7 @@ impl FakeApp for Mixed {
             concurrency: Some(3),
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -412,6 +416,7 @@ impl FakeApp for CheckFails {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

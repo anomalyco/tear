@@ -62,6 +62,12 @@ data class Hello(
     val token: String? = null,
 )
 
+/** One coverage label a test requires: at least [minPercent] of passing trials must hit it. */
+data class CoverRequirement(
+    val label: String,
+    val minPercent: Double,
+)
+
 /** What a host says about one test it serves (`describe`). */
 data class TestInfo(
     val id: String,
@@ -73,6 +79,16 @@ data class TestInfo(
     val concurrency: Int? = null,
     val allowPending: Boolean? = null,
     val processes: Int? = null,
+    val cover: List<CoverRequirement>? = null,
+)
+
+/**
+ * One label a check collected. A null [category] means the default `events` category, which is
+ * omitted on the wire; any other category travels as-is.
+ */
+data class LabelWire(
+    val tag: String,
+    val category: String? = null,
 )
 
 /** One weighted choice a test offers: an exact action, or a named generator the engine draws. */
@@ -149,12 +165,16 @@ sealed class ReplyOutcome {
 
     data class Result(val value: JsonValue) : ReplyOutcome()
 
-    data object Pending : ReplyOutcome()
-
     data class Failed(val error: ReplyError) : ReplyOutcome()
 }
 
-/** A reply from a host: how it ended, and everything the request did. */
+/**
+ * A reply from a host: how it ended, and everything the request did.
+ *
+ * The Kotlin helper implements the synchronous single-node local-host subset: outcomes are
+ * [ReplyOutcome.Plain], [ReplyOutcome.Result] or [ReplyOutcome.Failed], `idle` is always true,
+ * and `out`, `done` and `nodes` are always written as empty arrays.
+ */
 data class ReplyPayload(
     val outcome: ReplyOutcome = ReplyOutcome.Plain,
     val nextTimerNs: ULong? = null,
@@ -162,6 +182,7 @@ data class ReplyPayload(
     val events: List<WireEvent> = emptyList(),
     val decisions: StreamDecisions = StreamDecisions(),
     val commands: List<CommandWire> = emptyList(),
+    val labels: List<LabelWire> = emptyList(),
     val nowNs: ULong? = null,
     val state: JsonValue? = null,
 )
@@ -292,6 +313,30 @@ internal fun decimalField(
     return parseDecimalField(text, name, requestId)
 }
 
+/**
+ * Validates a test's cover requirements, returning the declaration error text when invalid.
+ * Called both when tests are served (where maxSteps is checked) and by the describe encoder.
+ */
+internal fun validateCover(id: String, cover: List<CoverRequirement>?): String? {
+    if (cover.isNullOrEmpty()) return null
+    val seen = HashSet<String>()
+    for (requirement in cover) {
+        val label = requirement.label
+        if (label.isEmpty() || label.toByteArray(Charsets.UTF_8).size > 1024) {
+            return "describe result: test \"" + id + "\" cover label must be a non-empty string up to 1024 bytes"
+        }
+        if (!seen.add(label)) {
+            return "describe result: test \"" + id + "\" cover label \"" + label + "\" is given twice"
+        }
+        val percent = requirement.minPercent
+        if (!percent.isFinite() || percent < 0.0 || percent > 100.0) {
+            return "describe result: test \"" + id + "\" cover label \"" + label +
+                "\" minPercent must be finite and between 0 and 100"
+        }
+    }
+    return null
+}
+
 internal fun checkId(id: Long, requestId: Long? = id) {
     if (id < 0 || id > MAX_ID) {
         refuse(requestId, "id " + id + " is past 2^53 - 1, which a JavaScript host can't read")
@@ -358,122 +403,6 @@ internal fun checkFrame(
         refuse(null, "stray output on the protocol channel: \"" + snippet + "\"")
     }
     return trimmed
-}
-
-/**
- * Refuses a JSON text that defines the same object key twice at the same level, naming the path.
- * serde refuses these on every protocol struct, and the map a parsed value keeps would hide them.
- */
-internal fun checkNoDuplicateKeys(text: String) {
-    DuplicateKeyScanner(text).scan()
-}
-
-private class DuplicateKeyScanner(private val text: String) {
-    private var pos = 0
-
-    fun scan() {
-        scanValue("$")
-        skipWhitespace()
-        if (pos != text.length) refuse(null, "invalid JSON: trailing characters")
-    }
-
-    private fun skipWhitespace() {
-        while (pos < text.length && isAsciiSpace(text[pos])) pos += 1
-    }
-
-    private fun parseString(): String {
-        if (pos >= text.length || text[pos] != '"') refuse(null, "invalid JSON: expected a string")
-        val start = pos
-        pos += 1
-        while (pos < text.length) {
-            val ch = text[pos]
-            pos += 1
-            when {
-                ch == '\\' -> {
-                    if (pos >= text.length) refuse(null, "invalid JSON: unterminated string escape")
-                    pos += 1
-                }
-                ch == '"' -> {
-                    val raw = text.substring(start, pos)
-                    return try {
-                        (JsonParser.parse(raw) as JsonString).value
-                    } catch (e: Exception) {
-                        refuse(null, "invalid JSON string: " + e.message)
-                    }
-                }
-                ch.code < 0x20 -> refuse(null, "invalid JSON: control character in string")
-            }
-        }
-        refuse(null, "invalid JSON: unterminated string")
-    }
-
-    private fun scanValue(path: String) {
-        skipWhitespace()
-        if (pos >= text.length) refuse(null, "invalid JSON: unexpected end of value")
-        when (text[pos]) {
-            '{' -> {
-                pos += 1
-                skipWhitespace()
-                val seen = HashSet<String>()
-                if (pos < text.length && text[pos] == '}') {
-                    pos += 1
-                    return
-                }
-                while (true) {
-                    skipWhitespace()
-                    val key = parseString()
-                    if (!seen.add(key)) refuse(null, path + "." + key + ": duplicate JSON object key")
-                    skipWhitespace()
-                    if (pos >= text.length || text[pos] != ':') refuse(null, "invalid JSON: expected ':'")
-                    pos += 1
-                    scanValue(path + "." + key)
-                    skipWhitespace()
-                    if (pos >= text.length) refuse(null, "invalid JSON: unexpected end of object")
-                    when (text[pos]) {
-                        ',' -> pos += 1
-                        '}' -> {
-                            pos += 1
-                            return
-                        }
-                        else -> refuse(null, "invalid JSON: expected ',' or '}'")
-                    }
-                }
-            }
-            '[' -> {
-                pos += 1
-                skipWhitespace()
-                if (pos < text.length && text[pos] == ']') {
-                    pos += 1
-                    return
-                }
-                var index = 0
-                while (true) {
-                    scanValue(path + "[" + index + "]")
-                    index += 1
-                    skipWhitespace()
-                    if (pos >= text.length) refuse(null, "invalid JSON: unexpected end of array")
-                    when (text[pos]) {
-                        ',' -> pos += 1
-                        ']' -> {
-                            pos += 1
-                            return
-                        }
-                        else -> refuse(null, "invalid JSON: expected ',' or ']'")
-                    }
-                }
-            }
-            '"' -> {
-                parseString()
-            }
-            else -> {
-                while (pos < text.length) {
-                    val ch = text[pos]
-                    if (isAsciiSpace(ch) || ch == ',' || ch == '}' || ch == ']') break
-                    pos += 1
-                }
-            }
-        }
-    }
 }
 
 /** Validates a raw app value: no negative zero, no `__proto__`, nothing JSON cannot carry. */

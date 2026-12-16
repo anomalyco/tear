@@ -497,8 +497,10 @@ async function loadSystemDecl(absFile: string): Promise<SystemDecl> {
 // ---------------------------------------------------------------------------------------------
 // Child host process transport (TEAR_CHANNEL_FDS on POSIX, TEAR_CHANNEL_ADDR on Windows)
 
-function safeDirName(name: string): string {
-  return name.replace(/[^A-Za-z0-9_-]/g, "_");
+/** A host's directory under dataRoot: its name with every code point but ASCII letters, digits,
+ * '-' and '_' replaced by '_', as in tear's `host_dir_name` and `test()`'s check. */
+export function safeDirName(name: string): string {
+  return name.replace(/[^A-Za-z0-9_-]/gu, "_");
 }
 
 interface SpawnChildHostOptions {
@@ -1534,7 +1536,9 @@ class SystemSessionImpl implements DstSystemSession {
       },
       send: async (method, reqPath, chunk, opts) => {
         const occurrence = opts?.occurrence ?? 0;
-        const part = typeof chunk === "string" ? { kind: "send", text: chunk } : { kind: "send", bytes: Buffer.from(chunk).toString("base64") };
+        // The chunk is already the body (what `tear export` writes for a streamed step): sent as a
+        // wire frame, so it is never read as HTTP/1.1 bytes and de-chunked again.
+        const part = { kind: "frames", frames: [{ kind: "chunk", body: chunk }] };
         await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part } }, opts);
       },
       end: async (method, reqPath, opts) => {

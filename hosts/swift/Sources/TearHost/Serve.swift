@@ -670,12 +670,13 @@ func serveTestsInternal(
         at tNs: UInt64 = 0,
         nextTimerNs: UInt64? = nil,
         commands: [Command] = [],
+        labels: [CollectLabel] = [],
         state: JSONValue? = nil
     ) {
         writer.send(encodeReply(
             id: id, node: node, outcome: outcome,
             events: node.map { wireEvents(events, node: $0, tNs: tNs) } ?? [],
-            nextTimerNs: nextTimerNs, commands: commands, state: state
+            nextTimerNs: nextTimerNs, commands: commands, labels: labels, state: state
         ))
     }
 
@@ -804,7 +805,8 @@ func serveTestsInternal(
                 )
                 reply(
                     id, nodes[0], .plain, events: opened.takeEvents(), at: request.nowNs,
-                    nextTimerNs: opened.nextTimerNs(), state: opened.stateJSON
+                    nextTimerNs: opened.nextTimerNs(), labels: opened.takeLabels(),
+                    state: opened.stateJSON
                 )
             } catch {
                 reply(id, nil, outcome(for: error))
@@ -990,10 +992,10 @@ func serveTestsInternal(
             t.stepOpen = false
             trial = t
             do {
-                try t.trial.check(calls: calls, nowNs: t.nowNs, step: t.step)
+                let labels = try t.trial.check(calls: calls, nowNs: t.nowNs, step: t.step)
                 reply(
                     id, t.node, .plain, events: t.trial.takeEvents(), at: t.nowNs,
-                    nextTimerNs: t.trial.nextTimerNs(), state: t.trial.stateJSON
+                    nextTimerNs: t.trial.nextTimerNs(), labels: labels, state: t.trial.stateJSON
                 )
             } catch {
                 reply(

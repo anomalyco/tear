@@ -206,12 +206,43 @@ public struct StepScheduler: Sendable {
     private var decisions: [ScheduleDecision] = []
     private var labels: [String: String] = [:]
     private var forced: UInt64 = 0
+    private var totalChoices: UInt64 = 0
 
     public init(_ opts: StepSchedulerOptions = StepSchedulerOptions()) {
         self.opts = opts
     }
 
-    public mutating func begin(_ schedule: Schedule?) {
+    /// Starts a request with tear's schedule. A step has several requests, its act and then its
+    /// turn; the turn is a `continuation`. A continuation keeps the step's demotions, so a
+    /// replay's turn orders its statements as the recorded one did, and under the same strategy
+    /// it also keeps the PCT change points, choice counter and PRNG: the turn must not re-apply a
+    /// change point the act already spent. Only the request's own decision log starts over. The
+    /// engine's `points` estimate may grow between the act and the turn; that is the same step,
+    /// so a continuation never compares it.
+    public mutating func begin(_ schedule: Schedule?, continuation: Bool = false) {
+        if continuation {
+            var sameKind = false
+            if let next = schedule, let current = self.schedule,
+               case .strategy(let nextKind, _, _, _, _) = next,
+               case .strategy(let currentKind, _, _, _, _) = current {
+                sameKind = nextKind == currentKind
+            }
+            if sameKind {
+                self.schedule = schedule
+                self.decisions = []
+                self.labels = [:]
+                self.forced = 0
+                return
+            }
+            let savedDemoted = demoted
+            reset(schedule)
+            demoted = savedDemoted
+            return
+        }
+        reset(schedule)
+    }
+
+    private mutating func reset(_ schedule: Schedule?) {
         self = StepScheduler(opts)
         if case .strategy(let kind, let seed, let depthOpt, let pointsOpt, _) = schedule {
             var r = SplitMix64(seed)
@@ -264,7 +295,8 @@ public struct StepScheduler: Sendable {
         let key = names.sorted()
         let nth = (occurrences[key] ?? 0) + 1
         occurrences[key] = nth
-        let point = decisions.count
+        let point = totalChoices
+        totalChoices += 1
         var idx = 0
 
         switch schedule {
@@ -272,7 +304,7 @@ public struct StepScheduler: Sendable {
             if let i = findByLabel(replay, used: used, key: key, nth: nth) {
                 used[i] = true
                 idx = resolveLabel(replay[i], names: names)
-            } else if let i = replay.indices.first(where: { !used[$0] && replay[$0].among == nil && replay[$0].at == point }) {
+            } else if let i = replay.indices.first(where: { !used[$0] && replay[$0].among == nil && replay[$0].at >= 0 && UInt64(replay[$0].at) == point }) {
                 used[i] = true
                 idx = min(max(replay[i].pick, 0), n - 1)
             }
@@ -284,7 +316,7 @@ public struct StepScheduler: Sendable {
                     idx = 1 + Int(r.below(UInt64(n - 1)))
                 }
             case .pct:
-                if changePoints.contains(UInt64(point)) {
+                if changePoints.contains(point) {
                     idx = 1 + Int(r.below(UInt64(n - 1)))
                 }
             }

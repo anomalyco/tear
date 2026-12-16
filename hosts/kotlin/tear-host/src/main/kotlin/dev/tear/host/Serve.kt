@@ -19,6 +19,7 @@ import dev.tear.host.wire.DecodedRequest
 import dev.tear.host.wire.FailureWire
 import dev.tear.host.wire.FrameReassembler
 import dev.tear.host.wire.HostErrorKind
+import dev.tear.host.wire.LabelWire
 import dev.tear.host.wire.OpenCall
 import dev.tear.host.wire.ReplyCodec
 import dev.tear.host.wire.ReplyError
@@ -30,6 +31,7 @@ import dev.tear.host.wire.WireEvent
 import dev.tear.host.wire.WireProtocolException
 import dev.tear.host.wire.WireRequest
 import dev.tear.host.wire.encodeChunkedFrame
+import dev.tear.host.wire.validateCover
 
 /** What tear's open tells a trial: the seed, the clock, the services and the directories. */
 internal data class OpenParams(
@@ -83,6 +85,9 @@ internal interface Trial {
 
     fun check(calls: List<OpenCall>, nowNs: ULong, step: Int)
 
+    /** The labels the most recent check collected, for the reply to that check or boot open. */
+    fun lastCheckLabels(): List<LabelWire>
+
     fun takeEvents(): List<HostEvent>
 
     /** The scheduling decisions made since the last reply that carried them. */
@@ -128,6 +133,8 @@ internal class GenericTrial<S>(
     private var calls: List<OpenCall> = emptyList()
     private val pendingReplies: ArrayList<Pair<Sent, JsonValue>> = ArrayList()
     private val recorder: Recorder = Recorder()
+    private val labels: LabelCollector = LabelCollector()
+    private var checkLabels: List<LabelWire> = emptyList()
     private var reportedDecisions: Int = 0
     private var reportedForced: ULong = 0uL
     private var observed: Boolean = false
@@ -207,9 +214,10 @@ internal class GenericTrial<S>(
         state = world.state
         recorder.end()
         recorder.error?.let { throw TestFailure(it) }
-        beginSchedulers(schedule)
         val recorded = ArrayList(recorder.commands)
         recorder.commands.clear()
+        checkCommandOrder(recorded, concurrent = false)
+        beginSchedulers(schedule)
         val commands = ArrayList<CommandWire>()
         val performed = ArrayList<Pair<Sent, JsonValue>>()
         for (item in recorded) {
@@ -252,9 +260,10 @@ internal class GenericTrial<S>(
         state = world.state
         recorder.end()
         recorder.error?.let { throw TestFailure(it) }
-        beginSchedulers(schedule)
         val recorded = ArrayList(recorder.commands)
         recorder.commands.clear()
+        checkCommandOrder(recorded, concurrent = true)
+        beginSchedulers(schedule)
         data class Queued(val host: String, val action: JsonValue, val id: String, val act: Int)
 
         val sends = ArrayList<Queued>()
@@ -315,8 +324,8 @@ internal class GenericTrial<S>(
     override fun turn(calls: List<OpenCall>, nowNs: ULong, step: Int, schedule: Schedule?) {
         prepare(calls, nowNs, false)
         recorder.end()
+        beginSchedulers(schedule, continuation = true)
         drainTimers()
-        beginSchedulers(schedule)
         settleHosts()
         changedSinceObserve = true
     }
@@ -342,6 +351,8 @@ internal class GenericTrial<S>(
         recorder.end()
         checkOn(step)
     }
+
+    override fun lastCheckLabels(): List<LabelWire> = checkLabels
 
     override fun takeEvents(): List<HostEvent> = recorder.takeEvents()
 
@@ -403,10 +414,9 @@ internal class GenericTrial<S>(
 
     /**
      * Moves the trial's clock to the latest request's nowNs, running every timer that falls due on
-     * the way. A system clock follows real time itself, so it is left alone.
+     * the way.
      */
     private fun advanceClock() {
-        if (clock is SystemHostClock) return
         if (now <= clock.nowNs) return
         clock.drainDue(now)
         clock.advanceTo(now)
@@ -414,11 +424,10 @@ internal class GenericTrial<S>(
 
     /** Runs the timers already due at the trial's current time, as a turn begins. */
     private fun drainTimers() {
-        if (clock is SystemHostClock) return
         clock.drainDue(now)
     }
 
-    private fun world(step: Int): World<S> = World(
+    private fun world(step: Int, inCheck: Boolean = false): World<S> = World(
         state = state,
         step = step,
         seed = seed,
@@ -428,6 +437,8 @@ internal class GenericTrial<S>(
         snapshots = snapshots,
         calls = calls,
         recorder = recorder,
+        collector = labels,
+        inCheck = inCheck,
         services = services,
         apps = apps,
     )
@@ -479,6 +490,7 @@ internal class GenericTrial<S>(
                     ),
                 )
             } catch (error: HostError) {
+                if (error.kind == HostErrorKind.DEFECT && error.message == COLLECT_ONLY_IN_CHECK) throw error
                 throw HostError(
                     error.kind,
                     "reply to " + sent.host + " (sent in step " + sent.step + "): " + (error.message ?: ""),
@@ -496,14 +508,16 @@ internal class GenericTrial<S>(
 
     private fun checkOn(step: Int) {
         beginSchedulers(null)
+        labels.beginCheck()
         val before = progress()
         val beforeTimer = clock.nextTimerNs()
-        val world = world(step)
+        val world = world(step, inCheck = true)
         test.check(world)
         recorder.error?.let { throw TestFailure(it) }
         if (progress() > before || clock.nextTimerNs() != beforeTimer) {
             throw HostError.settleDidWork("the app did work while it was checked")
         }
+        checkLabels = labels.labels()
     }
 
     private fun settleHosts() {
@@ -562,13 +576,13 @@ internal class GenericTrial<S>(
         return JsonObject(values)
     }
 
-    private fun beginSchedulers(schedule: Schedule?) {
+    private fun beginSchedulers(schedule: Schedule?, continuation: Boolean = false) {
         reportedDecisions = 0
         reportedForced = 0uL
         for ((name, _) in entries) {
             val app = apps[name] ?: continue
             val scheduler: StepScheduler = app.scheduler() ?: continue
-            scheduler.begin(schedule)
+            scheduler.begin(schedule, continuation)
         }
     }
 
@@ -578,8 +592,7 @@ internal class GenericTrial<S>(
         for ((name, _) in entries) {
             val app = apps[name] ?: continue
             val scheduler = app.scheduler() ?: continue
-            val log = scheduler.log()
-            total += log.decisions.size.toLong() + log.forced.toLong()
+            total += scheduler.progress()
         }
         return total
     }
@@ -601,6 +614,33 @@ internal fun actionTag(action: JsonValue): String? {
 }
 
 internal fun messageOf(error: Throwable): String = error.message ?: error.toString()
+
+/**
+ * Refuses command orders a local host can't keep: a concurrent round can't mix host sends with
+ * service replies or environment changes, and a sequential step can't send after a service reply
+ * or an environment change it returns to tear.
+ */
+private fun checkCommandOrder(recorded: List<Recorded>, concurrent: Boolean) {
+    val lastSend = recorded.indexOfLast { it is Recorded.Send }
+    if (lastSend < 0) return
+    if (concurrent && recorded.any { it !is Recorded.Send }) {
+        throw HostError.defect(
+            "act: a concurrent step can't mix host sends with service replies or environment changes",
+        )
+    }
+    val firstReply = recorded.indexOfFirst { it is Recorded.Command && it.command is CommandWire.ServiceReply }
+    if (firstReply >= 0 && lastSend > firstReply) {
+        throw HostError.defect(
+            "act: a local-host step can't send to a host after replying to a service; send first, or split the action in two",
+        )
+    }
+    val firstEnv = recorded.indexOfFirst { it is Recorded.Command && it.command is CommandWire.Env }
+    if (firstEnv >= 0 && lastSend > firstEnv) {
+        throw HostError.defect(
+            "act: a local-host step can't send to a host after an environment change; send first, or split the action in two",
+        )
+    }
+}
 
 /** A queued act of a concurrent round, waiting for the rest of its acts to arrive. */
 private class QueuedAct(val id: Long, val action: JsonValue, val nowNs: ULong)
@@ -690,7 +730,7 @@ internal class ServeLoop(
                 return false
             }
         }
-        flushRound()
+        session?.let { discardRound(it) }
         return try {
             reassembler.finish()
             true
@@ -732,6 +772,23 @@ internal class ServeLoop(
                     "no node '" + addressed + "' on this host (it holds '" + open.node + "')",
                 ),
             )
+            return
+        }
+        if (request !is WireRequest.Act && open.round.isNotEmpty()) {
+            val expected = open.roundExpected
+            val got = open.round.size
+            discardRound(open)
+            val message = "a round of " + expected + " acts got only " + got + " before " + opName(request)
+            if (request is WireRequest.Close) {
+                session = null
+                calls = emptyList()
+                try {
+                    open.trial.close()
+                } catch (_: Throwable) {
+                    // The trial is over either way; the protocol error is what the request gets.
+                }
+            }
+            send(bareFailure(id, HostErrorKind.PROTOCOL, message))
             return
         }
         when (request) {
@@ -840,7 +897,7 @@ internal class ServeLoop(
         opened.nowNs = request.nowNs
         session = opened
         calls = emptyList()
-        reply(opened, id, ReplyOutcome.Plain, decisions = false)
+        reply(opened, id, ReplyOutcome.Plain, decisions = false, labels = trial.lastCheckLabels())
     }
 
     private fun act(id: Long, open: Session, request: WireRequest.Act) {
@@ -883,6 +940,13 @@ internal class ServeLoop(
         } catch (error: Throwable) {
             reply(open, id, failureOutcome(error))
         }
+    }
+
+    /** Drops the acts of a round that never got all the acts its scheduler announced. */
+    private fun discardRound(open: Session) {
+        open.round.clear()
+        open.roundExpected = 0
+        open.roundSchedule = null
     }
 
     private fun flushRound(open: Session? = session) {
@@ -939,7 +1003,7 @@ internal class ServeLoop(
         calls = request.calls
         try {
             open.trial.check(request.calls, open.nowNs, open.step)
-            reply(open, id, ReplyOutcome.Plain)
+            reply(open, id, ReplyOutcome.Plain, labels = open.trial.lastCheckLabels())
         } catch (error: Throwable) {
             reply(open, id, failureOutcome(error))
         }
@@ -1020,6 +1084,7 @@ internal class ServeLoop(
         events: Boolean = true,
         decisions: Boolean = true,
         parts: ReplyParts = finish(open, events, decisions),
+        labels: List<LabelWire> = emptyList(),
     ) {
         var final = outcome
         val failure = parts.failure
@@ -1033,6 +1098,7 @@ internal class ServeLoop(
             events = parts.events,
             decisions = parts.decisions,
             commands = commands,
+            labels = if (final is ReplyOutcome.Failed) emptyList() else labels,
             nowNs = open.nowNs,
             state = parts.state,
         )
@@ -1178,6 +1244,7 @@ private fun eraseAll(tests: List<TearTest<*>>): List<ErasedTest> {
         val hosts = test.hosts()
         require(hosts.isNotEmpty()) { "test \"" + info.id + "\" has no hosts" }
         info.maxSteps?.let { require(it > 0) { "test \"" + info.id + "\": maxSteps is 1 or more" } }
+        validateCover(info.id, info.cover)?.let { throw IllegalArgumentException(it) }
         erased.add(eraseTest(test, info.copy(hosts = hosts.keys.toList())))
     }
     return erased

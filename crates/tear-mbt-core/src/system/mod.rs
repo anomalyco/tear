@@ -43,7 +43,12 @@ pub use trial::{BootOutcome, StepCommand, StepNext, StepOutcome, SystemStepper};
 
 use crate::assert_diff::FieldDiff;
 use crate::guided::{ActionWeight, BatchProgress, Masks, ProgressCallback, StopCallback};
-use crate::schedule::{shrink_lists, ScheduleKind, ScheduleSpec, StreamStrategy, PCT_POINTS_FLOOR};
+use crate::labels::{
+    CoverageOutcome, CoverageTracker, CoverageVerdict, LabelAggregate, LabelSummary,
+};
+use crate::schedule::{
+    shrink_lists, ListResult, ScheduleKind, ScheduleSpec, StreamStrategy, PCT_POINTS_FLOOR,
+};
 use crate::tape::{decode_token, encode_token, stream_level, StatefulTape, StreamDecisions, Tape};
 use crate::test::{assert_operators, error_origin, known_bug_origin, Name};
 use run::SysPort;
@@ -52,7 +57,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use tear_pbt_core::shrink::{CandidateOutcome, ShrinkConfig};
 use tear_pbt_core::{FailureOrigin, SplitMix64, TokenDecodeError};
-use tear_protocol::{Event, ReplayDecision};
+use tear_protocol::{CoverRequirement, Event, Label, ReplayDecision};
 use trial::{run_trial, Capture, Source, StepPoints, TrialOut};
 
 /// How a system run explores.
@@ -79,6 +84,8 @@ pub struct SystemRunConfig<'a> {
     pub should_stop: Option<StopCallback>,
     /// Called after each trial with the batch's counts so far.
     pub progress: Option<ProgressCallback>,
+    /// Declared cover requirements from the test's TestInfo.
+    pub cover: Vec<CoverRequirement>,
 }
 
 impl Default for SystemRunConfig<'_> {
@@ -97,6 +104,7 @@ impl Default for SystemRunConfig<'_> {
             test_id: String::new(),
             should_stop: None,
             progress: None,
+            cover: Vec::new(),
         }
     }
 }
@@ -138,6 +146,9 @@ pub struct SystemStep {
     pub start_ns: u64,
     /// The clock at the end of the step.
     pub now_ns: u64,
+    /// Labels this step's check collected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<Label>,
 }
 
 const fn is_zero(n: &usize) -> bool {
@@ -409,6 +420,20 @@ pub struct SystemReport {
     pub last_token: String,
     /// The batch stopped for its stop callback before it ran every trial.
     pub stopped_early: bool,
+    /// Collected labels over passing trials, in PBT table order.
+    pub labels: Vec<LabelSummary>,
+    /// Distinct dropped labels when the 256-key cap was reached.
+    pub labels_dropped: usize,
+    /// The dropped count is a lower bound (the hashed set filled).
+    pub labels_dropped_at_least: bool,
+    /// Declared cover results over passing trials.
+    pub coverage: Vec<CoverageOutcome>,
+    /// The coverage verdict, when evaluated.
+    pub coverage_verdict: Option<CoverageVerdict>,
+    /// The coverage failure message, when the verdict is fail.
+    pub coverage_message: Option<String>,
+    /// The first unmet cover label's witness token, when it has one.
+    pub coverage_replay_token: Option<String>,
 }
 
 /// One de-framed wire part produced by a fake-service delivery step, for static test export.
@@ -473,6 +498,8 @@ pub struct SystemTrialReport {
     pub export_steps: Vec<SystemExportStep>,
     /// The test's state at boot.
     pub boot_state: Option<Value>,
+    /// Labels the boot check collected.
+    pub boot_labels: Vec<Label>,
     pub token: String,
     /// What the switch did with every message, and the trial's events, each entry stamped with
     /// its step: kept only by [replay_system_traced].
@@ -537,6 +564,7 @@ fn replay_with<'a>(
             steps: out.steps,
             export_steps: out.export_steps,
             boot_state: out.boot_state,
+            boot_labels: out.boot_labels,
             trace: out.trace,
             masked: out.masked,
             masked_issues: out.masked_issues,
@@ -699,12 +727,19 @@ pub struct SystemBatch {
     test_id: String,
     should_stop: Option<StopCallback>,
     progress: Option<ProgressCallback>,
+    labels: LabelAggregate,
+    coverage: CoverageTracker,
 }
 
 impl SystemBatch {
     pub fn new(rc: &SystemRunConfig<'_>) -> Self {
+        let runs = rc.runs.max(1);
+        let requirements = rc.cover.clone();
+        let coverage = CoverageTracker::new(requirements.clone());
+        let mut labels = LabelAggregate::new();
+        labels.pre_register(&requirements);
         Self {
-            runs: rc.runs.max(1),
+            runs,
             next: 0,
             keep_going: rc.keep_going,
             schedule: rc.schedule.clone(),
@@ -721,12 +756,21 @@ impl SystemBatch {
                 masked_issues: BTreeMap::new(),
                 last_token: String::new(),
                 stopped_early: false,
+                labels: Vec::new(),
+                labels_dropped: 0,
+                labels_dropped_at_least: false,
+                coverage: Vec::new(),
+                coverage_verdict: None,
+                coverage_message: None,
+                coverage_replay_token: None,
             },
             found: Vec::new(),
             stopped: false,
             test_id: rc.test_id.clone(),
             should_stop: rc.should_stop.clone(),
             progress: rc.progress.clone(),
+            labels,
+            coverage,
         }
     }
 
@@ -804,6 +848,16 @@ impl SystemBatch {
             r.masked_issues
                 .entry(bug.clone())
                 .or_insert_with(|| issue.clone());
+        }
+        if out.failure.is_none() {
+            self.labels.commit_trial(
+                trial.seed,
+                trial.run,
+                0,
+                out.tape.header,
+                &out.tape.steps,
+                &out.check_points,
+            );
         }
         self.next += 1;
         if out.stop_batch {
@@ -914,6 +968,14 @@ async fn conclude(
 ) -> SystemReport {
     let mut report = batch.report.clone();
     report.stopped_early = batch.stopped_early();
+    let coverage = batch.coverage.finalize(&batch.labels);
+    report.labels = batch.labels.summaries();
+    report.labels_dropped = batch.labels.labels_dropped();
+    report.labels_dropped_at_least = batch.labels.labels_dropped_at_least();
+    report.coverage = coverage.results;
+    report.coverage_verdict = coverage.verdict;
+    report.coverage_message = coverage.message;
+    report.coverage_replay_token = coverage.replay_token;
     if !batch.found.is_empty() {
         for t in &batch.found {
             let kind = t.out.failure.clone().expect("a failing trial");
@@ -923,6 +985,16 @@ async fn conclude(
         report.failure = report.failures.first().cloned();
     }
     report
+}
+
+/// Whether a failure is a replay stopping on a token that no longer fits, rather than
+/// a failure the token recorded.
+fn stale_failure(kind: &SystemFailureKind) -> bool {
+    matches!(
+        kind,
+        SystemFailureKind::Error { phase, message, .. }
+            if crate::tape_walk::is_stale_token(phase, message)
+    )
 }
 
 async fn shrunk(
@@ -937,6 +1009,22 @@ async fn shrunk(
     let origin = kind.origin(&rc.test_id);
     let unshrunk_token = encode_token(seed, &Tape::Stateful(found.tape.clone()));
     let unshrunk_steps = found.steps.len();
+    if stale_failure(&kind) {
+        // A stale token has no recorded failure to shrink: every candidate is non-failing by
+        // construction. Keep the stale failure, spend no trials, and return the recorded tape
+        // so its token is stale on replay again.
+        return SystemFailure {
+            seed,
+            run_index,
+            origin,
+            kind,
+            steps: found.steps,
+            replay_token: unshrunk_token.clone(),
+            unshrunk_token,
+            unshrunk_steps,
+            shrink_trials: 0,
+        };
+    }
     let (tape, (kind, steps), trials) = shrink_trial(
         port,
         sys,
@@ -1261,7 +1349,7 @@ pub async fn shrink_streams<T>(
             max_trials - trials,
             async |cand: &[Vec<ReplayDecision>]| {
                 if truncated {
-                    return None;
+                    return ListResult::Rejected;
                 }
                 let mut t = best.clone();
                 for ((i, s), l) in layout.iter().zip(cand) {
@@ -1269,12 +1357,18 @@ pub async fn shrink_streams<T>(
                         f.set_stream(s, l.clone());
                     }
                 }
-                let (eff, v) = run(&t).await?;
+                let Some((eff, v)) = run(&t).await else {
+                    return ListResult::Rejected;
+                };
                 truncated = eff.steps.len() < best.steps.len();
                 let lists = read(&eff);
                 best = eff;
                 value = v;
-                Some(lists)
+                if truncated {
+                    ListResult::LayoutChanged(lists)
+                } else {
+                    ListResult::Accepted(lists)
+                }
             },
         )
         .await;
@@ -1311,6 +1405,7 @@ mod tests {
             id: 0,
             outcome: DriverReplyOutcome::Plain,
             state: None,
+            labels: Vec::new(),
         }))
     }
 
@@ -1342,6 +1437,7 @@ mod tests {
             id: 0,
             outcome: DriverReplyOutcome::Result(raw(json!({ "commands": commands }))),
             state: None,
+            labels: Vec::new(),
         }))
     }
 
@@ -1411,6 +1507,7 @@ mod tests {
                         id: 0,
                         outcome: DriverReplyOutcome::Plain,
                         state: Some(raw(json!({ "open": true }))),
+                        labels: Vec::new(),
                     }))
                 }
                 SystemNeed::DriverChoices { world } => {
@@ -1426,6 +1523,7 @@ mod tests {
                         id: 0,
                         outcome: DriverReplyOutcome::Result(raw(json!({ "choices": choices }))),
                         state: None,
+                        labels: Vec::new(),
                     }))
                 }
                 SystemNeed::DriverAct { actions, .. } => send_all(&actions, &mut self.sends),
@@ -1458,6 +1556,7 @@ mod tests {
                                 phase: None,
                             }),
                             state: None,
+                            labels: Vec::new(),
                         }))
                     } else {
                         quiet_driver()
@@ -1627,6 +1726,7 @@ mod tests {
                         "choices": [{ "action": { "app": { "kind": "late" } } }]
                     }))),
                     state: None,
+                    labels: Vec::new(),
                 })),
                 SystemNeed::DriverCheck { .. } => {
                     if !self.late {
@@ -1651,6 +1751,7 @@ mod tests {
                             phase: None,
                         }),
                         state: None,
+                        labels: Vec::new(),
                     }))
                 }
                 SystemNeed::DriverClose => quiet_driver(),
@@ -1697,6 +1798,7 @@ mod tests {
                                 phase: None,
                             }),
                             state: None,
+                            labels: Vec::new(),
                         }));
                     }
                     let choices = if self.invalid {
@@ -1708,6 +1810,7 @@ mod tests {
                         id: 0,
                         outcome: DriverReplyOutcome::Result(raw(json!({ "choices": choices }))),
                         state: None,
+                        labels: Vec::new(),
                     }))
                 }
                 other => panic!("unexpected need {other:?}"),
@@ -1743,6 +1846,7 @@ mod tests {
                         "choices": [{ "action": { "tag": "client", "action": { "kind": "go" } } }]
                     }))),
                     state: None,
+                    labels: Vec::new(),
                 })),
                 SystemNeed::DriverAct { actions, .. } => send_all(&actions, &mut self.sends),
                 other => panic!("unexpected need {other:?}"),
@@ -1780,6 +1884,7 @@ mod tests {
                         id: 0,
                         outcome: DriverReplyOutcome::Result(raw(json!({ "choices": choices }))),
                         state: None,
+                        labels: Vec::new(),
                     }))
                 }
                 SystemNeed::DriverAct { .. } => Ok(SystemAnswer::Driver(DriverReply {
@@ -1792,6 +1897,7 @@ mod tests {
                         failure: None,
                     }),
                     state: None,
+                    labels: Vec::new(),
                 })),
                 other => panic!("unexpected need {other:?}"),
             }

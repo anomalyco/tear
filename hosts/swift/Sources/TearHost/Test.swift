@@ -151,6 +151,12 @@ enum Recorded {
 enum Mode {
     case idle
     case act
+    case check
+}
+
+private struct LabelKey: Hashable {
+    let category: String
+    let tag: String
 }
 
 /// What one act recorded, shared by the world. Commands and events go through it.
@@ -158,23 +164,66 @@ final class Recorder: @unchecked Sendable {
     var mode: Mode = .idle
     var commands: [Recorded] = []
     var error: FailureWire?
+    var defect: String?
     var sends: [String: Int] = [:]
     var events: [HostEvent] = []
     var reportedEvents = 0
+    private var collected: [CollectLabel] = []
+    private var collectedKeys: Set<LabelKey> = []
 
     func begin() {
         mode = .act
         commands.removeAll()
         error = nil
-        sends.removeAll()
     }
 
     func end() {
         mode = .idle
     }
 
+    func beginCheck() {
+        mode = .check
+        collected.removeAll()
+        collectedKeys.removeAll()
+    }
+
+    func takeCheckLabels() -> [CollectLabel] {
+        defer {
+            collected.removeAll()
+            collectedKeys.removeAll()
+        }
+        return collected
+    }
+
+    func collect(_ tag: String, category: String) {
+        guard mode == .check else {
+            failDefect("collect is only available in check")
+            return
+        }
+        guard !tag.isEmpty, tag.utf8.count <= 1024 else {
+            failDefect("collect: tag must be a non-empty string up to 1024 bytes")
+            return
+        }
+        guard !category.isEmpty, category.utf8.count <= 256 else {
+            failDefect("collect: category must be a non-empty string up to 256 bytes")
+            return
+        }
+        let key = LabelKey(category: category, tag: tag)
+        if collectedKeys.contains(key) { return }
+        guard collected.count < 64 else {
+            failDefect("collect: more than 64 labels in one check")
+            return
+        }
+        collectedKeys.insert(key)
+        collected.append(CollectLabel(tag: tag, category: category == "events" ? nil : category))
+    }
+
     func fail(_ failure: FailureWire) {
         if error == nil { error = failure }
+    }
+
+    func failDefect(_ message: String) {
+        if defect == nil { defect = message }
     }
 
     func actOnly(_ what: String) -> Bool {
@@ -260,6 +309,11 @@ public struct World<State> {
     /// Records a history entry for the current step.
     public func emit(_ name: String, _ data: JSONValue = .null) {
         recorder.events.append(HostEvent(name: name, data: data))
+    }
+
+    /// Records a coverage label for the current check. Only available in check.
+    public func collect(_ tag: String, category: String = "events") {
+        recorder.collect(tag, category: category)
     }
 
     /// Sends action to host; the reply arrives in reply after the step's acts perform.
@@ -615,7 +669,8 @@ protocol TearTrial: AnyObject {
     func turn(calls: [OpenCall], nowNs: UInt64, step: Int) throws
     func settle(calls: [OpenCall], nowNs: UInt64, step: Int) throws -> JSONValue
     func reply(calls: [OpenCall], nowNs: UInt64, step: Int) throws
-    func check(calls: [OpenCall], nowNs: UInt64, step: Int) throws
+    func check(calls: [OpenCall], nowNs: UInt64, step: Int) throws -> [CollectLabel]
+    func takeLabels() -> [CollectLabel]
     func takeEvents() -> [HostEvent]
     func nextTimerNs() -> UInt64?
     func close() throws
@@ -635,6 +690,7 @@ final class GenericTrial<T: TearTest>: TearTrial, @unchecked Sendable {
     private let seed: UInt64
     private let bug: String?
     private let recorder = Recorder()
+    private var lastCheckLabels: [CollectLabel] = []
 
     init(test: T, request: OpenRequest) throws {
         self.test = test
@@ -669,7 +725,7 @@ final class GenericTrial<T: TearTest>: TearTrial, @unchecked Sendable {
         try settleHosts()
         observeHosts()
         let request = RequestInfo(nowNs: now, step: 0, beginStep: true, calls: [])
-        try checkOn(request)
+        self.lastCheckLabels = try checkOn(request)
     }
 
     var stateJSON: JSONValue? {
@@ -685,6 +741,7 @@ final class GenericTrial<T: TearTest>: TearTrial, @unchecked Sendable {
         recorder.end()
         let world = makeWorld(step: step)
         let choices = test.choices(world)
+        if let defect = recorder.defect { throw HostError(defect, kind: .defect) }
         if let error = recorder.error { throw TestFailure(error) }
         return try choices.map { choice in
             switch choice {
@@ -721,8 +778,10 @@ final class GenericTrial<T: TearTest>: TearTrial, @unchecked Sendable {
         }
         state = world.state
         recorder.end()
+        if let defect = recorder.defect { throw HostError(defect, kind: .defect) }
         if let error = recorder.error { throw TestFailure(error) }
         let commands = recorder.commands
+        try checkCommandOrder(commands, concurrent: false)
         var replies: [(Sent, JSONValue)] = []
         var wire: [Command] = []
         for item in commands {
@@ -762,7 +821,9 @@ final class GenericTrial<T: TearTest>: TearTrial, @unchecked Sendable {
         }
         state = world.state
         recorder.end()
+        if let defect = recorder.defect { throw HostError(defect, kind: .defect) }
         if let error = recorder.error { throw TestFailure(error) }
+        try checkCommandOrder(recorder.commands, concurrent: true)
         var sends: [(host: String, action: JSONValue, id: String, act: Int)] = []
         var wire: [Command] = []
         for (index, item) in recorder.commands.enumerated() {
@@ -818,6 +879,49 @@ final class GenericTrial<T: TearTest>: TearTrial, @unchecked Sendable {
         return outcomes
     }
 
+    /// Refuses command orders a local host can't keep: a concurrent round can't mix host sends
+    /// with service replies or environment changes, and a sequential step can't send after a
+    /// service reply or an environment change it returns to tear.
+    private func checkCommandOrder(_ recorded: [Recorded], concurrent: Bool) throws {
+        let lastSend = recorded.lastIndex { item in
+            if case .send = item { return true }
+            return false
+        }
+        guard let lastSend else { return }
+        if concurrent {
+            let hasCommand = recorded.contains { item in
+                if case .send = item { return false }
+                return true
+            }
+            if hasCommand {
+                throw HostError(
+                    "act: a concurrent step can't mix host sends with service replies or environment changes",
+                    kind: .defect
+                )
+            }
+        }
+        let firstReply = recorded.firstIndex { item in
+            if case .command(.serviceReply) = item { return true }
+            return false
+        }
+        if let firstReply, lastSend > firstReply {
+            throw HostError(
+                "act: a local-host step can't send to a host after replying to a service; send first, or split the action in two",
+                kind: .defect
+            )
+        }
+        let firstEnv = recorded.firstIndex { item in
+            if case .command(.env) = item { return true }
+            return false
+        }
+        if let firstEnv, lastSend > firstEnv {
+            throw HostError(
+                "act: a local-host step can't send to a host after an environment change; send first, or split the action in two",
+                kind: .defect
+            )
+        }
+    }
+
     func turn(calls: [OpenCall], nowNs: UInt64, step: Int) throws {
         prepare(calls: calls, nowNs: nowNs, step: step, beginStep: false)
         recorder.end()
@@ -840,10 +944,17 @@ final class GenericTrial<T: TearTest>: TearTrial, @unchecked Sendable {
         try finishReplies(pending, step: step)
     }
 
-    func check(calls: [OpenCall], nowNs: UInt64, step: Int) throws {
+    func check(calls: [OpenCall], nowNs: UInt64, step: Int) throws -> [CollectLabel] {
         prepare(calls: calls, nowNs: nowNs, step: step, beginStep: false)
         recorder.end()
-        try checkOn(RequestInfo(nowNs: now, step: step, beginStep: false, calls: calls))
+        let labels = try checkOn(RequestInfo(nowNs: now, step: step, beginStep: false, calls: calls))
+        lastCheckLabels = labels
+        return labels
+    }
+
+    func takeLabels() -> [CollectLabel] {
+        defer { lastCheckLabels = [] }
+        return lastCheckLabels
     }
 
     func takeEvents() -> [HostEvent] {
@@ -915,13 +1026,18 @@ final class GenericTrial<T: TearTest>: TearTrial, @unchecked Sendable {
             }
             state = world.state
         }
+        if let defect = recorder.defect { throw HostError(defect, kind: .defect) }
         if let error = recorder.error { throw TestFailure(error) }
     }
 
-    private func checkOn(_ request: RequestInfo) throws {
+    private func checkOn(_ request: RequestInfo) throws -> [CollectLabel] {
         let world = makeWorld(step: request.step)
+        recorder.beginCheck()
+        defer { recorder.end() }
         try test.check(world)
+        if let defect = recorder.defect { throw HostError(defect, kind: .defect) }
         if let error = recorder.error { throw TestFailure(error) }
+        return recorder.takeCheckLabels()
     }
 
     private func settleHosts() throws {

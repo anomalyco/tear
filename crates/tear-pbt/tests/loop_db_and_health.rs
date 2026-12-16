@@ -49,6 +49,55 @@ fn unique_property_dir(label: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn invalid_utf8_lines_are_skipped_and_save_keeps_later_entries() {
+    let fdir = temp_failure_dir("db-invalid-utf8");
+    std::fs::create_dir_all(&fdir).unwrap();
+    let entry = |test_id: &str, value: u64| tear_pbt::FailureDbEntry {
+        v: 1,
+        test_id: test_id.to_owned(),
+        origin: FailureOrigin::plain_assertion(),
+        token: encode_token(
+            3,
+            &PlainTape::new(vec![ChoiceAtom::new(value, 1001, 0)], Vec::new()),
+        ),
+        flaky: false,
+        recorded_at: String::new(),
+    };
+    let a = "suite::case";
+    let b = "suite_case";
+    assert_eq!(
+        sanitize_test_id(a),
+        sanitize_test_id(b),
+        "the two ids must share a file for this test to mean anything"
+    );
+    let a_entry = entry(a, 1);
+    let b_entry = entry(b, 2);
+    let a_line = serde_json::to_string(&a_entry).unwrap();
+    let b_line = serde_json::to_string(&b_entry).unwrap();
+
+    // An invalid UTF-8 line, a CRLF-terminated valid entry, a malformed JSON line, and a final
+    // valid entry with no trailing newline.
+    let mut bytes = b"\xff\xfe invalid utf8\r\n".to_vec();
+    bytes.extend_from_slice(b_line.as_bytes());
+    bytes.extend_from_slice(b"\r\n{not json}\n");
+    bytes.extend_from_slice(a_line.as_bytes());
+    let path = fdir.join(format!("{}.jsonl", sanitize_test_id(a)));
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut store = FileStore { dir: fdir.clone() };
+    assert_eq!(store.load(a), vec![a_entry.clone()]);
+    assert_eq!(store.load(b), vec![b_entry.clone()]);
+
+    // Forgetting b's failures must keep the valid entry for a after the bad line.
+    store.save(b, &[]);
+    assert!(path.exists());
+    assert_eq!(store.load(a), vec![a_entry]);
+    assert!(store.load(b).is_empty());
+
+    let _ = std::fs::remove_dir_all(&fdir);
+}
+
+#[test]
 fn sanitize_test_id_handles_special_chars_and_long_names() {
     assert_eq!(sanitize_test_id("  foo::bar / baz!! "), "foo_bar_baz");
     let long = "a".repeat(140);

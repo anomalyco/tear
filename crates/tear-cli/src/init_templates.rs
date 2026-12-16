@@ -163,8 +163,9 @@ pub fn scaffold_pbt_ts(dest: &Path, name: &str, repo_root: Option<&Path>) -> Cli
 
 pub fn scaffold_pbt_rust(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliResult<()> {
     let pbt_dep = cargo_dep("crates/tear-pbt", repo_root);
+    let package = cargo_package(name, false);
     let cargo_toml = format!(
-        "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dev-dependencies]\ntear-pbt = {pbt_dep}\n"
+        "[package]\nname = {package:?}\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dev-dependencies]\ntear-pbt = {pbt_dep}\n"
     );
     let test_rs = "use tear_pbt::prelude::*;\n\n#[tear_pbt::test]\nfn reverse_roundtrip() {\n    property(gens::vec(gens::i32_range(-100..=100), 0..=16), |_cx, xs| {\n        let mut copy = xs.clone();\n        copy.reverse();\n        copy.reverse();\n        assert_eq!(copy, xs);\n    })\n    .check();\n}\n";
     fs::create_dir_all(dest.join("src")).map_err(err)?;
@@ -181,15 +182,7 @@ pub fn scaffold_pbt_rust(dest: &Path, name: &str, repo_root: Option<&Path>) -> C
 }
 
 pub fn scaffold_pbt_swift(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliResult<()> {
-    let target: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    let target = if target.is_empty() {
-        "PropsApp"
-    } else {
-        &target
-    };
+    let target = swift_ident(name, "PropsApp");
     // SwiftPM drops a release tag's leading "v" (the release workflow tags v<version>), and a
     // URL dependency's identity is the repository name, lowercased. Give a local package the
     // same identity with `name:`, so target declarations don't change with the dependency form.
@@ -208,7 +201,7 @@ pub fn scaffold_pbt_swift(dest: &Path, name: &str, repo_root: Option<&Path>) -> 
     let pkg_swift = format!(
         "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: {target:?},\n    platforms: [.macOS(.v15), .iOS(.v18)],\n    dependencies: [\n        {dep_decl},\n    ],\n    targets: [\n        .target(name: {target:?}),\n        .testTarget(\n            name: \"{target}Tests\",\n            dependencies: [\n                .byName(name: {target:?}),\n                .product(name: \"TearPBT\", package: {package_ident:?}),\n                .product(name: \"TearPBTSwiftTesting\", package: {package_ident:?}),\n            ]\n        ),\n    ]\n)\n"
     );
-    let src_dir = dest.join("Sources").join(target);
+    let src_dir = dest.join("Sources").join(&target);
     let tst_dir = dest.join("Tests").join(format!("{target}Tests"));
     fs::create_dir_all(&src_dir).map_err(err)?;
     fs::create_dir_all(&tst_dir).map_err(err)?;
@@ -314,8 +307,9 @@ pub fn scaffold_host_rust(dest: &Path, name: &str, repo_root: Option<&Path>) -> 
     let protocol_dep = cargo_dep("crates/tear-protocol", repo_root);
     let host_dep = cargo_dep("crates/tear-host", repo_root);
     let host_dep = host_dep.replace(" }", ", optional = true }");
+    let package = cargo_package(name, true);
     let cargo_toml = format!(
-        "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nserde_json = \"=1.0.154\"\ntear-protocol = {protocol_dep}\n# Optional: a crate whose binary speaks the host protocol itself still counts as a tear host.\ntear-host = {host_dep}\n"
+        "[package]\nname = {package:?}\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nserde_json = \"=1.0.154\"\ntear-protocol = {protocol_dep}\n# Optional: a crate whose binary speaks the host protocol itself still counts as a tear host.\ntear-host = {host_dep}\n"
     );
     let main_rs = include_str!("templates/rust_host_main.rs");
     let readme = format!(
@@ -329,24 +323,151 @@ pub fn scaffold_host_rust(dest: &Path, name: &str, repo_root: Option<&Path>) -> 
     Ok(())
 }
 
-/// A Swift target/module name from a directory basename: identifiers cannot contain `-`, and
-/// one that starts with a digit needs a letter first.
+/// A cargo package name from a directory basename: cargo refuses one that starts with a digit
+/// (`9lives` becomes `p_9lives`, as in `kotlin_package`). A library named `test`, `std` or `core`
+/// shadows the built-in crate its tests use, and a binary can't share a name with a directory
+/// cargo makes in `target/debug` (on any case, since a filesystem may ignore case), so those
+/// become `test_` and `build_`.
+fn cargo_package(name: &str, has_bin: bool) -> String {
+    let package = if name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("p_{name}")
+    } else {
+        name.to_owned()
+    };
+    let reserved = if has_bin {
+        CARGO_TARGET_DIRS
+            .iter()
+            .any(|dir| dir.eq_ignore_ascii_case(&package))
+    } else {
+        SHADOWED_CRATES.contains(&package.as_str())
+    };
+    if reserved {
+        format!("{package}_")
+    } else {
+        package
+    }
+}
+
+const SHADOWED_CRATES: &[&str] = &["core", "std", "test"];
+
+const CARGO_TARGET_DIRS: &[&str] = &["build", "deps", "examples", "incremental"];
+
+/// A Swift target/module name from a directory basename: identifiers cannot contain `-`, cannot
+/// start with a digit, and cannot be a reserved word.
 pub(crate) fn swift_target(name: &str) -> String {
+    swift_ident(name, "HostApp")
+}
+
+fn swift_ident(name: &str, fallback: &str) -> String {
     let target: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    let target = if target.is_empty() {
-        "HostApp".to_owned()
+    let mut target = if target.is_empty() {
+        fallback.to_owned()
     } else {
         target
     };
     if target.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("h{target}")
+        target = format!("h{target}");
+    }
+    if SWIFT_RESERVED_WORDS.contains(&target.as_str()) {
+        format!("{target}_")
     } else {
         target
     }
 }
+
+const SWIFT_RESERVED_WORDS: &[&str] = &[
+    "Any",
+    "Self",
+    "_",
+    "actor",
+    "any",
+    "as",
+    "associatedtype",
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "consume",
+    "consuming",
+    "continue",
+    "copy",
+    "default",
+    "defer",
+    "deinit",
+    "didSet",
+    "discard",
+    "do",
+    "dynamic",
+    "each",
+    "else",
+    "enum",
+    "extension",
+    "fallthrough",
+    "false",
+    "fileprivate",
+    "final",
+    "for",
+    "func",
+    "get",
+    "guard",
+    "if",
+    "import",
+    "in",
+    "indirect",
+    "infix",
+    "init",
+    "inout",
+    "internal",
+    "is",
+    "isolated",
+    "lazy",
+    "let",
+    "macro",
+    "mutating",
+    "nil",
+    "nonisolated",
+    "nonmutating",
+    "open",
+    "operator",
+    "optional",
+    "override",
+    "package",
+    "postfix",
+    "precedencegroup",
+    "prefix",
+    "private",
+    "protocol",
+    "public",
+    "repeat",
+    "required",
+    "rethrows",
+    "return",
+    "self",
+    "sending",
+    "set",
+    "some",
+    "static",
+    "struct",
+    "subscript",
+    "super",
+    "switch",
+    "throw",
+    "throws",
+    "true",
+    "try",
+    "typealias",
+    "unowned",
+    "var",
+    "weak",
+    "where",
+    "while",
+    "willSet",
+];
 
 pub fn scaffold_host_swift(dest: &Path, name: &str, repo_root: &Path) -> CliResult<()> {
     let target = swift_target(name);
@@ -559,7 +680,8 @@ works whenever this host lives in a directory not also named `swift`.
 }
 
 /// A Kotlin package segment from a directory basename: lower-case letters, digits and `_`,
-/// never starting with a digit (`my-app` becomes `my_app`, `9lives` becomes `p_9lives`).
+/// never starting with a digit (`my-app` becomes `my_app`, `9lives` becomes `p_9lives`) and
+/// never a Kotlin keyword (`class` becomes `class_`).
 pub(crate) fn kotlin_package(name: &str) -> String {
     let pkg: String = name
         .chars()
@@ -571,14 +693,124 @@ pub(crate) fn kotlin_package(name: &str) -> String {
             }
         })
         .collect();
-    if pkg.starts_with(|c: char| c.is_ascii_digit()) {
+    let pkg = if pkg.starts_with(|c: char| c.is_ascii_digit()) {
         format!("p_{pkg}")
+    } else {
+        pkg
+    };
+    if KOTLIN_RESERVED_WORDS.contains(&pkg.as_str()) {
+        format!("{pkg}_")
     } else {
         pkg
     }
 }
 
-const KOTLIN_BUILD: &str = r#"plugins {
+/// Kotlin hard, soft and modifier keywords. A package segment cannot be a keyword, and guarding
+/// the soft/modifier ones too keeps generated package paths safe across future language versions.
+const KOTLIN_RESERVED_WORDS: &[&str] = &[
+    "as",
+    "break",
+    "class",
+    "continue",
+    "do",
+    "else",
+    "false",
+    "for",
+    "fun",
+    "if",
+    "in",
+    "interface",
+    "is",
+    "null",
+    "object",
+    "package",
+    "return",
+    "super",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typealias",
+    "typeof",
+    "val",
+    "var",
+    "when",
+    "while",
+    "abstract",
+    "actual",
+    "annotation",
+    "by",
+    "catch",
+    "companion",
+    "const",
+    "constructor",
+    "crossinline",
+    "data",
+    "delegate",
+    "dynamic",
+    "enum",
+    "expect",
+    "external",
+    "field",
+    "file",
+    "final",
+    "finally",
+    "get",
+    "import",
+    "infix",
+    "init",
+    "inline",
+    "inner",
+    "internal",
+    "lateinit",
+    "noinline",
+    "open",
+    "operator",
+    "out",
+    "override",
+    "param",
+    "private",
+    "property",
+    "protected",
+    "public",
+    "receiver",
+    "reified",
+    "sealed",
+    "set",
+    "setparam",
+    "suspend",
+    "tailrec",
+    "vararg",
+    "value",
+    "where",
+];
+
+/// Quote a Kotlin string literal: escapes backslash, quote, `$` interpolation, line controls and
+/// other C0/DEL/line-separator code points (Rust's `{:?}` emits Kotlin-invalid `\u{...}`).
+pub(crate) fn kotlin_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' || c == '\u{2028}' || c == '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+const KOTLIN_BUILD: &str = r#"import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
     kotlin("jvm") version "2.4.21"
     application
 }
@@ -592,13 +824,26 @@ dependencies {
     implementation("dev.tear:tear-host:0.1.0")
 }
 
+// No toolchain on purpose: the Gradle JVM compiles JVM 17 bytecode directly, so the build never
+// downloads a JDK 17 just to produce the launcher.
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
 kotlin {
-    jvmToolchain(17)
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_17
+    }
 }
 
 application {
-    mainClass.set("__MAIN_CLASS__")
+    mainClass.set(__MAIN_CLASS__)
 }
+"#;
+
+const KOTLIN_GRADLE_PROPERTIES: &str = r#"# The scaffold compiles JVM 17 bytecode with Gradle's own JVM; never download a toolchain.
+org.gradle.java.installations.auto-download=false
 "#;
 
 const KOTLIN_MAIN: &str = r#"package __PACKAGE__
@@ -742,10 +987,12 @@ pub fn scaffold_host_kotlin(dest: &Path, name: &str, repo_root: &Path) -> CliRes
     let package = kotlin_package(name);
     let kotlin_helper = repo_root.join("hosts/kotlin");
     let settings = format!(
-        "rootProject.name = {name:?}\n\n// Build the tear checkout's Kotlin host helper from source; it isn't published.\nincludeBuild({helper:?})\n",
-        helper = kotlin_helper.to_string_lossy()
+        "rootProject.name = {}\n\n// Build the tear checkout's Kotlin host helper from source; it isn't published.\nincludeBuild({})\n",
+        kotlin_string_literal(name),
+        kotlin_string_literal(&kotlin_helper.to_string_lossy())
     );
-    let build = KOTLIN_BUILD.replace("__MAIN_CLASS__", &format!("{package}.MainKt"));
+    let main_class = format!("{package}.MainKt");
+    let build = KOTLIN_BUILD.replace("__MAIN_CLASS__", &kotlin_string_literal(&main_class));
     let main = KOTLIN_MAIN.replace("__PACKAGE__", &package);
     let readme = KOTLIN_README
         .replace("__DIR__", &dest.to_string_lossy())
@@ -754,6 +1001,7 @@ pub fn scaffold_host_kotlin(dest: &Path, name: &str, repo_root: &Path) -> CliRes
     fs::create_dir_all(&src_dir).map_err(err)?;
     fs::write(dest.join("settings.gradle.kts"), settings).map_err(err)?;
     fs::write(dest.join("build.gradle.kts"), build).map_err(err)?;
+    fs::write(dest.join("gradle.properties"), KOTLIN_GRADLE_PROPERTIES).map_err(err)?;
     fs::write(src_dir.join("Main.kt"), main).map_err(err)?;
     fs::write(dest.join("README.md"), readme).map_err(err)?;
     fs::write(dest.join(".gitignore"), "build/\n.gradle/\n").map_err(err)?;
@@ -775,4 +1023,181 @@ pub fn scaffold_host_kotlin(dest: &Path, name: &str, repo_root: &Path) -> CliRes
         fs::copy(&from, &to).map_err(err)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_with_kotlin_wrapper(root: &Path) -> std::path::PathBuf {
+        let repo = root.join("cost$bar");
+        let helper = repo.join("hosts/kotlin");
+        fs::create_dir_all(&helper).unwrap();
+        fs::write(helper.join("gradlew"), "#!/bin/sh\n").unwrap();
+        repo
+    }
+
+    #[test]
+    fn kotlin_package_guards_reserved_words() {
+        for word in [
+            "class",
+            "Class",
+            "object",
+            "fun",
+            "val",
+            "var",
+            "package",
+            "interface",
+            "in",
+            "is",
+            "when",
+            "as",
+            "return",
+            "this",
+            "super",
+            "typeof",
+            "null",
+            "true",
+            "false",
+        ] {
+            let lower = word.to_ascii_lowercase();
+            assert_eq!(kotlin_package(word), format!("{lower}_"), "{word}");
+        }
+        assert_eq!(kotlin_package("my-app"), "my_app");
+        assert_eq!(kotlin_package("9lives"), "p_9lives");
+    }
+
+    #[test]
+    fn cargo_package_guards_leading_digits_and_reserved_names() {
+        for has_bin in [false, true] {
+            assert_eq!(cargo_package("9lives", has_bin), "p_9lives");
+            assert_eq!(cargo_package("9lives-pbt", has_bin), "p_9lives-pbt");
+        }
+        for name in ["test", "std", "core"] {
+            assert_eq!(cargo_package(name, false), format!("{name}_"), "{name}");
+            assert_eq!(cargo_package(name, true), name, "a {name} binary builds");
+        }
+        for name in [
+            "build",
+            "deps",
+            "examples",
+            "incremental",
+            "Build",
+            "EXAMPLES",
+        ] {
+            assert_eq!(cargo_package(name, true), format!("{name}_"), "{name}");
+            assert_eq!(cargo_package(name, false), name, "{name} has no binary");
+        }
+        // Names that already build are written unchanged, so existing scaffolds keep theirs.
+        for name in [
+            "my-app",
+            "lives9",
+            "tests",
+            "Test",
+            "alloc",
+            "proc_macro",
+            "fn",
+            "builds",
+        ] {
+            assert_eq!(cargo_package(name, false), name, "{name}");
+            assert_eq!(cargo_package(name, true), name, "{name}");
+        }
+    }
+
+    #[test]
+    fn swift_target_guards_reserved_words() {
+        for word in [
+            "class", "import", "func", "self", "default", "operator", "in",
+        ] {
+            assert_eq!(swift_target(word), format!("{word}_"), "{word}");
+        }
+        assert_eq!(swift_target("my-swift-host"), "myswifthost");
+        assert_eq!(swift_target("9lives"), "h9lives");
+
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join("hosts/swift")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_host_swift(dir.path(), "class", repo.path()).unwrap();
+        assert!(dir.path().join("Sources/class_/main.swift").is_file());
+        let manifest = fs::read_to_string(dir.path().join("Package.swift")).unwrap();
+        assert!(manifest.contains("name: \"class_\""), "{manifest}");
+    }
+
+    #[test]
+    fn scaffold_host_kotlin_escapes_dollar_in_helper_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = repo_with_kotlin_wrapper(temp.path());
+        let helper = repo.join("hosts/kotlin");
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_host_kotlin(dir.path(), "my-kotlin-host", &repo).unwrap();
+        let settings = fs::read_to_string(dir.path().join("settings.gradle.kts")).unwrap();
+        let helper_text = helper.to_string_lossy();
+        let escaped = helper_text
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$");
+        assert!(
+            settings.contains(&format!("includeBuild(\"{escaped}\")")),
+            "{settings}"
+        );
+        assert!(!settings.contains("/cost$bar"), "{settings}");
+    }
+
+    #[test]
+    fn scaffold_host_kotlin_escapes_kotlin_control_and_quote_chars() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = repo_with_kotlin_wrapper(temp.path());
+        let dir = tempfile::tempdir().unwrap();
+        let tricky_name = "a$b\n\u{2028}\"\\";
+        scaffold_host_kotlin(dir.path(), tricky_name, &repo).unwrap();
+        let settings = fs::read_to_string(dir.path().join("settings.gradle.kts")).unwrap();
+        assert!(
+            settings.contains(r#"rootProject.name = "a\$b\n\u2028\"\\""#),
+            "{settings}"
+        );
+    }
+
+    #[test]
+    fn scaffold_host_kotlin_avoids_jvm_toolchain_and_pins_java_17() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = repo_with_kotlin_wrapper(temp.path());
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_host_kotlin(dir.path(), "my-kotlin-host", &repo).unwrap();
+        let build = fs::read_to_string(dir.path().join("build.gradle.kts")).unwrap();
+        assert!(!build.contains("jvmToolchain"), "{build}");
+        assert!(
+            build.contains("import org.jetbrains.kotlin.gradle.dsl.JvmTarget"),
+            "{build}"
+        );
+        assert!(
+            build.contains("sourceCompatibility = JavaVersion.VERSION_17"),
+            "{build}"
+        );
+        assert!(
+            build.contains("targetCompatibility = JavaVersion.VERSION_17"),
+            "{build}"
+        );
+        assert!(build.contains("jvmTarget = JvmTarget.JVM_17"), "{build}");
+        let props = fs::read_to_string(dir.path().join("gradle.properties")).unwrap();
+        assert!(
+            props.contains("org.gradle.java.installations.auto-download=false"),
+            "{props}"
+        );
+    }
+
+    #[test]
+    fn scaffold_host_kotlin_uses_keyword_guarded_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = repo_with_kotlin_wrapper(temp.path());
+        let dir = tempfile::tempdir().unwrap();
+        scaffold_host_kotlin(dir.path(), "class", &repo).unwrap();
+        assert!(dir.path().join("src/main/kotlin/class_/Main.kt").is_file());
+        let main = fs::read_to_string(dir.path().join("src/main/kotlin/class_/Main.kt")).unwrap();
+        assert!(main.contains("package class_"), "{main}");
+        let build = fs::read_to_string(dir.path().join("build.gradle.kts")).unwrap();
+        assert!(
+            build.contains("mainClass.set(\"class_.MainKt\")"),
+            "{build}"
+        );
+    }
 }

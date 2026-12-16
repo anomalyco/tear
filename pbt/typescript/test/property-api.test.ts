@@ -115,6 +115,48 @@ describe("checkProperty options", () => {
 });
 
 describe("Public API, environment variables, async properties & failure DB lifecycle", () => {
+  test("explicit undefined options do not clobber withOptions defaults", () => {
+    const prop = property(gen.constant(1), () => {
+      throw new Error("boom");
+    }).withOptions({ testFile: "tests/base.test.ts", title: "base" });
+    const fail = (p: typeof prop): PropertyFailureError => {
+      try {
+        p.check({
+          seed: 1n,
+          maxRuns: 1,
+          failureDir: "none",
+          env: {},
+          testFile: undefined,
+          title: undefined,
+        });
+      } catch (err) {
+        if (err instanceof PropertyFailureError) return err;
+        throw err;
+      }
+      throw new Error("expected the property to fail");
+    };
+    for (const p of [prop, prop.withOptions({ testFile: undefined, title: undefined })]) {
+      const err = fail(p);
+      expect(err.message).toContain('✗ property › default "base"');
+      expect(decodeToken(err.token!).identity?.file).toBe("tests/base.test.ts");
+    }
+  });
+
+  test("explicit undefined cover entries do not clobber withOptions cover defaults", () => {
+    const prop = property(gen.constant(1), (_x, cx) => {
+      cx.collect("a");
+    }).withOptions({ cover: { a: 50 } });
+    const report = prop.check({
+      seed: 1,
+      maxRuns: 10,
+      failureDir: "none",
+      env: {},
+      cover: { a: undefined } as unknown as Record<string, number>,
+    });
+    expect(report.coverage).toHaveLength(1);
+    expect(report.coverage[0]).toMatchObject({ label: "a", minPercent: 50, status: "met" });
+  });
+
   test("a fulfilled promise from another realm cannot satisfy an xfail example", async () => {
     const resolved: Promise<void> = runInNewContext("Promise.resolve()");
     const options = { seed: 1n, maxRuns: 2, failureDir: "none", env: {} };
@@ -210,6 +252,26 @@ describe("Public API, environment variables, async properties & failure DB lifec
         env: { PBT_REPLAY: "tpbt1_not_valid!" },
       });
     }).toThrow(TokenDecodeError);
+  });
+
+  test("PBT_SEED and PBT_MAX_RUNS are ignored when PBT_REPLAY is set (§12.1)", () => {
+    const token = encodeToken(1n, new PlainTape([new ChoiceAtom(0n, 2n, 0n)]));
+    const prop = property(gen.bool(), () => {});
+    const reports = [
+      prop.check({ env: { PBT_REPLAY: token, PBT_MAX_RUNS: "0", PBT_FAILURE_DIR: "none" } }),
+      prop.check({
+        env: {
+          PBT_REPLAY: token,
+          PBT_SEED: "not-a-seed",
+          PBT_MAX_RUNS: "0",
+          PBT_FAILURE_DIR: "none",
+        },
+      }),
+    ];
+    for (const report of reports) {
+      expect(report.status).toBe("passed");
+      expect(report.runs).toBe(1);
+    }
   });
 
   test("persists failing witness to .tear-failures, replays first on rerun, and prunes once fixed", () => {

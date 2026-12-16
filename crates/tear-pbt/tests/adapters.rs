@@ -297,6 +297,81 @@ fn pbt_max_runs_env_overrides_code_and_profile() {
     assert!(bad_text.contains("invalid PBT_MAX_RUNS"), "{bad_text}");
 }
 
+/// Child half of `pbt_replay_ignores_invalid_seed_and_max_runs`; a no-op unless the parent sets
+/// `TEAR_TEST_PBT_REPLAY_INVALID_ENV`.
+#[test]
+fn pbt_replay_ignores_invalid_seed_and_max_runs_child() {
+    let Ok(mode) = std::env::var("TEAR_TEST_PBT_REPLAY_INVALID_ENV") else {
+        return;
+    };
+    let planted = mode == "plant" || std::env::var_os("PBT_REPLAY").is_some();
+    property(gen::i32_range(0..=100), move |_cx, x| {
+        if planted {
+            prop_assert!(x < 10, "x={x} >= 10");
+        }
+    })
+    .seed(42)
+    .failure_dir("none")
+    .check();
+}
+
+#[test]
+fn pbt_replay_ignores_invalid_seed_and_max_runs() {
+    let exe = std::env::current_exe().expect("current test binary");
+    let child = |mode: &str| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "pbt_replay_ignores_invalid_seed_and_max_runs_child",
+            "--nocapture",
+        ])
+        .env("TEAR_TEST_PBT_REPLAY_INVALID_ENV", mode)
+        .env_remove("PBT_REPLAY")
+        .env_remove("PBT_SEED")
+        .env_remove("PBT_MAX_RUNS")
+        .env_remove("PBT_PROFILE")
+        .env_remove("PBT_FAILURE_DIR");
+        cmd
+    };
+    let output_text = |out: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    let initial = child("plant").output().expect("spawn initial failure");
+    assert!(!initial.status.success(), "planted bug must fail");
+    let initial_text = output_text(&initial);
+    let (token, _) = extract_native_replay_tok_and_cmd(&initial_text);
+
+    for (name, value) in [
+        ("PBT_SEED", "not-a-seed"),
+        ("PBT_MAX_RUNS", "0"),
+        ("PBT_SEED", "-1"),
+    ] {
+        let replay = child("replay")
+            .env("PBT_REPLAY", &token)
+            .env(name, value)
+            .output()
+            .expect("spawn replay");
+        let replay_text = output_text(&replay);
+        assert!(
+            !replay.status.success(),
+            "replayed failure must fail:\n{replay_text}"
+        );
+        assert!(
+            replay_text.contains("Minimal counterexample:\n    10"),
+            "invalid {name}={value} must be ignored under PBT_REPLAY:\n{replay_text}"
+        );
+        assert!(
+            !replay_text.contains("InvalidEnvConfig"),
+            "invalid {name}={value} must not be a usage error under PBT_REPLAY:\n{replay_text}"
+        );
+    }
+}
+
 #[tear_pbt::test(seed = 42)]
 fn root_builder_without_id() {
     let plant_bug = std::env::var("TEAR_TEST_PLANT_NO_ID_BUG").as_deref() == Ok("1");

@@ -7,7 +7,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use tear_pbt_core::Gen;
 
-pub use tear_protocol::{ChoiceWire, FailureWire, HeaderValue, OpenCall, TestInfo};
+pub use tear_protocol::{
+    ChoiceWire, CoverRequirement, FailureWire, HeaderValue, Label, OpenCall, TestInfo,
+};
 
 /// A name a test gives something (a bug, a choice): a literal in Rust hosts, owned for values
 /// built at run time.

@@ -209,6 +209,8 @@ tear export --pins --runner vitest|jest|bun [--check]  # turn pins into runner t
 tear doctor | tear skill
 ```
 
+Inside `check`, `w.collect(tag, category?)` records a label on that check point (only in `check`; at most 64 distinct labels per check). Declare `cover: { "label": 5 }` on `test({...})`: cover fails the test when fewer than minPercent% of passing trials hit the label; set it below the share you expect (`0` means at least once). It is a plain observed threshold over the trials the run ran, with no statistical tolerance and no automatic extension. Reports list labels with counts, percents and replay witnesses, and fail with exit 1 when coverage is not met.
+
 `tear test` with no file discovers `*.tear.ts`, `*.system.ts` and `*.tear.tsx` under the current directory. Exit codes: 0 pass, 1 failure found, 2 inconclusive, 3 usage or infrastructure error.
 
 ## Examples

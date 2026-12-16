@@ -31,6 +31,7 @@ impl FakeApp for Counter {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

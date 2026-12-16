@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use tear_protocol::{
     decode_reassembled_request, encode_chunked_frame, encode_hello, encode_reply, take_channel,
-    ErrorKind, FailureWire, FrameReassembler, Hello, Limits, Reply, ReplyError, ReplyOutcome,
-    Request, TestInfo,
+    CoverRequirement, ErrorKind, FailureWire, FrameReassembler, Hello, Label, Limits, Reply,
+    ReplyError, ReplyOutcome, Request, TestInfo,
 };
 
 fn raw(value: Value) -> Box<serde_json::value::RawValue> {
@@ -18,9 +18,23 @@ struct Counter {
     bug: bool,
     n: u64,
     promised: u64,
+    flag: bool,
+    checks: u64,
+    steps: u64,
 }
 
 fn info(id: &str, description: &str, max_steps: u32, bug: Option<&str>, host: &str) -> Value {
+    info_cover(id, description, max_steps, bug, host, None)
+}
+
+fn info_cover(
+    id: &str,
+    description: &str,
+    max_steps: u32,
+    bug: Option<&str>,
+    host: &str,
+    cover: Option<Vec<CoverRequirement>>,
+) -> Value {
     serde_json::to_value(TestInfo {
         id: id.to_owned(),
         description: Some(description.to_owned()),
@@ -31,6 +45,7 @@ fn info(id: &str, description: &str, max_steps: u32, bug: Option<&str>, host: &s
         concurrency: None,
         allow_pending: None,
         processes: None,
+        cover,
     })
     .unwrap()
 }
@@ -60,13 +75,78 @@ fn infos() -> Value {
             "env",
         ));
     }
+    if std::env::var("RUST_LABEL_TESTS").as_deref() == Ok("1") {
+        tests.push(info(
+            "rust-labels",
+            "a counter that collects labels at boot and after steps",
+            4,
+            None,
+            "counter",
+        ));
+        tests.push(info(
+            "rust-label-toggle",
+            "a counter whose labels are opt-in with RUST_LABEL_COLLECT=1",
+            4,
+            None,
+            "counter",
+        ));
+        tests.push(info_cover(
+            "rust-label-cover",
+            "a counter whose cover requirement is met",
+            4,
+            None,
+            "counter",
+            Some(vec![CoverRequirement {
+                label: "all".to_owned(),
+                min_percent: 0.0,
+            }]),
+        ));
+        tests.push(info_cover(
+            "rust-label-cover-fail",
+            "a counter whose cover requirement is never hit",
+            4,
+            None,
+            "counter",
+            Some(vec![CoverRequirement {
+                label: "never".to_owned(),
+                min_percent: 99.0,
+            }]),
+        ));
+        tests.push(info_cover(
+            "rust-label-cover-cap",
+            "a counter whose never-hit cover requirement fails its declared run count",
+            4,
+            None,
+            "counter",
+            Some(vec![CoverRequirement {
+                label: "never".to_owned(),
+                min_percent: 5.0,
+            }]),
+        ));
+        tests.push(info_cover(
+            "rust-label-cover-slow",
+            "a counter whose first trial outlasts a small --time budget and fails cover",
+            4,
+            None,
+            "counter",
+            Some(vec![CoverRequirement {
+                label: "never".to_owned(),
+                min_percent: 10.0,
+            }]),
+        ));
+    }
     json!({ "tests": tests })
 }
 
 fn choices(counter: &Counter) -> Reply {
     let mut reply = Reply::quiet(0);
     let mut choices = Vec::new();
-    if counter.promised < 3 {
+    if counter.id.starts_with("rust-label") {
+        if counter.promised < 3 {
+            choices.push(json!({ "action": { "kind": "inc" } }));
+            choices.push(json!({ "action": { "kind": "flip" } }));
+        }
+    } else if counter.promised < 3 {
         choices.push(json!({ "action": { "kind": "inc" } }));
     }
     reply.outcome = ReplyOutcome::Result(raw(json!({ "choices": choices })));
@@ -163,6 +243,9 @@ fn main() {
         bug: false,
         n: 0,
         promised: 0,
+        flag: false,
+        checks: 0,
+        steps: 0,
     };
     for line in input.lines() {
         let Ok(line) = line else { break };
@@ -186,15 +269,35 @@ fn main() {
                     bug: bug.as_deref() == Some("skip"),
                     n: 0,
                     promised: 0,
+                    flag: false,
+                    checks: 0,
+                    steps: 0,
                 };
-                Reply::quiet(request_id)
+                if counter.id == "rust-label-cover-slow" {
+                    std::thread::sleep(std::time::Duration::from_millis(1150));
+                }
+                let mut reply = Reply::quiet(request_id);
+                let collect = counter.id != "rust-label-toggle"
+                    || std::env::var("RUST_LABEL_COLLECT").as_deref() == Ok("1");
+                if counter.id.starts_with("rust-label") && collect {
+                    reply.labels = vec![Label::event("boot-open")];
+                }
+                reply
             }
             Request::Choices { .. } => choices(&counter),
             Request::Act { action, .. } => {
                 let action: Value = serde_json::from_str(action.get()).unwrap();
-                if action["kind"] == "inc" {
-                    counter.promised += 1;
-                    counter.n += if counter.bug && counter.n == 2 { 2 } else { 1 };
+                match action["kind"].as_str() {
+                    Some("inc") => {
+                        counter.promised += 1;
+                        counter.n += if counter.bug && counter.n == 2 { 2 } else { 1 };
+                        counter.steps += 1;
+                    }
+                    Some("flip") => {
+                        counter.flag = !counter.flag;
+                        counter.steps += 1;
+                    }
+                    _ => {}
                 }
                 let mut reply = Reply::quiet(request_id);
                 reply.outcome = ReplyOutcome::Result(raw(json!(counter.n)));
@@ -229,6 +332,31 @@ fn main() {
                 } else {
                     Reply::quiet(request_id)
                 };
+                if counter.id.starts_with("rust-label") {
+                    counter.checks += 1;
+                    let collect = counter.id != "rust-label-toggle"
+                        || std::env::var("RUST_LABEL_COLLECT").as_deref() == Ok("1");
+                    if collect {
+                        let mut labels = vec![Label::event("all")];
+                        if counter.id == "rust-label-toggle" {
+                            labels.push(Label::event("toggle"));
+                        }
+                        if counter.flag {
+                            labels.push(Label::event("flagged"));
+                        }
+                        if counter.n >= 2 {
+                            labels.push(Label::event("two-plus"));
+                        }
+                        if counter.checks == 1 {
+                            labels.push(Label::event("boot-check"));
+                            labels.push(Label::in_category("phase", "boot-phase"));
+                        } else {
+                            labels.push(Label::event("after-step"));
+                            labels.push(Label::in_category("phase", "step-phase"));
+                        }
+                        reply.labels = labels;
+                    }
+                }
                 reply.state = Some(raw(json!({ "promised": counter.promised })));
                 reply
             }

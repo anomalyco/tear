@@ -1257,6 +1257,112 @@ fn the_hosts_of_a_trial_share_a_directory_kept_across_restart_and_fresh_each_tri
     assert_eq!(r["twice"]["same"], true, "{}", r["twice"]);
 }
 
+/// Runs chat/dirs.system.ts (fixtures/systems-host-dirs) with its two hosts named `a` and `b`, as
+/// a person would: its exit code and its output.
+fn run_host_dirs(a: &str, b: &str) -> (i32, String) {
+    run_host_dirs_file("dirs.system.ts", a, b)
+}
+
+/// Runs chat/`file` of fixtures/systems-host-dirs with its two hosts named `a` and `b`.
+fn run_host_dirs_file(file: &str, a: &str, b: &str) -> (i32, String) {
+    let p = project_with("systems-host-dirs");
+    let source = std::fs::read_to_string(p.path().join("chat").join(file)).unwrap();
+    assert!(
+        source.contains("reads its own file") && source.contains("process.env[\"A\"]"),
+        "the host-dirs fixture changed"
+    );
+    let out = Command::new(TEAR_BIN)
+        .args(["test", &format!("chat/{file}"), "--runs", "3"])
+        .env("A", a)
+        .env("B", b)
+        .current_dir(p.path())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code().unwrap_or(-1), text)
+}
+
+/// Two hosts whose names differ only in the characters a host's directory name replaces, or
+/// only in case (one directory on macOS and Windows), would keep their files in one dataDir and
+/// silently overwrite each other's: each host of the fixture writes its own name to a file there
+/// and reads back the other's. tear refuses such a system before it starts, naming both hosts.
+#[test]
+fn hosts_that_would_share_a_directory_are_refused_before_the_system_starts() {
+    for (a, b, why) in [
+        (
+            "api.v1",
+            "api_v1",
+            "hosts \"api.v1\" and \"api_v1\" would share the directory <trial>/api_v1",
+        ),
+        (
+            "服务器",
+            "客户端",
+            "hosts \"服务器\" and \"客户端\" would share the directory <trial>/___",
+        ),
+        (
+            "Api",
+            "api",
+            "hosts \"Api\" and \"api\" would share a directory: <trial>/Api and <trial>/api are one \
+             directory on a case-insensitive file system (macOS, Windows)",
+        ),
+        (
+            "Shared",
+            "beta",
+            "host \"Shared\": the name is taken: every host's sharedDir is <trial>/shared",
+        ),
+    ] {
+        let (code, out) = run_host_dirs(a, b);
+        assert_eq!(code, 3, "{a:?} and {b:?} were not refused as an error:\n{out}");
+        assert!(out.contains(why), "{a:?} and {b:?}: no {why:?} in:\n{out}");
+        assert!(
+            !out.contains("reads its own file"),
+            "{a:?} and {b:?}: the system ran:\n{out}"
+        );
+    }
+}
+
+/// tear refuses the hosts itself, as a bad declaration and not a panic, when the declaration
+/// comes from an `@tear/mbt` that doesn't check (raw.system.ts skips test(), as an older package
+/// would); hosts with directories of their own still run.
+#[test]
+fn tear_refuses_hosts_that_would_share_a_directory_as_an_error_whatever_declared_them() {
+    let (code, out) = run_host_dirs_file("raw.system.ts", "api.v1", "api_v1");
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains("bad system declaration from ",)
+            && out.contains(
+                ": hosts \"api.v1\" and \"api_v1\" would share the directory <trial>/api_v1"
+            ),
+        "{out}"
+    );
+    assert!(
+        !out.contains("panicked at"),
+        "a panic reached the user:\n{out}"
+    );
+    assert!(
+        !out.contains("reads its own file"),
+        "the system ran:\n{out}"
+    );
+    let (code, out) = run_host_dirs_file("raw.system.ts", "alpha", "beta");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("PASS test own-data-dirs-raw"), "{out}");
+}
+
+/// The other direction: hosts with directories of their own, even names one `_` apart, still run
+/// and each reads back its own file.
+#[test]
+fn hosts_with_directories_of_their_own_still_run() {
+    for (a, b) in [("alpha", "beta"), ("a", "a_b"), ("a-b", "a_b")] {
+        let (code, out) = run_host_dirs(a, b);
+        assert_eq!(code, 0, "{a:?} and {b:?}:\n{out}");
+        assert!(out.contains("PASS test own-data-dirs"), "{out}");
+    }
+}
+
 /// E1: after env.restart, the new process calls the fake service on the wire name its
 /// predecessor's call had (caller/1), and opens its event stream on the old stream's name. The
 /// old call still counts as aborted, the new call gets the reply meant for it, and the new stream
@@ -1859,6 +1965,49 @@ fn ergo_project() -> tempfile::TempDir {
     let p = project();
     copy_dir(&fixture("systems-ergo"), &p.path().join("ergo"));
     p
+}
+
+/// A system's --max-steps is held to the same replay-token limit as a single-host test's: above
+/// it, tear refuses the flag before starting any host instead of panicking after the first trial.
+#[test]
+fn a_system_max_steps_above_the_replay_token_limit_is_a_usage_error() {
+    let p = project();
+    let file = "chat/chat.system.ts";
+    let (code, out) = tear_human(
+        p.path(),
+        &[
+            "test",
+            file,
+            "--fixed",
+            "--runs",
+            "1",
+            "--max-steps",
+            "16385",
+        ],
+    );
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains(
+            "error: --max-steps takes at most 16384 (the most steps a replay token holds), got 16385"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("panicked"), "{out}");
+
+    let (code, rep) = tear(
+        p.path(),
+        &[
+            "test",
+            file,
+            "--fixed",
+            "--max-steps",
+            "16384",
+            "--time",
+            "0s",
+        ],
+    );
+    assert_eq!(code, 2, "the limit itself is accepted: {rep}");
+    assert_eq!(rep["verdict"], "unknown", "{rep}");
 }
 
 /// A host whose start() throws: the report names the error, its type and where it was thrown, in

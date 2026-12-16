@@ -66,7 +66,7 @@ extension Gen {
             for name in src.labels where !labels.contains(name) {
                 labels.append(name)
             }
-            out.append(Sample(value: value, token: encodeToken(seed: trialSeed, plainTape: src.output), labels: labels))
+            out.append(Sample(value: value, token: try encodeToken(seed: trialSeed, plainTape: src.output), labels: labels))
         }
         return out
     }

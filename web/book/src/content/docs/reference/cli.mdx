@@ -305,7 +305,7 @@ One test produces the batch report directly:
 }
 ```
 
-With several tests, the top level is `{ "status", "masked", "tests": [{ "test", "status", "report" }], "elapsedMs" }`. Replay reports use `"operation": "replay"` and add `identical`, `reproducedFailure` and `steps`; shrink reports use `"operation": "shrink"` and add `unshrunkSteps`, `shrunkSteps` and `shrinkTrials`.
+With several tests, the top level is `{ "status", "masked", "tests": [{ "test", "status", "report" }], "elapsedMs" }`. Replay reports use `"operation": "replay"` and add `identical`, `reproducedFailure` and `steps`; shrink reports use `"operation": "shrink"` and add `unshrunkSteps`, `shrunkSteps` and `shrinkTrials`. When a test calls `w.collect` or declares `cover`, the report adds `labels` (each with `tag`, `trials`, `steps`, `percent` and a `witness`), `labelsDropped` (a number; `labelsDroppedAtLeast: true` when the dropped-key set filled), `coverage` (each requirement with `label`, `minPercent`, `trials`, `percent` and `status` `met` or `insufficient`), and `coverageFailure` on a failed cover verdict; a cover requirement is met when the observed passing-trial percentage of trials that hit the label is at least `minPercent` (`0` means at least once), with no statistical tolerance or automatic extension. Replay steps carry `labels`/`bootLabels` when present.
 
 ## tear export
 
@@ -506,7 +506,7 @@ tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift|kotlin] [--
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `<DIR>` | required | A new or empty directory. Its name must start with an ASCII letter or digit and contain only `A-Z a-z 0-9 _ -`. |
+| `<DIR>` | required | A new or empty directory. Its name must start with an ASCII letter or digit and contain only `A-Z a-z 0-9 _ -`. A Rust scaffold names its package after it, with `p_` before a leading digit (`9lives` becomes `p_9lives`) and `_` after a name cargo can't build: `test`, `std` and `core` for `pbt`, and `build`, `deps`, `examples` and `incremental` for `host`. |
 | `--kind <test\|pbt\|host>` | `test`, or `pbt` when `--lang` is given | What to scaffold. `test` writes a `*.tear.ts` file and its `package.json`; `pbt` a property-testing project; `host` a host process serving a `Test`. |
 | `--lang <typescript\|rust\|swift\|kotlin>` | `typescript` | Language for `pbt` and `host`. `ts`, `rs` and `kt` are accepted. `kotlin` is host-only: pass `--kind host`. `--kind test` writes a TypeScript test; a host test is written in the host's language (`Test` / `TearTest`). |
 | `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Without one, TypeScript scaffolds use the npm package and Rust ones the release's Git tag; a Swift or Kotlin host scaffold fails. A checkout in cargo's source cache (`$CARGO_HOME/git/checkouts`, where `cargo install --git` builds from) is never used, so an installed CLI writes dependencies you can commit. |

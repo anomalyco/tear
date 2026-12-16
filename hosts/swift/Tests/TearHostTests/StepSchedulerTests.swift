@@ -34,6 +34,40 @@ final class StepSchedulerTests: XCTestCase {
         )
     }
 
+    private func pick(_ s: inout StepScheduler, _ ids: String...) -> String {
+        let ts = ids.map { StepTask(id: $0) }
+        return ts[s.pick(ts)].id
+    }
+
+    /// The same vectors as `test/schedule.test.ts`: a later request of the same step continues
+    /// its strategy; a new step starts it over.
+    func testALaterRequestOfTheSameStepContinuesItsStrategyAndANewStepStartsOver() {
+        let schedule = Schedule.strategy(kind: .pct, seed: 6, depth: 2, points: 2, calls: nil)
+        var s = StepScheduler()
+        s.begin(schedule)
+        XCTAssertEqual(pick(&s, "1", "2", "3"), "3")
+        // The step's next request: point 1 is not the change point (0), so the default order
+        // runs. The engine's `points` estimate may have grown; the same step keeps its change
+        // points and PRNG.
+        s.begin(.strategy(kind: .pct, seed: 6, depth: 2, points: 8, calls: nil), continuation: true)
+        XCTAssertEqual(pick(&s, "2", "3"), "2")
+        // A new step draws change point 0 again and runs the third task.
+        s.begin(schedule)
+        XCTAssertEqual(pick(&s, "1", "2", "3"), "3")
+    }
+
+    /// The same vector as `test/schedule.test.ts`: a replay's turn keeps the act's demotions; a
+    /// new request outside the step does not.
+    func testAReplaysTurnKeepsTheActsDemotionsAndANewStepDoesNot() {
+        var s = StepScheduler()
+        s.begin(.replay(decisions: [ReplayDecision(at: 0, pick: 1)], calls: nil))
+        XCTAssertEqual(pick(&s, "1", "2"), "2")
+        s.begin(.replay(decisions: [], calls: nil), continuation: true)
+        XCTAssertEqual(pick(&s, "1", "3"), "3")
+        s.begin(.replay(decisions: [], calls: nil))
+        XCTAssertEqual(pick(&s, "1", "3"), "1")
+    }
+
     /// The same order and the same seeded draws as `tear-protocol`'s
     /// `matches_the_typescript_scheduler_draws` and `test/schedule.test.ts`.
     func testDrawsTheSameMixedAndLeadingZeroIdVectorAsRustAndTypeScript() {

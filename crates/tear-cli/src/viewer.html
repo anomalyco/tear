@@ -1364,9 +1364,12 @@ function actionTab(k) {
   if (s.clockJumpMs >= V.pacing.clockJumpThresholdMs) kv += "<dt>Jump</dt><dd class='held'>" + esc(jumpText(Math.round(s.clockJumpMs))) + "</dd>";
   if (s.turns !== undefined) kv += "<dt>Turns</dt><dd>" + esc(s.turns) + "</dd>";
   if (s.fallbacks) kv += "<dt>Fallbacks</dt><dd>" + esc(s.fallbacks) + "</dd>";
+  if (Array.isArray(s.labels) && s.labels.length) {
+    kv += "<dt>Labels</dt><dd>" + s.labels.map((l) => "<span class='chip' style='margin:0 4px 4px 0'>" + esc((l.category ? String(l.category) + "/" : "") + String(l.tag || "")) + "</span>").join("") + "</dd>";
+  }
   if (kv) html += block("Step", "<dl class='kv'>" + kv + "</dl>");
   const known = new Set(["index", "action", "label", "tStartNs", "tEndNs", "clockJumpMs", "turns", "snapshot", "drain", "streams", "fallbacks", "start", "end",
-    "exchanges", "events", "faults", "restarts", "timers", "reply", "inFlight", "state", "failures"]);
+    "exchanges", "events", "faults", "restarts", "timers", "reply", "inFlight", "state", "failures", "labels"]);
   const extra = Object.fromEntries(Object.entries(s).filter(([key]) => !known.has(key)));
   if (Object.keys(extra).length) html += fold("more", "More", "<pre class='json'>" + jsonHtml(extra) + "</pre>");
   return html;

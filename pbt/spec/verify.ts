@@ -226,14 +226,21 @@ class JsonlRunnerClient {
   }
 }
 
+function usageError(flag: string, value: string, expected: readonly string[]): never {
+  const list = expected.length > 2 ? expected.slice(0, -1).join(", ") + ", or " + expected.at(-1) : expected.join(" or ");
+  console.error(`error: unknown ${flag} ${JSON.stringify(value)}; expected ${list}`);
+  process.exit(3);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   let runnerFilter: string | null = null;
   let familyFilter: Family | null = null;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--runner" && args[i + 1]) runnerFilter = args[++i];
-    else if (args[i] === "--family" && args[i + 1]) familyFilter = args[++i] as Family;
+    if (args[i] === "--runner" && i + 1 < args.length) runnerFilter = args[++i];
+    else if (args[i] === "--family" && i + 1 < args.length) familyFilter = args[++i] as Family;
   }
+  if (familyFilter !== null && !FAMILIES.includes(familyFilter)) usageError("--family", familyFilter, FAMILIES);
 
   const schemasDir = join(SPEC_DIR, "schemas");
   const schemaFiles = readdirSync(schemasDir).filter((f) => f.endsWith(".schema.json")).sort();
@@ -249,7 +256,10 @@ async function main(): Promise<void> {
     version: number;
     runners: RunnerConfig[];
   };
-  const runners = runnersCfg.runners.filter((r) => !runnerFilter || r.id === runnerFilter);
+  const runners = runnersCfg.runners.filter((r) => runnerFilter === null || r.id === runnerFilter);
+  if (runnerFilter !== null && runners.length === 0) {
+    usageError("--runner", runnerFilter, runnersCfg.runners.map((r) => r.id));
+  }
 
   console.log("tear-pbt conformance suite (v1) — " + schemaFiles.length + " schemas validated, " + totalFixtureCount + " fixture cases loaded");
   console.log("─".repeat(90));

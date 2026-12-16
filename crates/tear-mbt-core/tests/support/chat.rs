@@ -53,6 +53,7 @@ fn driver_reply(outcome: DriverReplyOutcome, state: &Value) -> SystemReply {
         id: 0,
         outcome,
         state: Some(raw(state)),
+        labels: Vec::new(),
     }))
 }
 

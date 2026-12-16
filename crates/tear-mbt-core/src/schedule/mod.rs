@@ -297,6 +297,24 @@ const fn index_deviation(at: u32) -> ReplayDecision {
     }
 }
 
+/// The outcome of one [`shrink_lists`] candidate.
+pub(crate) enum ListResult {
+    /// The failure didn't reproduce (or the candidate was rejected).
+    Rejected,
+    /// The failure still reproduces; the run used these lists.
+    Accepted(Vec<Vec<ReplayDecision>>),
+    /// The failure still reproduces, but the run changed the tape's step layout (for example
+    /// it truncated steps). Accept these lists and stop this pass so the caller can restart
+    /// from the new layout.
+    LayoutChanged(Vec<Vec<ReplayDecision>>),
+}
+
+enum Attempt {
+    Rejected,
+    Accepted,
+    Stop,
+}
+
 /// Shrinks per-step deviation lists: drop every deviation at once, then per step drop all of
 /// them, try each single deviation and then each pair of deviations in their place, keep the first half, drop them one at a time
 /// (keeping the rest by label, then by index), move each one choice point earlier, and lower
@@ -306,7 +324,7 @@ const fn index_deviation(at: u32) -> ReplayDecision {
 pub(crate) async fn shrink_lists(
     mut best: Vec<Vec<ReplayDecision>>,
     max_trials: usize,
-    mut try_cand: impl AsyncFnMut(&[Vec<ReplayDecision>]) -> Option<Vec<Vec<ReplayDecision>>>,
+    mut try_cand: impl AsyncFnMut(&[Vec<ReplayDecision>]) -> ListResult,
 ) -> (Vec<Vec<ReplayDecision>>, usize) {
     let mut trials = 0usize;
     let mut attempt = async |cand: Vec<Vec<ReplayDecision>>,
@@ -315,119 +333,145 @@ pub(crate) async fn shrink_lists(
             || cand == *best
             || cand.iter().any(|l| validate_decisions(l).is_err())
         {
-            return false;
+            return Attempt::Rejected;
         }
         trials += 1;
         match try_cand(&cand).await {
-            Some(effective) => {
+            ListResult::Accepted(effective) => {
                 *best = effective;
-                true
+                Attempt::Accepted
             }
-            None => false,
+            ListResult::Rejected => Attempt::Rejected,
+            ListResult::LayoutChanged(effective) => {
+                *best = effective;
+                Attempt::Stop
+            }
         }
     };
 
-    if best.iter().any(|l| !l.is_empty()) {
-        let cand = vec![Vec::new(); best.len()];
-        attempt(cand, &mut best).await;
-    }
-    let mut s = 0;
-    while s < best.len() {
-        if best[s].is_empty() {
-            s += 1;
-            continue;
+    'pass: {
+        if best.iter().any(|l| !l.is_empty()) {
+            let cand = vec![Vec::new(); best.len()];
+            if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
+                break 'pass;
+            }
         }
-        let mut cand = best.clone();
-        cand[s].clear();
-        if attempt(cand, &mut best).await {
-            s += 1;
-            continue;
-        }
-        // Several deviations may stand in for one the run never made: try each single deviation
-        // up to just past the last one, then each pair.
-        if best.get(s).is_some_and(|l| l.len() > 1) {
-            let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
-            for at in 0..=last.saturating_add(1) {
-                if best.get(s).is_none_or(|l| l.len() <= 1) {
+        let mut s = 0;
+        while s < best.len() {
+            if best[s].is_empty() {
+                s += 1;
+                continue;
+            }
+            let mut cand = best.clone();
+            cand[s].clear();
+            match attempt(cand, &mut best).await {
+                Attempt::Stop => break 'pass,
+                Attempt::Accepted => {
+                    s += 1;
+                    continue;
+                }
+                Attempt::Rejected => {}
+            }
+            // Several deviations may stand in for one the run never made: try each single deviation
+            // up to just past the last one, then each pair.
+            if best.get(s).is_some_and(|l| l.len() > 1) {
+                let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
+                for at in 0..=last.saturating_add(1) {
+                    if best.get(s).is_none_or(|l| l.len() <= 1) {
+                        break;
+                    }
+                    let mut cand = best.clone();
+                    cand[s] = vec![index_deviation(at)];
+                    if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
+                        break 'pass;
+                    }
+                }
+            }
+            // Then each pair, for failures that need two deviations: a detour the run took on the way
+            // can't be dropped one deviation at a time.
+            if best.get(s).is_some_and(|l| l.len() > 2) {
+                let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
+                let end = last.saturating_add(1).min(MAX_PAIR_POINTS);
+                'pairs: for a in 0..end {
+                    for b in a + 1..=end {
+                        if best.get(s).is_none_or(|l| l.len() <= 2) {
+                            break 'pairs;
+                        }
+                        let mut cand = best.clone();
+                        cand[s] = vec![index_deviation(a), index_deviation(b)];
+                        if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
+                            break 'pass;
+                        }
+                    }
+                }
+            }
+            while let Some(len) = best.get(s).map(Vec::len) {
+                if len < 2 {
                     break;
                 }
                 let mut cand = best.clone();
-                cand[s] = vec![index_deviation(at)];
-                attempt(cand, &mut best).await;
-            }
-        }
-        // Then each pair, for failures that need two deviations: a detour the run took on the way
-        // can't be dropped one deviation at a time.
-        if best.get(s).is_some_and(|l| l.len() > 2) {
-            let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
-            let end = last.saturating_add(1).min(MAX_PAIR_POINTS);
-            'pairs: for a in 0..end {
-                for b in a + 1..=end {
-                    if best.get(s).is_none_or(|l| l.len() <= 2) {
-                        break 'pairs;
-                    }
-                    let mut cand = best.clone();
-                    cand[s] = vec![index_deviation(a), index_deviation(b)];
-                    attempt(cand, &mut best).await;
+                cand[s].truncate(len / 2);
+                match attempt(cand, &mut best).await {
+                    Attempt::Accepted => {}
+                    Attempt::Rejected => break,
+                    Attempt::Stop => break 'pass,
                 }
             }
-        }
-        while let Some(len) = best.get(s).map(Vec::len) {
-            if len < 2 {
-                break;
-            }
-            let mut cand = best.clone();
-            cand[s].truncate(len / 2);
-            if !attempt(cand, &mut best).await {
-                break;
-            }
-        }
-        let mut i = 0;
-        while best.get(s).is_some_and(|l| i < l.len()) {
-            let mut cand = best.clone();
-            cand[s].remove(i);
-            if attempt(cand.clone(), &mut best).await {
-                continue;
-            }
-            // Without it, the later deviations may need to land by index, where the run first
-            // put them, rather than on the tasks they named.
-            cand[s].iter_mut().skip(i).for_each(|d| {
-                d.among = None;
-                d.nth = None;
-            });
-            if !attempt(cand, &mut best).await {
-                i += 1;
-            }
-        }
-        // Move each deviation one choice point earlier, as far as it still fails.
-        let mut i = 0;
-        while best.get(s).is_some_and(|l| i < l.len()) {
-            let d = &best[s][i];
-            if d.at == 0 || d.nth == Some(1) {
-                i += 1;
-                continue;
-            }
-            let mut cand = best.clone();
-            cand[s][i].at -= 1;
-            if let Some(n) = cand[s][i].nth.as_mut() {
-                *n -= 1;
-            }
-            if !attempt(cand, &mut best).await {
-                i += 1;
-            }
-        }
-        let mut i = 0;
-        while best.get(s).is_some_and(|l| i < l.len()) {
-            if best[s][i].pick > 1 {
+            let mut i = 0;
+            while best.get(s).is_some_and(|l| i < l.len()) {
                 let mut cand = best.clone();
-                cand[s][i].pick -= 1;
-                if attempt(cand, &mut best).await {
+                cand[s].remove(i);
+                match attempt(cand.clone(), &mut best).await {
+                    Attempt::Accepted => continue,
+                    Attempt::Stop => break 'pass,
+                    Attempt::Rejected => {}
+                }
+                // Without it, the later deviations may need to land by index, where the run first
+                // put them, rather than on the tasks they named.
+                cand[s].iter_mut().skip(i).for_each(|d| {
+                    d.among = None;
+                    d.nth = None;
+                });
+                match attempt(cand, &mut best).await {
+                    Attempt::Accepted => {}
+                    Attempt::Rejected => i += 1,
+                    Attempt::Stop => break 'pass,
+                }
+            }
+            // Move each deviation one choice point earlier, as far as it still fails.
+            let mut i = 0;
+            while best.get(s).is_some_and(|l| i < l.len()) {
+                let d = &best[s][i];
+                if d.at == 0 || d.nth == Some(1) {
+                    i += 1;
                     continue;
                 }
+                let mut cand = best.clone();
+                cand[s][i].at -= 1;
+                if let Some(n) = cand[s][i].nth.as_mut() {
+                    *n -= 1;
+                }
+                match attempt(cand, &mut best).await {
+                    Attempt::Accepted => {}
+                    Attempt::Rejected => i += 1,
+                    Attempt::Stop => break 'pass,
+                }
             }
-            i += 1;
+            let mut i = 0;
+            while best.get(s).is_some_and(|l| i < l.len()) {
+                if best[s][i].pick > 1 {
+                    let mut cand = best.clone();
+                    cand[s][i].pick -= 1;
+                    match attempt(cand, &mut best).await {
+                        Attempt::Accepted => continue,
+                        Attempt::Rejected => {}
+                        Attempt::Stop => break 'pass,
+                    }
+                }
+                i += 1;
+            }
+            s += 1;
         }
-        s += 1;
     }
     (best, trials)
 }
@@ -483,9 +527,9 @@ pub(crate) async fn shrink_schedules<T>(
             } if &origin == target => {
                 tape = effective_tape;
                 value = v;
-                Some(lists_of(&tape, &streams))
+                ListResult::Accepted(lists_of(&tape, &streams))
             }
-            _ => None,
+            _ => ListResult::Rejected,
         }
     })
     .await;
@@ -609,9 +653,11 @@ mod tests {
             start,
             100,
             async |cand: &[Vec<ReplayDecision>]| {
-                cand.get(1)
-                    .is_some_and(|l| l.iter().any(|x| x.at == 4))
-                    .then(|| cand.to_vec())
+                if cand.get(1).is_some_and(|l| l.iter().any(|x| x.at == 4)) {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
             },
         ));
         assert_eq!(best, vec![vec![], vec![d(4, 1)]]);
@@ -629,7 +675,11 @@ mod tests {
             vec![detour.clone()],
             1000,
             async |cand: &[Vec<ReplayDecision>]| {
-                (cand[0] == detour || cand[0] == witness).then(|| cand.to_vec())
+                if cand[0] == detour || cand[0] == witness {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
             },
         ));
         assert_eq!(best, vec![witness]);

@@ -11,6 +11,17 @@ public struct TokenDecodeError: Error, Sendable, Equatable, CustomStringConverti
     public var description: String { message }
 }
 
+/// Why `encodeToken` refused its input; `message` says what's wrong.
+public struct TokenEncodeError: Error, Sendable, Equatable, CustomStringConvertible {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public var description: String { message }
+}
+
 /// The property a token belongs to (§7.1.1).
 public struct TokenIdentity: Sendable, Equatable, Hashable {
     /// The 16-byte identity hash, lowercase hex.
@@ -55,9 +66,19 @@ public struct DecodedToken: Sendable, Equatable, Hashable {
 }
 
 /// The tpbt2_ replay token for `seed` and `tape` (§7), encoded by tear-pbt-core. Pass
-/// `identity` from a property run so a replay can check the token belongs to it.
-/// Traps if the tape is invalid (an atom outside its width, spans out of order).
-public func encodeToken(seed: UInt64, tape: PlainTape, identity: PropertyIdentity? = nil) -> String {
+/// `identity` from a property run so a replay can check the token belongs to it. An empty
+/// identity name is rejected: the core treats it as no identity, which would silently drop the
+/// binding. Throws if the tape is invalid (an atom outside its width, spans out of order).
+public func encodeToken(
+    seed: UInt64,
+    tape: PlainTape,
+    identity: PropertyIdentity? = nil
+) throws(TokenEncodeError) -> String {
+    if let identity, identity.name.isEmpty {
+        throw TokenEncodeError(
+            "encodeToken identity.name must not be empty; omit identity to encode an identity-less token"
+        )
+    }
     var w = CoreWriter()
     w.u64(seed)
     w.str(identity?.name ?? "")
@@ -67,14 +88,18 @@ public func encodeToken(seed: UInt64, tape: PlainTape, identity: PropertyIdentit
     do {
         try Core.check(tear_pbt_token_encode(words, UInt32(w.bytes.count)))
     } catch {
-        preconditionFailure("encodeToken: \(error.message)")
+        throw TokenEncodeError(error.message)
     }
     return Core.receive().msg.str()
 }
 
 /// Same as `encodeToken(seed:tape:identity:)`.
-public func encodeToken(seed: UInt64, plainTape: PlainTape, identity: PropertyIdentity? = nil) -> String {
-    encodeToken(seed: seed, tape: plainTape, identity: identity)
+public func encodeToken(
+    seed: UInt64,
+    plainTape: PlainTape,
+    identity: PropertyIdentity? = nil
+) throws(TokenEncodeError) -> String {
+    try encodeToken(seed: seed, tape: plainTape, identity: identity)
 }
 
 /// Decodes a tpbt2_ or tpbt1_ replay token (§7.4).

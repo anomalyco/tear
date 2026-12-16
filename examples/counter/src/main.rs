@@ -130,6 +130,7 @@ impl Test for CounterTest {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

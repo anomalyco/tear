@@ -26,6 +26,7 @@ impl FakeApp for Rare {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -132,6 +133,7 @@ impl FakeApp for OnlyRare {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

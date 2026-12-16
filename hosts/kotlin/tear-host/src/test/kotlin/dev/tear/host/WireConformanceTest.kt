@@ -4,6 +4,7 @@ import dev.tear.host.json.JsonNull
 import dev.tear.host.json.JsonObject
 import dev.tear.host.json.JsonString
 import dev.tear.host.json.JsonValue
+import dev.tear.host.json.JsonWriter
 import dev.tear.host.json.jsonBool
 import dev.tear.host.json.jsonInt
 import dev.tear.host.json.jsonLong
@@ -15,11 +16,13 @@ import dev.tear.host.schedule.ScheduleLog
 import dev.tear.host.schedule.StreamDecisions
 import dev.tear.host.wire.ChoiceWire
 import dev.tear.host.wire.CommandWire
+import dev.tear.host.wire.CoverRequirement
 import dev.tear.host.wire.DecodedRequest
 import dev.tear.host.wire.FailureWire
 import dev.tear.host.wire.HeaderValue
 import dev.tear.host.wire.Hello
 import dev.tear.host.wire.HostErrorKind
+import dev.tear.host.wire.LabelWire
 import dev.tear.host.wire.MAX_ID
 import dev.tear.host.wire.OpenCall
 import dev.tear.host.wire.PROTOCOL_VERSION
@@ -27,6 +30,7 @@ import dev.tear.host.wire.ReplyCodec
 import dev.tear.host.wire.ReplyError
 import dev.tear.host.wire.ReplyOutcome
 import dev.tear.host.wire.ReplyPayload
+import dev.tear.host.wire.TestInfo
 import dev.tear.host.wire.RequestCodec
 import dev.tear.host.wire.WireEvent
 import dev.tear.host.wire.WireProtocolException
@@ -363,6 +367,115 @@ class WireConformanceTest {
             "a send command is {send:{host,action,id}} after nodes: " + wired,
             wired.contains(
                 """"nodes":[],"commands":[{"send":{"host":"edge","action":{"kind":"ping"},"id":"edge#1"}}]}""",
+            ),
+        )
+    }
+
+    @Test
+    fun labelsSitAfterStateAndOmitTheDefaultCategory() {
+        val payload = ReplyPayload(
+            commands = listOf(CommandWire.Send("edge", jsonObj("kind" to jsonStr("ping")), "edge#1")),
+            labels = listOf(LabelWire("rewrite-interrupted"), LabelWire("phase-b", "phase")),
+            nowNs = 9UL,
+        )
+        val expected = """{"v":4,"id":7,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{},"events":[],"done":[],""" +
+            quietDecisions() +
+            ""","nodes":[],"commands":[{"send":{"host":"edge","action":{"kind":"ping"},"id":"edge#1"}}],"nowNs":"9","labels":[{"tag":"rewrite-interrupted"},{"tag":"phase-b","category":"phase"}]}"""
+        assertEquals(expected, line(ReplyCodec.encode(7, payload)))
+    }
+
+    @Test
+    fun labelsComeAfterNodesWithoutCommandsAndAreOmittedWhenEmpty() {
+        val labelled = ReplyPayload(
+            labels = listOf(LabelWire("boot")),
+            state = jsonObj("n" to jsonInt(0)),
+        )
+        val expected = """{"v":4,"id":8,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{},"events":[],"done":[],""" +
+            quietDecisions() + ""","nodes":[],"state":{"n":0},"labels":[{"tag":"boot"}]}"""
+        assertEquals(expected, line(ReplyCodec.encode(8, labelled)))
+        assertEquals(
+            line(ReplyCodec.encode(9, ReplyPayload())),
+            line(ReplyCodec.encode(9, ReplyPayload(labels = emptyList()))),
+        )
+    }
+
+    @Test
+    fun labelsAreValidatedByTheEncoder() {
+        val bad = listOf(
+            List(65) { LabelWire("tag-" + it) },
+            listOf(LabelWire("")),
+            listOf(LabelWire("a".repeat(1025))),
+            listOf(LabelWire("x", "")),
+            listOf(LabelWire("x", "c".repeat(257))),
+            listOf(LabelWire("same"), LabelWire("same")),
+            listOf(LabelWire("same"), LabelWire("same", "events")),
+        )
+        for (labels in bad) {
+            try {
+                ReplyCodec.encode(1, ReplyPayload(labels = labels))
+                fail("accepted invalid labels: " + labels)
+            } catch (expected: WireProtocolException) {
+            }
+        }
+        val ok = ReplyCodec.encode(
+            1,
+            ReplyPayload(labels = listOf(LabelWire("x"), LabelWire("x", "phase"), LabelWire("y", "events"))),
+        )
+        assertTrue(
+            ok,
+            ok.contains("""labels":[{"tag":"x"},{"tag":"x","category":"phase"},{"tag":"y"}]"""),
+        )
+    }
+
+    @Test
+    fun testInfoCoverIsEncodedInOrderAndOmittedWhenEmpty() {
+        val info = TestInfo(
+            id = "t",
+            hosts = listOf("client"),
+            cover = listOf(
+                CoverRequirement("rewrite-interrupted", 5.0),
+                CoverRequirement("always", 100.0),
+                CoverRequirement("boot", 0.0),
+            ),
+        )
+        assertEquals(
+            """{"id":"t","hosts":["client"],"cover":[{"label":"rewrite-interrupted","minPercent":5.0},{"label":"always","minPercent":100.0},{"label":"boot","minPercent":0.0}]}""",
+            JsonWriter.write(ReplyCodec.encodeTestInfo(info)),
+        )
+        val plain = TestInfo(id = "t", hosts = listOf("client"))
+        assertEquals(
+            """{"id":"t","hosts":["client"]}""",
+            JsonWriter.write(ReplyCodec.encodeTestInfo(plain)),
+        )
+        assertEquals(
+            JsonWriter.write(ReplyCodec.encodeTestInfo(plain)),
+            JsonWriter.write(ReplyCodec.encodeTestInfo(plain.copy(cover = emptyList()))),
+        )
+    }
+
+    @Test
+    fun testInfoCoverRejectsInvalidDeclarations() {
+        val bad = listOf(
+            listOf(CoverRequirement("", 5.0)),
+            listOf(CoverRequirement("a".repeat(1025), 5.0)),
+            listOf(CoverRequirement("same", 5.0), CoverRequirement("same", 10.0)),
+            listOf(CoverRequirement("negative", -0.1)),
+            listOf(CoverRequirement("high", 100.1)),
+            listOf(CoverRequirement("nan", Double.NaN)),
+            listOf(CoverRequirement("inf", Double.POSITIVE_INFINITY)),
+        )
+        for (cover in bad) {
+            try {
+                ReplyCodec.encodeTestInfo(TestInfo(id = "t", hosts = listOf("client"), cover = cover))
+                fail("accepted invalid cover: " + cover)
+            } catch (expected: WireProtocolException) {
+            }
+        }
+        ReplyCodec.encodeTestInfo(
+            TestInfo(
+                id = "t",
+                hosts = listOf("client"),
+                cover = listOf(CoverRequirement("a".repeat(1024), 0.0), CoverRequirement("full", 100.0)),
             ),
         )
     }

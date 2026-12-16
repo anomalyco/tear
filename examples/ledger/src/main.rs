@@ -297,6 +297,7 @@ impl Test for LedgerTest {
             concurrency: Some(2),
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

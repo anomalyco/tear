@@ -105,6 +105,7 @@ const replies: SystemReply[] = [
     ],
     ...fields,
     state: { committed: 2 },
+    labels: [{ tag: "rewrite-interrupted" }, { tag: "phase-b", category: "phase" }],
   },
 ];
 

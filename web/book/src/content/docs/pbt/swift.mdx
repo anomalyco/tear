@@ -133,10 +133,12 @@ func rleRoundTrip() throws {
 `swift test` fails and records an issue with the same report sections as every tear library: the verdict and shrink summary, the minimal counterexample (ten `"a"`s, the shortest input with a two-digit run), the `collect` table, where the failure was saved, and the replay command:
 
 ```text
-  Replay natively:  PBT_REPLAY=tpbt2_… swift test --filter …
+  Replay natively:  PBT_REPLAY=tpbt2_… swift test --filter '^MySwiftPropsTests\.rleRoundTrip\(\)(/.*)?$'
 ```
 
-When the failure has no token, such as a `FilterTooMuch` or `InsufficientCoverage` health check, the last line is `Replay seed:      PBT_SEED=<seed> swift test --filter …` instead.
+The filter is the running test's Swift Testing identity (`Module.Suite/function()`, read from `Test.current`), regex-escaped and anchored so it selects exactly that one test, not a prefix sibling such as `rleRoundTripExtra`. Swift Testing matches the filter against the test's full ID, which may include its `/File.swift:line:column` source location. A failure inside an `XCTestCase` (`assertProperty(…, in: self)`) prints `swift test --filter '^Module.Class/testMethod$'`. When no test identity is known — a plain `checkProperty` outside a test runner, or `assertProperty` without `in:` — it prints `swift test` without a guessed filter instead. Set `replayCommand` in `PropertyConfig` to print a command of your own.
+
+When the failure has no token, such as a `FilterTooMuch` or `InsufficientCoverage` health check, the last line is `Replay seed:      PBT_SEED=<seed> swift test --filter '^MySwiftPropsTests\.rleRoundTrip\(\)(/.*)?$'` instead.
 
 The token is also attached to the test as `replay-token.txt`. See the [TypeScript page](/tear-docs/pbt/typescript/#finding-a-bug) for this report in full, and [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) for what each line means.
 

@@ -13,9 +13,10 @@
 //! open calls and deliveries.
 
 use crate::wire::{
-    check_commands, check_frame, check_id, check_open_call, check_reply_error, check_version, dec,
-    malformed, opt_dec, present, present_str, some_raw, validate_raw_json, Command, Event,
-    FailureWire, Limits, OpenCall, ProtocolError, ReplyError, PROTOCOL_VERSION,
+    check_commands, check_frame, check_id, check_labels, check_open_call, check_reply_error,
+    check_version, dec, malformed, opt_dec, present, present_str, some_raw, validate_raw_json,
+    Command, Event, FailureWire, Label, Limits, OpenCall, ProtocolError, ReplyError,
+    PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -509,6 +510,8 @@ pub struct DriverReply {
     pub id: u64,
     pub outcome: DriverReplyOutcome,
     pub state: Option<Box<RawValue>>,
+    /// Labels a `check` collected.
+    pub labels: Vec<Label>,
 }
 
 impl DriverReply {
@@ -518,6 +521,7 @@ impl DriverReply {
             id,
             outcome: DriverReplyOutcome::Plain,
             state: None,
+            labels: Vec::new(),
         }
     }
 
@@ -574,6 +578,8 @@ struct DriverReplyWire {
         skip_serializing_if = "Option::is_none"
     )]
     state: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<Label>,
 }
 
 /// Encodes a driver reply as one line (with its newline).
@@ -581,6 +587,10 @@ pub fn encode_driver_reply(reply: &DriverReply) -> Result<Vec<u8>, ProtocolError
     check_id(reply.id)?;
     if let Some(state) = &reply.state {
         validate_raw_json(state)?;
+    }
+    check_labels(&reply.labels)?;
+    if !reply.labels.is_empty() && !reply.ok() {
+        return Err(malformed("reply: a failed reply has no 'labels'"));
     }
     let (ok, result, error) = match &reply.outcome {
         DriverReplyOutcome::Plain => (true, None, None),
@@ -597,6 +607,7 @@ pub fn encode_driver_reply(reply: &DriverReply) -> Result<Vec<u8>, ProtocolError
         result,
         error,
         state: reply.state.clone(),
+        labels: reply.labels.clone(),
     };
     let mut line = serde_json::to_vec(&w).map_err(|e| malformed(e.to_string()))?;
     line.push(b'\n');
@@ -634,11 +645,32 @@ pub fn decode_driver_reply(line: &[u8], limits: Limits) -> Result<DriverReply, P
     if let Some(state) = &w.state {
         validate_raw_json(state)?;
     }
+    check_labels(&w.labels)?;
+    if !w.labels.is_empty() && !w.ok {
+        return Err(malformed("reply: a failed reply has no 'labels'"));
+    }
     Ok(DriverReply {
         id: w.id,
         outcome,
         state: w.state,
+        labels: w.labels,
     })
+}
+
+/// Checks that labels are allowed on this driver reply op: only a successful `check`.
+pub fn check_driver_reply_labels(op: &str, reply: &DriverReply) -> Result<(), ProtocolError> {
+    if reply.labels.is_empty() {
+        return Ok(());
+    }
+    if op != "check" {
+        return Err(malformed(format!(
+            "reply: 'labels' is only allowed on a check reply, not {op}"
+        )));
+    }
+    if !reply.ok() {
+        return Err(malformed("reply: a failed reply has no 'labels'"));
+    }
+    check_labels(&reply.labels)
 }
 
 /// Decodes a reassembled driver reply frame, enforcing `limits.max_depth`.

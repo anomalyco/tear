@@ -258,7 +258,7 @@ func handleTokenCase(_ c: JSONValue) throws -> JSONValue {
         let name = try requireString(identity, "name")
         let file = identity["file"]?.stringValue
         let tape = try plainTapeFromJSON(tapeJSON)
-        let token = encodeToken(
+        let token = try encodeToken(
             seed: seed, tape: tape, identity: PropertyIdentity(name: name, file: file)
         )
         return .object(["valid": .bool(true), "token": .string(token), "reencoded": .string(token)])

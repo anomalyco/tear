@@ -3,7 +3,9 @@ import * as Effect from "effect/Effect";
 import { type Host, type HostScheduler, type Schedule, type Test, host, serveTestsOn } from "../src/index.ts";
 import { decodeSystemRequest } from "../src/system/protocol.ts";
 import { T0, act, close, fromLines, open, replies, reply, settle, turn } from "./wire.ts";
-import { StepScheduler, addressed } from "../src/schedule.ts";
+import { StepScheduler, addressed, type StepSchedulerOptions, type TaskRef } from "../src/schedule.ts";
+import type { ReplayDecision, ScheduleDecision, ScheduleLog } from "../src/protocol.ts";
+import { SplitMix64 } from "../src/effect/prng.ts";
 import { EffectHostScheduler, labelTask } from "../src/effect/index.ts";
 
 const tasks = (...ids: string[]) => ids.map((id) => ({ id }));
@@ -399,5 +401,336 @@ describe("EffectHostScheduler.settle with owed calls", () => {
     const report = await sched.settle(["llm-1"]);
     expect(report).toMatchObject({ settled: false, reason: "io", pendingIo: ["db"] });
     sched.teardown();
+  });
+});
+
+/** The scheduler as it was before optimization, kept in the test as the reference. */
+class NaiveStepScheduler {
+  private readonly opts: StepSchedulerOptions;
+  private schedule: Schedule | undefined;
+  private rng: SplitMix64 | null = null;
+  private changePoints = new Set<number>();
+  private used: boolean[] = [];
+  private occurrences = new Map<string, number>();
+  private demoted: string[] = [];
+  private decisions: ScheduleDecision[] = [];
+  private labels: Record<string, string> = {};
+  private forced = 0;
+  private totalChoices = 0;
+
+  constructor(opts: StepSchedulerOptions = {}) {
+    this.opts = opts;
+  }
+
+  begin(schedule: Schedule | undefined, continuation = false): void {
+    if (continuation) {
+      const current = this.schedule;
+      if (
+        schedule !== undefined &&
+        "strategy" in schedule &&
+        current !== undefined &&
+        "strategy" in current &&
+        current.strategy === schedule.strategy
+      ) {
+        this.beginRequest(schedule);
+        return;
+      }
+      const demoted = this.demoted;
+      this.reset(schedule);
+      this.demoted = demoted;
+      return;
+    }
+    this.reset(schedule);
+  }
+
+  private reset(schedule: Schedule | undefined): void {
+    this.schedule = schedule;
+    this.rng = null;
+    this.changePoints = new Set();
+    this.used = [];
+    this.occurrences = new Map();
+    this.demoted = [];
+    this.decisions = [];
+    this.labels = {};
+    this.forced = 0;
+    this.totalChoices = 0;
+    if (schedule && "strategy" in schedule) {
+      this.rng = new SplitMix64(schedule.seed);
+      if (schedule.strategy === "pct") {
+        const depth = Math.max(1, schedule.depth ?? this.opts.pctDepth ?? 2);
+        const k = Math.max(1, schedule.points ?? this.opts.pctExpectedPoints ?? 8);
+        for (let i = 1; i < depth; i++) {
+          this.changePoints.add(Number(this.rng.below(BigInt(k))));
+        }
+      }
+    } else if (schedule) {
+      this.used = schedule.replay.map(() => false);
+    }
+  }
+
+  private beginRequest(schedule: Schedule): void {
+    this.schedule = schedule;
+    this.decisions = [];
+    this.labels = {};
+    this.forced = 0;
+  }
+
+  order<T extends TaskRef>(runnable: readonly T[]): T[] {
+    const rank = (t: TaskRef): number => this.demoted.indexOf(t.id);
+    return [...runnable].sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra === -1 && rb === -1) return compareIds(a.id, b.id);
+      if (ra === -1) return -1;
+      if (rb === -1) return 1;
+      return ra - rb;
+    });
+  }
+
+  pick<T extends TaskRef>(runnable: readonly T[]): T {
+    if (runnable.length === 0) throw new RangeError("pick needs at least one runnable task");
+    if (runnable.length === 1) {
+      this.forced += 1;
+      return runnable[0]!;
+    }
+    const ordered = this.order(runnable);
+    const n = ordered.length;
+    const names = ordered.map(nameOf);
+    const key = [...names].sort().join("\u0000");
+    const nth = (this.occurrences.get(key) ?? 0) + 1;
+    this.occurrences.set(key, nth);
+    const point = this.totalChoices++;
+    let idx = 0;
+    const s = this.schedule;
+    if (s && "replay" in s) {
+      const byLabel = s.replay.findIndex(
+        (d, i) =>
+          !this.used[i] &&
+          d.among !== undefined &&
+          (d.nth ?? 1) === nth &&
+          [...d.among].sort().join("\u0000") === key,
+      );
+      if (byLabel !== -1) {
+        this.used[byLabel] = true;
+        idx = resolveLabel(s.replay[byLabel]!, names);
+      } else {
+        const byIndex = s.replay.findIndex((d, i) => !this.used[i] && d.among === undefined && d.at === point);
+        if (byIndex !== -1) {
+          this.used[byIndex] = true;
+          idx = Math.min(s.replay[byIndex]!.pick, n - 1);
+        }
+      }
+    } else if (s && this.rng) {
+      if (s.strategy === "random") {
+        if (!this.rng.chance(0.5)) idx = 1 + Number(this.rng.below(BigInt(n - 1)));
+      } else if (this.changePoints.has(point)) {
+        idx = 1 + Number(this.rng.below(BigInt(n - 1)));
+      }
+    }
+    if (idx > 0) {
+      const leader = ordered[0]!.id;
+      this.demoted = this.demoted.filter((id) => id !== leader);
+      this.demoted.push(leader);
+    }
+    for (const t of ordered) {
+      if (t.label !== undefined) this.labels[t.id] = t.label;
+    }
+    if (this.decisions.length < 4096) {
+      this.decisions.push({ pick: idx, runnable: ordered.map((t) => t.id) });
+    }
+    return ordered[idx]!;
+  }
+
+  log(): ScheduleLog {
+    const log: ScheduleLog = { decisions: [...this.decisions], forced: this.forced };
+    if (Object.keys(this.labels).length > 0) log.labels = { ...this.labels };
+    return log;
+  }
+
+  progress(): { decisions: number; forced: number } {
+    return { decisions: this.decisions.length, forced: this.forced };
+  }
+}
+
+const nameOf = (t: TaskRef): string => t.label ?? t.id;
+const NUMERIC_ID = /^[0-9]+$/;
+
+function compareIds(a: string, b: string): number {
+  const aNum = NUMERIC_ID.test(a);
+  const bNum = NUMERIC_ID.test(b);
+  if (aNum && bNum) {
+    const x = BigInt(a);
+    const y = BigInt(b);
+    if (x !== y) return x < y ? -1 : 1;
+    return a.length - b.length;
+  }
+  if (aNum !== bNum) return aNum ? -1 : 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function resolveLabel(d: ReplayDecision, names: readonly string[]): number {
+  const among = d.among ?? [];
+  const pick = Math.min(d.pick, Math.max(0, among.length - 1));
+  const target = among[pick];
+  if (target === undefined) return 0;
+  const dup = among.slice(0, pick).filter((n) => n === target).length;
+  const positions = names.flatMap((n, i) => (n === target ? [i] : []));
+  return positions[dup] ?? positions[0] ?? 0;
+}
+
+class EquivalenceRng {
+  private state: number;
+  constructor(seed: number) {
+    this.state = seed >>> 0;
+  }
+  next(): number {
+    this.state = (Math.imul(this.state, 1664525) + 1013904223) >>> 0;
+    return this.state;
+  }
+  below(n: number): number {
+    return this.next() % n;
+  }
+  bool(): boolean {
+    return (this.next() & 1) === 1;
+  }
+}
+
+function shuffled<T>(rng: EquivalenceRng, items: readonly T[]): T[] {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = rng.below(i + 1);
+    const tmp = out[i]!;
+    out[i] = out[j]!;
+    out[j] = tmp;
+  }
+  return out;
+}
+
+const EQUIV_IDS = [
+  "1",
+  "2",
+  "10",
+  "0",
+  "00",
+  "1a",
+  "999999999999999999999999999999999999999",
+  "18446744073709551616",
+  "3",
+  "é",
+];
+
+function randomPool(rng: EquivalenceRng, withLabels: boolean): TaskRef[] {
+  const ids = shuffled(rng, EQUIV_IDS).slice(0, 2 + rng.below(EQUIV_IDS.length - 1));
+  const labels = ["a", "b", "a", "c", "x y", ""];
+  return ids.map((id) => {
+    if (withLabels && rng.below(3) !== 0) return { id, label: labels[rng.below(labels.length)]! };
+    return { id };
+  });
+}
+
+function randomRunnable(rng: EquivalenceRng, tasks: readonly TaskRef[]): TaskRef[] {
+  const subset = shuffled(rng, tasks);
+  const max = subset.length;
+  const len = rng.below(6) === 0 ? 1 : Math.min(max, 2 + rng.below(Math.max(max, 2) - 1));
+  return subset.slice(0, len);
+}
+
+function exactReplayFromLog(log: ScheduleLog, rng: EquivalenceRng): ReplayDecision[] {
+  const replay: ReplayDecision[] = [];
+  log.decisions.forEach((d, i) => {
+    if (d.pick !== 0 || rng.below(4) === 0) {
+      replay.push({ at: i, pick: d.pick + (rng.below(3) === 0 ? 1 : 0) });
+    }
+  });
+  if (replay.length > 0) replay.push({ at: replay[0]!.at, pick: 1 });
+  if (rng.bool()) replay.push({ at: 0, pick: 1, among: ["renamed-a", "renamed-b"], nth: 1 });
+  return shuffled(rng, replay);
+}
+
+function labelReplayFromLog(log: ScheduleLog, rng: EquivalenceRng): ReplayDecision[] {
+  const replay = addressed(log);
+  for (const d of replay) {
+    const roll = rng.below(4);
+    if (roll === 0 && d.among !== undefined) d.among = d.among.map((n) => "renamed:" + n);
+    else if (roll === 1) d.pick = 0;
+    else if (roll === 2) d.pick += 1;
+  }
+  if (replay.length > 0) replay.push({ ...replay[0]!, pick: replay[0]!.pick + 1, among: [...(replay[0]!.among ?? [])] });
+  log.decisions.forEach((d, i) => {
+    if (rng.below(3) === 0) replay.push({ at: i, pick: d.pick + 1 });
+    if (rng.below(5) === 0) replay.push({ at: i, pick: 1, among: ["ghost-1", "ghost-2"], nth: i + 1 });
+  });
+  return shuffled(rng, replay);
+}
+
+describe("StepScheduler optimized equivalence", () => {
+  test("is bit-exact with the naive scheduler across randomized multi-step workloads", () => {
+    for (let seed = 0; seed < 12; seed++) {
+      const rng = new EquivalenceRng(0x1820 + seed);
+      const tasks = randomPool(rng, seed % 2 === 0);
+      const actual = new StepScheduler();
+      const naive = new NaiveStepScheduler();
+      let lastLog: ScheduleLog | undefined;
+      const checkPick = (runnable: readonly TaskRef[], where: string) => {
+        const a = actual.pick(runnable);
+        const b = naive.pick(runnable);
+        expect({ id: a.id, label: a.label, where }).toEqual({ id: b.id, label: b.label, where });
+        expect(actual.order(runnable).map((t) => t.id)).toEqual(naive.order(runnable).map((t) => t.id));
+        const actualLog = actual.log();
+        const naiveLog = naive.log();
+        expect(actualLog).toEqual(naiveLog);
+        const p = actual.progress();
+        expect(p.decisions).toBe(actualLog.decisions.length);
+        expect(p.forced).toBe(actualLog.forced ?? 0);
+        expect(p).toEqual(naive.progress());
+      };
+      for (let step = 0; step < 6; step++) {
+        const schedule: Schedule | undefined =
+          step === 0
+            ? undefined
+            : step === 1
+              ? { replay: [] }
+              : step === 2
+                ? { strategy: "random", seed: BigInt(rng.next()) }
+                : step === 3
+                  ? { strategy: "pct", seed: BigInt(rng.next()), depth: 1 + rng.below(4), points: 1 + rng.below(8) }
+                  : step === 4
+                    ? lastLog && { replay: exactReplayFromLog(lastLog, rng) }
+                    : lastLog && { replay: labelReplayFromLog(lastLog, rng) };
+        actual.begin(schedule);
+        naive.begin(schedule);
+        for (let pick = 0; pick < 24; pick++) {
+          checkPick(randomRunnable(rng, tasks), "seed=" + seed + " step=" + step + " pick=" + pick);
+        }
+        lastLog = actual.log();
+        expect(lastLog).toEqual(naive.log());
+      }
+      // Continuation requests keep demotions and rebuild the replay index.
+      const pctA: Schedule = { strategy: "pct", seed: BigInt(rng.next()), depth: 2, points: 4 };
+      actual.begin(pctA);
+      naive.begin(pctA);
+      for (let pick = 0; pick < 6; pick++) checkPick(randomRunnable(rng, tasks), "pct act " + seed);
+      actual.begin({ ...pctA, points: 8 }, true);
+      naive.begin({ ...pctA, points: 8 }, true);
+      for (let pick = 0; pick < 6; pick++) checkPick(randomRunnable(rng, tasks), "pct turn " + seed);
+      const turnLog = actual.log();
+      const replay = lastLog ? exactReplayFromLog(lastLog, rng) : [];
+      actual.begin({ replay });
+      naive.begin({ replay });
+      for (let pick = 0; pick < 6; pick++) checkPick(randomRunnable(rng, tasks), "replay act " + seed);
+      actual.begin({ replay: turnLog.decisions.map((d, i) => ({ at: i, pick: d.pick })) }, true);
+      naive.begin({ replay: turnLog.decisions.map((d, i) => ({ at: i, pick: d.pick })) }, true);
+      for (let pick = 0; pick < 6; pick++) checkPick(randomRunnable(rng, tasks), "replay turn " + seed);
+    }
+  });
+
+  test("progress is cheap and tracks decisions and forced counts", () => {
+    const s = new StepScheduler();
+    s.begin(undefined);
+    expect(s.progress()).toEqual({ decisions: 0, forced: 0 });
+    s.pick(tasks("1"));
+    expect(s.progress()).toEqual({ decisions: 0, forced: 1 });
+    s.pick(tasks("2", "1"));
+    expect(s.progress()).toEqual({ decisions: 1, forced: 1 });
   });
 });

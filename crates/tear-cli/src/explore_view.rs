@@ -2657,6 +2657,7 @@ fn explore_run_config(seed: u64, test_id: &str, allow_pending: bool) -> SystemRu
         test_id: test_id.to_owned(),
         should_stop: None,
         progress: None,
+        cover: Vec::new(),
     }
 }
 

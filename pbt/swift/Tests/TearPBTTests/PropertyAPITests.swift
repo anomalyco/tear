@@ -325,7 +325,7 @@ struct PropertyAPITests {
         ) { cx, trialSeed in
             let src = ChoiceSource(rng: SplitMix64(seed: trialSeed), biasEnabled: true)
             let generated = try strGen.drawRoot(from: src)
-            let tok = encodeToken(seed: trialSeed, plainTape: src.output)
+            let tok = try encodeToken(seed: trialSeed, plainTape: src.output)
             let decoded = try decodeToken(tok)
             try cx.assert(reencodeToken(decoded) == tok)
             let pt = decoded.tape

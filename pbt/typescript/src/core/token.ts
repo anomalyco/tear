@@ -48,10 +48,17 @@ export interface DecodedToken {
 
 /**
  * The `tpbt2_` replay token for `seed` and `tape` (§7). Pass `identity` from a property run so a
- * replay can check that the token belongs to it; omit it for a tape with no property.
+ * replay can check that the token belongs to it; omit it for a tape with no property. An empty
+ * identity name is rejected: the core treats it as no identity, which would silently drop the
+ * binding.
  */
 export function encodeToken(seed: bigint, tape: PlainTape, identity?: IdentityInput): string {
   assertU64(seed, "seed");
+  if (identity !== undefined && identity.name.length === 0) {
+    throw new RangeError(
+      "encodeToken identity.name must not be empty; omit identity to encode an identity-less token",
+    );
+  }
   const w = new Writer().u64(seed).str(identity?.name ?? "").optStr(identity?.file ?? null);
   writeSpans(w, tape.spans);
   const status = core.token_encode(send(w.bytes(), tape.words()), w.length);

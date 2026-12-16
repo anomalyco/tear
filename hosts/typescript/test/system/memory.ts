@@ -183,7 +183,8 @@ export interface MemoryFlags {
 type Action =
   | { kind: "get"; key: string }
   | { kind: "ping" }
-  | { kind: "spawn"; name: string }
+  | { kind: "spawn"; name: string; cut?: number }
+  | { kind: "opaque"; text: string; cut: number }
   | { kind: "hold" }
   | { kind: "release" }
   | { kind: "leak" }
@@ -323,7 +324,7 @@ export class MemoryPlatform implements PlatformAdapter {
         ran = await run(() => ({ pong: node }));
         break;
       case "spawn": {
-        const name = `worker:${action.name}`;
+        const name = `worker:${action.cut === undefined ? action.name : action.name.slice(0, action.cut)}`;
         ran = await run(() => {
           this.dynamic.add(name);
           this.created.push({ name });
@@ -332,6 +333,10 @@ export class MemoryPlatform implements PlatformAdapter {
         });
         break;
       }
+      case "opaque":
+        // A result JSON can't read: its toJSON throws, quoting text the app cut.
+        ran = await run(() => ({ toJSON: () => { throw new Error(action.text.slice(0, action.cut)); } }));
+        break;
       case "hold":
         this.busy.add(node);
         ran = { done: true, value: null };

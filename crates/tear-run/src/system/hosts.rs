@@ -13,8 +13,8 @@ use tear_mbt_core::system::{
     MessageKind, NodeInfo, SystemAdapter, SystemAnswer, SystemNeed, SystemReply, TurnItem,
 };
 use tear_protocol::{
-    decode_reassembled_reply, encode_chunked_frame, encode_request, DoneEntry, ErrorKind, Limits,
-    ReplyOutcome, Request, Schedule, StepSchedules, TurnBody,
+    check_reply_labels, decode_reassembled_reply, encode_chunked_frame, encode_request, DoneEntry,
+    ErrorKind, Limits, ReplyOutcome, Request, Schedule, StepSchedules, TurnBody,
 };
 
 /// How to start one host of a system.
@@ -97,12 +97,18 @@ impl SystemHosts {
     /// `shared`). Nothing starts until the first `open`.
     ///
     /// # Panics
-    /// If a host's directory would be the shared one (a host named `shared`).
+    /// If two hosts would share a directory ([`check_host_dirs`]): a host's directory would be
+    /// the shared one (a host named `shared`) or the root (an empty name), or two hosts'
+    /// directory names are the same ([`host_dir_name`]) or differ only in case, one directory on
+    /// a case-insensitive file system. Callers check first, to report it as an error.
     pub fn new<'n>(
         specs: Vec<SystemHostSpec>,
         names: impl IntoIterator<Item = &'n str>,
         data_root: &Path,
     ) -> Self {
+        if let Err(e) = check_host_dirs(specs.iter().map(|s| s.name.as_str())) {
+            panic!("{e}");
+        }
         let data_root_str = data_root.to_string_lossy().into_owned();
         let shared_dir = data_root.join(SHARED_DIR);
         let shared_dir_str = shared_dir.to_string_lossy().into_owned();
@@ -110,11 +116,6 @@ impl SystemHosts {
             .into_iter()
             .map(|s| {
                 let dir_name = host_dir_name(&s.name);
-                assert!(
-                    dir_name != SHARED_DIR,
-                    "host {:?}: the name is taken: every host's sharedDir is <trial>/{SHARED_DIR}",
-                    s.name
-                );
                 let data_dir = data_root.join(&dir_name);
                 let command = s
                     .command
@@ -380,6 +381,10 @@ impl SystemHosts {
                     h.link.fault(true);
                     return Err(with_log(h, format!("a reply for id {} instead", reply.id)));
                 }
+                check_reply_labels(req.op(), &reply).map_err(|e| {
+                    h.link.fault(true);
+                    with_log(h, e.to_string())
+                })?;
                 Ok((line, reply))
             });
         (frame, result)
@@ -836,6 +841,53 @@ pub fn host_dir_name(name: &str) -> String {
         .collect()
 }
 
+/// Why hosts `names` can't each keep their files in a directory of their own, if they can't. A
+/// host's directory is [`host_dir_name`] (in the data root and in the recording root), compared
+/// without case because macOS and Windows file systems ignore it; none may be empty (the root
+/// itself) or the shared directory.
+///
+/// # Errors
+/// Names the host, or both hosts, and the directory.
+pub fn check_host_dirs<'n>(names: impl IntoIterator<Item = &'n str>) -> Result<(), String> {
+    const CASE: &str = "on a case-insensitive file system (macOS, Windows)";
+    let mut taken: HashMap<String, &str> = HashMap::new();
+    for name in names {
+        if name.is_empty() {
+            return Err(
+                "host \"\": a host needs a name: its directory would be <trial> itself".to_owned(),
+            );
+        }
+        let dir = host_dir_name(name);
+        let folded = dir.to_ascii_lowercase();
+        if folded == SHARED_DIR {
+            let case = if dir == SHARED_DIR {
+                String::new()
+            } else {
+                format!(", one directory with <trial>/{dir} {CASE}")
+            };
+            return Err(format!(
+                "host {name:?}: the name is taken: every host's sharedDir is <trial>/{SHARED_DIR}{case}"
+            ));
+        }
+        if let Some(other) = taken.insert(folded, name) {
+            let other_dir = host_dir_name(other);
+            return Err(if other_dir == dir {
+                format!(
+                    "hosts {other:?} and {name:?} would share the directory <trial>/{dir}: a \
+                     host's directory is its name with every character but ASCII letters, \
+                     digits, '-' and '_' replaced by '_'; rename one"
+                )
+            } else {
+                format!(
+                    "hosts {other:?} and {name:?} would share a directory: <trial>/{other_dir} \
+                     and <trial>/{dir} are one directory {CASE}; rename one"
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Deterministic sorted digest of directories, regular files, and symlinks inside a directory
 /// (`dataDir` or `sharedDir`), normalizing `data_root` occurrences to `<dataRoot>` so two runs
 /// in different directories compare equal.
@@ -973,6 +1025,141 @@ mod tests {
             ["a", "shared"],
             Path::new("/t"),
         );
+    }
+
+    /// Why `SystemHosts::new` refuses hosts `names`, or `None` when it takes them.
+    fn refusal(names: &[&str]) -> Option<String> {
+        let specs: Vec<_> = names.iter().map(|n| spec(n)).collect();
+        let names = names.to_vec();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            SystemHosts::new(specs, names.iter().copied(), Path::new("/t"));
+        }))
+        .err()
+        .map(|p| {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Hosts whose names differ only in characters `host_dir_name` replaces would keep their
+    /// files in one `dataDir` (and record into one `recordDir`), each overwriting the other's:
+    /// `服务器` and `客户端` are both `<trial>/___`, `api.v1` and `api_v1` both `<trial>/api_v1`.
+    #[test]
+    fn hosts_whose_directory_names_are_the_same_are_refused_naming_both_and_the_directory() {
+        for (a, b, dir) in [
+            ("服务器", "客户端", "___"),
+            ("api.v1", "api_v1", "api_v1"),
+            ("a b", "a_b", "a_b"),
+            ("a.b", "a b", "a_b"),
+            ("x/y", "x_y", "x_y"),
+            ("café", "caf_", "caf_"),
+            // One character outside the BMP is one `_`, not one per UTF-16 unit.
+            ("😀", "_", "_"),
+            ("😀", "🎉", "_"),
+        ] {
+            let why = refusal(&[a, b])
+                .unwrap_or_else(|| panic!("{a:?} and {b:?} share <trial>/{dir}, yet were taken"));
+            assert_eq!(
+                why,
+                format!(
+                    "hosts {a:?} and {b:?} would share the directory <trial>/{dir}: a host's \
+                     directory is its name with every character but ASCII letters, digits, '-' \
+                     and '_' replaced by '_'; rename one"
+                ),
+            );
+        }
+    }
+
+    /// On a case-insensitive file system (macOS's APFS, Windows) `<trial>/Api` and `<trial>/api`
+    /// are one directory. Refused everywhere, so a system that runs on Linux runs on a Mac.
+    #[test]
+    fn hosts_whose_names_differ_only_in_case_are_refused() {
+        for (a, b) in [("Api", "api"), ("API", "api"), ("a.B", "A_b")] {
+            let why = refusal(&[a, b]).unwrap_or_else(|| {
+                panic!("{a:?} and {b:?} share a directory on macOS, yet were taken")
+            });
+            let (da, db) = (host_dir_name(a), host_dir_name(b));
+            assert_eq!(
+                why,
+                format!(
+                    "hosts {a:?} and {b:?} would share a directory: <trial>/{da} and \
+                     <trial>/{db} are one directory on a case-insensitive file system (macOS, \
+                     Windows); rename one"
+                ),
+            );
+        }
+    }
+
+    /// The third host collides with the first, not its neighbour.
+    #[test]
+    fn a_collision_between_any_two_hosts_of_the_system_is_refused() {
+        let why = refusal(&["a.b", "c", "a_b"]).expect("a.b and a_b share <trial>/a_b");
+        assert!(why.starts_with("hosts \"a.b\" and \"a_b\""), "{why}");
+    }
+
+    /// `Shared`'s `dataDir` would be the shared directory on macOS, wiped when it opens.
+    #[test]
+    fn no_host_takes_the_shared_directorys_name_in_any_case() {
+        for name in ["Shared", "SHARED"] {
+            let why = refusal(&["a", name])
+                .unwrap_or_else(|| panic!("{name:?} is <trial>/shared on macOS, yet was taken"));
+            assert_eq!(
+                why,
+                format!(
+                    "host {name:?}: the name is taken: every host's sharedDir is <trial>/shared, \
+                     one directory with <trial>/{name} on a case-insensitive file system \
+                     (macOS, Windows)"
+                ),
+            );
+        }
+    }
+
+    /// An empty name's directory would be the data root itself, every other host's parent.
+    #[test]
+    fn a_host_with_an_empty_name_is_refused() {
+        assert_eq!(
+            refusal(&["a", ""]).as_deref(),
+            Some("host \"\": a host needs a name: its directory would be <trial> itself")
+        );
+    }
+
+    /// The other direction: names whose directories differ, even only by `-` and `_` or by a
+    /// suffix, keep directories of their own and still run.
+    #[test]
+    fn hosts_with_directories_of_their_own_are_taken() {
+        let folded = |p: &Path| p.to_string_lossy().to_ascii_lowercase();
+        for names in [
+            &["alpha", "beta"][..],
+            &["a", "a_b"],
+            &["a-b", "a_b"],
+            &["api_v1", "api_v2"],
+            &["a", "b c"],
+            &["shared-a", "shared_b", "sharedc"],
+            &["服务器", "a"],
+            &["😀", "__"],
+        ] {
+            assert_eq!(refusal(names), None, "{names:?} were refused");
+            let hosts = SystemHosts::new(
+                names.iter().map(|n| spec(n)).collect(),
+                names.iter().copied(),
+                Path::new("/t"),
+            )
+            .with_record_dir("/rec");
+            let data: std::collections::HashSet<_> =
+                hosts.hosts.iter().map(|h| folded(&h.data_dir)).collect();
+            let record: std::collections::HashSet<_> = names
+                .iter()
+                .map(|n| folded(&hosts.record_dir(n).unwrap()))
+                .collect();
+            assert_eq!(data.len(), names.len(), "{names:?} share a dataDir");
+            assert_eq!(record.len(), names.len(), "{names:?} share a recordDir");
+            assert!(
+                !data.contains("/t/shared"),
+                "{names:?}: a dataDir is sharedDir"
+            );
+        }
     }
 
     #[test]

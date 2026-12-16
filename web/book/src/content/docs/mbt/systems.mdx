@@ -340,7 +340,7 @@ Raw actions and the builders are not the same surface. A raw `{ env: { kind: "ad
 
 ### Files the hosts share
 
-Each host keeps its files in its own `dataDir` (`<trial>/<host>`), and every host of a trial also gets `sharedDir` (`<trial>/shared`, the same path for all of them): for state the hosts share the way processes on one machine do, such as two clients and a server working on one project directory. tear empties it when each trial starts and keeps it across `env.restart`; `js()` hands it to the app as `ctx.sharedDir`, `effectHost` as `ctx.sharedDir` and `tear.sharedDir`, Cloudflare hosts as `ctx.sharedDir`.
+Each host keeps its files in its own `dataDir` (`<trial>/<host>`), and every host of a trial also gets `sharedDir` (`<trial>/shared`, the same path for all of them): for state the hosts share the way processes on one machine do, such as two clients and a server working on one project directory. tear empties it when each trial starts and keeps it across `env.restart`; `js()` hands it to the app as `ctx.sharedDir`, `effectHost` as `ctx.sharedDir` and `tear.sharedDir`, Cloudflare hosts as `ctx.sharedDir`. A host's `dataDir` and `recordDir` are named after the host, every character but ASCII letters, digits, `-` and `_` replaced by `_`, so tear refuses a system before it starts when two hosts' directory names are equal or differ only in case (`api.v1` and `api_v1`, `Api` and `api`), naming both, or when a host's would be empty or `shared` in any case (`Shared`): they would overwrite each other's files, and macOS and Windows don't tell directories apart by case.
 
 ### The environment a host inherits
 

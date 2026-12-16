@@ -151,6 +151,27 @@ describe("@tear/host/effect (Effect 4.x Scheduler, TestClock, maxOpsBeforeYield,
     expect(ops.indexOf("held:1")).toBeLessThan(ops.indexOf("tick@500000000"));
     expect(ops.indexOf("tick@500000000")).toBeLessThan(ops.indexOf("released:1"));
   });
+
+  test("uniform/random exploration rawPicks replay the identical order, including leader demotions", () => {
+    const rt = effectRuntime({});
+    rt.attachTrial({ trialSeed: 1n });
+    const ctrl = rt.schedController();
+    const seq: readonly (readonly number[])[] = [[1, 2], [1, 2], [1, 2, 3], [2, 3], [1, 2, 3]];
+    let sawNonZero = false;
+    for (let seed = 0n; seed < 64n; seed++) {
+      const explore = ctrl.createExplorationStepPicker(new SplitMix64(seed));
+      const explored = seq.map((ready) => explore.pickTask(ready));
+      const replay = ctrl.createReplayStepPicker(explore.rawPicks);
+      const replayed = seq.map((ready) => replay.pickTask(ready));
+      expect(replayed.map((d) => d.chosenTaskId)).toEqual(explored.map((d) => d.chosenTaskId));
+      expect(replayed.map((d) => d.orderedReady)).toEqual(explored.map((d) => d.orderedReady));
+      expect(replayed.map((d) => d.demotedTask)).toEqual(explored.map((d) => d.demotedTask));
+      expect(replay.rawPicks).toEqual(explore.rawPicks);
+      if (explored.some((d) => d.chosenIndex > 0)) sawNonZero = true;
+    }
+    expect(sawNonZero).toBe(true);
+    rt.teardown();
+  });
 });
 
 describe("@tear/host/effect: dispatcher ids and seeded Date / Math.random", () => {

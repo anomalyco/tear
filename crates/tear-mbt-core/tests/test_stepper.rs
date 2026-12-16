@@ -35,6 +35,7 @@ impl FakeApp for Branch {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -227,6 +228,7 @@ impl FakeApp for ReplyBroke {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -301,6 +303,7 @@ impl FakeApp for ReplyThenCheck {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -376,6 +379,7 @@ impl FakeApp for ReplyKnownBug {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -446,6 +450,7 @@ impl FakeApp for PoisonStepper {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

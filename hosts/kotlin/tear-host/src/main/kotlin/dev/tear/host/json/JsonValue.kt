@@ -62,19 +62,8 @@ data class JsonObject(val entries: Map<String, JsonValue>) : JsonValue {
 
     fun containsKey(key: String): Boolean = entries.containsKey(key)
 
-    /** A copy with [key] set to [value], keeping the existing order when the key is already present. */
-    fun with(key: String, value: JsonValue): JsonObject {
-        val next = LinkedHashMap<String, JsonValue>(entries)
-        next[key] = value
-        return JsonObject(next)
-    }
-
     companion object {
         val EMPTY: JsonObject = JsonObject(emptyMap())
-
-        fun of(vararg pairs: Pair<String, JsonValue>): JsonObject = jsonObj(*pairs)
-
-        fun of(entries: Map<String, JsonValue>): JsonObject = jsonObj(entries)
     }
 }
 

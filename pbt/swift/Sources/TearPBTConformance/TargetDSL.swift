@@ -84,7 +84,7 @@ func handleTargetingCase(_ c: JSONValue) throws -> JSONValue {
             maxTrials: maxShrinkTrials,
             evaluate: evalReplayTape
         )
-        let minimalToken = encodeToken(seed: trialSeed, plainTape: shrinkRes.bestTape)
+        let minimalToken = try encodeToken(seed: trialSeed, plainTape: shrinkRes.bestTape)
         return .object([
             "status": .string("failed"),
             "failedPhase": .string(failedPhase),

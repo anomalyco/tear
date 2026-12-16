@@ -3,7 +3,7 @@ import { ChoiceAtom, SpanKind } from "../src/engine/atom.ts";
 import { ChoiceRng, MASK64, TAG_RUN_INDEX, deriveSubseed, mix64 } from "../src/core/prng.ts";
 import { core, u64 } from "../src/core/wasm.ts";
 import { ChoiceSource, OverrunAbortError } from "../src/engine/source.ts";
-import { PlainTape } from "../src/engine/tape.ts";
+import { MAX_TAPE_ATOMS, MAX_TAPE_SPANS, PlainTape } from "../src/engine/tape.ts";
 
 const SplitMix64 = ChoiceRng;
 const atomRank = (v: bigint, w: bigint, z: bigint): bigint => u64(core.rank_of(v, w, z));
@@ -164,5 +164,58 @@ describe("PlainTape & ChoiceSource", () => {
     const roundtripped = PlainTape.fromJSON(tape.toJSON());
     expect(roundtripped.toJSON()).toEqual(tape.toJSON());
     expect(roundtripped.atoms.length).toBe(1);
+  });
+
+  test("fromJSON validates span bounds, pre-order nesting and caps eagerly", () => {
+    const atom = { value: "0", width: "2", shrinkToward: "0" };
+    expect(() =>
+      PlainTape.fromJSON({
+        kind: "plain",
+        atoms: [atom],
+        spans: [{ kind: "arg", start: 0, end: 5 }],
+      }),
+    ).toThrow(/span out of atom bounds/);
+
+    expect(() =>
+      PlainTape.fromJSON({
+        kind: "plain",
+        atoms: [atom, atom, atom],
+        spans: [
+          { kind: "arg", start: 0, end: 2 },
+          { kind: "arg", start: 1, end: 3 },
+        ],
+      }),
+    ).toThrow(/overlapping non-nested span/);
+
+    expect(() =>
+      PlainTape.fromJSON({
+        kind: "plain",
+        atoms: [atom, atom, atom],
+        spans: [
+          { kind: "arg", start: 2, end: 3 },
+          { kind: "arg", start: 0, end: 1 },
+        ],
+      }),
+    ).toThrow(RangeError);
+
+    expect(() =>
+      PlainTape.fromJSON({
+        kind: "plain",
+        atoms: Array.from({ length: MAX_TAPE_ATOMS + 1 }, () => atom),
+        spans: [],
+      }),
+    ).toThrow(/MAX_TAPE_ATOMS/);
+
+    expect(() =>
+      PlainTape.fromJSON({
+        kind: "plain",
+        atoms: [],
+        spans: Array.from({ length: MAX_TAPE_SPANS + 1 }, () => ({
+          kind: "arg" as const,
+          start: 0,
+          end: 0,
+        })),
+      }),
+    ).toThrow(/MAX_TAPE_SPANS/);
   });
 });

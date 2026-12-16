@@ -54,6 +54,7 @@ impl Host {
                 concurrency: None,
                 allow_pending: None,
                 processes: None,
+                cover: None,
             },
             "identity" => TestInfo {
                 id: "identity".to_owned(),
@@ -65,6 +66,7 @@ impl Host {
                 concurrency: None,
                 allow_pending: None,
                 processes: None,
+                cover: None,
             },
             "service" => TestInfo {
                 id: "service".to_owned(),
@@ -76,6 +78,7 @@ impl Host {
                 concurrency: None,
                 allow_pending: None,
                 processes: None,
+                cover: None,
             },
             "peer-closed" => TestInfo {
                 id: "peer-closed".to_owned(),
@@ -87,6 +90,7 @@ impl Host {
                 concurrency: None,
                 allow_pending: None,
                 processes: None,
+                cover: None,
             },
             "rounds" => TestInfo {
                 id: "rounds".to_owned(),
@@ -98,6 +102,7 @@ impl Host {
                 concurrency: Some(2),
                 allow_pending: None,
                 processes: None,
+                cover: None,
             },
             "big" => TestInfo {
                 id: "big".to_owned(),
@@ -109,6 +114,7 @@ impl Host {
                 concurrency: None,
                 allow_pending: None,
                 processes: None,
+                cover: None,
             },
             "record" => TestInfo {
                 id: "record".to_owned(),
@@ -120,6 +126,7 @@ impl Host {
                 concurrency: None,
                 allow_pending: None,
                 processes: None,
+                cover: None,
             },
             other => panic!("no test {other:?}"),
         };

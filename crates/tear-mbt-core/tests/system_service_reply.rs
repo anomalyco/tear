@@ -22,6 +22,7 @@ fn result(value: &Value) -> SystemReply {
         id: 0,
         outcome: DriverReplyOutcome::Result(raw(value)),
         state: None,
+        labels: Vec::new(),
     }))
 }
 

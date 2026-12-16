@@ -29,6 +29,7 @@ impl FakeApp for Late {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -77,6 +78,7 @@ impl FakeApp for LateInPhase {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

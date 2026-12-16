@@ -504,6 +504,7 @@ fn counter_info() -> Value {
         concurrency: None,
         allow_pending: None,
         processes: None,
+        cover: None,
     })
     .unwrap()
 }

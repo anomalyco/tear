@@ -20,8 +20,11 @@ use tear_mbt_core::system::{
     SystemRunConfig, SystemTrialReport,
 };
 use tear_mbt_core::tape::StepFrame;
+use tear_mbt_core::test::CoverRequirement;
 use tear_mbt_core::{
-    BootOutcome, HostAdapter, Masks, Need, StepCommand, StepNext, StepOutcome, TestStepper,
+    coverage_status, evaluate_coverage, format_coverage_failure, merge_label_summaries,
+    BootOutcome, CoverageOutcome, CoverageStatus, CoverageVerdict, HostAdapter, LabelAggregate,
+    LabelSummary, Masks, Need, StepCommand, StepNext, StepOutcome, TestStepper,
 };
 use tear_pbt_core::shrink::ShrinkConfig;
 use tear_pbt_core::TokenDecodeError;
@@ -51,6 +54,9 @@ pub struct BatchConfig<'a> {
     pub shrink_config: ShrinkConfig,
     /// The planted bug sent to open.
     pub bug: Option<String>,
+    /// Declared cover requirements from the test's describe; reported with zero trials when a
+    /// seed range stops before any seed starts.
+    pub cover: Vec<CoverRequirement>,
     /// Stops starting new trials once it returns true (the caller's time budget).
     pub should_stop: Option<StopCallback>,
     /// Called after each trial with the batch's counts so far.
@@ -77,6 +83,7 @@ impl Default for BatchConfig<'_> {
                 max_stalls: 200,
             },
             bug: None,
+            cover: Vec::new(),
             should_stop: None,
             progress: None,
         }
@@ -154,6 +161,20 @@ pub struct BatchReport {
     pub boot_snapshot: Option<Value>,
     /// The batch stopped for its stop callback before it ran every trial.
     pub stopped_early: bool,
+    /// Collected labels over passing trials, merged in seed order.
+    pub labels: Vec<LabelSummary>,
+    /// Distinct dropped labels when the 256-key cap was reached.
+    pub labels_dropped: usize,
+    /// The dropped count is a lower bound (the hashed set filled).
+    pub labels_dropped_at_least: bool,
+    /// Declared cover results over passing trials, in seed order.
+    pub coverage: Vec<CoverageOutcome>,
+    /// The coverage verdict, when evaluated.
+    pub coverage_verdict: Option<CoverageVerdict>,
+    /// The coverage failure message, when the verdict is fail.
+    pub coverage_message: Option<String>,
+    /// The first unmet cover label's witness token, when it has one.
+    pub coverage_replay_token: Option<String>,
 }
 
 impl BatchReport {
@@ -355,6 +376,13 @@ impl<L: HostLink> SingleTest<L> {
             boot_state: None,
             boot_snapshot: None,
             stopped_early,
+            labels: Vec::new(),
+            labels_dropped: 0,
+            labels_dropped_at_least: false,
+            coverage: Vec::new(),
+            coverage_verdict: None,
+            coverage_message: None,
+            coverage_replay_token: None,
         };
         for seed in &out.seeds {
             let report = &seed.report;
@@ -392,6 +420,45 @@ impl<L: HostLink> SingleTest<L> {
         if let Some(seed) = source {
             out.boot_state.clone_from(&seed.report.boot_state);
             out.boot_snapshot.clone_from(&seed.report.boot_snapshot);
+        }
+        if out.seeds.is_empty() {
+            // A seed range stopped before its first seed still reports the declared cover
+            // exactly as a single seed that ran no trials does.
+            let mut aggregate = LabelAggregate::new();
+            aggregate.pre_register(&cfg.cover);
+            out.labels = aggregate.summaries();
+            out.coverage = evaluate_coverage(&cfg.cover, &aggregate);
+        } else if out.seeds.len() <= 1 {
+            if let Some(seed) = out.seeds.first() {
+                let report = &seed.report;
+                out.labels = report.labels.clone();
+                out.labels_dropped = report.labels_dropped;
+                out.labels_dropped_at_least = report.labels_dropped_at_least;
+                out.coverage = report.coverage.clone();
+                out.coverage_verdict = report.coverage_verdict;
+                out.coverage_message = report.coverage_message.clone();
+                out.coverage_replay_token = report.coverage_replay_token.clone();
+            }
+        } else {
+            let passing: Vec<usize> = out
+                .seeds
+                .iter()
+                .map(|s| s.report.runs_executed.saturating_sub(s.report.failed_runs))
+                .collect();
+            let parts: Vec<(usize, Vec<LabelSummary>)> = passing
+                .iter()
+                .zip(&out.seeds)
+                .map(|(passing, s)| (*passing, s.report.labels.clone()))
+                .collect();
+            out.labels = merge_label_summaries(&parts);
+            out.labels_dropped = out.seeds.iter().map(|s| s.report.labels_dropped).sum();
+            out.labels_dropped_at_least =
+                out.seeds.iter().any(|s| s.report.labels_dropped_at_least);
+            let (coverage, verdict, message, token) = merge_seed_coverage(&out.seeds, &out.labels);
+            out.coverage = coverage;
+            out.coverage_verdict = verdict;
+            out.coverage_message = message;
+            out.coverage_replay_token = token;
         }
         out
     }
@@ -446,6 +513,82 @@ impl<L: HostLink> SingleTest<L> {
         let guided = cfg.guided(cfg.seed, cfg.runs.max(1), false);
         shrink_token(&mut self.host, token, &guided)
     }
+}
+
+/// Merges several seeds' cover outcomes into one report, in seed order. On equal witness
+/// prefixes the earlier seed wins; the verdict follows the combined passing trials.
+fn merge_seed_coverage(
+    seeds: &[SeedReport],
+    labels: &[LabelSummary],
+) -> (
+    Vec<CoverageOutcome>,
+    Option<CoverageVerdict>,
+    Option<String>,
+    Option<String>,
+) {
+    let Some(first) = seeds
+        .iter()
+        .find_map(|s| (!s.report.coverage.is_empty()).then_some(&s.report.coverage))
+    else {
+        return (Vec::new(), None, None, None);
+    };
+    let total: usize = seeds
+        .iter()
+        .map(|s| s.report.runs_executed.saturating_sub(s.report.failed_runs))
+        .sum();
+    let results: Vec<CoverageOutcome> = first
+        .iter()
+        .map(|req| {
+            let trials: usize = seeds
+                .iter()
+                .map(|s| {
+                    s.report
+                        .coverage
+                        .iter()
+                        .find(|c| c.label == req.label && c.min_percent == req.min_percent)
+                        .map_or(0, |c| c.trials)
+                })
+                .sum();
+            let percent = if total == 0 {
+                0.0
+            } else {
+                trials as f64 / total as f64 * 100.0
+            };
+            let status = coverage_status(total, trials, req.min_percent);
+            CoverageOutcome {
+                label: req.label.clone(),
+                min_percent: req.min_percent,
+                trials,
+                percent,
+                status,
+            }
+        })
+        .collect();
+    if total == 0 {
+        return (results, None, None, None);
+    }
+    let all_met = results.iter().all(|r| r.status == CoverageStatus::Met);
+    let verdict = if all_met {
+        Some(CoverageVerdict::Pass)
+    } else {
+        Some(CoverageVerdict::Fail)
+    };
+    let (message, token) = match verdict {
+        Some(CoverageVerdict::Fail) => {
+            let message = format_coverage_failure(&results, total);
+            let first_unmet = results.iter().find(|r| r.status != CoverageStatus::Met);
+            let token = first_unmet.and_then(|r| {
+                labels
+                    .iter()
+                    .find(|l| l.category.is_none() && l.tag == r.label)
+                    .and_then(|l| l.witness.as_ref())
+                    .map(|w| w.replay_token.clone())
+            });
+            (Some(message), token)
+        }
+        _ => (None, None),
+    };
+    (results, verdict, message, token)
 }
 
 /// The first field the two runs answered differently, if any.
@@ -862,6 +1005,7 @@ impl SystemTest {
                 test_id: rc.test_id.clone(),
                 should_stop: rc.should_stop.clone(),
                 progress,
+                cover: rc.cover.clone(),
             };
             let report = self.run(sys, &one)?;
             runs_so_far += report.runs_executed;
@@ -922,9 +1066,17 @@ mod tests {
             steps: Vec::new(),
             boot_state: None,
             boot_snapshot: None,
+            boot_labels: Vec::new(),
             failed_runs: 0,
             occurrences: Vec::new(),
             stopped_early: false,
+            labels: Vec::new(),
+            labels_dropped: 0,
+            labels_dropped_at_least: false,
+            coverage: Vec::new(),
+            coverage_verdict: None,
+            coverage_message: None,
+            coverage_replay_token: None,
         }
     }
 
@@ -938,6 +1090,7 @@ mod tests {
             snapshot: None,
             failures: Vec::new(),
             schedules: BTreeMap::new(),
+            labels: Vec::new(),
         }
     }
 

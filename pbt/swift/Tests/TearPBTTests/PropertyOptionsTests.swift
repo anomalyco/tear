@@ -162,6 +162,28 @@ struct PropertyOptionsTests {
         #expect(try resolved(PropertyConfig(maxValueChars: 4)).maxValueChars == 4)
     }
 
+    @Test("negative maxValueChars in PropertyConfig is a configuration error")
+    func negativeMaxValueCharsConfig() {
+        #expect(throws: PropertyConfigurationError.invalidMaxValueChars("-1")) {
+            _ = try resolveRunSettings(
+                config: PropertyConfig(environment: ["PBT_FAILURE_DIR": "none"], maxValueChars: -1),
+                fileID: "PropertyOptions.swift",
+                function: "property()"
+            )
+        }
+        // The option is invalid even when PBT_MAX_VALUE_CHARS would override it.
+        #expect(throws: PropertyConfigurationError.invalidMaxValueChars("-1")) {
+            _ = try resolveRunSettings(
+                config: PropertyConfig(
+                    environment: ["PBT_FAILURE_DIR": "none", "PBT_MAX_VALUE_CHARS": "3"],
+                    maxValueChars: -1
+                ),
+                fileID: "PropertyOptions.swift",
+                function: "property()"
+            )
+        }
+    }
+
     @Test("checkProperty(maxRuns:) caps one property's run count without a custom profile")
     func checkPropertyMaxRuns() async throws {
         var runs = 0

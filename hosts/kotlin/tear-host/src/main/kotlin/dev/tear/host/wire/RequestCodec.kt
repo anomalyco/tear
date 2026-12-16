@@ -29,7 +29,6 @@ object RequestCodec {
         maxDepth: Int,
     ): DecodedRequest {
         val trimmed = checkFrame(line, maxFrameBytes, maxDepth)
-        checkNoDuplicateKeys(trimmed)
         val value = try {
             JsonParser.parse(trimmed, maxDepth)
         } catch (e: JsonParseException) {

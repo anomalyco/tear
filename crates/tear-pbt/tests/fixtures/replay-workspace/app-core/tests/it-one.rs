@@ -27,3 +27,16 @@ fn plain_round_trip() {
 fn helper_round_trip() {
     common::check_helper();
 }
+
+/// A plain `#[test]` whose builder is named with `.id()`: the id is the property's, but the
+/// replay command still needs the libtest test name as its filter.
+#[test]
+fn plain_named_round_trip() {
+    let planted = std::env::var("TEAR_REPLAY_FIXTURE_BUG").is_ok();
+    property(gens::u8_range(0..=255), move |_cx, x| {
+        assert!(!planted || x < 10, "planted bug: {x} >= 10");
+    })
+    .id("custom_plain_round_trip")
+    .seed(1)
+    .check();
+}

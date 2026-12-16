@@ -180,6 +180,83 @@ if command -v swift >/dev/null 2>&1; then
     ')' \
     > "$scratch/swift-mobile/Package.swift"
   swift build -j 2 --package-path "$scratch/swift-mobile"
+
+  # The printed Swift Testing replay command must run exactly the failing test (not 0 tests, and
+  # not a prefix sibling that would then refuse the token with ReplayMismatch).
+  mkdir -p "$scratch/swift-replay/Tests/ReplayChecksTests"
+  cat > "$scratch/swift-replay/Package.swift" <<EOF
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "SwiftReplayCheck",
+    platforms: [.macOS(.v15)],
+    dependencies: [.package(path: "$ROOT/pbt/swift")],
+    targets: [
+        .testTarget(
+            name: "ReplayChecksTests",
+            dependencies: [
+                .product(name: "TearPBT", package: "swift"),
+                .product(name: "TearPBTSwiftTesting", package: "swift"),
+            ]
+        )
+    ]
+)
+EOF
+  cat > "$scratch/swift-replay/Tests/ReplayChecksTests/ReplayChecks.swift" <<'EOF'
+import Testing
+import TearPBT
+import TearPBTSwiftTesting
+
+@Test(.tearProperty())
+func replayTarget() throws {
+    try checkProperty(Gen.int(in: 5...10), seed: 1) { cx, n in
+        try cx.assert(n < 5, "target n < 5")
+    }
+}
+
+@Test(.tearProperty())
+func replayTargetExtra() throws {
+    try checkProperty(Gen.int(in: 5...10), seed: 2) { cx, n in
+        try cx.assert(n < 5, "extra n < 5")
+    }
+}
+EOF
+  log="$scratch/swift-replay.log"
+  if (cd "$scratch/swift-replay" && PBT_FAILURE_DIR=none swift test -j 2 --filter '^ReplayChecksTests\.replayTarget\(\)(/.*)?$' >"$log" 2>&1); then
+    echo "the Swift replay probe passed instead of failing" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  replay_line=$(grep -m1 'Replay natively:' "$log" || true)
+  token=$(printf '%s\n' "$replay_line" | sed -n 's/.*PBT_REPLAY=\([^ ]*\).*/\1/p')
+  command=$(printf '%s\n' "$replay_line" | sed -n 's/.*PBT_REPLAY=[^ ]* //p')
+  if [ -z "$token" ] || [ -z "$command" ]; then
+    echo "no replay command in Swift failure output:" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  echo "  Swift replay: $command"
+  replay_log="$scratch/swift-replay-replay.log"
+  if (cd "$scratch/swift-replay" && PBT_FAILURE_DIR=none PBT_REPLAY="$token" /bin/sh -c "$command" >"$replay_log" 2>&1); then
+    echo "the printed Swift replay command passed instead of replaying the failure: $command" >&2
+    cat "$replay_log" >&2
+    exit 1
+  fi
+  grep -q 'Test run with 1 test' "$replay_log" || {
+    echo "the printed Swift replay command must run one test: $command" >&2
+    cat "$replay_log" >&2
+    exit 1
+  }
+  grep -q 'target n < 5' "$replay_log" || {
+    echo "the printed Swift replay command did not replay the failing test: $command" >&2
+    cat "$replay_log" >&2
+    exit 1
+  }
+  if grep -q 'ReplayMismatch\|replayTargetExtra' "$replay_log"; then
+    echo "the printed Swift replay command matched another test: $command" >&2
+    cat "$replay_log" >&2
+    exit 1
+  fi
   checked=$((checked + 1))
 else
   echo "[5/9] Swift not on PATH; skipping the Swift snippets."

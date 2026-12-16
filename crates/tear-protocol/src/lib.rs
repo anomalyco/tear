@@ -20,18 +20,21 @@ pub mod wire;
 
 pub use channel::{channel_value, parse_channel, take_channel, CHANNEL_ENV, CHANNEL_FDS};
 pub use driver::{
-    decode_act_result, decode_driver_reply, decode_driver_request, decode_reassembled_driver_reply,
-    decode_reassembled_driver_request, encode_driver_reply, encode_driver_request, ActResult,
-    Delivery, DriverReply, DriverReplyOutcome, DriverRequest, Sent, World,
+    check_driver_reply_labels, decode_act_result, decode_driver_reply, decode_driver_request,
+    decode_reassembled_driver_reply, decode_reassembled_driver_request, encode_driver_reply,
+    encode_driver_request, ActResult, Delivery, DriverReply, DriverReplyOutcome, DriverRequest,
+    Sent, World,
 };
 pub use schedule::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog};
 pub use step::{compare_ids, StepScheduler, StepSchedulerOptions, Task};
 pub use wire::{
-    decode_choices_result, decode_describe_result, decode_hello, decode_open_call_body,
-    decode_reassembled_reply, decode_reassembled_request, decode_reply, decode_request,
-    encode_chunked_frame, encode_hello, encode_reply, encode_request, json_depth, reply_id,
-    validate_json_value, validate_raw_json, ChoiceWire, ChoicesResult, Command, DescribeResult,
-    DoneEntry, ErrorKind, Event, FailureWire, FrameReassembler, HeaderValue, Hello, Limits,
-    NodeInfo, OpenCall, ProtocolError, Reply, ReplyError, ReplyOutcome, Request, StepSchedules,
-    StreamDecisions, TestInfo, TurnBody, DEFAULT_MAX_REASSEMBLED_BYTES, MAX_ID, PROTOCOL_VERSION,
+    check_cover, check_labels, check_reply_labels, decode_choices_result, decode_describe_result,
+    decode_hello, decode_open_call_body, decode_reassembled_reply, decode_reassembled_request,
+    decode_reply, decode_request, encode_chunked_frame, encode_hello, encode_reply, encode_request,
+    json_depth, reply_id, validate_json_value, validate_raw_json, ChoiceWire, ChoicesResult,
+    Command, CoverRequirement, DescribeResult, DoneEntry, ErrorKind, Event, FailureWire,
+    FrameReassembler, HeaderValue, Hello, Label, Limits, NodeInfo, OpenCall, ProtocolError, Reply,
+    ReplyError, ReplyOutcome, Request, StepSchedules, StreamDecisions, TestInfo, TurnBody,
+    DEFAULT_MAX_REASSEMBLED_BYTES, MAX_ID, MAX_LABELS_PER_CHECK, MAX_LABEL_CATEGORY_BYTES,
+    MAX_LABEL_TAG_BYTES, PROTOCOL_VERSION,
 };

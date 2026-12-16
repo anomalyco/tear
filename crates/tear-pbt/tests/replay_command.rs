@@ -176,6 +176,13 @@ fn the_printed_replay_command_runs_only_the_failing_test_from_a_workspace_root()
             "--test it-one plain_round_trip",
             "cargo test -p app-core --test it-one plain_round_trip -- --exact",
         ),
+        // A plain `#[test]` whose builder has `.id()`: the id names the property, while the
+        // replay filter is still the libtest test function.
+        (
+            "app-core",
+            "--test it-one plain_named_round_trip",
+            "cargo test -p app-core --test it-one plain_named_round_trip -- --exact",
+        ),
         // A plain `#[test]` in `benches/`, which `cargo test` alone doesn't build.
         (
             "app-core",

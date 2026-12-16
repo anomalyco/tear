@@ -1,16 +1,26 @@
 package dev.tear.host
 
+import dev.tear.host.json.JsonArray
+import dev.tear.host.json.JsonNull
 import dev.tear.host.json.JsonObject
 import dev.tear.host.json.JsonParser
+import dev.tear.host.json.JsonString
 import dev.tear.host.json.JsonValue
 import dev.tear.host.json.jsonInt
 import dev.tear.host.json.jsonObj
+import dev.tear.host.json.jsonStr
+import dev.tear.host.schedule.Schedule
+import dev.tear.host.schedule.ScheduleKind
+import dev.tear.host.schedule.StepScheduler
+import dev.tear.host.schedule.Task
+import dev.tear.host.wire.CoverRequirement
 import dev.tear.host.wire.TestInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedReader
 import java.io.File
@@ -87,6 +97,25 @@ class ServeAndTransportTest {
         }
     }
 
+    /** A test that records each reply's send id, to check they stay unique across steps. */
+    private class SendIdTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "send-ids", hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(jsonInt(1)))
+
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.send("client", action)
+        }
+
+        override fun reply(w: World<Int>, sent: Sent, reply: JsonValue) {
+            w.emit("sent", jsonObj("id" to jsonStr(sent.id)))
+        }
+    }
+
     /** An app whose snapshot changes on every read: observing it must be caught as work. */
     private class RestlessApp : TearHostApp {
         private var reads = 0
@@ -100,6 +129,81 @@ class ServeAndTransportTest {
         override fun state(): Int = 0
         override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(dev.tear.host.json.JsonNull))
         override fun act(w: World<Int>, action: JsonValue) {}
+    }
+
+    /** A host whose scheduler picks tasks in act and turn, so a step's continuation is visible. */
+    private class ScheduledTurnApp : TearHostApp {
+        private val sched = StepScheduler()
+        private var settleTasks: List<String> = emptyList()
+
+        override fun scheduler(): StepScheduler = sched
+
+        override fun act(action: JsonValue): JsonValue {
+            val mode = (action as JsonString).value
+            val (actTasks, settle) = when (mode) {
+                "replay" -> listOf("1", "2") to listOf("1", "3")
+                "pct" -> listOf("1", "2", "3") to listOf("2", "3")
+                "fresh" -> listOf("1", "3") to listOf("1", "2")
+                else -> listOf("1", "2") to listOf("1", "2")
+            }
+            settleTasks = settle
+            return jsonStr(pick(actTasks))
+        }
+
+        override fun settle() {
+            if (settleTasks.isNotEmpty()) pick(settleTasks)
+        }
+
+        private fun pick(ids: List<String>): String {
+            val tasks = ids.map { Task(id = it) }
+            return tasks[sched.pick(tasks)].id
+        }
+    }
+
+    private class ScheduledTurnTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "scheduled-turn", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> ScheduledTurnApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> = emptyList()
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.send("client", action)
+        }
+    }
+
+    /** An app whose act demotes "1" and arms a timer that picks before the turn settles. */
+    private class TimerContinuationApp(
+        private val clock: HostClock,
+        private val timerPicks: MutableList<String>,
+    ) : TearHostApp {
+        private val sched = StepScheduler()
+
+        override fun scheduler(): StepScheduler = sched
+
+        override fun act(action: JsonValue): JsonValue {
+            val chosen = pick(listOf("1", "2"))
+            clock.schedule(0uL) {
+                timerPicks.add(pick(listOf("1", "3")))
+            }
+            return jsonStr(chosen)
+        }
+
+        private fun pick(ids: List<String>): String {
+            val tasks = ids.map { Task(id = it) }
+            return tasks[sched.pick(tasks)].id
+        }
+    }
+
+    private class TimerContinuationTest(
+        private val timerPicks: MutableList<String>,
+    ) : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "timer-continuation", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> =
+            mapOf("client" to { ctx -> TimerContinuationApp(ctx.clock, timerPicks) })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> = emptyList()
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.send("client", action)
+        }
     }
 
     /**
@@ -138,6 +242,159 @@ class ServeAndTransportTest {
         }
     }
 
+    /** A concurrent test whose host counts acts, to tell whether a buffered act ran. */
+    private class PartialApp(private val closes: MutableList<String>) : TearHostApp {
+        private var count = 0
+        override fun act(action: JsonValue): JsonValue {
+            count += 1
+            return jsonInt(count)
+        }
+
+        override fun observe(): JsonValue = jsonObj("count" to jsonInt(count))
+        override fun close() {
+            closes.add("client")
+        }
+    }
+
+    private class PartialTest(private val closes: MutableList<String>) : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "partial", hosts = listOf("client"), concurrency = 2)
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> PartialApp(closes) })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> = emptyList()
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.send("client", action)
+        }
+    }
+
+    /** A concurrent test whose host counts acts, for command-order defects. */
+    private class OrderApp : TearHostApp {
+        private var count = 0
+        override fun act(action: JsonValue): JsonValue {
+            count += 1
+            return jsonInt(count)
+        }
+
+        override fun observe(): JsonValue = jsonObj("count" to jsonInt(count))
+    }
+
+    private class OrderTest : TearTest<Int> {
+        override fun info(): TestInfo =
+            TestInfo(id = "order", services = listOf("llm"), hosts = listOf("client"), concurrency = 2)
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> OrderApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> = emptyList()
+        override fun act(w: World<Int>, action: JsonValue) {
+            val map = action as? JsonObject ?: run {
+                w.send("client", action)
+                return
+            }
+            val kind = (map.entries["kind"] as? JsonString)?.value
+            when {
+                map.entries.containsKey("llm") -> {
+                    val llm = map.entries["llm"] as JsonObject
+                    val call = (llm.entries["call"] as JsonString).value
+                    w.replyService("llm", call, llm.entries["part"] ?: JsonNull)
+                }
+                map.entries.containsKey("env") -> w.env.advance(10)
+                kind == "service-then-send" -> {
+                    w.replyService("llm", "llm#1", jsonObj("kind" to jsonStr("end")))
+                    w.send("client", jsonObj("tag" to jsonInt(1)))
+                }
+                kind == "env-then-send" -> {
+                    w.env.advance(10)
+                    w.send("client", jsonObj("tag" to jsonInt(1)))
+                }
+                kind == "send-then-service" -> {
+                    w.send("client", jsonObj("tag" to jsonInt(1)))
+                    w.replyService("llm", "llm#1", jsonObj("kind" to jsonStr("end")))
+                }
+                else -> w.send("client", action)
+            }
+        }
+    }
+
+    /** A test that collects labels at boot and on each check, including a repeated tag. */
+    private class CollectingTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "collecting", hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(jsonObj("inc" to jsonInt(1))))
+
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.state += 1
+        }
+
+        override fun check(w: World<Int>) {
+            if (w.state == 0) {
+                w.collect("boot-label")
+                w.collect("boot-phase", "phase")
+            } else {
+                w.collect("rewrite-interrupted")
+                w.collect("rewrite-interrupted")
+                w.collect("phase-b", "phase")
+                w.collect("rewrite-interrupted")
+            }
+        }
+
+        override fun encodeState(state: Int): JsonValue? = jsonObj("count" to jsonInt(state))
+    }
+
+    /** A test whose check body is chosen by the test, for invalid collects and the label cap. */
+    private class CollectCheckTest(private val body: (World<Int>) -> Unit) : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "collect-check", hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(jsonObj("inc" to jsonInt(1))))
+
+        override fun act(w: World<Int>, action: JsonValue) {}
+
+        override fun check(w: World<Int>) {
+            body(w)
+        }
+    }
+
+    /** A test that calls collect from one hook outside check. */
+    private class CollectOutsideTest(private val hook: String) : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "collect-outside-" + hook, hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> {
+            if (hook == "choices") w.collect("bad")
+            return listOf(Choice.Exact(jsonObj("inc" to jsonInt(1))))
+        }
+
+        override fun act(w: World<Int>, action: JsonValue) {
+            if (hook == "act") w.collect("bad")
+            if (hook == "reply") w.send("client", action)
+        }
+
+        override fun reply(w: World<Int>, sent: Sent, reply: JsonValue) {
+            if (hook == "reply") w.collect("bad")
+        }
+    }
+
+    /** A test carrying a cover declaration the host should refuse. */
+    private class CoverTest(private val cover: List<CoverRequirement>) : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "cover-invalid", hosts = listOf("client"), cover = cover)
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> = emptyList()
+
+        override fun act(w: World<Int>, action: JsonValue) {}
+    }
+
     // ---- a scripted peer on the other end of serveTestsOn ------------------------------------
 
     private class Peer(private val tests: List<TearTest<*>>) {
@@ -165,6 +422,8 @@ class ServeAndTransportTest {
             return outbound.poll(timeoutMs, TimeUnit.MILLISECONDS)
                 ?: throw AssertionError("no reply within " + timeoutMs + "ms")
         }
+
+        fun tryNext(): String? = outbound.poll()
 
         fun awaitExit(timeoutMs: Long = 5000) {
             thread.join(timeoutMs)
@@ -197,6 +456,21 @@ class ServeAndTransportTest {
         peer.send("{\"v\":4,\"id\":" + id + ",\"op\":\"close\"}")
         val reply = json(peer.next())
         assertTrue("close failed: " + reply, reply.bool("ok"))
+    }
+
+    private fun sendOpen(peer: Peer, id: Int): JsonObject {
+        peer.send(
+            "{\"v\":4,\"id\":" + id + ",\"op\":\"open\",\"seed\":\"0\",\"nowNs\":\"0\",\"nodes\":[\"client\"]," +
+                "\"urls\":{},\"dataDir\":\"/tmp/w08\",\"bug\":null,\"restart\":false}",
+        )
+        return json(peer.next())
+    }
+
+    private fun assertDefect(reply: JsonObject, message: String) {
+        assertFalse("expected a failure: " + reply, reply.bool("ok"))
+        val error = reply.entries["error"] as JsonObject
+        assertEquals("defect", (error.entries["kind"] as JsonString).value)
+        assertEquals(message, (error.entries["message"] as JsonString).value)
     }
 
     // ---- the in-memory loop ------------------------------------------------------------------
@@ -247,6 +521,473 @@ class ServeAndTransportTest {
         close(peer, id = 6)
         peer.endInput()
         peer.awaitExit()
+    }
+
+    @Test
+    fun aReplaysTurnThroughServeKeepsTheActsDemotionsAndANewStepResetsThem() {
+        val peer = Peer(listOf(ScheduledTurnTest()))
+        described(peer)
+        open(peer, id = 2)
+        peer.send(
+            """{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":"replay",""" +
+                """"schedules":{"runtime":{"replay":[{"at":0,"pick":1}]}}}""",
+        )
+        val acted = json(peer.next())
+        assertTrue("act failed: " + acted, acted.bool("ok"))
+        assertEquals(jsonStr("2"), acted.entries["result"])
+
+        peer.send(
+            """{"v":4,"id":4,"op":"turn","node":"client","nowNs":"0","timers":true,""" +
+                """"schedules":{"runtime":{"replay":[]}}}""",
+        )
+        val turned = json(peer.next())
+        assertTrue("turn failed: " + turned, turned.bool("ok"))
+        val runtime = (turned.entries["decisions"] as JsonObject).entries["runtime"] as JsonObject
+        val decisions = (runtime.entries["decisions"] as dev.tear.host.json.JsonArray).items
+        assertEquals(1, decisions.size)
+        val decision = decisions[0] as JsonObject
+        assertEquals(jsonInt(0), decision.entries["pick"])
+        assertEquals(
+            listOf("3", "1"),
+            (decision.entries["runnable"] as dev.tear.host.json.JsonArray).items.map {
+                (it as JsonString).value
+            },
+        )
+
+        peer.send(
+            """{"v":4,"id":5,"op":"act","node":"client","nowNs":"0","action":"fresh",""" +
+                """"schedules":{"runtime":{"replay":[]}}}""",
+        )
+        val fresh = json(peer.next())
+        assertTrue("fresh act failed: " + fresh, fresh.bool("ok"))
+        assertEquals("a new step resets the demotions", jsonStr("1"), fresh.entries["result"])
+
+        close(peer, id = 6)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun pctContinuationThroughServeKeepsTheActsChangePointsAndANewStepResetsThem() {
+        val peer = Peer(listOf(ScheduledTurnTest()))
+        described(peer)
+        open(peer, id = 2)
+        val actSchedule = """{"runtime":{"strategy":"pct","seed":"6","depth":2,"points":2}}"""
+        peer.send(
+            """{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":"pct",""" +
+                """"schedules":$actSchedule}""",
+        )
+        val acted = json(peer.next())
+        assertTrue("act failed: " + acted, acted.bool("ok"))
+        assertEquals(jsonStr("3"), acted.entries["result"])
+
+        peer.send(
+            """{"v":4,"id":4,"op":"turn","node":"client","nowNs":"0","timers":true,""" +
+                """"schedules":{"runtime":{"strategy":"pct","seed":"6","depth":2,"points":8}}}""",
+        )
+        val turned = json(peer.next())
+        assertTrue("turn failed: " + turned, turned.bool("ok"))
+        val runtime = (turned.entries["decisions"] as JsonObject).entries["runtime"] as JsonObject
+        val decisions = (runtime.entries["decisions"] as dev.tear.host.json.JsonArray).items
+        assertEquals(1, decisions.size)
+        val decision = decisions[0] as JsonObject
+        assertEquals(
+            "point 1 is not the act's change point",
+            jsonInt(0),
+            decision.entries["pick"],
+        )
+        assertEquals(
+            listOf("2", "3"),
+            (decision.entries["runnable"] as dev.tear.host.json.JsonArray).items.map {
+                (it as JsonString).value
+            },
+        )
+
+        peer.send(
+            """{"v":4,"id":5,"op":"act","node":"client","nowNs":"0","action":"pct",""" +
+                """"schedules":$actSchedule}""",
+        )
+        val fresh = json(peer.next())
+        assertTrue("fresh act failed: " + fresh, fresh.bool("ok"))
+        assertEquals("a new step draws change point 0 again", jsonStr("3"), fresh.entries["result"])
+
+        close(peer, id = 6)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun aTurnRunsItsDueTimersAsAContinuationOfTheActsSchedule() {
+        val timerPicks = ArrayList<String>()
+        val peer = Peer(listOf(TimerContinuationTest(timerPicks)))
+        described(peer)
+        open(peer, id = 2)
+        peer.send(
+            """{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":"tick",""" +
+                """"schedules":{"runtime":{"replay":[{"at":0,"pick":1}]}}}""",
+        )
+        val acted = json(peer.next())
+        assertTrue("act failed: " + acted, acted.bool("ok"))
+        assertEquals("the act demotes \"1\"", jsonStr("2"), acted.entries["result"])
+
+        peer.send(
+            """{"v":4,"id":4,"op":"turn","node":"client","nowNs":"0","timers":true,""" +
+                """"schedules":{"runtime":{"replay":[]}}}""",
+        )
+        val turned = json(peer.next())
+        assertTrue("turn failed: " + turned, turned.bool("ok"))
+        val runtime = (turned.entries["decisions"] as JsonObject).entries["runtime"] as JsonObject
+        val decisions = (runtime.entries["decisions"] as dev.tear.host.json.JsonArray).items
+        assertEquals("the timer's pick is part of the turn's continuation", 1, decisions.size)
+        assertEquals("the timer honors the act's demotion", listOf("3"), timerPicks)
+
+        close(peer, id = 5)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    private fun partialAct(id: Int) =
+        "{\"v\":4,\"id\":" + id + ",\"op\":\"act\",\"node\":\"client\",\"nowNs\":\"0\",\"action\":{\"tag\":1}," +
+            "\"schedules\":{\"runtime\":{\"replay\":[],\"calls\":2}}}"
+
+    @Test
+    fun aPartialRoundBeforeSettleIsRejectedWithoutRunningItsActs() {
+        val peer = Peer(listOf(PartialTest(ArrayList())))
+        described(peer)
+        open(peer, id = 2)
+        peer.send(partialAct(3))
+        peer.send("""{"v":4,"id":4,"op":"settle","node":"client","nowNs":"0"}""")
+
+        val failed = json(peer.next())
+        assertEquals(4L, (failed.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertFalse(failed.bool("ok"))
+        val error = failed.entries["error"] as JsonObject
+        assertEquals("protocol", (error.entries["kind"] as dev.tear.host.json.JsonString).value)
+        assertEquals(
+            "a round of 2 acts got only 1 before settle",
+            (error.entries["message"] as dev.tear.host.json.JsonString).value,
+        )
+
+        peer.send("""{"v":4,"id":5,"op":"settle","node":"client","nowNs":"0"}""")
+        val settled = json(peer.next())
+        assertEquals(5L, (settled.entries["id"] as dev.tear.host.json.JsonLong).value)
+        val result = settled.entries["result"] as JsonObject
+        assertEquals(jsonInt(0), result.entries["count"])
+        close(peer, id = 6)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun aPartialRoundBeforeCloseIsRejectedAndClosesTheTrial() {
+        val closes = ArrayList<String>()
+        val peer = Peer(listOf(PartialTest(closes)))
+        described(peer)
+        open(peer, id = 2)
+        peer.send(partialAct(3))
+        peer.send("""{"v":4,"id":4,"op":"close"}""")
+
+        val failed = json(peer.next())
+        assertEquals(4L, (failed.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertFalse(failed.bool("ok"))
+        val error = failed.entries["error"] as JsonObject
+        assertEquals("protocol", (error.entries["kind"] as dev.tear.host.json.JsonString).value)
+        assertEquals(
+            "a round of 2 acts got only 1 before close",
+            (error.entries["message"] as dev.tear.host.json.JsonString).value,
+        )
+        peer.endInput()
+        peer.awaitExit()
+        assertEquals(listOf("client"), closes)
+    }
+
+    @Test
+    fun aPartialRoundAtEofIsDroppedWithoutRunningItsActs() {
+        val peer = Peer(listOf(PartialTest(ArrayList())))
+        described(peer)
+        open(peer, id = 2)
+        peer.send(partialAct(3))
+        peer.endInput()
+        peer.awaitExit()
+        assertNull("a partial round at EOF is not run", peer.tryNext())
+    }
+
+    private fun actFrame(id: Int, action: String, calls: Int = 1): String {
+        val schedules = if (calls > 1) "{\"runtime\":{\"replay\":[],\"calls\":" + calls + "}}" else "{}"
+        return "{\"v\":4,\"id\":" + id + ",\"op\":\"act\",\"node\":\"client\",\"nowNs\":\"0\"," +
+            "\"action\":" + action + ",\"schedules\":" + schedules + "}"
+    }
+
+    @Test
+    fun aLocalActRefusesSendingAfterAServiceReplyOrEnvChange() {
+        val peer = Peer(listOf(OrderTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send(actFrame(3, """{"kind":"service-then-send"}"""))
+        val failedService = json(peer.next())
+        assertEquals(3L, (failedService.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertFalse(failedService.bool("ok"))
+        val serviceError = failedService.entries["error"] as JsonObject
+        assertEquals("defect", (serviceError.entries["kind"] as JsonString).value)
+        assertEquals(
+            "act: a local-host step can't send to a host after replying to a service; send first, or split the action in two",
+            (serviceError.entries["message"] as JsonString).value,
+        )
+
+        peer.send(actFrame(4, """{"kind":"env-then-send"}"""))
+        val failedEnv = json(peer.next())
+        assertEquals(4L, (failedEnv.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertFalse(failedEnv.bool("ok"))
+        val envError = failedEnv.entries["error"] as JsonObject
+        assertEquals("defect", (envError.entries["kind"] as JsonString).value)
+        assertEquals(
+            "act: a local-host step can't send to a host after an environment change; send first, or split the action in two",
+            (envError.entries["message"] as JsonString).value,
+        )
+
+        peer.send(actFrame(5, """{"kind":"send-then-service"}"""))
+        val allowed = json(peer.next())
+        assertEquals(5L, (allowed.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertTrue(allowed.bool("ok"))
+        val commands = allowed.entries["commands"] as dev.tear.host.json.JsonArray
+        assertEquals(1, commands.items.size)
+        val reply = (commands.items[0] as JsonObject).entries["serviceReply"] as JsonObject
+        assertEquals("llm#1", (reply.entries["call"] as JsonString).value)
+
+        peer.send("""{"v":4,"id":6,"op":"settle","node":"client","nowNs":"0"}""")
+        val settled = json(peer.next())
+        assertEquals(jsonInt(1), (settled.entries["result"] as JsonObject).entries["count"])
+        close(peer, id = 7)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun aConcurrentRoundRefusesMixingHostSendsWithServiceOrEnvCommands() {
+        val peer = Peer(listOf(OrderTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send(actFrame(3, """{"llm":{"call":"llm#1","part":{"kind":"end"}}}""", calls = 2))
+        peer.send(actFrame(4, """{"tag":1}"""))
+        for (expectedId in listOf(3L, 4L)) {
+            val failed = json(peer.next())
+            assertEquals(expectedId, (failed.entries["id"] as dev.tear.host.json.JsonLong).value)
+            assertFalse(failed.bool("ok"))
+            val error = failed.entries["error"] as JsonObject
+            assertEquals("defect", (error.entries["kind"] as JsonString).value)
+            assertEquals(
+                "act: a concurrent step can't mix host sends with service replies or environment changes",
+                (error.entries["message"] as JsonString).value,
+            )
+        }
+
+        peer.send(actFrame(5, """{"env":{"kind":"advance","by":{"ms":10}}}""", calls = 2))
+        peer.send(actFrame(6, """{"tag":1}"""))
+        for (expectedId in listOf(5L, 6L)) {
+            val failed = json(peer.next())
+            assertEquals(expectedId, (failed.entries["id"] as dev.tear.host.json.JsonLong).value)
+            assertFalse(failed.bool("ok"))
+            val error = failed.entries["error"] as JsonObject
+            assertEquals("defect", (error.entries["kind"] as JsonString).value)
+            assertEquals(
+                "act: a concurrent step can't mix host sends with service replies or environment changes",
+                (error.entries["message"] as JsonString).value,
+            )
+        }
+
+        peer.send("""{"v":4,"id":7,"op":"settle","node":"client","nowNs":"0"}""")
+        val settled = json(peer.next())
+        assertEquals(jsonInt(0), (settled.entries["result"] as JsonObject).entries["count"])
+        close(peer, id = 8)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun sendIdsAreUniqueAcrossSteps() {
+        val peer = Peer(listOf(SendIdTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        for ((round, id) in listOf(1 to "client#1", 2 to "client#2")) {
+            val baseId = 2 + round * 3
+            peer.send("""{"v":4,"id":$baseId,"op":"choices","nowNs":"0","calls":[]}""")
+            val chosen = json(peer.next())
+            assertTrue("choices failed: " + chosen, chosen.bool("ok"))
+            peer.send(
+                """{"v":4,"id":${baseId + 1},"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""",
+            )
+            val acted = json(peer.next())
+            assertTrue("act failed: " + acted, acted.bool("ok"))
+            peer.send("""{"v":4,"id":${baseId + 2},"op":"reply","node":"client","nowNs":"0","calls":[]}""")
+            val replied = json(peer.next())
+            assertTrue("reply failed: " + replied, replied.bool("ok"))
+            val events = replied.entries["events"] as dev.tear.host.json.JsonArray
+            val data = (events.items[0] as JsonObject).entries["data"] as JsonObject
+            assertEquals("round $round", id, (data.entries["id"] as dev.tear.host.json.JsonString).value)
+        }
+
+        close(peer, id = 12)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun collectLabelsRideOnOpenAndCheckRepliesOnly() {
+        val peer = Peer(listOf(CollectingTest()))
+        described(peer)
+        val opened = sendOpen(peer, 2)
+        assertTrue("open failed: " + opened, opened.bool("ok"))
+        assertEquals(
+            "boot labels",
+            JsonParser.parse("""[{"tag":"boot-label"},{"tag":"boot-phase","category":"phase"}]"""),
+            opened.entries["labels"],
+        )
+
+        peer.send("""{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val acted = json(peer.next())
+        assertTrue("act failed: " + acted, acted.bool("ok"))
+        assertFalse("act carries no labels", acted.entries.containsKey("labels"))
+
+        peer.send("""{"v":4,"id":4,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(peer.next())
+        assertTrue("check failed: " + checked, checked.bool("ok"))
+        assertEquals(
+            "step labels",
+            JsonParser.parse("""[{"tag":"rewrite-interrupted"},{"tag":"phase-b","category":"phase"}]"""),
+            checked.entries["labels"],
+        )
+
+        peer.send("""{"v":4,"id":5,"op":"close"}""")
+        val closed = json(peer.next())
+        assertTrue("close failed: " + closed, closed.bool("ok"))
+        assertFalse("close carries no labels", closed.entries.containsKey("labels"))
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun openAndCheckRepliesOmitLabelsWhenNothingWasCollected() {
+        val peer = Peer(listOf(CounterTest()))
+        described(peer)
+        val opened = sendOpen(peer, 2)
+        assertTrue("open failed: " + opened, opened.bool("ok"))
+        assertFalse("open omits labels", opened.entries.containsKey("labels"))
+
+        peer.send("""{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        assertTrue(json(peer.next()).bool("ok"))
+        peer.send("""{"v":4,"id":4,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(peer.next())
+        assertTrue("check failed: " + checked, checked.bool("ok"))
+        assertFalse("check omits labels", checked.entries.containsKey("labels"))
+
+        close(peer, id = 5)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun collectOutsideCheckFailsAsADefect() {
+        for (hook in listOf("choices", "act", "reply")) {
+            val peer = Peer(listOf(CollectOutsideTest(hook)))
+            described(peer)
+            val opened = sendOpen(peer, 2)
+            assertTrue(hook + " open failed: " + opened, opened.bool("ok"))
+            when (hook) {
+                "choices" -> {
+                    peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+                    assertDefect(json(peer.next()), "collect is only available in check")
+                }
+                "act" -> {
+                    peer.send("""{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+                    assertDefect(json(peer.next()), "collect is only available in check")
+                }
+                "reply" -> {
+                    peer.send("""{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+                    assertTrue(json(peer.next()).bool("ok"))
+                    peer.send("""{"v":4,"id":4,"op":"reply","node":"client","nowNs":"0","calls":[]}""")
+                    assertDefect(json(peer.next()), "collect is only available in check")
+                }
+            }
+            close(peer, id = 9)
+            peer.endInput()
+            peer.awaitExit()
+        }
+    }
+
+    @Test
+    fun collectValidatesTagCategoryAndTheSixtyFourLabelCap() {
+        val emptyTag: (World<Int>) -> Unit = { w -> w.collect("") }
+        val longTag: (World<Int>) -> Unit = { w -> w.collect("a".repeat(1025)) }
+        val emptyCategory: (World<Int>) -> Unit = { w -> w.collect("x", "") }
+        val longCategory: (World<Int>) -> Unit = { w -> w.collect("x", "c".repeat(257)) }
+        val tooMany: (World<Int>) -> Unit = { w -> for (i in 0 until 65) w.collect("tag-" + i) }
+        val cases = listOf(
+            emptyTag to "collect: tag must be a non-empty string up to 1024 bytes",
+            longTag to "collect: tag must be a non-empty string up to 1024 bytes",
+            emptyCategory to "collect: category must be a non-empty string up to 256 bytes",
+            longCategory to "collect: category must be a non-empty string up to 256 bytes",
+            tooMany to "collect: more than 64 labels in one check",
+        )
+        for ((body, message) in cases) {
+            val peer = Peer(listOf(CollectCheckTest(body)))
+            described(peer)
+            assertDefect(sendOpen(peer, 2), message)
+            peer.endInput()
+            peer.awaitExit()
+        }
+
+        val accepted = Peer(
+            listOf(
+                CollectCheckTest { w ->
+                    for (i in 0 until 64) w.collect("tag-" + i)
+                    w.collect("tag-0")
+                },
+            ),
+        )
+        described(accepted)
+        val opened = sendOpen(accepted, 2)
+        assertTrue("64 labels are accepted: " + opened, opened.bool("ok"))
+        val labels = opened.entries["labels"] as JsonArray
+        assertEquals(64, labels.items.size)
+        close(accepted, id = 3)
+        accepted.endInput()
+        accepted.awaitExit()
+    }
+
+    @Test
+    fun anInvalidCoverDeclarationFailsServingTheTest() {
+        val invalid = listOf(
+            listOf(CoverRequirement("", 5.0)),
+            listOf(CoverRequirement("a".repeat(1025), 5.0)),
+            listOf(CoverRequirement("same", 5.0), CoverRequirement("same", 10.0)),
+            listOf(CoverRequirement("low", -1.0)),
+            listOf(CoverRequirement("high", 101.0)),
+            listOf(CoverRequirement("nan", Double.NaN)),
+            listOf(CoverRequirement("inf", Double.POSITIVE_INFINITY)),
+        )
+        for (cover in invalid) {
+            try {
+                serveTestsOn(listOf(CoverTest(cover)), { null }, {})
+                fail("accepted an invalid cover: " + cover)
+            } catch (expected: IllegalArgumentException) {
+                // refused when the test is served, like a bad maxSteps
+            }
+        }
+        serveTestsOn(
+            listOf(
+                CoverTest(
+                    listOf(
+                        CoverRequirement("a".repeat(1024), 0.0),
+                        CoverRequirement("full", 100.0),
+                    ),
+                ),
+            ),
+            { null },
+            {},
+        )
     }
 
     @Test

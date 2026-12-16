@@ -1,6 +1,6 @@
 import type { HostScheduler, SchedulerSettle } from "./index.ts";
 import type { Schedule, ScheduleLog } from "./protocol.ts";
-import { StepScheduler, type StepSchedulerOptions } from "./schedule.ts";
+import { StepScheduler, type SchedulerProgress, type StepSchedulerOptions } from "./schedule.ts";
 import { raw, rawMacrotask } from "./system/raw.ts";
 
 /** The virtual clock's start: 2026-01-01T00:00:00Z, in Unix-epoch milliseconds. */
@@ -74,7 +74,7 @@ export class TaskHostScheduler implements HostScheduler {
   private active = 0;
   private activity = 0;
   /** Activity that marks real progress (a task finishing, deferred or picked, or a timer firing). */
-  private progress = 0;
+  private progressTicks = 0;
   private idleActivity = -1;
   private generation = 0;
 
@@ -102,7 +102,7 @@ export class TaskHostScheduler implements HostScheduler {
     // A fire-and-forget task (a push, say) must not crash the host with an unhandled rejection.
     promise.catch(() => {});
     this.tasks.set(id, { id, label, run: fn, resolve: resolve as (value: unknown) => void, reject });
-    this.progress++;
+    this.progressTicks++;
     this.bump();
     return promise;
   }
@@ -269,6 +269,11 @@ export class TaskHostScheduler implements HostScheduler {
     return this.steps.log();
   }
 
+  /** Cheap scheduling progress counters, without copying the log. */
+  progress(): SchedulerProgress {
+    return this.steps.progress();
+  }
+
   /** Drops every pending task and timer, rejecting their promises. */
   teardown(): void {
     const tasks = [...this.tasks.values()];
@@ -316,10 +321,10 @@ export class TaskHostScheduler implements HostScheduler {
   private async pump(gen: number): Promise<DriverReason> {
     let timerFired = false;
     let stallDeadline: number | null = null;
-    let seenProgress = this.progress;
+    let seenProgress = this.progressTicks;
     const clearStallOnProgress = () => {
-      if (this.progress !== seenProgress) {
-        seenProgress = this.progress;
+      if (this.progressTicks !== seenProgress) {
+        seenProgress = this.progressTicks;
         stallDeadline = null;
       }
     };
@@ -339,7 +344,7 @@ export class TaskHostScheduler implements HostScheduler {
         this.tasks.delete(task.id);
         this.active++;
         this.activeTasks.set(task.id, task.label);
-        this.progress++;
+        this.progressTicks++;
         let finished = false;
         const finish = () => {
           if (finished) return;
@@ -347,7 +352,7 @@ export class TaskHostScheduler implements HostScheduler {
           if (this.generation === gen) {
             this.active = Math.max(0, this.active - 1);
             this.activeTasks.delete(task.id);
-            this.progress++;
+            this.progressTicks++;
             this.bump();
           }
         };
@@ -432,7 +437,7 @@ export class TaskHostScheduler implements HostScheduler {
       if (next === null || next.due > target) break;
       this.timers = this.timers.filter((timer) => timer !== next);
       if (next.due > this.clock) this.clock = next.due;
-      this.progress++;
+      this.progressTicks++;
       this.bump();
       next.resolve();
     }

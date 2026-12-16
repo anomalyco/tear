@@ -35,7 +35,7 @@ struct CoreLoopTests {
     }
 
     func token(_ values: [UInt64], width: UInt64 = 1_001) -> String {
-        encodeToken(seed: 3, plainTape: PlainTape(atoms: values.map { ChoiceAtom(value: $0, width: width) }))
+        try! encodeToken(seed: 3, plainTape: PlainTape(atoms: values.map { ChoiceAtom(value: $0, width: width) }))
     }
 
     func savedValues(_ dir: URL, _ testId: String) throws -> [String: UInt64] {

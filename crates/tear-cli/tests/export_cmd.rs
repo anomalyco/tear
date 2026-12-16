@@ -688,6 +688,78 @@ fn pins_export_check_and_report_drift() {
 }
 
 #[test]
+fn pin_out_is_relative_to_the_pins_manifest_like_out_dir() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    let absolute = project.path().join("abs/absolute.dst.test.ts");
+    let absolute = absolute.to_str().unwrap();
+
+    // The manifest lives in ci/, away from the directory `tear pin` runs in.
+    for (id, pin_out) in [
+        ("beside", Some("custom.dst.test.ts")),
+        ("above", Some("../tests/above.dst.test.ts")),
+        ("absolute", Some(absolute)),
+        ("default", None),
+    ] {
+        let mut args = vec![
+            "pin",
+            "counter.tear.ts",
+            &token,
+            "--plant-bug",
+            "--test",
+            "counter-ts",
+            "--id",
+            id,
+            "--pins",
+            "ci/tear.pins.json",
+            "--out-dir",
+            "regressions",
+        ];
+        if let Some(pin_out) = pin_out {
+            args.extend(["--pin-out", pin_out]);
+        }
+        json(&project.tear(&args), 0);
+    }
+
+    let manifest = std::fs::read_to_string(project.path().join("ci/tear.pins.json")).unwrap();
+    let pins: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let stored = |id: &str| {
+        let pins = pins["pins"].as_array().unwrap();
+        pins.iter().find(|pin| pin["id"] == id).unwrap()["out"].clone()
+    };
+    assert_eq!(stored("beside"), "custom.dst.test.ts", "{manifest}");
+    assert_eq!(stored("above"), "../tests/above.dst.test.ts", "{manifest}");
+    assert_eq!(
+        stored("absolute"),
+        "../abs/absolute.dst.test.ts",
+        "{manifest}"
+    );
+    assert!(stored("default").is_null(), "{manifest}");
+
+    let exported = json(
+        &project.tear(&["export", "--pins", "ci/tear.pins.json", "--json"]),
+        0,
+    );
+    assert_eq!(exported["written"], 4, "{exported}");
+    for written in [
+        "ci/custom.dst.test.ts",
+        "tests/above.dst.test.ts",
+        "abs/absolute.dst.test.ts",
+        "ci/regressions/default.dst.test.ts",
+    ] {
+        assert!(
+            project.path().join(written).is_file(),
+            "expected {written} after export\n{manifest}\n{exported}"
+        );
+    }
+    assert!(
+        !project.path().join("custom.dst.test.ts").exists(),
+        "a relative --pin-out must not resolve against the directory tear runs in\n{manifest}"
+    );
+}
+
+#[test]
 fn prepare_component_reports_the_build_and_hits_it_again() {
     let project = Project::new();
     project.install("counter.tear.tsx", fixtures::COMPONENT);

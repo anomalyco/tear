@@ -55,6 +55,24 @@ private func runLines(_ test: AnyTearTest, _ lines: [String]) throws -> [[String
     try runLines([test], lines)
 }
 
+private func runRawLines(_ test: AnyTearTest, _ lines: [String]) -> [String] {
+    var index = 0
+    let collector = FrameCollector()
+    serveTestsOn(
+        [test],
+        readLine: {
+            guard index < lines.count else { return nil }
+            let line = lines[index]
+            index += 1
+            return line
+        },
+        write: { frame in
+            collector.append(frame)
+        }
+    )
+    return collector.all()
+}
+
 private let t0: UInt64 = 1_767_225_600_000_000_000
 
 private func describe(_ id: Int = 1) -> String {
@@ -372,6 +390,82 @@ final class ServeTests: XCTestCase {
         XCTAssertNil(frames[0]["state"])
         XCTAssertNil(frames[1]["state"])
     }
+
+    func testALocalActRefusesSendingAfterAServiceReplyOrEnvChange() throws {
+        let frames = try runLines(AnyTearTest(OrderTest()), [
+            open(1, test: "order"),
+            act(2, #"{"kind":"service-then-send"}"#),
+            act(3, #"{"kind":"env-then-send"}"#),
+            act(4, #"{"kind":"send-then-service"}"#),
+            settle(5),
+            close(6),
+        ])
+        XCTAssertEqual(frames.count, 6)
+        XCTAssertEqual(error(frames[1])?["kind"] as? String, "defect")
+        XCTAssertEqual(
+            error(frames[1])?["message"] as? String,
+            "act: a local-host step can't send to a host after replying to a service; send first, or split the action in two"
+        )
+        XCTAssertEqual(error(frames[2])?["kind"] as? String, "defect")
+        XCTAssertEqual(
+            error(frames[2])?["message"] as? String,
+            "act: a local-host step can't send to a host after an environment change; send first, or split the action in two"
+        )
+        XCTAssertEqual(frames[3]["ok"] as? Bool, true)
+        let commands = try XCTUnwrap(frames[3]["commands"] as? [[String: Any]])
+        XCTAssertEqual(
+            (commands[0]["serviceReply"] as? [String: Any])?["call"] as? String,
+            "llm#1"
+        )
+        XCTAssertEqual(result(frames[4])?["count"] as? Int, 1)
+    }
+
+    func testAConcurrentRoundRefusesMixingHostSendsWithServiceOrEnvCommands() throws {
+        let frames = try runLines(AnyTearTest(OrderTest()), [
+            open(1, test: "order"),
+            act(2, #"{"llm":{"call":"llm#1","part":{"kind":"end"}}}"#, calls: 2),
+            act(3, #"{"tag":1}"#),
+            settle(4),
+            act(5, #"{"env":{"kind":"advance","by":{"ms":10}}}"#, calls: 2),
+            act(6, #"{"tag":1}"#),
+            settle(7),
+            close(8),
+        ])
+        XCTAssertEqual(frames.count, 8)
+        for index in 1...2 {
+            XCTAssertEqual(error(frames[index])?["kind"] as? String, "defect")
+            XCTAssertEqual(
+                error(frames[index])?["message"] as? String,
+                "act: a concurrent step can't mix host sends with service replies or environment changes"
+            )
+        }
+        XCTAssertEqual(result(frames[3])?["count"] as? Int, 0)
+        for index in 4...5 {
+            XCTAssertEqual(error(frames[index])?["kind"] as? String, "defect")
+            XCTAssertEqual(
+                error(frames[index])?["message"] as? String,
+                "act: a concurrent step can't mix host sends with service replies or environment changes"
+            )
+        }
+        XCTAssertEqual(result(frames[6])?["count"] as? Int, 0)
+    }
+
+    func testSendIDsAreUniqueAcrossSteps() throws {
+        let frames = try runLines(AnyTearTest(SendIdTest()), [
+            open(1, test: "send-ids"),
+            act(2, #"{"op":"first"}"#),
+            reply(3),
+            act(4, #"{"op":"second"}"#),
+            reply(5),
+        ])
+        func sentId(_ frame: [String: Any]) throws -> String? {
+            let events = try XCTUnwrap(frame["events"] as? [[String: Any]])
+            let data = events.first?["data"] as? [String: Any]
+            return data?["id"] as? String
+        }
+        XCTAssertEqual(try sentId(frames[2]), "app#1")
+        XCTAssertEqual(try sentId(frames[4]), "app#2")
+    }
 }
 
 private final class NullApp: TearHostApp, @unchecked Sendable {
@@ -415,6 +509,72 @@ private struct CommandsTest: TearTest {
     }
 }
 
+private final class OrderApp: TearHostApp, @unchecked Sendable {
+    typealias Action = JSONValue
+    typealias Reply = JSONValue
+    typealias Snap = JSONValue
+
+    private let lock = NSLock()
+    private var count = 0
+
+    init(ctx: HostCtx) {}
+
+    func act(_ action: JSONValue, ctx: HostCtx) throws -> JSONValue {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return .int(Int64(count))
+    }
+
+    func observe(ctx: HostCtx) -> JSONValue? {
+        lock.lock()
+        defer { lock.unlock() }
+        return .object(["count": .int(Int64(count))])
+    }
+}
+
+private struct OrderTest: TearTest {
+    typealias State = Void
+    typealias Action = JSONValue
+
+    func info() -> TestInfo {
+        TestInfo(id: "order", services: ["llm"], hosts: ["app"], concurrency: 2)
+    }
+
+    func hosts() -> [String: AnyTearHost] {
+        ["app": AnyTearHost(OrderApp.self)]
+    }
+
+    func choices(_ w: World<Void>) -> [Choice<JSONValue>] {
+        []
+    }
+
+    func act(_ w: inout World<Void>, _ action: JSONValue) throws {
+        guard case .object(let map) = action else { return }
+        if let llm = map["llm"], case .object(let call) = llm {
+            w.replyService("llm", call["call"]?.stringValue ?? "", call["part"] ?? .null)
+            return
+        }
+        if map["env"] != nil {
+            w.env.advance(10)
+            return
+        }
+        switch map["kind"]?.stringValue {
+        case "service-then-send":
+            w.replyService("llm", "llm#1", .object(["kind": .string("end")]))
+            _ = w.send("app", JSONValue.object(["tag": .int(1)]))
+        case "env-then-send":
+            w.env.advance(10)
+            _ = w.send("app", JSONValue.object(["tag": .int(1)]))
+        case "send-then-service":
+            _ = w.send("app", JSONValue.object(["tag": .int(1)]))
+            w.replyService("llm", "llm#1", .object(["kind": .string("end")]))
+        default:
+            _ = w.send("app", action)
+        }
+    }
+}
+
 private struct FailingReplyTest: TearTest {
     typealias State = Void
     typealias Action = JSONValue
@@ -437,6 +597,31 @@ private struct FailingReplyTest: TearTest {
 
     func reply(_ w: inout World<Void>, _ sent: Sent, _ reply: JSONValue) throws {
         throw TestFailure.mismatch("echo", expected: 1, observed: 2)
+    }
+}
+
+private struct SendIdTest: TearTest {
+    typealias State = Void
+    typealias Action = JSONValue
+
+    func info() -> TestInfo {
+        TestInfo(id: "send-ids", hosts: ["app"])
+    }
+
+    func hosts() -> [String: AnyTearHost] {
+        ["app": AnyTearHost(NullApp.self)]
+    }
+
+    func choices(_ w: World<Void>) -> [Choice<JSONValue>] {
+        []
+    }
+
+    func act(_ w: inout World<Void>, _ action: JSONValue) throws {
+        _ = w.send("app", action)
+    }
+
+    func reply(_ w: inout World<Void>, _ sent: Sent, _ reply: JSONValue) throws {
+        w.emit("sent", .object(["id": .string(sent.id)]))
     }
 }
 
@@ -678,6 +863,210 @@ private extension RightApp {
         lock.lock()
         defer { lock.unlock() }
         return value
+    }
+}
+
+private struct CollectTest: TearTest {
+    typealias State = Void
+    typealias Action = JSONValue
+
+    func info() -> TestInfo {
+        TestInfo(id: "collect", hosts: ["app"])
+    }
+
+    func hosts() -> [String: AnyTearHost] {
+        ["app": AnyTearHost(NullApp.self)]
+    }
+
+    func choices(_ w: World<Void>) -> [Choice<JSONValue>] {
+        []
+    }
+
+    func act(_ w: inout World<Void>, _ action: JSONValue) throws {
+        _ = w.send("app", action)
+    }
+
+    func check(_ w: World<Void>) throws {
+        if w.step == 0 {
+            w.collect("boot")
+            w.collect("boot")
+            w.collect("phase-b", category: "phase")
+        } else {
+            w.collect("after-step")
+            w.collect("after-step")
+        }
+    }
+}
+
+private struct CollectOutsideTest: TearTest {
+    typealias State = Void
+    typealias Action = JSONValue
+    let hook: String
+
+    func info() -> TestInfo {
+        TestInfo(id: "collect-outside", hosts: ["app"])
+    }
+
+    func hosts() -> [String: AnyTearHost] {
+        ["app": AnyTearHost(NullApp.self)]
+    }
+
+    func choices(_ w: World<Void>) -> [Choice<JSONValue>] {
+        if hook == "choices" { w.collect("bad") }
+        return []
+    }
+
+    func act(_ w: inout World<Void>, _ action: JSONValue) throws {
+        if hook == "act" { w.collect("bad") }
+        _ = w.send("app", action)
+    }
+
+    func reply(_ w: inout World<Void>, _ sent: Sent, _ reply: JSONValue) throws {
+        if hook == "reply" { w.collect("bad") }
+    }
+}
+
+private struct CollectCheckTest: TearTest {
+    typealias State = Void
+    typealias Action = JSONValue
+    let mode: String
+
+    func info() -> TestInfo {
+        TestInfo(id: "collect-check", hosts: ["app"])
+    }
+
+    func hosts() -> [String: AnyTearHost] {
+        ["app": AnyTearHost(NullApp.self)]
+    }
+
+    func choices(_ w: World<Void>) -> [Choice<JSONValue>] {
+        []
+    }
+
+    func check(_ w: World<Void>) throws {
+        switch mode {
+        case "invalid-tag":
+            w.collect("")
+        case "long-tag":
+            w.collect(String(repeating: "x", count: 1025))
+        case "invalid-category":
+            w.collect("ok", category: "")
+        case "long-category":
+            w.collect("ok", category: String(repeating: "c", count: 257))
+        case "too-many":
+            for index in 0..<65 { w.collect("label-\(index)") }
+        case "dedup":
+            w.collect("same")
+            w.collect("same")
+            w.collect("same", category: "phase")
+        default:
+            break
+        }
+    }
+}
+
+final class CollectTests: XCTestCase {
+    func testCollectLabelsAppearOnOpenAndCheckReplies() throws {
+        let frames = try runLines(AnyTearTest(CollectTest()), [
+            open(1, test: "collect"),
+            act(2, #"{"op":"one"}"#),
+            reply(3),
+            check(4),
+            check(5),
+        ])
+        let boot = try XCTUnwrap(frames[0]["labels"] as? [[String: Any]])
+        XCTAssertEqual(boot.count, 2, "boot labels are deduplicated and in first-call order")
+        XCTAssertEqual(boot[0]["tag"] as? String, "boot")
+        XCTAssertNil(boot[0]["category"])
+        XCTAssertEqual(boot[1]["tag"] as? String, "phase-b")
+        XCTAssertEqual(boot[1]["category"] as? String, "phase")
+        XCTAssertTrue(try XCTUnwrap(frames[0]["events"] as? [[String: Any]]).isEmpty)
+
+        let step = try XCTUnwrap(frames[3]["labels"] as? [[String: Any]])
+        XCTAssertEqual(step.count, 1)
+        XCTAssertEqual(step[0]["tag"] as? String, "after-step")
+        XCTAssertNil(step[0]["category"])
+        let again = try XCTUnwrap(frames[4]["labels"] as? [[String: Any]])
+        XCTAssertEqual(again.count, 1)
+        XCTAssertEqual(again[0]["tag"] as? String, "after-step")
+    }
+
+    func testRepliesOmitLabelsWhenUnusedAndStayByteIdentical() throws {
+        let raw = runRawLines(AnyTearTest(CounterTest()), [
+            open(1, test: "counter"),
+            act(2, #"{"add":{"n":2}}"#),
+            reply(3),
+            check(4),
+        ])
+        XCTAssertEqual(raw.count, 4)
+        for frame in raw {
+            XCTAssertFalse(frame.contains(#""labels""#), "no labels field when no labels: \(frame)")
+        }
+        let frames = try raw.map { frame -> [String: Any] in
+            let trimmed = String(frame.dropLast())
+            return try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any]
+            )
+        }
+        XCTAssertNil(frames[0]["labels"])
+        XCTAssertNil(frames[3]["labels"])
+    }
+
+    func testCollectOutsideCheckFailsAsDefect() throws {
+        for hook in ["choices", "act", "reply"] {
+            let lines: [String]
+            let failureIndex: Int
+            switch hook {
+            case "choices":
+                lines = [open(1, test: "collect-outside"), choices(2)]
+                failureIndex = 1
+            case "act":
+                lines = [open(1, test: "collect-outside"), act(2, #"{"op":"one"}"#)]
+                failureIndex = 1
+            default:
+                lines = [
+                    open(1, test: "collect-outside"),
+                    act(2, #"{"op":"one"}"#),
+                    reply(3),
+                ]
+                failureIndex = 2
+            }
+            let frames = try runLines(AnyTearTest(CollectOutsideTest(hook: hook)), lines)
+            XCTAssertEqual(frames[failureIndex]["ok"] as? Bool, false, hook)
+            XCTAssertEqual(error(frames[failureIndex])?["kind"] as? String, "defect", hook)
+            XCTAssertEqual(
+                error(frames[failureIndex])?["message"] as? String,
+                "collect is only available in check",
+                hook
+            )
+        }
+    }
+
+    func testCollectValidatesTagsCategoriesAndTheLabelCap() throws {
+        let cases: [(String, String)] = [
+            ("invalid-tag", "collect: tag must be a non-empty string up to 1024 bytes"),
+            ("long-tag", "collect: tag must be a non-empty string up to 1024 bytes"),
+            ("invalid-category", "collect: category must be a non-empty string up to 256 bytes"),
+            ("long-category", "collect: category must be a non-empty string up to 256 bytes"),
+            ("too-many", "collect: more than 64 labels in one check"),
+        ]
+        for (mode, message) in cases {
+            let frames = try runLines(AnyTearTest(CollectCheckTest(mode: mode)), [
+                open(1, test: "collect-check"),
+            ])
+            XCTAssertEqual(frames[0]["ok"] as? Bool, false, mode)
+            XCTAssertEqual(error(frames[0])?["kind"] as? String, "defect", mode)
+            XCTAssertEqual(error(frames[0])?["message"] as? String, message, mode)
+        }
+        let dedup = try runLines(AnyTearTest(CollectCheckTest(mode: "dedup")), [
+            open(1, test: "collect-check"),
+        ])
+        let labels = try XCTUnwrap(dedup[0]["labels"] as? [[String: Any]])
+        XCTAssertEqual(labels.count, 2)
+        XCTAssertEqual(labels[0]["tag"] as? String, "same")
+        XCTAssertNil(labels[0]["category"])
+        XCTAssertEqual(labels[1]["tag"] as? String, "same")
+        XCTAssertEqual(labels[1]["category"] as? String, "phase")
     }
 }
 

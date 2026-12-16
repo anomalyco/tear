@@ -52,6 +52,7 @@ fn main() {
                     concurrency: None,
                     allow_pending: None,
                     processes: None,
+                    cover: None,
                 };
                 reply.outcome = ReplyOutcome::Result(raw(json!({ "tests": [info] })));
             }

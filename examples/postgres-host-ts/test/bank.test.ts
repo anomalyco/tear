@@ -8,7 +8,7 @@ const ROOT = join(import.meta.dir, "..");
 const FILE = "bank.tear.ts";
 const POSTGRES = process.env["TEAR_POSTGRES"];
 
-type BankWorld = Parameters<typeof bankTest.choices>[0];
+type BankWorld = Parameters<NonNullable<typeof bankTest.check>>[0];
 type State = BankWorld["state"];
 
 const sent = <A>(action: A): Sent<A> => ({ id: "bank#1", step: 1, host: "bank", action });
@@ -27,6 +27,7 @@ const world = (state: State, balance: number): BankWorld => ({
   services: {},
   env: noEnv,
   emit() {},
+  collect() {},
 });
 
 function failureName(run: () => void): string | undefined {

@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import type { HostScheduler } from "../index.ts";
 import type { Schedule, ScheduleLog } from "../protocol.ts";
-import { StepScheduler, type StepSchedulerOptions, type TaskRef } from "../schedule.ts";
+import { StepScheduler, type SchedulerProgress, type StepSchedulerOptions, type TaskRef } from "../schedule.ts";
 import type { Ran } from "../system/contract.ts";
 import { raw, rawMacrotask } from "../system/raw.ts";
 import { isRing1Active, tearShm } from "../system/tear-shm.ts";
@@ -452,6 +452,11 @@ export class EffectHostScheduler implements HostScheduler {
   /** The current step's schedule log. */
   log(): ScheduleLog {
     return this.steps.log();
+  }
+
+  /** Cheap scheduling progress counters, without copying the log. */
+  progress(): SchedulerProgress {
+    return this.steps.progress();
   }
 
   /** Ends the trial: open I/O and task labels are dropped too, so none of it reaches the next. */

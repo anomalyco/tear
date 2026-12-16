@@ -1,6 +1,6 @@
 import { type PropContext } from "./engine/context.ts";
 import { validateCoverage } from "./engine/coverage.ts";
-import { type PropertyOptions } from "./engine/profile.ts";
+import { type PropertyOptions, definedPropertyOptions } from "./engine/profile.ts";
 import { type PropertyReport } from "./engine/run-report.ts";
 import {
   type PinnedExample,
@@ -9,6 +9,17 @@ import {
 } from "./engine/runner.ts";
 import { type InferGenTuple } from "./gen/combinators.ts";
 import { Gen } from "./gen/gen-core.ts";
+
+/** Internal hook: merge adapter defaults beneath a Property's .withOptions() values. */
+const optionDefaultsSymbol: unique symbol = Symbol("tear.pbt.optionDefaults");
+
+/** Internal adapter helper; not part of the package's public API. */
+export function withOptionDefaults<Args extends unknown[], Ret>(
+  prop: Property<Args, Ret>,
+  defaults: PropertyOptions,
+): Property<Args, Ret> {
+  return prop[optionDefaultsSymbol](defaults);
+}
 
 export class Property<Args extends unknown[], Ret = void> {
   private readonly gens: readonly Gen<unknown>[];
@@ -81,8 +92,29 @@ export class Property<Args extends unknown[], Ret = void> {
    * Return a new Property with merged configuration defaults (overridden by PBT_* env vars).
    */
   withOptions(opts: PropertyOptions): Property<Args, Ret> {
-    const cover = opts.cover ? { ...this.baseOptions.cover, ...opts.cover } : this.baseOptions.cover;
-    return new Property(this.gens, this.fn, this.examples, { ...this.baseOptions, ...opts, cover });
+    const defined = definedPropertyOptions(opts);
+    const cover = defined.cover
+      ? { ...this.baseOptions.cover, ...defined.cover }
+      : this.baseOptions.cover;
+    return new Property(this.gens, this.fn, this.examples, {
+      ...this.baseOptions,
+      ...defined,
+      cover,
+    });
+  }
+
+  /** @internal Merges `defaults` below the options already set with `.withOptions()`. */
+  [optionDefaultsSymbol](defaults: PropertyOptions): Property<Args, Ret> {
+    const definedDefaults = definedPropertyOptions(defaults);
+    const base = definedPropertyOptions(this.baseOptions);
+    const hasCover = definedDefaults.cover !== undefined || base.cover !== undefined;
+    const cover = { ...definedDefaults.cover, ...base.cover };
+    return new Property(
+      this.gens,
+      this.fn,
+      this.examples,
+      hasCover ? { ...definedDefaults, ...base, cover } : { ...definedDefaults, ...base },
+    );
   }
 
   /**

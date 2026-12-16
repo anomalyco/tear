@@ -53,17 +53,6 @@ sealed class Schedule {
         is Replay -> copy(calls = n)
     }
 
-    /** Whether the schedule asks for anything but the default order. */
-    val isActive: Boolean
-        get() = when (this) {
-            is Strategy -> true
-            is Replay -> replay.isNotEmpty()
-        }
-
-    companion object {
-        /** The default order: no deviations. */
-        fun defaultOrder(): Schedule = Replay(emptyList())
-    }
 }
 
 /** One request's schedules, by stream. A missing stream runs its default order. */
@@ -100,25 +89,6 @@ data class ScheduleLog(
 
     /** A task's name: its label, or its id. */
     fun name(id: String): String = labels[id] ?: id
-
-    /** The number of non-default picks. */
-    fun deviations(): Int = decisions.count { it.pick != 0 }
-
-    /** The deviations, addressed by label and occurrence (with the index as well). */
-    fun addressed(): List<ReplayDecision> {
-        val seen = HashMap<List<String>, Int>()
-        val out = ArrayList<ReplayDecision>()
-        decisions.forEachIndexed { index, decision ->
-            val names = decision.runnable.map { name(it) }
-            val key = names.sorted()
-            val nth = (seen[key] ?: 0) + 1
-            seen[key] = nth
-            if (decision.pick != 0) {
-                out.add(ReplayDecision(at = index, pick = decision.pick, among = names, nth = nth))
-            }
-        }
-        return out
-    }
 }
 
 /** This request's decisions, by stream. The database stream is omitted when it made no decision. */

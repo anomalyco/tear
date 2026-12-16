@@ -106,6 +106,27 @@ public struct ProtocolError: Error, Sendable, Equatable {
 
 // MARK: - Tests and the calls they open
 
+/// One coverage requirement a test declares, as `describe` lists it.
+public struct CoverRequirement: Sendable, Equatable, Encodable {
+    public var label: String
+    public var minPercent: Double
+
+    public init(label: String, minPercent: Double) {
+        self.label = label
+        self.minPercent = minPercent
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label, minPercent
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(label, forKey: .label)
+        try c.encode(minPercent, forKey: .minPercent)
+    }
+}
+
 /// A test a host serves, as `describe` lists it.
 public struct TestInfo: Sendable, Equatable, Encodable {
     public var id: String
@@ -124,11 +145,13 @@ public struct TestInfo: Sendable, Equatable, Encodable {
     /// The processes a run of this test holds: this host process plus any it declares beside
     /// itself (an owned database server, say). Nil is one.
     public var processes: Int?
+    /// Coverage requirements on labels collected in category "events".
+    public var cover: [CoverRequirement]?
 
     public init(
         id: String, description: String? = nil, maxSteps: Int? = nil, bug: String? = nil,
         services: [String]? = nil, hosts: [String] = [], concurrency: Int? = nil,
-        allowPending: Bool? = nil, processes: Int? = nil
+        allowPending: Bool? = nil, processes: Int? = nil, cover: [CoverRequirement]? = nil
     ) {
         self.id = id
         self.description = description
@@ -139,10 +162,11 @@ public struct TestInfo: Sendable, Equatable, Encodable {
         self.concurrency = concurrency
         self.allowPending = allowPending
         self.processes = processes
+        self.cover = cover
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, description, maxSteps, bug, services, hosts, concurrency, allowPending, processes
+        case id, description, maxSteps, bug, services, hosts, concurrency, allowPending, processes, cover
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -212,6 +236,40 @@ public struct TestInfo: Sendable, Equatable, Encodable {
                 )
             }
             try c.encode(processes, forKey: .processes)
+        }
+        if let cover, !cover.isEmpty {
+            var labels = Set<String>()
+            for requirement in cover {
+                guard !requirement.label.isEmpty, requirement.label.utf8.count <= 1024 else {
+                    throw EncodingError.invalidValue(
+                        requirement.label,
+                        EncodingError.Context(
+                            codingPath: c.codingPath,
+                            debugDescription: "a cover label must be a non-empty string of at most 1024 bytes"
+                        )
+                    )
+                }
+                guard labels.insert(requirement.label).inserted else {
+                    throw EncodingError.invalidValue(
+                        requirement.label,
+                        EncodingError.Context(
+                            codingPath: c.codingPath,
+                            debugDescription: "cover labels must be unique"
+                        )
+                    )
+                }
+                guard requirement.minPercent.isFinite,
+                      requirement.minPercent >= 0, requirement.minPercent <= 100 else {
+                    throw EncodingError.invalidValue(
+                        requirement.minPercent,
+                        EncodingError.Context(
+                            codingPath: c.codingPath,
+                            debugDescription: "a cover requirement's 'minPercent' must be finite and 0...100"
+                        )
+                    )
+                }
+            }
+            try c.encode(cover, forKey: .cover)
         }
     }
 }
@@ -896,6 +954,25 @@ struct WireEvent {
     var data: JSONValue
 }
 
+/// A label a check collected, as a reply carries it. The category is nil for "events".
+struct CollectLabel: Sendable, Equatable {
+    var tag: String
+    var category: String?
+
+    init(tag: String, category: String? = nil) {
+        self.tag = tag
+        self.category = category
+    }
+}
+
+private func labelJSON(_ label: CollectLabel) -> String {
+    var text = "{\"tag\":" + json(label.tag)
+    if let category = label.category {
+        text += ",\"category\":" + json(category)
+    }
+    return text + "}"
+}
+
 private func json<T: Encodable>(_ value: T) -> String {
     guard let data = try? makeJSONEncoder().encode(value), let text = String(data: data, encoding: .utf8) else {
         return "null"
@@ -912,6 +989,7 @@ func encodeReply(
     nextTimerNs: UInt64? = nil,
     runtimeLog: ScheduleLog = ScheduleLog(),
     commands: [Command] = [],
+    labels: [CollectLabel] = [],
     state: JSONValue? = nil
 ) -> String {
     var head = "{\"v\":\(protocolVersion),\"id\":\(id)"
@@ -958,6 +1036,9 @@ func encodeReply(
     }
     if let state {
         tail += ",\"state\":" + json(state)
+    }
+    if !labels.isEmpty {
+        tail += ",\"labels\":[" + labels.map(labelJSON).joined(separator: ",") + "]"
     }
     return tail + "}\n"
 }

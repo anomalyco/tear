@@ -57,14 +57,6 @@ export function parseMaxValueChars(raw: string | undefined): number | undefined 
   return Number(trimmed);
 }
 
-function envMaxValueChars(): number | undefined {
-  try {
-    return parseMaxValueChars(process.env.PBT_MAX_VALUE_CHARS);
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Cuts `text` to `maxChars` Unicode scalar values, ending it with `… (N more characters)` (§12.2).
  * `maxChars <= 0` disables the limit.
@@ -176,7 +168,7 @@ export interface FailureReportDetails {
 
 export function formatFailureReport(d: FailureReportDetails): string {
   const lines: string[] = [];
-  const limit = d.maxValueChars ?? envMaxValueChars() ?? DEFAULT_MAX_VALUE_CHARS;
+  const limit = d.maxValueChars ?? DEFAULT_MAX_VALUE_CHARS;
   const show = (v: unknown): string => truncateValueText(formatValue(v), limit);
 
   // 1. Headline

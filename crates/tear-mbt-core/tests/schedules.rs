@@ -40,6 +40,7 @@ impl FakeApp for Poison {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -190,6 +191,7 @@ impl FakeApp for NoScheduler {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -254,6 +256,7 @@ impl FakeApp for SettlePoison {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -418,6 +421,7 @@ impl FakeApp for ActPoison {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 
@@ -668,6 +672,7 @@ impl FakeApp for AuditFirst {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

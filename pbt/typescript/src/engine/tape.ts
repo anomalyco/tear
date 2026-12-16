@@ -37,11 +37,52 @@ export class PlainTape {
     return { kind: "plain", ...this.toBodyJSON() };
   }
 
+  /** Validates atom/span caps, span bounds and pre-order span nesting (§2.5, §7.4). */
+  validate(): void {
+    if (this.atoms.length > MAX_TAPE_ATOMS) {
+      throw new RangeError("atom count exceeds MAX_TAPE_ATOMS");
+    }
+    if (this.spans.length > MAX_TAPE_SPANS) {
+      throw new RangeError("span count exceeds MAX_TAPE_SPANS");
+    }
+    const atomLen = this.atoms.length;
+    const stack: Span[] = [];
+    let prevTopEnd = 0;
+    for (const s of this.spans) {
+      if (s.end < s.start || s.end > atomLen) {
+        throw new RangeError("span out of atom bounds");
+      }
+      while (stack.length > 0 && s.start >= stack[stack.length - 1]!.end) {
+        stack.pop();
+      }
+      const parent = stack[stack.length - 1];
+      if (parent !== undefined) {
+        if (s.start < parent.start || s.end > parent.end) {
+          throw new RangeError("overlapping non-nested span");
+        }
+      } else {
+        if (s.start < prevTopEnd) {
+          throw new RangeError("spans not in pre-order");
+        }
+        prevTopEnd = s.end;
+      }
+      stack.push(s);
+    }
+  }
+
   static fromJSON(json: PlainTapeBodyJson | PlainTapeJson): PlainTape {
     if ("kind" in json && json.kind !== "plain") {
       throw new TypeError("Expected PlainTape kind 'plain', got " + String((json as { kind?: unknown }).kind));
     }
-    return new PlainTape(json.atoms.map((a) => ChoiceAtom.fromJSON(a)), json.spans.map(spanFromJSON));
+    if (json.atoms.length > MAX_TAPE_ATOMS) {
+      throw new RangeError("atom count exceeds MAX_TAPE_ATOMS");
+    }
+    if (json.spans.length > MAX_TAPE_SPANS) {
+      throw new RangeError("span count exceeds MAX_TAPE_SPANS");
+    }
+    const tape = new PlainTape(json.atoms.map((a) => ChoiceAtom.fromJSON(a)), json.spans.map(spanFromJSON));
+    tape.validate();
+    return tape;
   }
 
   /** The atoms as value, width, shrink-toward word triples, as the core reads them. */

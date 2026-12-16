@@ -32,6 +32,7 @@ impl FakeApp for Concurrent {
             concurrency: self.concurrency,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

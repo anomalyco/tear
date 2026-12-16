@@ -38,9 +38,10 @@ use tear_mbt_core::system::EPOCH_NS;
 use tear_mbt_core::tape::HOST_NODE;
 use tear_mbt_core::test::ReplyPart;
 use tear_protocol::{
-    decode_choices_result, decode_describe_result, decode_reassembled_reply, encode_chunked_frame,
-    encode_request, ErrorKind, Event, FailureWire, FrameReassembler, Limits, OpenCall,
-    Reply as WireReply, ReplyError, ReplyOutcome, Request, StepSchedules, TestInfo, TurnBody,
+    check_reply_labels, decode_choices_result, decode_describe_result, decode_reassembled_reply,
+    encode_chunked_frame, encode_request, ErrorKind, Event, FailureWire, FrameReassembler, Limits,
+    OpenCall, Reply as WireReply, ReplyError, ReplyOutcome, Request, StepSchedules, TestInfo,
+    TurnBody,
 };
 
 thread_local! {
@@ -589,6 +590,7 @@ impl<L: HostLink> LinkHost<L> {
         record_wire_reply(&raw);
         let reply = decode_reassembled_reply(&raw, self.limits)
             .map_err(|e| self.fault(op, id, &e.to_string(), true))?;
+        check_reply_labels(op, &reply).map_err(|e| self.fault(op, id, &e.to_string(), true))?;
         if let Some(t) = reply.now_ns {
             self.now_ns = self.now_ns.max(t);
         }
@@ -800,6 +802,7 @@ impl<L: HostLink> LinkHost<L> {
             events: reply.events.clone(),
             log: self.logs(),
             now_ns: Some(now_ns),
+            labels: reply.labels.clone(),
         };
         self.sched.reset();
         self.db_sched.reset();
@@ -1130,6 +1133,7 @@ impl<L: HostLink> LinkHost<L> {
                 state: opt_value(&reply.state),
                 events: reply.events.clone(),
                 log: self.logs(),
+                labels: reply.labels.clone(),
             }),
             ReplyOutcome::Failed(e) if e.kind == ErrorKind::Assert => match &e.failure {
                 Some(failure) => Ok(Checked {
@@ -1137,6 +1141,7 @@ impl<L: HostLink> LinkHost<L> {
                     state: opt_value(&reply.state),
                     events: reply.events.clone(),
                     log: self.logs(),
+                    labels: Vec::new(),
                 }),
                 None => Err(self.fault("check", id, "an assert error carries its failure", false)),
             },

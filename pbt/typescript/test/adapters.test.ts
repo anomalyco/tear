@@ -4,7 +4,7 @@ import { createBunPropTest, propTest as bunPropTest } from "@tear/pbt/bun";
 import { createJestPropTest, type PropTestFn as JestPropTestFn } from "@tear/pbt/jest";
 import { createNodePropTest } from "@tear/pbt/node";
 import { createVitestPropTest, type PropTestFn as VitestPropTestFn } from "@tear/pbt/vitest";
-import { HealthCheckError, PropertyFailureError, collect, gen, property } from "@tear/pbt";
+import { HealthCheckError, PropertyFailureError, collect, decodeToken, gen, property } from "@tear/pbt";
 import {
   escapeRegExp,
   shellQuote,
@@ -91,6 +91,95 @@ describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/je
       throw new Error("should not execute when skipped");
     }),
   );
+
+  test("adapters keep withOptions({testFile}) when the runner has no test file", async () => {
+    const registered: { name: string; fn: () => Promise<void> }[] = [];
+    const hostFn = Object.assign(
+      (name: string, fn: () => Promise<void>) => {
+        registered.push({ name, fn });
+      },
+      { skip: () => {}, only: () => {}, todo: () => {} },
+    );
+    const pTest = createBunPropTest(hostFn);
+    pTest(
+      "base-file",
+      { seed: 1n, maxRuns: 1, failureDir: "none", env: {} },
+      property(gen.constant(1), () => {
+        throw new Error("boom");
+      }).withOptions({ testFile: "tests/base.test.ts" }),
+    );
+    let caught: unknown;
+    try {
+      await registered[0]!.fn();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PropertyFailureError);
+    expect(decodeToken((caught as PropertyFailureError).token!).identity?.file).toBe(
+      "tests/base.test.ts",
+    );
+  });
+
+  test("adapter runner defaults sit below withOptions, which sits below explicit per-call options", async () => {
+    const registered: { name: string; fn: () => Promise<void> }[] = [];
+    const hostFn = Object.assign(
+      (testName: string, fn: () => Promise<void>) => {
+        registered.push({ name: testName, fn });
+      },
+      { skip: () => {}, only: () => {}, todo: () => {} },
+    );
+    const pTest = createBunPropTest(hostFn);
+    const base = () =>
+      property(gen.constant(1), () => {
+        throw new Error("boom");
+      }).withOptions({
+        name: "base-name",
+        testId: "base-id",
+        title: "base-title",
+        testFile: "tests/base.test.ts",
+      });
+    pTest("runner-name", { seed: 1n, maxRuns: 1, failureDir: "none", env: {} }, base());
+    pTest(
+      "runner-name",
+      {
+        seed: 1n,
+        maxRuns: 1,
+        failureDir: "none",
+        env: {},
+        name: "call-name",
+        testId: "call-id",
+        title: "call-title",
+        testFile: "tests/call.test.ts",
+      },
+      base(),
+    );
+
+    const run = async (index: number): Promise<PropertyFailureError> => {
+      let caught: unknown;
+      try {
+        await registered[index]!.fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(PropertyFailureError);
+      return caught as PropertyFailureError;
+    };
+
+    expect(registered.map((r) => r.name)).toEqual(["runner-name", "runner-name"]);
+    const baseErr = await run(0);
+    expect(baseErr.details.testName).toBe("base-name");
+    expect(baseErr.details.propertyTitle).toBe("base-title");
+    const baseIdentity = decodeToken(baseErr.token!).identity;
+    expect(baseIdentity?.name).toBe("base-id");
+    expect(baseIdentity?.file).toBe("tests/base.test.ts");
+
+    const callErr = await run(1);
+    expect(callErr.details.testName).toBe("call-name");
+    expect(callErr.details.propertyTitle).toBe("call-title");
+    const callIdentity = decodeToken(callErr.token!).identity;
+    expect(callIdentity?.name).toBe("call-id");
+    expect(callIdentity?.file).toBe("tests/call.test.ts");
+  });
 
   test("vitest and jest adapters execute all 5 phases, coverage checks, and format framework replay commands", async () => {
     const runCapturedSuite = async (

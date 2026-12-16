@@ -9,7 +9,12 @@ import {
 } from "./context.ts";
 import { type CoverageResult, validateCoverage } from "./coverage.ts";
 import { FailureFile, resolveFailureDir } from "./failure-db.ts";
-import { type PropertyOptions, type ResolvedRunConfig, resolveRunConfig } from "./profile.ts";
+import {
+  type PropertyOptions,
+  type ResolvedRunConfig,
+  definedPropertyOptions,
+  resolveRunConfig,
+} from "./profile.ts";
 import { type HealthCheckCode, HealthCheckError, PropertyFailureError } from "./report.ts";
 import { type PropertyReport, failureSummary } from "./run-report.ts";
 import { ChoiceSource, FilterRejectedError, OverrunAbortError } from "./source.ts";
@@ -313,11 +318,12 @@ export function executePlainProperty<Args extends unknown[]>(
   spec: PlainPropertySpec<Args>,
   opts?: PropertyOptions,
 ): PropertyReport | Promise<PropertyReport> {
-  const cfg = resolveRunConfig({ ...spec.baseOptions, ...opts });
+  const definedOpts = definedPropertyOptions(opts);
+  const cfg = resolveRunConfig({ ...spec.baseOptions, ...definedOpts });
   if (cfg.replayToken !== null && cfg.replayFromEnv) {
     claimReplayToken(cfg.replayToken, cfg.testId, cfg.testFile);
   }
-  const coverage = validateCoverage({ ...spec.baseOptions.cover, ...opts?.cover });
+  const coverage = validateCoverage({ ...spec.baseOptions.cover, ...definedOpts.cover });
   return new PropertyDriver(spec, cfg, coverage).start();
 }
 

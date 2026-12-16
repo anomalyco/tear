@@ -239,6 +239,8 @@ pub struct Opened {
     pub log: Option<StreamLogs>,
     /// The host's clock once open, when it runs ahead of the request's.
     pub now_ns: Option<u64>,
+    /// Labels the host's boot check collected inside `open`.
+    pub labels: Vec<tear_protocol::Label>,
 }
 
 /// What `choices` offered.
@@ -294,6 +296,7 @@ pub struct Checked {
     pub state: Option<Value>,
     pub events: Vec<Event>,
     pub log: Option<StreamLogs>,
+    pub labels: Vec<tear_protocol::Label>,
 }
 
 /// The answer to a [`Need`].

@@ -73,6 +73,7 @@ impl HostAdapter for DbHost {
                 concurrency: None,
                 allow_pending: None,
                 processes: None,
+                cover: None,
             }])),
             Need::Open { bug, .. } => {
                 self.bug = bug.as_deref() == Some(BUG);
@@ -180,6 +181,7 @@ impl HostAdapter for StuckHost {
                 concurrency: None,
                 allow_pending: None,
                 processes: None,
+                cover: None,
             }])),
             Need::Open { .. } => {
                 self.acted = false;

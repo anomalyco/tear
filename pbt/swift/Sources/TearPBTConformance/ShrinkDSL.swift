@@ -255,7 +255,7 @@ func handleShrinkingCase(_ c: JSONValue) throws -> JSONValue {
     )
     let secondaryVals = shrinkRes.secondary.map { encodeDSLValue($0.value, genKind: genKind) }
 
-    let minimalToken = encodeToken(seed: foundRunSeed, plainTape: shrinkRes.bestTape)
+    let minimalToken = try encodeToken(seed: foundRunSeed, plainTape: shrinkRes.bestTape)
     return .object([
         "minimalValue": encodeDSLValue(shrinkRes.bestValue, genKind: genKind),
         "minimalTape": tapeToJSON(shrinkRes.bestTape),

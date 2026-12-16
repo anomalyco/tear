@@ -1,7 +1,7 @@
 //! [`StdEnv`]: the [`RunEnv`] a property runs in under `cargo test` (see the crate docs).
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, Read, Write};
@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tear_pbt_core::failure_db::{sanitize_test_id, sort_entries};
+use tear_pbt_core::failure_db::{merge_into, prune_into, sanitize_test_id, sort_entries};
 use tear_pbt_core::runner::profile::{parse_max_runs, parse_seed_str, EnvOverrides};
 use tear_pbt_core::runner::report::parse_max_value_chars;
 use tear_pbt_core::runner::{
     resolve_cargo_target, CargoReplay, CargoTarget, DeclaredTarget, ShrinkPanicGuard, TargetKind,
 };
-use tear_pbt_core::{FailureDbEntry, FailureStore, RunEnv};
+use tear_pbt_core::{FailureDbEntry, FailureOrigin, FailureStore, RunEnv};
 
 /// The Phase 3 wall-clock budget the `cargo test` environment gives a run, per run of the
 /// `pr` profile: 300 ms, its 30s budget spread over its 100 runs. A raised run count
@@ -75,15 +75,21 @@ fn claim_replay_token(token: &str, test_id: &str) -> Result<(), String> {
 impl RunEnv for StdEnv {
     fn overrides(&mut self) -> Result<EnvOverrides, String> {
         let replay_token = var("PBT_REPLAY");
-        let seed = var("PBT_SEED").map(|s| parse_seed_str(&s)).transpose()?;
+        // PBT_SEED and PBT_MAX_RUNS are ignored under PBT_REPLAY (§12.1), even when invalid.
+        let (seed, max_runs) = if replay_token.is_some() {
+            (None, None)
+        } else {
+            let seed = var("PBT_SEED").map(|s| parse_seed_str(&s)).transpose()?;
+            let max_runs = match std::env::var("PBT_MAX_RUNS") {
+                Ok(raw) => parse_max_runs(&raw)?,
+                Err(_) => None,
+            };
+            (seed, max_runs)
+        };
         let show_stats =
             var("PBT_STATS").is_some_and(|t| t == "1" || t.eq_ignore_ascii_case("true"));
         let max_value_chars = match std::env::var("PBT_MAX_VALUE_CHARS") {
             Ok(raw) => parse_max_value_chars(&raw)?,
-            Err(_) => None,
-        };
-        let max_runs = match std::env::var("PBT_MAX_RUNS") {
-            Ok(raw) => parse_max_runs(&raw)?,
             Err(_) => None,
         };
         Ok(EnvOverrides {
@@ -328,13 +334,33 @@ fn read_entries(path: &Path) -> Vec<FailureDbEntry> {
     let Ok(file) = fs::File::open(path) else {
         return Vec::new();
     };
-    io::BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str::<FailureDbEntry>(line.trim()).ok())
-        .filter(|e| e.v == 1)
-        .collect()
+    let mut reader = io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut entries = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                if let Ok(entry) = serde_json::from_str::<FailureDbEntry>(line.trim()) {
+                    if entry.v == 1 {
+                        entries.push(entry);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    entries
 }
+
+// Atomic rename protects readers, but parallel cargo test threads could both read the old entries
+// and overwrite each other's updates. Serialize every read-modify-write across FileStore instances
+// in this process.
+static SAVE: Mutex<()> = Mutex::new(());
 
 impl FailureStore for FileStore {
     fn load(&mut self, test_id: &str) -> Vec<FailureDbEntry> {
@@ -348,10 +374,6 @@ impl FailureStore for FileStore {
 
     fn save(&mut self, test_id: &str, entries: &[FailureDbEntry]) -> Option<String> {
         let path = self.path(test_id);
-        // Atomic rename protects readers, but parallel cargo test threads could both read
-        // the old entries and overwrite each other's updates. Serialize the whole
-        // read-modify-write, including pruning, across FileStore instances in this process.
-        static SAVE: Mutex<()> = Mutex::new(());
         let _guard = SAVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Keep entries another test id left in this shared file; `entries` replaces only this
         // test's own.
@@ -374,6 +396,45 @@ impl FailureStore for FileStore {
         sort_entries(&mut all);
         write_entries_atomic(&self.dir, &path, &all).ok()?;
         Some(path.display().to_string())
+    }
+
+    fn merge(
+        &mut self,
+        test_id: &str,
+        updates: &[FailureDbEntry],
+        stale: &BTreeSet<FailureOrigin>,
+    ) -> Option<String> {
+        let path = self.path(test_id);
+        let _guard = SAVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut all = read_entries(&path);
+        merge_into(&mut all, updates, stale);
+        if all.is_empty() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        fs::create_dir_all(&self.dir).ok()?;
+        write_entries_atomic(&self.dir, &path, &all).ok()?;
+        Some(path.display().to_string())
+    }
+
+    fn prune(&mut self, test_id: &str, passed_tokens: &BTreeSet<String>) -> bool {
+        let path = self.path(test_id);
+        let _guard = SAVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut all = read_entries(&path);
+        let changed = prune_into(&mut all, test_id, passed_tokens);
+        if !changed {
+            return false;
+        }
+        if all.is_empty() {
+            if fs::remove_file(&path).is_err() {
+                return false;
+            }
+        } else if fs::create_dir_all(&self.dir).is_err()
+            || write_entries_atomic(&self.dir, &path, &all).is_err()
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -599,5 +660,140 @@ name = "esc\"aped"
         // A path that names no file in the package.
         assert_eq!(package_relative(&pkg, "crates/other/src/lib.rs"), None);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    fn test_entry(test_id: &str, origin: FailureOrigin, value: u64) -> FailureDbEntry {
+        FailureDbEntry {
+            v: 1,
+            test_id: test_id.to_owned(),
+            origin,
+            token: tear_pbt_core::encode_token(
+                3,
+                &tear_pbt_core::PlainTape::new(
+                    vec![tear_pbt_core::ChoiceAtom::new(value, 1001, 0)],
+                    Vec::new(),
+                ),
+            ),
+            flaky: false,
+            recorded_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn filestore_merge_updates_stale_and_preserves_colliding_test_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "tear-pbt-filestore-merge-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = FileStore { dir: dir.clone() };
+        let origin = FailureOrigin::plain_assertion();
+        let a_old = test_entry("a::b", origin.clone(), 5);
+        let b_keep = test_entry("a_b", origin.clone(), 7);
+        assert_eq!(
+            sanitize_test_id("a::b"),
+            sanitize_test_id("a_b"),
+            "ids must collide on one file"
+        );
+
+        store.save("a::b", &[a_old]);
+        store.save("a_b", std::slice::from_ref(&b_keep));
+
+        // Update is NOT simpler (50 > 5), so only the stale origin causes replacement.
+        let a_upd = test_entry("a::b", origin.clone(), 50);
+        let mut stale = BTreeSet::new();
+        stale.insert(origin);
+        let saved = store.merge("a::b", std::slice::from_ref(&a_upd), &stale);
+
+        let expected_path = store.path("a::b");
+        assert_eq!(
+            saved.as_deref(),
+            Some(expected_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(store.load("a::b"), vec![a_upd]);
+        assert_eq!(store.load("a_b"), vec![b_keep]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filestore_prune_drops_matched_and_leaves_unmatched_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "tear-pbt-filestore-prune-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = FileStore { dir: dir.clone() };
+        let op1 = FailureOrigin::new("default", "op1", "assertionFailed");
+        let op2 = FailureOrigin::new("default", "op2", "assertionFailed");
+
+        let a1 = test_entry("a::b", op1.clone(), 5);
+        let a2 = test_entry("a::b", op2, 9);
+        let b1 = test_entry("a_b", op1, 5);
+        store.save("a::b", &[a1.clone(), a2.clone()]);
+        store.save("a_b", std::slice::from_ref(&b1));
+
+        let mut passed = BTreeSet::new();
+        passed.insert(a1.token);
+        assert!(store.prune("a::b", &passed));
+        assert_eq!(store.load("a::b"), vec![a2]);
+        assert_eq!(store.load("a_b"), vec![b1]);
+
+        let path = store.path("a::b");
+        let bytes_before = fs::read(&path).expect("seeded file exists");
+        let mtime_before = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("file mtime");
+
+        let mut unmatched = BTreeSet::new();
+        unmatched.insert("tpbt2_does_not_exist".to_owned());
+        assert!(!store.prune("a::b", &unmatched));
+
+        let bytes_after = fs::read(&path).expect("file still exists");
+        let mtime_after = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("file mtime");
+        assert_eq!(bytes_after, bytes_before);
+        assert_eq!(mtime_after, mtime_before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn filestore_prune_reports_failure_when_the_db_file_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "tear-pbt-filestore-prune-rmfail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = FileStore { dir: dir.clone() };
+        let origin = FailureOrigin::new("default", "op", "assertionFailed");
+        let entry = test_entry("a::b", origin, 5);
+        store.save("a::b", std::slice::from_ref(&entry));
+        assert!(store.path("a::b").exists(), "seeded db file exists");
+
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&dir, perms.clone()).unwrap();
+
+        let mut passed = BTreeSet::new();
+        passed.insert(entry.token.clone());
+        let pruned = store.prune("a::b", &passed);
+        assert!(
+            !pruned,
+            "prune must report failure when the last entry's file cannot be removed"
+        );
+        assert_eq!(
+            store.load("a::b"),
+            vec![entry],
+            "the passing entry must survive a failed prune"
+        );
+
+        perms.set_mode(0o755);
+        fs::set_permissions(&dir, perms).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

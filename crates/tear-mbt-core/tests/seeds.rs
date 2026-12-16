@@ -30,6 +30,7 @@ impl FakeApp for Walk {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

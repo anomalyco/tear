@@ -107,7 +107,7 @@ When there's no single failing run to replay, as with `InsufficientCoverage` or 
   Replay seed:      PBT_SEED=1879948880498891410 bun test -t 'decode\(encode\(s\)\) returns s$'
 ```
 
-The `seed` in the verdict is always the campaign's **master seed**, the same value the property report's `seed` field carries. Even when a token replays the failing case, `PBT_SEED=<that seed>` reruns the whole campaign from the start and reaches the same failure; the token's own seed is the failing trial's, derived from the master seed. A failure that replays from a saved `.tear-failures/` token in phase 2 reports the seed of that run too (`PBT_SEED` doesn't choose what phase 2 replays: only an explicit `PBT_REPLAY` token does that).
+For an ordinary run, including a failure that replays from a saved `.tear-failures/` token in phase 2, the `seed` in the verdict is the campaign's **master seed**, the same value the property report's `seed` field carries. Under `PBT_REPLAY` it is the token's own seed, the failing trial's seed, derived from the master seed. Either way, `PBT_SEED=<the campaign's master seed>` reruns the whole campaign from the start and reaches the same failure (`PBT_SEED` doesn't choose what phase 2 replays: only an explicit `PBT_REPLAY` token does that).
 
 ## The failure database
 

@@ -315,6 +315,84 @@ final class ProtocolTests: XCTestCase {
         XCTAssertThrowsError(try makeJSONEncoder().encode(HeaderValue.many(["alone"])))
     }
 
+    func testReplyLabelsComeAfterStateAndOmitEventsCategory() throws {
+        let line = encodeReply(
+            id: 10, node: "app", outcome: .result(.null),
+            commands: [.env(action: .object(["kind": .string("hold")]))],
+            labels: [
+                CollectLabel(tag: "rewrite-interrupted"),
+                CollectLabel(tag: "phase-b", category: "phase"),
+            ],
+            state: .object(["ok": .bool(true)])
+        )
+        let reply = try replyObject(line)
+        let labels = try XCTUnwrap(reply["labels"] as? [[String: Any]])
+        XCTAssertEqual(labels.count, 2)
+        XCTAssertEqual(labels[0]["tag"] as? String, "rewrite-interrupted")
+        XCTAssertNil(labels[0]["category"], "the default events category is omitted")
+        XCTAssertEqual(labels[1]["tag"] as? String, "phase-b")
+        XCTAssertEqual(labels[1]["category"] as? String, "phase")
+        let commandsAt = try XCTUnwrap(line.range(of: #""commands""#))
+        let labelsAt = try XCTUnwrap(line.range(of: #""labels""#))
+        let stateAt = try XCTUnwrap(line.range(of: #""state""#))
+        XCTAssertLessThan(commandsAt.lowerBound, stateAt.lowerBound)
+        XCTAssertLessThan(stateAt.lowerBound, labelsAt.lowerBound)
+
+        let plain = encodeReply(id: 11, node: "app", outcome: .plain)
+        XCTAssertEqual(
+            plain,
+            #"{"v":4,"id":11,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{"app":null},"events":[],"done":[],"decisions":{"platform":{"decisions":[],"forced":0},"runtime":{"decisions":[],"forced":0}},"nodes":[]}"# + "\n",
+            "a reply without labels stays byte-identical to before"
+        )
+        XCTAssertEqual(plain, encodeReply(id: 11, node: "app", outcome: .plain, labels: []))
+    }
+
+    func testCoverEncodesInOrderAndValidates() throws {
+        let info = TestInfo(
+            id: "a", hosts: ["app"],
+            cover: [
+                CoverRequirement(label: "rewrite-interrupted", minPercent: 5),
+                CoverRequirement(label: "idle", minPercent: 0.5),
+                CoverRequirement(label: String(repeating: "x", count: 1024), minPercent: 100),
+            ]
+        )
+        let encoded = try XCTUnwrap(try encode(info) as? [String: Any])
+        let cover = try XCTUnwrap(encoded["cover"] as? [[String: Any]])
+        XCTAssertEqual(cover.count, 3)
+        XCTAssertEqual(cover[0]["label"] as? String, "rewrite-interrupted")
+        XCTAssertEqual(cover[0]["minPercent"] as? Double, 5)
+        XCTAssertEqual(cover[1]["minPercent"] as? Double, 0.5)
+        XCTAssertEqual(cover[2]["minPercent"] as? Double, 100)
+
+        let noCover = try XCTUnwrap(try encode(TestInfo(id: "a", hosts: ["app"])) as? [String: Any])
+        XCTAssertNil(noCover["cover"], "absent cover is omitted")
+        let emptyCover = try XCTUnwrap(
+            try encode(TestInfo(id: "a", hosts: ["app"], cover: [])) as? [String: Any]
+        )
+        XCTAssertNil(emptyCover["cover"], "empty cover is omitted")
+
+        for bad in [
+            TestInfo(id: "a", hosts: ["app"], cover: [CoverRequirement(label: "", minPercent: 5)]),
+            TestInfo(
+                id: "a", hosts: ["app"],
+                cover: [CoverRequirement(label: String(repeating: "x", count: 1025), minPercent: 5)]
+            ),
+            TestInfo(
+                id: "a", hosts: ["app"],
+                cover: [
+                    CoverRequirement(label: "same", minPercent: 5),
+                    CoverRequirement(label: "same", minPercent: 6),
+                ]
+            ),
+            TestInfo(id: "a", hosts: ["app"], cover: [CoverRequirement(label: "x", minPercent: -1)]),
+            TestInfo(id: "a", hosts: ["app"], cover: [CoverRequirement(label: "x", minPercent: 101)]),
+            TestInfo(id: "a", hosts: ["app"], cover: [CoverRequirement(label: "x", minPercent: .nan)]),
+            TestInfo(id: "a", hosts: ["app"], cover: [CoverRequirement(label: "x", minPercent: .infinity)]),
+        ] {
+            XCTAssertThrowsError(try encode(bad), "\(bad)")
+        }
+    }
+
     func testChunkEnvelopesAreVersionFour() throws {
         let frame = String(repeating: "x", count: 600) + "\n"
         let lines = try encodeChunkedFrame(frame, streamId: 1, maxFrameBytes: 200)

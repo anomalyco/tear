@@ -6,9 +6,10 @@
 //! the environment for `cargo test`: `PBT_*` variables, failures saved in `.tear-failures/`, OS
 //! entropy, the clock and stdout.
 
-use crate::failure_db::FailureDbEntry;
+use crate::failure_db::{FailureDbEntry, FailureOrigin};
 use crate::runner::cargo_target::{CargoReplay, CargoTarget};
 use crate::runner::profile::EnvOverrides;
+use std::collections::BTreeSet;
 use std::panic::Location;
 
 /// Where a run's failures are kept between runs, by test id.
@@ -18,6 +19,21 @@ pub trait FailureStore {
     /// Replaces the entries saved for `test_id` (none: forgets it). Returns where they were
     /// saved, for the failure report.
     fn save(&mut self, test_id: &str, entries: &[FailureDbEntry]) -> Option<String>;
+    /// Applies updates under one read-modify-write (issue #172). `None` = not supported; the caller
+    /// falls back to load + merge_entries + save.
+    fn merge(
+        &mut self,
+        _test_id: &str,
+        _updates: &[FailureDbEntry],
+        _stale: &BTreeSet<FailureOrigin>,
+    ) -> Option<String> {
+        None
+    }
+    /// Drops passed tokens under one read-modify-write; true when it applied and dropped any.
+    /// `false` = not supported or nothing dropped; the caller falls back to load + prune_entries + save.
+    fn prune(&mut self, _test_id: &str, _passed_tokens: &BTreeSet<String>) -> bool {
+        false
+    }
 }
 
 /// Silences panic messages while the shrinker re-runs a failure, until it is dropped.

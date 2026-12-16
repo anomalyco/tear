@@ -2,6 +2,7 @@ package dev.tear.host.wire
 
 import dev.tear.host.json.JsonArray
 import dev.tear.host.json.JsonBool
+import dev.tear.host.json.JsonDouble
 import dev.tear.host.json.JsonLong
 import dev.tear.host.json.JsonNull
 import dev.tear.host.json.JsonObject
@@ -21,6 +22,7 @@ object ReplyCodec {
     fun encode(id: Long, payload: ReplyPayload): String {
         checkId(id)
         validateCommands(payload.commands, id)
+        validateLabels(payload.labels, id)
         payload.state?.let { validateRaw(it, id) }
 
         val map = LinkedHashMap<String, JsonValue>()
@@ -33,10 +35,6 @@ object ReplyCodec {
             is ReplyOutcome.Result -> {
                 map["ok"] = JsonBool(true)
                 map["result"] = outcome.value
-            }
-            is ReplyOutcome.Pending -> {
-                map["ok"] = JsonBool(true)
-                map["pending"] = JsonBool(true)
             }
             is ReplyOutcome.Failed -> {
                 map["ok"] = JsonBool(false)
@@ -56,6 +54,9 @@ object ReplyCodec {
         }
         payload.nowNs?.let { map["nowNs"] = JsonString(it.toString()) }
         payload.state?.let { map["state"] = it }
+        if (payload.labels.isNotEmpty()) {
+            map["labels"] = encodeLabels(payload.labels)
+        }
         return JsonWriter.write(JsonObject(map)) + "\n"
     }
 
@@ -98,6 +99,22 @@ object ReplyCodec {
         info.processes?.let {
             if (it < 1) refuse(null, "describe result: test \"" + info.id + "\" has 'processes' 0")
             map["processes"] = JsonLong(it.toLong())
+        }
+        info.cover?.let { cover ->
+            if (cover.isNotEmpty()) {
+                validateCover(info.id, cover)?.let { refuse(null, it) }
+                map["cover"] = JsonArray(
+                    cover.map { requirement ->
+                        val percent = if (requirement.minPercent == 0.0) 0.0 else requirement.minPercent
+                        JsonObject(
+                            linkedMapOf(
+                                "label" to JsonString(requirement.label),
+                                "minPercent" to JsonDouble(percent),
+                            ),
+                        )
+                    },
+                )
+            }
         }
         return JsonObject(map)
     }
@@ -143,6 +160,39 @@ object ReplyCodec {
         JsonObject(linkedMapOf("choices" to JsonArray(choices.map { encodeChoiceWire(it) })))
 
     // ---------------------------------------------------------------------------------------
+
+    private fun encodeLabels(labels: List<LabelWire>): JsonArray =
+        JsonArray(
+            labels.map { label ->
+                val map = LinkedHashMap<String, JsonValue>()
+                map["tag"] = JsonString(label.tag)
+                val category = normalizedCategory(label.category)
+                if (category != null) map["category"] = JsonString(category)
+                JsonObject(map)
+            },
+        )
+
+    private fun validateLabels(labels: List<LabelWire>, id: Long?) {
+        if (labels.size > 64) refuse(id, "reply: more than 64 labels in one reply")
+        val seen = HashSet<Pair<String?, String>>()
+        for ((index, label) in labels.withIndex()) {
+            if (label.tag.isEmpty() || utf8Bytes(label.tag) > 1024) {
+                refuse(id, "reply: labels[" + index + "]: tag must be a non-empty string up to 1024 bytes")
+            }
+            val category = normalizedCategory(label.category)
+            if (category != null && (category.isEmpty() || utf8Bytes(category) > 256)) {
+                refuse(id, "reply: labels[" + index + "]: category must be a non-empty string up to 256 bytes")
+            }
+            if (!seen.add(category to label.tag)) {
+                refuse(id, "reply: labels[" + index + "]: label is given twice")
+            }
+        }
+    }
+
+    private fun normalizedCategory(category: String?): String? =
+        if (category == null || category == "events") null else category
+
+    private fun utf8Bytes(text: String): Int = text.toByteArray(Charsets.UTF_8).size
 
     private fun encodeError(error: ReplyError, id: Long): JsonObject {
         when (error.kind) {

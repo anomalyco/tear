@@ -109,6 +109,7 @@ where
         named,
         caller,
         replay_cmd: Some(replay_cmd),
+        replay_cmd_explicit: false,
         cargo_replay,
         property_id: "default".to_owned(),
         title: String::new(),
@@ -206,7 +207,10 @@ pub struct Property<G: PropInput, F, E = NoEnv, K = SyncBody> {
     named: bool,
     caller: &'static std::panic::Location<'static>,
     pub(crate) replay_cmd: Option<String>,
-    /// How `#[tear_pbt::test]` replays this test, once the environment names its target.
+    /// Whether `replay_command(...)` set `replay_cmd` explicitly.
+    replay_cmd_explicit: bool,
+    /// How `#[tear_pbt::test]` or a plain `#[test]` replays this test, once the environment
+    /// names its target.
     cargo_replay: Option<CargoReplay>,
     property_id: String,
     title: String,
@@ -241,6 +245,7 @@ where
 
     pub fn replay_command(mut self, cmd: impl Into<String>) -> Self {
         self.replay_cmd = Some(cmd.into());
+        self.replay_cmd_explicit = true;
         self.cargo_replay = None;
         self
     }
@@ -400,6 +405,7 @@ where
             named: self.named,
             caller: self.caller,
             replay_cmd: self.replay_cmd,
+            replay_cmd_explicit: self.replay_cmd_explicit,
             cargo_replay: self.cargo_replay,
             property_id: self.property_id,
             title: self.title,
@@ -487,6 +493,14 @@ where
     /// gets its target later, and only for a failure ([`Self::report_replay_command`]).
     fn identify<Env: RunEnv + ?Sized>(&mut self, env: &mut Env) {
         if self.named {
+            // A named property keeps its id and any explicit replay command, but a plain
+            // `#[test]` named with `.id()` still needs cargo identity for a runnable command.
+            if self.cargo_replay.is_none() && !self.replay_cmd_explicit {
+                if let Some((_, replay)) = env.cargo_identity(self.caller) {
+                    self.replay_cmd = Some(replay.command(None));
+                    self.cargo_replay = Some(replay);
+                }
+            }
             return;
         }
         if let Some((id, replay)) = env.cargo_identity(self.caller) {
@@ -761,6 +775,22 @@ where
     async fn save_failures(&mut self, entries: Vec<FailureDbEntry>) -> Option<String> {
         let store = self.env.store(self.store_location)?;
         store.save(self.test_id, &entries)
+    }
+
+    async fn merge_failures(
+        &mut self,
+        updates: &[FailureDbEntry],
+        stale: &BTreeSet<FailureOrigin>,
+    ) -> Option<String> {
+        let store = self.env.store(self.store_location)?;
+        store.merge(self.test_id, updates, stale)
+    }
+
+    async fn prune_failures(&mut self, passed_tokens: &BTreeSet<String>) -> bool {
+        let Some(store) = self.env.store(self.store_location) else {
+            return false;
+        };
+        store.prune(self.test_id, passed_tokens)
     }
 
     async fn timestamp(&mut self) -> String {
@@ -1237,5 +1267,34 @@ mod replay_target_tests {
             Some("cargo test -p my-pkg --test it-one attr_prop -- --exact")
         );
         assert_eq!(env.lookups, 2, "one lookup per failure report");
+    }
+
+    #[test]
+    fn a_named_plain_property_keeps_its_id_and_resolves_the_cargo_target() {
+        let mut env = CountingEnv::default();
+        property(crate::gen::i32_range(0..=100), |_cx, _x| {})
+            .id("custom_passing")
+            .failure_dir("none")
+            .run_in(&mut env)
+            .expect("the property passes");
+        assert_eq!(
+            env.lookups, 0,
+            "a passing named property must not look up its replay target"
+        );
+
+        let failed = property(crate::gen::i32_range(0..=100), |_cx, x| {
+            crate::prop_assert!(x < 10);
+        })
+        .id("custom_plain_id")
+        .failure_dir("none")
+        .run_in(&mut env)
+        .expect_err("the planted bug fails");
+        assert_eq!(failed.test_id, "custom_plain_id");
+        assert_eq!(
+            failed.replay_cmd.as_deref(),
+            Some("cargo test -p my-pkg --test it-one plain_prop -- --exact"),
+            "a named plain property still resolves its cargo target and test filter"
+        );
+        assert_eq!(env.lookups, 1, "one lookup for the failure report");
     }
 }

@@ -240,6 +240,7 @@ impl Test for GitTest {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

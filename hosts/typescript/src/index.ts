@@ -5,6 +5,7 @@
  */
 export { type Channel, type Dialed, channelFds, dial, openChannel, serveChannel } from "./channel.ts";
 export { ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "./protocol.ts";
+export type { CollectLabel, CoverRequirement } from "./system/protocol.ts";
 export type { TimerKind, VirtualHostClock } from "./virtual-clock.ts";
 export { TASK_EPOCH_MS, TaskHostScheduler, type TaskHostSchedulerOptions } from "./tasks.ts";
 export { declareExtraProcesses, extraProcesses } from "./processes.ts";
@@ -24,6 +25,7 @@ export {
   type ActOutcome,
   type ActionOf,
   type AppOf,
+  type CheckWorld,
   type EnvPort,
   type Host,
   type HostCtx,

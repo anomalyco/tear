@@ -257,6 +257,7 @@ impl Test for StreamRaceTest {
             concurrency: Some(2),
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

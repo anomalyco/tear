@@ -57,6 +57,26 @@ describe("dial target", () => {
     }
   });
 
+  // The hello is JSON tear reads as text: a name or token cut inside an emoji is refused before dialing.
+  test("a name or token holding half a character is refused, and nothing is dialed", async () => {
+    const server = createServer();
+    let dialed = 0;
+    server.on("connection", (socket) => {
+      dialed++;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const target = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const cut = "main\u{1F44B}".slice(0, 5);
+    try {
+      await expect(dial(target, cut, undefined)).rejects.toThrow(`dial: the host's name holds half a character (a lone surrogate): "main\\ud83d"`);
+      await expect(dial(target, "main", cut)).rejects.toThrow(`dial: the host's token holds half a character (a lone surrogate): "main\\ud83d"`);
+      expect(dialed).toBe(0);
+    } finally {
+      server.close();
+    }
+  });
+
   test("a loopback address is still TCP, and anything else is refused", async () => {
     const refused = await dial("192.168.1.1:1", "main").then(
       () => undefined,

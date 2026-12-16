@@ -1,6 +1,11 @@
 import Foundation
 import Testing
 import TearPBT
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
 
 @Suite("Configuration errors and report shape (S2-08, S2-09)")
 struct ConfigAndReportTests {
@@ -194,6 +199,41 @@ struct ConfigAndReportTests {
         let text = err.report.formatted()
         #expect(text.contains("  Detail:  predicate returned false"), "\(text)")
         #expect(!text.contains(String(repeating: "x", count: 20_000)), "the failing value leaked into the report")
+    }
+
+    @Test("formatted() uses maxValueChars or the default, not process PBT_MAX_VALUE_CHARS")
+    func formattedIgnoresProcessMaxValueChars() {
+        let previous = ProcessInfo.processInfo.environment["PBT_MAX_VALUE_CHARS"]
+        setenv("PBT_MAX_VALUE_CHARS", "2", 1)
+        defer {
+            if let previous {
+                setenv("PBT_MAX_VALUE_CHARS", previous, 1)
+            } else {
+                unsetenv("PBT_MAX_VALUE_CHARS")
+            }
+        }
+        let report = PropertyFailureReport(
+            testId: "suite/prop",
+            propertyId: "detail",
+            propertyTitle: "process env isolation",
+            outcomeLabel: "assertionFailed",
+            detailMessage: "abcdefghij",
+            masterSeed: 1,
+            initialAtomCount: nil,
+            minimalAtomCount: nil,
+            shrinkTrials: 0,
+            shrinkElapsedSeconds: 0,
+            counterexampleDescription: nil,
+            replayToken: nil,
+            secondaryBugs: [],
+            persistedPath: nil,
+            replayFrameworkCommand: "swift test",
+            statisticsSection: nil,
+            maxValueChars: nil
+        )
+        let text = report.formatted()
+        #expect(text.contains("  Detail:  abcdefghij"), "\(text)")
+        #expect(!text.contains("more characters"), "\(text)")
     }
 
     @Test("PBT_MAX_VALUE_CHARS caps the Detail line as well as the counterexample")

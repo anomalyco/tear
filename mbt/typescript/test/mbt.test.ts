@@ -151,6 +151,42 @@ describe("test()", () => {
     expect(bad({ id: "x", choices: () => [], hosts: { a: remote }, horizonMs: -1 })).toThrow("horizonMs");
     expect(bad({ id: "x", choices: () => [], hosts: { a: remote }, check: 1 })).toThrow("check must be a function");
   });
+
+  // A process host keeps its files in <trial>/<name>, every character but ASCII letters, digits,
+  // "-" and "_" replaced by "_": two hosts named alike would overwrite each other's files.
+  bun("refuses process hosts that would share a directory, naming both", () => {
+    const refusal = (a: string, b: string) => () =>
+      test({ id: "x", choices: () => [], hosts: { [a]: remote, [b]: remote } } as never);
+    const sameDir = (a: string, b: string, dir: string) =>
+      `test "x": hosts ${JSON.stringify(a)} and ${JSON.stringify(b)} would share the directory <trial>/${dir}: ` +
+      `a host's directory is its name with every character but ASCII letters, digits, '-' and '_' replaced by '_'; rename one`;
+    expect(refusal("服务器", "客户端")).toThrow(sameDir("服务器", "客户端", "___"));
+    expect(refusal("api.v1", "api_v1")).toThrow(sameDir("api.v1", "api_v1", "api_v1"));
+    expect(refusal("a b", "a_b")).toThrow(sameDir("a b", "a_b", "a_b"));
+    expect(refusal("x/y", "x_y")).toThrow(sameDir("x/y", "x_y", "x_y"));
+    // A character outside the BMP is one "_", as tear names the directory, not one per UTF-16 unit.
+    expect(refusal("😀", "_")).toThrow(sameDir("😀", "_", "_"));
+    expect(refusal("😀", "🎉")).toThrow(sameDir("😀", "🎉", "_"));
+    expect(refusal("", "a")).toThrow(`test "x": host "": a host needs a name: its directory would be <trial> itself`);
+    // One directory on macOS and Windows, refused everywhere so a system runs the same on each.
+    expect(refusal("Api", "api")).toThrow(
+      `test "x": hosts "Api" and "api" would share a directory: <trial>/Api and <trial>/api are one directory ` +
+        `on a case-insensitive file system (macOS, Windows); rename one`,
+    );
+    expect(refusal("a", "Shared")).toThrow(
+      `test "x": host "Shared": the name is taken: every host's sharedDir is <trial>/shared, ` +
+        `one directory with <trial>/Shared on a case-insensitive file system (macOS, Windows)`,
+    );
+  });
+
+  bun("takes process hosts with directories of their own, and local hosts named alike", () => {
+    const takes = (hosts: Record<string, unknown>) => test({ id: "x", choices: () => [], hosts } as never).id;
+    for (const names of [["alpha", "beta"], ["a", "a_b"], ["a-b", "a_b"], ["api_v1", "api_v2"], ["shared-a", "sharedb"], ["😀", "__"]]) {
+      expect(takes(Object.fromEntries(names.map((n) => [n, remote])))).toBe("x");
+    }
+    // Local hosts run in the test's own process and get no directory each.
+    expect(takes({ "api.v1": counter, api_v1: counter, Api: counter })).toBe("x");
+  });
 });
 
 describe("host()", () => {

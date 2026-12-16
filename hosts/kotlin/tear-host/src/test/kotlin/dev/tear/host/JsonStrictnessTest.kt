@@ -44,6 +44,7 @@ class JsonStrictnessTest {
         rejects("""{"outer":{"a":1,"a":2}}""", "a duplicate nested key")
         rejects("""{"a":[{"b":1,"b":1}]}""", "a duplicate key inside an array element")
         rejects("""{"a":1,"b":{"c":2,"c":2},"d":3}""", "a duplicate deeper key")
+        rejects("""{"a":1,"\u0061":2}""", "a duplicate key spelled with a unicode escape")
         // The same key in different objects is fine.
         assertEquals(
             JsonParser.parse("""{"a":{"x":1},"b":{"x":2}}"""),
@@ -161,7 +162,6 @@ class JsonStrictnessTest {
         assertEquals(text, JsonWriter.write(JsonParser.parse(text)))
         // Object order is the insertion order, not sorted.
         assertEquals("""{"z":1,"a":2}""", JsonWriter.write(JsonParser.parse("""{"z":1,"a":2}""")))
-        assertEquals("""{"a":2,"z":1}""", JsonWriter.writeSorted(JsonParser.parse("""{"z":1,"a":2}""")))
 
         val sample: JsonValue = jsonObj(
             "a" to jsonArr(jsonInt(1), jsonStr("two"), jsonBool(false), JsonObject(linkedMapOf())),

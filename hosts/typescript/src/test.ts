@@ -12,10 +12,12 @@
 import util from "node:util";
 import { BuiltinsRuntime } from "./builtins/runtime.ts";
 import { serveChannel } from "./channel.ts";
-import type { FailureWire } from "./system/protocol.ts";
+import type { CoverRequirement, FailureWire } from "./system/protocol.ts";
 import {
+  type CollectLabel,
   type Command,
   type EnvAction,
+  MAX_COLLECT_LABELS,
   type SystemEvent,
   type SystemError,
   type SystemErrorKind,
@@ -24,12 +26,16 @@ import {
   FrameReassembler,
   type OpenCall,
   ProtocolError,
+  collectLabel,
+  coverRequirementsFromRecord,
   decodeSystemRequest,
   emptyLog,
   encodeChunkedFrame,
   encodeSystemReply,
+  unencodable,
 } from "./system/protocol.ts";
 import type { Schedule, ScheduleLog } from "./protocol.ts";
+import type { SchedulerProgress } from "./schedule.ts";
 import { raw, rawMacrotask } from "./system/raw.ts";
 import { extraProcesses } from "./processes.ts";
 import { isRing1Active } from "./system/tear-shm.ts";
@@ -102,6 +108,8 @@ export interface HostScheduler {
   /** Starts a request; `continuation` is true for a later request of the same step (its turn). */
   begin(schedule: Schedule | undefined, continuation?: boolean): void;
   log(): ScheduleLog;
+  /** Cheap scheduling progress counters; defaults to reading `log()` when absent. */
+  progress?(): SchedulerProgress;
   settle(): Promise<SchedulerSettle>;
   /**
    * Holds choice points while no request is driving the step, so nothing the app starts between
@@ -263,6 +271,12 @@ export interface World<S = undefined, H extends HostMap = HostMap> {
   emit(name: string, data?: unknown): void;
 }
 
+/** What `check` sees: the world plus `collect`, available only in check. */
+export interface CheckWorld<S = undefined, H extends HostMap = HostMap> extends World<S, H> {
+  /** Records a label this check saw, in category "events" unless given. */
+  collect(tag: string, category?: string): void;
+}
+
 /** A test a host serves: its local hosts and how to drive them. */
 export interface Test<A = unknown, S = undefined, H extends HostMap = HostMap> {
   readonly kind: "tear-test";
@@ -281,6 +295,8 @@ export interface Test<A = unknown, S = undefined, H extends HostMap = HostMap> {
   concurrency?: number;
   /** Sends still pending at trial end pass. */
   allowPending?: boolean;
+  /** Coverage requirements by label, in declaration order. */
+  cover?: Readonly<Record<string, number>>;
   readonly hosts: H;
   /** The optional user state, made once at open. */
   state?(): S;
@@ -291,11 +307,11 @@ export interface Test<A = unknown, S = undefined, H extends HostMap = HostMap> {
   /** One call per host reply, in the order the replies arrived; may update w.state and assert. */
   reply?(w: World<S, H>, sent: Sent<A>, reply: unknown): void | Promise<void>;
   /** Read-only invariants, at quiet after boot and every step. */
-  check?(w: World<S, H>): void | Promise<void>;
+  check?(w: CheckWorld<S, H>): void | Promise<void>;
 }
 
 type AnyTest = Test<any, any, any>;
-type AnyWorld = World<any, any>;
+type AnyCheckWorld = CheckWorld<any, any>;
 
 /** A test failure: an assertion, or a known bug the trial ran into. */
 export class TestFailure extends Error {
@@ -711,6 +727,14 @@ function streamOf(scheduler: HostScheduler): DecisionStream {
   return scheduler.stream ?? "runtime";
 }
 
+/** A scheduler's progress counters without copying its log when it can report them cheaply. */
+function schedulerProgress(scheduler: HostScheduler): SchedulerProgress {
+  const progress = scheduler.progress?.();
+  if (progress !== undefined) return progress;
+  const log = scheduler.log();
+  return { decisions: log.decisions.length, forced: log.forced ?? 0 };
+}
+
 interface Recorded {
   readonly command: Command;
   readonly local: { readonly host: string; readonly action: unknown; readonly sent: Sent } | undefined;
@@ -746,6 +770,11 @@ export class LocalTrial {
   /** Whether the request about to start is a later request of the current step (its turn). */
   private continuingStep = false;
   private readOnly: string | null = null;
+  /**
+   * Where choices and check share one frozen copy of the state, from the validated copy until the
+   * state is handed out; null when there's nothing to share.
+   */
+  private frozenState: { copy: unknown } | null = null;
   private events: SystemEvent[] = [];
   private reportedEvents = 0;
   private calls: readonly OpenCall[] = [];
@@ -753,12 +782,15 @@ export class LocalTrial {
   private snapshots: Record<string, unknown> = {};
   private schedulerNextTimerNs: bigint | null = null;
   private recording: Recorded[] | null = null;
+  private checkLabels: CollectLabel[] = [];
+  private collectSeen = new Set<string>();
+  private inCheck = false;
   private pendingReplies: { sent: Sent; reply: unknown }[] = [];
   private readonly sendCounts = new Map<string, number>();
   /** How many decisions each stream has already reported. */
   private readonly reported = new Map<DecisionStream, { decisions: number; forced: number }>();
   private closed = false;
-  private readonly world: AnyWorld;
+  private readonly world: AnyCheckWorld;
 
   constructor(
     test: AnyTest,
@@ -789,7 +821,7 @@ export class LocalTrial {
     } catch (err) {
       throw this.named(err, "open");
     }
-    this.state = this.hasState ? validateState(state) : undefined;
+    if (this.hasState) this.replaceState(state);
 
     const base: HostCtxBase = {
       seed: options.seed,
@@ -934,7 +966,7 @@ export class LocalTrial {
       } finally {
         this.recording = null;
       }
-      if (this.hasState) this.state = validateState(this.state, "state");
+      if (this.hasState) this.replaceState(this.state);
 
       try {
         const performed = await this.raceStall(stall, this.perform(recorded, actions.length > 1));
@@ -1137,6 +1169,14 @@ export class LocalTrial {
     return this.hasState ? { state: this.state } : {};
   }
 
+  /** The labels the last check collected, in first-call order. */
+  takeCheckLabels(): readonly CollectLabel[] {
+    const labels = this.checkLabels;
+    this.checkLabels = [];
+    this.collectSeen = new Set();
+    return labels;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -1303,14 +1343,14 @@ export class LocalTrial {
       // the gap before this request is caught as leaked work instead of being released unlogged.
       for (const entry of this.entries) {
         for (const scheduler of entry.schedulers) {
-          const before = scheduler.log();
+          const before = schedulerProgress(scheduler);
           const out = await this.executor.run(entry.name, () => scheduler.settle(), false);
           if (!out.settled) {
             this.abortSchedulers();
             throw noQuiet(out);
           }
-          const after = scheduler.log();
-          if (after.decisions.length > before.decisions.length || (after.forced ?? 0) > (before.forced ?? 0)) {
+          const after = schedulerProgress(scheduler);
+          if (after.decisions > before.decisions || after.forced > before.forced) {
             throw new Failed("settle-did-work", "the app did work while it was only being observed");
           }
         }
@@ -1363,10 +1403,23 @@ export class LocalTrial {
     return String(this.executor.nextTimerNs());
   }
 
+  /**
+   * Makes value's validated copy the state. Only the wire loop keeps act's result and stateField to
+   * itself, so only there may choices and check share one frozen copy of it.
+   */
+  private replaceState(value: unknown): void {
+    this.state = validateState(value);
+    this.frozenState = this.executor instanceof ServeExecutor ? { copy: undefined } : null;
+  }
+
   /** Freezes the state for a read-only hook; a write through w.state names the hook. */
   private async frozen<A>(hook: string, run: () => A | Promise<A>): Promise<A> {
     const previous = this.state;
-    if (this.hasState) this.state = deepFreeze(jsonState(previous, "state", new Set()));
+    if (this.hasState) {
+      const shared = this.frozenState;
+      this.state = shared?.copy ?? deepFreeze(jsonState(previous, "state", new Set()));
+      if (shared !== null) shared.copy = this.state;
+    }
     this.readOnly = hook;
     try {
       return await run();
@@ -1380,8 +1433,15 @@ export class LocalTrial {
   }
 
   private async checkOn(): Promise<void> {
+    this.checkLabels = [];
+    this.collectSeen = new Set();
     if (this.test.check === undefined) return;
-    await this.frozen("check", () => this.observing(() => this.test.check!(this.world)));
+    this.inCheck = true;
+    try {
+      await this.frozen("check", () => this.observing(() => this.test.check!(this.world)));
+    } finally {
+      this.inCheck = false;
+    }
   }
 
   private async runReplies(replies: Replies): Promise<void> {
@@ -1393,7 +1453,7 @@ export class LocalTrial {
       } catch (err) {
         throw replyFailure(err, sent, tag);
       }
-      if (this.hasState) this.state = validateState(this.state, "state");
+      if (this.hasState) this.replaceState(this.state);
     }
   }
 
@@ -1542,7 +1602,7 @@ export class LocalTrial {
     this.bumpNow(this.executor.nowNs() ?? this.now);
   }
 
-  private buildWorld(): AnyWorld {
+  private buildWorld(): AnyCheckWorld {
     const trial = this;
     const hosts: Record<string, HostPort> = {};
     for (const name of this.byName.keys()) {
@@ -1560,12 +1620,15 @@ export class LocalTrial {
         },
       });
     }
-    const world: AnyWorld = {
+    const world: AnyCheckWorld = {
       get state() {
+        // Outside a read-only hook this is the state itself, which may change in place.
+        if (trial.readOnly === null) trial.frozenState = null;
         return trial.state;
       },
       set state(value: unknown) {
         if (trial.readOnly !== null) throw new Failed("defect", trial.readOnly + " is read-only");
+        trial.frozenState = null;
         trial.state = value;
       },
       get step() {
@@ -1618,6 +1681,19 @@ export class LocalTrial {
         if (typeof name !== "string" || name.length === 0) throw new Failed("defect", "emit needs a non-empty event name");
         const event: SystemEvent = { node: trial.node, name, tNs: trial.nowNs() };
         trial.events.push(data === undefined ? event : { ...event, data });
+      },
+      collect(tag: string, category?: string): void {
+        if (!trial.inCheck) throw new Failed("defect", "collect is only available in check");
+        const label = collectLabel(tag, category, (message) => {
+          throw new Failed("defect", message);
+        });
+        const key = JSON.stringify([label.category ?? "events", label.tag]);
+        if (trial.collectSeen.has(key)) return;
+        if (trial.checkLabels.length >= MAX_COLLECT_LABELS) {
+          throw new Failed("defect", "collect: more than 64 labels in one check");
+        }
+        trial.collectSeen.add(key);
+        trial.checkLabels.push(label);
       },
     };
     return world;
@@ -1688,6 +1764,7 @@ function failureOf(err: unknown): SystemError {
 }
 
 function replyFailure(err: unknown, sent: Sent, tag: string): unknown {
+  if (err instanceof Failed && (err.message === "collect is only available in check" || err.message.startsWith("collect: "))) return err;
   const prefix = "reply to " + sent.host + "/" + tag + " (sent in step " + sent.step + "): ";
   if (err instanceof TestFailure) {
     return new TestFailure({ ...err.failure, name: err.failure.name ?? tag, message: prefix + err.failure.message });
@@ -1763,6 +1840,12 @@ export function testInfo(test: AnyTest): TestInfo {
   if (test.allowPending !== undefined && typeof test.allowPending !== "boolean") {
     throw new Failed("protocol", 'test "' + test.id + '": allowPending must be a boolean');
   }
+  let cover: CoverRequirement[] | undefined;
+  if (test.cover !== undefined) {
+    cover = coverRequirementsFromRecord(test.cover, (message) => {
+      throw new Failed("protocol", 'test "' + test.id + '": ' + message);
+    });
+  }
   if (test.description !== undefined && typeof test.description !== "string") {
     throw new Failed("protocol", 'test "' + test.id + '": description must be a string');
   }
@@ -1795,6 +1878,7 @@ export function testInfo(test: AnyTest): TestInfo {
     hosts,
     ...(test.concurrency === undefined ? {} : { concurrency: test.concurrency }),
     ...(test.allowPending === undefined ? {} : { allowPending: test.allowPending }),
+    ...(cover === undefined || cover.length === 0 ? {} : { cover }),
     ...(extraProcesses() === 0 ? {} : { processes: 1 + extraProcesses() }),
   };
 }
@@ -1809,6 +1893,8 @@ export interface TestInfo {
   hosts: string[];
   concurrency?: number;
   allowPending?: boolean;
+  /** Coverage requirements in declaration order. */
+  cover?: CoverRequirement[];
   /** Processes a run holds: this host process plus any it declares beside itself (an owned server). */
   processes?: number;
 }
@@ -2056,7 +2142,12 @@ export async function serveTestsOn(
     id: number,
     t: LocalTrial | undefined,
     outcome: { result: unknown } | SystemError | Record<never, never>,
-    extra: { events?: readonly SystemEvent[]; nextTimerNs?: bigint | null; commands?: readonly Command[] } = {},
+    extra: {
+      events?: readonly SystemEvent[];
+      nextTimerNs?: bigint | null;
+      commands?: readonly Command[];
+      labels?: readonly CollectLabel[];
+    } = {},
   ): string => {
     const events = extra.events ?? [];
     const nowNs = t?.nowNs();
@@ -2076,6 +2167,7 @@ export async function serveTestsOn(
       },
       nodes: [],
       ...(extra.commands === undefined || extra.commands.length === 0 ? {} : { commands: extra.commands }),
+      ...(extra.labels === undefined || extra.labels.length === 0 ? {} : { labels: extra.labels }),
     };
     const state = t?.stateField() ?? {};
     const frame: SystemReply =
@@ -2083,12 +2175,23 @@ export async function serveTestsOn(
     try {
       return encodeSystemReply(frame);
     } catch (err) {
-      return encodeSystemReply({
-        id,
-        ok: false,
-        error: { kind: "protocol", message: "the reply couldn't be encoded: " + errorMessage(err) },
-        ...fields,
-      });
+      const error = { kind: "protocol", message: unencodable(errorMessage(err)) } as const;
+      try {
+        return encodeSystemReply({ id, ok: false, error, ...fields });
+      } catch {
+        // A node name, event, service reply or decision label can't be sent either: only the failure goes.
+        const { commands: _, ...bare } = fields;
+        return encodeSystemReply({
+          id,
+          ok: false,
+          error,
+          ...bare,
+          nextTimerNs: null,
+          timers: {},
+          events: [],
+          decisions: { platform: emptyLog(), runtime: emptyLog() },
+        });
+      }
     }
   };
 
@@ -2155,7 +2258,7 @@ export async function serveTestsOn(
       return;
     }
     trial = t;
-    write(reply(id, t, {}, { events: t.takeEvents() }));
+    write(reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() }));
   };
 
   type Settled = { id: number; outcome: { result: unknown } | SystemError };
@@ -2321,7 +2424,7 @@ export async function serveTestsOn(
       case "check": {
         try {
           await t.check(request.calls, request.nowNs);
-          write(reply(id, t, {}, { events: t.takeEvents() }));
+          write(reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() }));
         } catch (err) {
           write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
         }

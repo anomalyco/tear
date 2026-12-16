@@ -176,7 +176,7 @@ class CounterHostTest {
 }
 ```
 
-`startFromArguments` reads the instrumentation arguments: `tear.port` dials `127.0.0.1:<port>` on the device, `tear.addr` takes an explicit `host:port` (an emulator reaching a bridge at `10.0.2.2`), `tear_socket` takes a host-and-port or a socket path, and `tear.token` is the run's token. With no target it starts nothing, and `await()` then waits forever: pass the argument in the Gradle command (`-Pandroid.testInstrumentationRunnerArguments.tear.port=9000`) or call `start(target)` directly. `stop()` closes the connection and unblocks the thread, for a runner that must end early.
+`startFromArguments` reads the instrumentation arguments: `tear.port` dials `127.0.0.1:<port>` on the device, `tear.addr` takes an explicit `host:port` (an emulator reaching a bridge at `10.0.2.2`), `tear_socket` takes a host-and-port or a socket path, and `tear.token` is the run's token. With no target it starts nothing, and `await()` then throws `IllegalStateException` immediately (naming `tear_socket`, `tear.addr` and `tear.port`) instead of hanging: pass the argument in the Gradle command (`-Pandroid.testInstrumentationRunnerArguments.tear.port=9000`) or call `start(target)` directly. `stop()` closes the connection and unblocks the thread, for a runner that must end early.
 
 ### Loopback TCP and `adb reverse`
 
@@ -208,7 +208,7 @@ The helper's transports are chosen in the protocol's order: `TEAR_CHANNEL_FDS` (
 
 ### The clock
 
-`HostCtx.clock` is a `HostClock`; `VirtualHostClock` is the one a trial gets. The helper moves it to every request's `nowNs`, running the timers that fall due on the way, and drains the timers already due as a turn begins, so a timer a host schedules with `ctx.clock.schedule(...)` fires by itself and a host that reports `ctx.clock.nextTimerNs()` stops asking tear to turn once it has. A `SystemHostClock` follows real time itself and is left alone. The Swift and Rust helpers leave the clock to the app, and an app that reads the real clock reports real time.
+`HostCtx.clock` is a `HostClock`; `VirtualHostClock` is the one a trial gets. The helper moves it to every request's `nowNs`, running the timers that fall due on the way, and drains the timers already due as a turn begins, so a timer a host schedules with `ctx.clock.schedule(...)` fires by itself and a host that reports `ctx.clock.nextTimerNs()` stops asking tear to turn once it has. Tests move time with `w.env.advance(ms)`, recording the command tear replays. The Swift and Rust helpers leave the clock to the app, and an app that reads the real clock reports real time.
 
 ### The Compose clock
 

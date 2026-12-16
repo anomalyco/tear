@@ -75,8 +75,14 @@ class TearAndroidHostRunner(
             }
         }, "tear-android-host")
         thread.isDaemon = true
+        try {
+            thread.start()
+        } catch (t: Throwable) {
+            failure.set(t)
+            finished.countDown()
+            throw t
+        }
         worker = thread
-        thread.start()
         return this
     }
 
@@ -92,10 +98,21 @@ class TearAndroidHostRunner(
 
     /**
      * Waits for the background thread to finish. A [timeoutMs] of 0 waits until tear closes the
-     * batch. Returns whether it finished within the timeout. A failure that killed the thread is
-     * rethrown here, on the test thread, where JUnit can report it.
+     * batch; a positive timeout waits at most that long and returns false while the thread is
+     * still serving.
+     *
+     * Throws [IllegalStateException] immediately when nothing was started — call [start] or pass
+     * `tear_socket`, `tear.addr` or `tear.port` to [startFromArguments] — instead of waiting
+     * forever on a latch no thread will count down. A failure that killed the thread is rethrown
+     * here, on the test thread, where JUnit can report it.
      */
     fun await(timeoutMs: Long = 0): Boolean {
+        if (worker == null) {
+            throw IllegalStateException(
+                "the tear host has not started: call start(target) or pass " +
+                    "tear_socket / tear.addr / tear.port to startFromArguments()",
+            )
+        }
         val done = if (timeoutMs <= 0) {
             finished.await()
             true

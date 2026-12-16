@@ -14,23 +14,81 @@ export interface StepSchedulerOptions {
   readonly pctDepth?: number;
 }
 
+/** Cheap scheduler progress counters, without cloning a `ScheduleLog`. */
+export interface SchedulerProgress {
+  readonly decisions: number;
+  readonly forced: number;
+}
+
+interface ReplayIndex {
+  readonly byAt: Map<number, number[]>;
+  readonly byLabel: Map<string, Map<number, number[]>>;
+  readonly hasLabels: boolean;
+}
+
+interface IdKey {
+  readonly numeric: boolean;
+  readonly trimmed: string;
+  readonly rawLength: number;
+}
+
 const MAX_LOGGED_DECISIONS = 4_096;
 
 const nameOf = (t: TaskRef): string => t.label ?? t.id;
 
 const NUMERIC_ID = /^[0-9]+$/;
 
-function compareIds(a: string, b: string): number {
-  const aNum = NUMERIC_ID.test(a);
-  const bNum = NUMERIC_ID.test(b);
-  if (aNum && bNum) {
-    const x = BigInt(a);
-    const y = BigInt(b);
-    if (x !== y) return x < y ? -1 : 1;
-    return a.length - b.length;
+function idKey(id: string): IdKey {
+  if (NUMERIC_ID.test(id)) {
+    let start = 0;
+    while (start < id.length && id.charCodeAt(start) === 48) start++;
+    return { numeric: true, trimmed: id.slice(start), rawLength: id.length };
   }
-  if (aNum !== bNum) return aNum ? -1 : 1;
-  return a < b ? -1 : a > b ? 1 : 0;
+  return { numeric: false, trimmed: id, rawLength: id.length };
+}
+
+function compareKeys(a: IdKey, b: IdKey): number {
+  if (a.numeric && b.numeric) {
+    const al = a.trimmed.length;
+    const bl = b.trimmed.length;
+    if (al !== bl) return al < bl ? -1 : 1;
+    if (a.trimmed !== b.trimmed) return a.trimmed < b.trimmed ? -1 : 1;
+    return a.rawLength - b.rawLength;
+  }
+  if (a.numeric !== b.numeric) return a.numeric ? -1 : 1;
+  return a.trimmed < b.trimmed ? -1 : a.trimmed > b.trimmed ? 1 : 0;
+}
+
+function buildReplayIndex(replay: readonly ReplayDecision[]): ReplayIndex {
+  const byAt = new Map<number, number[]>();
+  const byLabel = new Map<string, Map<number, number[]>>();
+  let hasLabels = false;
+  replay.forEach((d, i) => {
+    if (d.among !== undefined) {
+      hasLabels = true;
+      const key = [...d.among].sort().join("\u0000");
+      const nth = d.nth ?? 1;
+      let byNth = byLabel.get(key);
+      if (byNth === undefined) {
+        byNth = new Map();
+        byLabel.set(key, byNth);
+      }
+      let list = byNth.get(nth);
+      if (list === undefined) {
+        list = [];
+        byNth.set(nth, list);
+      }
+      list.push(i);
+    } else {
+      let list = byAt.get(d.at);
+      if (list === undefined) {
+        list = [];
+        byAt.set(d.at, list);
+      }
+      list.push(i);
+    }
+  });
+  return { byAt, byLabel, hasLabels };
 }
 
 /**
@@ -59,6 +117,8 @@ export class StepScheduler {
   private used: boolean[] = [];
   private occurrences = new Map<string, number>();
   private demoted: string[] = [];
+  private demotedRanks = new Map<string, number>();
+  private replayIndex: ReplayIndex | undefined;
   private decisions: ScheduleDecision[] = [];
   private labels: Record<string, string> = {};
   private forced = 0;
@@ -91,8 +151,10 @@ export class StepScheduler {
         return;
       }
       const demoted = this.demoted;
+      const demotedRanks = this.demotedRanks;
       this.reset(schedule);
       this.demoted = demoted;
+      this.demotedRanks = demotedRanks;
       return;
     }
     this.reset(schedule);
@@ -105,6 +167,8 @@ export class StepScheduler {
     this.used = [];
     this.occurrences = new Map();
     this.demoted = [];
+    this.demotedRanks = new Map();
+    this.replayIndex = undefined;
     this.decisions = [];
     this.labels = {};
     this.forced = 0;
@@ -120,6 +184,7 @@ export class StepScheduler {
       }
     } else if (schedule) {
       this.used = schedule.replay.map(() => false);
+      this.replayIndex = buildReplayIndex(schedule.replay);
     }
   }
 
@@ -138,15 +203,18 @@ export class StepScheduler {
 
   /** Orders runnable tasks by the default order. */
   order<T extends TaskRef>(runnable: readonly T[]): T[] {
-    const rank = (t: TaskRef): number => this.demoted.indexOf(t.id);
-    return [...runnable].sort((a, b) => {
-      const ra = rank(a);
-      const rb = rank(b);
-      if (ra === -1 && rb === -1) return compareIds(a.id, b.id);
-      if (ra === -1) return -1;
-      if (rb === -1) return 1;
-      return ra - rb;
+    const entries = runnable.map((task) => ({
+      task,
+      rank: this.demotedRanks.get(task.id),
+      key: idKey(task.id),
+    }));
+    entries.sort((a, b) => {
+      if (a.rank === undefined && b.rank === undefined) return compareKeys(a.key, b.key);
+      if (a.rank === undefined) return -1;
+      if (b.rank === undefined) return 1;
+      return a.rank - b.rank;
     });
+    return entries.map((entry) => entry.task);
   }
 
   /** Picks the task to run among `runnable` and records the decision; returns it. */
@@ -158,26 +226,44 @@ export class StepScheduler {
     }
     const ordered = this.order(runnable);
     const n = ordered.length;
-    const names = ordered.map(nameOf);
-    const key = [...names].sort().join("\u0000");
-    const nth = (this.occurrences.get(key) ?? 0) + 1;
-    this.occurrences.set(key, nth);
     const point = this.totalChoices++;
     let idx = 0;
     const s = this.schedule;
     if (s && "replay" in s) {
-      const byLabel = s.replay.findIndex(
-        (d, i) =>
-          !this.used[i] &&
-          d.among !== undefined &&
-          (d.nth ?? 1) === nth &&
-          [...d.among].sort().join("\u0000") === key,
-      );
-      if (byLabel !== -1) {
-        this.used[byLabel] = true;
-        idx = resolveLabel(s.replay[byLabel]!, names);
-      } else {
-        const byIndex = s.replay.findIndex((d, i) => !this.used[i] && d.among === undefined && d.at === point);
+      const index = this.replayIndex;
+      let labelHit = false;
+      if (index?.hasLabels) {
+        const names = ordered.map(nameOf);
+        const key = [...names].sort().join("\u0000");
+        const nth = (this.occurrences.get(key) ?? 0) + 1;
+        this.occurrences.set(key, nth);
+        const labelList = index.byLabel.get(key)?.get(nth);
+        let byLabel = -1;
+        if (labelList !== undefined) {
+          for (const i of labelList) {
+            if (!this.used[i]) {
+              byLabel = i;
+              break;
+            }
+          }
+        }
+        if (byLabel !== -1) {
+          this.used[byLabel] = true;
+          idx = resolveLabel(s.replay[byLabel]!, names);
+          labelHit = true;
+        }
+      }
+      if (!labelHit) {
+        const atList = index?.byAt.get(point);
+        let byIndex = -1;
+        if (atList !== undefined) {
+          for (const i of atList) {
+            if (!this.used[i]) {
+              byIndex = i;
+              break;
+            }
+          }
+        }
         if (byIndex !== -1) {
           this.used[byIndex] = true;
           idx = Math.min(s.replay[byIndex]!.pick, n - 1);
@@ -190,13 +276,9 @@ export class StepScheduler {
         idx = 1 + Number(this.rng.below(BigInt(n - 1)));
       }
     }
-    if (idx > 0) {
-      const leader = ordered[0]!.id;
-      this.demoted = this.demoted.filter((id) => id !== leader);
-      this.demoted.push(leader);
-    }
+    if (idx > 0) this.addDemotion(ordered[0]!.id);
     for (const t of ordered) {
-      if (t.label !== undefined) this.labels[t.id] = t.label;
+      if (t.label !== undefined && this.labels[t.id] !== t.label) this.labels[t.id] = t.label;
     }
     // T55: Cap logged decisions per step so runaway fibers never overflow tear-protocol's 1 MiB frame limit.
     if (this.decisions.length < MAX_LOGGED_DECISIONS) {
@@ -207,8 +289,24 @@ export class StepScheduler {
 
   /** Demotes `id` to the end of the priority order (used by PCT replay adapters). */
   demote(id: string): void {
+    this.addDemotion(id);
+  }
+
+  private addDemotion(id: string): void {
     this.demoted = this.demoted.filter((x) => x !== id);
     this.demoted.push(id);
+    this.demotedRanks = new Map();
+    this.demoted.forEach((taskId, rank) => this.demotedRanks.set(taskId, rank));
+  }
+
+  /** The number of choice points recorded so far. */
+  decisionCount(): number {
+    return this.decisions.length;
+  }
+
+  /** Cheap progress counters, without cloning the log. */
+  progress(): SchedulerProgress {
+    return { decisions: this.decisions.length, forced: this.forced };
   }
 
   /** The step's log so far. */

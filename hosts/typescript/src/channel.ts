@@ -85,6 +85,12 @@ export async function dial(
   name: string,
   token: string | undefined = process.env["TEAR_SOCKET_TOKEN"],
 ): Promise<Dialed> {
+  // The hello is JSON tear reads as Unicode text: half a character (a lone surrogate) can't be sent.
+  for (const [field, value] of [["name", name], ["token", token]] as const) {
+    if (value !== undefined && !(value as string & { isWellFormed(): boolean }).isWellFormed()) {
+      throw new Error(`dial: the host's ${field} holds half a character (a lone surrogate): ${JSON.stringify(value)}`);
+    }
+  }
   const tcp = tcpTarget(target);
   const socket = tcp
     ? createConnection({ host: tcp.host, port: tcp.port, allowHalfOpen: true })

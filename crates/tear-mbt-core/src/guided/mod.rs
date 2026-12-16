@@ -11,6 +11,7 @@ pub use types::{
     GuidedStep, IdentityCount, Masks, ProgressCallback, StepFailure, StopCallback,
 };
 
+use crate::labels::{cover_of, CoverageTracker, LabelAggregate};
 use crate::run::{drive, Port, Run};
 use crate::schedule::shrink_schedules;
 use crate::shrink::shrink_stateful_async;
@@ -20,6 +21,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use tear_pbt_core::shrink::{CandidateOutcome, ShrinkConfig};
 use tear_pbt_core::{FailureOrigin, SplitMix64, TokenDecodeError};
+use tear_protocol::Label;
 use trial::{run_single_trial, select_test, StepSource, TrialRun};
 
 struct ShrinkPayload {
@@ -159,9 +161,17 @@ fn empty_report(test_id: String) -> GuidedReport {
         steps: Vec::new(),
         boot_state: None,
         boot_snapshot: None,
+        boot_labels: Vec::new(),
         failed_runs: 0,
         occurrences: Vec::new(),
         stopped_early: false,
+        labels: Vec::new(),
+        labels_dropped: 0,
+        labels_dropped_at_least: false,
+        coverage: Vec::new(),
+        coverage_verdict: None,
+        coverage_message: None,
+        coverage_replay_token: None,
     }
 }
 
@@ -208,26 +218,31 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
     let test_id = info.id.clone();
     let max_steps = max_steps(cfg, &info);
     let concurrency = concurrency(cfg, &info);
-    let runs_target = cfg.runs.max(1);
+    let initial_runs = cfg.runs.max(1);
+    let runs_target = initial_runs;
+    let requirements = cover_of(&info);
+    let tracker = CoverageTracker::new(requirements.clone());
+    let mut aggregate = LabelAggregate::new();
+    aggregate.pre_register(&requirements);
     let mut report = empty_report(test_id.clone());
     let mut seen_origins: HashSet<FailureOrigin> = HashSet::new();
     let mut harvested_secondary: Vec<GuidedFailure> = Vec::new();
     let mut runs_since_new = 0usize;
     let mut last_steps: Vec<GuidedStep> = Vec::new();
-    let mut last_boot: (Option<Value>, Option<Value>) = (None, None);
-    let mut failure_boot: (Option<Value>, Option<Value>) = (None, None);
+    let mut last_boot: (Option<Value>, Option<Value>, Vec<Label>) = (None, None, Vec::new());
+    let mut failure_boot: (Option<Value>, Option<Value>, Vec<Label>) = (None, None, Vec::new());
     let mut last_token: Option<String> = None;
     let mut stop = false;
 
-    for run_idx in 0..runs_target {
-        if stop {
+    for run_idx in 0.. {
+        if stop || run_idx >= runs_target {
             break;
         }
         if cfg.should_stop.as_ref().is_some_and(StopCallback::reached) {
             report.stopped_early = true;
             break;
         }
-        let trial_seed = if cfg.literal_seed && runs_target == 1 {
+        let trial_seed = if cfg.literal_seed && initial_runs == 1 && run_idx == 0 {
             cfg.seed
         } else {
             run_seed(cfg.seed, run_idx)
@@ -243,7 +258,11 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
             StepSource::Explore { rng },
         )
         .await;
-        let boot = (outcome.boot_state.clone(), outcome.boot_snapshot.clone());
+        let boot = (
+            outcome.boot_state.clone(),
+            outcome.boot_snapshot.clone(),
+            outcome.boot_labels.clone(),
+        );
         last_boot = boot.clone();
         report.runs_executed += 1;
         report.total_steps += outcome.steps.len();
@@ -258,6 +277,14 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
             stop = true;
         }
         let Some(fail_kind) = outcome.failure else {
+            aggregate.commit_trial(
+                trial_seed,
+                run_idx,
+                0,
+                outcome.effective_tape.header,
+                &outcome.effective_tape.steps,
+                &outcome.check_points,
+            );
             last_steps = outcome.steps;
             runs_since_new += 1;
             report_progress(cfg, report.runs_executed, runs_target, report.failed_runs);
@@ -339,6 +366,8 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
                 stop_batch: false,
                 boot_state: outcome.boot_state,
                 boot_snapshot: outcome.boot_snapshot,
+                check_points: outcome.check_points,
+                boot_labels: outcome.boot_labels,
             },
         )
         .await;
@@ -381,6 +410,15 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
         }
     }
 
+    let coverage = tracker.finalize(&aggregate);
+    report.labels = aggregate.summaries();
+    report.labels_dropped = aggregate.labels_dropped();
+    report.labels_dropped_at_least = aggregate.labels_dropped_at_least();
+    report.coverage = coverage.results;
+    report.coverage_verdict = coverage.verdict;
+    report.coverage_message = coverage.message;
+    report.coverage_replay_token = coverage.replay_token;
+
     if let Some(first) = report.failures.first().cloned() {
         let secondary_failures = if cfg.keep_going {
             let mut seen = seen_origins;
@@ -399,6 +437,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
         report.steps = steps;
         report.boot_state = failure_boot.0;
         report.boot_snapshot = failure_boot.1;
+        report.boot_labels = failure_boot.2;
         report.last_replay_token = last_replay_token;
         return report;
     }
@@ -407,6 +446,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
     report.steps = last_steps;
     report.boot_state = last_boot.0;
     report.boot_snapshot = last_boot.1;
+    report.boot_labels = last_boot.2;
     report
 }
 
@@ -448,6 +488,7 @@ async fn replay_tape(
     report.total_steps = outcome.steps.len();
     report.boot_state = outcome.boot_state;
     report.boot_snapshot = outcome.boot_snapshot;
+    report.boot_labels = outcome.boot_labels;
     report.masked_bugs = outcome.masked_bugs;
     report.masked_issues = outcome.masked_issues;
     // A stale replay keeps the recorded tape as its token: the effective tape holds
@@ -561,7 +602,8 @@ async fn shrink_trial(
 ) -> (Option<Shrunk>, Vec<Shrunk>, usize) {
     let max_steps = max_steps(cfg, info);
     let concurrency = concurrency(cfg, info);
-    let sched_budget = cfg.shrink_config.max_trials / 4;
+    let max_trials = cfg.shrink_config.max_trials;
+    let sched_budget = max_trials / 4;
     let (tape, payload, pre_trials) = shrink_schedules(
         initial.effective_tape,
         ShrinkPayload {
@@ -575,21 +617,30 @@ async fn shrink_trial(
         },
     )
     .await;
+    // Every phase draws from the same budget: pre-shrinking schedules and the stateful pass
+    // cannot together spend more than max_trials, and the post-schedule pass gets only what is
+    // left.
+    let spent = pre_trials;
+    let primary_cfg = ShrinkConfig {
+        max_trials: max_trials.saturating_sub(spent),
+        ..cfg.shrink_config
+    };
     let mut primary = shrink_stateful_async(
         tape,
         payload,
         &origin,
-        cfg.shrink_config,
+        primary_cfg,
         async |cand: &StatefulTape| {
             eval_candidate(port, cfg, info, seed, max_steps, concurrency, cand).await
         },
     )
     .await;
+    let spent = spent + primary.trials;
     let (best_tape, best_value, post_trials) = shrink_schedules(
         primary.best_tape,
         primary.best_value,
         &origin,
-        sched_budget,
+        max_trials.saturating_sub(spent),
         async |cand: &StatefulTape| {
             eval_candidate(port, cfg, info, seed, max_steps, concurrency, cand).await
         },
@@ -597,10 +648,10 @@ async fn shrink_trial(
     .await;
     primary.best_tape = best_tape;
     primary.best_value = best_value;
-    primary.trials += pre_trials + post_trials;
+    primary.trials = spent + post_trials;
 
     let sec_cfg = ShrinkConfig {
-        max_trials: cfg.shrink_config.max_trials / 4,
+        max_trials: max_trials / 4,
         max_stalls: cfg.shrink_config.max_stalls,
     };
     let mut secondary = Vec::new();
@@ -615,11 +666,13 @@ async fn shrink_trial(
             },
         )
         .await;
+        // A secondary failure stays within its own cap too; its schedule pass gets the
+        // remainder after the stateful pass.
         let (best_tape, best_value, sched_trials) = shrink_schedules(
             sres.best_tape,
             sres.best_value,
             &sec_origin,
-            sec_cfg.max_trials / 4,
+            sec_cfg.max_trials.saturating_sub(sres.trials),
             async |cand: &StatefulTape| {
                 eval_candidate(port, cfg, info, seed, max_steps, concurrency, cand).await
             },
@@ -746,6 +799,7 @@ mod tests {
                     concurrency: None,
                     allow_pending: None,
                     processes: None,
+                    cover: None,
                 }])),
                 Need::Open { bug, seed, .. } => {
                     self.bug = bug.as_deref() == Some("drop");
@@ -930,6 +984,7 @@ mod tests {
                     concurrency: None,
                     allow_pending: None,
                     processes: None,
+                    cover: None,
                 }])),
                 Need::Open { .. } => {
                     self.a = 0;

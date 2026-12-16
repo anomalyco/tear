@@ -28,6 +28,7 @@ impl FakeApp for TwoBugs {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

@@ -21,13 +21,14 @@ export function detectWorkspaceRoot(startDir: string = process.cwd()): string {
   }
 }
 
-/** The failure directory (§8.1.2): `PBT_FAILURE_DIR`, then the option, then `.tear-failures/`; `none` disables it. */
+/** The failure directory (§8.1.2): `PBT_FAILURE_DIR`, then the option, then `.tear-failures/`; `none` disables it. Blank values are ignored. */
 export function resolveFailureDir(overrideDir?: string, envDir?: string): string | null {
-  const chosen = envDir ?? overrideDir;
-  if (chosen !== undefined) {
-    const trimmed = chosen.trim();
+  for (const raw of [envDir, overrideDir]) {
+    if (raw === undefined) continue;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
     if (trimmed.toLowerCase() === "none") return null;
-    if (trimmed.length > 0) return resolve(trimmed);
+    return resolve(trimmed);
   }
   return join(detectWorkspaceRoot(), ".tear-failures");
 }

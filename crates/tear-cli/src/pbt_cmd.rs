@@ -24,6 +24,15 @@ EXAMPLES:
   tear pbt verify
   tear pbt verify --runner typescript --family shrinking";
 
+const FAMILIES: [&str; 6] = [
+    "prng",
+    "generators",
+    "tokens",
+    "targeting",
+    "shrinking",
+    "loop",
+];
+
 pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(CliError::new(
@@ -77,12 +86,24 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         }
     }
 
+    if let Some(ref f) = family {
+        if !FAMILIES.contains(&f.as_str()) {
+            return Err(unknown("--family", f, &FAMILIES));
+        }
+    }
+
     let verify_script = resolve_verify_script(spec_dir.as_deref())?;
     let repo_root = verify_script
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
         .unwrap_or_else(|| Path::new("."));
+    if let Some(ref r) = runner {
+        let ids = runner_ids(&verify_script.with_file_name("runners.json"))?;
+        if !ids.contains(r) {
+            return Err(unknown("--runner", r, &ids));
+        }
+    }
 
     let mut cmd = Command::new("bun");
     cmd.arg(&verify_script).current_dir(repo_root);
@@ -136,6 +157,31 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         Verdict::Fail
     };
     Ok(Outcome::Passthrough { verdict })
+}
+
+fn runner_ids(runners_json: &Path) -> CliResult<Vec<String>> {
+    let read = |e: &dyn std::fmt::Display| {
+        CliError::new(format!("failed reading {}: {e}", runners_json.display()))
+    };
+    let text = std::fs::read_to_string(runners_json).map_err(|e| read(&e))?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| read(&e))?;
+    let ids = parsed["runners"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+    Ok(ids)
+}
+
+fn unknown(flag: &str, value: &str, expected: &[impl AsRef<str>]) -> CliError {
+    let names: Vec<&str> = expected.iter().map(AsRef::as_ref).collect();
+    let list = match names.split_last() {
+        Some((last, rest)) if rest.len() > 1 => format!("{}, or {last}", rest.join(", ")),
+        Some((last, [first])) => format!("{first} or {last}"),
+        _ => names.join(""),
+    };
+    CliError::new(format!("unknown {flag} {value:?}; expected {list}"))
 }
 
 fn resolve_verify_script(explicit: Option<&Path>) -> CliResult<PathBuf> {

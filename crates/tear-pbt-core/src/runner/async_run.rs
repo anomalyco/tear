@@ -5,6 +5,7 @@
 //! seeds, shrinker, saved failures and report are shared with the sync path. Awaiting the whole
 //! run here is `check_async` / `run_async`; `tear-pbt` adds blocking `check` / `run` on top.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::task::Poll;
@@ -13,7 +14,7 @@ use super::{
     classify, draw_trial, finish_body, finish_trial, AsyncBody, BodyOutcome, Drawn, PinnedExample,
     PropInput, Property, RunEnv, ShrinkPanicGuard,
 };
-use crate::failure_db::FailureDbEntry;
+use crate::failure_db::{FailureDbEntry, FailureOrigin};
 use crate::runner::cx::{Events, PropCx, PropOutput, Targets};
 use crate::runner::drive::{run_loop, Case, Driver, Trial};
 use crate::runner::report::DEFAULT_MAX_VALUE_CHARS;
@@ -131,6 +132,22 @@ where
     async fn save_failures(&mut self, entries: Vec<FailureDbEntry>) -> Option<String> {
         let store = self.env.store(self.store_location)?;
         store.save(self.test_id, &entries)
+    }
+
+    async fn merge_failures(
+        &mut self,
+        updates: &[FailureDbEntry],
+        stale: &BTreeSet<FailureOrigin>,
+    ) -> Option<String> {
+        let store = self.env.store(self.store_location)?;
+        store.merge(self.test_id, updates, stale)
+    }
+
+    async fn prune_failures(&mut self, passed_tokens: &BTreeSet<String>) -> bool {
+        let Some(store) = self.env.store(self.store_location) else {
+            return false;
+        };
+        store.prune(self.test_id, passed_tokens)
     }
 
     async fn timestamp(&mut self) -> String {

@@ -69,6 +69,7 @@ impl FakeApp for FailAt {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

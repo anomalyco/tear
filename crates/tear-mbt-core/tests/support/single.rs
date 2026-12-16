@@ -9,7 +9,7 @@ use tear_mbt_core::run::{
 };
 use tear_mbt_core::schedule::ScheduleLog;
 use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, ReplyPart, TestInfo};
-use tear_protocol::{Command, Event, Schedule};
+use tear_protocol::{Command, Event, Label, Schedule};
 
 pub fn raw(value: &Value) -> Box<serde_json::value::RawValue> {
     serde_json::value::to_raw_value(value).expect("a JSON value")
@@ -51,6 +51,7 @@ pub fn info(id: &str, max_steps: u32) -> TestInfo {
         concurrency: None,
         allow_pending: None,
         processes: None,
+        cover: None,
     }
 }
 
@@ -268,6 +269,11 @@ pub trait FakeApp {
         Vec::new()
     }
 
+    /// The labels the last check collected.
+    fn labels(&self) -> Vec<Label> {
+        Vec::new()
+    }
+
     /// Delivers the step's service replies, as a host's reply hook would.
     fn reply(&mut self) -> Result<Idle, HostError> {
         Ok(Idle {
@@ -368,11 +374,16 @@ impl<T: FakeApp> HostAdapter for Adapter<T> {
                 Ok(idle) => Reply::Replied(Ok(idle)),
                 Err(e) => Reply::Replied(Err(e.with_state(app.state()))),
             },
-            Need::Check { .. } => Reply::Checked(Ok(Checked {
-                failures: app.check(),
-                state: app.state(),
-                ..Checked::default()
-            })),
+            Need::Check { .. } => {
+                let failures = app.check();
+                let labels = app.labels();
+                Reply::Checked(Ok(Checked {
+                    failures,
+                    state: app.state(),
+                    labels,
+                    ..Checked::default()
+                }))
+            }
             Need::Close => {
                 app.close();
                 Reply::Done(match app.close_error() {

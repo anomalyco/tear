@@ -4,9 +4,126 @@
 mod support;
 
 use serde_json::Value;
-use std::path::Path;
-use std::process::{Command, Output};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use support::{json, repo_root, said, tear_bin};
+
+fn java_major_version() -> Option<u32> {
+    let out = Command::new("java")
+        .arg("-version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let version = text.split("version \"").nth(1)?.split('"').next()?;
+    let mut parts = version.split(['.', '-', '+']);
+    let first = parts.next()?.parse::<u32>().ok()?;
+    if first == 1 {
+        parts.next()?.parse::<u32>().ok()
+    } else {
+        Some(first)
+    }
+}
+
+fn gradle_user_home() -> Option<PathBuf> {
+    std::env::var_os("GRADLE_USER_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gradle")))
+}
+
+fn gradle_9_8_2_unpacked() -> bool {
+    let Some(home) = gradle_user_home() else {
+        return false;
+    };
+    let dists = home.join("wrapper/dists/gradle-9.8.2-bin");
+    std::fs::read_dir(dists)
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().join("gradle-9.8.2/bin/gradle").is_file())
+        })
+        .unwrap_or(false)
+}
+
+fn dir_contains_file(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                let path = e.path();
+                if path.is_dir() {
+                    dir_contains_file(&path)
+                } else {
+                    path.is_file()
+                }
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn kotlin_stdlib_2_4_21_cached() -> bool {
+    let Some(home) = gradle_user_home() else {
+        return false;
+    };
+    let dir = home.join("caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/2.4.21");
+    dir.is_dir() && dir_contains_file(&dir)
+}
+
+fn kotlin_scaffold_prerequisite() -> Result<(), String> {
+    match java_major_version() {
+        Some(version) if version >= 17 => {}
+        Some(version) => {
+            return Err(format!(
+                "Java 17 or newer is required for the offline Kotlin build (found Java {version})"
+            ))
+        }
+        None => {
+            return Err(
+                "Java 17 or newer is required for the offline Kotlin build (could not read java -version)"
+                    .to_owned(),
+            )
+        }
+    }
+    if !gradle_9_8_2_unpacked() {
+        return Err(
+            "unpacked Gradle 9.8.2 distribution is not cached under ~/.gradle/wrapper/dists/gradle-9.8.2-bin/*/gradle-9.8.2/bin/gradle"
+                .to_owned(),
+        );
+    }
+    if !kotlin_stdlib_2_4_21_cached() {
+        return Err(
+            "Kotlin 2.4.21 kotlin-stdlib artifact is not cached under ~/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/2.4.21"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn copy_hosts_kotlin(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "build" || name == ".gradle" || name == ".kotlin" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_hosts_kotlin(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
 
 /// A checkout with the only thing `--kind host --lang kotlin` requires: `hosts/kotlin`.
 /// Unit tests scaffold without building, so the helper's contents don't matter here.
@@ -148,6 +265,63 @@ fn init_host_rust_builds_a_crate_tear_runs() {
     assert_eq!(passing["passed"], 2, "{passing}");
 }
 
+// `tear init` takes a directory name that starts with a digit, and `test` or `build` is a valid
+// one, but cargo refuses a package named `9lives` or a binary named `build`, and a package named
+// `test` shadows the built-in test crate. The Rust scaffolds must still build, and the host one
+// must still run under tear test.
+#[test]
+fn init_rust_builds_for_a_digit_leading_or_reserved_directory_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    let cases = [
+        ("pbt", "9lives"),
+        ("pbt", "test"),
+        ("host", "9lives"),
+        ("host", "build"),
+    ];
+    let mut failed = Vec::new();
+    for (kind, name) in cases {
+        let dest = temp.path().join(kind).join(name);
+        let out = init(&dest, &["--kind", kind, "--lang", "rust"]);
+        assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+        assert!(said(&out).contains("PASS initialized"), "{}", said(&out));
+        let manifest = dest.join("Cargo.toml");
+        let mut run = if kind == "host" {
+            let mut tear = Command::new(tear_bin());
+            tear.args(["--json", "test"])
+                .arg(&manifest)
+                .args(["--runs", "2"]);
+            tear
+        } else {
+            let mut cargo = Command::new("cargo");
+            cargo.args(["test", "--manifest-path"]).arg(&manifest);
+            cargo
+        };
+        let ran = run
+            .env("CARGO_TARGET_DIR", &target)
+            .current_dir(&dest)
+            .output()
+            .expect("run the scaffold");
+        let served = kind != "host"
+            || serde_json::from_slice::<Value>(&ran.stdout)
+                .is_ok_and(|v| v["testId"] == "counter" && v["passed"] == 2);
+        if !ran.status.success() || !served {
+            failed.push(format!(
+                "{kind} {name}:\n{}\n{}",
+                std::fs::read_to_string(&manifest).unwrap(),
+                said(&ran)
+            ));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {} Rust scaffolds fail to build or run:\n{}",
+        failed.len(),
+        cases.len(),
+        failed.join("\n")
+    );
+}
+
 #[test]
 #[ignore = "slow: builds a Swift package with swift build -j 2"]
 fn init_host_swift_builds_a_package_tear_runs() {
@@ -220,6 +394,7 @@ fn init_host_kotlin_writes_a_gradle_project() {
         "{settings}"
     );
     let build = std::fs::read_to_string(dest.join("build.gradle.kts")).unwrap();
+    assert!(!build.contains("jvmToolchain"), "{build}");
     assert!(
         build.contains("implementation(\"dev.tear:tear-host:0.1.0\")"),
         "{build}"
@@ -227,6 +402,11 @@ fn init_host_kotlin_writes_a_gradle_project() {
     assert!(
         build.contains("mainClass.set(\"my_kotlin_host.MainKt\")"),
         "{build}"
+    );
+    let props = std::fs::read_to_string(dest.join("gradle.properties")).unwrap();
+    assert!(
+        props.contains("org.gradle.java.installations.auto-download=false"),
+        "{props}"
     );
     let main =
         std::fs::read_to_string(dest.join("src/main/kotlin/my_kotlin_host/Main.kt")).unwrap();
@@ -274,6 +454,193 @@ fn init_host_kotlin_writes_a_gradle_project() {
         build2.contains("mainClass.set(\"p_9lives.MainKt\")"),
         "{build2}"
     );
+}
+
+#[test]
+fn kotlin_gradle_wrappers_pin_checksum_and_retries_and_readme_documents_jar() {
+    for rel in [
+        "hosts/kotlin/gradle/wrapper/gradle-wrapper.properties",
+        "examples/ledger/hosts/kotlin/gradle/wrapper/gradle-wrapper.properties",
+    ] {
+        let props = std::fs::read_to_string(repo_root().join(rel)).unwrap();
+        assert!(
+            props.contains("distributionSha256Sum=21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607"),
+            "{rel}:\n{props}"
+        );
+        assert!(
+            props.contains(
+                "distributionUrl=https\\://services.gradle.org/distributions/gradle-9.8.2-bin.zip"
+            ),
+            "{rel}:\n{props}"
+        );
+        assert!(props.contains("retries=3"), "{rel}:\n{props}");
+        assert!(
+            !props.lines().any(|line| line.trim() == "retries=0"),
+            "{rel}:\n{props}"
+        );
+    }
+    const DOCUMENTED_JAR_SHA: &str =
+        "3b8a25775a69158b5ad2b1d17a80a88dc7b40a352a73eb27d06c612a7ce68e98";
+    let readme = std::fs::read_to_string(repo_root().join("hosts/kotlin/README.md")).unwrap();
+    assert!(readme.contains(DOCUMENTED_JAR_SHA), "{readme}");
+    assert!(
+        readme.contains("--gradle-version 9.8.2 --distribution-type bin"),
+        "{readme}"
+    );
+    assert!(
+        readme.contains(
+            "--gradle-distribution-sha256-sum 21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607"
+        ),
+        "{readme}"
+    );
+    assert!(
+        readme.contains("retries=3") && readme.contains("retryBackOffMs=500"),
+        "{readme}"
+    );
+    for rel in [
+        "hosts/kotlin/gradle/wrapper/gradle-wrapper.jar",
+        "examples/ledger/hosts/kotlin/gradle/wrapper/gradle-wrapper.jar",
+    ] {
+        let bytes = std::fs::read(repo_root().join(rel)).unwrap();
+        let digest = Sha256::digest(&bytes);
+        let actual = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(actual, DOCUMENTED_JAR_SHA, "{rel}");
+    }
+}
+
+#[test]
+#[ignore = "slow: builds a Kotlin Gradle project with ./gradlew installDist"]
+fn init_host_kotlin_builds_and_serves_a_host() {
+    if let Err(reason) = kotlin_scaffold_prerequisite() {
+        eprintln!("skipping Kotlin scaffold build: {reason}");
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().join("fake-tear");
+    copy_hosts_kotlin(
+        &repo_root().join("hosts/kotlin"),
+        &checkout.join("hosts/kotlin"),
+    );
+
+    let dest = temp.path().join("kotlin-counter-host");
+    let out = init(
+        &dest,
+        &[
+            "--kind",
+            "host",
+            "--lang",
+            "kotlin",
+            "--tear-path",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("PASS initialized host (kotlin)"), "{text}");
+    assert!(text.contains("./gradlew installDist"), "{text}");
+
+    for rel in [
+        "gradlew",
+        "gradle/wrapper/gradle-wrapper.jar",
+        "gradle/wrapper/gradle-wrapper.properties",
+        "settings.gradle.kts",
+        "build.gradle.kts",
+        "gradle.properties",
+        "src/main/kotlin/kotlin_counter_host/Main.kt",
+    ] {
+        assert!(dest.join(rel).is_file(), "missing {rel}");
+    }
+    let build = std::fs::read_to_string(dest.join("build.gradle.kts")).unwrap();
+    assert!(!build.contains("jvmToolchain"), "{build}");
+    assert!(build.contains("jvmTarget = JvmTarget.JVM_17"), "{build}");
+    assert!(
+        build.contains("sourceCompatibility = JavaVersion.VERSION_17"),
+        "{build}"
+    );
+    let props = std::fs::read_to_string(dest.join("gradle.properties")).unwrap();
+    assert!(
+        props.contains("org.gradle.java.installations.auto-download=false"),
+        "{props}"
+    );
+
+    let build_out = Command::new(dest.join("gradlew"))
+        .args([
+            "--offline",
+            "--no-daemon",
+            "--console=plain",
+            "-q",
+            "installDist",
+        ])
+        .current_dir(&dest)
+        .output()
+        .expect("run gradlew installDist");
+    assert!(
+        build_out.status.success(),
+        "gradlew installDist failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let host = dest.join("build/install/kotlin-counter-host/bin/kotlin-counter-host");
+    assert!(host.is_file(), "launcher missing: {}", host.display());
+    let host_arg = format!("'{}'", host.display());
+
+    let passing = json_out(
+        &tear(&repo_root(), &["test", "--host", &host_arg, "--runs", "2"]),
+        0,
+    );
+    assert_eq!(passing["testId"], "counter", "{passing}");
+    assert_eq!(passing["passed"], 2, "{passing}");
+
+    let fixed = json_out(
+        &tear(
+            &repo_root(),
+            &["test", "--host", &host_arg, "--fixed", "--runs", "3"],
+        ),
+        0,
+    );
+    assert_eq!(fixed["testId"], "counter", "{fixed}");
+    assert_eq!(fixed["passed"], 3, "{fixed}");
+
+    let failing = json_out(
+        &tear(
+            &repo_root(),
+            &["test", "--host", &host_arg, "--plant-bug", "--runs", "20"],
+        ),
+        1,
+    );
+    assert_eq!(failing["testId"], "counter", "{failing}");
+    assert_eq!(
+        failing["failure"]["origin"]["operator"], "assert:total",
+        "{failing}"
+    );
+    let steps = failing["failure"]["steps"]
+        .as_array()
+        .expect("failure steps");
+    assert_eq!(steps.len(), 2, "bug should shrink to two steps: {failing}");
+    let token = failing["failure"]["replayToken"]
+        .as_str()
+        .expect("replay token")
+        .to_owned();
+    let replayed = json_out(
+        &tear(
+            &repo_root(),
+            &[
+                "test",
+                "--host",
+                &host_arg,
+                "--plant-bug",
+                "--replay",
+                &token,
+            ],
+        ),
+        1,
+    );
+    assert_eq!(replayed["reproducedFailure"], true, "{replayed}");
 }
 
 #[test]

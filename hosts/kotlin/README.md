@@ -20,7 +20,7 @@ hosts/kotlin/
   build.gradle.kts                  resolves the Kotlin plugin for the whole build
   gradle.properties                 caching, parallel builds, no JDK auto-download
   tear-host/                        the pure Kotlin/JVM 17 library
-    src/main/kotlin/dev/tear/host/json/   strict JSON model, parser, writer, codecs
+    src/main/kotlin/dev/tear/host/json/   strict JSON model, parser, writer, builders
     src/main/kotlin/dev/tear/host/record/ a host's recording: frames, frames.jsonl, artifacts.json
 ```
 
@@ -38,8 +38,25 @@ bytecode. The wrapper is generated from the distribution already cached on this 
 
 ```sh
 ~/.gradle/wrapper/dists/gradle-9.8.2-bin/*/gradle-9.8.2/bin/gradle \
-  --project-dir tear/hosts/kotlin wrapper --gradle-version 9.8.2 --distribution-type bin
+  --project-dir tear/hosts/kotlin wrapper --gradle-version 9.8.2 --distribution-type bin \
+  --gradle-distribution-sha256-sum 21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607
 ```
+
+Passing `--gradle-distribution-sha256-sum` keeps the published checksum in `distributionSha256Sum`.
+`gradle wrapper` does not emit the custom retry keys, so restore `retries=3` and
+`retryBackOffMs=500` in `gradle-wrapper.properties` (matching the exact keys pinned there) after
+regenerating, then verify the wrapper jar:
+
+```sh
+curl -fsSL https://services.gradle.org/distributions/gradle-9.8.2-bin.zip.sha256
+# 21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607
+shasum -a 256 hosts/kotlin/gradle/wrapper/gradle-wrapper.jar
+# 3b8a25775a69158b5ad2b1d17a80a88dc7b40a352a73eb27d06c612a7ce68e98
+```
+
+`gradle-wrapper.properties` pins `distributionSha256Sum` and `retries=3` (with `retryBackOffMs=500`)
+so a flaky download is retried with backoff. `examples/ledger/hosts/kotlin` carries the same
+wrapper files.
 
 ## Android module gating
 
@@ -83,15 +100,24 @@ digits only, `"0"` or no leading zero, at most `18446744073709551615`. `validate
 checks a value the host built (state, snapshot, action, event data) for depth, `__proto__`,
 unpaired surrogates, non-finite numbers and negative zero before it reaches the wire.
 
-`JsonWriter.write(value)` is compact and keeps insertion order; `writeSorted(value)` sorts every
-object by UTF-8 byte order (code-point order, not `String.compareTo`'s UTF-16 order). `escapeString`
-returns a quoted literal, escaping `"`, `\`, the short control escapes and `\u00xx`, and never
-escapes `/`; non-ASCII stays as raw UTF-8, matching serde. Both writers refuse
-non-finite numbers, negative zero and `__proto__` instead of emitting a frame tear would reject.
+`JsonWriter.write(value)` is compact and keeps insertion order. `escapeString` returns a quoted
+literal, escaping `"`, `\`, the short control escapes and `\u00xx`, and never escapes `/`;
+non-ASCII stays as raw UTF-8, matching serde. The writer refuses non-finite numbers, negative zero
+and `__proto__` instead of emitting a frame tear would reject.
 
-`JsonCodec<T>` is an explicit encode/decode pair — no reflection. `JsonCodecs.of`, `any`, `list`,
-`map`, `nullable` and `enum` cover the common shapes, and `jsonObj`, `jsonArr`, `jsonStr`, `jsonInt`,
-`jsonLong`, `jsonULong`, `jsonDouble`, `jsonBool` build values concisely.
+`jsonObj`, `jsonArr`, `jsonStr`, `jsonInt`, `jsonLong` and `jsonBool` build values concisely; the
+model types (`JsonNull`, `JsonULong`, `JsonDouble`) are constructed directly.
+
+## Reply subset
+
+The Kotlin helper implements the synchronous single-node local-host subset of host protocol v4.
+`act` performs the test's sends locally and returns at once, so replies have a `Plain`, `Result` or
+`Failed` outcome (never `pending`), `idle` is always `true`, and the protocol's `out`, `done` and
+`nodes` fields are always written as empty arrays. `commands` carries host sends, service replies
+and `env` changes.
+
+Tests move time with `w.env.advance(ms)`, recording the command the way the Rust and Swift helpers
+do; the trial advances the host's clock to each request's `nowNs`.
 
 ## Status
 

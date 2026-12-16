@@ -21,7 +21,9 @@ mod hosts;
 mod transcript;
 
 pub use driver::{DriverExchange, DriverProcess};
-pub use hosts::{host_dir_name, SystemHostSpec, SystemHosts, DATA_ROOT, SHARED_DIR};
+pub use hosts::{
+    check_host_dirs, host_dir_name, SystemHostSpec, SystemHosts, DATA_ROOT, SHARED_DIR,
+};
 pub use transcript::{Divergence, Exchange, Transcript};
 
 use tear_mbt_core::system::{SystemNext, SystemRun};

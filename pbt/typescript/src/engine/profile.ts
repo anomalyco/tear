@@ -1,7 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { MASK64, assertU64 } from "../core/prng.ts";
 import { normalizeIdentityFile } from "./identity.ts";
-import { type SuppressibleHealthCheckCode, parseMaxValueChars } from "./report.ts";
+import {
+  DEFAULT_MAX_VALUE_CHARS,
+  type SuppressibleHealthCheckCode,
+  parseMaxValueChars,
+} from "./report.ts";
 
 export type BuiltinProfileName = "pr" | "nightly" | "replay";
 export type ProfileName = BuiltinProfileName | (string & {});
@@ -160,7 +164,7 @@ export interface ResolvedRunConfig {
   readonly showStats: boolean;
   readonly suppressedChecks: ReadonlySet<SuppressibleHealthCheckCode>;
   readonly testCommand: string;
-  readonly maxValueChars: number | undefined;
+  readonly maxValueChars: number;
 }
 
 const HEALTH_CHECK_CODES: ReadonlySet<string> = new Set([
@@ -186,12 +190,44 @@ function count(name: string, n: number): number {
   return n;
 }
 
+/** A counterexample value limit option: a non-negative safe integer (0 = no limit). */
+function maxValueCharsOption(raw: number): number {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new RangeError(
+      "Invalid maxValueChars '" + String(raw) + "': expected a non-negative integer (0 = no limit)",
+    );
+  }
+  return raw;
+}
+
 /** A time limit option: `null` (none) or a non-negative number of milliseconds. */
 function limitMs(name: string, ms: number | null): number | null {
   if (ms !== null && (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0)) {
     throw new RangeError(name + " must be null or a non-negative number of milliseconds, got " + String(ms));
   }
   return ms;
+}
+
+/**
+ * Drops explicit `undefined` option properties so merging options never clobbers a previously
+ * configured default with an absent value.
+ */
+export function definedPropertyOptions(opts: PropertyOptions | undefined): PropertyOptions {
+  if (opts === undefined) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(opts)) {
+    if (value === undefined) continue;
+    if (key === "cover" && typeof value === "object" && value !== null) {
+      const cover: Record<string, number> = {};
+      for (const [label, minPercent] of Object.entries(value as Record<string, number | undefined>)) {
+        if (minPercent !== undefined) cover[label] = minPercent;
+      }
+      out[key] = cover;
+    } else {
+      out[key] = value;
+    }
+  }
+  return out as PropertyOptions;
 }
 
 export function resolveRunConfig(opts: PropertyOptions = {}): ResolvedRunConfig {
@@ -211,8 +247,9 @@ export function resolveRunConfig(opts: PropertyOptions = {}): ResolvedRunConfig 
   }
   const baseProfile = getProfileConfig(profileName);
 
-  // Precedence (§5.2): env vars > per-test code overrides > built-in profile defaults
-  const envMaxRuns = parseMaxRunsEnv(env.PBT_MAX_RUNS);
+  // Precedence (§5.2): env vars > per-test code overrides > built-in profile defaults.
+  // Under replay PBT_SEED and PBT_MAX_RUNS are ignored entirely, including invalid values (§12.1).
+  const envMaxRuns = replayToken !== null ? undefined : parseMaxRunsEnv(env.PBT_MAX_RUNS);
   const maxRuns =
     replayToken !== null
       ? 1
@@ -247,7 +284,9 @@ export function resolveRunConfig(opts: PropertyOptions = {}): ResolvedRunConfig 
         : baseProfile.slowCaseMs;
 
   let seed: bigint;
-  if (envSeed !== undefined) {
+  if (replayToken !== null) {
+    seed = 0n;
+  } else if (envSeed !== undefined) {
     seed = parseSeedString(envSeed);
   } else if (opts.seed !== undefined) {
     seed = typeof opts.seed === "bigint" ? opts.seed : BigInt(opts.seed);
@@ -271,6 +310,9 @@ export function resolveRunConfig(opts: PropertyOptions = {}): ResolvedRunConfig 
     }
   }
 
+  const optionMaxValueChars =
+    opts.maxValueChars === undefined ? undefined : maxValueCharsOption(opts.maxValueChars);
+
   return {
     testName,
     testId,
@@ -292,6 +334,7 @@ export function resolveRunConfig(opts: PropertyOptions = {}): ResolvedRunConfig 
     showStats: envStats || Boolean(opts.showStats),
     suppressedChecks: new Set(opts.suppressHealthChecks ?? []),
     testCommand,
-    maxValueChars: parseMaxValueChars(env.PBT_MAX_VALUE_CHARS) ?? opts.maxValueChars,
+    maxValueChars:
+      parseMaxValueChars(env.PBT_MAX_VALUE_CHARS) ?? optionMaxValueChars ?? DEFAULT_MAX_VALUE_CHARS,
   };
 }

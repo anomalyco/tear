@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 import { encodeToken } from "../src/core/token.ts";
 import { ChoiceAtom } from "../src/engine/atom.ts";
@@ -327,6 +327,16 @@ describe('failureDir "none" makes a run hermetic', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("resolveFailureDir trims and ignores blank values (§8.1.2)", () => {
+  test("a blank env value falls through to the override", () => {
+    expect(resolveFailureDir("/tmp/override", "")).toBe(resolve("/tmp/override"));
+    expect(resolveFailureDir(" /tmp/override ", "   ")).toBe(resolve("/tmp/override"));
+    expect(resolveFailureDir("none", "")).toBeNull();
+    expect(resolveFailureDir("/tmp/override", " none ")).toBeNull();
+    expect(resolveFailureDir("none", "/tmp/envdir")).toBe(resolve("/tmp/envdir"));
   });
 });
 

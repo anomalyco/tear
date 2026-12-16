@@ -1,7 +1,7 @@
 import path from "node:path";
 import { UsageError } from "../engine/context.ts";
 import { type PropertyOptions } from "../engine/profile.ts";
-import { Property } from "../property.ts";
+import { Property, withOptionDefaults } from "../property.ts";
 
 export type RunnableProperty = Property<any, any>;
 export type RunnablePropertyInput = RunnableProperty | (() => RunnableProperty);
@@ -164,18 +164,16 @@ export function createPropTest(
         );
       }
       const { timeout: _timeout, ...propOpts } = opts;
-      // Spread first: an explicit undefined (a wrapper forwarding `{ testCommand: opts?.testCommand }`)
-      // must not clobber the fallback to the runner's own command.
-      // Spread first: an explicit undefined (a wrapper forwarding `{ testCommand: opts?.testCommand }`)
-      // must not clobber the fallback to the runner's own command.
-      await prop.run({
-        ...propOpts,
-        name: propOpts.name ?? name,
-        testId: propOpts.testId ?? name,
-        testFile: propOpts.testFile ?? testFile,
-        title: propOpts.title ?? name,
-        testCommand: propOpts.testCommand ?? command,
-      });
+      // Precedence: runner-derived defaults < .withOptions() < explicit non-undefined per-call
+      // options. Explicit undefined per-call values are dropped by the runner's option merge.
+      const runnerDefaults: PropertyOptions = {
+        name,
+        testId: name,
+        testFile,
+        title: name,
+        testCommand: command,
+      };
+      await withOptionDefaults(prop, runnerDefaults).run(propOpts);
     };
   };
 

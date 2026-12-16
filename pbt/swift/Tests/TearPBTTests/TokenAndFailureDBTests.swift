@@ -10,14 +10,14 @@ struct TokenAndFailureDBTests {
             atoms: [ChoiceAtom(value: 7, width: 20, shrinkToward: 5)],
             spans: [Span(kind: .arg, start: 0, end: 1)]
         )
-        let encoded = encodeToken(seed: 0xDEAD_BEEF_CAFE_BABE, plainTape: plain)
+        let encoded = try encodeToken(seed: 0xDEAD_BEEF_CAFE_BABE, plainTape: plain)
         let decoded = try decodeToken(encoded)
         #expect(decoded.seed == 0xDEAD_BEEF_CAFE_BABE)
         #expect(decoded.tape == plain)
         #expect(decoded.identity == nil)
         #expect(reencodeToken(decoded) == encoded)
 
-        let bound = encodeToken(
+        let bound = try encodeToken(
             seed: 9, tape: plain,
             identity: PropertyIdentity(name: "first int property", file: "pbt/swift/Tests/Props.swift")
         )
@@ -35,7 +35,7 @@ struct TokenAndFailureDBTests {
 
         // A cut-off token says it is probably truncated, with its length.
         let atoms = (0..<20).map { ChoiceAtom(value: UInt64($0), width: 100) }
-        let long = encodeToken(seed: 7, tape: PlainTape(atoms: atoms, spans: []))
+        let long = try encodeToken(seed: 7, tape: PlainTape(atoms: atoms, spans: []))
         let cut = String(long.dropLast(8))
         do {
             _ = try decodeToken(cut)
@@ -49,6 +49,17 @@ struct TokenAndFailureDBTests {
         } catch {
             #expect(error.description.contains("probably truncated"))
         }
+    }
+
+    @Test("encodeToken rejects an empty identity name instead of silently dropping the identity")
+    func emptyIdentityNameRejected() throws {
+        let tape = PlainTape(atoms: [ChoiceAtom(value: 1, width: 2)])
+        #expect(throws: TokenEncodeError.self) {
+            _ = try encodeToken(seed: 7, tape: tape, identity: PropertyIdentity(name: "", file: "tests/a.swift"))
+        }
+        // Omitting identity still encodes an identity-less token.
+        let plain = try encodeToken(seed: 7, tape: tape)
+        #expect(try decodeToken(plain).identity == nil)
     }
 
     @Test("sanitizeTestId collapses punctuation, hashes empty stems, and truncates >100-byte names with CRC32C")
@@ -72,7 +83,7 @@ struct TokenAndFailureDBTests {
         let entry = FailureDBEntry(
             testId: "suite/myTest",
             origin: FailureOrigin(property: "P1", operatorPath: "op", verdict: "violated"),
-            token: encodeToken(seed: 1, plainTape: PlainTape(atoms: [ChoiceAtom(value: 2, width: 20)])),
+            token: try encodeToken(seed: 1, plainTape: PlainTape(atoms: [ChoiceAtom(value: 2, width: 20)])),
             recordedAt: "2026-11-17T00:00:00Z"
         )
         let url = try #require(try db.save(testId: "suite/myTest", entries: [entry]))
@@ -88,7 +99,7 @@ struct TokenAndFailureDBTests {
             .appendingPathComponent("tear-pbt-db-shared-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let db = FailureDatabase(directory: tempDir)
-        let token = encodeToken(seed: 1, plainTape: PlainTape(atoms: [ChoiceAtom(value: 2, width: 20)]))
+        let token = try encodeToken(seed: 1, plainTape: PlainTape(atoms: [ChoiceAtom(value: 2, width: 20)]))
         let sameOrigin = FailureOrigin(property: "default", operatorPath: "assertion", verdict: "assertionFailed")
         let laterOrigin = FailureOrigin(property: "default", operatorPath: "zzz", verdict: "assertionFailed")
         let mine = FailureDBEntry(testId: "mine", origin: sameOrigin, token: token, recordedAt: "")
@@ -118,7 +129,7 @@ struct TokenAndFailureDBTests {
             .appendingPathComponent("tear-pbt-db-unicode-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let db = FailureDatabase(directory: tempDir)
-        let token = encodeToken(seed: 1, plainTape: PlainTape(atoms: [ChoiceAtom(value: 2, width: 20)]))
+        let token = try encodeToken(seed: 1, plainTape: PlainTape(atoms: [ChoiceAtom(value: 2, width: 20)]))
         let origin = FailureOrigin(property: "default", operatorPath: "assertion", verdict: "assertionFailed")
         let entry = { (testId: String) in
             FailureDBEntry(testId: testId, origin: origin, token: token, recordedAt: "")

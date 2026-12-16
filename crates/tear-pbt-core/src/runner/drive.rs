@@ -184,6 +184,18 @@ pub(crate) trait Driver {
     async fn load_failures(&mut self) -> Option<Vec<FailureDbEntry>>;
     /// Replaces the saved failures; returns where they were saved.
     async fn save_failures(&mut self, entries: Vec<FailureDbEntry>) -> Option<String>;
+    /// Store-side fused merge (issue #172); `None` falls back to load_failures + merge_entries + save_failures.
+    async fn merge_failures(
+        &mut self,
+        _updates: &[FailureDbEntry],
+        _stale: &BTreeSet<FailureOrigin>,
+    ) -> Option<String> {
+        None
+    }
+    /// Store-side fused prune; `false` falls back to load_failures + prune_entries + save_failures.
+    async fn prune_failures(&mut self, _passed_tokens: &BTreeSet<String>) -> bool {
+        false
+    }
     /// The current time as UTC ISO-8601, recorded with saved failures.
     async fn timestamp(&mut self) -> String;
     async fn warn(&mut self, text: String);
@@ -588,7 +600,7 @@ async fn phases<D: Driver>(
         }
     }
 
-    if !resolved_tokens.is_empty() {
+    if !resolved_tokens.is_empty() && !d.prune_failures(&resolved_tokens).await {
         if let Some(existing) = d.load_failures().await {
             let before = existing.len();
             let kept = prune_entries(existing, &cfg.test_id, &resolved_tokens);
@@ -964,6 +976,9 @@ async fn save<D: Driver>(
     updates: &[FailureDbEntry],
     stale: &BTreeSet<FailureOrigin>,
 ) -> Option<String> {
+    if let Some(saved) = d.merge_failures(updates, stale).await {
+        return Some(saved);
+    }
     let existing = d.load_failures().await?;
     d.save_failures(merge_entries(existing, updates, stale))
         .await

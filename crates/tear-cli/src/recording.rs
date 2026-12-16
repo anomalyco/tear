@@ -335,6 +335,9 @@ pub fn manifest_step(s: &tear_mbt_core::system::SystemStep) -> Value {
     if s.fallbacks > 0 {
         step["fallbacks"] = json!(s.fallbacks);
     }
+    if !s.labels.is_empty() {
+        step["labels"] = serde_json::to_value(&s.labels).unwrap_or(Value::Null);
+    }
     step
 }
 
@@ -544,8 +547,18 @@ pub fn single_host_manifest(
         "artifacts": [],
         "pacing": pacing(),
     });
-    if let Some(boot) = run.boot_state {
-        m["boot"] = json!({ "state": boot });
+    if run.boot_state.is_some() || !report.boot_labels.is_empty() {
+        let mut boot = Map::new();
+        if let Some(state) = run.boot_state {
+            boot.insert("state".to_owned(), state.clone());
+        }
+        if !report.boot_labels.is_empty() {
+            boot.insert(
+                "labels".to_owned(),
+                serde_json::to_value(&report.boot_labels).unwrap_or(Value::Null),
+            );
+        }
+        m["boot"] = Value::Object(boot);
     }
     if let Some(seed) = tear_mbt_core::tape::decode_token(token)
         .ok()
@@ -607,6 +620,9 @@ fn single_host_step(
     }
     if !exchanges.is_empty() {
         step["exchanges"] = Value::Array(exchanges.to_vec());
+    }
+    if !s.labels.is_empty() {
+        step["labels"] = serde_json::to_value(&s.labels).unwrap_or(Value::Null);
     }
     step
 }
@@ -858,7 +874,7 @@ pub fn read_manifest(dir: &Path) -> Result<Value, String> {
 mod tests {
     use super::*;
     use tear_mbt_core::guided::StepFailure;
-    use tear_protocol::Event;
+    use tear_protocol::{Event, Label};
 
     fn frame(seq: u64, t_ms: u64) -> Frame {
         Frame {
@@ -885,9 +901,17 @@ mod tests {
             steps,
             boot_state: None,
             boot_snapshot: None,
+            boot_labels: Vec::new(),
             failed_runs: 0,
             occurrences: Vec::new(),
             stopped_early: false,
+            labels: Vec::new(),
+            labels_dropped: 0,
+            labels_dropped_at_least: false,
+            coverage: Vec::new(),
+            coverage_verdict: None,
+            coverage_message: None,
+            coverage_replay_token: None,
         }
     }
 
@@ -916,6 +940,7 @@ mod tests {
             snapshot,
             failures,
             schedules: Default::default(),
+            labels: Vec::new(),
         }
     }
 
@@ -1323,6 +1348,7 @@ mod tests {
             turns: 3,
             start_ns: 10,
             now_ns: 2_000_010,
+            labels: Vec::new(),
         };
         let plain = manifest_step(&step);
         assert_eq!(
@@ -1346,6 +1372,74 @@ mod tests {
             json!([{ "message": "assert:check: busy" }])
         );
         assert!(full.get("modelState").is_none(), "{full}");
+    }
+
+    #[test]
+    fn manifest_steps_and_boot_keep_labels_and_omit_empty_ones() {
+        let mut sys_step = tear_mbt_core::system::SystemStep {
+            index: 2,
+            action: json!({ "tui": { "kind": "esc" } }),
+            tag: "tui/esc".to_owned(),
+            route: "tui".to_owned(),
+            reply: None,
+            state: None,
+            snapshot: None,
+            events: Vec::new(),
+            failures: Vec::new(),
+            streams: Vec::new(),
+            fallbacks: 0,
+            turns: 3,
+            start_ns: 10,
+            now_ns: 2_000_010,
+            labels: Vec::new(),
+        };
+        let plain = manifest_step(&sys_step);
+        assert!(plain.get("labels").is_none(), "{plain}");
+        sys_step.labels = vec![Label::event("sys"), Label::in_category("phase", "p")];
+        let labeled = manifest_step(&sys_step);
+        assert_eq!(
+            labeled["labels"],
+            json!([{ "tag": "sys" }, { "tag": "p", "category": "phase" }]),
+            "{labeled}"
+        );
+
+        let mut gs = step(
+            0,
+            json!({ "op": "Send", "text": "hi" }),
+            Some(json!("Accepted")),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        gs.labels = vec![Label::event("step-label"), Label::in_category("phase", "p")];
+        let mut r = report(vec![gs]);
+        r.boot_labels = vec![Label::event("boot-label")];
+        let run = TestRun {
+            test_id: "labeled",
+            target: "labeled.tear.ts",
+            rerun: " --test labeled",
+            operation: "replay",
+            token: "tpbt1_x",
+            boot_state: None,
+        };
+        let m = single_host_manifest(&run, &json!(null), &r, &[]);
+        assert_eq!(
+            m["steps"][0]["labels"],
+            json!([{ "tag": "step-label" }, { "tag": "p", "category": "phase" }]),
+            "{m}"
+        );
+        assert_eq!(
+            m["boot"],
+            json!({ "labels": [{ "tag": "boot-label" }] }),
+            "{m}"
+        );
+        // Without labels or boot state, neither object gains a labels key.
+        r.boot_labels.clear();
+        r.steps[0].labels.clear();
+        let plain_m = single_host_manifest(&run, &json!(null), &r, &[]);
+        assert!(plain_m["steps"][0].get("labels").is_none(), "{plain_m}");
+        assert!(plain_m.get("boot").is_none(), "{plain_m}");
     }
 
     /// A single-host test's report as a manifest: its host and stand-in services as lanes, its

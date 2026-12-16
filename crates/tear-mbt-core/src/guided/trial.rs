@@ -1,6 +1,7 @@
 //! One guided or replayed trial against a host.
 
 use crate::guided::types::{GuidedConfig, GuidedFailureKind, GuidedStep, Masks, StepFailure};
+use crate::labels::CheckPoint;
 use crate::run::{HostCaps, HostError, Idle, Port, StreamLogs};
 use crate::schedule::{decisions_from_log, merge_log, rebase, Schedule, ScheduleLog};
 use crate::tape::{StatefulHeader, StatefulTape, StepFrame, DB_STREAM, HOST_STREAM, HOST_STREAMS};
@@ -9,7 +10,7 @@ use crate::test::{action_tag, failure_info, Choice, Name, ReplyPart, TestInfo};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tear_pbt_core::SplitMix64;
-use tear_protocol::{ChoiceWire, Command, ErrorKind, Event, OpenCall, StepSchedules};
+use tear_protocol::{ChoiceWire, Command, ErrorKind, Event, Label, OpenCall, StepSchedules};
 
 pub(crate) struct TrialRun {
     pub effective_tape: StatefulTape,
@@ -22,6 +23,10 @@ pub(crate) struct TrialRun {
     /// The test's state after open, and the host's snapshot at that quiet.
     pub boot_state: Option<Value>,
     pub boot_snapshot: Option<Value>,
+    /// Every check point's labels, for passing trials to commit.
+    pub check_points: Vec<CheckPoint>,
+    /// The boot check's labels.
+    pub boot_labels: Vec<Label>,
 }
 
 impl TrialRun {
@@ -35,6 +40,8 @@ impl TrialRun {
             stop_batch: false,
             boot_state: None,
             boot_snapshot: None,
+            check_points: Vec::new(),
+            boot_labels: Vec::new(),
         }
     }
 }
@@ -195,6 +202,8 @@ pub(crate) struct Session {
     pub snapshot: Option<Value>,
     pub schedule: Option<crate::schedule::ScheduleStrategy>,
     pub seed: u64,
+    /// Labels the boot check collected, from the open reply and the boot check reply together.
+    pub boot_labels: Vec<Label>,
     /// The choice points each host stream made in the last step that had any (PCT's estimate).
     last_points: BTreeMap<&'static str, u32>,
     /// The decisions the host has made in the current step, across its replies, by stream.
@@ -232,6 +241,7 @@ impl Session {
                 });
             }
         };
+        let mut boot_labels = opened.labels;
         let mut session = Self {
             services,
             caps: opened.caps,
@@ -241,6 +251,7 @@ impl Session {
             snapshot: None,
             schedule: cfg.schedule,
             seed,
+            boot_labels: Vec::new(),
             last_points: BTreeMap::new(),
             step_logs: BTreeMap::new(),
             step_replies: BTreeMap::new(),
@@ -276,6 +287,16 @@ impl Session {
             }
         };
         session.state = checked.state.or(session.state);
+        for label in checked.labels {
+            let key = (label.category.clone(), label.tag.clone());
+            if !boot_labels
+                .iter()
+                .any(|l| (l.category.clone(), l.tag.clone()) == key)
+            {
+                boot_labels.push(label);
+            }
+        }
+        session.boot_labels = boot_labels;
         if let Some(failure) = checked.failures.first() {
             let kind = masking.classify(
                 "check",
@@ -463,6 +484,7 @@ fn record_step(
         snapshot,
         failures,
         schedules: session.step_logs(),
+        labels: Vec::new(),
     });
     frames.push(frame);
 }
@@ -575,6 +597,16 @@ pub(crate) async fn run_single_trial(
     };
     let boot_state = session.state.clone();
     let boot_snapshot = session.snapshot.clone();
+    let boot_labels = session.boot_labels.clone();
+    let mut check_points: Vec<CheckPoint> = Vec::new();
+    if !boot_labels.is_empty() {
+        check_points.push(CheckPoint {
+            step: None,
+            prefix_len: 0,
+            labels: boot_labels.clone(),
+            clean: true,
+        });
+    }
     let is_command_route = {
         let services = session.services.clone();
         move |route: &str| route == "env" || services.iter().any(|s| s == route)
@@ -851,6 +883,7 @@ pub(crate) async fn run_single_trial(
         session.calls.clone_from(&settled.calls);
         let mut step_failures = Vec::new();
         let mut step_failure_kind: Option<GuidedFailureKind> = None;
+        let mut check_labels: Vec<Label> = Vec::new();
         match port.reply(session.now_ns, &session.calls).await {
             Ok(replied) => {
                 session.note_log(&mut frame, replied.log);
@@ -886,6 +919,15 @@ pub(crate) async fn run_single_trial(
                     session.note_log(&mut frame, checked.log);
                     events.extend(checked.events);
                     state = checked.state.clone().or(state);
+                    check_labels = checked.labels.clone();
+                    if !check_labels.is_empty() {
+                        check_points.push(CheckPoint {
+                            step: Some(index),
+                            prefix_len: frames.len() + 1,
+                            labels: check_labels.clone(),
+                            clean: true,
+                        });
+                    }
                     if let Some(failure) = checked.failures.first() {
                         let kind = masking.classify(
                             "check",
@@ -954,6 +996,7 @@ pub(crate) async fn run_single_trial(
             snapshot,
             failures: step_failures,
             schedules: session.step_logs(),
+            labels: check_labels,
         });
         frames.push(frame);
         if let Some(kind) = step_failure_kind {
@@ -1007,6 +1050,8 @@ pub(crate) async fn run_single_trial(
         stop_batch: masking.stop,
         boot_state,
         boot_snapshot,
+        check_points,
+        boot_labels,
     }
 }
 

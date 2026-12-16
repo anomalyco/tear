@@ -841,6 +841,7 @@ impl Test for ChatTest {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

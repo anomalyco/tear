@@ -690,6 +690,7 @@ fn quiet_driver() -> SystemReply {
         id: 0,
         outcome: DriverReplyOutcome::Plain,
         state: None,
+        labels: Vec::new(),
     }))
 }
 
@@ -724,6 +725,7 @@ impl SystemAdapter for SystemChoices {
                     id: 0,
                     outcome: DriverReplyOutcome::Result(result),
                     state: None,
+                    labels: Vec::new(),
                 }))
             }
             other => panic!("unexpected need {other:?}"),
@@ -775,6 +777,82 @@ fn a_system_replay_whose_choice_is_no_longer_offered_fails_with_a_hint() {
         failure.message().contains(
             "the token picks choice 6 at step 1, but choices() offered 3: the test's choices changed since this token was recorded"
         ),
+        "{:?}",
+        failure.message()
+    );
+}
+
+#[test]
+fn a_system_stale_replay_returns_a_token_that_replays_stale() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![probe_frame(0, 3), stale_frame()],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe::default();
+    let report = drive_system(
+        replay_system(&sys, &rc, &token).expect("a stateful token"),
+        &mut hosts,
+    );
+    let (origin, failure) = report.failure.expect("the stale frame fails");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
+    assert_eq!(report.steps.len(), 1, "{:?}", report.steps);
+
+    let mut again_hosts = SystemChoicesProbe::default();
+    let again = drive_system(
+        replay_system(&sys, &rc, &report.token).expect("a stateful token"),
+        &mut again_hosts,
+    );
+    let (origin, failure) = again
+        .failure
+        .expect("the returned token reproduces the stale failure");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
+    assert!(
+        failure
+            .message()
+            .contains("the test's choices changed since this token was recorded"),
+        "{:?}",
+        failure.message()
+    );
+}
+
+#[test]
+fn shrinking_a_stale_system_token_spends_no_trials_and_returns_a_still_stale_token() {
+    let sys = one_host();
+    let rc = system_config();
+    let tape = StatefulTape {
+        header: StatefulHeader::default(),
+        steps: vec![probe_frame(0, 3), stale_frame()],
+    };
+    let token = encode_token(1, &Tape::Stateful(tape));
+    let mut hosts = SystemChoicesProbe::default();
+    let shrunk = drive_system(
+        tear_mbt_core::shrink_system(&sys, &rc, &token).expect("a stateful token"),
+        &mut hosts,
+    )
+    .expect("the stale failure is kept");
+    assert_eq!(shrunk.origin.operator, "error:choices");
+    assert_eq!(shrunk.shrink_trials, 0, "{shrunk:?}");
+    assert_eq!(shrunk.kind.step(), Some(1), "{:?}", shrunk.kind);
+
+    let mut again_hosts = SystemChoicesProbe::default();
+    let again = drive_system(
+        replay_system(&sys, &rc, &shrunk.replay_token).expect("a stateful token"),
+        &mut again_hosts,
+    );
+    let (origin, failure) = again
+        .failure
+        .expect("the shrunk token is still stale on replay");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
+    assert!(
+        failure
+            .message()
+            .contains("the test's choices changed since this token was recorded"),
         "{:?}",
         failure.message()
     );
@@ -856,6 +934,78 @@ fn a_system_stepper_replay_whose_choice_is_no_longer_offered_fails_with_a_hint()
             other => panic!("unexpected {other:?}"),
         }
     }
+    let mut again_hosts = SystemChoices {
+        choices: three_actions(),
+    };
+    let again = drive_system(
+        replay_system(&sys, &rc, &stepped.replay_token).expect("a stateful token"),
+        &mut again_hosts,
+    );
+    let (origin, failure) = again
+        .failure
+        .expect("the stepper token reproduces the stale failure");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(0), "{failure:?}");
+}
+
+#[test]
+fn a_system_stepper_stale_token_keeps_prior_and_failing_frames() {
+    let sys = one_host();
+    let rc = system_config();
+    let mut hosts = SystemChoicesProbe::default();
+    let mut stepper = SystemStepper::new(&sys, &rc, 1);
+    let booted = loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Booted(boot) => break boot,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(booted.failure.is_none(), "{:?}", booted.failure);
+    stepper.send(SystemStepCommand::Step {
+        choice: 0,
+        frame: Some(probe_frame(0, 3)),
+    });
+    let first = loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Stepped(step) => break step,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(first.failure.is_none(), "{:?}", first.failure);
+    stepper.send(SystemStepCommand::Step {
+        choice: 0,
+        frame: Some(stale_frame()),
+    });
+    let stepped = loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Stepped(step) => break step,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let failure = stepped.failure.expect("the stale frame fails");
+    assert_eq!(failure.origin("three").operator, "error:choices");
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
+    stepper.send(SystemStepCommand::Close);
+    loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Closed => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let mut again_hosts = SystemChoicesProbe::default();
+    let again = drive_system(
+        replay_system(&sys, &rc, &stepped.replay_token).expect("a stateful token"),
+        &mut again_hosts,
+    );
+    let (origin, failure) = again
+        .failure
+        .expect("the stepper token replays stale at the same step");
+    assert_eq!(origin.operator, "error:choices");
+    assert_eq!(failure.step(), Some(1), "{failure:?}");
 }
 
 #[test]
@@ -916,6 +1066,7 @@ struct SystemChoicesProbe {
     invalid_at_world_step: Option<u64>,
     known_bug: bool,
     throw_when_armed: bool,
+    act_fails: bool,
     throw_at_world_step_two_with_count_one: bool,
     oversized_first_choices: bool,
     counting_snapshots: bool,
@@ -931,6 +1082,7 @@ impl SystemChoicesProbe {
             id: 0,
             outcome: DriverReplyOutcome::Result(single::raw(result)),
             state: None,
+            labels: Vec::new(),
         }))
     }
 }
@@ -997,6 +1149,7 @@ impl SystemAdapter for SystemChoicesProbe {
                             failure: None,
                         }),
                         state: None,
+                        labels: Vec::new(),
                     }));
                 }
                 let throws = self.throw_at_world_step == Some(world.step)
@@ -1024,6 +1177,7 @@ impl SystemAdapter for SystemChoicesProbe {
                                 }),
                             }),
                             state: None,
+                            labels: Vec::new(),
                         }));
                     }
                     return Ok(SystemAnswer::Driver(DriverReply {
@@ -1036,6 +1190,7 @@ impl SystemAdapter for SystemChoicesProbe {
                             failure: None,
                         }),
                         state: None,
+                        labels: Vec::new(),
                     }));
                 }
                 if self.invalid_at_world_step == Some(world.step) {
@@ -1058,6 +1213,28 @@ impl SystemAdapter for SystemChoicesProbe {
                 Self::driver_result(&json!({ "choices": choices }))
             }
             SystemNeed::DriverAct { actions, .. } => {
+                if self.act_fails {
+                    return Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                            kind: tear_protocol::ErrorKind::Assert,
+                            message: "act failure before step is set".to_owned(),
+                            stack: None,
+                            failure: Some(FailureWire {
+                                name: Some("ActFails".to_owned()),
+                                message: "act failure before step is set".to_owned(),
+                                expected: None,
+                                observed: None,
+                                pattern: None,
+                                known_bug: false,
+                                issue: None,
+                            }),
+                            phase: None,
+                        }),
+                        state: None,
+                        labels: Vec::new(),
+                    }));
+                }
                 if actions
                     .iter()
                     .any(|action| action == &json!({ "app": { "kind": "arm" } }))
@@ -1230,6 +1407,72 @@ fn system_shrink_candidate_keeps_a_boundary_choices_failure() {
     assert_eq!(failure.origin.operator, "error:choices");
     let tags: Vec<&str> = failure.steps.iter().map(|s| s.tag.as_str()).collect();
     assert_eq!(tags, ["app/arm"], "{:?}", failure.steps);
+}
+
+#[test]
+fn a_system_stepper_fallback_step_keeps_its_failure_message() {
+    let sys = one_host();
+    let rc = system_config();
+    let mut hosts = SystemChoicesProbe {
+        act_fails: true,
+        ..SystemChoicesProbe::default()
+    };
+    let mut stepper = SystemStepper::new(&sys, &rc, 1);
+    let booted = loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Booted(boot) => break boot,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(booted.failure.is_none(), "{:?}", booted.failure);
+    stepper.send(SystemStepCommand::Step {
+        choice: 0,
+        frame: None,
+    });
+    let stepped = loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Stepped(step) => break step,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let failure = stepped.failure.expect("the driver act fails");
+    assert!(
+        failure.message().contains("act failure before step is set"),
+        "{:?}",
+        failure.message()
+    );
+    assert_eq!(
+        stepped.step.failures,
+        vec![failure.message()],
+        "the fallback step keeps the failure message"
+    );
+    stepper.send(SystemStepCommand::Close);
+    loop {
+        match stepper.next() {
+            SystemStepNext::Need(need) => stepper.report(hosts.answer(need)),
+            SystemStepNext::Closed => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    let mut replay_hosts = SystemChoicesProbe {
+        act_fails: true,
+        ..SystemChoicesProbe::default()
+    };
+    let replay = drive_system(
+        replay_system(&sys, &rc, &stepped.replay_token).expect("a stateful token"),
+        &mut replay_hosts,
+    );
+    assert!(
+        replay.failure.is_some(),
+        "the stepper token replays the act failure"
+    );
+    assert_eq!(
+        replay.steps[0].failures, stepped.step.failures,
+        "replay and stepper report the same failures"
+    );
 }
 
 #[test]

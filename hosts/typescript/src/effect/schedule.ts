@@ -136,7 +136,7 @@ export class RunSchedController {
           }
         }
         let demotedTask: number | null = null;
-        if (w > 1 && idx > 0 && this.isPct()) {
+        if (w > 1 && idx > 0) {
           const leader = ordered[0]!.id;
           steps.demote(leader);
           demotedTask = Number(leader);

@@ -381,6 +381,7 @@ fn driver_replies_round_trip_byte_for_byte() {
                     r#"{"tests":[{"id":"a","hosts":["app"],"concurrency":2,"allowPending":true}]}"#,
                 )),
                 state: Some(raw(r#"{"committed":0}"#)),
+                labels: Vec::new(),
             },
             r#"{"v":4,"id":2,"ok":true,"result":{"tests":[{"id":"a","hosts":["app"],"concurrency":2,"allowPending":true}]},"state":{"committed":0}}"#,
         ),
@@ -391,6 +392,7 @@ fn driver_replies_round_trip_byte_for_byte() {
                     r#"{"commands":[{"serviceReply":{"service":"llm","call":"llm#1","part":{"kind":"end"}}},{"env":{"kind":"advance","by":{"ms":10}}}]}"#,
                 )),
                 state: Some(raw(r#"{"committed":1}"#)),
+                labels: Vec::new(),
             },
             r#"{"v":4,"id":3,"ok":true,"result":{"commands":[{"serviceReply":{"service":"llm","call":"llm#1","part":{"kind":"end"}}},{"env":{"kind":"advance","by":{"ms":10}}}]},"state":{"committed":1}}"#,
         ),
@@ -399,6 +401,7 @@ fn driver_replies_round_trip_byte_for_byte() {
                 id: 4,
                 outcome: DriverReplyOutcome::Failed(assert_error.clone()),
                 state: Some(raw(r#"{"committed":1}"#)),
+                labels: Vec::new(),
             },
             r#"{"v":4,"id":4,"ok":false,"error":{"kind":"assert","message":"committed-agrees: 1 != 2","stack":"at check (test.ts:9:3)","failure":{"name":"committed-agrees","message":"1 != 2","expected":2,"observed":1,"pattern":{"committed":2},"knownBug":true,"issue":"TICKET-1"}},"state":{"committed":1}}"#,
         ),
@@ -407,6 +410,7 @@ fn driver_replies_round_trip_byte_for_byte() {
                 id: 5,
                 outcome: DriverReplyOutcome::Plain,
                 state: Some(raw("null")),
+                labels: Vec::new(),
             },
             r#"{"v":4,"id":5,"ok":true,"state":null}"#,
         ),
@@ -421,6 +425,7 @@ fn driver_replies_round_trip_byte_for_byte() {
                     failure: None,
                 }),
                 state: None,
+                labels: Vec::new(),
             },
             r#"{"v":4,"id":6,"ok":false,"error":{"kind":"defect","message":"state.n is a bigint","phase":"state"}}"#,
         ),
@@ -484,6 +489,7 @@ fn describe_and_act_reply_changes_round_trip() {
             concurrency: Some(2),
             allow_pending: Some(false),
             processes: None,
+            cover: None,
         }]
     );
     assert_eq!(
@@ -561,6 +567,7 @@ fn describe_and_act_reply_changes_round_trip() {
         commands: Vec::new(),
         now_ns: None,
         state: None,
+        labels: Vec::new(),
     };
     let tests = decode_describe_result(described.result().unwrap()).unwrap();
     assert_eq!(tests.tests[0].hosts, ["client"]);
@@ -580,6 +587,7 @@ fn describe_and_act_reply_changes_round_trip() {
         commands: Vec::new(),
         now_ns: None,
         state: None,
+        labels: Vec::new(),
     };
     assert_eq!(
         decode_choices_result(chosen.result().unwrap())
@@ -612,6 +620,7 @@ fn describe_and_act_reply_changes_round_trip() {
         ],
         now_ns: None,
         state: Some(raw(r#"{"n":1}"#)),
+        labels: Vec::new(),
     };
     let wire = concat!(
         r#"{"v":4,"id":5,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{},"events":[],"done":[],"decisions":{"platform":{"decisions":[],"forced":0},"runtime":{"decisions":[],"forced":0}},"nodes":[],"commands":[{"serviceReply":{"service":"llm","call":"llm#1","part":{"kind":"end"}}},{"env":{"kind":"advance","by":{"ms":10}}}],"state":{"n":1}}"#,

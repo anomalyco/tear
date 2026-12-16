@@ -57,6 +57,53 @@ test("errors read as workerd's", async () => {
   await expect(db.prepare("select ?").bind(undefined).all()).rejects.toThrow("D1_TYPE_ERROR: Type 'undefined' not supported for value 'undefined'");
 });
 
+const FK_ERROR = "D1_ERROR: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)";
+
+async function foreignKeySchema(): Promise<void> {
+  await db.exec("create table users (id text primary key);\ncreate table orders (id text primary key, user_id text not null references users(id))");
+  expect(await db.prepare("pragma foreign_keys").first<number>("foreign_keys")).toBe(1);
+}
+
+test("foreign key: an insert whose parent does not exist is rejected as D1 does", async () => {
+  await foreignKeySchema();
+  await expect(db.prepare("insert into orders (id, user_id) values ('o1', 'missing')").run()).rejects.toThrow(FK_ERROR);
+});
+
+test("foreign key: deleting a parent that a row references is rejected as D1 does", async () => {
+  await foreignKeySchema();
+  await db.prepare("insert into users (id) values ('u1')").run();
+  await db.prepare("insert into orders (id, user_id) values ('o1', 'u1')").run();
+  await expect(db.prepare("delete from users where id = 'u1'").run()).rejects.toThrow(FK_ERROR);
+  expect(await db.prepare("select count(*) as n from users where id = 'u1'").first<number>("n")).toBe(1);
+});
+
+test("foreign key: a batch inserting a child before its parent is rejected as D1 does", async () => {
+  await foreignKeySchema();
+  await expect(
+    db.batch([db.prepare("insert into orders (id, user_id) values ('o2', 'u2')"), db.prepare("insert into users (id) values ('u2')")]),
+  ).rejects.toThrow(FK_ERROR);
+  expect(await db.prepare("select count(*) as n from orders where id = 'o2'").first<number>("n")).toBe(0);
+});
+
+test("foreign key: a batch with defer_foreign_keys may insert a child before its parent", async () => {
+  await foreignKeySchema();
+  const results = await db.batch([
+    db.prepare("pragma defer_foreign_keys = on"),
+    db.prepare("insert into orders (id, user_id) values ('o2', 'u2')"),
+    db.prepare("insert into users (id) values ('u2')"),
+  ]);
+  expect(results.map((r) => r.success)).toEqual([true, true, true]);
+  expect(await db.prepare("select count(*) as n from orders where id = 'o2'").first<number>("n")).toBe(1);
+});
+
+test("foreign key: a batch with defer_foreign_keys and a missing parent is rejected at commit", async () => {
+  await foreignKeySchema();
+  await expect(
+    db.batch([db.prepare("pragma defer_foreign_keys = on"), db.prepare("insert into orders (id, user_id) values ('o3', 'missing')")]),
+  ).rejects.toThrow(FK_ERROR);
+  expect(await db.prepare("select count(*) as n from orders where id = 'o3'").first<number>("n")).toBe(0);
+});
+
 test("exec runs one query per line, as workerd: a statement spanning lines fails naming its line", async () => {
   // workerd's D1 exec() sends each line as a query of its own, so a multi-line CREATE TABLE fails
   // in production (workers-sdk#9133); tear fails it the same way rather than pass what deploys broken.

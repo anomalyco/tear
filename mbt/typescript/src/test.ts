@@ -40,7 +40,7 @@ import {
   type TestAction,
   type TestInfo,
 } from "@tear/host";
-import type { Delivery, OpenCall, SystemEvent } from "@tear/host/system";
+import { coverRequirementsFromRecord, type CoverRequirement, type Delivery, type OpenCall, type SystemEvent } from "@tear/host/system";
 import { isProcessHost, type Links, type ProcessHost } from "./hosts.ts";
 
 export { env, host, service };
@@ -175,6 +175,13 @@ export interface World<State = undefined, H extends HostMap = HostMap, Sv extend
   emit(name: string, data?: unknown): void;
 }
 
+/** What `check` sees: the world plus `collect`, available only in check. */
+export interface CheckWorld<State = undefined, H extends HostMap = HostMap, Sv extends readonly string[] = readonly string[]>
+  extends World<State, H, Sv> {
+  /** Records a label this check saw, in category "events" unless given. */
+  collect(tag: string, category?: string): void;
+}
+
 /** `S` with every field read-only, one level deep at a time (`check`'s view of the state). */
 export type DeepReadonly<T> = T extends (...args: never[]) => unknown
   ? T
@@ -204,6 +211,8 @@ export interface TestSpec<Act = unknown, State = undefined, H extends HostMap = 
   concurrency?: number;
   /** Sends still pending at the trial's end are OK (else a pending-act failure). */
   allowPending?: boolean;
+  /** Coverage requirements by label, in declaration order. */
+  cover?: Record<string, number>;
   /** Every host the test composes: all local (`host()`) or all process hosts. */
   hosts: H;
   /** The JSON state made at `open`, kept between steps and sent to the test. */
@@ -215,7 +224,7 @@ export interface TestSpec<Act = unknown, State = undefined, H extends HostMap = 
   /** One call per host reply, in completion order; may update `w.state` and assert. */
   reply?(w: World<State, H, Sv>, sent: Sent<ActionOf<H[keyof H]>>, reply: unknown): void | Promise<void>;
   /** Read-only invariants at quiet, after boot and every step. */
-  check?(w: World<DeepReadonly<State>, H, Sv>): void | Promise<void>;
+  check?(w: CheckWorld<DeepReadonly<State>, H, Sv>): void | Promise<void>;
 }
 
 /** A test, as `test()` declares it. */
@@ -230,12 +239,13 @@ export interface Test<Act = unknown, State = undefined, H extends HostMap = Host
   horizonMs?: number;
   concurrency?: number;
   allowPending?: boolean;
+  cover?: Record<string, number>;
   readonly hosts: H;
   state?(): State;
   choices(w: World<State, H, Sv>): Choice<Act>[];
   act?(w: World<State, H, Sv>, action: Act): void | Promise<void>;
   reply?(w: World<State, H, Sv>, sent: Sent, reply: unknown): void | Promise<void>;
-  check?(w: World<DeepReadonly<State>, H, Sv>): void | Promise<void>;
+  check?(w: CheckWorld<DeepReadonly<State>, H, Sv>): void | Promise<void>;
 }
 
 /** Whether `v` is a test made by `test({...})`. */
@@ -253,6 +263,12 @@ export function testInfo(test: Test<any, any, any, any>): TestInfo {
   if (!isLocalTest(test) && test.concurrency !== undefined) {
     throw new Error(`test "${test.id}": concurrency is for local hosts; a system runs one action per step`);
   }
+  let cover: CoverRequirement[] | undefined;
+  if (test.cover !== undefined) {
+    cover = coverRequirementsFromRecord(test.cover, (message) => {
+      throw new Error(`test "${test.id}": ${message}`);
+    });
+  }
   return {
     id: test.id,
     ...(test.description === undefined ? {} : { description: test.description }),
@@ -262,6 +278,7 @@ export function testInfo(test: Test<any, any, any, any>): TestInfo {
     hosts: Object.keys(test.hosts),
     ...(test.concurrency === undefined ? {} : { concurrency: test.concurrency }),
     ...(test.allowPending === undefined ? {} : { allowPending: test.allowPending }),
+    ...(cover === undefined || cover.length === 0 ? {} : { cover }),
     ...(extraProcesses() === 0 ? {} : { processes: 1 + extraProcesses() }),
   };
 }
@@ -285,6 +302,43 @@ function linksOf(what: string, links: unknown): Links {
 }
 
 const RESERVED = new Set(["env", "shared"]);
+
+/**
+ * Throws when two process hosts would keep their files in one directory. A host's `dataDir` and
+ * `recordDir` are `<trial>/<name>` with every character (code point, as in tear's
+ * `host_dir_name`) but ASCII letters, digits, `-` and `_` replaced by `_`, compared without case
+ * because macOS and Windows file systems ignore it; none may be empty (`<trial>` itself) or the
+ * hosts' `sharedDir`, `<trial>/shared`.
+ */
+function refuseSharedHostDirs(what: string, names: readonly string[]): void {
+  const caseFs = "on a case-insensitive file system (macOS, Windows)";
+  const dirOf = (name: string) => name.replace(/[^A-Za-z0-9_-]/gu, "_");
+  const taken = new Map<string, string>();
+  for (const name of names) {
+    if (name.length === 0) throw new Error(`${what}: host "": a host needs a name: its directory would be <trial> itself`);
+    const dir = dirOf(name);
+    const folded = dir.toLowerCase();
+    if (folded === "shared") {
+      throw new Error(
+        `${what}: host ${JSON.stringify(name)}: the name is taken: every host's sharedDir is <trial>/shared, ` +
+          `one directory with <trial>/${dir} ${caseFs}`,
+      );
+    }
+    const other = taken.get(folded);
+    if (other !== undefined) {
+      const otherDir = dirOf(other);
+      const pair = `hosts ${JSON.stringify(other)} and ${JSON.stringify(name)}`;
+      throw new Error(
+        otherDir === dir
+          ? `${what}: ${pair} would share the directory <trial>/${dir}: a host's directory is its name ` +
+              `with every character but ASCII letters, digits, '-' and '_' replaced by '_'; rename one`
+          : `${what}: ${pair} would share a directory: <trial>/${otherDir} and <trial>/${dir} are one directory ` +
+              `${caseFs}; rename one`,
+      );
+    }
+    taken.set(folded, name);
+  }
+}
 
 /** Declares a test. Export it as the default export of a `*.tear.ts` (or `*.tear.tsx`) file. */
 /* @__NO_SIDE_EFFECTS__ */
@@ -319,6 +373,13 @@ export function test<
   if (spec.allowPending !== undefined && typeof spec.allowPending !== "boolean") {
     throw new Error(`${what}: allowPending must be true or false`);
   }
+  let cover: Record<string, number> | undefined;
+  if (spec.cover !== undefined) {
+    coverRequirementsFromRecord(spec.cover, (message) => {
+      throw new Error(`${what}: ${message}`);
+    });
+    cover = { ...spec.cover };
+  }
 
   const hosts = spec.hosts;
   if (typeof hosts !== "object" || hosts === null || Array.isArray(hosts)) {
@@ -343,6 +404,7 @@ export function test<
     throw new Error(`${what}: hosts mix local and process hosts; a test's hosts are all local or all process`);
   }
   const allLocal = local === names.length;
+  if (!allLocal) refuseSharedHostDirs(what, names);
 
   const services = spec.services === undefined ? undefined : [...spec.services];
   for (const s of services ?? []) {
@@ -366,5 +428,6 @@ export function test<
     kind: "tear-test" as const,
     ...(services === undefined ? {} : { services }),
     ...(links === undefined ? {} : { links }),
+    ...(cover === undefined ? {} : { cover }),
   }) as Test<Act, State, H, Sv>;
 }

@@ -80,7 +80,7 @@ struct DataGenerationTests {
         // The empty tape lets the generator draw past the tape; 70,000 minimum elements exceed
         // ChoiceSource.maxTapeAtoms (65,536), which the raw ChoiceError would otherwise leak.
         let g = Gen.array(Gen.constant(0), minLength: 70_000, maxLength: 70_000)
-        let token = encodeToken(seed: 1, plainTape: PlainTape())
+        let token = try encodeToken(seed: 1, plainTape: PlainTape())
         do {
             _ = try g.regenerate(token)
             Issue.record("expected SampleError.dataTooLarge")

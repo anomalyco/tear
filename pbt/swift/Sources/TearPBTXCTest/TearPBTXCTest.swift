@@ -58,6 +58,64 @@ private func recordXCTestFailure(
     }
 }
 
+// MARK: - XCTest Replay Command
+
+private func xctestEscapeRegex(_ text: String) -> String {
+    let meta: Set<Character> = ["\\", ".", "^", "$", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|"]
+    var out = ""
+    out.reserveCapacity(text.count)
+    for ch in text {
+        if meta.contains(ch) {
+            out.append("\\")
+        }
+        out.append(ch)
+    }
+    return out
+}
+
+private func xctestShellSingleQuote(_ text: String) -> String {
+    "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+private func xctestMethodName(_ testCase: XCTestCase, function: String) -> String? {
+    var raw = testCase.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Darwin names an XCTest case "-[Module.Class testMethod]"; Linux uses "Class.testMethod".
+    if raw.hasPrefix("-[") || raw.hasPrefix("+[") {
+        if let space = raw.lastIndex(of: " ") {
+            raw = String(raw[raw.index(after: space)...])
+        }
+    }
+    raw = raw.trimmingCharacters(in: CharacterSet(charactersIn: "] "))
+    if let dot = raw.lastIndex(of: ".") {
+        raw = String(raw[raw.index(after: dot)...])
+    }
+    if let space = raw.lastIndex(of: " ") {
+        raw = String(raw[raw.index(after: space)...])
+    }
+    if !raw.isEmpty { return raw }
+    let fallback = function.split(separator: "(").first.map(String.init) ?? function
+    return fallback.isEmpty ? nil : fallback
+}
+
+/// The exact `swift test --filter` command for an XCTest case's `Module.Class/testMethod`
+/// identity, or an unfiltered `swift test` when no test case (and therefore no class) is known.
+private func xctestReplayCommand(testCase: XCTestCase?, fileID: String, function: String) -> String {
+    guard let testCase else { return "swift test" }
+    let reflected = String(reflecting: type(of: testCase))
+    guard !reflected.isEmpty else { return "swift test" }
+    let module = fileID.split(separator: "/", maxSplits: 1).first.map(String.init)
+    let qualified: String
+    if !reflected.contains("."), let module, !module.isEmpty {
+        qualified = "\(module).\(reflected)"
+    } else {
+        qualified = reflected
+    }
+    guard let method = xctestMethodName(testCase, function: function) else { return "swift test" }
+    let identity = "\(qualified)/\(method)"
+    let anchored = "^\(xctestEscapeRegex(identity))$"
+    return "swift test --filter " + xctestShellSingleQuote(anchored)
+}
+
 // MARK: - XCTest Plain Property Assertions (§12.3, API.md §1)
 
 /// Records a run that threw, and reports that the property produced no passing report.
@@ -161,8 +219,12 @@ public func assertProperty<Value: Sendable>(
     function: String = #function,
     _ body: (PropertyContext, Value) throws -> Void
 ) -> PropertyReport? {
+    var cfg = config
+    if cfg.replayCommand == nil {
+        cfg.replayCommand = xctestReplayCommand(testCase: testCase, fileID: fileID, function: function)
+    }
     do {
-        return try checkProperty(gen, examples: examples, config: config, fileID: fileID, function: function, body)
+        return try checkProperty(gen, examples: examples, config: cfg, fileID: fileID, function: function, body)
     } catch {
         recordRunFailure(
             error,
@@ -243,11 +305,15 @@ public func assertPropertyAsync<Value: Sendable>(
     _ body: (PropertyContext, Value) async throws -> Void,
     isolation: isolated (any Actor)? = #isolation
 ) async -> PropertyReport? {
+    var cfg = config
+    if cfg.replayCommand == nil {
+        cfg.replayCommand = xctestReplayCommand(testCase: testCase, fileID: fileID, function: function)
+    }
     do {
         return try await checkPropertyAsync(
             gen,
             examples: examples,
-            config: config,
+            config: cfg,
             fileID: fileID,
             function: function,
             body,

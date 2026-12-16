@@ -334,6 +334,9 @@ fn info(dir: &Path, m: &Value, node: Option<&str>, frame_ms: u64, pause_ms: u64)
             if !s["turns"].is_null() {
                 step["turns"] = s["turns"].clone();
             }
+            if !s["labels"].is_null() {
+                step["labels"] = s["labels"].clone();
+            }
             step
         })
         .collect();

@@ -62,6 +62,44 @@ final class XCTestAdapterTests: XCTestCase {
         XCTAssertEqual(counted.runs, 6)
     }
 
+    func testReplayCommandFiltersExactlyThisXCTestCase() {
+        let cap = CapturedFailure()
+        assertProperty(
+            Gen.int(in: 0...10),
+            in: self,
+            profile: Profile(name: "xctest-replay", maxRuns: 1, targetSteps: 0),
+            examples: [.case(5)],
+            environment: ["PBT_FAILURE_DIR": "none"],
+            failureInterceptor: { msg, _, _, _ in cap.message = msg }
+        ) { cx, n in
+            try cx.assert(n < 5, "replay n < 5")
+        }
+        let message = cap.message ?? ""
+        XCTAssertTrue(
+            message.contains(
+                "swift test --filter '^TearPBTXCTestTests\\.XCTestAdapterTests/testReplayCommandFiltersExactlyThisXCTestCase$'"
+            ),
+            message
+        )
+    }
+
+    func testReplayCommandWithoutTestCaseIsUnfiltered() {
+        let cap = CapturedFailure()
+        assertProperty(
+            Gen.int(in: 0...10),
+            in: nil,
+            profile: Profile(name: "xctest-no-case", maxRuns: 1, targetSteps: 0),
+            examples: [.case(5)],
+            environment: ["PBT_FAILURE_DIR": "none"],
+            failureInterceptor: { msg, _, _, _ in cap.message = msg }
+        ) { cx, n in
+            try cx.assert(n < 5, "nil case n < 5")
+        }
+        let message = cap.message ?? ""
+        XCTAssertFalse(message.contains("--filter"), message)
+        XCTAssertTrue(message.contains(" swift test\n") || message.hasSuffix(" swift test"), message)
+    }
+
     func testAssertPropertyReportsCoverage() {
         let fast = Profile(name: "xctest-fast", maxRuns: 20, targetSteps: 0)
 

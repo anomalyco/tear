@@ -19,7 +19,8 @@ serde_json = "1"
 | [`Host`](#the-host-trait) | One app: `open`, `act`, `round`, `observe`, `settle`, `scheduler`, `next_timer_ns`, `close`. |
 | [`Test`](#the-test-trait) | The test: `info`, `hosts`, `state`, `choices`, `act`, `reply`, `check`. |
 | [`Hosts`](#hosts) | The named hosts a test composes. |
-| [`World`](#world) | What a hook sees: state, step, clock, snapshots, apps, calls, events, sends and environment commands. |
+| [`World`](#world) | What a hook sees: state, step, clock, snapshots, apps, calls, events, sends and environment commands, plus `collect` / `collect_in` for labels. |
+| [`CoverRequirement`](#labels-and-coverage), [`Label`](#labels-and-coverage) | Label and cover types re-exported from `tear_host`; `TestInfo.cover` declares cover requirements. |
 | [`HostCtx`](#hostctx) | What a host's hooks see: seed, bug, service URLs and directories. |
 | [`Choice<A>`](#choices-and-generators) | One weighted choice: an exact action or a named generator. |
 | [`g`](#choices-and-generators) | Builders for generator descriptions, the same JSON as TypeScript's `g.*`. |
@@ -34,7 +35,7 @@ Everything below is re-exported at the crate root.
 
 ```rust
 pub trait Host: Send + Sync + 'static {
-    type App: Send + 'static;
+    type App: 'static;
     type Action: Serialize + DeserializeOwned + Send;
     type Reply: Serialize;
     type Snap: Serialize;
@@ -73,6 +74,8 @@ pub trait Host: Send + Sync + 'static {
 | `next_timer_ns` | With a scheduler or its own clock | The earliest pending virtual timer, in Unix-epoch nanoseconds. |
 | `close` | At the end of a trial | Stops the app. Defaults to dropping it. |
 
+`App` doesn't need to be `Send` because hooks run on the serving thread; `parallel_round` still needs `App: Sync`.
+
 A host's hooks run inside the read-only observation guard when tear is only observing: scheduling work in `observe` fails the trial with `settle-did-work`.
 
 ## The `Test` trait
@@ -106,7 +109,7 @@ pub trait Test: Send + Sync + 'static {
 
 | Hook | When | Rules |
 |---|---|---|
-| `info` | At `describe`, before any trial | `id` is required. `description`, `max_steps`, `bug`, `services`, `hosts`, `concurrency` and `allow_pending` are optional. |
+| `info` | At `describe`, before any trial | `id` is required. `description`, `max_steps`, `bug`, `services`, `hosts`, `concurrency`, `allow_pending` and `cover` are optional. `cover` is `Some(vec![CoverRequirement { label, min_percent }])` with unique labels and `min_percent` from 0 to 100. |
 | `hosts` | At open, and at `describe` for the names | `Hosts::new().host(name, host)` for each app. |
 | `state` | Once per trial, at open | A fresh state. There is no `Default` requirement; use `()` when the test keeps none. |
 | `choices` | Before every step | Synchronous and read-only. May read `w.app`, `w.snapshots`, `w.state`, `w.calls` and `w.events()`. An empty list ends the trial and passes. |
@@ -144,7 +147,7 @@ pub struct World<'a, S> {
     pub bug: Option<String>,
     pub now_ns: u64,
     pub snapshots: &'a BTreeMap<String, Value>,
-    pub apps: &'a BTreeMap<String, Box<dyn Any + Send>>,
+    pub apps: &'a BTreeMap<String, Box<dyn Any>>,
     pub calls: &'a [OpenCall],
     pub env: Env<'a>,
     // …
@@ -157,6 +160,8 @@ impl<'a, S> World<'a, S> {
     pub fn emit<D: Serialize>(&self, name: impl Into<String>, data: D);
     pub fn send<A: Serialize>(&mut self, host: &str, action: A) -> Sent;
     pub fn reply_service<P: Serialize>(&mut self, service: &str, call: &str, part: P);
+    pub fn collect(&self, tag: impl Into<String>);
+    pub fn collect_in(&self, category: impl AsRef<str>, tag: impl Into<String>);
 }
 ```
 
@@ -167,8 +172,15 @@ impl<'a, S> World<'a, S> {
 - `events()` holds the events emitted during the current step; `emit` records one at the current step.
 - `now_ns` is tear's clock for the request, in Unix-epoch nanoseconds.
 - `env` records environment changes: `hold(link)`, `release(link)`, `advance(ms)`, `cut(link)`, `restart(host)` and `evict(node)`.
+- `collect(tag)` records a label in the default `events` category; `collect_in(category, tag)` records one in `category`. Both are only available in `check`; calling them from `choices`, `act` or `reply` fails the trial. At most 64 distinct labels may be collected in one check.
 
 `Event` is `{ name: String, data: serde_json::Value }`. `Sent` is `{ id, step, host, action }`; `sent.decode::<A>()` decodes the action.
+
+## Labels and coverage
+
+`tear_host` re-exports `Label` (`{ tag, category: Option<String> }`) and `CoverRequirement` (`{ label: String, min_percent: f64 }`) from `tear-protocol`. A label's `tag` is non-empty, up to 1024 bytes; its optional `category` is non-empty, up to 256 bytes, and is `None` for the default `events` category (never `Some("events")`).
+
+Declare cover requirements in `TestInfo.cover`: each `CoverRequirement` names a label in the default `events` category and a `min_percent` from 0 to 100. Cover is a plain observed threshold over the batch's passing trials: a requirement fails when fewer than `min_percent`% of passing trials hit its label, and `0` means at least one passing trial must hit it. A run with no passing trials reports its cover outcomes as insufficient without a passing or failing verdict. Reports list collected labels with their passing-trial count, step count and replay witness token, and cover outcomes in declaration order.
 
 ## Hosts
 
@@ -375,6 +387,7 @@ impl Test for CounterTest {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

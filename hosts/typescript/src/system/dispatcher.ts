@@ -26,6 +26,7 @@ import {
   emptyLog,
   encodeChunkedFrame,
   encodeSystemReply,
+  unencodable,
 } from "./protocol.ts";
 import { rawMacrotask } from "./raw.ts";
 import { tearShm } from "./tear-shm.ts";
@@ -478,7 +479,7 @@ export async function serveSystemOn(
         decoded = decodeSystemRequest(assembled);
       } catch (err) {
         if (err instanceof ProtocolError && err.id !== undefined) {
-          writeFrame(encodeSystemReply(dispatcher.protocolFailure(err.id, err.message)));
+          writeFrame(encodeOrFail(dispatcher, dispatcher.protocolFailure(err.id, err.message)));
           continue;
         }
         throw err;
@@ -498,12 +499,17 @@ function encodeOrFail(dispatcher: SystemHostDispatcher, reply: SystemReply): str
   try {
     return encodeSystemReply(reply);
   } catch (err) {
-    const error: SystemError = { kind: "protocol", message: `the reply couldn't be encoded: ${messageOf(err)}` };
+    const error: SystemError = { kind: "protocol", message: unencodable(messageOf(err)) };
     const { idle, out, nextTimerNs, timers, events, done, decisions, nodes } = reply;
     try {
       return encodeSystemReply({ id: reply.id, ok: false, error, idle, out, nextTimerNs, timers, events, done, decisions, nodes });
     } catch {
-      return encodeSystemReply({ ...dispatcher.protocolFailure(reply.id, error.message), timers, nextTimerNs, decisions, nodes });
+      try {
+        return encodeSystemReply({ ...dispatcher.protocolFailure(reply.id, error.message), timers, nextTimerNs, decisions, nodes });
+      } catch {
+        // A node name or decision label the app gave can't be sent either: only the failure goes.
+        return encodeSystemReply({ ...dispatcher.protocolFailure(reply.id, error.message), timers: {}, nextTimerNs: null });
+      }
     }
   }
 }

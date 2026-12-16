@@ -333,6 +333,51 @@ describe("serveSystemOn", () => {
     expect(replies[3]).toMatchObject({ result: { pong: "client" } });
   });
 
+  test("a node named with half a character fails its act as protocol, and the host still answers what follows", async () => {
+    // The app names a node `"hello👋".slice(0, 6)`, a lone surrogate, which no frame can carry, not even
+    // the failure's own node list or timers.
+    const runtime = new MemoryRuntime();
+    const dispatcher = new SystemHostDispatcher(new MemoryPlatform(runtime), runtime);
+    async function* lines() {
+      yield encodeSystemRequest(1, { op: "open", seed: 3n, nowNs: T, nodes: ["client", "server"], urls: {}, dataDir: "/tmp/x", bug: null, restart: false });
+      yield encodeSystemRequest(2, { op: "act", node: "client", nowNs: T, action: { kind: "spawn", name: "hello\u{1F44B}", cut: 6 }, schedules: {} });
+      yield JSON.stringify({ v: 4, id: 3, op: "teleport" });
+      yield encodeSystemRequest(4, { op: "close" });
+    }
+    const frames: string[] = [];
+    await serveSystemOn(dispatcher, lines(), (f) => frames.push(f));
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [2, false],
+      [3, false],
+      [4, true],
+    ]);
+    expect(replies[1]).toMatchObject({
+      error: { kind: "protocol", message: 'the reply couldn\'t be encoded: the app string at key "spawned" holds half a character (a lone surrogate) and can\'t be sent as JSON: "worker:hello\\ud83d"' },
+    });
+  });
+
+  test("an error quoting half a character still reaches tear, well-formed", async () => {
+    // The result's toJSON throws `new Error("hello👋".slice(0, 6))`; the failure quotes it with U+FFFD.
+    const runtime = new MemoryRuntime();
+    const dispatcher = new SystemHostDispatcher(new MemoryPlatform(runtime), runtime);
+    async function* lines() {
+      yield encodeSystemRequest(1, { op: "open", seed: 3n, nowNs: T, nodes: ["client", "server"], urls: {}, dataDir: "/tmp/x", bug: null, restart: false });
+      yield encodeSystemRequest(2, { op: "act", node: "client", nowNs: T, action: { kind: "opaque", text: "hello\u{1F44B}", cut: 6 }, schedules: {} });
+      yield encodeSystemRequest(3, { op: "close" });
+    }
+    const frames: string[] = [];
+    await serveSystemOn(dispatcher, lines(), (f) => frames.push(f));
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [2, false],
+      [3, true],
+    ]);
+    expect(replies[1]).toMatchObject({ error: { kind: "protocol", message: "the reply couldn't be encoded: hello\uFFFD" } });
+  });
+
   test("describe answers before open with no tests; the test is the driver's; choices and check are refused", async () => {
     const s = system();
     const described = await s.send({ op: "describe" });

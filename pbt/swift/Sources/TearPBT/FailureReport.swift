@@ -25,7 +25,7 @@ public struct PropertyFailureReport: Sendable, Equatable {
     public let persistedPath: String?
     public let replayFrameworkCommand: String
     public let statisticsSection: String?
-    /// `PBT_MAX_VALUE_CHARS` from the property's environment; `nil`: the process environment's.
+    /// Characters printed per counterexample value; `nil` uses `defaultMaxValueChars`.
     public let maxValueChars: Int?
 
     public init(
@@ -69,8 +69,7 @@ public struct PropertyFailureReport: Sendable, Equatable {
     /// Renders all canonical §12.2 sections in deterministic plain UTF-8 text.
     public func formatted() -> String {
         var lines: [String] = []
-        let env = ProcessInfo.processInfo.environment["PBT_MAX_VALUE_CHARS"]
-        let limit = maxValueChars ?? ((try? parseMaxValueChars(env)) ?? nil) ?? defaultMaxValueChars
+        let limit = maxValueChars ?? defaultMaxValueChars
 
         // 1. Headline
         lines.append("✗ \(testId) › \(propertyId) \"\(propertyTitle)\"")

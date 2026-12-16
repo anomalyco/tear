@@ -175,8 +175,160 @@ pub const PROTOCOL_VERSION: u32 = 4;
 /// The largest id a JavaScript host reads exactly.
 pub const MAX_ID: u64 = (1 << 53) - 1;
 
+/// The most distinct labels one check may collect.
+pub const MAX_LABELS_PER_CHECK: usize = 64;
+/// The largest tag a check label may have, in UTF-8 bytes.
+pub const MAX_LABEL_TAG_BYTES: usize = 1024;
+/// The largest category a check label may name, in UTF-8 bytes.
+pub const MAX_LABEL_CATEGORY_BYTES: usize = 256;
+
+/// One label a test collected in `check`: its tag, and its category when not `events`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub struct Label {
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+impl Label {
+    /// A label in the default `events` category.
+    pub fn event(tag: impl Into<String>) -> Self {
+        Self {
+            tag: tag.into(),
+            category: None,
+        }
+    }
+
+    /// A label in `category`, where `events` is the default and is written as `None`.
+    pub fn in_category(category: impl AsRef<str>, tag: impl Into<String>) -> Self {
+        let category = category.as_ref();
+        Self {
+            tag: tag.into(),
+            category: (category != "events").then(|| category.to_owned()),
+        }
+    }
+
+    /// The category's name, with `events` when omitted.
+    pub fn category_name(&self) -> &str {
+        self.category.as_deref().unwrap_or("events")
+    }
+
+    /// Checks this label's tag and category against the protocol rules.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.tag.is_empty() || self.tag.len() > MAX_LABEL_TAG_BYTES {
+            return Err(malformed(format!(
+                "reply: a label's 'tag' must be a non-empty string up to {MAX_LABEL_TAG_BYTES} bytes"
+            )));
+        }
+        if let Some(category) = &self.category {
+            if category.is_empty() || category.len() > MAX_LABEL_CATEGORY_BYTES {
+                return Err(malformed(format!(
+                    "reply: a label's 'category' must be a non-empty string up to {MAX_LABEL_CATEGORY_BYTES} bytes"
+                )));
+            }
+            if category == "events" {
+                return Err(malformed(
+                    "reply: a label's 'category' must be omitted for 'events'",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for Label {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            tag: String,
+            #[serde(default, deserialize_with = "present_str")]
+            category: Option<Option<String>>,
+        }
+        let raw = Raw::deserialize(d)?;
+        let category = match raw.category {
+            None => None,
+            Some(Some(category)) => Some(category),
+            Some(None) => {
+                return Err(de::Error::custom(
+                    "reply: a label's 'category' must be a string, not null",
+                ))
+            }
+        };
+        let label = Self {
+            tag: raw.tag,
+            category,
+        };
+        label.validate().map_err(de::Error::custom)?;
+        Ok(label)
+    }
+}
+
+/// Checks a reply's labels: at most 64, each valid and unique by (category, tag).
+pub fn check_labels(labels: &[Label]) -> Result<(), ProtocolError> {
+    if labels.len() > MAX_LABELS_PER_CHECK {
+        return Err(malformed(format!(
+            "reply: more than {MAX_LABELS_PER_CHECK} labels"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for label in labels {
+        label.validate()?;
+        if !seen.insert((label.category_name().to_owned(), label.tag.clone())) {
+            return Err(malformed(format!(
+                "reply: label {:?} is given twice",
+                label.tag
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A declared coverage requirement on a test (`TestInfo.cover`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CoverRequirement {
+    pub label: String,
+    pub min_percent: f64,
+}
+
+impl CoverRequirement {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.label.is_empty() || self.label.len() > MAX_LABEL_TAG_BYTES {
+            return Err(malformed(format!(
+                "describe result: a cover 'label' must be a non-empty string up to {MAX_LABEL_TAG_BYTES} bytes"
+            )));
+        }
+        if !self.min_percent.is_finite() || !(0.0..=100.0).contains(&self.min_percent) {
+            return Err(malformed(
+                "describe result: a cover 'minPercent' must be a finite number from 0 to 100",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Checks a test's cover requirements: labels unique, each requirement valid.
+pub fn check_cover(cover: &[CoverRequirement]) -> Result<(), ProtocolError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for requirement in cover {
+        requirement.validate()?;
+        if !seen.insert(requirement.label.as_str()) {
+            return Err(malformed(format!(
+                "describe result: cover label {:?} is given twice",
+                requirement.label
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn cover_is_empty(cover: &Option<Vec<CoverRequirement>>) -> bool {
+    cover.as_ref().is_none_or(Vec::is_empty)
+}
+
 /// What a host says about one test it serves (`describe`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TestInfo {
     pub id: String,
@@ -201,6 +353,9 @@ pub struct TestInfo {
     /// parallel runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes: Option<u32>,
+    /// Coverage requirements for labels collected in category `events`, in declaration order.
+    #[serde(default, skip_serializing_if = "cover_is_empty")]
+    pub cover: Option<Vec<CoverRequirement>>,
 }
 
 impl TestInfo {
@@ -704,7 +859,7 @@ pub(crate) fn check_commands(commands: &[Command]) -> Result<(), ProtocolError> 
 }
 
 /// A `describe` reply's result: every test the host serves.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DescribeResult {
     pub tests: Vec<TestInfo>,
@@ -803,6 +958,9 @@ fn check_tests(tests: &[TestInfo]) -> Result<(), ProtocolError> {
                 "describe result: test {:?} has 'processes' 0",
                 test.id
             )));
+        }
+        if let Some(cover) = &test.cover {
+            check_cover(cover)?;
         }
     }
     Ok(())
@@ -1702,6 +1860,8 @@ pub struct Reply {
     pub now_ns: Option<u64>,
     /// The test's state after the request, when it keeps any (`ok` or not).
     pub state: Option<Box<RawValue>>,
+    /// Labels a check collected (or, on `open`, its boot check's labels).
+    pub labels: Vec<Label>,
 }
 
 impl Reply {
@@ -1720,6 +1880,7 @@ impl Reply {
             commands: Vec::new(),
             now_ns: None,
             state: None,
+            labels: Vec::new(),
         }
     }
 
@@ -1824,6 +1985,8 @@ struct ReplyWire {
         skip_serializing_if = "Option::is_none"
     )]
     state: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<Label>,
 }
 
 /// Encodes a reply as one line (with its newline), exactly as `encodeSystemReply` does.
@@ -1832,6 +1995,10 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, ProtocolError> {
     check_commands(&reply.commands)?;
     if let Some(state) = &reply.state {
         validate_raw_json(state)?;
+    }
+    check_labels(&reply.labels)?;
+    if !reply.labels.is_empty() && !reply.ok() {
+        return Err(malformed("reply: a failed reply has no 'labels'"));
     }
     let (ok, result, pending, error) = match &reply.outcome {
         ReplyOutcome::Plain => (true, None, None, None),
@@ -1860,6 +2027,7 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, ProtocolError> {
         commands: reply.commands.clone(),
         now_ns: reply.now_ns,
         state: reply.state.clone(),
+        labels: reply.labels.clone(),
     };
     let mut line = serde_json::to_vec(&w).map_err(|e| malformed(e.to_string()))?;
     line.push(b'\n');
@@ -1908,6 +2076,10 @@ pub fn decode_reply(line: &[u8], limits: Limits) -> Result<Reply, ProtocolError>
     if let Some(state) = &w.state {
         validate_raw_json(state)?;
     }
+    check_labels(&w.labels)?;
+    if !w.labels.is_empty() && !w.ok {
+        return Err(malformed("reply: a failed reply has no 'labels'"));
+    }
     check_commands(&w.commands)?;
     for done in &w.done {
         if let DoneEntry::Result { result, .. } = done {
@@ -1941,7 +2113,24 @@ pub fn decode_reply(line: &[u8], limits: Limits) -> Result<Reply, ProtocolError>
         commands: w.commands,
         now_ns: w.now_ns,
         state: w.state,
+        labels: w.labels,
     })
+}
+
+/// Checks that labels are allowed on this reply op: only a successful `check` or `open`.
+pub fn check_reply_labels(op: &str, reply: &Reply) -> Result<(), ProtocolError> {
+    if reply.labels.is_empty() {
+        return Ok(());
+    }
+    if !matches!(op, "check" | "open") {
+        return Err(malformed(format!(
+            "reply: 'labels' is only allowed on a check or open reply, not {op}"
+        )));
+    }
+    if !reply.ok() {
+        return Err(malformed("reply: a failed reply has no 'labels'"));
+    }
+    check_labels(&reply.labels)
 }
 
 fn check_decision(d: &crate::ScheduleDecision, stream: &str) -> Result<(), ProtocolError> {
@@ -2736,6 +2925,7 @@ mod tests {
             commands: Vec::new(),
             now_ns: None,
             state: None,
+            labels: Vec::new(),
         };
         let wire = concat!(
             r#"{"v":4,"id":3,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{},"events":[],"done":[],"#,

@@ -366,6 +366,11 @@ impl Tests {
                     info.id
                 )));
             }
+            if let Some(cover) = &info.cover {
+                if let Err(e) = tear_protocol::check_cover(cover) {
+                    return Err(invalid(format!("test {:?}: {e}", info.id)));
+                }
+            }
             infos.push(info);
         }
         Ok(Self { tests, infos })
@@ -398,7 +403,7 @@ struct Session {
     step_open: bool,
     /// How much of the scheduler's log replies have carried.
     reported: (usize, u64),
-    trial: Box<dyn Any + Send>,
+    trial: Box<dyn Any>,
     round: Vec<QueuedAct>,
     round_expected: usize,
     round_schedule: Option<Schedule>,
@@ -491,8 +496,10 @@ fn progress(test: &dyn ErasedTest, trial: &dyn Any) -> (usize, u64) {
     let Some(scheduler) = test.scheduler(trial) else {
         return (0, 0);
     };
-    let log = scheduler.lock().unwrap_or_else(|e| e.into_inner()).log();
-    (log.decisions.len(), log.forced)
+    scheduler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .progress()
 }
 
 fn worked(test: &dyn ErasedTest, trial: &dyn Any, before: (usize, u64)) -> bool {
@@ -594,6 +601,27 @@ fn run_quiet(host: &Tests, session: &mut Session, id: u64, schedule: Option<Sche
         Ok(()) => Reply::quiet(id),
         Err(err) => failed_test(id, err),
     }
+}
+
+/// Drops the acts of a round that never got all the acts its scheduler announced.
+fn discard_round(session: &mut Session) {
+    session.round.clear();
+    session.round_expected = 0;
+    session.round_schedule = None;
+}
+
+/// If a partial round is buffered, drops it and returns the protocol error for the non-act
+/// request that arrived before the rest of the round.
+fn incomplete_round(session: &mut Session, op: &str) -> Option<String> {
+    if session.round.is_empty() {
+        return None;
+    }
+    let expected = session.round_expected;
+    let got = session.round.len();
+    discard_round(session);
+    Some(format!(
+        "a round of {expected} acts got only {got} before {op}"
+    ))
 }
 
 fn flush_round(host: &Tests, session: &mut Session, out: &Out<impl Write>) -> io::Result<()> {
@@ -702,7 +730,7 @@ fn serve_on_inner(
     loop {
         let Some(frame) = read_frame(&mut input, &mut line, &mut reassembler, limits)? else {
             if let Some(mut session) = session.take() {
-                flush_round(&host, &mut session, &out)?;
+                discard_round(&mut session);
             }
             return Ok(());
         };
@@ -807,6 +835,9 @@ fn serve_on_inner(
                             true,
                             ScheduleLog::default(),
                         );
+                        if reply.ok() {
+                            reply.labels = host.tests[index].check_labels(&*trial);
+                        }
                         out.write(&reply)?;
                         session = Some(Session {
                             test: index,
@@ -898,6 +929,12 @@ fn serve_on_inner(
                 let Some(mut trial) = session.take() else {
                     unreachable!("checked");
                 };
+                if let Some(message) = incomplete_round(&mut trial, "close") {
+                    let test = &*host.tests[trial.test];
+                    test.close(std::mem::replace(&mut trial.trial, Box::new(())));
+                    out.write(&failed(id, ErrorKind::Protocol, message))?;
+                    continue;
+                }
                 flush_round(&host, &mut trial, &out)?;
                 let test = &*host.tests[trial.test];
                 let decisions = take_decisions(test, &*trial.trial, &mut trial.reported);
@@ -916,6 +953,10 @@ fn serve_on_inner(
             }
             other => {
                 let session = session.as_mut().expect("checked");
+                if let Some(message) = incomplete_round(session, other.op()) {
+                    out.write(&failed(id, ErrorKind::Protocol, message))?;
+                    continue;
+                }
                 flush_round(&host, session, &out)?;
                 match other {
                     Request::Turn {
@@ -1048,7 +1089,7 @@ fn serve_on_inner(
                         };
                         let decisions =
                             take_decisions(test, &*session.trial, &mut session.reported);
-                        out.write(&finish(
+                        let mut reply = finish(
                             test,
                             &mut *session.trial,
                             &session.node,
@@ -1057,7 +1098,11 @@ fn serve_on_inner(
                             true,
                             true,
                             decisions,
-                        ))?;
+                        );
+                        if reply.ok() {
+                            reply.labels = test.check_labels(&*session.trial);
+                        }
+                        out.write(&reply)?;
                     }
                     Request::Evict { .. } => {
                         out.write(&failed(

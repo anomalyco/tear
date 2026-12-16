@@ -6,6 +6,7 @@ use super::message::{HostError, HostErrorKind, HostReply};
 use super::run::{SysPort, SystemNeed, TurnItem};
 use super::{ExportServiceStep, SystemExportStep, SystemFailureKind, SystemRunConfig, SystemStep};
 use crate::guided::types::Masks;
+use crate::labels::CheckPoint;
 use crate::schedule::{
     decisions_from_log, merge_log, points_with_floor, rebase, StreamScheduler, StreamStrategy,
 };
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tear_pbt_core::{derive_subseed, SplitMix64};
 use tear_protocol::{
     decode_act_result, decode_choices_result, decode_open_call_body, Command, DriverReply,
-    DriverReplyOutcome, Event, FailureWire, HeaderValue, OpenCall, ReplayDecision, Schedule,
+    DriverReplyOutcome, Event, FailureWire, HeaderValue, Label, OpenCall, ReplayDecision, Schedule,
     ScheduleLog, Sent, World,
 };
 
@@ -74,6 +75,8 @@ pub(crate) struct TrialOut {
     pub unmatched: Vec<(usize, usize, Vec<ReplayDecision>)>,
     pub points: StepPoints,
     pub stop_batch: bool,
+    pub check_points: Vec<CheckPoint>,
+    pub boot_labels: Vec<Label>,
 }
 
 /// A send that went pending: its reply is delivered when its done entry arrives.
@@ -159,6 +162,10 @@ pub(crate) struct Trial<'a> {
     step_export: Option<StepExport>,
     last_step: Option<SystemStep>,
     last_snapshot: Option<Value>,
+    check_points: Vec<CheckPoint>,
+    boot_labels: Vec<Label>,
+    step_labels: Vec<Label>,
+    pending_check: Option<(usize, bool)>,
 }
 
 struct StepExport {
@@ -678,6 +685,8 @@ impl<'a> Trial<'a> {
         self.step_failures.clear();
         self.completions.clear();
         self.last_snapshot = None;
+        self.step_labels.clear();
+        self.pending_check = None;
         let schedule = match recorded {
             Some(frame) => Some(Schedule::Replay {
                 replay: frame.stream("switch").to_vec(),
@@ -746,6 +755,7 @@ impl<'a> Trial<'a> {
             turns: self.turns,
             start_ns,
             now_ns: self.fabric.now,
+            labels: self.step_labels.clone(),
         });
         if let Some(export) = &mut self.step_export {
             export.reply = self.last_step.as_ref().and_then(|s| s.reply.clone());
@@ -919,6 +929,9 @@ impl<'a> Trial<'a> {
         let checked = self
             .ask_driver("check", SystemNeed::DriverCheck { world })
             .await?;
+        self.step_labels = checked.labels.clone();
+        let clean = self.rc.allow_pending || self.pending.is_empty();
+        self.pending_check = Some((index, clean));
         if let Some(failure) = self.driver_failure("check", "check", Some(index), &checked) {
             self.record_failures(&failure);
             self.driver_state = raw_value(&checked.state).or(self.driver_state.clone());
@@ -960,6 +973,7 @@ impl<'a> Trial<'a> {
             turns: self.turns,
             start_ns,
             now_ns: self.fabric.now,
+            labels: self.step_labels.clone(),
         };
         self.fabric.clear_deliveries();
         self.last_step = Some(step);
@@ -969,6 +983,17 @@ impl<'a> Trial<'a> {
     fn record_failures(&mut self, kind: &SystemFailureKind) {
         if self.step_failures.is_empty() {
             self.step_failures.push(kind.message());
+        }
+    }
+
+    /// Fill a step's failures once from the trial's recorded failures, or the failure's message.
+    fn fill_step_failures(&mut self, step: &mut SystemStep, failure: &SystemFailureKind) {
+        if step.failures.is_empty() {
+            step.failures = if self.step_failures.is_empty() {
+                vec![failure.message()]
+            } else {
+                std::mem::take(&mut self.step_failures)
+            };
         }
     }
 
@@ -1514,6 +1539,10 @@ impl<'a> Trial<'a> {
             step_export: None,
             last_step: None,
             last_snapshot: None,
+            check_points: Vec::new(),
+            boot_labels: Vec::new(),
+            step_labels: Vec::new(),
+            pending_check: None,
         }
     }
 
@@ -1561,6 +1590,16 @@ impl<'a> Trial<'a> {
         let checked = self
             .ask_driver("check", SystemNeed::DriverCheck { world })
             .await?;
+        self.boot_labels = checked.labels.clone();
+        if !self.boot_labels.is_empty() {
+            let clean = self.rc.allow_pending || self.pending.is_empty();
+            self.check_points.push(CheckPoint {
+                step: None,
+                prefix_len: 0,
+                labels: self.boot_labels.clone(),
+                clean,
+            });
+        }
         if let Some(failure) = self.driver_failure("check", "check", None, &checked) {
             return Err(Box::new(failure));
         }
@@ -1667,6 +1706,8 @@ pub(crate) async fn run_trial(
             unmatched: Vec::new(),
             points: StepPoints::new(),
             stop_batch: false,
+            check_points: Vec::new(),
+            boot_labels: Vec::new(),
         };
     }
 
@@ -1738,6 +1779,10 @@ pub(crate) async fn run_trial(
                         phase: "choices".to_owned(),
                         message,
                     });
+                    // A stale replay keeps the recorded tape as its token: frames holds only
+                    // what this trial applied, so encoding it would drop the part that did not
+                    // fit and the returned token could pass on replay.
+                    out_frames.clone_from(&frames);
                     break;
                 }
             }
@@ -1837,6 +1882,7 @@ pub(crate) async fn run_trial(
                 turns: trial.turns,
                 start_ns,
                 now_ns: trial.fabric.now,
+                labels: trial.step_labels.clone(),
             });
         }
         if let Some(export) = trial.step_export.take() {
@@ -1860,11 +1906,24 @@ pub(crate) async fn run_trial(
             });
         }
         out_frames.push(frame);
+        if let Some((step, clean)) = trial.pending_check.take() {
+            if !trial.step_labels.is_empty() {
+                trial.check_points.push(CheckPoint {
+                    step: Some(step),
+                    prefix_len: out_frames.len(),
+                    labels: trial.step_labels.clone(),
+                    clean,
+                });
+            }
+        }
         index += 1;
         match result {
             Ok(snap) => {
                 boot_snapshot = snap;
                 if let Err(f) = trial.check_pending(false) {
+                    if let Some(step) = steps.last_mut() {
+                        trial.fill_step_failures(step, &f);
+                    }
                     trial.failure = Some(*f);
                 }
             }
@@ -1881,6 +1940,9 @@ pub(crate) async fn run_trial(
 
     if trial.failure.is_none() && !trial.masked_clean && !trial.stop_batch {
         if let Err(f) = trial.check_pending(true) {
+            if let Some(step) = steps.last_mut() {
+                trial.fill_step_failures(step, &f);
+            }
             trial.failure = Some(*f);
         }
     }
@@ -1910,6 +1972,8 @@ pub(crate) async fn run_trial(
         unmatched: trial.unmatched,
         points: trial.points,
         stop_batch: trial.stop_batch,
+        check_points: trial.check_points,
+        boot_labels: trial.boot_labels,
     }
 }
 
@@ -2213,6 +2277,7 @@ async fn run_stepper(
                             turns: 0,
                             start_ns: trial.fabric.now,
                             now_ns: trial.fabric.now,
+                            labels: Vec::new(),
                         },
                         frame: frame.unwrap_or_else(|| StepFrame {
                             phase: crate::tape::StepPhase::Fuzz,
@@ -2249,12 +2314,21 @@ async fn run_stepper(
             }
         };
         let Some((trace_step, mut step_frame)) = drawn else {
+            let is_stale = stale.is_some();
             let message = stale.unwrap_or_else(|| "choice is out of range".to_owned());
+            // A stale stepper token includes the failing frame the Step command supplied, so
+            // replaying it reports the same stale failure at the same step.
+            let mut token_steps = frames.clone();
+            if is_stale {
+                if let Some(frame) = &frame {
+                    token_steps.push(frame.clone());
+                }
+            }
             let token = encode_token(
                 seed,
                 &Tape::Stateful(StatefulTape {
                     header,
-                    steps: frames.clone(),
+                    steps: token_steps,
                 }),
             );
             cmd = yielded(
@@ -2275,6 +2349,7 @@ async fn run_stepper(
                         turns: 0,
                         start_ns: trial.fabric.now,
                         now_ns: trial.fabric.now,
+                        labels: Vec::new(),
                     },
                     frame: frame.unwrap_or_else(|| StepFrame {
                         phase: crate::tape::StepPhase::Fuzz,
@@ -2324,6 +2399,7 @@ async fn run_stepper(
                             turns: 0,
                             start_ns: trial.fabric.now,
                             now_ns: trial.fabric.now,
+                            labels: Vec::new(),
                         },
                         frame: step_frame,
                         choices: wires.clone(),
@@ -2370,6 +2446,7 @@ async fn run_stepper(
             turns: 0,
             start_ns,
             now_ns: trial.fabric.now,
+            labels: trial.step_labels.clone(),
         });
         step.index = index;
         step.start_ns = start_ns;
@@ -2397,6 +2474,14 @@ async fn run_stepper(
         } else {
             Vec::new()
         };
+        if next.is_empty() && failure.is_none() && !trial.masked_clean && !trial.stop_batch {
+            if let Err(f) = trial.check_pending(true) {
+                failure = Some(*f);
+            }
+        }
+        if let Some(failure) = &failure {
+            trial.fill_step_failures(&mut step, failure);
+        }
         wires = next;
         index += 1;
         let token = encode_token(

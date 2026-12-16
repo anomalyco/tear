@@ -522,6 +522,7 @@ impl Test for RetryTest {
             concurrency: None,
             allow_pending: None,
             processes: None,
+            cover: None,
         }
     }
 

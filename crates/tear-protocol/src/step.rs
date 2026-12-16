@@ -14,7 +14,7 @@
 
 use crate::schedule::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A runnable task as the host's runtime reports it: an opaque id, and an optional label that
 /// stays the same across code changes (saved schedules address tasks by it).
@@ -103,6 +103,13 @@ impl SplitMix64 {
 /// - replay: a decision with `among` applies at the `nth` choice point whose runnable tasks have
 ///   those names and runs `among[pick]`; one without `among` applies at choice point `at`.
 #[derive(Clone, Debug)]
+struct ReplayIndex {
+    by_at: HashMap<u32, Vec<usize>>,
+    by_label: HashMap<(Vec<String>, u32), Vec<usize>>,
+    has_labels: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct StepScheduler {
     opts: StepSchedulerOptions,
     schedule: Option<Schedule>,
@@ -111,9 +118,12 @@ pub struct StepScheduler {
     used: Vec<bool>,
     occurrences: BTreeMap<Vec<String>, u32>,
     demoted: Vec<String>,
+    demoted_rank: HashMap<String, usize>,
+    replay_index: Option<ReplayIndex>,
     decisions: Vec<ScheduleDecision>,
     labels: BTreeMap<String, String>,
     forced: u64,
+    total_choices: u64,
 }
 
 impl Default for StepScheduler {
@@ -132,14 +142,58 @@ impl StepScheduler {
             used: Vec::new(),
             occurrences: BTreeMap::new(),
             demoted: Vec::new(),
+            demoted_rank: HashMap::new(),
+            replay_index: None,
             decisions: Vec::new(),
             labels: BTreeMap::new(),
             forced: 0,
+            total_choices: 0,
         }
     }
 
     /// Starts a step with tear's schedule (`None`: the default order).
     pub fn begin(&mut self, schedule: Option<Schedule>) {
+        self.begin_with_continuation(schedule, false);
+    }
+
+    /// Starts a request with tear's schedule. A step has several requests, its act and then its
+    /// turn; the turn is a `continuation`. A continuation keeps the step's demotions, so a
+    /// replay's turn orders its statements as the recorded one did, and under the same strategy
+    /// it also keeps the PCT change points, choice counter and PRNG: the turn must not re-apply a
+    /// change point the act already spent. Only the request's own decision log starts over. The
+    /// engine's `points` estimate may grow between the act and the turn; that is the same step,
+    /// so a continuation never compares it.
+    pub fn begin_with_continuation(&mut self, schedule: Option<Schedule>, continuation: bool) {
+        if continuation {
+            let current = match &self.schedule {
+                Some(Schedule::Strategy { strategy, .. }) => Some(*strategy),
+                _ => None,
+            };
+            let next = match &schedule {
+                Some(Schedule::Strategy { strategy, .. }) => Some(*strategy),
+                _ => None,
+            };
+            if let (Some(current), Some(next)) = (current, next) {
+                if current == next {
+                    self.schedule = schedule;
+                    self.decisions.clear();
+                    self.labels.clear();
+                    self.forced = 0;
+                    return;
+                }
+            }
+            let demoted = std::mem::take(&mut self.demoted);
+            self.reset(schedule);
+            self.demoted = demoted;
+            for (rank, id) in self.demoted.iter().enumerate() {
+                self.demoted_rank.insert(id.clone(), rank);
+            }
+            return;
+        }
+        self.reset(schedule);
+    }
+
+    fn reset(&mut self, schedule: Option<Schedule>) {
         *self = Self::new(self.opts);
         if let Some(Schedule::Strategy {
             strategy,
@@ -161,6 +215,27 @@ impl StepScheduler {
         }
         if let Some(Schedule::Replay { replay, .. }) = &schedule {
             self.used = vec![false; replay.len()];
+            let mut by_at: HashMap<u32, Vec<usize>> = HashMap::new();
+            let mut by_label: HashMap<(Vec<String>, u32), Vec<usize>> = HashMap::new();
+            let mut has_labels = false;
+            for (i, decision) in replay.iter().enumerate() {
+                if let Some(among) = &decision.among {
+                    has_labels = true;
+                    let mut key = among.clone();
+                    key.sort();
+                    by_label
+                        .entry((key, decision.nth.unwrap_or(1)))
+                        .or_default()
+                        .push(i);
+                } else {
+                    by_at.entry(decision.at).or_default().push(i);
+                }
+            }
+            self.replay_index = Some(ReplayIndex {
+                by_at,
+                by_label,
+                has_labels,
+            });
         }
         self.schedule = schedule;
     }
@@ -175,13 +250,14 @@ impl StepScheduler {
 
     /// The runnable tasks in the default order.
     pub fn order<'t>(&self, runnable: &'t [Task]) -> Vec<&'t Task> {
-        let rank = |t: &Task| self.demoted.iter().position(|d| *d == t.id);
         let mut out: Vec<&Task> = runnable.iter().collect();
-        out.sort_by(|a, b| match (rank(a), rank(b)) {
-            (None, None) => compare_ids(&a.id, &b.id),
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
-            (Some(x), Some(y)) => x.cmp(&y),
+        out.sort_by_cached_key(|task| {
+            let rank = self.demoted_rank.get(&task.id).copied();
+            (
+                rank.is_some(),
+                rank.unwrap_or(0),
+                IdKey::new(task.id.as_str()),
+            )
         });
         out
     }
@@ -196,28 +272,40 @@ impl StepScheduler {
         }
         let ordered = self.order(runnable);
         let n = ordered.len();
-        let names: Vec<String> = ordered.iter().map(|t| t.name().to_owned()).collect();
-        let mut key = names.clone();
-        key.sort();
-        let nth = {
-            let c = self.occurrences.entry(key.clone()).or_insert(0);
-            *c += 1;
-            *c
-        };
-        let point = self.decisions.len();
+        let point = self.total_choices;
+        self.total_choices += 1;
         let mut idx = 0usize;
         match &self.schedule {
             Some(Schedule::Replay { replay, .. }) => {
-                if let Some(i) = find_by_label(replay, &self.used, &key, nth) {
-                    self.used[i] = true;
-                    idx = resolve_label(&replay[i], &names);
-                } else if let Some(i) = replay
-                    .iter()
-                    .enumerate()
-                    .position(|(i, d)| !self.used[i] && d.among.is_none() && d.at as usize == point)
-                {
-                    self.used[i] = true;
-                    idx = (replay[i].pick as usize).min(n - 1);
+                let index = self.replay_index.as_ref();
+                let mut label_hit = false;
+                if index.is_some_and(|index| index.has_labels) {
+                    let names: Vec<String> = ordered.iter().map(|t| t.name().to_owned()).collect();
+                    let mut key = names.clone();
+                    key.sort();
+                    let nth = {
+                        let c = self.occurrences.entry(key.clone()).or_insert(0);
+                        *c += 1;
+                        *c
+                    };
+                    if let Some(i) = index
+                        .and_then(|index| index.by_label.get(&(key, nth)))
+                        .and_then(|indices| indices.iter().copied().find(|&i| !self.used[i]))
+                    {
+                        self.used[i] = true;
+                        idx = resolve_label(&replay[i], &names);
+                        label_hit = true;
+                    }
+                }
+                if !label_hit {
+                    if let Some(i) = u32::try_from(point)
+                        .ok()
+                        .and_then(|at| index.and_then(|index| index.by_at.get(&at)))
+                        .and_then(|indices| indices.iter().copied().find(|&i| !self.used[i]))
+                    {
+                        self.used[i] = true;
+                        idx = (replay[i].pick as usize).min(n - 1);
+                    }
                 }
             }
             Some(Schedule::Strategy { strategy, .. }) => {
@@ -229,7 +317,7 @@ impl StepScheduler {
                         }
                     }
                     ScheduleKind::Pct => {
-                        if self.change_points.contains(&(point as u64)) {
+                        if self.change_points.contains(&point) {
                             idx = 1 + rng.below(n as u64 - 1) as usize;
                         }
                     }
@@ -241,10 +329,16 @@ impl StepScheduler {
             let leader = ordered[0].id.clone();
             self.demoted.retain(|d| *d != leader);
             self.demoted.push(leader);
+            self.demoted_rank.clear();
+            for (rank, id) in self.demoted.iter().enumerate() {
+                self.demoted_rank.insert(id.clone(), rank);
+            }
         }
         for t in &ordered {
             if let Some(l) = &t.label {
-                self.labels.insert(t.id.clone(), l.clone());
+                if self.labels.get(&t.id) != Some(l) {
+                    self.labels.insert(t.id.clone(), l.clone());
+                }
             }
         }
         self.decisions.push(ScheduleDecision {
@@ -283,25 +377,21 @@ impl StepScheduler {
             forced: self.forced,
         }
     }
-}
 
-fn find_by_label(
-    replay: &[ReplayDecision],
-    used: &[bool],
-    key: &[String],
-    nth: u32,
-) -> Option<usize> {
-    replay.iter().enumerate().position(|(i, d)| {
-        if used[i] || d.nth.unwrap_or(1) != nth {
-            return false;
-        }
-        let Some(among) = &d.among else {
-            return false;
-        };
-        let mut k = among.clone();
-        k.sort();
-        k == key
-    })
+    /// The number of choice points recorded so far.
+    pub fn decision_count(&self) -> usize {
+        self.decisions.len()
+    }
+
+    /// The number of forced (single-runnable) points counted so far.
+    pub fn forced_count(&self) -> u64 {
+        self.forced
+    }
+
+    /// How much scheduling work has been recorded, without cloning the log.
+    pub fn progress(&self) -> (usize, u64) {
+        (self.decisions.len(), self.forced)
+    }
 }
 
 /// The index in `names` of the task `d` ran: `among[pick]`, counting duplicate names.
@@ -319,6 +409,33 @@ fn resolve_label(d: &ReplayDecision, names: &[String]) -> usize {
         .nth(dup)
         .or_else(|| names.iter().enumerate().find(|(_, n)| *n == target))
         .map_or(0, |(i, _)| i)
+}
+
+/// A task id's precomputed sort key: numeric ids by significant digits then raw length,
+/// then all other ids lexicographically, matching [`compare_ids`] exactly.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum IdKey<'a> {
+    Numeric {
+        significant_len: usize,
+        significant: &'a str,
+        raw_len: usize,
+    },
+    Text(&'a str),
+}
+
+impl<'a> IdKey<'a> {
+    fn new(id: &'a str) -> Self {
+        if is_ascii_digits(id) {
+            let significant = id.trim_start_matches('0');
+            Self::Numeric {
+                significant_len: significant.len(),
+                significant,
+                raw_len: id.len(),
+            }
+        } else {
+            Self::Text(id)
+        }
+    }
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -620,6 +737,48 @@ mod tests {
     }
 
     #[test]
+    fn a_later_request_of_the_same_step_continues_its_strategy_and_a_new_step_starts_over() {
+        let schedule = strategy(ScheduleKind::Pct, 6, Some(2), Some(2));
+        let mut s = StepScheduler::default();
+        s.begin(Some(schedule.clone()));
+        let ts = tasks(&["1", "2", "3"]);
+        assert_eq!(ts[s.pick(&ts)].id, "3");
+        // The step's next request: point 1 is not the change point (0), so the default order
+        // runs. The engine's `points` estimate may have grown; the same step keeps its change
+        // points and PRNG.
+        s.begin_with_continuation(Some(strategy(ScheduleKind::Pct, 6, Some(2), Some(8))), true);
+        let ts = tasks(&["2", "3"]);
+        assert_eq!(ts[s.pick(&ts)].id, "2");
+        // A new step draws change point 0 again and runs the third task.
+        s.begin(Some(schedule));
+        let ts = tasks(&["1", "2", "3"]);
+        assert_eq!(ts[s.pick(&ts)].id, "3");
+    }
+
+    #[test]
+    fn a_replays_turn_keeps_the_acts_demotions_and_a_new_step_does_not() {
+        let mut s = StepScheduler::default();
+        s.begin(Some(by_index(&[(0, 1)])));
+        let ts = tasks(&["1", "2"]);
+        assert_eq!(ts[s.pick(&ts)].id, "2");
+        s.begin_with_continuation(
+            Some(Schedule::Replay {
+                replay: Vec::new(),
+                calls: None,
+            }),
+            true,
+        );
+        let ts = tasks(&["1", "3"]);
+        assert_eq!(ts[s.pick(&ts)].id, "3");
+        s.begin(Some(Schedule::Replay {
+            replay: Vec::new(),
+            calls: None,
+        }));
+        let ts = tasks(&["1", "3"]);
+        assert_eq!(ts[s.pick(&ts)].id, "1");
+    }
+
+    #[test]
     fn order_is_a_strict_total_order_across_mixed_and_leading_zero_ids() {
         let s = StepScheduler::default();
         // Previously ["10", "1a", "2"] formed a cycle ("10" < "1a" < "2" < "10")
@@ -643,5 +802,425 @@ mod tests {
         let o2: Vec<&str> = s.order(&z2).into_iter().map(|t| t.id.as_str()).collect();
         assert_eq!(o1, vec!["0", "00", "9", "18446744073709551616", "+1"]);
         assert_eq!(o1, o2);
+    }
+
+    /// The scheduler as it was before optimization: the reference for equivalence checks.
+    #[derive(Clone)]
+    struct NaiveScheduler {
+        opts: StepSchedulerOptions,
+        schedule: Option<Schedule>,
+        rng: Option<SplitMix64>,
+        change_points: BTreeSet<u64>,
+        used: Vec<bool>,
+        occurrences: BTreeMap<Vec<String>, u32>,
+        demoted: Vec<String>,
+        decisions: Vec<ScheduleDecision>,
+        labels: BTreeMap<String, String>,
+        forced: u64,
+    }
+
+    impl NaiveScheduler {
+        fn new(opts: StepSchedulerOptions) -> Self {
+            Self {
+                opts,
+                schedule: None,
+                rng: None,
+                change_points: BTreeSet::new(),
+                used: Vec::new(),
+                occurrences: BTreeMap::new(),
+                demoted: Vec::new(),
+                decisions: Vec::new(),
+                labels: BTreeMap::new(),
+                forced: 0,
+            }
+        }
+
+        fn begin(&mut self, schedule: Option<Schedule>) {
+            *self = Self::new(self.opts);
+            if let Some(Schedule::Strategy {
+                strategy,
+                seed,
+                depth,
+                points,
+                ..
+            }) = &schedule
+            {
+                let mut rng = SplitMix64(*seed);
+                if *strategy == ScheduleKind::Pct {
+                    let depth = depth.unwrap_or(self.opts.pct_depth).max(1);
+                    let k = points.unwrap_or(self.opts.pct_expected_points).max(1);
+                    for _ in 1..depth {
+                        self.change_points.insert(rng.below(u64::from(k)));
+                    }
+                }
+                self.rng = Some(rng);
+            }
+            if let Some(Schedule::Replay { replay, .. }) = &schedule {
+                self.used = vec![false; replay.len()];
+            }
+            self.schedule = schedule;
+        }
+
+        fn order<'t>(&self, runnable: &'t [Task]) -> Vec<&'t Task> {
+            let rank = |t: &Task| self.demoted.iter().position(|d| *d == t.id);
+            let mut out: Vec<&Task> = runnable.iter().collect();
+            out.sort_by(|a, b| match (rank(a), rank(b)) {
+                (None, None) => compare_ids(&a.id, &b.id),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(x), Some(y)) => x.cmp(&y),
+            });
+            out
+        }
+
+        fn pick(&mut self, runnable: &[Task]) -> usize {
+            assert!(!runnable.is_empty(), "pick needs a runnable task");
+            if runnable.len() == 1 {
+                self.forced += 1;
+                return 0;
+            }
+            let ordered = self.order(runnable);
+            let n = ordered.len();
+            let names: Vec<String> = ordered.iter().map(|t| t.name().to_owned()).collect();
+            let mut key = names.clone();
+            key.sort();
+            let nth = {
+                let c = self.occurrences.entry(key.clone()).or_insert(0);
+                *c += 1;
+                *c
+            };
+            let point = self.decisions.len();
+            let mut idx = 0usize;
+            match &self.schedule {
+                Some(Schedule::Replay { replay, .. }) => {
+                    if let Some(i) = naive_find_by_label(replay, &self.used, &key, nth) {
+                        self.used[i] = true;
+                        idx = resolve_label(&replay[i], &names);
+                    } else if let Some(i) = replay.iter().enumerate().position(|(i, d)| {
+                        !self.used[i] && d.among.is_none() && d.at as usize == point
+                    }) {
+                        self.used[i] = true;
+                        idx = (replay[i].pick as usize).min(n - 1);
+                    }
+                }
+                Some(Schedule::Strategy { strategy, .. }) => {
+                    let rng = self.rng.as_mut().expect("strategy has an rng");
+                    match strategy {
+                        ScheduleKind::Random => {
+                            if !rng.chance(0.5) {
+                                idx = 1 + rng.below(n as u64 - 1) as usize;
+                            }
+                        }
+                        ScheduleKind::Pct => {
+                            if self.change_points.contains(&(point as u64)) {
+                                idx = 1 + rng.below(n as u64 - 1) as usize;
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            if idx > 0 {
+                let leader = ordered[0].id.clone();
+                self.demoted.retain(|d| *d != leader);
+                self.demoted.push(leader);
+            }
+            for t in &ordered {
+                if let Some(l) = &t.label {
+                    self.labels.insert(t.id.clone(), l.clone());
+                }
+            }
+            self.decisions.push(ScheduleDecision {
+                pick: idx as u32,
+                runnable: ordered.iter().map(|t| t.id.clone()).collect(),
+            });
+            let chosen = ordered[idx];
+            runnable
+                .iter()
+                .position(|t| std::ptr::eq(t, chosen))
+                .expect("chosen task is in runnable")
+        }
+
+        fn unmatched(&self) -> Vec<ReplayDecision> {
+            match &self.schedule {
+                Some(Schedule::Replay { replay, .. }) => replay
+                    .iter()
+                    .zip(&self.used)
+                    .filter(|(d, used)| d.among.is_some() && !**used)
+                    .map(|(d, _)| d.clone())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+
+        fn log(&self) -> ScheduleLog {
+            ScheduleLog {
+                decisions: self.decisions.clone(),
+                labels: self.labels.clone(),
+                forced: self.forced,
+            }
+        }
+
+        fn progress(&self) -> (usize, u64) {
+            (self.decisions.len(), self.forced)
+        }
+    }
+
+    fn naive_find_by_label(
+        replay: &[ReplayDecision],
+        used: &[bool],
+        key: &[String],
+        nth: u32,
+    ) -> Option<usize> {
+        replay.iter().enumerate().position(|(i, d)| {
+            if used[i] || d.nth.unwrap_or(1) != nth {
+                return false;
+            }
+            let Some(among) = &d.among else {
+                return false;
+            };
+            let mut k = among.clone();
+            k.sort();
+            k == key
+        })
+    }
+
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn bool(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+
+        fn shuffle<T>(&mut self, items: &mut [T]) {
+            for i in (1..items.len()).rev() {
+                let j = self.below(i + 1);
+                items.swap(i, j);
+            }
+        }
+    }
+
+    fn random_pool(rng: &mut TestRng, with_labels: bool) -> Vec<Task> {
+        let ids = [
+            "1",
+            "2",
+            "10",
+            "0",
+            "00",
+            "1a",
+            "999999999999999999999999999999999999999",
+            "18446744073709551616",
+            "3",
+            "é",
+        ];
+        let count = 2 + rng.below(ids.len() - 1);
+        let mut chosen: Vec<&str> = ids.to_vec();
+        rng.shuffle(&mut chosen);
+        chosen.truncate(count);
+        let labels = ["a", "b", "a", "c", "x y", ""];
+        chosen
+            .into_iter()
+            .map(|id| {
+                let t = Task::new(id);
+                if with_labels && rng.below(3) != 0 {
+                    let label = labels[rng.below(labels.len())];
+                    t.labeled(label)
+                } else {
+                    t
+                }
+            })
+            .collect()
+    }
+
+    fn random_runnable(rng: &mut TestRng, tasks: &[Task]) -> Vec<Task> {
+        let mut subset: Vec<Task> = tasks.to_vec();
+        rng.shuffle(&mut subset);
+        let max = subset.len();
+        let len = if rng.below(6) == 0 {
+            1
+        } else {
+            2 + rng.below(max.max(2) - 1)
+        };
+        subset.truncate(len.min(max));
+        subset
+    }
+
+    fn mutated_exact_replay(log: &ScheduleLog, rng: &mut TestRng) -> Vec<ReplayDecision> {
+        let mut replay = Vec::new();
+        for (i, d) in log.decisions.iter().enumerate() {
+            if d.pick != 0 || rng.below(4) == 0 {
+                let pick = d.pick + u32::from(rng.below(3) == 0);
+                replay.push(ReplayDecision {
+                    at: i as u32,
+                    pick,
+                    among: None,
+                    nth: None,
+                });
+            }
+        }
+        if let Some(first) = replay.first().cloned() {
+            replay.push(ReplayDecision {
+                at: first.at,
+                pick: 1,
+                among: None,
+                nth: None,
+            });
+        }
+        if rng.bool() {
+            replay.push(ReplayDecision {
+                at: 0,
+                pick: 1,
+                among: Some(vec!["renamed-a".into(), "renamed-b".into()]),
+                nth: Some(1),
+            });
+        }
+        rng.shuffle(&mut replay);
+        replay
+    }
+
+    fn mixed_label_replay(log: &ScheduleLog, rng: &mut TestRng) -> Vec<ReplayDecision> {
+        let mut replay = log.addressed();
+        for d in &mut replay {
+            match rng.below(4) {
+                0 => {
+                    if let Some(among) = &mut d.among {
+                        *among = among.iter().map(|n| format!("renamed:{n}")).collect();
+                    }
+                }
+                1 => d.pick = 0,
+                2 => d.pick += 1,
+                _ => {}
+            }
+        }
+        if let Some(first) = replay.first().cloned() {
+            let mut duplicate = first.clone();
+            duplicate.pick += 1;
+            replay.push(duplicate);
+        }
+        for (i, d) in log.decisions.iter().enumerate() {
+            if rng.below(3) == 0 {
+                replay.push(ReplayDecision {
+                    at: i as u32,
+                    pick: d.pick + 1,
+                    among: None,
+                    nth: None,
+                });
+            }
+            if rng.below(5) == 0 {
+                replay.push(ReplayDecision {
+                    at: i as u32,
+                    pick: 1,
+                    among: Some(vec!["ghost-1".into(), "ghost-2".into()]),
+                    nth: Some((i + 1) as u32),
+                });
+            }
+        }
+        rng.shuffle(&mut replay);
+        replay
+    }
+
+    #[test]
+    fn optimized_scheduler_is_bit_exact_with_the_naive_reference() {
+        let opts = StepSchedulerOptions::default();
+        for seed in 0..12u64 {
+            let mut rng = TestRng::new(0x1820 + seed);
+            let with_labels = seed % 2 == 0;
+            let tasks = random_pool(&mut rng, with_labels);
+            let mut actual = StepScheduler::new(opts);
+            let mut naive = NaiveScheduler::new(opts);
+            let mut last_log: Option<ScheduleLog> = None;
+            for step in 0..6 {
+                let schedule = match step {
+                    0 => None,
+                    1 => Some(Schedule::default_order()),
+                    2 => Some(Schedule::Strategy {
+                        strategy: ScheduleKind::Random,
+                        seed: rng.next(),
+                        depth: None,
+                        points: None,
+                        calls: None,
+                    }),
+                    3 => Some(Schedule::Strategy {
+                        strategy: ScheduleKind::Pct,
+                        seed: rng.next(),
+                        depth: Some(1 + rng.below(4) as u32),
+                        points: Some(1 + rng.below(8) as u32),
+                        calls: None,
+                    }),
+                    4 => last_log.as_ref().map(|log| Schedule::Replay {
+                        replay: mutated_exact_replay(log, &mut rng),
+                        calls: None,
+                    }),
+                    _ => last_log.as_ref().map(|log| Schedule::Replay {
+                        replay: mixed_label_replay(log, &mut rng),
+                        calls: None,
+                    }),
+                };
+                actual.begin(schedule.clone());
+                naive.begin(schedule);
+                for pick in 0..24 {
+                    let runnable = random_runnable(&mut rng, &tasks);
+                    let actual_pick = actual.pick(&runnable);
+                    let naive_pick = naive.pick(&runnable);
+                    assert_eq!(
+                        actual_pick,
+                        naive_pick,
+                        "seed={seed} step={step} pick={pick} runnable={:?}",
+                        runnable
+                            .iter()
+                            .map(|t| (&t.id, &t.label))
+                            .collect::<Vec<_>>()
+                    );
+                    let actual_order: Vec<&str> = actual
+                        .order(&runnable)
+                        .iter()
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    let naive_order: Vec<&str> = naive
+                        .order(&runnable)
+                        .iter()
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    assert_eq!(actual_order, naive_order);
+                    assert_eq!(
+                        actual.unmatched(),
+                        naive.unmatched(),
+                        "seed={seed} step={step} pick={pick}"
+                    );
+                    let actual_log = actual.log();
+                    assert_eq!(
+                        actual_log,
+                        naive.log(),
+                        "seed={seed} step={step} pick={pick}"
+                    );
+                    let (decisions, forced) = actual.progress();
+                    assert_eq!(actual.decision_count(), decisions);
+                    assert_eq!(actual.forced_count(), forced);
+                    assert_eq!((decisions, forced), naive.progress());
+                    assert_eq!(
+                        (decisions, forced),
+                        (actual_log.decisions.len(), actual_log.forced)
+                    );
+                }
+                assert_eq!(actual.log(), naive.log());
+                last_log = Some(actual.log());
+            }
+        }
     }
 }

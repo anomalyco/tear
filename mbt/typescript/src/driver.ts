@@ -12,11 +12,14 @@
 import { freezeState, serveChannel, validateState } from "@tear/host";
 import type { Choice } from "@tear/host";
 import {
+  collectLabel,
   decodeDriverRequest,
   encodeChunkedFrame,
   encodeDriverReply,
   FrameReassembler,
+  MAX_COLLECT_LABELS,
   ProtocolError,
+  type CollectLabel,
   type Command,
   type DriverReply,
   type DriverRequest,
@@ -27,7 +30,7 @@ import {
   thrownMessage,
   withCauses,
 } from "@tear/host/system";
-import { testInfo, type Sent, type Test, type World } from "./test.ts";
+import { testInfo, type CheckWorld, type Sent, type Test, type World } from "./test.ts";
 import { normalizeReplyPart, type ServicePart } from "./reply.ts";
 
 /** One choice as `choices` sends it. */
@@ -256,7 +259,13 @@ export class Driver {
     return this.session;
   }
 
-  private world(wire: DriverWorld, session: Session, commands: Command[], op: Op): World<any, any, any> {
+  private world(
+    wire: DriverWorld,
+    session: Session,
+    commands: Command[],
+    op: Op,
+    collected?: { readonly labels: CollectLabel[]; readonly seen: Set<string> },
+  ): CheckWorld<any, any, any> {
     const readOnly = op === "check" || op === "choices";
     const stateView = readOnly ? freezeState(structuredClone(session.state)) : session.state;
     const events: SystemEvent[] = [
@@ -325,6 +334,19 @@ export class Driver {
         session.emitted.push({ step: wire.step, node, name, ...(data === undefined ? {} : { data }) });
         events.push({ node, name, tNs: wire.nowNs, ...(data === undefined ? {} : { data }) });
       },
+      collect(tag: string, category?: string): void {
+        if (op !== "check" || collected === undefined) throw new Error("collect is only available in check");
+        const label = collectLabel(tag, category, (message) => {
+          throw new Error(message);
+        });
+        const key = JSON.stringify([label.category ?? "events", label.tag]);
+        if (collected.seen.has(key)) return;
+        if (collected.labels.length >= MAX_COLLECT_LABELS) {
+          throw new Error("collect: more than 64 labels in one check");
+        }
+        collected.seen.add(key);
+        collected.labels.push(label);
+      },
     };
     Object.defineProperty(world, "state", {
       enumerable: true,
@@ -334,7 +356,7 @@ export class Driver {
         session.state = value;
       },
     });
-    return world as unknown as World<any, any, any>;
+    return world as unknown as CheckWorld<any, any, any>;
   }
 
   /** Refuses commands recorded outside `act`: only `act` sends. */
@@ -366,6 +388,7 @@ export class Driver {
         id,
         ok: true,
         ...(out.result === undefined ? {} : { result: out.result }),
+        ...(out.labels === undefined ? {} : { labels: out.labels }),
         ...(out.state === undefined ? {} : { state: out.state }),
       };
     } catch (err) {
@@ -380,7 +403,11 @@ export class Driver {
     }
   }
 
-  private dispatch(req: DriverRequest): { result?: unknown; state?: unknown } | Promise<{ result?: unknown; state?: unknown }> {
+  private dispatch(
+    req: DriverRequest,
+  ):
+    | { result?: unknown; state?: unknown; labels?: readonly CollectLabel[] }
+    | Promise<{ result?: unknown; state?: unknown; labels?: readonly CollectLabel[] }> {
     switch (req.op) {
       case "describe":
         return { result: { tests: [testInfo(this.target)] } };
@@ -434,11 +461,15 @@ export class Driver {
       case "check": {
         const session = this.requireOpen();
         const commands: Command[] = [];
-        const world = this.world(req.world, session, commands, "check");
+        const collected = { labels: [] as CollectLabel[], seen: new Set<string>() };
+        const world = this.world(req.world, session, commands, "check", collected);
         return Promise.resolve(this.target.check?.(world)).then(() => {
           this.onlyAct("check", commands);
           this.checkedState(session);
-          return { state: session.state };
+          return {
+            state: session.state,
+            ...(collected.labels.length === 0 ? {} : { labels: collected.labels }),
+          };
         });
       }
       case "close":
@@ -463,7 +494,14 @@ export async function serveDriverOn(
   const reassembler = new FrameReassembler();
   let streamId = 1;
   const send = (reply: DriverReply) => {
-    for (const chunk of encodeChunkedFrame(encodeDriverReply(reply), streamId++)) write(chunk);
+    let frame: string;
+    try {
+      frame = encodeDriverReply(reply);
+    } catch (err) {
+      // A value the test made (a bigint, half a character) can't be sent: the step fails saying so.
+      frame = encodeDriverReply({ id: reply.id, ok: false, error: { kind: "protocol", message: `the reply couldn't be encoded: ${message(err)}` } });
+    }
+    for (const chunk of encodeChunkedFrame(frame, streamId++)) write(chunk);
   };
   for await (const line of lines) {
     if (line.trim() === "") continue;

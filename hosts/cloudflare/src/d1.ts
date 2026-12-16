@@ -103,6 +103,8 @@ export class D1Store {
     mkdirSync(dirname(path), { recursive: true });
     this.db = openDatabase(path, { create: true });
     configureJournal(this.db, fsync);
+    // D1 enforces foreign keys on every query and migration (only defer_foreign_keys can postpone a check).
+    this.db.run("pragma foreign_keys = on");
   }
 
   close(): void {
@@ -206,7 +208,7 @@ export class D1Store {
           return out;
         } catch (err) {
           if (db.inTransaction) db.run("rollback");
-          throw err;
+          throw d1Error(err);
         }
       });
 

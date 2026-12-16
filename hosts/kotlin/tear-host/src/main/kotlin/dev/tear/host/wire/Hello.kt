@@ -25,7 +25,6 @@ fun encodeHello(hello: Hello): String {
  */
 fun decodeHello(line: String): Hello {
     val trimmed = checkFrame(line)
-    checkNoDuplicateKeys(trimmed)
     val value = try {
         JsonParser.parse(trimmed, MAX_JSON_DEPTH)
     } catch (e: JsonParseException) {

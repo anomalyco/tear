@@ -5,8 +5,8 @@ use crate::host_link::{default_call_timeout, HostCommand, HostLink, ProcessLink}
 use std::time::Duration;
 use tear_mbt_core::system::{SystemAnswer, SystemNeed, SystemReply};
 use tear_protocol::{
-    decode_describe_result, decode_reassembled_driver_reply, encode_chunked_frame,
-    encode_driver_request, DriverReply, DriverRequest, Limits, TestInfo,
+    check_driver_reply_labels, decode_describe_result, decode_reassembled_driver_reply,
+    encode_chunked_frame, encode_driver_request, DriverReply, DriverRequest, Limits, TestInfo,
 };
 
 /// One driver exchange: the request frame sent, and the reply line with its decoded form, or
@@ -174,6 +174,10 @@ impl DriverProcess {
                 return Err(
                     self.with_output(&format!("a reply for id {} instead of {id}", decoded.id))
                 );
+            }
+            if let Err(e) = check_driver_reply_labels(request.op(), &decoded) {
+                self.link.fault(true);
+                return Err(self.with_output(&e.to_string()));
             }
             Ok((line, decoded))
         });

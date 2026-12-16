@@ -630,7 +630,21 @@ mod tests {
             "{settings}"
         );
         assert!(build.contains("kotlin(\"jvm\")"), "{build}");
-        assert!(build.contains("jvmToolchain(17)"), "{build}");
+        assert!(!build.contains("jvmToolchain"), "{build}");
+        assert!(
+            build.contains("sourceCompatibility = JavaVersion.VERSION_17"),
+            "{build}"
+        );
+        assert!(
+            build.contains("targetCompatibility = JavaVersion.VERSION_17"),
+            "{build}"
+        );
+        assert!(build.contains("jvmTarget = JvmTarget.JVM_17"), "{build}");
+        let props = fs::read_to_string(dir.path().join("gradle.properties")).unwrap();
+        assert!(
+            props.contains("org.gradle.java.installations.auto-download=false"),
+            "{props}"
+        );
         assert!(dir.path().join("gradlew").is_file(), "wrapper copied");
         assert!(
             build.contains("implementation(\"dev.tear:tear-host:0.1.0\")"),

@@ -2033,6 +2033,7 @@ mod tests {
             snapshot: None,
             failures: Vec::new(),
             schedules: Default::default(),
+            labels: Vec::new(),
         }
     }
 

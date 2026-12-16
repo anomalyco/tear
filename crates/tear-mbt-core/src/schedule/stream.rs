@@ -5,11 +5,8 @@
 use super::ScheduleStrategy;
 use crate::tape::stream_level;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
 use tear_pbt_core::derive_subseed;
-use tear_protocol::{
-    compare_ids, ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, Task,
-};
+use tear_protocol::{ReplayDecision, Schedule, ScheduleKind, ScheduleLog, StepScheduler, Task};
 
 /// PCT's expected choice points on a burst step (a release of held traffic, a clock move, a step
 /// whose ready set grew to two or more): PCT draws its change points among the first `points`
@@ -172,38 +169,6 @@ pub fn by_level(a: &str, b: &str) -> Ordering {
     stream_level(a).cmp(&stream_level(b)).then_with(|| a.cmp(b))
 }
 
-/// SplitMix64, bit for bit the generator `StepScheduler` uses.
-#[derive(Clone, Debug)]
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, width: u64) -> u64 {
-        if width <= 1 {
-            return 0;
-        }
-        let threshold = width.wrapping_neg() % width;
-        loop {
-            let x = self.next_u64();
-            if x >= threshold {
-                return x % width;
-            }
-        }
-    }
-
-    fn chance(&mut self, p: f64) -> bool {
-        const SCALE: u64 = 1 << 53;
-        (self.below(SCALE) as f64) < p * SCALE as f64
-    }
-}
-
 /// The scheduler for a stream the engine decides itself (the switch): `StepScheduler`'s rule
 /// and draws, bit for bit, plus one thing: it reports the recorded decisions addressed by label
 /// that matched no choice point ([`Self::unmatched`]).
@@ -215,198 +180,59 @@ impl SplitMix64 {
 /// made it, and code that added an earlier choice point doesn't move it.
 #[derive(Clone, Debug, Default)]
 pub struct StreamScheduler {
-    schedule: Option<Schedule>,
-    rng: Option<SplitMix64>,
-    change_points: BTreeSet<u64>,
-    used: Vec<bool>,
-    occurrences: BTreeMap<Vec<String>, u32>,
-    demoted: Vec<String>,
-    decisions: Vec<ScheduleDecision>,
-    labels: BTreeMap<String, String>,
-    forced: u64,
+    inner: StepScheduler,
 }
 
 impl StreamScheduler {
     /// Starts a step with `schedule` (`None`: the default order).
     pub fn begin(&mut self, schedule: Option<Schedule>) {
-        *self = Self::default();
-        if let Some(Schedule::Strategy {
-            strategy,
-            seed,
-            depth,
-            points,
-            ..
-        }) = &schedule
-        {
-            let mut rng = SplitMix64(*seed);
-            if *strategy == ScheduleKind::Pct {
-                let depth = depth.unwrap_or(2).max(1);
-                let k = points.unwrap_or(8).max(1);
-                for _ in 1..depth {
-                    self.change_points.insert(rng.below(u64::from(k)));
-                }
-            }
-            self.rng = Some(rng);
-        }
-        if let Some(Schedule::Replay { replay, .. }) = &schedule {
-            self.used = vec![false; replay.len()];
-        }
-        self.schedule = schedule;
-    }
-
-    fn name(t: &Task) -> &str {
-        t.label.as_deref().unwrap_or(&t.id)
+        self.inner.begin(schedule);
     }
 
     /// The runnable tasks in the default order: numeric-only ids first in numeric order (equal
     /// values broken by raw length, so "0" sorts before "00"), then other ids lexicographically;
     /// demoted tasks last. The same rule as `tear_protocol::compare_ids`.
     pub fn order<'t>(&self, runnable: &'t [Task]) -> Vec<&'t Task> {
-        let rank = |t: &Task| self.demoted.iter().position(|d| *d == t.id);
-        let mut out: Vec<&Task> = runnable.iter().collect();
-        out.sort_by(|a, b| match (rank(a), rank(b)) {
-            (None, None) => compare_ids(&a.id, &b.id),
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
-            (Some(x), Some(y)) => x.cmp(&y),
-        });
-        out
+        self.inner.order(runnable)
     }
 
     /// Picks the task to run among `runnable` (not empty) and records the decision; returns its
     /// index in `runnable`.
     pub fn pick(&mut self, runnable: &[Task]) -> usize {
-        assert!(!runnable.is_empty(), "pick needs a runnable task");
-        if runnable.len() == 1 {
-            self.forced += 1;
-            return 0;
-        }
-        let ordered = self.order(runnable);
-        let n = ordered.len();
-        let names: Vec<String> = ordered.iter().map(|t| Self::name(t).to_owned()).collect();
-        let mut key = names.clone();
-        key.sort();
-        let nth = {
-            let c = self.occurrences.entry(key.clone()).or_insert(0);
-            *c += 1;
-            *c
-        };
-        let point = self.decisions.len();
-        let mut idx = 0usize;
-        match &self.schedule {
-            Some(Schedule::Replay { replay, .. }) => {
-                if let Some(i) = find_by_label(replay, &self.used, &key, nth) {
-                    self.used[i] = true;
-                    idx = resolve_label(&replay[i], &names);
-                } else if let Some(i) = replay
-                    .iter()
-                    .enumerate()
-                    .position(|(i, d)| !self.used[i] && d.among.is_none() && d.at as usize == point)
-                {
-                    self.used[i] = true;
-                    idx = (replay[i].pick as usize).min(n - 1);
-                }
-            }
-            Some(Schedule::Strategy { strategy, .. }) => {
-                let rng = self.rng.as_mut().expect("strategy has an rng");
-                match strategy {
-                    ScheduleKind::Random => {
-                        if !rng.chance(0.5) {
-                            idx = 1 + rng.below(n as u64 - 1) as usize;
-                        }
-                    }
-                    ScheduleKind::Pct => {
-                        if self.change_points.contains(&(point as u64)) {
-                            idx = 1 + rng.below(n as u64 - 1) as usize;
-                        }
-                    }
-                }
-            }
-            None => {}
-        }
-        if idx > 0 {
-            let leader = ordered[0].id.clone();
-            self.demoted.retain(|d| *d != leader);
-            self.demoted.push(leader);
-        }
-        for t in &ordered {
-            if let Some(l) = &t.label {
-                self.labels.insert(t.id.clone(), l.clone());
-            }
-        }
-        self.decisions.push(ScheduleDecision {
-            pick: idx as u32,
-            runnable: ordered.iter().map(|t| t.id.clone()).collect(),
-        });
-        let chosen = ordered[idx];
-        runnable
-            .iter()
-            .position(|t| std::ptr::eq(t, chosen))
-            .expect("chosen task is in runnable")
+        self.inner.pick(runnable)
     }
 
     /// The step's log so far.
     pub fn log(&self) -> ScheduleLog {
-        ScheduleLog {
-            decisions: self.decisions.clone(),
-            labels: self.labels.clone(),
-            forced: self.forced,
-        }
+        self.inner.log()
     }
 
     /// The replayed decisions addressed by label that matched no choice point so far.
     pub fn unmatched(&self) -> Vec<ReplayDecision> {
-        match &self.schedule {
-            Some(Schedule::Replay { replay, .. }) => replay
-                .iter()
-                .zip(&self.used)
-                .filter(|(d, used)| !**used && d.among.is_some())
-                .map(|(d, _)| d.clone())
-                .collect(),
-            _ => Vec::new(),
-        }
+        self.inner.unmatched()
     }
-}
 
-fn find_by_label(
-    replay: &[ReplayDecision],
-    used: &[bool],
-    key: &[String],
-    nth: u32,
-) -> Option<usize> {
-    replay.iter().enumerate().position(|(i, d)| {
-        if used[i] || d.nth.unwrap_or(1) != nth {
-            return false;
-        }
-        let Some(among) = &d.among else {
-            return false;
-        };
-        let mut k = among.clone();
-        k.sort();
-        k == key
-    })
-}
+    /// The number of choice points recorded so far.
+    pub fn decision_count(&self) -> usize {
+        self.inner.decision_count()
+    }
 
-fn resolve_label(d: &ReplayDecision, names: &[String]) -> usize {
-    let among = d.among.as_deref().unwrap_or_default();
-    let pick = (d.pick as usize).min(among.len().saturating_sub(1));
-    let Some(target) = among.get(pick) else {
-        return 0;
-    };
-    let dup = among[..pick].iter().filter(|n| *n == target).count();
-    names
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| *n == target)
-        .nth(dup)
-        .or_else(|| names.iter().enumerate().find(|(_, n)| *n == target))
-        .map_or(0, |(i, _)| i)
+    /// The number of forced (single-runnable) points counted so far.
+    pub fn forced_count(&self) -> u64 {
+        self.inner.forced_count()
+    }
+
+    /// How much scheduling work has been recorded, without cloning the log.
+    pub fn progress(&self) -> (usize, u64) {
+        self.inner.progress()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tear_protocol::StepScheduler;
+    use std::collections::{BTreeMap, BTreeSet};
+    use tear_protocol::{compare_ids, ScheduleDecision};
 
     fn tasks(names: &[(&str, &str)]) -> Vec<Task> {
         names
@@ -613,6 +439,350 @@ mod tests {
         assert_eq!(points_with_floor(Some(1), true), PCT_BURST_FLOOR);
         assert_eq!(points_with_floor(Some(20), true), 20);
         assert_eq!(points_with_floor(None, false), PCT_POINTS_FLOOR);
+    }
+
+    /// SplitMix64, bit for bit the generator the pre-delegation scheduler used.
+    #[derive(Clone, Debug)]
+    struct NaiveSplitMix64(u64);
+
+    impl NaiveSplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, width: u64) -> u64 {
+            if width <= 1 {
+                return 0;
+            }
+            let threshold = width.wrapping_neg() % width;
+            loop {
+                let x = self.next_u64();
+                if x >= threshold {
+                    return x % width;
+                }
+            }
+        }
+
+        fn chance(&mut self, p: f64) -> bool {
+            const SCALE: u64 = 1 << 53;
+            (self.below(SCALE) as f64) < p * SCALE as f64
+        }
+    }
+
+    /// The engine's `StreamScheduler` as it was before delegating to `StepScheduler`: a
+    /// standalone reference, so the equivalence check below catches any delegation bug instead
+    /// of comparing `StreamScheduler` with the `StepScheduler` it delegates to.
+    #[derive(Clone, Debug, Default)]
+    struct NaiveStreamScheduler {
+        schedule: Option<Schedule>,
+        rng: Option<NaiveSplitMix64>,
+        change_points: BTreeSet<u64>,
+        used: Vec<bool>,
+        occurrences: BTreeMap<Vec<String>, u32>,
+        demoted: Vec<String>,
+        decisions: Vec<ScheduleDecision>,
+        labels: BTreeMap<String, String>,
+        forced: u64,
+    }
+
+    impl NaiveStreamScheduler {
+        fn begin(&mut self, schedule: Option<Schedule>) {
+            *self = Self::default();
+            if let Some(Schedule::Strategy {
+                strategy,
+                seed,
+                depth,
+                points,
+                ..
+            }) = &schedule
+            {
+                let mut rng = NaiveSplitMix64(*seed);
+                if *strategy == ScheduleKind::Pct {
+                    let depth = depth.unwrap_or(2).max(1);
+                    let k = points.unwrap_or(8).max(1);
+                    for _ in 1..depth {
+                        self.change_points.insert(rng.below(u64::from(k)));
+                    }
+                }
+                self.rng = Some(rng);
+            }
+            if let Some(Schedule::Replay { replay, .. }) = &schedule {
+                self.used = vec![false; replay.len()];
+            }
+            self.schedule = schedule;
+        }
+
+        fn name(t: &Task) -> &str {
+            t.label.as_deref().unwrap_or(&t.id)
+        }
+
+        fn order<'t>(&self, runnable: &'t [Task]) -> Vec<&'t Task> {
+            let rank = |t: &Task| self.demoted.iter().position(|d| *d == t.id);
+            let mut out: Vec<&Task> = runnable.iter().collect();
+            out.sort_by(|a, b| match (rank(a), rank(b)) {
+                (None, None) => compare_ids(&a.id, &b.id),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(x), Some(y)) => x.cmp(&y),
+            });
+            out
+        }
+
+        fn pick(&mut self, runnable: &[Task]) -> usize {
+            assert!(!runnable.is_empty(), "pick needs a runnable task");
+            if runnable.len() == 1 {
+                self.forced += 1;
+                return 0;
+            }
+            let ordered = self.order(runnable);
+            let n = ordered.len();
+            let names: Vec<String> = ordered.iter().map(|t| Self::name(t).to_owned()).collect();
+            let mut key = names.clone();
+            key.sort();
+            let nth = {
+                let c = self.occurrences.entry(key.clone()).or_insert(0);
+                *c += 1;
+                *c
+            };
+            let point = self.decisions.len();
+            let mut idx = 0usize;
+            match &self.schedule {
+                Some(Schedule::Replay { replay, .. }) => {
+                    if let Some(i) = naive_find_by_label(replay, &self.used, &key, nth) {
+                        self.used[i] = true;
+                        idx = naive_resolve_label(&replay[i], &names);
+                    } else if let Some(i) = replay.iter().enumerate().position(|(i, d)| {
+                        !self.used[i] && d.among.is_none() && d.at as usize == point
+                    }) {
+                        self.used[i] = true;
+                        idx = (replay[i].pick as usize).min(n - 1);
+                    }
+                }
+                Some(Schedule::Strategy { strategy, .. }) => {
+                    let rng = self.rng.as_mut().expect("strategy has an rng");
+                    match strategy {
+                        ScheduleKind::Random => {
+                            if !rng.chance(0.5) {
+                                idx = 1 + rng.below(n as u64 - 1) as usize;
+                            }
+                        }
+                        ScheduleKind::Pct => {
+                            if self.change_points.contains(&(point as u64)) {
+                                idx = 1 + rng.below(n as u64 - 1) as usize;
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            if idx > 0 {
+                let leader = ordered[0].id.clone();
+                self.demoted.retain(|d| *d != leader);
+                self.demoted.push(leader);
+            }
+            for t in &ordered {
+                if let Some(l) = &t.label {
+                    self.labels.insert(t.id.clone(), l.clone());
+                }
+            }
+            self.decisions.push(ScheduleDecision {
+                pick: idx as u32,
+                runnable: ordered.iter().map(|t| t.id.clone()).collect(),
+            });
+            let chosen = ordered[idx];
+            runnable
+                .iter()
+                .position(|t| std::ptr::eq(t, chosen))
+                .expect("chosen task is in runnable")
+        }
+
+        fn log(&self) -> ScheduleLog {
+            ScheduleLog {
+                decisions: self.decisions.clone(),
+                labels: self.labels.clone(),
+                forced: self.forced,
+            }
+        }
+
+        fn unmatched(&self) -> Vec<ReplayDecision> {
+            match &self.schedule {
+                Some(Schedule::Replay { replay, .. }) => replay
+                    .iter()
+                    .zip(&self.used)
+                    .filter(|(d, used)| !**used && d.among.is_some())
+                    .map(|(d, _)| d.clone())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+
+        fn progress(&self) -> (usize, u64) {
+            (self.decisions.len(), self.forced)
+        }
+    }
+
+    fn naive_find_by_label(
+        replay: &[ReplayDecision],
+        used: &[bool],
+        key: &[String],
+        nth: u32,
+    ) -> Option<usize> {
+        replay.iter().enumerate().position(|(i, d)| {
+            if used[i] || d.nth.unwrap_or(1) != nth {
+                return false;
+            }
+            let Some(among) = &d.among else {
+                return false;
+            };
+            let mut k = among.clone();
+            k.sort();
+            k == key
+        })
+    }
+
+    fn naive_resolve_label(d: &ReplayDecision, names: &[String]) -> usize {
+        let among = d.among.as_deref().unwrap_or_default();
+        let pick = (d.pick as usize).min(among.len().saturating_sub(1));
+        let Some(target) = among.get(pick) else {
+            return 0;
+        };
+        let dup = among[..pick].iter().filter(|n| *n == target).count();
+        names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| *n == target)
+            .nth(dup)
+            .or_else(|| names.iter().enumerate().find(|(_, n)| *n == target))
+            .map_or(0, |(i, _)| i)
+    }
+
+    struct StreamTestRng(u64);
+
+    impl StreamTestRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn stream_scheduler_stays_bit_exact_with_naive_reference_randomized() {
+        let pool = [
+            Task::new("1").labeled("a"),
+            Task::new("2").labeled("a"),
+            Task::new("10").labeled("b"),
+            Task::new("00"),
+            Task::new("1a").labeled("c"),
+            Task::new("999999999999999999999999999999"),
+        ];
+        let mut rng = StreamTestRng(0x5104);
+        for _ in 0..10 {
+            let mut stream = StreamScheduler::default();
+            let mut naive = NaiveStreamScheduler::default();
+            let mut last_log: Option<ScheduleLog> = None;
+            for round in 0..5 {
+                let schedule = match round {
+                    0 => None,
+                    1 => Some(Schedule::Strategy {
+                        strategy: ScheduleKind::Random,
+                        seed: rng.next(),
+                        depth: None,
+                        points: None,
+                        calls: None,
+                    }),
+                    2 => Some(Schedule::Strategy {
+                        strategy: ScheduleKind::Pct,
+                        seed: rng.next(),
+                        depth: Some(1 + rng.below(4) as u32),
+                        points: Some(1 + rng.below(6) as u32),
+                        calls: None,
+                    }),
+                    3 => last_log.as_ref().map(|log| {
+                        let mut replay = Vec::new();
+                        for (i, d) in log.decisions.iter().enumerate() {
+                            if d.pick != 0 || rng.below(3) == 0 {
+                                replay.push(ReplayDecision {
+                                    at: i as u32,
+                                    pick: d.pick + u32::from(rng.below(2) == 0),
+                                    among: None,
+                                    nth: None,
+                                });
+                            }
+                        }
+                        replay.push(ReplayDecision {
+                            at: 0,
+                            pick: 1,
+                            among: Some(vec!["missing-1".into(), "missing-2".into()]),
+                            nth: Some(1),
+                        });
+                        Schedule::Replay {
+                            replay,
+                            calls: None,
+                        }
+                    }),
+                    _ => last_log.as_ref().map(|log| Schedule::Replay {
+                        replay: {
+                            let mut replay = log.addressed();
+                            if let Some(first) = replay.first_mut() {
+                                if rng.below(2) == 0 {
+                                    first.pick = 0;
+                                }
+                            }
+                            replay.push(ReplayDecision {
+                                at: 1,
+                                pick: 1,
+                                among: Some(vec!["a".into(), "b".into()]),
+                                nth: Some(1),
+                            });
+                            replay
+                        },
+                        calls: None,
+                    }),
+                };
+                stream.begin(schedule.clone());
+                naive.begin(schedule);
+                for _ in 0..18 {
+                    let mut runnable: Vec<Task> = pool.to_vec();
+                    let rotate = rng.below(runnable.len());
+                    runnable.rotate_left(rotate);
+                    let max = 1 + rng.below(runnable.len());
+                    runnable.truncate(if rng.below(5) == 0 { 1 } else { max.max(1) });
+                    let a = stream.pick(&runnable);
+                    let b = naive.pick(&runnable);
+                    assert_eq!(a, b);
+                    let ao: Vec<&str> = stream
+                        .order(&runnable)
+                        .iter()
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    let bo: Vec<&str> = naive
+                        .order(&runnable)
+                        .iter()
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    assert_eq!(ao, bo);
+                    assert_eq!(stream.log(), naive.log());
+                    assert_eq!(stream.unmatched(), naive.unmatched());
+                    let (d, f) = stream.progress();
+                    assert_eq!((d, f), naive.progress());
+                    assert_eq!(stream.decision_count(), d);
+                    assert_eq!(stream.forced_count(), f);
+                }
+                assert_eq!(stream.log(), naive.log());
+                last_log = Some(naive.log());
+            }
+        }
     }
 }
 
