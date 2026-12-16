@@ -11,6 +11,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.channels.Channels
@@ -38,44 +39,144 @@ public sealed class HostTarget {
 
 /**
  * Parses a connection target, accepting a `tcp://` prefix, a bracketed IPv6 address and
- * `localhost`. Anything that isn't `host:port` is a Unix socket path.
+ * `localhost`. TCP targets are loopback-only, matching the Rust and TypeScript helpers:
+ * `127.0.0.0/8`, `[::1]` and `localhost` connect; any other host, missing port or malformed
+ * port is refused with an [IllegalArgumentException] naming it. A value with a path separator
+ * (or starting with `.` or `~`) is a Unix socket path, so `/tmp/tear:1` is a file.
  */
 public fun parseTarget(raw: String): HostTarget {
     val text = raw.trim()
     require(text.isNotEmpty()) { "a target must not be empty" }
-    if (text.startsWith("unix://")) return HostTarget.Unix(text.substring("unix://".length))
+    if (text.startsWith("unix://")) {
+        val path = text.substring("unix://".length)
+        require(path.isNotEmpty()) { "a unix:// target needs a path: " + raw }
+        return HostTarget.Unix(path)
+    }
     var body = text
     var tcp = false
     if (body.startsWith("tcp://", ignoreCase = true)) {
         tcp = true
         body = body.substring("tcp://".length)
     }
-    val address = parseHostPort(body)
-    if (address != null) return address
-    if (tcp) throw IllegalArgumentException("not a TCP address: " + raw)
-    return HostTarget.Unix(body)
+    val rest = if (body.endsWith("/")) body.dropLast(1) else body
+    // A path, including a Windows path or drive prefix, is never a HOST:PORT unless it has a
+    // tcp:// prefix. A relative name with a colon (a:b) is a path too: only a host:port with an
+    // all-digit port is an address.
+    if (!tcp && (namesPath(rest) || !namesHostPort(rest))) {
+        if (rest == "localhost" || rest == "127.0.0.1" || rest == "[::1]" || rest == "::1") {
+            throw IllegalArgumentException("not a TCP address: " + raw + " (missing a TCP port)")
+        }
+        return HostTarget.Unix(body)
+    }
+    return parseHostPort(raw, rest)
 }
 
-private fun parseHostPort(text: String): HostTarget.Tcp? {
-    if (text.startsWith("[")) {
+private fun namesPath(text: String): Boolean =
+    text.contains('/') ||
+        text.contains('\\') ||
+        text.startsWith('.') ||
+        text.startsWith('~') ||
+        isWindowsDrivePrefix(text)
+
+private fun isWindowsDrivePrefix(text: String): Boolean {
+    if (text.length < 2 || !text[0].isLetter() || text[1] != ':') return false
+    if (text.length == 2) return true
+    return text[2] == '\\' || text[2] == '/'
+}
+
+/** Whether [text] is HOST:PORT with an all-ASCII-digit port, or [IPV6]:PORT. */
+private fun namesHostPort(text: String): Boolean {
+    if (text.startsWith('[')) {
         val close = text.indexOf(']')
-        if (close < 0 || close + 1 >= text.length || text[close + 1] != ':') return null
-        val host = text.substring(1, close)
-        val port = text.substring(close + 2).toIntOrNull() ?: return null
-        if (host.isEmpty() || port !in 0..65535) return null
-        return HostTarget.Tcp(host, port)
+        if (close <= 1 || close + 1 >= text.length || text[close + 1] != ':') return false
+        val port = text.substring(close + 2)
+        return port.isNotEmpty() && port.all { it in '0'..'9' }
     }
     val colon = text.lastIndexOf(':')
-    if (colon <= 0 || colon == text.length - 1) return null
-    val host = text.substring(0, colon)
-    if (host.isEmpty() || host.contains('/') || host.contains(':')) return null
-    val portText = text.substring(colon + 1)
-    if (!portText.all { it in '0'..'9' }) return null
-    val port = portText.toIntOrNull() ?: return null
-    if (port !in 0..65535) return null
-    val resolved = if (host.equals("localhost", ignoreCase = true)) "127.0.0.1" else host
-    return HostTarget.Tcp(resolved, port)
+    if (colon <= 0 || colon == text.length - 1) return false
+    val port = text.substring(colon + 1)
+    return port.isNotEmpty() && port.all { it in '0'..'9' }
 }
+
+private fun parseHostPort(raw: String, text: String): HostTarget.Tcp {
+    if (text.isEmpty()) throw IllegalArgumentException("not a TCP address: " + raw)
+    val host: String
+    val portText: String
+    if (text.startsWith("[")) {
+        val close = text.indexOf(']')
+        if (close < 0) throw IllegalArgumentException("not a TCP address: " + raw)
+        if (close + 1 >= text.length || text[close + 1] != ':') {
+            throw IllegalArgumentException("not a TCP address: " + raw + " (expected [IPV6]:PORT)")
+        }
+        host = text.substring(1, close)
+        if (host.isEmpty()) throw IllegalArgumentException("not a TCP address: " + raw)
+        portText = text.substring(close + 2)
+    } else {
+        val colon = text.lastIndexOf(':')
+        if (colon <= 0) throw IllegalArgumentException("not a TCP address: " + raw)
+        if (colon == text.length - 1) {
+            throw IllegalArgumentException("not a TCP address: " + raw + " (missing a TCP port)")
+        }
+        host = text.substring(0, colon)
+        if (host.contains(':') && parseIpv6Address(host) == null) {
+            throw IllegalArgumentException("not a TCP address: " + raw + " (bracket an IPv6 address like [::1]:PORT)")
+        }
+        portText = text.substring(colon + 1)
+    }
+    if (portText.isEmpty() || !portText.all { it in '0'..'9' }) {
+        throw IllegalArgumentException("not a TCP address: " + raw + ": \"" + portText + "\" is not a TCP port (0-65535)")
+    }
+    val port = portText.toIntOrNull()
+        ?: throw IllegalArgumentException("not a TCP address: " + raw + ": \"" + portText + "\" is not a TCP port (0-65535)")
+    if (port !in 0..65535) {
+        throw IllegalArgumentException("not a TCP address: " + raw + ": \"" + portText + "\" is not a TCP port (0-65535)")
+    }
+    return HostTarget.Tcp(resolveLoopbackHost(raw, host), port)
+}
+
+private fun resolveLoopbackHost(raw: String, host: String): String {
+    if (host.equals("localhost", ignoreCase = true)) return "127.0.0.1"
+    val loopback = if (host.contains(':')) {
+        isLoopbackIpv6(host)
+    } else {
+        isLoopbackIpv4(host)
+    }
+    if (!loopback) {
+        throw IllegalArgumentException(
+            "target \"" + raw + "\": a host dials a loopback address only " +
+                "(127.0.0.1:PORT, [::1]:PORT or localhost:PORT); reach another machine with adb reverse or a tunnel",
+        )
+    }
+    return host
+}
+
+private fun isLoopbackIpv4(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    val octets = IntArray(4)
+    for ((index, part) in parts.withIndex()) {
+        if (part.isEmpty() || !part.all { it in '0'..'9' }) return false
+        val value = part.toIntOrNull() ?: return false
+        if (value !in 0..255) return false
+        octets[index] = value
+    }
+    return octets[0] == 127
+}
+
+private fun parseIpv6Address(host: String): InetAddress? {
+    if (!host.contains(':')) return null
+    if (!host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+        return null
+    }
+    return try {
+        InetAddress.getByName(host)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun isLoopbackIpv6(host: String): Boolean =
+    parseIpv6Address(host)?.isLoopbackAddress == true
 
 /** Parses `TEAR_CHANNEL_FDS` ("3,4") into the read and write descriptor numbers. */
 public fun parseChannelFds(raw: String?): Pair<Int, Int>? {

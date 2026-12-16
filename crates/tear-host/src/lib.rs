@@ -17,7 +17,6 @@ pub use erased::{OpenParams, RequestInfo, TestError};
 pub use failure::expect_eq_check;
 pub use failure::Failure;
 pub use gen::{g, Charset, GenDesc};
-#[cfg(unix)]
 pub use serve::dial;
 pub use serve::{serve_tests, serve_tests_on, serve_tests_on_chunked};
 pub use tear_protocol::{

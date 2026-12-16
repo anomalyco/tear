@@ -5,10 +5,12 @@
 mod support;
 
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{ChildStderr, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use support::{repo_root, tear_bin};
 use tear_protocol::{
@@ -19,6 +21,36 @@ use tear_protocol::{
 
 fn raw(value: Value) -> Box<serde_json::value::RawValue> {
     serde_json::value::to_raw_value(&value).unwrap()
+}
+
+/// Serializes tests that set TEAR_SOCKET_TOKEN in the parent process, restoring it on drop so a
+/// panic can't leak the token to another test.
+static SOCKET_TOKEN_ENV: Mutex<()> = Mutex::new(());
+
+struct SocketTokenEnv {
+    _lock: MutexGuard<'static, ()>,
+    previous: Option<OsString>,
+}
+
+impl SocketTokenEnv {
+    fn set(value: &str) -> Self {
+        let lock = SOCKET_TOKEN_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("TEAR_SOCKET_TOKEN");
+        std::env::set_var("TEAR_SOCKET_TOKEN", value);
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+impl Drop for SocketTokenEnv {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("TEAR_SOCKET_TOKEN", value),
+            None => std::env::remove_var("TEAR_SOCKET_TOKEN"),
+        }
+    }
 }
 
 fn operator(rep: &Value) -> &str {
@@ -453,4 +485,144 @@ fn a_targetless_listen_refuses_flags_it_cannot_honour() {
             "{args:?} was refused before it bound: {stderr}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The shipped Rust host helper (tear_host::dial) dials tear test --listen
+// ---------------------------------------------------------------------------
+
+struct HelperCounterHost;
+
+impl tear_host::Host for HelperCounterHost {
+    type App = u64;
+    type Action = u64;
+    type Reply = u64;
+    type Snap = u64;
+
+    fn open(&self, _ctx: &tear_host::HostCtx) -> Result<u64, tear_host::Failure> {
+        Ok(0)
+    }
+
+    fn act(
+        &self,
+        app: &mut u64,
+        action: u64,
+        _ctx: &tear_host::HostCtx,
+    ) -> Result<u64, tear_host::Failure> {
+        *app += action;
+        Ok(*app)
+    }
+
+    fn observe(&self, app: &u64, _ctx: &tear_host::HostCtx) -> Option<u64> {
+        Some(*app)
+    }
+}
+
+struct HelperCounterTest;
+
+impl tear_host::Test for HelperCounterTest {
+    type State = u64;
+    type Action = u64;
+
+    fn info(&self) -> tear_host::TestInfo {
+        tear_host::TestInfo {
+            id: "helper-counter".to_owned(),
+            description: Some("a counter served by tear_host::dial".to_owned()),
+            max_steps: Some(5),
+            bug: None,
+            services: None,
+            hosts: vec!["counter".to_owned()],
+            concurrency: None,
+            allow_pending: None,
+            processes: None,
+        }
+    }
+
+    fn hosts(&self) -> tear_host::Hosts {
+        tear_host::Hosts::new().host("counter", HelperCounterHost)
+    }
+
+    fn state(&self) -> u64 {
+        0
+    }
+
+    fn choices(&self, w: &tear_host::World<'_, u64>) -> Vec<tear_host::Choice<u64>> {
+        if *w.state < 3 {
+            vec![tear_host::Choice::exact(1)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn act(
+        &self,
+        w: &mut tear_host::World<'_, u64>,
+        action: u64,
+    ) -> Result<(), tear_host::Failure> {
+        *w.state += action;
+        w.send("counter", action);
+        Ok(())
+    }
+
+    fn reply(
+        &self,
+        w: &mut tear_host::World<'_, u64>,
+        _sent: &tear_host::Sent,
+        reply: Value,
+    ) -> Result<(), tear_host::Failure> {
+        let reply: u64 = serde_json::from_value(reply)
+            .map_err(|e| tear_host::Failure::assert("reply", format!("not a count: {e}")))?;
+        tear_host::expect_eq!("reply", reply, w.state);
+        Ok(())
+    }
+
+    fn check(&self, w: &tear_host::World<'_, u64>) -> Result<(), tear_host::Failure> {
+        tear_host::expect_eq!("count", *w.app::<u64>("counter"), w.state);
+        Ok(())
+    }
+}
+
+/// The CLI's standalone --listen listener is verified against the shipped Rust host helper,
+/// not only a bespoke protocol host: tear_host::dial says hello with the printed token and
+/// serves the test the listener runs.
+#[test]
+fn the_shipped_rust_host_helper_dials_the_standalone_listener() {
+    let root = repo_root();
+    let mut child = Command::new(tear_bin())
+        .arg("--json")
+        .args(["test", "--listen", "127.0.0.1:0", "--runs", "2"])
+        .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start tear");
+    let mut stderr = BufReader::new(child.stderr.take().expect("tear's stderr"));
+    let (addr, token) = read_banner(&mut stderr);
+
+    let token_env = SocketTokenEnv::set(&token);
+    let host = std::thread::spawn(move || {
+        tear_host::dial(vec![Box::new(HelperCounterTest)], addr.to_string(), "main")
+    });
+    let mut stdout = child.stdout.take().expect("tear's stdout");
+    let drained = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).expect("read tear's stdout");
+        buf
+    });
+    let mut rest = String::new();
+    stderr
+        .read_to_string(&mut rest)
+        .expect("read tear's stderr");
+    let status = child.wait().expect("wait for tear");
+    let stdout = String::from_utf8(drained.join().expect("join stdout")).expect("UTF-8 stdout");
+    let dialed = host.join().expect("the helper host");
+    drop(token_env);
+    dialed.unwrap_or_else(|e| panic!("tear_host::dial failed: {e}\nstderr: {rest}"));
+
+    assert_eq!(status.code(), Some(0), "stdout: {stdout}\nstderr: {rest}");
+    let rep = report(&stdout, &rest);
+    assert_eq!(rep["operation"], "test", "{rep}");
+    assert_eq!(rep["testId"], "helper-counter", "{rep}");
+    assert_eq!(rep["status"], "pass", "{rep}");
+    assert_eq!(rep["passed"], 2, "{rep}");
 }

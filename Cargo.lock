@@ -260,6 +260,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tear-det",
+ "tear-host",
  "tear-mbt-core",
  "tear-pbt",
  "tear-pbt-core",

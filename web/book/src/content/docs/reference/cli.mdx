@@ -274,6 +274,8 @@ tear: listening on 127.0.0.1:37421 (TEAR_SOCKET_TOKEN=8f3c…)
 
 Start the host with both `TEAR_SOCKET` and `TEAR_SOCKET_TOKEN`, or it is refused: any process on this machine can reach the port, so the token is what proves the hello comes from the host you started. A token is per run, and a host built from an older tear helper doesn't send one, so build it from the same version. [Host protocol](/tear-docs/reference/host-protocol/#the-runs-token) has the details, and [Mobile apps](/tear-docs/mbt/mobile/) has the device side.
 
+On Windows, prefer `--listen 127.0.0.1:0` and dial the port tear prints. Windows `TcpListener` does not set `SO_REUSEADDR`, so a fixed port can return `EADDRINUSE` on a quick rebind after a previous run, especially with lingering `TIME_WAIT` connections; port `0` avoids the collision.
+
 Which test runs depends on the form. With no positional target, the dialed host is asked for its tests and must serve the one that runs; that is the form a mobile app needs, because the test lives in the app. With a positional target, tear builds and starts that target as usual, runs its test, and the dialed host only answers the trial's frames — it is never described, so it must speak the same hooks as a process host.
 
 ### The JSON report

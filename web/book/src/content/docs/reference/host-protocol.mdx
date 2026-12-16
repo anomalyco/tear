@@ -71,6 +71,8 @@ A value is a path, never an address, when it has a path separator or starts with
 
 TCP listening is **loopback only**: `127.0.0.1`, `localhost` and `[::1]` are accepted, and `0.0.0.0`, `::`, any other address or any other name is refused before binding. A path is bound as the path it names. Loopback keeps the listener off the network; the token keeps it from anything else on the machine, so reach a device through a reverse forward (`adb reverse`) rather than listening on a network. tear sets `TCP_NODELAY` on an accepted connection before it reads the hello, so a request and its reply aren't held back by Nagle's algorithm, and it binds the resolved literal rather than the name, so DNS can't move the listener between the check and the bind.
 
+On Windows, prefer port `0` (`--listen 127.0.0.1:0`) and read the port tear prints. Windows `TcpListener` leaves `SO_REUSEADDR` unset, so a fixed port can hit `EADDRINUSE` when it is rebound quickly after a previous run, especially while connections are still in `TIME_WAIT`; an ephemeral port avoids that collision.
+
 A host that **dials in** connects to the address in `TEAR_SOCKET` and sends one hello line before any request, identical over a Unix socket and over TCP:
 
 ```json

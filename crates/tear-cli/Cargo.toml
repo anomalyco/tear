@@ -21,6 +21,7 @@ sha2 = "0.10.9"
 tempfile = "3"
 
 [dev-dependencies]
+tear-host = { path = "../tear-host", version = "0.1.0" }
 tear-pbt = { path = "../tear-pbt", version = "0.1.0" }
 tear-protocol = { path = "../tear-protocol", version = "0.1.0" }
 
