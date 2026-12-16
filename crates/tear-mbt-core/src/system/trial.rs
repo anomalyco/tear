@@ -168,6 +168,8 @@ pub(crate) struct Trial<'a> {
     boot_labels: Vec<Label>,
     step_labels: Vec<Label>,
     pending_check: Option<(usize, bool)>,
+    /// The target of this step's numeric `env.advance`, if any.
+    advance_until: Option<u64>,
 }
 
 struct StepExport {
@@ -434,12 +436,14 @@ impl<'a> Trial<'a> {
     /// timers within the horizon.
     async fn settle(&mut self) -> Result<(), Fail> {
         let limit = self.fabric.cfg.turn_limit;
-        self.settle_with_limit(limit).await.map(|_| ())
+        self.settle_with_limit(limit, None).await.map(|_| ())
     }
 
-    async fn settle_with_limit(&mut self, limit: usize) -> Result<usize, Fail> {
+    async fn settle_with_limit(&mut self, limit: usize, until: Option<u64>) -> Result<usize, Fail> {
         let start = self.fabric.now;
-        let horizon = self.fabric.cfg.horizon_ns;
+        let horizon = until.map_or(self.fabric.cfg.horizon_ns, |end| {
+            self.fabric.cfg.horizon_ns.min(end.saturating_sub(start))
+        });
         let settle_turns_start = self.turns;
         let mut timer_firings = 0usize;
         loop {
@@ -889,7 +893,9 @@ impl<'a> Trial<'a> {
                 service_step = Some(export);
             }
         }
-        self.settle().await?;
+        let limit = self.fabric.cfg.turn_limit;
+        let until = self.advance_until.take();
+        self.settle_with_limit(limit, until).await?;
         let snapshots = self.observe().await?;
         self.last_snapshot = Some(Value::Object(snapshots.clone()));
         let world = self.world(index + 1, &snapshots, &self.events.clone());
@@ -1353,6 +1359,7 @@ impl<'a> Trial<'a> {
                     Some(v) => {
                         let delta_ns = crate::test::advance_delta_ns(v).ok_or_else(bad)?;
                         let target = self.fabric.now.saturating_add(delta_ns);
+                        self.advance_until = Some(target);
                         let delta_ms = delta_ns / 1_000_000;
                         let delta_ms_usize = usize::try_from(delta_ms).unwrap_or(usize::MAX);
                         let timer_budget = self.fabric.cfg.timer_storm_limit.unwrap_or_else(|| {
@@ -1378,7 +1385,9 @@ impl<'a> Trial<'a> {
                                 break;
                             }
                             self.fabric.now = self.fabric.now.max(due);
-                            let batch_firings = self.settle_with_limit(step_turn_limit).await?;
+                            let batch_firings = self
+                                .settle_with_limit(step_turn_limit, Some(target))
+                                .await?;
                             firings = firings.saturating_add(batch_firings);
                             if firings > timer_budget
                                 && self.fabric.earliest_timer().is_some_and(|t| t <= target)
@@ -1545,6 +1554,7 @@ impl<'a> Trial<'a> {
             boot_labels: Vec::new(),
             step_labels: Vec::new(),
             pending_check: None,
+            advance_until: None,
         }
     }
 
