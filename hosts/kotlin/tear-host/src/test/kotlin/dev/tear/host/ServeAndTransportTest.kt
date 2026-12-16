@@ -2,10 +2,12 @@ package dev.tear.host
 
 import dev.tear.host.json.JsonNull
 import dev.tear.host.json.JsonObject
+import dev.tear.host.json.JsonLong
 import dev.tear.host.json.JsonParser
 import dev.tear.host.json.JsonString
 import dev.tear.host.json.JsonValue
 import dev.tear.host.json.jsonInt
+import dev.tear.host.json.jsonLong
 import dev.tear.host.json.jsonObj
 import dev.tear.host.json.jsonStr
 import dev.tear.host.wire.TestInfo
@@ -357,7 +359,7 @@ class ServeAndTransportTest {
         peer.send("""{"v":4,"id":4,"op":"settle","node":"client","nowNs":"0"}""")
 
         val failed = json(peer.next())
-        assertEquals(4L, (failed.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertEquals(4L, (failed.entries["id"] as JsonLong).value)
         assertFalse(failed.bool("ok"))
         val error = failed.entries["error"] as JsonObject
         assertEquals("protocol", (error.entries["kind"] as dev.tear.host.json.JsonString).value)
@@ -368,7 +370,7 @@ class ServeAndTransportTest {
 
         peer.send("""{"v":4,"id":5,"op":"settle","node":"client","nowNs":"0"}""")
         val settled = json(peer.next())
-        assertEquals(5L, (settled.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertEquals(5L, (settled.entries["id"] as JsonLong).value)
         val result = settled.entries["result"] as JsonObject
         assertEquals(jsonInt(0), result.entries["count"])
         close(peer, id = 6)
@@ -386,7 +388,7 @@ class ServeAndTransportTest {
         peer.send("""{"v":4,"id":4,"op":"close"}""")
 
         val failed = json(peer.next())
-        assertEquals(4L, (failed.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertEquals(4L, (failed.entries["id"] as JsonLong).value)
         assertFalse(failed.bool("ok"))
         val error = failed.entries["error"] as JsonObject
         assertEquals("protocol", (error.entries["kind"] as dev.tear.host.json.JsonString).value)
@@ -424,7 +426,7 @@ class ServeAndTransportTest {
 
         peer.send(actFrame(3, """{"kind":"service-then-send"}"""))
         val failedService = json(peer.next())
-        assertEquals(3L, (failedService.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertEquals(3L, (failedService.entries["id"] as JsonLong).value)
         assertFalse(failedService.bool("ok"))
         val serviceError = failedService.entries["error"] as JsonObject
         assertEquals("defect", (serviceError.entries["kind"] as JsonString).value)
@@ -435,7 +437,7 @@ class ServeAndTransportTest {
 
         peer.send(actFrame(4, """{"kind":"env-then-send"}"""))
         val failedEnv = json(peer.next())
-        assertEquals(4L, (failedEnv.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertEquals(4L, (failedEnv.entries["id"] as JsonLong).value)
         assertFalse(failedEnv.bool("ok"))
         val envError = failedEnv.entries["error"] as JsonObject
         assertEquals("defect", (envError.entries["kind"] as JsonString).value)
@@ -446,7 +448,7 @@ class ServeAndTransportTest {
 
         peer.send(actFrame(5, """{"kind":"send-then-service"}"""))
         val allowed = json(peer.next())
-        assertEquals(5L, (allowed.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertEquals(5L, (allowed.entries["id"] as JsonLong).value)
         assertTrue(allowed.bool("ok"))
         val commands = allowed.entries["commands"] as dev.tear.host.json.JsonArray
         assertEquals(1, commands.items.size)
@@ -471,7 +473,7 @@ class ServeAndTransportTest {
         peer.send(actFrame(4, """{"tag":1}"""))
         for (expectedId in listOf(3L, 4L)) {
             val failed = json(peer.next())
-            assertEquals(expectedId, (failed.entries["id"] as dev.tear.host.json.JsonLong).value)
+            assertEquals(expectedId, (failed.entries["id"] as JsonLong).value)
             assertFalse(failed.bool("ok"))
             val error = failed.entries["error"] as JsonObject
             assertEquals("defect", (error.entries["kind"] as JsonString).value)
@@ -485,7 +487,7 @@ class ServeAndTransportTest {
         peer.send(actFrame(6, """{"tag":1}"""))
         for (expectedId in listOf(5L, 6L)) {
             val failed = json(peer.next())
-            assertEquals(expectedId, (failed.entries["id"] as dev.tear.host.json.JsonLong).value)
+            assertEquals(expectedId, (failed.entries["id"] as JsonLong).value)
             assertFalse(failed.bool("ok"))
             val error = failed.entries["error"] as JsonObject
             assertEquals("defect", (error.entries["kind"] as JsonString).value)
@@ -623,6 +625,428 @@ class ServeAndTransportTest {
         peer.awaitExit()
     }
 
+    // ---- read-only choices and check hooks (#153) --------------------------------------------
+
+    /** A test whose choices reassigns the state; the reply must fail as a defect and state stays 0. */
+    private class ChoicesWriteStateTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "choices-write-state", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> {
+            w.state = 99
+            return emptyList()
+        }
+        override fun act(w: World<Int>, action: JsonValue) {}
+        override fun check(w: World<Int>) {
+            expect(jsonInt(w.state), "count").toEqual(jsonInt(0))
+        }
+        override fun encodeState(state: Int): JsonValue? = jsonObj("count" to jsonInt(state))
+    }
+
+    /** A test whose boot check reassigns the state; opening must fail as a defect. */
+    private class CheckWriteStateAtBootTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "check-write-state-boot", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> = emptyList()
+        override fun act(w: World<Int>, action: JsonValue) {}
+        override fun check(w: World<Int>) {
+            w.state = 9
+        }
+    }
+
+    /** A test whose check after a step reassigns the state; the check must fail and keep state 1. */
+    private class CheckWriteStateAfterStepTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "check-write-state-step", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> = emptyList()
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.state += 1
+        }
+        override fun check(w: World<Int>) {
+            if (w.state == 1) w.state = 99
+        }
+        override fun encodeState(state: Int): JsonValue? = jsonObj("count" to jsonInt(state))
+    }
+
+    private data class MutableBox(var count: Int)
+
+    /** A test whose choices mutates a mutable reference state in place. */
+    private class ChoicesMutateBoxTest : TearTest<MutableBox> {
+        override fun info(): TestInfo = TestInfo(id = "choices-mutate-box", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): MutableBox = MutableBox(0)
+        override fun choices(w: World<MutableBox>): List<Choice> {
+            w.state.count = 99
+            return emptyList()
+        }
+        override fun act(w: World<MutableBox>, action: JsonValue) {}
+        override fun encodeState(state: MutableBox): JsonValue? = jsonObj("count" to jsonInt(state.count))
+    }
+
+    /** A test whose check mutates a mutable reference state in place. */
+    private class CheckMutateBoxTest : TearTest<MutableBox> {
+        override fun info(): TestInfo = TestInfo(id = "check-mutate-box", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): MutableBox = MutableBox(0)
+        override fun choices(w: World<MutableBox>): List<Choice> = emptyList()
+        override fun act(w: World<MutableBox>, action: JsonValue) {}
+        override fun check(w: World<MutableBox>) {
+            w.state.count = 99
+        }
+        override fun encodeState(state: MutableBox): JsonValue? = jsonObj("count" to jsonInt(state.count))
+    }
+
+    /** A test whose post-step check mutates a mutable reference state in place. */
+    private class CheckMutateBoxAfterStepTest : TearTest<MutableBox> {
+        override fun info(): TestInfo = TestInfo(id = "check-mutate-box-step", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): MutableBox = MutableBox(0)
+        override fun choices(w: World<MutableBox>): List<Choice> = emptyList()
+        override fun act(w: World<MutableBox>, action: JsonValue) {
+            w.state.count += 1
+        }
+        override fun check(w: World<MutableBox>) {
+            if (w.state.count == 1) w.state.count = 99
+        }
+        override fun encodeState(state: MutableBox): JsonValue? = jsonObj("count" to jsonInt(state.count))
+    }
+
+    /** A test whose choices mutates mutable state and then fails an assertion. */
+    private class ChoicesMutateThenFailTest : TearTest<MutableBox> {
+        override fun info(): TestInfo = TestInfo(id = "choices-mutate-then-fail", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): MutableBox = MutableBox(0)
+        override fun choices(w: World<MutableBox>): List<Choice> {
+            w.state.count = 99
+            expect(jsonInt(w.state.count), "count").toEqual(jsonInt(0))
+            return emptyList()
+        }
+        override fun act(w: World<MutableBox>, action: JsonValue) {}
+        override fun encodeState(state: MutableBox): JsonValue? = jsonObj("count" to jsonInt(state.count))
+    }
+
+    /** A test that reassigns state in choices, then asserts act still sees the original state. */
+    private class ChoicesReassignThenActTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "choices-reassign-then-act", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> {
+            w.state = 99
+            return emptyList()
+        }
+        override fun act(w: World<Int>, action: JsonValue) {
+            expect(jsonInt(w.state), "count").toEqual(jsonInt(0))
+        }
+        override fun encodeState(state: Int): JsonValue? = jsonObj("count" to jsonInt(state))
+    }
+
+    /** A test that reads the state in choices and check without writing it. */
+    private class CleanReadOnlyTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "clean-read-only", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): Int = 0
+        override fun choices(w: World<Int>): List<Choice> {
+            expect(jsonInt(w.state), "count").toEqual(jsonInt(0))
+            return listOf(Choice.Exact(jsonObj("inc" to jsonInt(1))))
+        }
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.state += 1
+            w.send("client", action)
+        }
+        override fun check(w: World<Int>) {
+            if (w.state > 0) expect(jsonInt(w.state), "count").toEqual(jsonInt(1))
+        }
+        override fun encodeState(state: Int): JsonValue? = jsonObj("count" to jsonInt(state))
+    }
+
+    /** A test whose choices mutates a mutable map state exposed through JsonObject(state). */
+    private class ChoicesMutateMapTest : TearTest<MutableMap<String, JsonValue>> {
+        override fun info(): TestInfo = TestInfo(id = "choices-mutate-map", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): MutableMap<String, JsonValue> = mutableMapOf("count" to jsonLong(0))
+        override fun choices(w: World<MutableMap<String, JsonValue>>): List<Choice> {
+            w.state["count"] = jsonLong(99)
+            return emptyList()
+        }
+        override fun act(w: World<MutableMap<String, JsonValue>>, action: JsonValue) {}
+        override fun encodeState(state: MutableMap<String, JsonValue>): JsonValue? = JsonObject(state)
+    }
+
+    /** A test whose post-step check mutates a mutable map state exposed through JsonObject(state). */
+    private class CheckMutateMapTest : TearTest<MutableMap<String, JsonValue>> {
+        override fun info(): TestInfo = TestInfo(id = "check-mutate-map", hosts = listOf("client"))
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+        override fun state(): MutableMap<String, JsonValue> = mutableMapOf("count" to jsonLong(0))
+        override fun choices(w: World<MutableMap<String, JsonValue>>): List<Choice> = emptyList()
+        override fun act(w: World<MutableMap<String, JsonValue>>, action: JsonValue) {
+            w.state["count"] = jsonLong((w.state["count"] as JsonLong).value + 1)
+        }
+        override fun check(w: World<MutableMap<String, JsonValue>>) {
+            if ((w.state["count"] as JsonLong).value == 1L) w.state["count"] = jsonLong(99)
+        }
+        override fun encodeState(state: MutableMap<String, JsonValue>): JsonValue? = JsonObject(state)
+    }
+
+    private fun JsonObject.errorField(key: String): String =
+        ((entries["error"] as JsonObject).entries[key] as JsonString).value
+
+    private fun JsonObject.stateCount(): JsonValue =
+        ((entries["state"] as JsonObject).entries["count"])!!
+
+    @Test
+    fun choicesRejectsStateReassignmentAndKeepsOriginalState() {
+        val peer = Peer(listOf(ChoicesWriteStateTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertFalse("choices writing state must fail: " + chosen, chosen.bool("ok"))
+        assertEquals("defect", chosen.errorField("kind"))
+        assertEquals("choices is read-only", chosen.errorField("message"))
+
+        peer.send("""{"v":4,"id":4,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val acted = json(peer.next())
+        assertTrue("the act after rejected choices succeeds: " + acted, acted.bool("ok"))
+        assertEquals(jsonInt(0), acted.stateCount())
+
+        peer.send("""{"v":4,"id":5,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(peer.next())
+        assertTrue("the check still sees the original state 0: " + checked, checked.bool("ok"))
+        assertEquals(jsonInt(0), checked.stateCount())
+
+        close(peer, id = 6)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun checkAtBootRejectsStateReassignment() {
+        val peer = Peer(listOf(CheckWriteStateAtBootTest()))
+        described(peer)
+        peer.send(
+            """{"v":4,"id":2,"op":"open","seed":"0","nowNs":"0","nodes":["client"],"urls":{},"dataDir":"/tmp/w08","bug":null,"restart":false}""",
+        )
+        val opened = json(peer.next())
+        assertFalse("boot check writing state must fail open: " + opened, opened.bool("ok"))
+        assertEquals("defect", opened.errorField("kind"))
+        assertEquals("check is read-only", opened.errorField("message"))
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun checkAfterStepRejectsStateReassignmentAndKeepsOriginalState() {
+        val peer = Peer(listOf(CheckWriteStateAfterStepTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val acted = json(peer.next())
+        assertTrue("act succeeds: " + acted, acted.bool("ok"))
+        assertEquals(jsonInt(1), acted.stateCount())
+
+        peer.send("""{"v":4,"id":4,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(peer.next())
+        assertFalse("check writing state must fail: " + checked, checked.bool("ok"))
+        assertEquals("defect", checked.errorField("kind"))
+        assertEquals("check is read-only", checked.errorField("message"))
+        assertEquals(jsonInt(1), checked.stateCount())
+
+        close(peer, id = 5)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun choicesRejectsInPlaceMutationOfMutableState() {
+        val peer = Peer(listOf(ChoicesMutateBoxTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertFalse("choices mutating a box in place must fail: " + chosen, chosen.bool("ok"))
+        assertEquals("defect", chosen.errorField("kind"))
+        assertEquals("choices is read-only", chosen.errorField("message"))
+
+        close(peer, id = 4)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun checkRejectsInPlaceMutationOfMutableState() {
+        val peer = Peer(listOf(CheckMutateBoxTest()))
+        described(peer)
+        peer.send(
+            """{"v":4,"id":2,"op":"open","seed":"0","nowNs":"0","nodes":["client"],"urls":{},"dataDir":"/tmp/w08","bug":null,"restart":false}""",
+        )
+        val opened = json(peer.next())
+        assertFalse("check mutating a box in place must fail open: " + opened, opened.bool("ok"))
+        assertEquals("defect", opened.errorField("kind"))
+        assertEquals("check is read-only", opened.errorField("message"))
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun checkAfterStepRejectsInPlaceMutationAndReportsPreHookState() {
+        val peer = Peer(listOf(CheckMutateBoxAfterStepTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val acted = json(peer.next())
+        assertTrue("act succeeds: " + acted, acted.bool("ok"))
+        assertEquals(jsonInt(1), acted.stateCount())
+
+        peer.send("""{"v":4,"id":4,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(peer.next())
+        assertFalse("check mutating a box in place must fail: " + checked, checked.bool("ok"))
+        assertEquals("defect", checked.errorField("kind"))
+        assertEquals("check is read-only", checked.errorField("message"))
+        assertEquals("the error reply carries the pre-hook state", jsonInt(1), checked.stateCount())
+
+        close(peer, id = 5)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun choicesMutateThenThrowKeepsTheTestFailure() {
+        val peer = Peer(listOf(ChoicesMutateThenFailTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertFalse("choices failing after mutation must fail: " + chosen, chosen.bool("ok"))
+        assertEquals("assert", chosen.errorField("kind"))
+        val error = chosen.entries["error"] as JsonObject
+        assertEquals("count: 99 != 0", (error.entries["message"] as JsonString).value)
+        val failure = error.entries["failure"] as JsonObject
+        assertEquals("count", (failure.entries["name"] as JsonString).value)
+        assertEquals(jsonInt(0), failure.entries["expected"])
+        assertEquals(jsonInt(99), failure.entries["observed"])
+        assertEquals("99 != 0", (failure.entries["message"] as JsonString).value)
+
+        close(peer, id = 4)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun rejectedChoicesStateReassignmentLeavesLaterActAtOriginalState() {
+        val peer = Peer(listOf(ChoicesReassignThenActTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertFalse("choices writing state must fail: " + chosen, chosen.bool("ok"))
+        assertEquals("defect", chosen.errorField("kind"))
+        assertEquals("choices is read-only", chosen.errorField("message"))
+
+        peer.send("""{"v":4,"id":4,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val acted = json(peer.next())
+        assertTrue("the following act still sees state 0: " + acted, acted.bool("ok"))
+        assertEquals(jsonInt(0), acted.stateCount())
+
+        close(peer, id = 5)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun cleanReadOnlyChoicesAndCheckPass() {
+        val peer = Peer(listOf(CleanReadOnlyTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertTrue("clean choices pass: " + chosen, chosen.bool("ok"))
+
+        peer.send("""{"v":4,"id":4,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val acted = json(peer.next())
+        assertTrue("act updates state: " + acted, acted.bool("ok"))
+        assertEquals(jsonInt(1), acted.stateCount())
+
+        peer.send("""{"v":4,"id":5,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(peer.next())
+        assertTrue("clean check passes: " + checked, checked.bool("ok"))
+        assertEquals(jsonInt(1), checked.stateCount())
+
+        close(peer, id = 6)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun mutableMapStateMutationIsDetectedWithoutAliasing() {
+        val choicesPeer = Peer(listOf(ChoicesMutateMapTest()))
+        described(choicesPeer)
+        open(choicesPeer, id = 2)
+
+        choicesPeer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(choicesPeer.next())
+        assertFalse("choices mutating a map in place must fail: " + chosen, chosen.bool("ok"))
+        assertEquals("defect", chosen.errorField("kind"))
+        assertEquals("choices is read-only", chosen.errorField("message"))
+        assertEquals("the error reply carries the pre-hook state", jsonInt(0), chosen.stateCount())
+
+        close(choicesPeer, id = 4)
+        choicesPeer.endInput()
+        choicesPeer.awaitExit()
+
+        val checkPeer = Peer(listOf(CheckMutateMapTest()))
+        described(checkPeer)
+        open(checkPeer, id = 2)
+
+        checkPeer.send("""{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""")
+        val acted = json(checkPeer.next())
+        assertTrue("act succeeds: " + acted, acted.bool("ok"))
+        assertEquals(jsonInt(1), acted.stateCount())
+
+        checkPeer.send("""{"v":4,"id":4,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(checkPeer.next())
+        assertFalse("check mutating a map in place must fail: " + checked, checked.bool("ok"))
+        assertEquals("defect", checked.errorField("kind"))
+        assertEquals("check is read-only", checked.errorField("message"))
+        assertEquals("the error reply carries the pre-hook state", jsonInt(1), checked.stateCount())
+
+        close(checkPeer, id = 5)
+        checkPeer.endInput()
+        checkPeer.awaitExit()
+    }
+
+    @Test
+    fun choicesMutateThenThrowReportsPreHookState() {
+        val peer = Peer(listOf(ChoicesMutateThenFailTest()))
+        described(peer)
+        open(peer, id = 2)
+
+        peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertFalse("choices failing after mutation must fail: " + chosen, chosen.bool("ok"))
+        assertEquals("assert", chosen.errorField("kind"))
+        val error = chosen.entries["error"] as JsonObject
+        val failure = error.entries["failure"] as JsonObject
+        assertEquals("count", (failure.entries["name"] as JsonString).value)
+        assertEquals(
+            "the error reply carries the pre-hook state, not 99",
+            jsonInt(0),
+            chosen.stateCount(),
+        )
+
+        close(peer, id = 4)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
     // ---- real sockets ------------------------------------------------------------------------
 
     private fun readLine(reader: BufferedReader): String =
@@ -655,7 +1079,7 @@ class ServeAndTransportTest {
 
     private fun assertHello(hello: String, token: String? = null) {
         val parsed = json(hello)
-        assertEquals(4, (parsed.entries["v"] as dev.tear.host.json.JsonLong).value.toInt())
+        assertEquals(4, (parsed.entries["v"] as JsonLong).value.toInt())
         assertEquals("host", (parsed.entries["hello"] as dev.tear.host.json.JsonString).value)
         assertEquals("main", (parsed.entries["name"] as dev.tear.host.json.JsonString).value)
         if (token == null) {

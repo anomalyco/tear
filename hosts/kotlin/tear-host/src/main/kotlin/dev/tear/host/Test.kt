@@ -170,12 +170,18 @@ public class EnvPort internal constructor(private val recorder: Recorder) {
  * calls, this step's events, and the handles an act records commands with.
  *
  * The world is rebuilt for every hook call. In [TearTest.choices] and [TearTest.check] it is
- * read-only: [send], [replyService] and [env] fail the step rather than doing anything. Tests
- * move time with [env]'s [EnvPort.advance]; the trial advances [clock] to each request's [nowNs].
+ * read-only: assigning [state] is always refused immediately, and [send], [replyService] and
+ * [env] fail the step rather than doing anything. Tests move time with [env]'s [EnvPort.advance];
+ * the trial advances [clock] to each request's [nowNs].
+ *
+ * Kotlin/JVM cannot deep-freeze arbitrary mutable reference objects: in-place mutation of a
+ * mutable reference state (for example `w.state.count = 99`) is detected whenever
+ * [TearTest.encodeState] reflects the change, by comparing the encoded state before and after the
+ * hook. Tests should use immutable data class state, or implement [TearTest.encodeState] to cover
+ * every mutable field, for full mutation detection.
  */
 public class World<S> internal constructor(
-    /** The test's own state, written back to the trial after the hook returns. */
-    public var state: S,
+    state: S,
     /** The step the request belongs to: 1 for the first. */
     public val step: Int,
     /** The trial's seed: the only source of randomness a test may use. */
@@ -193,7 +199,24 @@ public class World<S> internal constructor(
     internal val recorder: Recorder,
     internal val services: Set<String>,
     private val apps: Map<String, TearHostApp>,
+    internal val readOnlyHook: String? = null,
 ) {
+    private var storedState: S = state
+
+    /**
+     * The test's own state, written back to the trial after the hook returns. In [TearTest.act]
+     * and [TearTest.reply] it may be assigned; in [TearTest.choices] and [TearTest.check] an
+     * assignment always throws a defect immediately. In-place mutation of a mutable reference
+     * state can't be refused by the setter; it is detected whenever [TearTest.encodeState]
+     * reflects the change (see [World]).
+     */
+    public var state: S
+        get() = storedState
+        set(value) {
+            readOnlyHook?.let { throw HostError.defect(it + " is read-only") }
+            storedState = value
+        }
+
     /** Every event this step has recorded so far. */
     public val events: List<HostEvent>
         get() = recorder.events.toList()

@@ -132,6 +132,8 @@ internal class GenericTrial<S>(
     private var reportedForced: ULong = 0uL
     private var observed: Boolean = false
     private var changedSinceObserve: Boolean = false
+    private var readOnlyBefore: JsonValue? = null
+    private var hasReadOnlyBefore: Boolean = false
 
     init {
         val declared = test.hosts()
@@ -162,12 +164,18 @@ internal class GenericTrial<S>(
     }
 
     override val stateJson: JsonValue?
-        get() = try {
-            test.encodeState(state)
-        } catch (error: Throwable) {
-            // A state that won't encode is an assertion named "state", the way the Rust helper
-            // reports it, so it fails the reply instead of riding along as a missing state.
-            throw TestFailure(FailureWire(name = "state", message = messageOf(error)))
+        get() {
+            if (hasReadOnlyBefore) {
+                hasReadOnlyBefore = false
+                return readOnlyBefore
+            }
+            return try {
+                test.encodeState(state)
+            } catch (error: Throwable) {
+                // A state that won't encode is an assertion named "state", the way the Rust helper
+                // reports it, so it fails the reply instead of riding along as a missing state.
+                throw TestFailure(FailureWire(name = "state", message = messageOf(error)))
+            }
         }
 
     override fun choices(calls: List<OpenCall>, nowNs: ULong, step: Int, beginStep: Boolean): List<ChoiceWire> {
@@ -176,9 +184,8 @@ internal class GenericTrial<S>(
         beginSchedulers(null)
         val before = progress()
         val beforeTimer = clock.nextTimerNs()
-        val world = world(step)
-        val choices = test.choices(world)
-        state = world.state
+        val world = world(step, readOnlyHook = "choices")
+        val choices = readOnly("choices") { test.choices(world) }
         recorder.error?.let { throw TestFailure(it) }
         if (progress() > before || clock.nextTimerNs() != beforeTimer) {
             throw HostError.settleDidWork("the app did work while its choices were read")
@@ -418,7 +425,7 @@ internal class GenericTrial<S>(
         clock.drainDue(now)
     }
 
-    private fun world(step: Int): World<S> = World(
+    private fun world(step: Int, readOnlyHook: String? = null): World<S> = World(
         state = state,
         step = step,
         seed = seed,
@@ -430,7 +437,58 @@ internal class GenericTrial<S>(
         recorder = recorder,
         services = services,
         apps = apps,
+        readOnlyHook = readOnlyHook,
     )
+
+    /** The state as JSON, or null when it is absent or won't encode. */
+    private fun encodeStateOrNull(): JsonValue? = try {
+        test.encodeState(state)
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** A detached copy of [value] so later mutation of a backing map or list cannot alias it. */
+    private fun deepCopy(value: JsonValue): JsonValue = when (value) {
+        is JsonObject -> JsonObject(LinkedHashMap(value.entries.mapValues { deepCopy(it.value) }))
+        is JsonArray -> JsonArray(value.items.map { deepCopy(it) })
+        else -> value
+    }
+
+    private fun stateChanged(before: JsonValue?, after: JsonValue?): Boolean =
+        if (before == null || after == null) before != after else !before.equalTo(after)
+
+    /**
+     * Runs a read-only hook. Assigning [World.state] is refused immediately by the setter.
+     * Kotlin/JVM cannot deep-freeze arbitrary mutable reference objects, so in-place mutation of
+     * mutable reference state is detected whenever [TearTest.encodeState] reflects it: compare the
+     * encoded state before and after a hook that returns normally, and refuse a change as a
+     * defect. Tests should use immutable data class state, or implement encodeState so it covers
+     * every mutable field, for full mutation detection.
+     *
+     * A hook that throws (a TestFailure or HostError, including the World.state setter's read-only
+     * defect) rethrows that original error untouched; its reply still carries the state from
+     * before the hook so a mutation made before the throw never leaks into the reply.
+     */
+    private fun <R> readOnly(hook: String, run: () -> R): R {
+        val before = encodeStateOrNull()?.let(::deepCopy)
+        val result = try {
+            run()
+        } catch (error: Throwable) {
+            if (before != null) {
+                readOnlyBefore = before
+                hasReadOnlyBefore = true
+            }
+            throw error
+        }
+        if (stateChanged(before, encodeStateOrNull())) {
+            // Keep the reply's state as the pre-hook snapshot, not the corrupted state the hook
+            // left behind, and refuse the hook as a defect.
+            readOnlyBefore = before
+            hasReadOnlyBefore = true
+            throw HostError.defect(hook + " is read-only")
+        }
+        return result
+    }
 
     private fun perform(host: String, action: JsonValue): JsonValue {
         val app = apps[host] ?: throw HostError.defect("send names no host \"" + host + "\"")
@@ -498,8 +556,8 @@ internal class GenericTrial<S>(
         beginSchedulers(null)
         val before = progress()
         val beforeTimer = clock.nextTimerNs()
-        val world = world(step)
-        test.check(world)
+        val world = world(step, readOnlyHook = "check")
+        readOnly("check") { test.check(world) }
         recorder.error?.let { throw TestFailure(it) }
         if (progress() > before || clock.nextTimerNs() != beforeTimer) {
             throw HostError.settleDidWork("the app did work while it was checked")
