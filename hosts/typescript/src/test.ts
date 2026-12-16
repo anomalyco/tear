@@ -758,6 +758,11 @@ export class LocalTrial {
   /** Whether the request about to start is a later request of the current step (its turn). */
   private continuingStep = false;
   private readOnly: string | null = null;
+  /**
+   * Where choices and check share one frozen copy of the state, from the validated copy until the
+   * state is handed out; null when there's nothing to share.
+   */
+  private frozenState: { copy: unknown } | null = null;
   private events: SystemEvent[] = [];
   private reportedEvents = 0;
   private calls: readonly OpenCall[] = [];
@@ -801,7 +806,7 @@ export class LocalTrial {
     } catch (err) {
       throw this.named(err, "open");
     }
-    this.state = this.hasState ? validateState(state) : undefined;
+    if (this.hasState) this.replaceState(state);
 
     const base: HostCtxBase = {
       seed: options.seed,
@@ -946,7 +951,7 @@ export class LocalTrial {
       } finally {
         this.recording = null;
       }
-      if (this.hasState) this.state = validateState(this.state, "state");
+      if (this.hasState) this.replaceState(this.state);
 
       try {
         const performed = await this.raceStall(stall, this.perform(recorded, actions.length > 1));
@@ -1375,10 +1380,23 @@ export class LocalTrial {
     return String(this.executor.nextTimerNs());
   }
 
+  /**
+   * Makes value's validated copy the state. Only the wire loop keeps act's result and stateField to
+   * itself, so only there may choices and check share one frozen copy of it.
+   */
+  private replaceState(value: unknown): void {
+    this.state = validateState(value);
+    this.frozenState = this.executor instanceof ServeExecutor ? { copy: undefined } : null;
+  }
+
   /** Freezes the state for a read-only hook; a write through w.state names the hook. */
   private async frozen<A>(hook: string, run: () => A | Promise<A>): Promise<A> {
     const previous = this.state;
-    if (this.hasState) this.state = deepFreeze(jsonState(previous, "state", new Set()));
+    if (this.hasState) {
+      const shared = this.frozenState;
+      this.state = shared?.copy ?? deepFreeze(jsonState(previous, "state", new Set()));
+      if (shared !== null) shared.copy = this.state;
+    }
     this.readOnly = hook;
     try {
       return await run();
@@ -1405,7 +1423,7 @@ export class LocalTrial {
       } catch (err) {
         throw replyFailure(err, sent, tag);
       }
-      if (this.hasState) this.state = validateState(this.state, "state");
+      if (this.hasState) this.replaceState(this.state);
     }
   }
 
@@ -1574,10 +1592,13 @@ export class LocalTrial {
     }
     const world: AnyWorld = {
       get state() {
+        // Outside a read-only hook this is the state itself, which may change in place.
+        if (trial.readOnly === null) trial.frozenState = null;
         return trial.state;
       },
       set state(value: unknown) {
         if (trial.readOnly !== null) throw new Failed("defect", trial.readOnly + " is read-only");
+        trial.frozenState = null;
         trial.state = value;
       },
       get step() {

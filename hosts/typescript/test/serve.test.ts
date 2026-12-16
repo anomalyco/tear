@@ -626,6 +626,133 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     });
   });
 
+  test("check and the next choices share one frozen copy until the state changes", async () => {
+    const seen: { hook: string; state: { n: number } }[] = [];
+    const app = counter();
+    const t: Test<{ app: number }, { n: number }, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "t1",
+      state: () => ({ n: 0 }),
+      hosts: { app },
+      choices(w) {
+        seen.push({ hook: "choices", state: w.state });
+        return [choice({ app: 2 })];
+      },
+      // Step 1 changes the state in act and sends nothing; step 2 changes it in reply.
+      act(w, action) {
+        if (w.step === 1) w.state = { n: 1 };
+        else w.hosts.app.send(action.app);
+      },
+      reply(w, _sent, reply) {
+        w.state = { n: (reply as number) * 10 };
+      },
+      check(w) {
+        seen.push({ hook: "check", state: w.state });
+      },
+    };
+    const got = await run([t], [
+      open(1),
+      choices(2),
+      act(3, { app: 2 }),
+      reply(4),
+      check(5),
+      choices(6),
+      act(7, { app: 2 }),
+      reply(8),
+      check(9),
+      choices(10),
+    ]);
+    expect(got.every((r) => r.ok)).toBe(true);
+    expect(seen.map((s) => [s.hook, s.state.n])).toEqual([
+      ["check", 0],
+      ["choices", 0],
+      ["check", 1],
+      ["choices", 1],
+      ["check", 20],
+      ["choices", 20],
+    ]);
+    for (const at of [1, 3, 5]) {
+      expect(seen[at]!.state).toBe(seen[at - 1]!.state);
+      expect(Object.isFrozen(seen[at]!.state)).toBe(true);
+    }
+  });
+
+  test("a write in choices is still read-only when it shares check's frozen copy", async () => {
+    const t: Test<unknown, { item: { n: number } }, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "t1",
+      state: () => ({ item: { n: 0 } }),
+      hosts: { app: counter() },
+      choices(w) {
+        w.state.item.n = 1;
+        return [];
+      },
+      check() {},
+    };
+    const got = await run([t], [open(1), choices(2)]);
+    expect(got[1]).toMatchObject({
+      ok: false,
+      error: { kind: "defect", message: "choices is read-only", phase: "choices" },
+    });
+  });
+
+  test("choices see a state held outside act and reply change in place, every time", async () => {
+    let world: { state: { n: number } } | undefined;
+    let held: { n: number } | undefined;
+    const app = counter({
+      observe: (a) => {
+        if (world !== undefined) {
+          held ??= world.state;
+          held.n = held.n < 2 ? held.n + 1 : Infinity;
+        }
+        return { n: a.n };
+      },
+    });
+    const seen: number[] = [];
+    const t: Test<number, { n: number }, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "t1",
+      state: () => ({ n: 0 }),
+      hosts: { app },
+      choices(w) {
+        world = w;
+        seen.push(w.state.n);
+        return [];
+      },
+    };
+    const got = await run([t], [open(1), choices(2), settle(3), choices(4), settle(5), choices(6), settle(7), choices(8)]);
+    expect(seen).toEqual([0, 1, 2]);
+    expect(got[7]).toMatchObject({ ok: false, error: { kind: "defect", message: "state.n is Infinity, not a finite JSON number" } });
+  });
+
+  test("choices see a state set outside act and reply change in place", async () => {
+    const mine = { n: 5 };
+    let world: { state: { n: number } } | undefined;
+    let settles = 0;
+    const app = counter({
+      observe: (a) => {
+        if (world !== undefined && ++settles === 1) world.state = mine;
+        else if (world !== undefined) mine.n += 1;
+        return { n: a.n };
+      },
+    });
+    const seen: number[] = [];
+    const t: Test<number, { n: number }, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "t1",
+      state: () => ({ n: 0 }),
+      hosts: { app },
+      choices(w) {
+        world = w;
+        seen.push(w.state.n);
+        return [];
+      },
+    };
+    const got = await run([t], [open(1), choices(2), settle(3), choices(4), settle(5), choices(6)]);
+    expect(got.every((r) => r.ok)).toBe(true);
+    expect(seen).toEqual([0, 5, 6]);
+  });
+
   test("state must be JSON, and a bad value names its path", async () => {
     const bad = (state: () => unknown) => {
       const t = {
