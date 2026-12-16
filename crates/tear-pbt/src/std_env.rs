@@ -426,7 +426,9 @@ impl FailureStore for FileStore {
             return false;
         }
         if all.is_empty() {
-            let _ = fs::remove_file(&path);
+            if fs::remove_file(&path).is_err() {
+                return false;
+            }
         } else if fs::create_dir_all(&self.dir).is_err()
             || write_entries_atomic(&self.dir, &path, &all).is_err()
         {
@@ -754,6 +756,44 @@ name = "esc\"aped"
             .expect("file mtime");
         assert_eq!(bytes_after, bytes_before);
         assert_eq!(mtime_after, mtime_before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn filestore_prune_reports_failure_when_the_db_file_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "tear-pbt-filestore-prune-rmfail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = FileStore { dir: dir.clone() };
+        let origin = FailureOrigin::new("default", "op", "assertionFailed");
+        let entry = test_entry("a::b", origin, 5);
+        store.save("a::b", std::slice::from_ref(&entry));
+        assert!(store.path("a::b").exists(), "seeded db file exists");
+
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&dir, perms.clone()).unwrap();
+
+        let mut passed = BTreeSet::new();
+        passed.insert(entry.token.clone());
+        let pruned = store.prune("a::b", &passed);
+        assert!(
+            !pruned,
+            "prune must report failure when the last entry's file cannot be removed"
+        );
+        assert_eq!(
+            store.load("a::b"),
+            vec![entry],
+            "the passing entry must survive a failed prune"
+        );
+
+        perms.set_mode(0o755);
+        fs::set_permissions(&dir, perms).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
