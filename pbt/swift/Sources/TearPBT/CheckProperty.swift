@@ -199,12 +199,17 @@ private final class PropertyDriver<Value: Sendable> {
     }
 
     func report(_ outcome: TrialOutcome, src: ChoiceSource?, cx: PropertyContext?, startedMs: UInt64) throws {
+        let targets = cx?.targets ?? []
+        // The core reads a passing exploration trial's tape only for its target scores, so a trial
+        // without scores reports no tape. Its labels still count toward statistics and coverage.
+        var tape = src?.output ?? PlainTape()
+        if case .passed = outcome, src?.isExploring == true, targets.isEmpty { tape = PlainTape() }
         try run.reportTrial(TrialReport(
             outcome: outcome,
-            tape: src?.output ?? PlainTape(),
+            tape: tape,
             labels: src?.labels ?? [],
             events: cx?.events ?? [],
-            targets: cx?.targets ?? [],
+            targets: targets,
             startedMs: startedMs,
             endedMs: nowMs
         ))

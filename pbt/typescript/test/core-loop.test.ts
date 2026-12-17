@@ -16,6 +16,7 @@ import {
   registerProfile,
   target,
 } from "../src/index.ts";
+import { CoreRun, type TrialReport } from "../src/core/run.ts";
 
 /** Behaviour the shared core loop settles for TypeScript (docs/architecture/pbt-bindings.md). */
 
@@ -143,6 +144,29 @@ describe("health checks", () => {
     ) as HealthCheckError;
     expect(err).toBeInstanceOf(HealthCheckError);
     expect(err.code).toBe("TooSlow");
+  });
+});
+
+describe("the trial report", () => {
+  test("a passing exploration trial without scores reports no tape, but keeps its labels", () => {
+    const seen: TrialReport[] = [];
+    const original = CoreRun.prototype.reportTrial;
+    CoreRun.prototype.reportTrial = function (t: TrialReport) {
+      seen.push(t);
+      original.call(this, t);
+    };
+    try {
+      property(gen.int({ min: 0, max: 9 }).label("n"), () => {}).check({ seed: 1n, maxRuns: 20, env: ENV });
+      property(gen.int({ min: 0, max: 9 }), (n: number) => target(n, "n")).check({ seed: 1n, maxRuns: 20, env: ENV });
+    } finally {
+      CoreRun.prototype.reportTrial = original;
+    }
+    const plain = seen.filter((t) => t.targets.length === 0);
+    expect(plain.length).toBe(20);
+    expect(plain.every((t) => t.outcome.kind === "passed" && t.atoms === 0 && t.spans.length === 0 && t.labels.length === 1)).toBe(true);
+    const scored = seen.filter((t) => t.targets.length > 0);
+    expect(scored.length).toBeGreaterThan(0);
+    expect(scored.every((t) => t.atoms > 0 && t.spans.length > 0)).toBe(true);
   });
 });
 

@@ -24,7 +24,7 @@ A trial is `Need::Trial(Case)`: a pinned example by index, or a draw from `Sourc
 1. builds a `ChoiceSource` over that source: for `Explore` a stream of SplitMix64 words the core generates in bulk (the need carries the first 8; `prng_fill(state, n)` returns more, in growing chunks up to 1,024 words), for `Replay` the tape's atoms copied out of the core's buffer, with the `fallback` stream past its end;
 2. draws the arguments with the language's generators, recording atoms and spans into flat arrays;
 3. runs the property, collecting `collect` events and `target` scores;
-4. reports `Trial`: the outcome (passed, rejected, usage error, failed with origin and message, or an aborted draw), the effective tape, labels, events, scores, and its clock at start and end.
+4. reports `Trial`: the outcome (passed, rejected, usage error, failed with origin and message, or an aborted draw), the effective tape, labels, events, scores, and its clock at start and end. An `Explore` trial that passes without scores reports an empty tape: the core reads a passing exploration trial's tape only for its scores. The core checks each tape that it receives, except the spans of an aborted trial. Thus an incorrect span from a custom generator stops the run only on a trial that reports its tape.
 
 The language keeps the failing trials' arguments and errors under a `u32` handle; the core keeps only handles, and its result names the minimal one (and the secondary failures' ones).
 
