@@ -224,7 +224,7 @@ describe("settle-did-work catches every kind of work (review v2 SF2)", () => {
   test("failed act does not leak its own settled result into reply.done", async () => {
     const s = system();
     await s.open();
-    s.platform.act = async () => ({ kind: "pending", settled: Promise.resolve("leaked") });
+    s.platform.act = async () => ({ kind: "pending", id: "leak", settled: Promise.resolve("leaked") });
     s.platform.quiet = () => false;
 
     const reply = await s.send({ op: "act", node: "client", nowNs: T, action: { kind: "get", key: "a" }, schedules: {} });
