@@ -441,8 +441,13 @@ export class TearServerResponse extends EventEmitter {
       return this;
     }
     if (typeof chunk === "function") cb = chunk as () => void;
-    else if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
-    if (typeof encoding === "function") cb = encoding as () => void;
+    else {
+      if (typeof encoding === "function") {
+        cb = encoding as () => void;
+        encoding = undefined;
+      }
+      if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+    }
     this.send();
     this.writableEnded = true;
     this.finished = true;

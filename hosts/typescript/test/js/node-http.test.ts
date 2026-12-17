@@ -354,4 +354,31 @@ describe("S1 SF-R1: an abort before the body is read sends nothing", () => {
   });
 });
 
+describe("ServerResponse.end(chunk, cb)", () => {
+  test("invokes the completion callback once after finish", async () => {
+    const events: string[] = [];
+    const h = track(
+      drive(
+        js<null, unknown>({
+          runtime: builtins(),
+          start: async () => {
+            const http = await import("node:http");
+            const server = http.createServer((_req, res) => {
+              res.on("finish", () => events.push("finish"));
+              res.end("hello", () => events.push("cb"));
+            });
+            server.listen(80);
+            return null;
+          },
+          observe: () => events.slice(),
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/")));
+    expect(ok(await h.settle()).result).toEqual(["finish", "cb"]);
+  });
+});
+
 void raw;
