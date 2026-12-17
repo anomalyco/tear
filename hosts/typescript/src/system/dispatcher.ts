@@ -203,6 +203,7 @@ export class SystemHostDispatcher {
         } catch (err) {
           // The act fails rather than going pending, so its result must never arrive as `done`.
           this.pending.delete(id);
+          this.done = this.done.filter((entry) => entry.id !== id);
           throw err;
         }
         return reply;
