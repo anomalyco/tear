@@ -32,51 +32,99 @@ interface ExpBucket {
   readonly mantHi: bigint;
 }
 
-function buildExpBuckets(magLo: number, magHi: number): ExpBucket[] {
-  const bitsLo = float64ToBits(magLo === 0 ? 0 : magLo);
-  const bitsHi = float64ToBits(magHi === 0 ? 0 : magHi);
-  const buckets: ExpBucket[] = [];
-  if (bitsLo === 0n) {
-    buckets.push({ isZero: true, e: 0n, mantLo: 0n, mantHi: 0n });
+const EXP_BIAS = 1023;
+
+/**
+ * The exponent buckets of §4.4 step 2 for one magnitude interval, in simplicity order. ZERO comes
+ * first when the interval holds +0.0. The normal exponents normalLo..normalHi follow, sorted by
+ * (|e - 1023|, 1 if e < 1023 else 0). The subnormal exponent 0 comes last. A draw reads one bucket
+ * by index (get) or finds the index of one exponent (indexOf). Neither builds or sorts the list.
+ * Exported for tests only; the package does not re-export it.
+ */
+export class ExpBuckets {
+  readonly length: number;
+  private readonly posLo: bigint;
+  private readonly bitsHi: bigint;
+  private readonly zero: boolean;
+  private readonly normalLo: number;
+  private readonly normalHi: number;
+  private readonly normalLen: number;
+
+  constructor(magLo: number, magHi: number) {
+    const bitsLo = float64ToBits(magLo === 0 ? 0 : magLo);
+    this.bitsHi = float64ToBits(magHi === 0 ? 0 : magHi);
+    this.posLo = bitsLo > 1n ? bitsLo : 1n;
+    this.zero = bitsLo === 0n;
+    const eMin = Number(this.posLo >> 52n);
+    this.normalLo = eMin > 1 ? eMin : 1;
+    this.normalHi = Number(this.bitsHi >> 52n);
+    const hasPositive = this.bitsHi > 0n;
+    this.normalLen = hasPositive && this.normalHi >= this.normalLo ? this.normalHi - this.normalLo + 1 : 0;
+    const subnormal = hasPositive && eMin === 0;
+    this.length = (this.zero ? 1 : 0) + this.normalLen + (subnormal ? 1 : 0);
   }
-  if (bitsHi > 0n) {
-    const posLo = bitsLo > 1n ? bitsLo : 1n;
-    const eMin = Number(posLo >> 52n);
-    const eMax = Number(bitsHi >> 52n);
-    const exps: number[] = [];
-    const startE = eMin > 1 ? eMin : 1;
-    for (let e = startE; e <= eMax; e++) {
-      exps.push(e);
-    }
-    exps.sort((a, b) => {
-      const da = Math.abs(a - 1023);
-      const db = Math.abs(b - 1023);
-      if (da !== db) return da - db;
-      const sa = a >= 1023 ? 0 : 1;
-      const sb = b >= 1023 ? 0 : 1;
-      return sa - sb;
-    });
-    if (eMin === 0) {
-      exps.push(0);
-    }
-    const posLoExp = Number(posLo >> 52n);
-    const bitsHiExp = Number(bitsHi >> 52n);
-    for (let i = 0; i < exps.length; i++) {
-      const eNum = exps[i]!;
-      let mLo = eNum === 0 ? 1n : 0n;
-      let mHi = MANT_MASK;
-      if (eNum === posLoExp) {
-        const loM = posLo & MANT_MASK;
-        if (loM > mLo) mLo = loM;
-      }
-      if (eNum === bitsHiExp) {
-        const hiM = bitsHi & MANT_MASK;
-        if (hiM < mHi) mHi = hiM;
-      }
-      buckets.push({ isZero: false, e: BigInt(eNum), mantLo: mLo, mantHi: mHi });
-    }
+
+  private isNormal(e: number): boolean {
+    return this.normalLen > 0 && e >= this.normalLo && e <= this.normalHi;
   }
-  return buckets;
+
+  /** How many normal exponents lie closer than d to the bias. */
+  private closerThan(d: number): number {
+    if (this.normalLen === 0 || d === 0) return 0;
+    const lo = Math.max(this.normalLo, EXP_BIAS - (d - 1));
+    const hi = Math.min(this.normalHi, EXP_BIAS + (d - 1));
+    return hi >= lo ? hi - lo + 1 : 0;
+  }
+
+  /** The normal exponent at position k (k < normalLen) of the sorted order. */
+  private normalAt(k: number): number {
+    // closerThan never decreases. The search keeps closerThan(d) <= k < closerThan(past) and
+    // stops at past === d + 1. Then position k holds an exponent at distance d. At one distance,
+    // the exponent above the bias comes first.
+    const maxD = Math.max(Math.abs(this.normalLo - EXP_BIAS), Math.abs(this.normalHi - EXP_BIAS));
+    let d = 0;
+    let past = maxD + 1;
+    while (past - d > 1) {
+      const mid = d + Math.floor((past - d) / 2);
+      if (this.closerThan(mid) <= k) {
+        d = mid;
+      } else {
+        past = mid;
+      }
+    }
+    const above = EXP_BIAS + d;
+    return this.isNormal(above) && k === this.closerThan(d) ? above : EXP_BIAS - d;
+  }
+
+  get(idx: number): ExpBucket {
+    if (!(idx >= 0 && idx < this.length)) {
+      throw new RangeError("Bucket " + String(idx) + " out of range [0, " + String(this.length) + ")");
+    }
+    if (this.zero && idx === 0) {
+      return { isZero: true, e: 0n, mantLo: 0n, mantHi: 0n };
+    }
+    const k = idx - (this.zero ? 1 : 0);
+    const eNum = k < this.normalLen ? this.normalAt(k) : 0;
+    let mLo = eNum === 0 ? 1n : 0n;
+    let mHi = MANT_MASK;
+    if (eNum === Number(this.posLo >> 52n)) {
+      const loM = this.posLo & MANT_MASK;
+      if (loM > mLo) mLo = loM;
+    }
+    if (eNum === Number(this.bitsHi >> 52n)) {
+      const hiM = this.bitsHi & MANT_MASK;
+      if (hiM < mHi) mHi = hiM;
+    }
+    return { isZero: false, e: BigInt(eNum), mantLo: mLo, mantHi: mHi };
+  }
+
+  /** The index of the non-zero bucket with exponent e, which must be in the interval. */
+  indexOf(e: number): number {
+    if (e === 0) return this.length - 1;
+    const d = Math.abs(e - EXP_BIAS);
+    const mirrorFirst = e < EXP_BIAS && this.isNormal(EXP_BIAS + d);
+    return (this.zero ? 1 : 0) + this.closerThan(d) + (mirrorFirst ? 1 : 0);
+  }
 }
 
 function encodeFiniteFloatAtoms(
@@ -95,24 +143,16 @@ function encodeFiniteFloatAtoms(
   }
   const magLo = sign === 0n ? Math.max(0.0, minVal) : Math.max(MIN_SUBNORMAL, -maxVal);
   const magHi = sign === 0n ? maxVal : -minVal;
-  const buckets = buildExpBuckets(magLo, magHi);
+  const buckets = new ExpBuckets(magLo, magHi);
   const absBits = bits & ABS_F64_MASK;
   if (absBits === 0n) {
     atoms.push([0n, BigInt(buckets.length), 0n]);
     atoms.push([0n, 1n, 0n]);
     return atoms;
   }
-  const e = absBits >> 52n;
   const mant = absBits & MANT_MASK;
-  let bIdx = -1;
-  for (let i = 0; i < buckets.length; i++) {
-    const b = buckets[i]!;
-    if (!b.isZero && b.e === e) {
-      bIdx = i;
-      break;
-    }
-  }
-  const b = buckets[bIdx]!;
+  const bIdx = buckets.indexOf(Number(absBits >> 52n));
+  const b = buckets.get(bIdx);
   atoms.push([BigInt(bIdx), BigInt(buckets.length), 0n]);
   const mWidth = b.mantHi - b.mantLo + 1n;
   const mc = mant - b.mantLo;
@@ -243,9 +283,8 @@ export function drawFloat64(src: ChoiceSource, opts?: Float64Options): number {
 
     const magLo = sign === 0n ? Math.max(0.0, minVal) : Math.max(MIN_SUBNORMAL, -maxVal);
     const magHi = sign === 0n ? maxVal : -minVal;
-    const buckets = buildExpBuckets(magLo, magHi);
-    const bIdx = Number(src.drawAtom(BigInt(buckets.length), 0n));
-    const b = buckets[bIdx]!;
+    const buckets = new ExpBuckets(magLo, magHi);
+    const b = buckets.get(Number(src.drawAtom(BigInt(buckets.length), 0n)));
     if (b.isZero) {
       src.drawAtom(1n, 0n);
       return 0.0;
