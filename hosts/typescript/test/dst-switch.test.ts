@@ -17,6 +17,9 @@ function replyWith(out: Message[]): SystemReply {
     id: 1,
     ok: true,
     result: null,
+    idle: true,
+    events: [],
+    done: [],
     out,
     nodes: [],
     nextTimerNs: null,
@@ -26,7 +29,7 @@ function replyWith(out: Message[]): SystemReply {
 }
 
 describe("ReplaySwitch service headers", () => {
-  test("openCalls decodes JSON bodies when Content-Type has mixed case", () => {
+  test("openCalls normalizes request headers and decodes JSON bodies when Content-Type has mixed case", () => {
     const sw = makeSwitch();
     sw.absorb(
       "app",
@@ -39,7 +42,7 @@ describe("ReplaySwitch service headers", () => {
           kind: "request",
           method: "POST",
           url: "http://api.tear.test/items",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "X-Trace": "a", "x-trace": ["b", "c"] },
           body: { text: '{"ok":true}' },
         },
       ]),
@@ -47,6 +50,10 @@ describe("ReplaySwitch service headers", () => {
 
     const calls = sw.openCalls();
     expect(calls).toHaveLength(1);
+    expect(calls[0]!.headers).toEqual({
+      "content-type": "application/json",
+      "x-trace": ["a", "b", "c"],
+    });
     expect(calls[0]!.body).toEqual({ ok: true });
   });
 

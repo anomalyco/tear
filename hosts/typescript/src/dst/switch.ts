@@ -429,6 +429,25 @@ function normalizeHeaders(headers?: Readonly<Record<string, HeaderValue>>): Reco
   return out;
 }
 
+function normalizeRequestHeaders(headers: HeaderMap): Record<string, string | string[]> {
+  const out: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const key = k.toLowerCase();
+    const values = typeof v === "string" ? [v] : v;
+    for (const item of values) {
+      const existing = out[key];
+      if (existing === undefined) {
+        out[key] = item;
+      } else if (typeof existing === "string") {
+        out[key] = [existing, item];
+      } else {
+        existing.push(item);
+      }
+    }
+  }
+  return out;
+}
+
 export function encodeBody(body: string | Uint8Array): Body {
   if (typeof body === "string") return { text: body };
   return { bytes: Buffer.from(body).toString("base64") };
@@ -1149,7 +1168,7 @@ export class ReplaySwitch {
         service: m.to,
         method: m.method.toUpperCase(),
         path: extractUrlPath(m.url),
-        headers: m.headers,
+        headers: normalizeRequestHeaders(m.headers),
         body: m.body,
         open: true,
         streaming: false,
