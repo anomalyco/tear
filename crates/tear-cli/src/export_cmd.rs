@@ -2,7 +2,7 @@
 //! static Vitest (@tear/vitest-pool), Jest (@tear/jest-runner), or Bun (@tear/bun-runner)
 //! regression test that replays the recorded actions through the test itself.
 
-use crate::file_safety::atomic_write;
+use crate::file_safety::{atomic_write, resolve_path_identity};
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
@@ -952,7 +952,7 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         reject_host_target_text("export", &pin.file)?;
         let target_file = crate::pin_cmd::resolve_manifest_rel(&manifest_dir, &pin.file);
         let out_file = crate::pin_cmd::resolve_pin_out(&manifest_dir, &out_dir, pin);
-        expected_paths.insert(canonicalize_best_effort(&out_file));
+        expected_paths.insert(resolve_path_identity(&out_file)?);
 
         let (plant_bug, bug_name) = match &pin.bug {
             Some(b) => (b.is_planted(), b.name().map(str::to_owned)),
@@ -1065,7 +1065,7 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             if !path.is_file() {
                 continue;
             }
-            let canon = canonicalize_best_effort(&path);
+            let canon = resolve_path_identity(&path)?;
             if expected_paths.contains(&canon) {
                 continue;
             }

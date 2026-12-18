@@ -4,7 +4,7 @@ use crate::export_cmd::{
     canonicalize_best_effort, generate_export, is_system_file, reject_host_target,
     reject_native_target, ExportOpts, Runner,
 };
-use crate::file_safety::{atomic_write, exclusive_lock, lock_sibling_path};
+use crate::file_safety::{atomic_write, exclusive_lock, lock_sibling_path, resolve_path_identity};
 use crate::output::{CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -253,7 +253,7 @@ impl PinsManifest {
         let mut seen: HashMap<PathBuf, &str> = HashMap::new();
         for pin in &self.pins {
             let out_path = resolve_pin_out(manifest_dir, &out_dir, pin);
-            let key = duplicate_output_key(&out_path, case_fold);
+            let key = duplicate_output_key(&out_path, case_fold)?;
             if let Some(previous) = seen.insert(key, pin.id.as_str()) {
                 return Err(CliError::new(format!(
                     "duplicate resolved output path {} for pins {:?} and {:?} in {}",
@@ -440,12 +440,12 @@ fn platform_case_folds_paths() -> bool {
     cfg!(any(target_os = "macos", windows))
 }
 
-fn duplicate_output_key(path: &Path, case_fold: bool) -> PathBuf {
-    let canonical = canonicalize_best_effort(path);
+fn duplicate_output_key(path: &Path, case_fold: bool) -> CliResult<PathBuf> {
+    let canonical = resolve_path_identity(path)?;
     if case_fold {
-        PathBuf::from(canonical.to_string_lossy().to_lowercase())
+        Ok(PathBuf::from(canonical.to_string_lossy().to_lowercase()))
     } else {
-        canonical
+        Ok(canonical)
     }
 }
 

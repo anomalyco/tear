@@ -52,9 +52,11 @@ fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
     )))
 }
 
-/// The canonical path identity of `path`: symlinks resolve to their target and a
-/// missing path canonicalizes its existing ancestors, keeping its file name.
-fn canonical_identity(path: &Path) -> CliResult<PathBuf> {
+/// The canonical path identity used to compare destinations before and after a
+/// write: symlinks (including chained and dangling links) resolve to their final
+/// target, and a missing path canonicalizes its existing ancestors, normalizes
+/// `.` and `..` segments, and keeps its file name.
+pub(crate) fn resolve_path_identity(path: &Path) -> CliResult<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -70,7 +72,7 @@ fn canonical_identity(path: &Path) -> CliResult<PathBuf> {
 /// `tear.pins.json` locks on `.tear.pins.json.lock` beside its target, so a
 /// symlink alias and the real manifest share one lock file.
 pub fn lock_sibling_path(path: &Path) -> CliResult<PathBuf> {
-    let identity = canonical_identity(path)?;
+    let identity = resolve_path_identity(path)?;
     let Some(name) = identity.file_name() else {
         return Err(CliError::new(format!(
             "failed locking {}: path has no file name",
@@ -250,6 +252,44 @@ mod tests {
         let expected_missing = canon.join("real/.new.pins.json.lock");
         assert_eq!(lock_sibling_path(&missing).unwrap(), expected_missing);
         assert_eq!(lock_sibling_path(&dangling).unwrap(), expected_missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_identity_resolves_chains_dangling_links_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("real")).unwrap();
+        fs::create_dir_all(dir.path().join("links")).unwrap();
+        fs::write(dir.path().join("real/out.txt"), b"old").unwrap();
+        let first = dir.path().join("links/first.txt");
+        std::os::unix::fs::symlink("../real/out.txt", &first).unwrap();
+        let chain = dir.path().join("chain.txt");
+        std::os::unix::fs::symlink("links/first.txt", &chain).unwrap();
+        assert_eq!(
+            resolve_path_identity(&chain).unwrap(),
+            canon.join("real/out.txt")
+        );
+
+        let dangling_first = dir.path().join("links/dangling.txt");
+        std::os::unix::fs::symlink("../missing/real.txt", &dangling_first).unwrap();
+        let dangling_chain = dir.path().join("dangling.txt");
+        std::os::unix::fs::symlink("links/dangling.txt", &dangling_chain).unwrap();
+        assert_eq!(
+            resolve_path_identity(&dangling_chain).unwrap(),
+            canon.join("missing/real.txt")
+        );
+
+        let missing = dir
+            .path()
+            .join("real")
+            .join("nested")
+            .join("..")
+            .join("new.txt");
+        assert_eq!(
+            resolve_path_identity(&missing).unwrap(),
+            canon.join("real/new.txt")
+        );
     }
 
     #[cfg(unix)]
