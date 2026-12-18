@@ -417,3 +417,133 @@ fn doctor_and_its_json_agree() {
     assert!(doc["layers"]["ts_property"]["ready"].is_boolean());
     assert!(doc["layers"]["ts_models"]["ready"].is_boolean());
 }
+
+fn doctor_json_in(dir: &std::path::Path, envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(tear_bin());
+    command
+        .args(["doctor", "--json"])
+        .current_dir(support::repo_root())
+        .env("PATH", dir);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+fn probe_script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("fake-bun");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+fn assert_recorded_child_is_gone(pid_file: &std::path::Path) {
+    use std::time::{Duration, Instant};
+    let text = std::fs::read_to_string(pid_file).expect("probe script should record its child pid");
+    let pid: u32 = text.trim().parse().expect("pid file should hold a pid");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "probe left background process {pid} running"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn doctor_probe_returns_when_a_grandchild_keeps_output_open() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("child.pid");
+    let script = probe_script(
+        tmp.path(),
+        &format!(
+            "/bin/sleep 5 &\nchild=$!\necho \"$child\" > '{}'\necho 'fake-tool 1.2'",
+            pid_file.display()
+        ),
+    );
+    let start = Instant::now();
+    let out = doctor_json_in(
+        tmp.path(),
+        &[
+            ("TEAR_BUN", script.to_str().unwrap()),
+            ("TEAR_DOCTOR_TIMEOUT_MS", "300"),
+        ],
+    );
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["toolchains"]["bun"]["found"], true, "{doc}");
+    assert_eq!(
+        doc["toolchains"]["bun"]["version"], "fake-tool 1.2",
+        "{doc}"
+    );
+    assert!(elapsed < Duration::from_secs(2), "doctor took {elapsed:?}");
+    assert_recorded_child_is_gone(&pid_file);
+}
+
+#[test]
+fn doctor_probe_failure_returns_when_a_grandchild_keeps_output_open() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("child.pid");
+    let script = probe_script(
+        tmp.path(),
+        &format!(
+            "/bin/sleep 5 &\nchild=$!\necho \"$child\" > '{}'\necho 'probe failed' >&2\nexit 3",
+            pid_file.display()
+        ),
+    );
+    let start = Instant::now();
+    let out = doctor_json_in(
+        tmp.path(),
+        &[
+            ("TEAR_BUN", script.to_str().unwrap()),
+            ("TEAR_DOCTOR_TIMEOUT_MS", "300"),
+        ],
+    );
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["toolchains"]["bun"]["found"], false, "{doc}");
+    assert!(elapsed < Duration::from_secs(2), "doctor took {elapsed:?}");
+    assert_recorded_child_is_gone(&pid_file);
+}
+
+#[test]
+fn doctor_probe_timeout_kills_grandchildren_and_returns() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("child.pid");
+    let script = probe_script(
+        tmp.path(),
+        &format!(
+            "/bin/sleep 30 &\nchild=$!\necho \"$child\" > '{}'\n/bin/sleep 30",
+            pid_file.display()
+        ),
+    );
+    let start = Instant::now();
+    let out = doctor_json_in(
+        tmp.path(),
+        &[
+            ("TEAR_BUN", script.to_str().unwrap()),
+            ("TEAR_DOCTOR_TIMEOUT_MS", "300"),
+        ],
+    );
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["toolchains"]["bun"]["found"], false, "{doc}");
+    assert!(elapsed < Duration::from_secs(2), "doctor took {elapsed:?}");
+    assert_recorded_child_is_gone(&pid_file);
+}
