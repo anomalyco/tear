@@ -6,13 +6,13 @@ use crate::export_cmd::{
     relative_import_path, sanitize_line_comment, token_prefix, write_stdout, ExportGenerated,
     ExportOpts, Runner,
 };
+use crate::file_safety::atomic_write;
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::system_cmd::{SystemExportReplayRequest, SystemFile};
 use crate::ts_worker::MbtCliResolver;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 use tear_mbt_core::guided::Masks;
 use tear_mbt_core::schedule::ReplayDecision;
@@ -174,12 +174,7 @@ pub(crate) fn export_system(
     let gen = generate_system_export(opts, flags.out_path.as_deref(), seed)?;
 
     if let Some(ref out_path) = flags.out_path {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| CliError::new(format!("failed creating {}: {e}", parent.display())))?;
-        }
-        fs::write(out_path, gen.code.as_bytes())
-            .map_err(|e| CliError::new(format!("failed writing {}: {e}", out_path.display())))?;
+        atomic_write(out_path, gen.code.as_bytes())?;
     }
 
     if flags.json {

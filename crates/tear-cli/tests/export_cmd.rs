@@ -533,6 +533,139 @@ fn pins_export_refuses_a_boundary_choices_pin_and_writes_no_file() {
 }
 
 #[test]
+fn pins_export_with_a_late_invalid_pin_writes_no_files() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+
+    project.write(
+        "tear.pins.json",
+        &format!(
+            "{{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"out\",\"pins\":[{{\"id\":\"aaa-pin\",\"kind\":\"bug\",\"file\":\"counter.tear.ts\",\"test\":\"counter-ts\",\"token\":\"{token}\",\"bug\":true}},{{\"id\":\"zzz-pin\",\"kind\":\"bug\",\"file\":\"counter.tear.ts\",\"test\":\"counter-ts\",\"token\":\"garbage-token\"}}]}}\n"
+        ),
+    );
+
+    let out = project.tear_human(&["export", "--pins", "tear.pins.json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains("zzz-pin"), "{}", said(&out));
+    assert!(
+        !project.path().join("out/aaa-pin.dst.test.ts").exists(),
+        "pins export wrote the first pin before the late invalid pin failed"
+    );
+}
+
+#[test]
+fn pin_waits_for_the_manifest_lock_and_reloads_concurrent_updates() {
+    use std::time::{Duration, Instant};
+
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(project.path().join(".tear.pins.json.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let mut child = std::process::Command::new(support::tear_bin())
+        .args([
+            "pin",
+            "counter.tear.ts",
+            &token,
+            "--plant-bug",
+            "--test",
+            "counter-ts",
+            "--id",
+            "held-pin",
+            "--pins",
+            "tear.pins.json",
+        ])
+        .current_dir(project.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_millis(800);
+    let mut exited_early = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            exited_early = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        exited_early.is_none(),
+        "tear pin finished ({exited_early:?}) while another process held the pins lock"
+    );
+
+    project.write(
+        "tear.pins.json",
+        &format!(
+            "{{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"tests/tear-regressions\",\"pins\":[{{\"id\":\"other-pin\",\"kind\":\"bug\",\"file\":\"counter.tear.ts\",\"test\":\"counter-ts\",\"token\":\"{token}\",\"bug\":true}}]}}\n"
+        ),
+    );
+    lock_file.unlock().unwrap();
+    drop(lock_file);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "tear pin did not finish after the pins lock was released"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0), "tear pin failed after lock release");
+
+    let raw = std::fs::read_to_string(project.path().join("tear.pins.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let ids: Vec<&str> = manifest["pins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["held-pin", "other-pin"],
+        "the waiting pin overwrote the update written while it waited: {raw}"
+    );
+}
+
+#[test]
+fn pins_export_rejects_duplicate_out_paths_before_writing() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+
+    project.write(
+        "tear.pins.json",
+        &format!(
+            "{{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"out\",\"pins\":[{{\"id\":\"aaa-pin\",\"kind\":\"bug\",\"file\":\"counter.tear.ts\",\"test\":\"counter-ts\",\"token\":\"{token}\",\"bug\":true,\"out\":\"./same.dst.test.ts\"}},{{\"id\":\"bbb-pin\",\"kind\":\"bug\",\"file\":\"counter.tear.ts\",\"test\":\"counter-ts\",\"token\":\"{token}\",\"bug\":true,\"out\":\"sub/../same.dst.test.ts\"}}]}}\n"
+        ),
+    );
+
+    let out = project.tear_human(&["export", "--pins", "tear.pins.json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("duplicate"), "{text}");
+    assert!(text.contains("same.dst.test.ts"), "{text}");
+    assert!(
+        !project.path().join("same.dst.test.ts").exists(),
+        "pins export wrote a file for duplicate out paths"
+    );
+}
+
+#[test]
 fn export_runners_change_only_the_test_import() {
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
