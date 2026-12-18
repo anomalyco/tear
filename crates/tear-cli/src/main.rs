@@ -4,6 +4,7 @@ mod doctor;
 mod explore_view;
 mod export_cmd;
 mod export_system;
+mod file_safety;
 mod init;
 mod output;
 mod pbt_cmd;
