@@ -327,7 +327,7 @@ pub struct ProcessLink {
     /// Whether the running process has answered an open since it started.
     opened: bool,
     standins: Standins,
-    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<StderrTail>>,
     stderr_drain: Arc<StderrDrain>,
     /// Data root normalized to `<dataRoot>` in the streaming stderr digest.
     stderr_data_root: Vec<u8>,
@@ -369,7 +369,7 @@ impl ProcessLink {
             reused: false,
             opened: false,
             standins: Standins::default(),
-            stderr: Arc::new(Mutex::new(Vec::new())),
+            stderr: Arc::new(Mutex::new(StderrTail::new(STDERR_CAP_BYTES))),
             stderr_drain: Arc::new(StderrDrain::new(-1, Vec::new())),
             stderr_data_root: Vec::new(),
             echo: None,
@@ -703,7 +703,7 @@ impl HostLink for ProcessLink {
         self.opened = false;
         self.spawned_bug.clone_from(&bug);
         self.spawned_vpid = self.vpid;
-        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf = Arc::new(Mutex::new(StderrTail::new(STDERR_CAP_BYTES)));
         self.stderr = Arc::clone(&stderr_buf);
 
         let detected_engine = tear_det::detect_engine(&self.cmd.program);
@@ -935,7 +935,7 @@ impl HostLink for ProcessLink {
 
     fn stderr_tail(&self) -> String {
         let guard = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
-        String::from_utf8_lossy(&guard).into_owned()
+        String::from_utf8_lossy(guard.as_slice()).into_owned()
     }
 
     fn running(&self) -> bool {
@@ -1002,23 +1002,129 @@ fn join_bounded(handle: JoinHandle<()>, timeout: Duration) {
     }
 }
 
+/// Keeps the last `cap` bytes written, dropping old bytes by advancing an offset instead of
+/// shifting the whole buffer on every chunk.
+struct StderrTail {
+    buf: Vec<u8>,
+    start: usize,
+    cap: usize,
+}
+
+impl StderrTail {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            cap,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.start = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.start == self.buf.len()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        if bytes.len() >= self.cap {
+            self.buf.clear();
+            self.start = 0;
+            if self.cap > 0 {
+                self.buf.extend_from_slice(&bytes[bytes.len() - self.cap..]);
+            }
+            return;
+        }
+        let live = self.buf.len() - self.start;
+        let over = live.saturating_add(bytes.len()).saturating_sub(self.cap);
+        if over > 0 {
+            self.start += over;
+        }
+        self.buf.extend_from_slice(bytes);
+        if self.start >= self.cap {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
+    }
+}
+
+/// Splits streamed bytes on `\n`, holds a partial trailing line across chunks, and builds
+/// `prefix + line + "\n"` for each completed line in one output buffer.
+struct LineEcho {
+    prefix: Vec<u8>,
+    pending: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl LineEcho {
+    fn new(prefix: impl Into<Vec<u8>>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            pending: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    /// Appends `chunk` and returns the bytes for every line it completed. Bytes after the last
+    /// newline stay pending until a later chunk or [`finish`](Self::finish).
+    fn push(&mut self, chunk: &[u8]) -> &[u8] {
+        self.out.clear();
+        let resume = self.pending.len();
+        self.pending.extend_from_slice(chunk);
+        let mut line_start = 0;
+        let mut search = resume;
+        while let Some(offset) = self.pending[search..].iter().position(|&b| b == b'\n') {
+            let end = search + offset;
+            self.out.extend_from_slice(&self.prefix);
+            self.out.extend_from_slice(&self.pending[line_start..end]);
+            self.out.push(b'\n');
+            line_start = end + 1;
+            search = line_start;
+        }
+        if line_start > 0 {
+            self.pending.drain(..line_start);
+        }
+        &self.out
+    }
+
+    /// Ends the input: a non-empty partial line is returned as one final prefixed line.
+    fn finish(&mut self) -> &[u8] {
+        self.out.clear();
+        if !self.pending.is_empty() {
+            self.out.extend_from_slice(&self.prefix);
+            self.out.extend_from_slice(&self.pending);
+            self.out.push(b'\n');
+            self.pending.clear();
+        }
+        &self.out
+    }
+}
+
+fn write_echo(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(bytes);
+}
+
 /// Keeps the last 64 KiB of the host's output (its stdout and stderr) in `buf`, and with `echo`
 /// writes each line of it to tear's stderr behind that prefix.
 fn spawn_stderr_reader(
     mut stderr: io::PipeReader,
-    buf: Arc<Mutex<Vec<u8>>>,
+    buf: Arc<Mutex<StderrTail>>,
     drain: Arc<StderrDrain>,
     echo: Option<String>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut chunk = [0u8; 4096];
-        let mut line = Vec::new();
-        let print = |line: &[u8], prefix: &str| {
-            let mut err = io::stderr().lock();
-            let _ = err.write_all(prefix.as_bytes());
-            let _ = err.write_all(line);
-            let _ = err.write_all(b"\n");
-        };
+        let mut echo = echo.map(LineEcho::new);
         loop {
             #[cfg(unix)]
             {
@@ -1048,20 +1154,12 @@ fn spawn_stderr_reader(
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
-            if let Some(prefix) = &echo {
-                line.extend_from_slice(&chunk[..n]);
-                while let Some(end) = line.iter().position(|&b| b == b'\n') {
-                    print(&line[..end], prefix);
-                    line.drain(..=end);
-                }
+            if let Some(echo) = &mut echo {
+                write_echo(echo.push(&chunk[..n]));
             }
             {
                 let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-                guard.extend_from_slice(&chunk[..n]);
-                if guard.len() > STDERR_CAP_BYTES {
-                    let excess = guard.len() - STDERR_CAP_BYTES;
-                    guard.drain(..excess);
-                }
+                guard.extend(&chunk[..n]);
             }
             {
                 let mut st = drain.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1070,8 +1168,8 @@ fn spawn_stderr_reader(
                 drain.condvar.notify_all();
             }
         }
-        if let (Some(prefix), false) = (&echo, line.is_empty()) {
-            print(&line, prefix);
+        if let Some(echo) = &mut echo {
+            write_echo(echo.finish());
         }
         {
             let mut st = drain.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1168,6 +1266,163 @@ mod tests {
             let cfg = resolved(&plain, Some(value));
             assert!(cfg.enable_namespaces, "TEAR_NO_NAMESPACES={value:?}");
         }
+    }
+
+    #[test]
+    fn line_echo_splits_lines_across_chunk_boundaries() {
+        let mut echo = LineEcho::new("[host app] ");
+        assert_eq!(echo.push(b"hel"), b"");
+        assert_eq!(echo.push(b"lo\nwor"), b"[host app] hello\n");
+        assert_eq!(echo.push(b"ld\n"), b"[host app] world\n");
+        assert!(echo.finish().is_empty());
+    }
+
+    #[test]
+    fn line_echo_splits_when_a_newline_starts_the_next_chunk() {
+        let mut echo = LineEcho::new("p: ");
+        assert_eq!(echo.push(b"a"), b"");
+        assert_eq!(echo.push(b"\nb"), b"p: a\n");
+        assert_eq!(echo.push(b"\n"), b"p: b\n");
+        assert!(echo.finish().is_empty());
+    }
+
+    #[test]
+    fn line_echo_handles_multiple_lines_empty_lines_and_crlf() {
+        let mut echo = LineEcho::new("[host app] ");
+        assert_eq!(
+            echo.push(b"a\nb\n\nc\r\n"),
+            b"[host app] a\n[host app] b\n[host app] \n[host app] c\r\n"
+        );
+        assert_eq!(echo.push(b"tail"), b"");
+        assert_eq!(echo.finish(), b"[host app] tail\n");
+        assert!(echo.finish().is_empty());
+    }
+
+    #[test]
+    fn line_echo_emits_a_partial_final_line_and_no_extra_line_after_a_newline() {
+        let mut echo = LineEcho::new("p: ");
+        assert_eq!(echo.push(b"one\ntwo"), b"p: one\n");
+        assert_eq!(echo.finish(), b"p: two\n");
+        assert!(echo.finish().is_empty());
+
+        let mut trailing_newline = LineEcho::new("p: ");
+        assert_eq!(trailing_newline.push(b"line\n"), b"p: line\n");
+        assert!(trailing_newline.finish().is_empty());
+
+        let mut empty = LineEcho::new("p: ");
+        assert!(empty.finish().is_empty());
+    }
+
+    #[test]
+    fn long_line_echoes_whole_while_tail_keeps_only_the_last_cap_bytes() {
+        let line = vec![b'L'; STDERR_CAP_BYTES + 1234];
+        let mut echo = LineEcho::new("[host app] ");
+        let mut tail = StderrTail::new(STDERR_CAP_BYTES);
+        let mut echoed = Vec::new();
+        let mut stream = Vec::with_capacity(line.len() + 1);
+        for chunk in line.chunks(1000) {
+            echoed.extend_from_slice(echo.push(chunk));
+            tail.extend(chunk);
+            stream.extend_from_slice(chunk);
+        }
+        echoed.extend_from_slice(echo.push(b"\n"));
+        tail.extend(b"\n");
+        stream.push(b'\n');
+        assert_eq!(echoed.len(), "[host app] ".len() + line.len() + 1);
+        assert!(echoed.starts_with(b"[host app] "));
+        assert_eq!(&echoed["[host app] ".len()..], stream.as_slice());
+        assert!(echo.finish().is_empty());
+        assert_eq!(tail.as_slice(), &stream[stream.len() - STDERR_CAP_BYTES..]);
+    }
+
+    #[test]
+    fn stderr_tail_matches_the_naive_last_bytes_for_many_chunkings() {
+        let data: Vec<u8> = (0..1000).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        for cap in [0usize, 1, 2, 7, 31, 64, 257] {
+            for step in [1usize, 2, 3, 5, 11, 64, 100, 499, 1000, 1200] {
+                let mut tail = StderrTail::new(cap);
+                let mut stream = Vec::new();
+                for chunk in data.chunks(step) {
+                    tail.extend(chunk);
+                    stream.extend_from_slice(chunk);
+                    let expected = &stream[stream.len().saturating_sub(cap)..];
+                    assert_eq!(tail.as_slice(), expected, "cap {cap}, step {step}");
+                    assert_eq!(tail.is_empty(), expected.is_empty());
+                }
+            }
+        }
+        let mut tail = StderrTail::new(64);
+        tail.extend(&[b'a'; 10]);
+        tail.extend(&[b'b'; 200]);
+        let expected = vec![b'b'; 64];
+        assert_eq!(tail.as_slice(), expected.as_slice());
+        tail.clear();
+        assert!(tail.is_empty());
+        assert!(tail.as_slice().is_empty());
+    }
+
+    #[test]
+    fn stderr_echo_and_tail_scale_linearly_on_one_long_line() {
+        const SIZE: usize = 8 * 1024 * 1024;
+        const CHUNK: usize = 4096;
+        let prefix = "[host app] ";
+        let line = vec![b'x'; SIZE];
+        let mut echo = LineEcho::new(prefix);
+        let mut tail = StderrTail::new(STDERR_CAP_BYTES);
+        let mut sink = io::sink();
+        let mut written = 0usize;
+        let started = Instant::now();
+        let mut offset = 0;
+        while offset < line.len() {
+            let end = (offset + CHUNK).min(line.len());
+            let bytes = echo.push(&line[offset..end]);
+            written += bytes.len();
+            let _ = sink.write_all(bytes);
+            tail.extend(&line[offset..end]);
+            offset = end;
+        }
+        let bytes = echo.push(b"\n");
+        written += bytes.len();
+        let _ = sink.write_all(bytes);
+        assert_eq!(written, prefix.len() + SIZE + 1);
+        assert_eq!(tail.as_slice().len(), STDERR_CAP_BYTES);
+        assert!(echo.finish().is_empty());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "an 8 MiB single echoed line took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn stderr_echo_batches_many_tiny_lines() {
+        const LINES: usize = 1_000_000;
+        const CHUNK: usize = 4096;
+        let prefix = "[host app] ";
+        let mut input = Vec::with_capacity(LINES * 2);
+        for _ in 0..LINES {
+            input.push(b'a');
+            input.push(b'\n');
+        }
+        let mut echo = LineEcho::new(prefix);
+        let mut tail = StderrTail::new(STDERR_CAP_BYTES);
+        let mut sink = io::sink();
+        let mut written = 0usize;
+        let started = Instant::now();
+        for chunk in input.chunks(CHUNK) {
+            let bytes = echo.push(chunk);
+            written += bytes.len();
+            let _ = sink.write_all(bytes);
+            tail.extend(chunk);
+        }
+        assert_eq!(written, LINES * (prefix.len() + 2));
+        assert_eq!(tail.as_slice().len(), STDERR_CAP_BYTES);
+        assert!(echo.finish().is_empty());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "one million tiny echoed lines took {elapsed:?}"
+        );
     }
 
     #[test]
