@@ -997,6 +997,56 @@ fn det_exec_validates_windows_program_before_touching_shm_and_runs_batch_files()
         !dir.path().join("win.shm.lock").exists(),
         "rejected batch argument must not create a lock sidecar"
     );
+
+    let out_rejected_percent = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&script)
+        .arg("%TEMP%")
+        .output()
+        .expect("run det exec batch script with percent arg");
+    assert_eq!(out_rejected_percent.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out_rejected_percent.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert!(stderr.contains('%'), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "rejected percent batch argument must not create a lock sidecar"
+    );
+
+    let percent_dir = dir.path().join("percent %TEMP%");
+    std::fs::create_dir_all(&percent_dir).expect("mkdir percent script dir");
+    let percent_script = percent_dir.join("echo-arg.cmd");
+    std::fs::write(&percent_script, "@echo off\r\necho %~1\r\n").expect("write percent cmd script");
+    let out_rejected_percent_path = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&percent_script)
+        .arg("plain")
+        .output()
+        .expect("run det exec percent batch script path");
+    assert_eq!(out_rejected_percent_path.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out_rejected_percent_path.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert!(stderr.contains('%'), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "rejected percent batch path must not create a lock sidecar"
+    );
 }
 
 #[test]

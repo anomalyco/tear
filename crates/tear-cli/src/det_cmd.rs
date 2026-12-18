@@ -316,8 +316,18 @@ fn is_windows_batch_script(path: &Path) -> bool {
 }
 
 #[cfg(any(windows, test))]
+const BATCH_PATH_UNSUPPORTED: &str =
+    "batch script path cannot contain double quotes, line breaks, or '%'";
+
+#[cfg(any(windows, test))]
+const BATCH_ARGS_UNSUPPORTED: &str =
+    "batch script arguments cannot contain double quotes, line breaks, or '%'";
+
+#[cfg(any(windows, test))]
 fn cmd_batch_text_supported(text: &str) -> bool {
-    !text.chars().any(|ch| ch == '"' || ch == '\r' || ch == '\n')
+    !text
+        .chars()
+        .any(|ch| ch == '"' || ch == '%' || ch == '\r' || ch == '\n')
 }
 
 #[cfg(any(windows, test))]
@@ -436,7 +446,7 @@ fn validate_windows_program(path: &Path) -> std::io::Result<()> {
         if !cmd_batch_text_supported(&path.to_string_lossy()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "batch script path contains an unsupported quote or line break",
+                BATCH_PATH_UNSUPPORTED,
             ));
         }
         return Ok(());
@@ -453,7 +463,7 @@ fn validate_batch_script_args(prog: &OsStr, path: &Path, args: &[OsString]) -> C
     for arg in args {
         if !cmd_batch_text_supported(&arg.to_string_lossy()) {
             return Err(CliError::new(format!(
-                "failed to exec {prog:?}: batch script arguments cannot contain double quotes or line breaks"
+                "failed to exec {prog:?}: {BATCH_ARGS_UNSUPPORTED}"
             )));
         }
     }
@@ -1024,13 +1034,29 @@ fn quote_cmd_arg(arg: &str) -> String {
 }
 
 #[cfg(any(windows, test))]
-fn build_batch_cmdline(cmd_exe: &str, script: &Path, args: &[String]) -> String {
+fn build_batch_cmdline(cmd_exe: &str, script: &Path, args: &[String]) -> CliResult<String> {
+    if !cmd_batch_text_supported(&script.to_string_lossy()) {
+        return Err(CliError::new(format!(
+            "failed to exec {script:?}: {BATCH_PATH_UNSUPPORTED}"
+        )));
+    }
+    for arg in args {
+        if !cmd_batch_text_supported(arg) {
+            return Err(CliError::new(format!(
+                "failed to exec {script:?}: {BATCH_ARGS_UNSUPPORTED}"
+            )));
+        }
+    }
     let mut payload = format!("\"{}\"", script.to_string_lossy());
     for arg in args {
         payload.push(' ');
         payload.push_str(&quote_cmd_arg(arg));
     }
-    format!("{} /D /V:OFF /S /C \"{}\"", quote_win_arg(cmd_exe), payload)
+    Ok(format!(
+        "{} /D /V:OFF /S /C \"{}\"",
+        quote_win_arg(cmd_exe),
+        payload
+    ))
 }
 
 #[cfg(any(windows, test))]
@@ -1135,18 +1161,12 @@ fn exec_in_place(
     }
 
     let target_cmdline = if is_windows_batch_script(prog) {
-        let mut script_args = Vec::with_capacity(prog_args.len());
-        for arg in prog_args {
-            let text = arg.to_string_lossy();
-            if !cmd_batch_text_supported(&text) {
-                return Err(CliError::new(format!(
-                    "failed to exec {prog:?}: batch script arguments cannot contain double quotes or line breaks"
-                )));
-            }
-            script_args.push(text.into_owned());
-        }
+        let script_args: Vec<String> = prog_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         let cmd_exe = cmd_exe_path();
-        build_batch_cmdline(&cmd_exe.to_string_lossy(), prog, &script_args)
+        build_batch_cmdline(&cmd_exe.to_string_lossy(), prog, &script_args)?
     } else {
         let mut full_args: Vec<String> = Vec::new();
         full_args.push(prog.to_string_lossy().into_owned());
@@ -1340,6 +1360,57 @@ mod tests {
         assert!(cmd_batch_text_supported("a&b"));
         assert!(!cmd_batch_text_supported("a\"b"));
         assert!(!cmd_batch_text_supported("a\nb"));
+        assert!(!cmd_batch_text_supported("%PATH%"));
+    }
+
+    #[test]
+    fn batch_percent_expansion_is_rejected_in_paths_and_arguments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let percent_dir = dir.path().join("%TEMP%");
+        std::fs::create_dir_all(&percent_dir).expect("create percent directory");
+        let percent_script = percent_dir.join("run.cmd");
+        std::fs::write(&percent_script, "@echo off\r\n").expect("write percent batch script");
+        let resolved =
+            resolve_windows_program(percent_script.as_os_str()).expect("resolve percent path");
+        let err = validate_windows_program(&resolved).expect_err("percent path rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains('%'),
+            "path error must explain percent rejection: {err}"
+        );
+
+        let script = dir.path().join("plain.cmd");
+        std::fs::write(&script, "@echo off\r\n").expect("write batch script");
+        let err =
+            validate_batch_script_args(script.as_os_str(), &script, &[OsString::from("%TEMP%")])
+                .expect_err("percent argument rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("failed to exec"), "message: {msg}");
+        assert!(
+            msg.contains('%'),
+            "argument error must explain percent rejection: {msg}"
+        );
+
+        let err = build_batch_cmdline(
+            r"C:\Windows\System32\cmd.exe",
+            Path::new(r"C:\%TEMP%\run.cmd"),
+            &[],
+        )
+        .expect_err("percent cmdline path rejected");
+        assert!(
+            err.to_string().contains('%'),
+            "cmdline path error must explain percent rejection: {err}"
+        );
+        let err = build_batch_cmdline(
+            r"C:\Windows\System32\cmd.exe",
+            Path::new(r"C:\run.cmd"),
+            &["%PATH%".to_owned()],
+        )
+        .expect_err("percent cmdline argument rejected");
+        assert!(
+            err.to_string().contains('%'),
+            "cmdline argument error must explain percent rejection: {err}"
+        );
     }
 
     #[test]
@@ -1355,7 +1426,8 @@ mod tests {
             r"C:\Windows\System32\cmd.exe",
             Path::new(r"C:\my dir\run.cmd"),
             &["two words".to_owned(), "a&b".to_owned()],
-        );
+        )
+        .expect("build batch cmdline");
         assert_eq!(
             cmdline,
             r#"C:\Windows\System32\cmd.exe /D /V:OFF /S /C ""C:\my dir\run.cmd" "two words" "a&b"""#
