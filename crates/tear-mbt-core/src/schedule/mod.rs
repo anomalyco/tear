@@ -20,7 +20,7 @@ pub use stream::{
 use tear_pbt_core::derive_subseed;
 pub use tear_protocol::{
     ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, StepScheduler,
-    StepSchedulerOptions, Task,
+    StepSchedulerOptions, Task, MAX_PCT_DEPTH,
 };
 
 /// Stream tag deriving the runtime stream's per-step schedule seeds from the trial seed
@@ -47,7 +47,8 @@ impl ScheduleStrategy {
         }
     }
 
-    /// PCT with `depth - 1` change points per step.
+    /// PCT with `depth - 1` change points per step; host schedulers cap depth at
+    /// [`MAX_PCT_DEPTH`].
     pub const fn pct(depth: u32) -> Self {
         Self {
             kind: ScheduleKind::Pct,
@@ -55,7 +56,7 @@ impl ScheduleStrategy {
         }
     }
 
-    /// Parses `random`, `pct` (depth 2) or `pct:<depth>`.
+    /// Parses `random`, `pct` (depth 2) or `pct:<depth>`, where depth is 1 to [`MAX_PCT_DEPTH`].
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "random" => Some(Self::random()),
@@ -63,7 +64,7 @@ impl ScheduleStrategy {
             _ => s
                 .strip_prefix("pct:")
                 .and_then(|d| d.parse().ok())
-                .filter(|&d: &u32| d >= 1)
+                .filter(|&d: &u32| (1..=MAX_PCT_DEPTH).contains(&d))
                 .map(Self::pct),
         }
     }
@@ -687,6 +688,7 @@ mod tests {
 
     #[test]
     fn parses_strategies() {
+        assert_eq!(MAX_PCT_DEPTH, 1024);
         assert_eq!(
             ScheduleStrategy::parse("random"),
             Some(ScheduleStrategy::random())
@@ -695,6 +697,17 @@ mod tests {
             ScheduleStrategy::parse("pct:3"),
             Some(ScheduleStrategy::pct(3))
         );
-        assert_eq!(ScheduleStrategy::parse("pct:0"), None);
+        assert_eq!(
+            ScheduleStrategy::parse(&format!("pct:{MAX_PCT_DEPTH}")),
+            Some(ScheduleStrategy::pct(MAX_PCT_DEPTH))
+        );
+        for bad in [
+            "pct:0".to_owned(),
+            format!("pct:{}", MAX_PCT_DEPTH + 1),
+            "pct:4294967295".to_owned(),
+            "pct:4294967296".to_owned(),
+        ] {
+            assert_eq!(ScheduleStrategy::parse(&bad), None, "{bad}");
+        }
     }
 }

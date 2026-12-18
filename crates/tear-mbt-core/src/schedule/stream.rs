@@ -2,7 +2,7 @@
 //! `platform:<node>`, `runtime:<node>`, `db:<node>`) follows in exploring runs, and the scheduler
 //! the engine itself runs for streams it decides (the switch).
 
-use super::ScheduleStrategy;
+use super::{ScheduleStrategy, MAX_PCT_DEPTH};
 use crate::tape::stream_level;
 use std::cmp::Ordering;
 use tear_pbt_core::derive_subseed;
@@ -85,13 +85,16 @@ impl ScheduleSpec {
                         "unknown stream {stream:?}: use switch, platform, runtime, db, platform:<node>, runtime:<node> or db:<node>"
                     ));
                 }
-                let st = StreamStrategy::parse(strategy.trim())
-                    .ok_or_else(|| format!("unknown strategy {strategy:?} for {stream}"))?;
+                let st = StreamStrategy::parse(strategy.trim()).ok_or_else(|| {
+                    format!(
+                        "unknown strategy {strategy:?} for {stream}: use random, pct, pct:<depth> (depth 1..={MAX_PCT_DEPTH}), default or none"
+                    )
+                })?;
                 spec.overrides.push((stream.to_owned(), st));
             } else {
                 let st = StreamStrategy::parse(part).ok_or_else(|| {
                     format!(
-                        "unknown strategy {part:?}: use random, pct, pct:<depth>, default or none"
+                        "unknown strategy {part:?}: use random, pct, pct:<depth> (depth 1..={MAX_PCT_DEPTH}), default or none"
                     )
                 })?;
                 spec.global = Some(st);
@@ -404,6 +407,14 @@ mod tests {
             spec.for_stream("runtime:tui"),
             StreamStrategy::Strategy(ScheduleStrategy::random())
         );
+        let max = ScheduleSpec::parse(&format!("pct:{MAX_PCT_DEPTH}")).unwrap();
+        assert_eq!(
+            max.for_stream("switch"),
+            StreamStrategy::Strategy(ScheduleStrategy::pct(MAX_PCT_DEPTH))
+        );
+        let e = ScheduleSpec::parse(&format!("pct:{}", MAX_PCT_DEPTH + 1)).unwrap_err();
+        assert!(e.contains(&MAX_PCT_DEPTH.to_string()), "{e}");
+        assert!(ScheduleSpec::parse("switch=pct:4294967295").is_err());
         assert!(ScheduleSpec::parse("fibers=pct").is_err());
         assert!(spec.schedule_for("platform:x", 1, 0, 0, 2).is_some());
         assert_eq!(
@@ -411,6 +422,43 @@ mod tests {
                 .unwrap()
                 .schedule_for("platform:x", 1, 0, 0, 2),
             None
+        );
+    }
+
+    #[test]
+    fn pct_depth_is_capped_at_max() {
+        let seed = u64::MAX;
+        let ts = tasks(&[
+            ("1a", "a"),
+            ("2", "b"),
+            ("10", "c"),
+            ("00", "d"),
+            ("0", "e"),
+        ]);
+        let schedule = |depth| Schedule::Strategy {
+            strategy: ScheduleKind::Pct,
+            seed,
+            depth: Some(depth),
+            points: Some(6),
+            calls: None,
+        };
+        let mut capped = StreamScheduler::default();
+        capped.begin(Some(schedule(MAX_PCT_DEPTH)));
+        let start = std::time::Instant::now();
+        let mut huge = StreamScheduler::default();
+        huge.begin(Some(schedule(1_000_000)));
+        let mut capped_picks = Vec::new();
+        let mut huge_picks = Vec::new();
+        for _ in 0..12 {
+            capped_picks.push(capped.pick(&ts));
+            huge_picks.push(huge.pick(&ts));
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(huge_picks, capped_picks);
+        assert_eq!(huge.log(), capped.log());
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "capped begin and picks took {elapsed:?}"
         );
     }
 

@@ -4,6 +4,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The largest PCT `depth` accepted on the wire and by strategy parsing: depth 1024, or 1023
+/// change points. The depth bounds how many change-point draws a host makes when a step starts;
+/// 1024 lets even a step with 1023 choice points change at every point while keeping those draws
+/// cheap. Larger depths are rejected by parsers and wire validation and clamped by host
+/// schedulers.
+pub const MAX_PCT_DEPTH: u32 = 1024;
+
 /// The kind of strategy a host's in-process scheduler follows during a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,7 +37,7 @@ pub enum Schedule {
         strategy: ScheduleKind,
         #[serde(with = "seed_string")]
         seed: u64,
-        /// PCT depth (change points + 1); hosts default to 2.
+        /// PCT depth (change points + 1, 1 to [`MAX_PCT_DEPTH`]); hosts default to 2.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         depth: Option<u32>,
         /// PCT: how many choice points to expect in this step (the engine sends the count of the

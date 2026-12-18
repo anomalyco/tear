@@ -23,7 +23,7 @@
 //! ([`RawValue`]), byte for byte as they were written. Decoding is strict, like the TypeScript
 //! side: an unknown field, a missing one or a number where a decimal string belongs is an error.
 
-use crate::schedule::{Schedule, ScheduleLog};
+use crate::schedule::{Schedule, ScheduleLog, MAX_PCT_DEPTH};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
@@ -1226,6 +1226,11 @@ fn check_schedule(s: &Schedule, field: &str) -> Result<(), ProtocolError> {
             ..
         } => {
             at_least_one(*depth, "depth")?;
+            if depth.is_some_and(|d| d > MAX_PCT_DEPTH) {
+                return Err(malformed(format!(
+                    "'{field}.depth' must be at most {MAX_PCT_DEPTH}"
+                )));
+            }
             at_least_one(*points, "points")?;
             at_least_one(*calls, "calls")
         }
@@ -3292,6 +3297,52 @@ mod tests {
             let (id, back) = decode_request(&bytes, Limits::default()).unwrap();
             assert_eq!(id, 7);
             assert_eq!(encode_request(7, &back).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn pct_schedule_depth_is_bounded() {
+        use crate::schedule::MAX_PCT_DEPTH;
+
+        let act = |depth| Request::Act {
+            node: "app".into(),
+            now_ns: 5,
+            action: raw("null"),
+            schedules: StepSchedules {
+                platform: None,
+                runtime: Some(Schedule::Strategy {
+                    strategy: ScheduleKind::Pct,
+                    seed: 9,
+                    depth: Some(depth),
+                    points: Some(8),
+                    calls: None,
+                }),
+                db: None,
+            },
+        };
+        let encoded = encode_request(1, &act(MAX_PCT_DEPTH)).unwrap();
+        let (_, decoded) = decode_request(&encoded, Limits::default()).unwrap();
+        let Request::Act { schedules, .. } = decoded else {
+            panic!("not an act");
+        };
+        let Some(Schedule::Strategy { depth, .. }) = schedules.runtime else {
+            panic!("not a strategy");
+        };
+        assert_eq!(depth, Some(MAX_PCT_DEPTH));
+
+        let err = encode_request(1, &act(MAX_PCT_DEPTH + 1)).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("depth"), "{text}");
+        assert!(text.contains(&MAX_PCT_DEPTH.to_string()), "{text}");
+
+        for depth in [MAX_PCT_DEPTH + 1, u32::MAX] {
+            let line = format!(
+                r#"{{"v":4,"id":1,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{{"runtime":{{"strategy":"pct","seed":"9","depth":{depth},"points":8}}}}}}"#
+            );
+            let err = decode_request(line.as_bytes(), Limits::default()).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("depth"), "{text}");
+            assert!(text.contains(&MAX_PCT_DEPTH.to_string()), "{text}");
         }
     }
 

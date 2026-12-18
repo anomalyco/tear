@@ -289,7 +289,8 @@ OPTIONS:
   --weight <KEY=N>    Multiply the weight of choices with this action tag or generated-choice
                       name by N (0: only when nothing else is offered; repeatable)
   --schedule <S>      Orders task and database-statement choice points: random, pct or
-                      pct:<depth> (systems: every stream, or stream=strategy pairs)
+                      pct:<depth> with depth 1..=1024 (systems: every stream, or
+                      stream=strategy pairs)
   --concurrency [LEN]      Concurrent actions per step (default LEN 3; LEN 0 or 1: none)
   --masks <MODE>      Known bugs: skip (default), stop or run
   --keep-going        Continue after a failure to collect distinct failure identities

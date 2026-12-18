@@ -41,7 +41,7 @@ pub use run::{
 };
 pub use schedule::{
     ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, ScheduleStrategy,
-    StepScheduler, StepSchedulerOptions, Task,
+    StepScheduler, StepSchedulerOptions, Task, MAX_PCT_DEPTH,
 };
 pub use system::{
     drive_system, explore_system, explore_system_trial, finish_system_batch, message_label,
