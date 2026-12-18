@@ -1523,11 +1523,288 @@ function readSchedule(r: Reader, value: unknown, field: string): Schedule {
   return out;
 }
 
+const MAX_JSON_DEPTH = 64;
+const STRICT_U32_PATHS = new Set(["$.v", "$.chunk.seq", "$.chunk.total"]);
+
+class JsonSyntaxError extends Error {}
+
+function jsonDepth(text: string): number {
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let maxDepth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === 0x5c) escaped = true;
+      else if (c === 0x22) inString = false;
+    } else if (c === 0x22) {
+      inString = true;
+    } else if (c === 0x7b || c === 0x5b) {
+      depth += 1;
+      if (depth > maxDepth) maxDepth = depth;
+    } else if (c === 0x7d || c === 0x5d) {
+      depth = depth > 0 ? depth - 1 : 0;
+    }
+  }
+  return maxDepth;
+}
+
+function checkFrameDepth(text: string): void {
+  if (jsonDepth(text) > MAX_JSON_DEPTH) {
+    throw new ProtocolError(`frame too deep: nesting exceeds limit ${MAX_JSON_DEPTH}`);
+  }
+}
+
+class StrictJsonScanner {
+  private readonly text: string;
+  private pos = 0;
+
+  constructor(text: string) {
+    this.text = text;
+  }
+
+  private syntax(message: string): never {
+    throw new JsonSyntaxError(message);
+  }
+
+  private strict(message: string): never {
+    throw new ProtocolError(message);
+  }
+
+  private skipWhitespace(): void {
+    while (this.pos < this.text.length) {
+      const c = this.text.charCodeAt(this.pos);
+      if (c !== 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) break;
+      this.pos += 1;
+    }
+  }
+
+  private scanStringToken(): string {
+    const start = this.pos;
+    if (this.pos >= this.text.length || this.text.charCodeAt(this.pos) !== 0x22) {
+      this.syntax("expected JSON string");
+    }
+    this.pos += 1;
+    while (this.pos < this.text.length) {
+      const c = this.text.charCodeAt(this.pos);
+      if (c === 0x22) {
+        this.pos += 1;
+        return this.text.slice(start, this.pos);
+      }
+      if (c === 0x5c) {
+        this.pos += 1;
+        if (this.pos >= this.text.length) this.syntax("unterminated JSON string escape");
+        const esc = this.text.charCodeAt(this.pos);
+        this.pos += 1;
+        if (esc === 0x22 || esc === 0x5c || esc === 0x2f || esc === 0x62 || esc === 0x66 || esc === 0x6e || esc === 0x72 || esc === 0x74) {
+          continue;
+        }
+        if (esc !== 0x75) this.syntax("invalid JSON string escape");
+        for (let i = 0; i < 4; i++) {
+          const h = this.pos < this.text.length ? this.text.charCodeAt(this.pos) : -1;
+          const hex = (h >= 0x30 && h <= 0x39) || (h >= 0x61 && h <= 0x66) || (h >= 0x41 && h <= 0x46);
+          if (!hex) this.syntax("invalid JSON unicode escape");
+          this.pos += 1;
+        }
+        continue;
+      }
+      if (c < 0x20) this.syntax("unescaped control character in JSON string");
+      this.pos += 1;
+    }
+    return this.syntax("unterminated JSON string");
+  }
+
+  private scanNumber(path: string): void {
+    const start = this.pos;
+    const text = this.text;
+    const len = text.length;
+    let negative = false;
+    let allZero = true;
+    if (text.charCodeAt(this.pos) === 0x2d) {
+      negative = true;
+      this.pos += 1;
+    }
+    const first = this.pos < len ? text.charCodeAt(this.pos) : -1;
+    if (first === 0x30) {
+      this.pos += 1;
+      const next = this.pos < len ? text.charCodeAt(this.pos) : -1;
+      if (next >= 0x30 && next <= 0x39) this.syntax("leading zero in JSON number");
+    } else if (first >= 0x31 && first <= 0x39) {
+      allZero = false;
+      this.pos += 1;
+      while (this.pos < len) {
+        const c = text.charCodeAt(this.pos);
+        if (c < 0x30 || c > 0x39) break;
+        this.pos += 1;
+      }
+    } else {
+      this.syntax("expected digit in JSON number");
+    }
+    if (this.pos < len && text.charCodeAt(this.pos) === 0x2e) {
+      this.pos += 1;
+      const fracStart = this.pos;
+      while (this.pos < len) {
+        const c = text.charCodeAt(this.pos);
+        if (c < 0x30 || c > 0x39) break;
+        if (c !== 0x30) allZero = false;
+        this.pos += 1;
+      }
+      if (this.pos === fracStart) this.syntax("expected digit after decimal point");
+    }
+    if (this.pos < len) {
+      const exp = text.charCodeAt(this.pos);
+      if (exp === 0x65 || exp === 0x45) {
+        this.pos += 1;
+        if (this.pos < len) {
+          const sign = text.charCodeAt(this.pos);
+          if (sign === 0x2b || sign === 0x2d) this.pos += 1;
+        }
+        const expStart = this.pos;
+        while (this.pos < len) {
+          const c = text.charCodeAt(this.pos);
+          if (c < 0x30 || c > 0x39) break;
+          this.pos += 1;
+        }
+        if (this.pos === expStart) this.syntax("expected digit in exponent");
+      }
+    }
+    const raw = text.slice(start, this.pos);
+    if (negative && allZero) this.strict(`${path}: negative zero (-0) is not preserved across JSON`);
+    const value = Number(raw);
+    if (!Number.isFinite(value)) this.strict(`${path}: non-finite number is not valid protocol JSON`);
+    if (Object.is(value, -0)) this.strict(`${path}: negative zero (-0) is not preserved across JSON`);
+    if (STRICT_U32_PATHS.has(path)) {
+      if (!/^(?:0|[1-9][0-9]*)$/.test(raw) || value > 0xffff_ffff) {
+        this.strict(`${path}: expected a nonnegative integer number`);
+      }
+    }
+  }
+
+  private scanObject(path: string): void {
+    this.pos += 1;
+    this.skipWhitespace();
+    if (this.pos < this.text.length && this.text.charCodeAt(this.pos) === 0x7d) {
+      this.pos += 1;
+      return;
+    }
+    const seen = new Set<string>();
+    for (;;) {
+      this.skipWhitespace();
+      const rawKey = this.scanStringToken();
+      let key: string;
+      try {
+        key = JSON.parse(rawKey) as string;
+      } catch {
+        return this.syntax("invalid JSON string");
+      }
+      const keyPath = path + "." + key;
+      if (seen.has(key)) this.strict(`${keyPath}: duplicate JSON object key`);
+      if (key === "__proto__") this.strict(`${keyPath}: '__proto__' key is forbidden in protocol values`);
+      seen.add(key);
+      this.skipWhitespace();
+      if (this.pos >= this.text.length || this.text.charCodeAt(this.pos) !== 0x3a) {
+        this.syntax("expected ':' in JSON object");
+      }
+      this.pos += 1;
+      this.scanValue(keyPath);
+      this.skipWhitespace();
+      if (this.pos >= this.text.length) this.syntax("unterminated JSON object");
+      const c = this.text.charCodeAt(this.pos);
+      if (c === 0x2c) {
+        this.pos += 1;
+        continue;
+      }
+      if (c === 0x7d) {
+        this.pos += 1;
+        return;
+      }
+      this.syntax("expected ',' or '}' in JSON object");
+    }
+  }
+
+  private scanArray(path: string): void {
+    this.pos += 1;
+    this.skipWhitespace();
+    if (this.pos < this.text.length && this.text.charCodeAt(this.pos) === 0x5d) {
+      this.pos += 1;
+      return;
+    }
+    let index = 0;
+    for (;;) {
+      this.scanValue(path + "[" + index + "]");
+      index += 1;
+      this.skipWhitespace();
+      if (this.pos >= this.text.length) this.syntax("unterminated JSON array");
+      const c = this.text.charCodeAt(this.pos);
+      if (c === 0x2c) {
+        this.pos += 1;
+        continue;
+      }
+      if (c === 0x5d) {
+        this.pos += 1;
+        return;
+      }
+      this.syntax("expected ',' or ']' in JSON array");
+    }
+  }
+
+  private scanValue(path: string): void {
+    this.skipWhitespace();
+    if (this.pos >= this.text.length) this.syntax("unexpected end of JSON value");
+    const c = this.text.charCodeAt(this.pos);
+    if (c === 0x7b) {
+      this.scanObject(path);
+      return;
+    }
+    if (c === 0x5b) {
+      this.scanArray(path);
+      return;
+    }
+    if (c === 0x22) {
+      this.scanStringToken();
+      return;
+    }
+    if (c === 0x2d || (c >= 0x30 && c <= 0x39)) {
+      this.scanNumber(path);
+      return;
+    }
+    if (c === 0x74 && this.text.startsWith("true", this.pos)) {
+      this.pos += 4;
+      return;
+    }
+    if (c === 0x66 && this.text.startsWith("false", this.pos)) {
+      this.pos += 5;
+      return;
+    }
+    if (c === 0x6e && this.text.startsWith("null", this.pos)) {
+      this.pos += 4;
+      return;
+    }
+    this.syntax("invalid JSON value");
+  }
+
+  scan(): void {
+    this.skipWhitespace();
+    this.scanValue("$");
+    this.skipWhitespace();
+    if (this.pos !== this.text.length) this.syntax("trailing characters after JSON value");
+  }
+}
+
+function validateStrictJson(text: string): void {
+  new StrictJsonScanner(text).scan();
+}
+
 function parseLine(line: string): Obj {
+  checkFrameDepth(line);
   let parsed: unknown;
   try {
+    validateStrictJson(line);
     parsed = JSON.parse(line);
   } catch (err) {
+    if (err instanceof ProtocolError) throw err;
     throw new ProtocolError("invalid JSON: " + (err instanceof Error ? err.message : String(err)));
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -2032,6 +2309,14 @@ export function encodeChunkedFrame(
   streamId: number | bigint,
   maxFrameBytes: number = MAX_FRAME_BYTES,
 ): string[] {
+  const idStr = typeof streamId === "bigint" ? streamId.toString() : String(streamId);
+  if (!/^(0|[1-9][0-9]*)$/.test(idStr) || (typeof streamId === "number" && Object.is(streamId, -0))) {
+    throw new ProtocolError(`chunk: invalid stream id '${idStr}'`);
+  }
+  const idBig = BigInt(idStr);
+  if (idBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new ProtocolError(`chunk: id ${idStr} exceeds MAX_ID`);
+  }
   const bytes = Buffer.from(frame, "utf8");
   if (bytes.length <= maxFrameBytes) {
     return [frame];
@@ -2043,10 +2328,6 @@ export function encodeChunkedFrame(
   const rawPerChunk = Math.floor(maxB64 / 4) * 3;
   if (rawPerChunk <= 0) {
     throw new ProtocolError(`frame too large: ${bytes.length} bytes exceeds limit ${maxFrameBytes}`);
-  }
-  const idStr = typeof streamId === "bigint" ? streamId.toString() : String(streamId);
-  if (!/^(0|[1-9][0-9]*)$/.test(idStr)) {
-    throw new ProtocolError(`chunk: invalid stream id '${idStr}'`);
   }
   const total = Math.ceil(bytes.length / rawPerChunk);
   if (total > 0xffff_ffff) {
@@ -2115,14 +2396,17 @@ export class FrameReassembler {
     if (byteLen > this.maxFrameBytes) {
       throw new ProtocolError(`frame too large: ${byteLen} bytes exceeds limit ${this.maxFrameBytes}`);
     }
+    checkFrameDepth(line);
     const trimmed = line.trim();
-    if (!trimmed.startsWith("{") || !trimmed.includes('"chunk"')) {
+    if (!trimmed.startsWith("{")) {
       return line;
     }
     let parsed: unknown;
     try {
+      validateStrictJson(trimmed);
       parsed = JSON.parse(trimmed);
-    } catch {
+    } catch (err) {
+      if (err instanceof ProtocolError) throw err;
       // Not valid JSON; let the downstream decoder report the exact parse error.
       return line;
     }

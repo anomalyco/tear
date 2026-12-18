@@ -7,6 +7,7 @@ import {
   MAX_IN_FLIGHT_STREAMS,
   SystemHostDispatcher,
   decodeSystemReply,
+  decodeSystemRequest,
   emptyLog,
   encodeChunkedFrame,
   encodeSystemRequest,
@@ -269,5 +270,110 @@ describe("T28 ChunkEnvelope (>1 MiB frame chunking)", () => {
     await expect(serveSystemOn(dispatcher, linesOf([openReq, ...truncated]), () => {})).rejects.toThrow(
       /truncated chunked frame at EOF/,
     );
+  });
+});
+
+describe("strict protocol decoding", () => {
+  const nestedArray = (depth: number): string => "[".repeat(depth) + "0" + "]".repeat(depth);
+  const actFrameWithRawAction = (rawAction: string): string =>
+    '{"v":4,"id":1,"op":"act","node":"app","nowNs":"0","action":' + rawAction + ',"schedules":{}}';
+
+  test("nesting depth limit 64 is accepted and 65 is rejected", () => {
+    const atLimit = actFrameWithRawAction(nestedArray(63));
+    const overLimit = actFrameWithRawAction(nestedArray(64));
+    const deepAction = actFrameWithRawAction(nestedArray(70));
+
+    expect(() => decodeSystemRequest(atLimit)).not.toThrow();
+    expect(() => new FrameReassembler().pushLine(atLimit)).not.toThrow();
+    expect(() => decodeSystemRequest(overLimit)).toThrow(ProtocolError);
+    expect(() => decodeSystemRequest(overLimit)).toThrow(/too deep/);
+    expect(() => new FrameReassembler().pushLine(overLimit)).toThrow(/too deep/);
+    expect(() => decodeSystemRequest(deepAction)).toThrow(ProtocolError);
+    expect(() => new FrameReassembler().pushLine(deepAction)).toThrow(ProtocolError);
+
+    const replyWithDeepState =
+      '{"v":4,"id":1,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{},"events":[],"done":[],"decisions":{"platform":{"decisions":[],"forced":0},"runtime":{"decisions":[],"forced":0}},"nodes":[],"state":' +
+      nestedArray(64) +
+      "}";
+    expect(() => decodeSystemReply(replyWithDeepState)).toThrow(ProtocolError);
+    expect(() => decodeSystemReply(replyWithDeepState)).toThrow(/too deep/);
+  });
+
+  test("an escaped chunk key is decoded and the payload reassembles", () => {
+    const payload = '{"v":4,"id":9,"op":"close"}\n';
+    const escapedEnvelope =
+      '{"v":4,"chu\\u006ek":{"id":"77","seq":0,"total":1,"data":"' +
+      Buffer.from(payload, "utf8").toString("base64") +
+      '"}}';
+    const reassembler = new FrameReassembler();
+    expect(reassembler.pushLine(escapedEnvelope)).toBe(payload);
+    expect(reassembler.inFlightCount()).toBe(0);
+  });
+
+  test("duplicate object keys are rejected in frames and chunk envelopes", () => {
+    const duplicateV = '{"v":4,"v":4,"id":1,"op":"close"}';
+    const duplicateId = '{"v":4,"id":1,"id":1,"op":"close"}';
+    const duplicateAction = actFrameWithRawAction('{"x":1,"x":2}');
+    const escapedDuplicateAction = actFrameWithRawAction('{"x":1,"\\u0078":2}');
+    for (const line of [duplicateV, duplicateId, duplicateAction, escapedDuplicateAction]) {
+      expect(() => decodeSystemRequest(line)).toThrow(ProtocolError);
+      expect(() => decodeSystemRequest(line)).toThrow(/duplicate/);
+      expect(() => new FrameReassembler().pushLine(line)).toThrow(/duplicate/);
+    }
+
+    const duplicateEnvelopeV =
+      '{"v":4,"v":4,"chunk":{"id":"1","seq":0,"total":1,"data":"YQ=="}}';
+    const duplicateChunkField =
+      '{"v":4,"chunk":{"id":"1","seq":0,"total":1,"total":1,"data":"YQ=="}}';
+    for (const line of [duplicateEnvelopeV, duplicateChunkField]) {
+      expect(() => new FrameReassembler().pushLine(line)).toThrow(ProtocolError);
+      expect(() => new FrameReassembler().pushLine(line)).toThrow(/duplicate/);
+    }
+  });
+
+  test("decoded __proto__ keys are rejected anywhere", () => {
+    const literal = actFrameWithRawAction('{"__proto__":1}');
+    const escaped = actFrameWithRawAction('{"__pro\\u0074o__":1}');
+    for (const line of [literal, escaped]) {
+      expect(() => decodeSystemRequest(line)).toThrow(ProtocolError);
+      expect(() => decodeSystemRequest(line)).toThrow(/__proto__/);
+      expect(() => new FrameReassembler().pushLine(line)).toThrow(/__proto__/);
+    }
+    const replyState = '{"v":4,"id":1,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{},"events":[],"done":[],"decisions":{"platform":{"decisions":[],"forced":0},"runtime":{"decisions":[],"forced":0}},"nodes":[],"state":{"__proto__":1}}';
+    expect(() => decodeSystemReply(replyState)).toThrow(/__proto__/);
+  });
+
+  test("negative zero numbers are rejected and positive zero is accepted", () => {
+    for (const raw of ['{"n":-0}', '{"n":-0.0}', '{"n":-0e3}', '{"n":-1e-999}']) {
+      const line = actFrameWithRawAction(raw);
+      expect(() => decodeSystemRequest(line)).toThrow(ProtocolError);
+      expect(() => decodeSystemRequest(line)).toThrow(/negative zero/);
+      expect(() => new FrameReassembler().pushLine(line)).toThrow(/negative zero/);
+    }
+    expect(decodeSystemRequest(actFrameWithRawAction('{"n":0}')).request).toMatchObject({ action: { n: 0 } });
+  });
+
+  test("chunk envelope integer fields reject float, exponent and negative zero lexemes", () => {
+    const nonCanonical = [
+      '{"v":4.0,"chunk":{"id":"1","seq":0,"total":1,"data":"YQ=="}}',
+      '{"v":4,"chunk":{"id":"1","seq":0.0,"total":1,"data":"YQ=="}}',
+      '{"v":4,"chunk":{"id":"1","seq":0,"total":2e0,"data":"YQ=="}}',
+      '{"v":4,"chunk":{"id":"1","seq":-0,"total":1,"data":"YQ=="}}',
+    ];
+    for (const line of nonCanonical) {
+      expect(() => new FrameReassembler().pushLine(line)).toThrow(ProtocolError);
+      expect(() => new FrameReassembler().pushLine(line)).toThrow(/integer|negative zero/);
+    }
+    expect(new FrameReassembler().pushLine('{"v":4,"chunk":{"id":"1","seq":0,"total":1,"data":"YQ=="}}')).toBe("a");
+  });
+
+  test("encodeChunkedFrame bounds stream ids to MAX_ID", () => {
+    const frame = "x".repeat(1200);
+    const chunks = encodeChunkedFrame(frame, 9007199254740991, 512);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(() => encodeChunkedFrame(frame, 9007199254740992, 512)).toThrow(ProtocolError);
+    expect(() => encodeChunkedFrame(frame, 9007199254740992, 512)).toThrow(/MAX_ID/);
+    expect(() => encodeChunkedFrame(frame, 9007199254740992n, 512)).toThrow(/MAX_ID/);
+    expect(() => encodeChunkedFrame('{"v":4,"id":1,"op":"close"}', 9007199254740992)).toThrow(/MAX_ID/);
   });
 });
