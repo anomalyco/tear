@@ -694,6 +694,9 @@ func decodeRequest(_ line: String) throws -> (id: Int, request: Request) {
                 guard let n = dv.intValue, n >= 1 else {
                     throw ProtocolError("\(op) request: '\(field).depth' must be at least 1", id: id)
                 }
+                guard n <= maxPctDepth else {
+                    throw ProtocolError("\(op) request: '\(field).depth' must be at most \(maxPctDepth)", id: id)
+                }
                 depth = n
             } else {
                 depth = nil

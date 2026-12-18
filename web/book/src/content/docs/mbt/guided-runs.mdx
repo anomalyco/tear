@@ -233,7 +233,7 @@ Rust and Swift hosts serve the same protocol. In Rust, a `Host` implementation o
 | `--max-steps N` | Steps per trial (default: the test's `maxSteps`, else 32). |
 | `--weight KEY=N` | Multiply a choice's weight (repeatable; 0 means only as a last resort). |
 | `--concurrency [LEN]` | Concurrent actions per step (default LEN 3; 0 or 1: none). |
-| `--schedule S` | For hosts that schedule their own tasks: `random`, `pct`, `pct:<depth>`; systems take per-stream pairs. |
+| `--schedule S` | For hosts that schedule their own tasks: `random`, `pct`, `pct:<depth>` (depth 1 to 1024); systems take per-stream pairs. |
 | `--masks skip\|stop\|run` | What to do with `knownBug` steps (default `skip`). |
 | `--keep-going` | Keep running after a failure, collecting distinct identities. |
 | `--quiet-runs N` | With `--keep-going`, stop after N trials with no new identity (single-host tests; a system doesn't take it). |

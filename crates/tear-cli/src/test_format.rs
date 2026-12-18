@@ -4,6 +4,7 @@ use crate::output::{badge, badge_with_masked, Outcome, Verdict};
 use serde_json::{json, Value};
 use tear_mbt_core::guided::{GuidedFailure, GuidedFailureKind, GuidedStep, StepFailure};
 use tear_mbt_core::test::{action_label, Label};
+use tear_mbt_core::MAX_PCT_DEPTH;
 use tear_mbt_core::{ActionSummary, CoverageOutcome, CoverageVerdict, LabelSummary};
 use tear_run::test::{BatchReport, ReplayReport};
 
@@ -257,7 +258,9 @@ pub fn coverage_summary_lines(coverage: &Value) -> Vec<String> {
         .collect()
 }
 
-pub const TEST_HELP: &str = "\
+pub fn test_help() -> String {
+    format!(
+        "\
 tear test — run tests: single-host tests, deterministic systems and components, Rust hosts
 
 USAGE:
@@ -289,7 +292,8 @@ OPTIONS:
   --weight <KEY=N>    Multiply the weight of choices with this action tag or generated-choice
                       name by N (0: only when nothing else is offered; repeatable)
   --schedule <S>      Orders task and database-statement choice points: random, pct or
-                      pct:<depth> (systems: every stream, or stream=strategy pairs)
+                      pct:<depth> with depth 1..={MAX_PCT_DEPTH} (systems: every stream, or
+                      stream=strategy pairs)
   --concurrency [LEN]      Concurrent actions per step (default LEN 3; LEN 0 or 1: none)
   --masks <MODE>      Known bugs: skip (default), stop or run
   --keep-going        Continue after a failure to collect distinct failure identities
@@ -342,7 +346,9 @@ EXAMPLES:
   tear test app.system.ts --record ./rec && tear view ./rec
   tear test shop.tear.ts --test adds --replay tpbt1_...
   tear test --host 'bun run my-host.ts' --replay tpbt1_...
-  tear test examples/counter --plant-bug --shrink tpbt1_...";
+  tear test examples/counter --plant-bug --shrink tpbt1_..."
+    )
+}
 
 /// The replay command for a test as it was found: the target, the test id (named with --test,
 /// so an id that is also a path stays an id), and the flags the run used (bug, rounds, masks,

@@ -12,7 +12,9 @@
 //! that lasts for the rest of the step, as in PCT. This is the same rule as `StepScheduler` in
 //! `@tear/host/effect` and `TearHost`, with the same seeded draws.
 
-use crate::schedule::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog};
+use crate::schedule::{
+    ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, MAX_PCT_DEPTH,
+};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -48,7 +50,8 @@ impl Task {
 pub struct StepSchedulerOptions {
     /// PCT: choice points to expect when the schedule has no `points` (default 8).
     pub pct_expected_points: u32,
-    /// PCT depth when the schedule has no `depth` (default 2: one change point).
+    /// PCT depth when the schedule has no `depth` (default 2: one change point), clamped to
+    /// 1 to [`MAX_PCT_DEPTH`] by [`StepScheduler`].
     pub pct_depth: u32,
 }
 
@@ -99,7 +102,7 @@ impl SplitMix64 {
 /// - no schedule, or a replay without a matching decision: pick 0;
 /// - `random`: pick 0 with probability 1/2, otherwise one of the others uniformly;
 /// - `pct`: pick 0, except at `depth - 1` change points drawn among the first `points` choice
-///   points, where one of the others runs;
+///   points, where one of the others runs; depth is capped at [`MAX_PCT_DEPTH`];
 /// - replay: a decision with `among` applies at the `nth` choice point whose runnable tasks have
 ///   those names and runs `among[pick]`; one without `among` applies at choice point `at`.
 #[derive(Clone, Debug)]
@@ -205,7 +208,7 @@ impl StepScheduler {
         {
             let mut rng = SplitMix64(*seed);
             if *strategy == ScheduleKind::Pct {
-                let depth = depth.unwrap_or(self.opts.pct_depth).max(1);
+                let depth = depth.unwrap_or(self.opts.pct_depth).clamp(1, MAX_PCT_DEPTH);
                 let k = points.unwrap_or(self.opts.pct_expected_points).max(1);
                 for _ in 1..depth {
                     self.change_points.insert(rng.below(u64::from(k)));
@@ -620,6 +623,43 @@ mod tests {
             (random.as_str(), pct.as_str()),
             (MIXED_RANDOM_VECTOR, MIXED_PCT_VECTOR)
         );
+    }
+
+    #[test]
+    fn pct_depth_is_capped_at_max() {
+        assert_eq!(MAX_PCT_DEPTH, 1024);
+        let seed = u64::MAX;
+        let ts = tasks(&["1a", "2", "10", "00", "0"]);
+        let schedule = |depth| strategy(ScheduleKind::Pct, seed, Some(depth), Some(6));
+        let mut capped = StepScheduler::default();
+        let max_ran = drive_ids(&mut capped, Some(schedule(MAX_PCT_DEPTH)), &ts, 12);
+
+        let start = std::time::Instant::now();
+        let mut huge = StepScheduler::default();
+        let huge_ran = drive_ids(&mut huge, Some(schedule(1_000_000)), &ts, 12);
+        let elapsed = start.elapsed();
+        assert_eq!(huge_ran, max_ran);
+        assert_eq!(huge.log(), capped.log());
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "capped begin and picks took {elapsed:?}"
+        );
+
+        let mut raw = StepScheduler::default();
+        raw.begin(Some(schedule(u32::MAX)));
+
+        let opts = StepSchedulerOptions {
+            pct_depth: 1_000_000,
+            ..StepSchedulerOptions::default()
+        };
+        let mut from_opts = StepScheduler::new(opts);
+        let opts_ran = drive_ids(
+            &mut from_opts,
+            Some(strategy(ScheduleKind::Pct, seed, None, Some(6))),
+            &ts,
+            12,
+        );
+        assert_eq!(opts_ran, max_ran);
     }
 
     const RANDOM_VECTOR: &str = "3311311212";

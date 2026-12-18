@@ -9,6 +9,8 @@ crates/tear-pbt/tests/fixtures/*/Cargo.lock
 node_modules/
 .build/
 .tear-failures/
+# Persistent lock file beside a pins manifest.
+.tear.pins.json.lock
 examples/*/dist/
 npm/tear/dist/
 npm/tear/skills/

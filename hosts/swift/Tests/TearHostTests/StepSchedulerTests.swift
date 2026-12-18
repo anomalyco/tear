@@ -68,6 +68,28 @@ final class StepSchedulerTests: XCTestCase {
         XCTAssertEqual(pick(&s, "1", "3"), "1")
     }
 
+    /// The same cap as tear-protocol, the TypeScript scheduler and Kotlin: depths above 1024
+    /// draw as depth 1024, so a direct caller passing a huge depth cannot hang `begin`.
+    func testPctDepthIsCappedAtMax() {
+        XCTAssertEqual(maxPctDepth, 1024)
+        let mixed = ["1a", "2", "10", "00", "0"].map { StepTask(id: $0) }
+        let capped = draws(
+            .strategy(kind: .pct, seed: UInt64.max, depth: maxPctDepth, points: 6, calls: nil),
+            mixed,
+            12
+        )
+        let huge = draws(
+            .strategy(kind: .pct, seed: UInt64.max, depth: 1_000_000, points: 6, calls: nil),
+            mixed,
+            12
+        )
+        XCTAssertEqual(huge, capped)
+        var fromOpts = StepScheduler(StepSchedulerOptions(pctDepth: 1_000_000))
+        fromOpts.begin(.strategy(kind: .pct, seed: UInt64.max, depth: nil, points: 6, calls: nil))
+        let optsDraws = (0..<12).map { _ in mixed[fromOpts.pick(mixed)].id }.joined(separator: ",")
+        XCTAssertEqual(optsDraws, capped)
+    }
+
     /// The same order and the same seeded draws as `tear-protocol`'s
     /// `matches_the_typescript_scheduler_draws` and `test/schedule.test.ts`.
     func testDrawsTheSameMixedAndLeadingZeroIdVectorAsRustAndTypeScript() {

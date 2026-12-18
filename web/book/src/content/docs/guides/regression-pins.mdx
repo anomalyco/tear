@@ -22,6 +22,7 @@ Don't pin a token you haven't shrunk: a long token makes a slow test and a vague
 <FileTree>
 - your-project/
   - tear.pins.json the pinned tokens
+  - .tear.pins.json.lock persistent sibling lock file, safe to commit or ignore
   - tests/
     - tear-regressions/
       - chat-sse-race.dst.test.ts generated, checked in
@@ -71,6 +72,8 @@ Copy the token. If you recorded the run, you can skip the copy: `tear test ... -
 
    The id defaults to `<testId>-<origin>-<token6>`. If another token already uses that id, tear adds `-2`, `-3`, and so on. Use `--id` to name a pin or replace one intentionally.
 
+   `tear pin` holds an exclusive lock on a persistent hidden sibling file, `.tear.pins.json.lock`, while it reads, updates and saves the manifest. The file is safe to commit or ignore. Don't delete it while a pin update might be running: waiters coordinate through the lock file's inode, and replacing the file would let two updates run at once.
+
 2. **Read the manifest.**
 
    ```json title="tear.pins.json"
@@ -93,6 +96,8 @@ Copy the token. If you recorded the run, you can skip the copy: `tear test ... -
 
    `kind` is `bug` when the replay fails and `property` when it passes; `--kind` sets it yourself. `runner` and `outDir` are defaults for the whole manifest, set with `--runner` and `--out-dir` when the file is created. Paths in `file` are relative to the manifest.
 
+   Every pin must resolve to a distinct output path once `out`, `outDir`, `--out-dir` and `--pin-out` are applied, including absolute paths and symlinks. Two pins that collide, including paths differing only in letter case on macOS or Windows, are rejected with exit 3.
+
    A `property` pin is a passing witness: a run you found interesting (a deep stream, a rare branch) that must keep passing. It exports to the same static test, with no planted bug.
 
 3. **List and remove.**
@@ -108,6 +113,8 @@ Copy the token. If you recorded the run, you can skip the copy: `tear test ... -
    ```
 
    The manifest stays sorted by id, so reviews see one entry added or removed.
+
+   Symlinks are followed, not replaced. If `tear.pins.json` (or the path passed to `--pins`), a generated output file or the path passed to `tear export --out` is a symlink, tear updates the target file and leaves the link in place; a dangling link's target file is created. Pin locks use the manifest's resolved target path, so a symlinked alias and the real manifest share one `.tear.pins.json.lock` beside the target.
 
 </Steps>
 

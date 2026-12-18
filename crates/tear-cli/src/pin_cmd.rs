@@ -4,10 +4,11 @@ use crate::export_cmd::{
     canonicalize_best_effort, generate_export, is_system_file, reject_host_target,
     reject_native_target, ExportOpts, Runner,
 };
+use crate::file_safety::{atomic_write, exclusive_lock, lock_sibling_path, resolve_path_identity};
 use crate::output::{CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -208,6 +209,8 @@ impl PinsManifest {
                 )));
             }
         }
+        let manifest_dir = manifest_dir_of(path)?;
+        manifest.validate_unique_out_paths(path, &manifest_dir, None)?;
         Ok(manifest)
     }
 
@@ -217,6 +220,51 @@ impl PinsManifest {
         } else {
             Ok(Self::default())
         }
+    }
+
+    /// Rejects two pins that resolve to the same output test file. Comparing
+    /// canonical paths folds relative segments, absolute paths, and symlinks;
+    /// on case-insensitive platforms it also folds letter case.
+    pub fn validate_unique_out_paths(
+        &self,
+        manifest_path: &Path,
+        manifest_dir: &Path,
+        out_dir_override: Option<&Path>,
+    ) -> CliResult<()> {
+        self.validate_unique_out_paths_with_case_fold(
+            manifest_path,
+            manifest_dir,
+            out_dir_override,
+            platform_case_folds_paths(),
+        )
+    }
+
+    fn validate_unique_out_paths_with_case_fold(
+        &self,
+        manifest_path: &Path,
+        manifest_dir: &Path,
+        out_dir_override: Option<&Path>,
+        case_fold: bool,
+    ) -> CliResult<()> {
+        let out_dir = match out_dir_override {
+            Some(dir) => dir.to_path_buf(),
+            None => resolve_manifest_rel(manifest_dir, &self.out_dir),
+        };
+        let mut seen: HashMap<PathBuf, &str> = HashMap::new();
+        for pin in &self.pins {
+            let out_path = resolve_pin_out(manifest_dir, &out_dir, pin);
+            let key = duplicate_output_key(&out_path, case_fold)?;
+            if let Some(previous) = seen.insert(key, pin.id.as_str()) {
+                return Err(CliError::new(format!(
+                    "duplicate resolved output path {} for pins {:?} and {:?} in {}",
+                    out_path.display(),
+                    previous,
+                    pin.id,
+                    manifest_path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The token prefix includes the format header, so even unrelated witnesses can have
@@ -262,17 +310,30 @@ impl PinsManifest {
 
     pub fn save(&mut self, path: &Path) -> CliResult<()> {
         self.pins.sort_by(|a, b| a.id.cmp(&b.id));
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| CliError::new(format!("failed creating {}: {e}", parent.display())))?;
-        }
+        let manifest_dir = manifest_dir_of(path)?;
+        self.validate_unique_out_paths(path, &manifest_dir, None)?;
         let mut text = serde_json::to_string_pretty(self)
             .map_err(|e| CliError::new(format!("failed serializing pins manifest: {e}")))?;
         text.push('\n');
-        fs::write(path, text.as_bytes())
-            .map_err(|e| CliError::new(format!("failed writing {}: {e}", path.display())))?;
+        atomic_write(path, text.as_bytes())?;
         Ok(())
     }
+}
+
+/// Serializes calls that load, update, and save one pins manifest. The lock is
+/// held from the load through the atomic save, so a waiter reloads the latest
+/// manifest instead of overwriting another process's pin.
+fn update_pins_manifest<T>(
+    path: &Path,
+    load: impl FnOnce(&Path) -> CliResult<PinsManifest>,
+    update: impl FnOnce(&mut PinsManifest) -> CliResult<T>,
+) -> CliResult<T> {
+    let lock_path = lock_sibling_path(path)?;
+    let _lock = exclusive_lock(&lock_path)?;
+    let mut manifest = load(path)?;
+    let result = update(&mut manifest)?;
+    manifest.save(path)?;
+    Ok(result)
 }
 
 pub fn validate_pin_id(id: &str) -> CliResult<()> {
@@ -373,6 +434,21 @@ fn push_conditions(dst: &mut Vec<String>, raw: &str) {
     }
 }
 
+/// macOS and Windows usually use case-insensitive filesystems, so paths that
+/// differ only in letter case name the same output file there.
+fn platform_case_folds_paths() -> bool {
+    cfg!(any(target_os = "macos", windows))
+}
+
+fn duplicate_output_key(path: &Path, case_fold: bool) -> CliResult<PathBuf> {
+    let canonical = resolve_path_identity(path)?;
+    if case_fold {
+        Ok(PathBuf::from(canonical.to_string_lossy().to_lowercase()))
+    } else {
+        Ok(canonical)
+    }
+}
+
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
@@ -454,6 +530,16 @@ pub fn resolve_manifest_rel(manifest_dir: &Path, rel: &str) -> PathBuf {
         p.to_path_buf()
     } else {
         normalize_path(&manifest_dir.join(p))
+    }
+}
+
+/// The output file for one pin, matching `tear export --pins`: an explicit
+/// `out` is relative to the manifest directory, otherwise the id names a file
+/// inside the effective output directory.
+pub fn resolve_pin_out(manifest_dir: &Path, out_dir: &Path, pin: &PinEntry) -> PathBuf {
+    match &pin.out {
+        Some(explicit) => normalize_path(&resolve_manifest_rel(manifest_dir, explicit)),
+        None => normalize_path(&out_dir.join(format!("{}.dst.test.ts", pin.id))),
     }
 }
 
@@ -1043,45 +1129,47 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                 None
             };
 
-            let mut manifest = PinsManifest::load_or_default(&pins_path)?;
-            if let Some(r) = runner {
-                manifest.runner = r.as_str().to_owned();
-            }
-            if let Some(od) = out_dir {
-                manifest.out_dir = od;
-            }
-
-            let mut entry = PinEntry {
-                id: pin_id,
-                kind: resolved_kind,
-                file: stored_file,
-                token,
-                test: if is_system_file(&file) { None } else { test },
-                title,
-                bug: stored_bug,
-                rounds: rounds.then_some(true),
-                round_max_len,
-                conditions,
-                out: stored_pin_out,
-                recording: stored_recording,
-            };
-
-            if automatic {
-                entry.id = manifest.available_id(&entry);
-            }
-            let action_word =
-                if let Some(existing) = manifest.pins.iter_mut().find(|p| p.id == entry.id) {
-                    if entry.out.is_none() {
-                        entry.out.clone_from(&existing.out);
+            let (action_word, entry) =
+                update_pins_manifest(&pins_path, PinsManifest::load_or_default, |manifest| {
+                    if let Some(r) = runner {
+                        manifest.runner = r.as_str().to_owned();
                     }
-                    *existing = entry.clone();
-                    "updated"
-                } else {
-                    manifest.pins.push(entry.clone());
-                    "pinned"
-                };
+                    if let Some(od) = out_dir {
+                        manifest.out_dir = od;
+                    }
 
-            manifest.save(&pins_path)?;
+                    let mut entry = PinEntry {
+                        id: pin_id,
+                        kind: resolved_kind,
+                        file: stored_file,
+                        token,
+                        test: if is_system_file(&file) { None } else { test },
+                        title,
+                        bug: stored_bug,
+                        rounds: rounds.then_some(true),
+                        round_max_len,
+                        conditions,
+                        out: stored_pin_out,
+                        recording: stored_recording,
+                    };
+
+                    if automatic {
+                        entry.id = manifest.available_id(&entry);
+                    }
+                    let action_word = if let Some(existing) =
+                        manifest.pins.iter_mut().find(|p| p.id == entry.id)
+                    {
+                        if entry.out.is_none() {
+                            entry.out.clone_from(&existing.out);
+                        }
+                        *existing = entry.clone();
+                        "updated"
+                    } else {
+                        manifest.pins.push(entry.clone());
+                        "pinned"
+                    };
+                    Ok((action_word, entry))
+                })?;
 
             let human = format!(
                 "{action_word} {} ({}, {}, {} steps) in {}",
@@ -1154,22 +1242,23 @@ fn run_list(pins_path: &Path) -> CliResult<Outcome> {
 }
 
 fn run_remove(pins_path: &Path, id: &str) -> CliResult<Outcome> {
-    let mut manifest = PinsManifest::load(pins_path)?;
-    let before = manifest.pins.len();
-    manifest.pins.retain(|p| p.id != id);
-    if manifest.pins.len() == before {
-        let available: Vec<&str> = manifest.pins.iter().map(|p| p.id.as_str()).collect();
-        return Err(CliError::new(format!(
-            "pin {id:?} not found in {} (available: {})",
-            pins_path.display(),
-            if available.is_empty() {
-                "<none>".to_owned()
-            } else {
-                available.join(", ")
-            }
-        )));
-    }
-    manifest.save(pins_path)?;
+    let remaining = update_pins_manifest(pins_path, PinsManifest::load, |manifest| {
+        let before = manifest.pins.len();
+        manifest.pins.retain(|p| p.id != id);
+        if manifest.pins.len() == before {
+            let available: Vec<&str> = manifest.pins.iter().map(|p| p.id.as_str()).collect();
+            return Err(CliError::new(format!(
+                "pin {id:?} not found in {} (available: {})",
+                pins_path.display(),
+                if available.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    available.join(", ")
+                }
+            )));
+        }
+        Ok(manifest.pins.len())
+    })?;
     Ok(Outcome::Result {
         verdict: Verdict::Pass,
         human: format!("removed pin {id} from {}", pins_path.display()),
@@ -1177,7 +1266,7 @@ fn run_remove(pins_path: &Path, id: &str) -> CliResult<Outcome> {
             "action": "removed",
             "id": id,
             "pinsPath": pins_path.to_string_lossy(),
-            "remaining": manifest.pins.len(),
+            "remaining": remaining,
         }),
     })
 }
@@ -1233,6 +1322,340 @@ mod tests {
         assert!(s_bool.contains(r#""bug":true"#));
         let s_named = serde_json::to_string(&entry_named).unwrap();
         assert!(s_named.contains(r#""bug":"late-chunk""#));
+    }
+
+    fn pin_entry(id: &str) -> PinEntry {
+        PinEntry {
+            id: id.to_owned(),
+            kind: PinKind::Bug,
+            file: "counter.tear.ts".to_owned(),
+            token: "tpbt1_AAAA".to_owned(),
+            test: Some("counter-ts".to_owned()),
+            title: None,
+            bug: Some(PinBug::Default(true)),
+            rounds: None,
+            round_max_len: None,
+            conditions: Vec::new(),
+            out: None,
+            recording: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_manifest_update_keeps_the_link_and_changes_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("tear.pins.json");
+        let mut initial = PinsManifest::default();
+        initial.pins.push(pin_entry("aaa"));
+        initial.save(&real).unwrap();
+        let alias = dir.path().join("alias.pins.json");
+        std::os::unix::fs::symlink("tear.pins.json", &alias).unwrap();
+        let before = fs::read(&real).unwrap();
+
+        update_pins_manifest(&alias, PinsManifest::load_or_default, |manifest| {
+            manifest.pins.push(pin_entry("bbb"));
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&alias)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "saving through a symlinked manifest replaced the link"
+        );
+        assert_eq!(
+            fs::read_link(&alias).unwrap(),
+            PathBuf::from("tear.pins.json")
+        );
+        assert_ne!(fs::read(&real).unwrap(), before);
+        let ids: Vec<String> = PinsManifest::load(&real)
+            .unwrap()
+            .pins
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, vec!["aaa", "bbb"]);
+        assert!(
+            dir.path().join(".tear.pins.json.lock").exists(),
+            "the lock file was not beside the real manifest"
+        );
+        assert!(
+            !dir.path().join(".alias.pins.json.lock").exists(),
+            "the alias created a second lock file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locked_update_through_alias_waits_for_real_manifest_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("tear.pins.json");
+        let mut initial = PinsManifest::default();
+        initial.pins.push(pin_entry("aaa"));
+        initial.save(&real).unwrap();
+        let alias = dir.path().join("alias.pins.json");
+        std::os::unix::fs::symlink("tear.pins.json", &alias).unwrap();
+        let held = exclusive_lock(&lock_sibling_path(&real).unwrap()).unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let update_alias = alias.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            update_pins_manifest(&update_alias, PinsManifest::load_or_default, |manifest| {
+                entered_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                manifest.pins.push(pin_entry("ccc"));
+                Ok(())
+            })
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let entered_early = entered_rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_ok();
+
+        let mut external = PinsManifest::load(&real).unwrap();
+        external.pins.push(pin_entry("bbb"));
+        external.save(&real).unwrap();
+        let _ = go_tx.send(());
+        drop(held);
+
+        worker.join().unwrap().unwrap();
+        assert!(
+            !entered_early,
+            "an update through a symlink alias entered while the real manifest lock was held"
+        );
+        assert!(fs::symlink_metadata(&alias)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let final_manifest = PinsManifest::load(&real).unwrap();
+        let ids: Vec<&str> = final_manifest.pins.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["aaa", "bbb", "ccc"],
+            "the alias update did not serialize with the real manifest lock"
+        );
+    }
+
+    #[test]
+    fn locked_update_waits_and_reloads_before_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tear.pins.json");
+        let mut initial = PinsManifest::default();
+        initial.pins.push(pin_entry("aaa"));
+        initial.save(&path).unwrap();
+
+        let lock_path = crate::file_safety::lock_sibling_path(&path).unwrap();
+        let held = crate::file_safety::exclusive_lock(&lock_path).unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let update_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            update_pins_manifest(&update_path, PinsManifest::load_or_default, |manifest| {
+                entered_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                manifest.pins.push(pin_entry("ccc"));
+                Ok(())
+            })
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let entered_early = entered_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok();
+
+        let mut external = PinsManifest::load(&path).unwrap();
+        external.pins.push(pin_entry("bbb"));
+        external.save(&path).unwrap();
+        let _ = go_tx.send(());
+        drop(held);
+
+        worker.join().unwrap().unwrap();
+        assert!(
+            !entered_early,
+            "an update entered its callback while another holder had the pins lock"
+        );
+        let final_manifest = PinsManifest::load(&path).unwrap();
+        let ids: Vec<&str> = final_manifest.pins.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["aaa", "bbb", "ccc"],
+            "the waiting update did not reload the manifest written under the lock"
+        );
+    }
+
+    #[test]
+    fn concurrent_locked_updates_keep_every_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tear.pins.json");
+        let mut initial = PinsManifest::default();
+        initial.pins.push(pin_entry("base"));
+        initial.save(&path).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut workers = Vec::new();
+        for worker in 0..4 {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..2 {
+                    let id = format!("pin-{worker}-{round}");
+                    update_pins_manifest(&path, PinsManifest::load_or_default, |manifest| {
+                        manifest.pins.push(pin_entry(&id));
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let final_manifest = PinsManifest::load(&path).unwrap();
+        let ids: BTreeSet<&str> = final_manifest.pins.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(final_manifest.pins.len(), 9, "{ids:?}");
+        assert!(ids.contains("base"), "{ids:?}");
+        for worker in 0..4 {
+            for round in 0..2 {
+                let id = format!("pin-{worker}-{round}");
+                assert!(ids.contains(id.as_str()), "missing {id}: {ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_load_rejects_duplicate_resolved_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tear.pins.json");
+
+        let mut first = pin_entry("aaa-pin");
+        first.out = Some("./same.dst.test.ts".to_owned());
+        let mut second = pin_entry("bbb-pin");
+        second.out = Some("sub/../same.dst.test.ts".to_owned());
+        let relative = PinsManifest {
+            out_dir: "out".to_owned(),
+            pins: vec![first, second],
+            ..Default::default()
+        };
+        fs::write(&path, serde_json::to_string(&relative).unwrap()).unwrap();
+        let err = PinsManifest::load(&path).unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        assert!(err.message.contains("same.dst.test.ts"), "{}", err.message);
+
+        let default_pin = pin_entry("same");
+        let mut explicit_pin = pin_entry("other");
+        explicit_pin.out = Some("out/same.dst.test.ts".to_owned());
+        let default_and_explicit = PinsManifest {
+            out_dir: "out".to_owned(),
+            pins: vec![default_pin, explicit_pin],
+            ..Default::default()
+        };
+        fs::write(&path, serde_json::to_string(&default_and_explicit).unwrap()).unwrap();
+        let err = PinsManifest::load(&path).unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        assert!(err.message.contains("same.dst.test.ts"), "{}", err.message);
+
+        let absolute = dir.path().join("out").join("abs.dst.test.ts");
+        let mut from_absolute = pin_entry("from-absolute");
+        from_absolute.out = Some(absolute.to_string_lossy().into_owned());
+        let mut from_relative = pin_entry("from-relative");
+        from_relative.out = Some("out/./abs.dst.test.ts".to_owned());
+        let absolute_and_relative = PinsManifest {
+            out_dir: "out".to_owned(),
+            pins: vec![from_absolute, from_relative],
+            ..Default::default()
+        };
+        fs::write(
+            &path,
+            serde_json::to_string(&absolute_and_relative).unwrap(),
+        )
+        .unwrap();
+        let err = PinsManifest::load(&path).unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        assert!(err.message.contains("abs.dst.test.ts"), "{}", err.message);
+
+        // An out-dir override can create a collision that the manifest's own
+        // outDir does not.
+        let mut explicit = pin_entry("explicit");
+        explicit.out = Some("custom/plain.dst.test.ts".to_owned());
+        let implicit = pin_entry("plain");
+        let override_collision = PinsManifest {
+            out_dir: "default-out".to_owned(),
+            pins: vec![explicit, implicit],
+            ..Default::default()
+        };
+        let manifest_dir = dir.path();
+        override_collision
+            .validate_unique_out_paths(&path, manifest_dir, None)
+            .unwrap();
+        let override_dir = manifest_dir.join("custom");
+        let err = override_collision
+            .validate_unique_out_paths(&path, manifest_dir, Some(&override_dir))
+            .unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        assert!(err.message.contains("plain.dst.test.ts"), "{}", err.message);
+    }
+
+    #[test]
+    fn duplicate_output_paths_fold_case_when_case_fold_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tear.pins.json");
+        let mut upper = pin_entry("upper");
+        upper.out = Some("out/Foo.dst.test.ts".to_owned());
+        let mut lower = pin_entry("lower");
+        lower.out = Some("out/foo.dst.test.ts".to_owned());
+        let manifest = PinsManifest {
+            out_dir: "out".to_owned(),
+            pins: vec![upper, lower],
+            ..Default::default()
+        };
+
+        manifest
+            .validate_unique_out_paths_with_case_fold(&path, dir.path(), None, false)
+            .expect("case-sensitive paths that differ only by case are distinct");
+        let err = manifest
+            .validate_unique_out_paths_with_case_fold(&path, dir.path(), None, true)
+            .unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        assert!(
+            err.message.contains("Foo.dst.test.ts") || err.message.contains("foo.dst.test.ts"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn manifest_save_rejects_duplicate_outputs_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tear.pins.json");
+        let mut manifest = PinsManifest::default();
+        let mut first = pin_entry("first");
+        first.out = Some("shared.dst.test.ts".to_owned());
+        manifest.pins.push(first);
+        manifest.save(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let mut second = pin_entry("second");
+        second.out = Some("./shared.dst.test.ts".to_owned());
+        manifest.pins.push(second);
+        let err = manifest.save(&path).unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]

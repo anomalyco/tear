@@ -3,8 +3,14 @@ import * as Effect from "effect/Effect";
 import { type Host, type HostScheduler, type Schedule, type Test, host, serveTestsOn } from "../src/index.ts";
 import { decodeSystemRequest } from "../src/system/protocol.ts";
 import { T0, act, close, fromLines, open, replies, reply, settle, turn } from "./wire.ts";
-import { StepScheduler, addressed, type StepSchedulerOptions, type TaskRef } from "../src/schedule.ts";
-import type { ReplayDecision, ScheduleDecision, ScheduleLog } from "../src/protocol.ts";
+import {
+    MAX_PCT_DEPTH,
+    StepScheduler,
+    addressed,
+    type StepSchedulerOptions,
+    type TaskRef,
+} from "../src/schedule.ts";
+import { type ReplayDecision, type ScheduleDecision, type ScheduleLog } from "../src/protocol.ts";
 import { SplitMix64 } from "../src/effect/prng.ts";
 import { EffectHostScheduler, labelTask } from "../src/effect/index.ts";
 
@@ -58,6 +64,28 @@ describe("StepScheduler", () => {
     expect(
       driveIds(s, { strategy: "pct", seed: (1n << 64n) - 1n, depth: 3, points: 6 }, mixed, 10).join(","),
     ).toBe("0,0,2,1a,2,2,2,2,2,2");
+  });
+
+  test("caps PCT depth at MAX_PCT_DEPTH", () => {
+    const seed = (1n << 64n) - 1n;
+    const ts = tasks("1a", "2", "10", "00", "0");
+    const capped: Schedule = { strategy: "pct", seed, depth: MAX_PCT_DEPTH, points: 6 };
+    const huge: Schedule = { strategy: "pct", seed, depth: 1_000_000, points: 6 };
+    const cappedRun = driveIds(new StepScheduler(), capped, ts, 12);
+    const start = Date.now();
+    const hugeRun = driveIds(new StepScheduler(), huge, ts, 12);
+    const elapsed = Date.now() - start;
+    expect(MAX_PCT_DEPTH).toBe(1024);
+    expect(hugeRun).toEqual(cappedRun);
+    expect(elapsed).toBeLessThan(500);
+    // Options defaulting to a huge depth clamp the same way.
+    const fromOpts = driveIds(
+      new StepScheduler({ pctDepth: 1_000_000 }),
+      { strategy: "pct", seed, points: 6 },
+      ts,
+      12,
+    );
+    expect(fromOpts).toEqual(cappedRun);
   });
 
   test("a later request of the same step continues its strategy; a new step starts it over", () => {

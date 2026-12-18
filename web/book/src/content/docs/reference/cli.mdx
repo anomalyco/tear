@@ -141,7 +141,7 @@ Otherwise, with no positional at all, tear finds the tests under the current dir
 | `--seeds <A..B>` | — | Every seed in the inclusive range, each with `--runs` trials (default `50`). Cannot be combined with `--seed`. |
 | `--max-steps <N>` | the test's `maxSteps`, else `32` | Maximum steps per trial. |
 | `--weight <KEY=N>` | — | Multiply the weight of choices whose action tag or generated-choice name is `KEY` by `N`. `N=0` offers it only when nothing else is. Repeatable. |
-| `--schedule <S>` | none (the host's default order) | `random`, `pct` or `pct:<depth>`. A single-host test applies it to both its streams, `runtime:app` (the app's tasks) and `db:app` (its database statements). For a system, a strategy for every stream or `stream=strategy` pairs, such as `switch=pct,runtime=default,platform=none,db:server=pct`; `default` records the default order, `none` sends no schedule. |
+| `--schedule <S>` | none (the host's default order) | `random`, `pct` or `pct:<depth>`, where `depth` is an integer from 1 to 1024 (default 2). A single-host test applies it to both its streams, `runtime:app` (the app's tasks) and `db:app` (its database statements). For a system, a strategy for every stream or `stream=strategy` pairs, such as `switch=pct,runtime=default,platform=none,db:server=pct`; `default` records the default order, `none` sends no schedule. |
 | `--concurrency [LEN]` | `3` when the flag is bare | Concurrent actions per step; `0` or `1` means none. Overrides the test's `concurrency`. |
 | `--masks <MODE>` | `skip` | What a `knownBug(name)` does: `skip` ends the trial cleanly and counts it (the verdict says `PASS (masked)`), `stop` does the same and stops the batch, `run` fails with `known-bug:{name}`. |
 | `--keep-going` | off | Continue after a failure to collect every distinct failure identity. |
@@ -340,6 +340,8 @@ tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
 
 `--check` exits 1 when a generated file is missing or stale; every other export error exits 3. The generated test imports the original target module, finds the test by id, opens it with `openTest` (a local-host test), `openSystem` (a process-host test) or `openComponent` (a component), and replays the recorded actions. Assertions inside `act`, `reply` and `check` run again, so the regression fails on the bug and passes when fixed.
 
+`tear export` writes an output file atomically through a sibling temp file and rename. Symlinks are followed, not replaced: if `--out` or a pins manifest is a symlink, the target file is updated and the link stays in place; a dangling link's target file is created. `--pins` requires every pin to resolve to a distinct output path after manifest `out`, `outDir`, `--out-dir` and symlink resolution. Collisions exit 3 before anything is written or pruned, and paths differing only in letter case collide on macOS and Windows.
+
 ```sh
 tear export examples/query-cache-ts/gc.tear.ts --plant-bug --replay tpbt1_... --out gc.dst.test.ts
 tear export examples/two-host-race/chat.system.ts --plant-bug --replay tpbt1_... --runner jest
@@ -384,6 +386,8 @@ tear pin examples/two-host-race/chat.system.ts tpbt1_... --plant-bug --id chat-a
 tear pin list
 tear export --pins --check
 ```
+
+`tear pin` serializes concurrent updates with an exclusive lock on the persistent hidden sibling `.tear.pins.json.lock` beside the manifest's resolved target path, so a symlinked alias and the real manifest share one lock. That file is safe to commit or ignore; don't delete it while a pin update might be running, because waiters rely on its inode. Every pin must resolve to a distinct output path after `out`, `outDir`, `--out-dir`, `--pin-out`, absolute paths and symlinks; collisions (including paths differing only in letter case on macOS and Windows) exit 3. Manifest symlinks are followed: updates replace the target file and keep the link.
 
 ## tear view
 

@@ -1,5 +1,6 @@
 import { SplitMix64 } from "./effect/prng.ts";
-import type { ReplayDecision, Schedule, ScheduleDecision, ScheduleLog } from "./protocol.ts";
+import { MAX_PCT_DEPTH, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "./protocol.ts";
+export { MAX_PCT_DEPTH } from "./protocol.ts";
 
 /** A runnable task as the host's runtime reports it: an opaque id, and an optional stable label. */
 export interface TaskRef {
@@ -105,7 +106,7 @@ function buildReplayIndex(replay: readonly ReplayDecision[]): ReplayIndex {
  * - no schedule, or a replay without a matching decision: pick 0;
  * - `random`: pick 0 with probability 1/2, otherwise one of the others uniformly;
  * - `pct`: pick 0, except at `depth - 1` change points drawn among the first `points` choice
- *   points, where one of the others runs;
+ *   points, where one of the others runs; depth is capped at `MAX_PCT_DEPTH`;
  * - replay: a decision with `among` applies at the `nth` choice point whose runnable tasks have
  *   those names and runs `among[pick]`; one without `among` applies at choice point `at`.
  */
@@ -176,7 +177,7 @@ export class StepScheduler {
     if (schedule && "strategy" in schedule) {
       this.rng = new SplitMix64(schedule.seed);
       if (schedule.strategy === "pct") {
-        const depth = Math.max(1, schedule.depth ?? this.opts.pctDepth ?? 2);
+        const depth = Math.min(MAX_PCT_DEPTH, Math.max(1, schedule.depth ?? this.opts.pctDepth ?? 2));
         const k = Math.max(1, schedule.points ?? this.opts.pctExpectedPoints ?? 8);
         for (let i = 1; i < depth; i++) {
           this.changePoints.add(Number(this.rng.below(BigInt(k))));

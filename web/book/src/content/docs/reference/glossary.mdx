@@ -83,7 +83,7 @@ Short definitions of the terms used across this book, in alphabetical order. Eac
 
 **PostgreSQL server.** The unmodified PostgreSQL server a PostgreSQL proxy host starts for its host process: found through `TEAR_POSTGRES` or the `binary` option, version 16 or newer, with a database for each trial. See [Database races](/tear-docs/mbt/databases/).
 
-**PCT.** Probabilistic concurrency testing: a schedule that deviates at a bounded number of choice points drawn early in a step. `--schedule pct` or `pct:<depth>`. See [Schedules](/tear-docs/mbt/hosts/).
+**PCT.** Probabilistic concurrency testing: a schedule that deviates at a bounded number of choice points drawn early in a step. `--schedule pct` or `pct:<depth>` (depth 1 to 1024). See [Schedules](/tear-docs/mbt/hosts/).
 
 **Property test.** A single-input test of the form "for all generated inputs, this holds", from `@anomaly/tear/pbt`, `tear-pbt` or `TearPBT`. No app, no scheduler, no stateful sequence. See [Property-based testing](/tear-docs/pbt/overview/).
 

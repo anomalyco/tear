@@ -4,6 +4,13 @@
  */
 
 /**
+ * The largest PCT `depth` accepted on the wire (change points + 1): 1024, matching
+ * `tear-protocol`'s `MAX_PCT_DEPTH`. Larger depths are rejected by the wire codecs and clamped by
+ * host schedulers.
+ */
+export const MAX_PCT_DEPTH = 1024;
+
+/**
  * One recorded deviation. With `among`, addressed by label: at the `nth` choice point whose
  * runnable tasks are named `among` (as a multiset), run `among[pick]`. Without it, addressed by
  * index: at choice point `at`, run the task at index `pick` of the default order.

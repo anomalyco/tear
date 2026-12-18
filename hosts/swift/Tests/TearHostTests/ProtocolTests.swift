@@ -393,6 +393,16 @@ final class ProtocolTests: XCTestCase {
         }
     }
 
+    func testSchedulesBoundPctDepth() throws {
+        let prefix = #"{"v":4,"id":2,"op":"act","node":"app","nowNs":"1","action":null,"schedules":{"runtime":{"strategy":"pct","seed":"1","depth":"#
+        _ = try request(prefix + "\(maxPctDepth)}}}")
+        for depth in [maxPctDepth + 1, 2_147_483_648, 4_294_967_295] {
+            XCTAssertThrowsError(try request(prefix + "\(depth)}}}")) { error in
+                XCTAssertTrue("\(error)".contains("at most \(maxPctDepth)"), "\(error)")
+            }
+        }
+    }
+
     func testChunkEnvelopesAreVersionFour() throws {
         let frame = String(repeating: "x", count: 600) + "\n"
         let lines = try encodeChunkedFrame(frame, streamId: 1, maxFrameBytes: 200)

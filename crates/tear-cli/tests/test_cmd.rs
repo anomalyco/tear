@@ -1712,6 +1712,31 @@ fn usage_errors_name_the_flag_and_the_command() {
     assert!(said(&both).contains("--plant-bug"), "{}", said(&both));
 }
 
+#[test]
+fn a_pct_depth_above_max_is_a_usage_error_before_running() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    for bad in ["pct:1025", "pct:4294967295"] {
+        let out = project.tear(&["test", "counter.tear.ts", "--schedule", bad, "--runs", "1"]);
+        let text = said(&out);
+        assert_eq!(out.status.code(), Some(3), "{bad}: {text}");
+        assert!(out.stdout.is_empty(), "a usage error, not a report: {text}");
+        assert!(text.contains("--schedule"), "{bad}: {text}");
+        assert!(text.contains("pct:<depth>"), "{bad}: {text}");
+        assert!(text.contains("1024"), "{bad}: {text}");
+    }
+    // The maximum depth itself is accepted and runs.
+    let out = project.tear(&[
+        "test",
+        "counter.tear.ts",
+        "--schedule",
+        "pct:1024",
+        "--runs",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+}
+
 /// A replay token holds at most 16384 steps, so a longer --max-steps used to run a whole trial
 /// and then panic encoding its token, printing no report even with --json. It is now refused
 /// before any trial runs, like any other bad flag; the limit itself is still accepted.

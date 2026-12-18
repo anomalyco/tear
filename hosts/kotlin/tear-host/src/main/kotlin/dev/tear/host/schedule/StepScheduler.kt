@@ -179,7 +179,7 @@ class StepScheduler(
             // in the Rust and TypeScript schedulers.
             val random = SplitMix64(strategy.seed)
             if (strategy.strategy == ScheduleKind.PCT) {
-                val depth = (strategy.depth ?: opts.pctDepth).coerceAtLeast(1)
+                val depth = (strategy.depth ?: opts.pctDepth).coerceIn(1, MAX_PCT_DEPTH)
                 val points = (strategy.points ?: opts.pctExpectedPoints).coerceAtLeast(1)
                 for (i in 1 until depth) {
                     changePoints.add(random.below(points.toULong()))

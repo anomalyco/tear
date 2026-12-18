@@ -4,7 +4,7 @@
  * (`@tear/host/system`, `@tear/host/js`, `@tear/host/effect`) over the host protocol v4.
  */
 export { type Channel, type Dialed, channelFds, dial, openChannel, serveChannel } from "./channel.ts";
-export { ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "./protocol.ts";
+export { MAX_PCT_DEPTH, ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "./protocol.ts";
 export type { CollectLabel, CoverRequirement } from "./system/protocol.ts";
 export type { TimerKind, VirtualHostClock } from "./virtual-clock.ts";
 export { TASK_EPOCH_MS, TaskHostScheduler, type TaskHostSchedulerOptions } from "./tasks.ts";

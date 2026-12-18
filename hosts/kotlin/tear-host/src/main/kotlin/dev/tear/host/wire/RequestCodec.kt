@@ -5,6 +5,7 @@ import dev.tear.host.json.JsonObject
 import dev.tear.host.json.JsonParseException
 import dev.tear.host.json.JsonParser
 import dev.tear.host.json.JsonValue
+import dev.tear.host.schedule.MAX_PCT_DEPTH
 import dev.tear.host.schedule.ReplayDecision
 import dev.tear.host.schedule.Schedule
 import dev.tear.host.schedule.ScheduleKind
@@ -362,7 +363,7 @@ object RequestCodec {
             return Schedule.Strategy(
                 strategy = kind,
                 seed = seed,
-                depth = optionalPositive(obj, "depth", field, id),
+                depth = optionalDepth(obj, field, id),
                 points = optionalPositive(obj, "points", field, id),
                 calls = calls,
             )
@@ -406,6 +407,18 @@ object RequestCodec {
             null
         }
         return ReplayDecision(at = atValue, pick = pick, among = among, nth = nth)
+    }
+
+    private fun optionalDepth(obj: JsonObject, field: String, id: Long): Int? {
+        val entry = obj.entries["depth"] ?: return null
+        if (entry == JsonNull) return null
+        val value = entry.asLong()
+            ?: refuse(id, "'" + field + ".depth' must be an integer")
+        if (value < 1L) refuse(id, "'" + field + ".depth' must be at least 1")
+        if (value > MAX_PCT_DEPTH.toLong()) {
+            refuse(id, "'" + field + ".depth' must be at most " + MAX_PCT_DEPTH)
+        }
+        return value.toInt()
     }
 
     private fun optionalPositive(obj: JsonObject, name: String, field: String, id: Long): Int? {

@@ -2755,6 +2755,7 @@ fn remove_stale_data_dirs(_tmp: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_mbt_core::schedule::MAX_PCT_DEPTH;
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|x| (*x).to_owned()).collect()
@@ -3023,6 +3024,23 @@ mod tests {
         for bad in ["switch=sometimes", "fibers=pct", "pct:x"] {
             let e = SystemOpts::parse(SystemMode::Explore, &s(&["--schedule", bad])).unwrap_err();
             assert!(e.message.contains("--schedule"), "{}", e.message);
+        }
+        let max = format!("pct:{MAX_PCT_DEPTH}");
+        let o = SystemOpts::parse(SystemMode::Explore, &s(&["--schedule", &max])).unwrap();
+        assert_eq!(o.schedule, ScheduleSpec::parse(&max).unwrap());
+        for bad in [
+            format!("pct:{}", MAX_PCT_DEPTH + 1),
+            "pct:4294967295".to_owned(),
+            format!("switch=pct:{}", MAX_PCT_DEPTH + 1),
+        ] {
+            let e = SystemOpts::parse(SystemMode::Explore, &s(&["--schedule", &bad])).unwrap_err();
+            assert!(e.message.contains("--schedule"), "{bad}: {}", e.message);
+            assert!(e.message.contains("pct:<depth>"), "{bad}: {}", e.message);
+            assert!(
+                e.message.contains(&MAX_PCT_DEPTH.to_string()),
+                "{bad}: {}",
+                e.message
+            );
         }
         assert!(SystemOpts::parse(SystemMode::Explore, &s(&["--novelty"])).is_err());
     }

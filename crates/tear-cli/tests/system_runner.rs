@@ -593,6 +593,25 @@ fn per_stream_schedules_run_and_bad_ones_are_refused() {
     }
 }
 
+#[test]
+fn a_pct_depth_above_max_is_refused_before_running_a_system() {
+    let p = project();
+    let file = "chat/chat.system.ts";
+    for bad in ["pct:1025", "pct:4294967295", "switch=pct:1025"] {
+        let (code, out, err) =
+            tear_out(p.path(), &["test", file, "--schedule", bad, "--runs", "1"]);
+        assert_eq!(code, 3, "{bad}: {out}{err}");
+        assert!(err.contains("--schedule"), "{bad}: {out}{err}");
+        assert!(err.contains("pct:<depth>"), "{bad}: {out}{err}");
+        assert!(err.contains("1024"), "{bad}: {out}{err}");
+    }
+    let (code, out, err) = tear_out(
+        p.path(),
+        &["test", file, "--schedule", "pct:1024", "--runs", "1"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+}
+
 /// An exact-stream schedule override naming a node the system doesn't have is refused (exit 3,
 /// naming the override), while a class override and a real node's override still run.
 #[test]

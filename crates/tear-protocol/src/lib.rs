@@ -25,7 +25,9 @@ pub use driver::{
     encode_driver_request, ActResult, Delivery, DriverReply, DriverReplyOutcome, DriverRequest,
     Sent, World,
 };
-pub use schedule::{ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog};
+pub use schedule::{
+    ReplayDecision, Schedule, ScheduleDecision, ScheduleKind, ScheduleLog, MAX_PCT_DEPTH,
+};
 pub use step::{compare_ids, StepScheduler, StepSchedulerOptions, Task};
 pub use wire::{
     check_cover, check_labels, check_reply_labels, decode_choices_result, decode_describe_result,

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tear_mbt_core::guided::{ActionWeight, Masks};
-use tear_mbt_core::schedule::ScheduleStrategy;
+use tear_mbt_core::schedule::{ScheduleStrategy, MAX_PCT_DEPTH};
 use tear_mbt_core::system::SystemConfig;
 use tear_mbt_core::test::TestInfo;
 use tear_pbt_core::shrink::ShrinkConfig;
@@ -162,7 +162,7 @@ impl Plan {
 
 pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        return Ok(Outcome::Help(fmt::TEST_HELP.to_owned()));
+        return Ok(Outcome::Help(fmt::test_help()));
     }
     let (mut opts, positionals) = Opts::parse(args)?;
     opts.progress = time_budget::progress_wanted(opts.progress, flags.json);
@@ -532,7 +532,7 @@ impl Opts {
             None => Ok(None),
             Some(raw) => ScheduleStrategy::parse(raw).map(Some).ok_or_else(|| {
                 CliError::new(format!(
-                    "--schedule {raw:?}: a single-host test takes random, pct or pct:<depth>"
+                    "--schedule {raw:?}: a single-host test takes random, pct or pct:<depth> (depth 1..={MAX_PCT_DEPTH})"
                 ))
             }),
         }

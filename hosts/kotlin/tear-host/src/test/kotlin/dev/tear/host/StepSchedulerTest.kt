@@ -1,5 +1,6 @@
 package dev.tear.host
 
+import dev.tear.host.schedule.MAX_PCT_DEPTH
 import dev.tear.host.schedule.ReplayDecision
 import dev.tear.host.schedule.Schedule
 import dev.tear.host.schedule.ScheduleDecision
@@ -65,6 +66,32 @@ class StepSchedulerTest {
         assertEquals("3", tasks("1", "3").let { it[scheduler.pick(it)].id })
         scheduler.begin(Schedule.Replay(emptyList()))
         assertEquals("1", tasks("1", "3").let { it[scheduler.pick(it)].id })
+    }
+
+    @Test
+    fun pctDepthIsCappedAtMax() {
+        assertEquals(1024, MAX_PCT_DEPTH)
+        val mixed = tasks("1a", "2", "10", "00", "0")
+        val capped = drive(
+            StepScheduler(),
+            strategy(ScheduleKind.PCT, ULong.MAX_VALUE, depth = MAX_PCT_DEPTH, points = 6),
+            mixed,
+            12,
+        )
+        val huge = drive(
+            StepScheduler(),
+            strategy(ScheduleKind.PCT, ULong.MAX_VALUE, depth = 1_000_000, points = 6),
+            mixed,
+            12,
+        )
+        assertEquals(capped, huge)
+        val fromOpts = drive(
+            StepScheduler(StepSchedulerOptions(pctDepth = 1_000_000)),
+            strategy(ScheduleKind.PCT, ULong.MAX_VALUE, points = 6),
+            mixed,
+            12,
+        )
+        assertEquals(capped, fromOpts)
     }
 
     @Test

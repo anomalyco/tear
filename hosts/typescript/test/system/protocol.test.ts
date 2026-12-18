@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import {
+  MAX_PCT_DEPTH,
   MESSAGE_KINDS,
   type Message,
   ProtocolError,
@@ -905,5 +906,26 @@ describe("schedules are decoded strictly (review v2 SF5)", () => {
     expect(decodeSystemRequest(act({ replay: [{ at: 2, pick: 1, among: ["a", "b"], nth: 2 }], calls: 2 })).request).toMatchObject({
       schedules: { runtime: { replay: [{ at: 2, pick: 1, among: ["a", "b"], nth: 2 }], calls: 2 } },
     });
+  });
+
+  test("PCT depth is bounded", () => {
+    expect(MAX_PCT_DEPTH).toBe(1024);
+    expect(decodeSystemRequest(act({ strategy: "pct", seed: "1", depth: MAX_PCT_DEPTH })).request).toMatchObject({
+      schedules: { runtime: { strategy: "pct", seed: 1n, depth: MAX_PCT_DEPTH } },
+    });
+    for (const depth of [MAX_PCT_DEPTH + 1, 0xffff_ffff]) {
+      expect(() => decodeSystemRequest(act({ strategy: "pct", seed: "1", depth }))).toThrow(/'depth'/);
+    }
+    const request = (depth: number): SystemRequest => ({
+      op: "act",
+      node: "n",
+      nowNs: 1n,
+      action: null,
+      schedules: { runtime: { strategy: "pct", seed: 1n, depth } },
+    });
+    expect(JSON.parse(encodeSystemRequest(1, request(MAX_PCT_DEPTH)))).toMatchObject({
+      schedules: { runtime: { depth: MAX_PCT_DEPTH } },
+    });
+    expect(() => encodeSystemRequest(1, request(MAX_PCT_DEPTH + 1))).toThrow(/'depth'/);
   });
 });

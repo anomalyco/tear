@@ -2,6 +2,7 @@
 //! static Vitest (@tear/vitest-pool), Jest (@tear/jest-runner), or Bun (@tear/bun-runner)
 //! regression test that replays the recorded actions through the test itself.
 
+use crate::file_safety::{atomic_write, resolve_path_identity};
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
@@ -788,12 +789,7 @@ fn run_export(opts: &ExportOpts, flags: &GlobalFlags, seed: u64) -> CliResult<Ou
     let gen = generate_single_host_export(opts, flags.out_path.as_deref(), seed)?;
 
     if let Some(ref out_path) = flags.out_path {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| CliError::new(format!("failed creating {}: {e}", parent.display())))?;
-        }
-        fs::write(out_path, gen.code.as_bytes())
-            .map_err(|e| CliError::new(format!("failed writing {}: {e}", out_path.display())))?;
+        atomic_write(out_path, gen.code.as_bytes())?;
     }
 
     if flags.json {
@@ -937,22 +933,26 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         }
         None => crate::pin_cmd::resolve_manifest_rel(&manifest_dir, &manifest.out_dir),
     };
+    manifest.validate_unique_out_paths(&pins_path, &manifest_dir, Some(&out_dir))?;
+
+    struct PreparedPin<'a> {
+        pin: &'a crate::pin_cmd::PinEntry,
+        out_file: PathBuf,
+        code: String,
+        test_id: String,
+        steps: usize,
+        existing: Option<String>,
+        matches_disk: bool,
+    }
 
     let mut expected_paths: HashSet<PathBuf> = HashSet::new();
-    let mut exported_items: Vec<Value> = Vec::with_capacity(manifest.pins.len());
-    let mut drifted: Vec<Value> = Vec::new();
-    let mut drift_lines: Vec<String> = Vec::new();
-    let mut written_count = 0usize;
-    let mut unchanged_count = 0usize;
+    let mut prepared: Vec<PreparedPin<'_>> = Vec::with_capacity(manifest.pins.len());
 
     for pin in &manifest.pins {
         reject_host_target_text("export", &pin.file)?;
         let target_file = crate::pin_cmd::resolve_manifest_rel(&manifest_dir, &pin.file);
-        let out_file = match &pin.out {
-            Some(explicit) => crate::pin_cmd::resolve_manifest_rel(&manifest_dir, explicit),
-            None => out_dir.join(format!("{}.dst.test.ts", pin.id)),
-        };
-        expected_paths.insert(canonicalize_best_effort(&out_file));
+        let out_file = crate::pin_cmd::resolve_pin_out(&manifest_dir, &out_dir, pin);
+        expected_paths.insert(resolve_path_identity(&out_file)?);
 
         let (plant_bug, bug_name) = match &pin.bug {
             Some(b) => (b.is_planted(), b.name().map(str::to_owned)),
@@ -998,37 +998,48 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
 
         let existing = fs::read_to_string(&out_file).ok();
         let matches_disk = existing.as_deref() == Some(gen.code.as_str());
+        prepared.push(PreparedPin {
+            pin,
+            out_file,
+            code: gen.code,
+            test_id: gen.test_id,
+            steps: gen.steps,
+            existing,
+            matches_disk,
+        });
+    }
 
+    let mut exported_items: Vec<Value> = Vec::with_capacity(prepared.len());
+    let mut drifted: Vec<Value> = Vec::new();
+    let mut drift_lines: Vec<String> = Vec::new();
+    let mut written_count = 0usize;
+    let mut unchanged_count = 0usize;
+
+    for item in &prepared {
+        let pin = item.pin;
         if check_only {
-            if !matches_disk {
-                let status = if existing.is_none() {
+            if !item.matches_disk {
+                let status = if item.existing.is_none() {
                     "missing"
                 } else {
                     "out-of-date"
                 };
-                let diff = match existing.as_deref() {
-                    None => format!("  MISSING: {}", out_file.display()),
-                    Some(disk) => format_first_diff(&out_file, disk, &gen.code),
+                let diff = match item.existing.as_deref() {
+                    None => format!("  MISSING: {}", item.out_file.display()),
+                    Some(disk) => format_first_diff(&item.out_file, disk, &item.code),
                 };
                 drift_lines.push(diff.clone());
                 drifted.push(json!({
                     "id": pin.id,
-                    "outPath": out_file.to_string_lossy(),
+                    "outPath": item.out_file.to_string_lossy(),
                     "status": status,
                     "diff": diff,
                 }));
             }
-        } else if matches_disk {
+        } else if item.matches_disk {
             unchanged_count += 1;
         } else {
-            if let Some(parent) = out_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent).map_err(|e| {
-                    CliError::new(format!("failed creating {}: {e}", parent.display()))
-                })?;
-            }
-            fs::write(&out_file, gen.code.as_bytes()).map_err(|e| {
-                CliError::new(format!("failed writing {}: {e}", out_file.display()))
-            })?;
+            atomic_write(&item.out_file, item.code.as_bytes())?;
             written_count += 1;
         }
 
@@ -1036,10 +1047,10 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             "id": pin.id,
             "kind": pin.kind.as_str(),
             "file": pin.file,
-            "testId": gen.test_id,
-            "steps": gen.steps,
-            "outPath": out_file.to_string_lossy(),
-            "upToDate": matches_disk,
+            "testId": item.test_id,
+            "steps": item.steps,
+            "outPath": item.out_file.to_string_lossy(),
+            "upToDate": item.matches_disk,
         }));
     }
 
@@ -1054,7 +1065,7 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             if !path.is_file() {
                 continue;
             }
-            let canon = canonicalize_best_effort(&path);
+            let canon = resolve_path_identity(&path)?;
             if expected_paths.contains(&canon) {
                 continue;
             }

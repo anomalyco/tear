@@ -1,6 +1,6 @@
 use crate::output::{badge, CliResult, Outcome, Verdict};
 use serde_json::{json, Map, Value};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -371,28 +371,115 @@ fn probe_args(tool_name: &str, program: &str) -> Vec<String> {
 
 const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
 
-fn kill_probe_child(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as libc::pid_t;
+#[cfg(unix)]
+fn kill_probe_group(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
         if pid > 0 {
             // Kill the entire process group so shell wrappers do not leak grandchildren
-            // holding stdout/stderr pipes open.
+            // holding output open.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
     }
+}
+
+fn kill_probe_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    kill_probe_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
 
+/// Whether the child has exited without reaping it, so its pid still names the probe's process
+/// group and cannot be reused yet. Returns `None` when the wait itself fails.
+#[cfg(unix)]
+fn child_exited_unreaped(pid: u32) -> Option<bool> {
+    let pid = libc::id_t::try_from(pid).ok()?;
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINTR) {
+            return Some(false);
+        }
+        return None;
+    }
+    Some(unsafe { info.si_pid() } != 0)
+}
+
+fn wait_probe_child(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> Option<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        loop {
+            match child_exited_unreaped(child.id()) {
+                Some(true) => {
+                    // The zombie keeps its pid reserved, so this kills only the probe's group.
+                    kill_probe_group(child.id());
+                    return child.wait().ok();
+                }
+                Some(false) => {}
+                None => {
+                    kill_probe_child(child);
+                    return None;
+                }
+            }
+            if Instant::now() >= deadline {
+                kill_probe_child(child);
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        kill_probe_child(child);
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    kill_probe_child(child);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn read_probe_output(mut file: std::fs::File) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = file.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
+    }
+    buf
+}
+
 fn probe(tool_name: &str, program: &str, args: &[String], timeout: Duration) -> Probe {
+    let stdout = tempfile::tempfile().ok()?;
+    let stderr = tempfile::tempfile().ok()?;
+    let stdout_child = stdout.try_clone().ok()?;
+    let stderr_child = stderr.try_clone().ok()?;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(stdout_child))
+        .stderr(Stdio::from(stderr_child));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -400,58 +487,18 @@ fn probe(tool_name: &str, program: &str, args: &[String], timeout: Duration) -> 
     }
     let mut child = cmd.spawn().ok()?;
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(r) = stdout_pipe {
-            let _ = r.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(r) = stderr_pipe {
-            let _ = r.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
-        }
-        buf
-    });
-
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_probe_child(&mut child);
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                kill_probe_child(&mut child);
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return None;
-            }
-        }
-    };
+    let status = wait_probe_child(&mut child, deadline)?;
 
     if !status.success() {
-        let _ = stdout_handle.join();
-        let _ = stderr_handle.join();
         return None;
     }
     // `xcrun simctl help` only proves the subcommand exists; it has no version to report.
     if tool_name == "simctl" {
-        let _ = stdout_handle.join();
-        let _ = stderr_handle.join();
         return Some(None);
     }
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let stdout = read_probe_output(stdout);
+    let stderr = read_probe_output(stderr);
     let text = if stdout.is_empty() { stderr } else { stdout };
     String::from_utf8_lossy(&text)
         .lines()
