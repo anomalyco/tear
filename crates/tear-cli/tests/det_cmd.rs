@@ -893,6 +893,112 @@ fn det_exec_validates_program_before_touching_shm() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn det_exec_validates_windows_program_before_touching_shm_and_runs_batch_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let garbage = b"GARBAGE".to_vec();
+    let shm_path = dir.path().join("win.shm");
+    std::fs::write(&shm_path, &garbage).expect("write garbage shm");
+
+    let missing = dir.path().join("missing.exe");
+    let out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&missing)
+        .output()
+        .expect("run det exec with missing program");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "missing program must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "missing program must not create a lock sidecar"
+    );
+
+    let bad_exe = dir.path().join("bad.exe");
+    std::fs::write(&bad_exe, b"not a pe executable").expect("write non-PE program");
+    let out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&bad_exe)
+        .output()
+        .expect("run det exec with non-PE program");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "non-PE program must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "non-PE program must not create a lock sidecar"
+    );
+
+    let script_dir = dir.path().join("my dir");
+    std::fs::create_dir_all(&script_dir).expect("mkdir script dir");
+    let script = script_dir.join("echo-arg.cmd");
+    std::fs::write(&script, "@echo off\r\necho %~1\r\n").expect("write cmd script");
+    let out = Command::new(tear_bin())
+        .args(["det", "exec", "--no-namespaces", "--"])
+        .arg(&script)
+        .arg("hello world")
+        .output()
+        .expect("run det exec batch script");
+    assert!(
+        out.status.success(),
+        "batch script failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello world");
+
+    let out_rejected_arg = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&script)
+        .arg("bad\"arg")
+        .output()
+        .expect("run det exec batch script with quote arg");
+    assert_eq!(out_rejected_arg.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out_rejected_arg.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "rejected batch argument must not create a lock sidecar"
+    );
+}
+
 #[test]
 fn tear_det_help_lists_rust_and_swift_engines() {
     for args in [&["det", "--help"][..], &["det", "env", "--help"][..]] {

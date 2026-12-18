@@ -134,8 +134,10 @@ fn take_opt<'a>(args: &'a [String], i: &mut usize, flag: &str) -> CliResult<&'a 
 ///
 /// On Unix the lock file descriptor is kept open across `exec` (FD_CLOEXEC is
 /// cleared), so the kernel holds the lock until the launched process exits and
-/// releases it on exit or exec failure. On Windows the launcher waits for the
-/// child before exiting, so the open handle covers the child's lifetime.
+/// releases it on exit or exec failure. On Windows the launcher waits for its
+/// direct child before exiting, so the open handle covers only that direct
+/// child's lifetime: the child and its descendants do not inherit the lock,
+/// and killing the launcher releases it while the child keeps running.
 struct ShmLock {
     _file: std::fs::File,
 }
@@ -219,19 +221,242 @@ fn acquire_shm_lock(shm_path: &Path) -> CliResult<ShmLock> {
 }
 
 #[cfg(unix)]
-fn validate_program(prog: &OsStr) -> CliResult<()> {
-    resolve_program(prog)
-        .and_then(|path| check_shebang_interpreter(&path))
+fn validate_program(prog: &OsStr) -> CliResult<PathBuf> {
+    let path = resolve_program(prog)
+        .map_err(|err| CliError::new(format!("failed to exec {prog:?}: {err}")))?;
+    check_shebang_interpreter(&path)
+        .map_err(|err| CliError::new(format!("failed to exec {prog:?}: {err}")))?;
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn validate_program(prog: &OsStr) -> CliResult<PathBuf> {
+    resolve_windows_program(prog)
+        .and_then(|path| {
+            validate_windows_program(&path)?;
+            Ok(path)
+        })
         .map_err(|err| CliError::new(format!("failed to exec {prog:?}: {err}")))
 }
 
-#[cfg(not(unix))]
-fn validate_program(_prog: &OsStr) -> CliResult<()> {
-    // Windows CreateProcessW resolves commands using the application directory,
-    // current directory, system directories and PATH, and can run command scripts
-    // and other forms a preflight check cannot model without rejecting valid
-    // commands. Leave resolution to CreateProcessW; the no-touch-before-exec
-    // guarantee for missing or non-executable programs is Unix only.
+#[cfg(not(any(unix, windows)))]
+fn validate_program(prog: &OsStr) -> CliResult<PathBuf> {
+    Ok(PathBuf::from(prog))
+}
+
+#[cfg(any(windows, test))]
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+#[cfg(any(windows, test))]
+fn pathext_entries(pathext: Option<&OsStr>) -> Vec<String> {
+    let raw = pathext
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PATHEXT.to_owned());
+    let mut entries: Vec<String> = Vec::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let ext = if part.starts_with('.') {
+            part.to_owned()
+        } else {
+            format!(".{part}")
+        };
+        if !entries
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&ext))
+        {
+            entries.push(ext);
+        }
+    }
+    if entries.is_empty() {
+        DEFAULT_PATHEXT
+            .split(';')
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    } else {
+        entries
+    }
+}
+
+#[cfg(any(windows, test))]
+fn candidate_paths(prog: &Path, pathext: &[String]) -> Vec<PathBuf> {
+    if prog.extension().is_some() {
+        return vec![prog.to_path_buf()];
+    }
+    pathext
+        .iter()
+        .map(|ext| {
+            let mut candidate = prog.as_os_str().to_os_string();
+            candidate.push(ext);
+            PathBuf::from(candidate)
+        })
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn windows_path_is_explicit(prog: &OsStr) -> bool {
+    let text = prog.to_string_lossy();
+    if text.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    text.contains('/')
+        || text.contains('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
+#[cfg(any(windows, test))]
+fn cmd_batch_text_supported(text: &str) -> bool {
+    !text.chars().any(|ch| ch == '"' || ch == '\r' || ch == '\n')
+}
+
+#[cfg(any(windows, test))]
+fn pe_header_offset(dos_header: &[u8]) -> Option<u32> {
+    if dos_header.len() < 0x40 || &dos_header[..2] != b"MZ" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(dos_header[0x3c..0x40].try_into().ok()?);
+    if offset < 0x40 {
+        return None;
+    }
+    Some(offset)
+}
+
+#[cfg(any(windows, test))]
+fn not_pe_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "not a PE executable")
+}
+
+#[cfg(any(windows, test))]
+fn check_pe_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    file_len: u64,
+) -> std::io::Result<()> {
+    use std::io::SeekFrom;
+
+    let mut dos_header = [0u8; 0x40];
+    reader
+        .read_exact(&mut dos_header)
+        .map_err(|_| not_pe_error())?;
+    let offset = u64::from(pe_header_offset(&dos_header).ok_or_else(not_pe_error)?);
+    if offset + 4 > file_len {
+        return Err(not_pe_error());
+    }
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|_| not_pe_error())?;
+    let mut signature = [0u8; 4];
+    reader
+        .read_exact(&mut signature)
+        .map_err(|_| not_pe_error())?;
+    if &signature != b"PE\0\0" {
+        return Err(not_pe_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_program(prog: &OsStr) -> std::io::Result<PathBuf> {
+    if prog.is_empty() {
+        return Err(std::io::Error::from_raw_os_error(2));
+    }
+    let pathext = pathext_entries(std::env::var_os("PATHEXT").as_deref());
+    let mut denied: Option<std::io::Error> = None;
+    if windows_path_is_explicit(prog) {
+        for candidate in candidate_paths(Path::new(prog), &pathext) {
+            match probe_regular_file(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    denied = Some(err);
+                }
+                Err(_) => {}
+            }
+        }
+    } else {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            dirs.push(cwd);
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if !dir.as_os_str().is_empty() {
+                    dirs.push(dir);
+                }
+            }
+        }
+        for dir in dirs {
+            let base = dir.join(prog);
+            for candidate in candidate_paths(&base, &pathext) {
+                match probe_regular_file(&candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        denied = Some(err);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    Err(denied.unwrap_or_else(|| std::io::Error::from_raw_os_error(2)))
+}
+
+#[cfg(any(windows, test))]
+fn probe_regular_file(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::metadata(path)?;
+    if meta.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a regular file",
+        ))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_program(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a regular file",
+        ));
+    }
+    if is_windows_batch_script(path) {
+        if !cmd_batch_text_supported(&path.to_string_lossy()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "batch script path contains an unsupported quote or line break",
+            ));
+        }
+        return Ok(());
+    }
+    let mut file = std::fs::File::open(path)?;
+    check_pe_reader(&mut file, meta.len())
+}
+
+#[cfg(any(windows, test))]
+fn validate_batch_script_args(prog: &OsStr, path: &Path, args: &[OsString]) -> CliResult<()> {
+    if !is_windows_batch_script(path) {
+        return Ok(());
+    }
+    for arg in args {
+        if !cmd_batch_text_supported(&arg.to_string_lossy()) {
+            return Err(CliError::new(format!(
+                "failed to exec {prog:?}: batch script arguments cannot contain double quotes or line breaks"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -589,12 +814,14 @@ pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> Cli
         }
     }
 
-    // Validate the target (and on Unix its shebang interpreter) before locking the
-    // SHM path or creating its parents and page, so a missing or non-executable
-    // program leaves every filesystem entry untouched and reports the exec error
-    // even when another launcher holds the lock. Windows leaves resolution to
-    // CreateProcessW and may touch SHM before a failed exec.
-    validate_program(prog)?;
+    // Validate and resolve the target (format and, on Unix, the shebang
+    // interpreter; Windows PATH/PATHEXT and PE executable or batch script) before
+    // locking the SHM path or creating its parents and page, so a missing or
+    // unsupported program leaves every filesystem entry untouched and reports the
+    // exec error even when another launcher holds the lock.
+    let resolved_prog = validate_program(prog)?;
+    #[cfg(windows)]
+    validate_batch_script_args(prog, &resolved_prog, prog_args)?;
 
     // Ensure SHM file is valid (initializing it if missing, undersized, or uninitialized)
     // and keep CLI --seed / --vpid in lockstep with the SHM page.
@@ -686,7 +913,7 @@ pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> Cli
 
     let scrub_tear_seed = shm_path.is_some();
     exec_in_place(
-        prog,
+        &resolved_prog,
         prog_args,
         &det_env,
         &extra_env,
@@ -697,7 +924,7 @@ pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> Cli
 
 #[cfg(target_os = "linux")]
 fn exec_in_place(
-    prog: &OsStr,
+    prog: &Path,
     prog_args: &[OsString],
     det_env: &DetEnv,
     extra_env: &[(String, String)],
@@ -726,7 +953,7 @@ fn exec_in_place(
 
 #[cfg(target_os = "macos")]
 fn exec_in_place(
-    prog: &OsStr,
+    prog: &Path,
     prog_args: &[OsString],
     det_env: &DetEnv,
     extra_env: &[(String, String)],
@@ -746,7 +973,7 @@ fn exec_in_place(
     Err(CliError::new(format!("failed to exec {prog:?}: {err}")))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn quote_win_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
         return arg.to_owned();
@@ -777,9 +1004,69 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
+#[cfg(any(windows, test))]
+fn quote_cmd_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_owned();
+    }
+    let needs_quotes = arg.chars().any(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '&' | '|' | '<' | '>' | '(' | ')' | '^' | ';' | ',' | '='
+            )
+    });
+    if needs_quotes {
+        format!("\"{arg}\"")
+    } else {
+        arg.to_owned()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn build_batch_cmdline(cmd_exe: &str, script: &Path, args: &[String]) -> String {
+    let mut payload = format!("\"{}\"", script.to_string_lossy());
+    for arg in args {
+        payload.push(' ');
+        payload.push_str(&quote_cmd_arg(arg));
+    }
+    format!("{} /D /V:OFF /S /C \"{}\"", quote_win_arg(cmd_exe), payload)
+}
+
+#[cfg(any(windows, test))]
+fn cmd_exe_path() -> PathBuf {
+    if let Some(comspec) = std::env::var_os("COMSPEC") {
+        if !comspec.is_empty() {
+            let path = PathBuf::from(comspec);
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        if !root.is_empty() {
+            let path = PathBuf::from(root).join("System32").join("cmd.exe");
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    let pathext = pathext_entries(std::env::var_os("PATHEXT").as_deref());
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for candidate in candidate_paths(&dir.join("cmd.exe"), &pathext) {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from("cmd.exe")
+}
+
 #[cfg(windows)]
 fn exec_in_place(
-    prog: &OsStr,
+    prog: &Path,
     prog_args: &[OsString],
     det_env: &DetEnv,
     extra_env: &[(String, String)],
@@ -847,29 +1134,54 @@ fn exec_in_place(
         fn GetLastError() -> u32;
     }
 
-    let mut full_args: Vec<String> = Vec::new();
+    let target_cmdline = if is_windows_batch_script(prog) {
+        let mut script_args = Vec::with_capacity(prog_args.len());
+        for arg in prog_args {
+            let text = arg.to_string_lossy();
+            if !cmd_batch_text_supported(&text) {
+                return Err(CliError::new(format!(
+                    "failed to exec {prog:?}: batch script arguments cannot contain double quotes or line breaks"
+                )));
+            }
+            script_args.push(text.into_owned());
+        }
+        let cmd_exe = cmd_exe_path();
+        build_batch_cmdline(&cmd_exe.to_string_lossy(), prog, &script_args)
+    } else {
+        let mut full_args: Vec<String> = Vec::new();
+        full_args.push(prog.to_string_lossy().into_owned());
+        full_args.extend(det_env.prepend_args.iter().cloned());
+        full_args.extend(prog_args.iter().map(|a| a.to_string_lossy().into_owned()));
+        full_args
+            .iter()
+            .map(|a| quote_win_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let det_dll = det_env
         .env
         .iter()
         .find(|(k, _)| k == "TEAR_DET_LIB")
         .map(|(_, v)| v.as_str());
-    if let Some(dll) = det_dll {
-        if let Some(launch_bin) = tear_det::tear_launch_path() {
-            full_args.push(launch_bin.to_string_lossy().into_owned());
-            full_args.push("--dll".into());
-            full_args.push(dll.to_owned());
-            full_args.push("--".into());
+    let cmdline = match det_dll
+        .and_then(|dll| tear_det::tear_launch_path().map(|launch_bin| (dll, launch_bin)))
+    {
+        Some((dll, launch_bin)) => {
+            let launch_args = [
+                launch_bin.to_string_lossy().into_owned(),
+                "--dll".into(),
+                dll.to_owned(),
+                "--".into(),
+            ];
+            let prefix = launch_args
+                .iter()
+                .map(|a| quote_win_arg(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{prefix} {target_cmdline}")
         }
-    }
-    full_args.push(prog.to_string_lossy().into_owned());
-    full_args.extend(det_env.prepend_args.iter().cloned());
-    full_args.extend(prog_args.iter().map(|a| a.to_string_lossy().into_owned()));
-
-    let cmdline = full_args
-        .iter()
-        .map(|a| quote_win_arg(a))
-        .collect::<Vec<_>>()
-        .join(" ");
+        None => target_cmdline,
+    };
     let mut cmdline_w: Vec<u16> = std::ffi::OsStr::new(&cmdline)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -955,7 +1267,7 @@ fn exec_in_place(
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn exec_in_place(
-    prog: &OsStr,
+    prog: &Path,
     prog_args: &[OsString],
     det_env: &DetEnv,
     extra_env: &[(String, String)],
@@ -973,4 +1285,174 @@ fn exec_in_place(
         .status()
         .map_err(|e| CliError::new(format!("failed to spawn {prog:?}: {e}")))?;
     std::process::exit(status.code().unwrap_or(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pathext_entries_use_default_and_dedupe_custom_entries() {
+        assert_eq!(pathext_entries(None), vec![".COM", ".EXE", ".BAT", ".CMD"]);
+        assert_eq!(
+            pathext_entries(Some(OsStr::new("exe;.CMD;.exe;"))),
+            vec![".exe", ".CMD"]
+        );
+        assert_eq!(
+            pathext_entries(Some(OsStr::new(";"))),
+            vec![".COM", ".EXE", ".BAT", ".CMD"]
+        );
+    }
+
+    #[test]
+    fn candidate_paths_appends_pathext_only_when_extension_missing() {
+        let pathext = vec![".COM".to_owned(), ".EXE".to_owned(), ".BAT".to_owned()];
+        assert_eq!(
+            candidate_paths(Path::new("tool"), &pathext),
+            vec![
+                PathBuf::from("tool.COM"),
+                PathBuf::from("tool.EXE"),
+                PathBuf::from("tool.BAT"),
+            ]
+        );
+        assert_eq!(
+            candidate_paths(Path::new("tool.cmd"), &pathext),
+            vec![PathBuf::from("tool.cmd")]
+        );
+    }
+
+    #[test]
+    fn windows_path_explicitness_recognizes_separators_and_drives() {
+        assert!(windows_path_is_explicit(OsStr::new(r"C:\bin\tool.exe")));
+        assert!(windows_path_is_explicit(OsStr::new(r"C:relative.exe")));
+        assert!(windows_path_is_explicit(OsStr::new(r"sub\tool.exe")));
+        assert!(windows_path_is_explicit(OsStr::new("sub/tool.exe")));
+        assert!(!windows_path_is_explicit(OsStr::new("tool.exe")));
+        assert!(!windows_path_is_explicit(OsStr::new("")));
+    }
+
+    #[test]
+    fn batch_extension_and_text_checks_are_case_insensitive_and_reject_cmd_unsafe_text() {
+        assert!(is_windows_batch_script(Path::new("run.bat")));
+        assert!(is_windows_batch_script(Path::new("RUN.CMD")));
+        assert!(!is_windows_batch_script(Path::new("run.exe")));
+        assert!(cmd_batch_text_supported("hello world"));
+        assert!(cmd_batch_text_supported("a&b"));
+        assert!(!cmd_batch_text_supported("a\"b"));
+        assert!(!cmd_batch_text_supported("a\nb"));
+    }
+
+    #[test]
+    fn cmd_quoting_handles_spaces_metacharacters_and_trailing_backslashes() {
+        assert_eq!(quote_cmd_arg(""), "\"\"");
+        assert_eq!(quote_cmd_arg("plain"), "plain");
+        assert_eq!(quote_cmd_arg("two words"), "\"two words\"");
+        assert_eq!(quote_cmd_arg("a&b"), "\"a&b\"");
+        assert_eq!(quote_cmd_arg("a,b"), "\"a,b\"");
+        assert_eq!(quote_cmd_arg(r"C:\dir\"), r"C:\dir\");
+        assert_eq!(quote_cmd_arg(r"C:\my dir\"), r#""C:\my dir\""#);
+        let cmdline = build_batch_cmdline(
+            r"C:\Windows\System32\cmd.exe",
+            Path::new(r"C:\my dir\run.cmd"),
+            &["two words".to_owned(), "a&b".to_owned()],
+        );
+        assert_eq!(
+            cmdline,
+            r#"C:\Windows\System32\cmd.exe /D /V:OFF /S /C ""C:\my dir\run.cmd" "two words" "a&b"""#
+        );
+    }
+
+    #[test]
+    fn windows_validation_resolves_existing_files_and_accepts_only_pe_or_batch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_pe = dir.path().join("valid.exe");
+        std::fs::write(&valid_pe, pe_fixture(0x80)).expect("write valid PE fixture");
+        let resolved = resolve_windows_program(valid_pe.as_os_str()).expect("resolve valid PE");
+        assert_eq!(resolved, valid_pe);
+        validate_windows_program(&resolved).expect("valid PE accepted");
+
+        let missing = dir.path().join("missing.exe");
+        assert!(resolve_windows_program(missing.as_os_str()).is_err());
+
+        let bad = dir.path().join("bad.exe");
+        std::fs::write(&bad, b"not a pe executable").expect("write non-PE file");
+        let resolved = resolve_windows_program(bad.as_os_str()).expect("resolve existing file");
+        assert_eq!(resolved, bad);
+        assert_eq!(
+            validate_windows_program(&resolved).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let script = dir.path().join("run.cmd");
+        std::fs::write(&script, "@echo off\r\n").expect("write batch script");
+        let resolved = resolve_windows_program(script.as_os_str()).expect("resolve batch script");
+        assert_eq!(resolved, script);
+        validate_windows_program(&resolved).expect("batch script accepted");
+        assert!(validate_batch_script_args(
+            script.as_os_str(),
+            &resolved,
+            &[OsString::from("plain"), OsString::from("two words")]
+        )
+        .is_ok());
+        assert!(validate_batch_script_args(
+            script.as_os_str(),
+            &resolved,
+            &[OsString::from("bad\"arg")]
+        )
+        .is_err());
+
+        assert!(!cmd_exe_path().as_os_str().is_empty());
+    }
+
+    fn pe_fixture(offset: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; offset + 4];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&(offset as u32).to_le_bytes());
+        bytes[offset..offset + 4].copy_from_slice(b"PE\0\0");
+        bytes
+    }
+
+    fn check_pe_bytes(bytes: &[u8]) -> std::io::Result<()> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        check_pe_reader(&mut cursor, bytes.len() as u64)
+    }
+
+    #[test]
+    fn pe_validation_checks_mz_pe_signature_and_bounds() {
+        let valid = pe_fixture(0x80);
+        assert!(check_pe_bytes(&valid).is_ok());
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'N';
+        assert_eq!(
+            check_pe_bytes(&bad_magic).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut bad_signature = valid.clone();
+        bad_signature[0x80] = b'X';
+        assert_eq!(
+            check_pe_bytes(&bad_signature).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        assert_eq!(
+            check_pe_bytes(&valid[..0x40]).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut overlapping = valid.clone();
+        overlapping[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            check_pe_bytes(&overlapping).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut out_of_bounds = valid.clone();
+        out_of_bounds[0x3c..0x40].copy_from_slice(&0x200u32.to_le_bytes());
+        assert_eq!(
+            check_pe_bytes(&out_of_bounds).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 }
