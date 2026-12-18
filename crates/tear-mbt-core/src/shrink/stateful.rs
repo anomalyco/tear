@@ -90,7 +90,7 @@ fn sig_digest(t: &StatefulTape) -> SigDigest {
             for decision in &stream.decisions {
                 digest_feed(&mut digest, u64::from(decision.at));
                 digest_feed(&mut digest, u64::from(decision.pick));
-                digest_feed(&mut digest, u64::from(decision.nth.unwrap_or(0)));
+                digest_feed(&mut digest, decision.nth.map_or(u64::MAX, u64::from));
                 digest_feed(
                     &mut digest,
                     decision
@@ -612,8 +612,36 @@ pub async fn search<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schedule::ReplayDecision;
     use crate::shrink::shrink_stateful;
+    use crate::tape::StreamDecisions;
     use tear_pbt_core::{gen, shrink::ready, ChoiceSource, Span};
+
+    #[test]
+    fn sig_digest_distinguishes_missing_nth_from_zero() {
+        let tape_with_nth = |nth: Option<u32>| StatefulTape {
+            header: StatefulHeader::default(),
+            steps: vec![StepFrame {
+                phase: StepPhase::Fuzz,
+                action_choice: ChoiceAtom::new(0, 2, 0),
+                args_tape: PlainTape::new(Vec::new(), Vec::new()),
+                sched_tape: Vec::new(),
+                streams: vec![StreamDecisions {
+                    stream: "runtime:app".to_owned(),
+                    decisions: vec![ReplayDecision {
+                        at: 1,
+                        pick: 1,
+                        among: None,
+                        nth,
+                    }],
+                }],
+            }],
+        };
+        assert_ne!(
+            sig_digest(&tape_with_nth(None)),
+            sig_digest(&tape_with_nth(Some(0)))
+        );
+    }
 
     #[test]
     fn step_chunks_add_two_only_where_halving_skips_it() {
