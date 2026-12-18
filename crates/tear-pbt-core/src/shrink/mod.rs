@@ -203,3 +203,29 @@ where
     }
     (primary, shrunk_secondary)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_budget_is_four_per_trial_or_twenty_per_stall() {
+        for (max_trials, max_stalls, expected) in [
+            (1_000, 200, 4_000),
+            (4, 1, 20),
+            (0, 0, 0),
+            (0, 5, 100),
+            (3, 1, 20),
+        ] {
+            assert_eq!(
+                ShrinkConfig {
+                    max_trials,
+                    max_stalls,
+                }
+                .duplicate_budget(),
+                expected,
+                "max_trials {max_trials}, max_stalls {max_stalls}"
+            );
+        }
+    }
+}

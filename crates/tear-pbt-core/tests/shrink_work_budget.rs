@@ -115,3 +115,65 @@ fn distinct_delete_candidates_are_not_deduped_away() {
     assert_eq!(body, [1, 1, 9]);
     assert!(res.trials < 200, "trials {}", res.trials);
 }
+
+#[test]
+fn duplicate_budget_stops_a_session_before_the_trial_cap() {
+    // 256 alternating atoms in 64 non-full collections, each with one
+    // two-atom Elem and two continuation atoms. Deleting any collection's
+    // Elem removes an even-length slice from the alternating tape, so all
+    // 64 collections build the same 254-atom candidate. Each delete scan
+    // has one position, so the adjacent-splice skip has no previous
+    // position to compare and cannot fire; the duplicates reach the seen
+    // check instead.
+    let n = 256usize;
+    let atoms: Vec<ChoiceAtom> = (0..n)
+        .map(|i| {
+            if i % 2 == 0 {
+                ChoiceAtom::new(7, 10, 7)
+            } else {
+                ChoiceAtom::new(9, 10, 9)
+            }
+        })
+        .collect();
+    let mut spans = Vec::new();
+    for k in 0..(n as u32 / 4) {
+        let start = k * 4;
+        spans.push(Span {
+            kind: SpanKind::Collection,
+            start,
+            end: start + 4,
+        });
+        spans.push(Span {
+            kind: SpanKind::Elem,
+            start,
+            end: start + 2,
+        });
+    }
+    let tape = PlainTape::new(atoms, spans);
+    assert!(tape.validate().is_ok());
+
+    // One non-failing trial uses one stall, leaving the duplicate budget of
+    // max(4 * 4, 20 * 2) = 40 as the only stop reached during the scans.
+    let cfg = ShrinkConfig {
+        max_trials: 4,
+        max_stalls: 2,
+    };
+    let origin = FailureOrigin::new("prop", "assert", "fail");
+    let res = shrink_plain(tape, (), &origin, cfg, |cand| {
+        if cand.atoms.len() == n {
+            CandidateOutcome::Failed {
+                origin: origin.clone(),
+                effective_tape: cand.clone(),
+                value: (),
+            }
+        } else {
+            CandidateOutcome::NonFailing {
+                effective_tape: cand.clone(),
+            }
+        }
+    });
+    assert_eq!(res.best_tape.atoms.len(), n);
+    assert_eq!(res.duplicates, 40);
+    assert_eq!(res.trials, 1);
+    assert!(res.trials < 4);
+}
