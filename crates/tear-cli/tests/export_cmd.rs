@@ -4,6 +4,7 @@
 
 mod support;
 
+use serde_json::Value;
 use support::{assert_strict_ts, assert_valid_ts, fixtures, json, said, Project};
 
 fn capture_token_for(project: &Project, file: &str, args: &[&str]) -> String {
@@ -15,6 +16,43 @@ fn capture_token_for(project: &Project, file: &str, args: &[&str]) -> String {
 
 fn capture_token(project: &Project, args: &[&str]) -> String {
     capture_token_for(project, "counter.tear.ts", args)
+}
+
+fn fixed_counter_fixture() -> String {
+    let fixed = fixtures::COUNTER.replace("bug: ctx.bug === \"dec_twice\"", "bug: false");
+    assert_ne!(fixed, fixtures::COUNTER);
+    fixed
+}
+
+fn record_failing_counter(project: &Project, rec: &str) -> (String, std::path::PathBuf) {
+    let token = capture_token(project, &["--plant-bug", "--runs", "20"]);
+    let rec_path = project.path().join(rec);
+    let recorded = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--replay",
+            &token,
+            "--record",
+            rec_path.to_str().unwrap(),
+        ]),
+        1,
+    );
+    assert!(recorded["recording"].is_object(), "{recorded}");
+    (token, rec_path)
+}
+
+fn edit_manifest(rec: &std::path::Path, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    let path = rec.join("manifest.json");
+    let mut manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    edit(manifest.as_object_mut().unwrap());
+    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+}
+
+fn restore_manifest(rec: &std::path::Path, text: &str) {
+    std::fs::write(rec.join("manifest.json"), text).unwrap();
 }
 
 /// A token whose failure happens only in the post-step `choices()` probe: choices throws once
@@ -1253,4 +1291,383 @@ fn default_pin_ids_keep_distinct_tokens_for_the_same_failure() {
     );
     assert_eq!(updated["action"], "updated");
     assert_eq!(updated["pin"]["token"], first);
+}
+
+#[test]
+fn single_host_export_refuses_bug_flags_when_replay_passes_and_writes_nothing() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.install("counter.tear.ts", &fixed_counter_fixture());
+
+    for (flag, value) in [("--plant-bug", None), ("--bug-name", Some("dec_twice"))] {
+        let out_file = project.path().join(format!(
+            "bug-intent-{}.test.ts",
+            flag.trim_start_matches('-')
+        ));
+        let mut args = vec![
+            "export",
+            "counter.tear.ts",
+            "--replay",
+            token.as_str(),
+            flag,
+        ];
+        if let Some(value) = value {
+            args.push(value);
+        }
+        let out_arg = out_file.to_str().unwrap().to_owned();
+        args.extend(["--out", out_arg.as_str()]);
+        let out = project.tear_human(&args);
+        assert_eq!(out.status.code(), Some(3), "{flag}: {}", said(&out));
+        let text = said(&out);
+        assert!(
+            text.contains("replay passed instead of reproducing a failure"),
+            "{flag}: {text}"
+        );
+        assert!(
+            !out_file.exists(),
+            "{flag}: export wrote {} on the refusal path",
+            out_file.display()
+        );
+    }
+
+    let witness = "counter-witness.test.ts";
+    let meta = json(
+        &project.tear(&[
+            "export",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--out",
+            witness,
+        ]),
+        0,
+    );
+    assert_eq!(meta["reproducedFailure"], false, "{meta}");
+    assert_eq!(meta["origin"], "pass", "{meta}");
+    assert!(project.path().join(witness).is_file());
+}
+
+#[test]
+fn pin_kind_property_still_allows_passing_replay_with_bug_flags() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.install("counter.tear.ts", &fixed_counter_fixture());
+
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "counter.tear.ts",
+            &token,
+            "--plant-bug",
+            "--kind",
+            "property",
+            "--pins",
+            "tear.pins.json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["reproducedFailure"], false, "{pinned}");
+    assert_eq!(pinned["pin"]["kind"], "property", "{pinned}");
+}
+
+#[test]
+fn export_from_record_refuses_mismatched_manifest_verdict_and_writes_nothing() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let (_token, rec) = record_failing_counter(&project, "rec");
+    let base = std::fs::read_to_string(rec.join("manifest.json")).unwrap();
+
+    // A failing recording whose bug field was deleted or nulled replays without the bug and
+    // passes, so the recorded verdict no longer matches.
+    for (name, value) in [("deleted", None), ("null", Some(Value::Null))] {
+        restore_manifest(&rec, &base);
+        edit_manifest(&rec, |m| match value.clone() {
+            Some(v) => {
+                m.insert("bug".to_owned(), v);
+            }
+            None => {
+                m.remove("bug");
+            }
+        });
+        let out_file = project.path().join(format!("from-record-{name}.test.ts"));
+        let out = project.tear_human(&[
+            "export",
+            "--from-record",
+            rec.to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(3), "{name}: {}", said(&out));
+        let text = said(&out);
+        assert!(text.contains("manifest"), "{name}: {text}");
+        assert!(text.contains("verdict \"fail\""), "{name}: {text}");
+        assert!(text.contains("replay passed"), "{name}: {text}");
+        assert!(
+            !out_file.exists(),
+            "{name}: export wrote {} on the refusal path",
+            out_file.display()
+        );
+    }
+
+    // A status-only legacy manifest still records the failure and must match the replay.
+    restore_manifest(&rec, &base);
+    edit_manifest(&rec, |m| {
+        m.remove("bug");
+        m.remove("verdict");
+    });
+    let out_file = project.path().join("from-record-status-only.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "--from-record",
+        rec.to_str().unwrap(),
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains("verdict \"fail\""), "{}", said(&out));
+    assert!(!out_file.exists());
+
+    // A recording whose verdict was changed to pass while its bug still reproduces a failure
+    // must not export a bug test.
+    restore_manifest(&rec, &base);
+    edit_manifest(&rec, |m| {
+        m.insert("verdict".to_owned(), serde_json::json!("pass"));
+    });
+    let out_file = project.path().join("from-record-tampered-pass.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "--from-record",
+        rec.to_str().unwrap(),
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("verdict \"pass\""), "{text}");
+    assert!(text.contains("reproduced a failure"), "{text}");
+    assert!(!out_file.exists());
+}
+
+#[test]
+fn pin_from_refuses_mismatched_manifest_verdict_and_leaves_pins_unchanged() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let (_token, rec) = record_failing_counter(&project, "rec");
+    let base = std::fs::read_to_string(rec.join("manifest.json")).unwrap();
+    let pins_path = project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let before = std::fs::read(&pins_path).unwrap();
+
+    for (name, edit, expected) in [
+        (
+            "deleted-bug",
+            Box::new(|m: &mut serde_json::Map<String, Value>| {
+                m.remove("bug");
+            }) as Box<dyn Fn(&mut serde_json::Map<String, Value>)>,
+            "verdict \"fail\"",
+        ),
+        (
+            "tampered-pass",
+            Box::new(|m: &mut serde_json::Map<String, Value>| {
+                m.insert("verdict".to_owned(), serde_json::json!("pass"));
+            }),
+            "verdict \"pass\"",
+        ),
+    ] {
+        restore_manifest(&rec, &base);
+        edit_manifest(&rec, edit);
+        let out = project.tear_human(&[
+            "pin",
+            "--from",
+            rec.to_str().unwrap(),
+            "--pins",
+            "tear.pins.json",
+        ]);
+        assert_eq!(out.status.code(), Some(3), "{name}: {}", said(&out));
+        let text = said(&out);
+        assert!(text.contains("manifest"), "{name}: {text}");
+        assert!(text.contains(expected), "{name}: {text}");
+        assert_eq!(
+            std::fs::read(&pins_path).unwrap(),
+            before,
+            "{name}: the pins file changed on the refusal path"
+        );
+    }
+}
+
+#[test]
+fn from_record_and_pin_from_reject_malformed_manifest_bug() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let (_token, rec) = record_failing_counter(&project, "rec");
+    let base = std::fs::read_to_string(rec.join("manifest.json")).unwrap();
+    let pins_path = project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let before_pins = std::fs::read(&pins_path).unwrap();
+
+    for (name, bug) in [
+        ("bool-true", serde_json::json!(true)),
+        ("bool-false", serde_json::json!(false)),
+        ("number", serde_json::json!(7)),
+        ("empty", serde_json::json!("")),
+        ("space", serde_json::json!(" ")),
+        ("tabs", serde_json::json!("  \t ")),
+        ("array", serde_json::json!(["dec_twice"])),
+    ] {
+        restore_manifest(&rec, &base);
+        edit_manifest(&rec, |m| {
+            m.insert("bug".to_owned(), bug.clone());
+        });
+
+        let out_file = project.path().join(format!("bad-bug-{name}.test.ts"));
+        let out = project.tear_human(&[
+            "export",
+            "--from-record",
+            rec.to_str().unwrap(),
+            "--out",
+            out_file.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(3), "{name}: {}", said(&out));
+        let text = said(&out);
+        assert!(text.contains("manifest"), "{name}: {text}");
+        assert!(text.contains("bug"), "{name}: {text}");
+        assert!(text.contains("non-empty"), "{name}: {text}");
+        assert!(!out_file.exists(), "{name}: export wrote a file");
+
+        let out = project.tear_human(&[
+            "pin",
+            "--from",
+            rec.to_str().unwrap(),
+            "--pins",
+            "tear.pins.json",
+        ]);
+        assert_eq!(out.status.code(), Some(3), "{name}: {}", said(&out));
+        let text = said(&out);
+        assert!(text.contains("manifest"), "{name}: {text}");
+        assert!(text.contains("bug"), "{name}: {text}");
+        assert_eq!(
+            std::fs::read(&pins_path).unwrap(),
+            before_pins,
+            "{name}: the pins file changed on the invalid manifest path"
+        );
+    }
+}
+
+#[test]
+fn valid_and_legacy_recordings_still_export_and_pin() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    let rec = project.path().join("rec");
+    let recorded = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--plant-bug",
+            "--replay",
+            &token,
+            "--record",
+            rec.to_str().unwrap(),
+        ]),
+        1,
+    );
+    assert!(recorded["recording"].is_object(), "{recorded}");
+
+    let exported = json(
+        &project.tear(&["export", "--from-record", rec.to_str().unwrap()]),
+        0,
+    );
+    assert_eq!(exported["reproducedFailure"], true, "{exported}");
+    assert_eq!(exported["origin"], "assert:count-agrees", "{exported}");
+
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "--from",
+            rec.to_str().unwrap(),
+            "--pins",
+            "tear.pins.json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["reproducedFailure"], true, "{pinned}");
+    assert_eq!(pinned["recordingVerdict"], "fail", "{pinned}");
+    assert_eq!(pinned["pin"]["kind"], "bug", "{pinned}");
+
+    // The trial verdict governs the replay check; status is the run/batch verdict.
+    edit_manifest(&rec, |m| {
+        m.insert("status".to_owned(), serde_json::json!("pass"));
+    });
+    let exported = json(
+        &project.tear(&["export", "--from-record", rec.to_str().unwrap()]),
+        0,
+    );
+    assert_eq!(exported["reproducedFailure"], true, "{exported}");
+
+    // A legacy manifest with neither verdict nor status still exports and pins.
+    let legacy = project.path().join("legacy");
+    std::fs::create_dir_all(&legacy).unwrap();
+    edit_manifest(&rec, |m| {
+        m.remove("verdict");
+        m.remove("status");
+    });
+    std::fs::copy(rec.join("manifest.json"), legacy.join("manifest.json")).unwrap();
+    let exported = json(
+        &project.tear(&["export", "--from-record", legacy.to_str().unwrap()]),
+        0,
+    );
+    assert_eq!(exported["reproducedFailure"], true, "{exported}");
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "--from",
+            legacy.to_str().unwrap(),
+            "--pins",
+            "legacy.pins.json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["pin"]["kind"], "bug", "{pinned}");
+    assert!(pinned["recordingVerdict"].is_null(), "{pinned}");
+
+    // A passing recording exports as a witness and pins as a property.
+    project.install("counter.tear.ts", &fixed_counter_fixture());
+    let pass_rec = project.path().join("pass-rec");
+    let passed = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--record",
+            pass_rec.to_str().unwrap(),
+        ]),
+        0,
+    );
+    assert!(passed["recording"].is_object(), "{passed}");
+    let exported = json(
+        &project.tear(&["export", "--from-record", pass_rec.to_str().unwrap()]),
+        0,
+    );
+    assert_eq!(exported["reproducedFailure"], false, "{exported}");
+    assert_eq!(exported["origin"], "pass", "{exported}");
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "--from",
+            pass_rec.to_str().unwrap(),
+            "--pins",
+            "pass.pins.json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["reproducedFailure"], false, "{pinned}");
+    assert_eq!(pinned["recordingVerdict"], "pass", "{pinned}");
+    assert_eq!(pinned["pin"]["kind"], "property", "{pinned}");
 }

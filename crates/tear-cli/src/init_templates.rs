@@ -39,9 +39,11 @@ pub fn scaffold_test(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliRe
                         "@tear/mbt": mbt,
                         "@tear/host": host,
                     },
-                    // @tear/mbt depends on @tear/host through the repository's workspace, which a
-                    // package outside it can't resolve; the file dependency above settles it.
-                    "overrides": { "@tear/host": host },
+                    // @tear/mbt depends on @tear/host through the repository's workspace, and
+                    // @tear/host declares @tear/mbt as a dev dependency; a package outside the
+                    // workspace can't resolve either workspace specifier, so the file
+                    // dependencies above settle both.
+                    "overrides": { "@tear/mbt": mbt, "@tear/host": host },
                 }),
                 "@tear/mbt",
                 format!(
@@ -237,9 +239,14 @@ pub fn scaffold_host_ts(dest: &Path, name: &str, repo_root: Option<&Path>) -> Cl
                     "@tear/mbt": format!("file:{}", m.display()),
                     "@tear/host": format!("file:{}", h.display()),
                 },
-                // @tear/mbt depends on @tear/host through the repository's workspace, which a
-                // package outside it can't resolve; the file dependency above settles it.
-                "overrides": { "@tear/host": format!("file:{}", h.display()) },
+                // @tear/mbt depends on @tear/host through the repository's workspace, and
+                // @tear/host declares @tear/mbt as a dev dependency; a package outside the
+                // workspace can't resolve either workspace specifier, so the file
+                // dependencies above settle both.
+                "overrides": {
+                    "@tear/mbt": format!("file:{}", m.display()),
+                    "@tear/host": format!("file:{}", h.display()),
+                },
             }),
             "@tear/host",
             "@tear/mbt",

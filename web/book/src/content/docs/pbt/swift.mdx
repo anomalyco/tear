@@ -55,7 +55,7 @@ let package = Package(
 )
 ```
 
-Run outside a checkout, `tear init` uses `.package(url: "https://github.com/anomalyco/tear", from: "0.3.1")` instead. Releases are tagged `v<version>`, which SwiftPM reads as the same semantic version, and a URL dependency's identity is the repository name, so name the products with `package: "tear"`: `.product(name: "TearPBT", package: "tear")` (a local package keeps its `name: "TearPBT"`). For XCTest, depend on the `TearPBTXCTest` product instead of (or as well as) `TearPBTSwiftTesting`.
+Run outside a checkout, `tear init` uses `.package(url: "https://github.com/anomalyco/tear", from: "0.4.0")` instead. Releases are tagged `v<version>`, which SwiftPM reads as the same semantic version, and a URL dependency's identity is the repository name, so name the products with `package: "tear"`: `.product(name: "TearPBT", package: "tear")` (a local package keeps its `name: "TearPBT"`). For XCTest, depend on the `TearPBTXCTest` product instead of (or as well as) `TearPBTSwiftTesting`.
 
 | Product | What it gives you |
 |---|---|

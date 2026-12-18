@@ -267,3 +267,47 @@ fn a_system_export_is_refused_when_the_token_is_not_a_system_trial() {
     let out = project.tear(&["export", "explore.system.ts", "--replay", "not_a_token"]);
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
 }
+
+#[test]
+fn a_system_export_refuses_bug_intent_when_replay_passes_and_writes_nothing() {
+    let project = Project::new();
+    project.install("explore.system.ts", fixtures::SYSTEM);
+    let failure = capture_token(&project);
+    let token = failure["replayToken"].as_str().unwrap();
+
+    let out_file = project.path().join("system-pass.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "explore.system.ts",
+        "--bug-name",
+        "not-skip-right",
+        "--replay",
+        token,
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("replay passed instead of reproducing a failure"),
+        "{text}"
+    );
+    assert!(
+        !out_file.exists(),
+        "system export wrote {} on the refusal path",
+        out_file.display()
+    );
+
+    let witness = json(
+        &project.tear(&["export", "explore.system.ts", "--replay", token]),
+        0,
+    );
+    assert_eq!(witness["reproducedFailure"], false, "{witness}");
+    assert!(
+        witness["code"]
+            .as_str()
+            .unwrap()
+            .contains("test(\"explore-system: pass ("),
+        "{witness}"
+    );
+}

@@ -70,6 +70,8 @@ Copy the token. If you recorded the run, you can skip the copy: `tear test ... -
    tear pin --from rec
    ```
 
+   `tear pin --from` checks the manifest's `bug` and recorded verdict against the replay before touching `tear.pins.json`. A malformed `bug` value (anything other than `null` or a non-empty string), a failing recording whose replay passes (for example after the `bug` field is removed), or a passing verdict on a replay that fails exits 3 and leaves the pins manifest unchanged. `tear export --from-record rec` applies the same checks before writing a test. If a replay with `--plant-bug` or `--bug` passes, `tear pin` refuses it unless `--kind property` is passed explicitly.
+
    The id defaults to `<testId>-<origin>-<token6>`. If another token already uses that id, tear adds `-2`, `-3`, and so on. Use `--id` to name a pin or replace one intentionally.
 
    `tear pin` holds an exclusive lock on a persistent hidden sibling file, `.tear.pins.json.lock`, while it reads, updates and saves the manifest. The file is safe to commit or ignore. Don't delete it while a pin update might be running: waiters coordinate through the lock file's inode, and replacing the file would let two updates run at once.

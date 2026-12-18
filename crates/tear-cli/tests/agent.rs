@@ -117,6 +117,31 @@ fn help_lists_the_commands_and_flags_the_cli_has() {
 }
 
 #[test]
+fn export_and_pin_help_document_tpbt1_tokens_only() {
+    let top = help(&["--help"]);
+    let export = help(&["export", "--help"]);
+    let pin = help(&["pin", "--help"]);
+    for (label, text) in [("top", &top), ("export", &export), ("pin", &pin)] {
+        assert!(
+            text.contains("tpbt1_"),
+            "{label} help missing tpbt1_:\n{text}"
+        );
+        assert!(
+            !text.contains("tpbt2_"),
+            "{label} help claims tpbt2_:\n{text}"
+        );
+    }
+    assert!(
+        export.contains("--replay <TOKEN>") && export.contains("tpbt1_ replay token"),
+        "{export}"
+    );
+    assert!(
+        pin.contains("--replay <TOKEN>") && pin.contains("tpbt1_ replay token"),
+        "{pin}"
+    );
+}
+
+#[test]
 fn skill_prints_the_agent_skill_byte_for_byte() {
     let out = run(&["skill"]);
     assert_eq!(out.status.code(), Some(0), "{}", said(&out));

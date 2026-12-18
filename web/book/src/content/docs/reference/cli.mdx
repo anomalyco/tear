@@ -21,6 +21,7 @@ tear <COMMAND> [OPTIONS]
 | [`tear pbt`](#tear-pbt-verify) | Run the cross-language property-testing conformance suite |
 | [`tear doctor`](#tear-doctor) | Check the host and the toolchains tear uses |
 | [`tear init`](#tear-init) | Scaffold a test, a property-testing project or a host |
+| [`tear skill`](#tear-skill) | Print the tear agent skill to stdout |
 
 `tear help`, `tear -h` and `tear --help` print the top-level help:
 
@@ -34,13 +35,14 @@ USAGE:
 COMMANDS:
   test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
             and host commands (guided, --replay, --shrink, --record)
-  export    Compile a tpbt1_ replay token (or tear.pins.json) into standalone Vitest, Jest, or Bun tests
+  export    Compile a replay token (tpbt1_) or tear.pins.json into standalone Vitest, Jest, or Bun tests
   pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
   view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video
   det       Print Ring 0-2 determinism environment (env) or exec a command inside it (exec)
   pbt       Cross-language property-based testing conformance (verify)
   doctor    Check the host OS and architecture and the toolchains tear uses (cargo, bun, node, swift, ffmpeg)
   init      Scaffold a test, a tear-pbt setup, or a host process (--kind test|pbt|host)
+  skill     Print the tear agent skill (skills/tear/SKILL.md) to stdout
 
 GLOBAL OPTIONS:
   --json        Emit structured JSON to stdout for scripts (default: human-readable output)
@@ -57,11 +59,12 @@ EXIT CODES:
 EXAMPLES:
   tear test
   tear test examples/counter --plant-bug
-  tear test examples/stream-race --seeds 1..5
-  tear test examples/two-host-race/chat.system.ts --record ./rec
+  tear test stream-race --seeds 1..5
+  tear test app.system.ts --record ./rec
   tear view ./rec --video rec.mp4
   tear pbt verify
   tear doctor
+  tear skill > .agents/skills/tear/SKILL.md
   tear init my-test --kind test
   tear init my-host --kind host --lang typescript
 ```
@@ -173,7 +176,7 @@ Otherwise, with no positional at all, tear finds the tests under the current dir
 |---|---|---|
 | `TEAR_CALL_TIMEOUT_MS` | `10000` | How long tear waits for each host reply, in milliseconds, capped at 24 hours. An owned database host's liveness bound defaults to half of it. |
 | `TEAR_OPEN_TIMEOUT_MS` | `120000` | How long a freshly started host process gets for its first `open`, its own startup included (an owned MySQL or PostgreSQL server's start and migrations). Its later opens get 30 seconds while the process stays up, whatever this says; a process tear has to start again gets this time again. |
-| `TEAR_DET` | unset | How much native determinism the host processes `tear test` starts get: `0` keeps them on Ring 2 only — no Ring-1 shim (`libtear_det`'s deterministic clock, entropy and `stat`/`readdir` ordering), no ASLR disabling and no Linux namespaces — while `TZ`, `LC_ALL`, `OPENSSL_*` and the engine's flags still apply; `1` turns Ring 1 on for hosts that default to Ring 2 (`--host` commands and local-host tests). Unset or any other value leaves each host's default: on for `*.system.ts` and `*.tear.tsx` hosts, off otherwise. A host with an explicit Ring-2-only setting (a `browser()` host) isn't overridden, and `tear det exec` doesn't read the variable. See [Native determinism](/tear-docs/start/installation/#native-determinism-ring-1) for what each ring contains. |
+| `TEAR_DET` | unset | How much native determinism the processes `tear test` starts get. `0` keeps them on Ring 2 only: no Ring-1 shim (`libtear_det`'s deterministic clock, entropy and `stat`/`readdir` ordering), no ASLR disabling and no Linux namespaces; `TZ`, `LC_ALL`, `OPENSSL_*` and the engine's flags still apply. `1` turns Ring 1 on for processes that default to Ring 2 (`--host` commands, local-host tests and Rust crate hosts). Unset or any other value leaves each process's default: on for a system's non-browser process hosts and for the driver of a system or component, off otherwise. A host with an explicit Ring-2-only setting (`browser()`, including `*.tear.tsx` components) stays on Ring 2 even under `TEAR_DET=1`. `tear det env` and `tear det exec` ignore `TEAR_DET`; workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest` and `@anomaly/tear/bun` always apply Ring 1 through them. See [Native determinism](/tear-docs/start/installation/#native-determinism-ring-1) for what each ring contains. |
 | `TEAR_NO_NAMESPACES` | unset | Set to `1` for the same effect as `--no-namespaces`, for a CI job whose container's seccomp profile denies `unshare()`. Ring 1's shim and ASLR setting stay on; only the Linux namespaces are skipped. Unset, empty, or any value other than `1` leaves the default. Linux-only: on other platforms it is accepted and changes nothing. |
 | `TEAR_PASSTHROUGH_ENV` | unset | Comma-separated names of tear's environment variables to pass to every host child, after the values tear sets itself (so a listed name wins, except the host's own channel); a name with no value is skipped. `BUN_OPTIONS`, `LD_PRELOAD` and `DYLD_INSERT_LIBRARIES` are lists joined to the value tear already built, dropping entries it has, so a parent's preload keeps the native shim. Off when unset or blank. Applies to `tear test` and `openSystem()` alike. |
 
@@ -321,7 +324,7 @@ tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
 | Flag | Meaning |
 |---|---|
 | `--replay <TOKEN>` | The `tpbt1_` token to compile. |
-| `--from-record <DIR>` | Read the file, token, test, bug and conditions from `<DIR>/manifest.json`. |
+| `--from-record <DIR>` | Read the file, token, test, bug and conditions from `<DIR>/manifest.json`. Its `bug` and recorded verdict are checked against the replay. |
 | `--runner <vitest\|jest\|bun>` | Target framework (default `vitest`). |
 | `--out <FILE>` | Write the generated test to `FILE` (default stdout; not with `--pins`). |
 | `--pins [<PATH>]` | Batch-export every entry of `tear.pins.json` (or `PATH`). |
@@ -329,8 +332,8 @@ tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
 | `--check` | With `--pins`: exit 1 with a diff if a generated file is missing or stale. |
 | `--prune` | With `--pins`: delete stale tear-exported files in `--out-dir` that aren't in the manifest. |
 | `--name <TITLE>` | Custom test title (default `"<testId>: <origin> (<token-prefix>)"`). |
-| `--plant-bug` | Replay with the planted-bug variant. |
-| `--bug-name <NAME>` | Replay a specific named bug (implies `--plant-bug`). |
+| `--plant-bug` | Replay with the planted-bug variant; requires the replay to reproduce a failure. |
+| `--bug-name <NAME>` | Replay a specific named bug (implies `--plant-bug`); requires the replay to reproduce a failure. |
 | `--include-bug` | Emit `{ bug }` in `openTest`/`openSystem`/`openComponent` (omitted by default). |
 | `--concurrency [LEN]` | The concurrent-step setting the token was found with. |
 | `--conditions <C>` | Bun export conditions, as for `tear test`. |
@@ -339,6 +342,8 @@ tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
 | `--json` | Emit JSON metadata (`runner`, `testId`, `origin`, `seed`, `steps`, `reproducedFailure`, `code`, `outPath`). |
 
 `--check` exits 1 when a generated file is missing or stale; every other export error exits 3. The generated test imports the original target module, finds the test by id, opens it with `openTest` (a local-host test), `openSystem` (a process-host test) or `openComponent` (a component), and replays the recorded actions. Assertions inside `act`, `reply` and `check` run again, so the regression fails on the bug and passes when fixed.
+
+`tear export` replays the token before writing anything. With `--plant-bug` or `--bug-name`, the replay must reproduce a failure: if it passes, export exits 3 and writes nothing. Export a passing property witness without either bug flag. With `--from-record`, a malformed `bug` value (anything other than `null` or a non-empty string) and a recorded trial verdict that disagrees with the replay (for example a failing recording whose bug was deleted, or a passing verdict on a replay that fails) exit 3 and write nothing. A manifest with neither `verdict` nor `status` skips the outcome check for legacy recordings. When both are present, `verdict` is the recorded trial's outcome and `status` is the run/batch outcome, so `status` can be `fail` while the trial passed; `verdict` governs the replay check and `status` is the fallback when `verdict` is absent.
 
 `tear export` writes an output file atomically through a sibling temp file and rename. Symlinks are followed, not replaced: if `--out` or a pins manifest is a symlink, the target file is updated and the link stays in place; a dangling link's target file is created. `--pins` requires every pin to resolve to a distinct output path after manifest `out`, `outDir`, `--out-dir` and symlink resolution. Collisions exit 3 before anything is written or pruned, and paths differing only in letter case collide on macOS and Windows.
 
@@ -369,7 +374,7 @@ tear pin remove <ID> [--pins <PATH>]
 | `--title <TEXT>` | Custom title for the exported test. |
 | `--test <TEST>` | Test id, for a multi-test `*.tear.ts` file. |
 | `--replay <TOKEN>` | The token, as an alternative to the positional. |
-| `--from <RECORD_DIR>`, `--from-record <DIR>` | Read the target, token, bug, verdict, test id and conditions from a recording's `manifest.json`. |
+| `--from <RECORD_DIR>`, `--from-record <DIR>` | Read the target, token, bug, verdict, test id and conditions from a recording's `manifest.json`. Its `bug` and recorded verdict are checked against the replay; a mismatch exits 3 and leaves `tear.pins.json` unchanged. |
 | `--concurrency [LEN]` | The concurrent-step setting used when the token was found. |
 | `--conditions <C>` | Bun export conditions. |
 | `--no-build` | Reuse the latest cached component build. |
@@ -388,6 +393,8 @@ tear export --pins --check
 ```
 
 `tear pin` serializes concurrent updates with an exclusive lock on the persistent hidden sibling `.tear.pins.json.lock` beside the manifest's resolved target path, so a symlinked alias and the real manifest share one lock. That file is safe to commit or ignore; don't delete it while a pin update might be running, because waiters rely on its inode. Every pin must resolve to a distinct output path after `out`, `outDir`, `--out-dir`, `--pin-out`, absolute paths and symlinks; collisions (including paths differing only in letter case on macOS and Windows) exit 3. Manifest symlinks are followed: updates replace the target file and keep the link.
+
+`tear pin --from` validates the recording manifest the same way as `tear export --from-record`: `bug` must be `null` or a non-empty string, and the recorded trial verdict must match the replay outcome. A failing recording must replay a failure and a passing recording must replay a pass, so deleting a bug from a failing manifest or editing its verdict exits 3 and leaves `tear.pins.json` unchanged. `verdict` is the trial verdict and `status` is the fallback for legacy manifests that lack `verdict`; manifests with neither field skip the outcome check. When a pin is accepted, `recordingVerdict` in the JSON output is that validated recorded verdict. `--kind property` remains the explicit override for pinning a passing run when bug flags are set.
 
 ## tear view
 
@@ -448,6 +455,8 @@ tear det exec [--shm <path>] [--home <dir>] [--data-dir <dir>] [--shared-dir <di
 
 `exec` applies the same settings and replaces itself with the command, keeping open descriptors. `--shm` names the 4 KiB shared-memory file; `--home`, `--data-dir`, `--tmp` and `--shared-dir` isolate the app's directories; `--vpid` sets the root virtual PID (2 to `i32::MAX`, needs `--shm`); `--no-namespaces` skips Linux user, network and UTS namespaces.
 
+`exec` takes an exclusive advisory lock per SHM path on a persistent sibling `<shm>.lock` sidecar file; do not remove that sidecar while a `tear det exec` using the path is alive. On Unix the lock is inherited by the launched process and its descendants, so it lasts until they exit. On Windows only the launcher holds the lock while it waits for its direct child: the child and its descendants do not inherit it, so the lock is released when the direct child exits or the launcher is killed, even if grandchildren are still running. A second concurrent `tear det exec` for the same path exits 3 with a message naming the path in use. Symlink aliases of an existing SHM path resolve to the canonical target and share its lock; hard links do not share a lock. Before creating or touching the SHM file, `tear det exec` validates the target program. On Unix, missing or non-executable programs and scripts whose shebang interpreter is missing or non-executable fail before any SHM or lock side effect. On Windows, `tear det exec` resolves explicit paths or bare names through the current directory and `PATH` using `PATHEXT` (default `.COM;.EXE;.BAT;.CMD`), accepts only PE executables or `.bat`/`.cmd` scripts, and fails before any SHM or lock side effect if resolution or format validation fails. Batch scripts run through `cmd.exe /C`. Because `cmd.exe` expands `%VAR%` even inside double quotes, `%` is refused in batch script paths and arguments; arguments containing double quotes or line breaks are rejected too. All of these are rejected before the lock. Malformed executable files that pass validation, `noexec` mounts, and Windows `CreateProcessW` load failures can still touch SHM before the exec fails.
+
 ```sh
 tear det env --engine bun --json
 tear det exec --engine node --net strict -- node app.js
@@ -479,7 +488,7 @@ tear pbt verify --runner typescript --family shrinking
 tear doctor
 ```
 
-Prints the OS and architecture, then one line per toolchain: `cargo`, `rustc`, `bun` (or `TEAR_BUN`), `node` (or `TEAR_NODE`), `swift`, `java`, `adb`, `simctl` (macOS), and `ffmpeg` (or `TEAR_FFMPEG`). `cargo`, `rustc` and `bun` are core; `node` (optional: needed for `js({ engine: "node" })` hosts and to run the npm package's `tear` launcher directly, which needs Node.js 18+ on `PATH`; on Bun-only machines use `bunx --bun tear` or `bun --bun x tear`, or the standalone binary), `swift`, `java` (Kotlin hosts), `adb` (Android Emulator/devices), `simctl` (iOS Simulator on macOS), and `ffmpeg` (`tear view --video`) are optional. A missing toolchain is reported as `not found` and never fails the check. On an OS tear doesn't know, the header says `(untested)` and the command exits 2.
+Prints the OS and architecture, then one line per toolchain: `cargo`, `rustc`, `bun` (or `TEAR_BUN`), `node` (or `TEAR_NODE`), `swift`, `java` (or `TEAR_JAVA`), `adb` (or `TEAR_ADB`; that comes first, then `adb` on `PATH`, then the Android SDK), `simctl` (macOS; `TEAR_XCRUN` overrides the `xcrun` launcher), and `ffmpeg` (or `TEAR_FFMPEG`). `cargo`, `rustc` and `bun` are core; `node` (optional: needed for `js({ engine: "node" })` hosts and to run the npm package's `tear` launcher directly, which needs Node.js 18+ on `PATH`; on Bun-only machines use `bunx --bun tear` or `bun --bun x tear`, or the standalone binary), `swift`, `java` (Kotlin hosts), `adb` (Android Emulator/devices), `simctl` (iOS Simulator on macOS), and `ffmpeg` (`tear view --video`) are optional. A missing toolchain is reported as `not found` and never fails the check. On an OS tear doesn't know, the header says `(untested)` and the command exits 2.
 
 ```text
 PASS tear doctor
@@ -513,7 +522,7 @@ tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift|kotlin] [--
 | `<DIR>` | required | A new or empty directory. Its name must start with an ASCII letter or digit and contain only `A-Z a-z 0-9 _ -`. A Rust scaffold names its package after it, with `p_` before a leading digit (`9lives` becomes `p_9lives`) and `_` after a name cargo can't build: `test`, `std` and `core` for `pbt`, and `build`, `deps`, `examples` and `incremental` for `host`. |
 | `--kind <test\|pbt\|host>` | `test`, or `pbt` when `--lang` is given | What to scaffold. `test` writes a `*.tear.ts` file and its `package.json`; `pbt` a property-testing project; `host` a host process serving a `Test`. |
 | `--lang <typescript\|rust\|swift\|kotlin>` | `typescript` | Language for `pbt` and `host`. `ts`, `rs` and `kt` are accepted. `kotlin` is host-only: pass `--kind host`. `--kind test` writes a TypeScript test; a host test is written in the host's language (`Test` / `TearTest`). |
-| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Without one, TypeScript scaffolds use the npm package and Rust ones the release's Git tag; a Swift or Kotlin host scaffold fails. A checkout in cargo's source cache (`$CARGO_HOME/git/checkouts`, where `cargo install --git` builds from) is never used, so an installed CLI writes dependencies you can commit. |
+| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Without a checkout, TypeScript scaffolds use the npm package and Rust ones the release's Git tag; a Swift or Kotlin host scaffold fails. A checkout in cargo's source cache (`$CARGO_HOME/git/checkouts`, where `cargo install --git` builds from) is never used, so an installed CLI writes dependencies you can commit. |
 
 | Kind and language | Printed next command |
 |---|---|
@@ -533,6 +542,14 @@ PASS initialized test (typescript) in /home/me/my-test
 ```
 
 With `--json`: `operation: "init"`, `name`, `kind`, `language`, `directory`, `nextCommand`.
+
+## tear skill
+
+```text
+tear skill
+```
+
+Prints `skills/tear/SKILL.md` exactly as shipped (the same file the npm package ships at `node_modules/@anomaly/tear/skills/tear/SKILL.md`) to stdout and exits 0. `tear skill --help` prints its usage. `--json` and `--out` are ignored. Any other argument is refused with exit 3, unless `-h` or `--help` is also given, in which case the help is printed and it exits 0. The output is Markdown, for example `tear skill > .agents/skills/tear/SKILL.md`.
 
 ## A checked walkthrough
 

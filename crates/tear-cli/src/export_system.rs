@@ -172,6 +172,7 @@ pub(crate) fn export_system(
     seed: u64,
 ) -> CliResult<Outcome> {
     let gen = generate_system_export(opts, flags.out_path.as_deref(), seed)?;
+    crate::export_cmd::check_export_replay(opts, gen.reproduced_failure)?;
 
     if let Some(ref out_path) = flags.out_path {
         atomic_write(out_path, gen.code.as_bytes())?;

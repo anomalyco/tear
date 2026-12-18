@@ -44,7 +44,7 @@ publish = false
 tear-pbt = { path = "/path/to/tear/crates/tear-pbt" }
 ```
 
-Run outside a checkout, `tear init` writes `tear-pbt = { git = "https://github.com/anomalyco/tear" }` instead. To add it to an existing crate, add either line under `[dev-dependencies]`.
+Run outside a checkout, `tear init` writes `tear-pbt = { git = "https://github.com/anomalyco/tear", tag = "v0.4.0" }` instead. To add it to an existing crate, add either line under `[dev-dependencies]`.
 
 Everything you need is in the prelude: `use tear_pbt::prelude::*`. Generators live in the `gens` module, which is not a keyword in any edition; `gen` is also exported for edition 2021 code, where generator paths read `gen::…`.
 

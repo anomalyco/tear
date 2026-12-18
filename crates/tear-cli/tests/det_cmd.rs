@@ -1,7 +1,13 @@
 //! Integration tests for `tear det env` and `tear det exec`.
 
 use serde_json::Value;
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 fn tear_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tear")
@@ -375,6 +381,671 @@ fn tear_det_exec_scrubs_inherited_seed_and_syncs_explicit_seed_with_shm() {
         tear_det::TearShm::open(&shm_path).unwrap().seed(),
         999,
         "explicit --seed must update existing SHM seed"
+    );
+}
+
+#[cfg(unix)]
+fn spawn_held_det_exec(shm_arg: &str, seed: &str, ready_arg: &str) -> std::process::Child {
+    Command::new(tear_bin())
+        .stdin(Stdio::piped())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--seed",
+            seed,
+            "--no-namespaces",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf ready > "$1"; read _ || true"#,
+            "sh",
+            ready_arg,
+        ])
+        .spawn()
+        .expect("spawn held det exec")
+}
+
+#[cfg(unix)]
+fn wait_for_child_ready(child: &mut std::process::Child, ready_path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready_path.exists() {
+        if let Some(status) = child.try_wait().expect("try_wait det exec") {
+            panic!("det exec exited early with {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for child to start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn release_held_det_exec(mut child: std::process::Child) {
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait det exec");
+    assert!(status.success(), "det exec failed: {status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shm_path = dir.path().join("exclusive.shm");
+    let ready_path = dir.path().join("ready");
+    let shm_arg = shm_path.to_str().expect("utf8 shm path");
+    let ready_arg = ready_path.to_str().expect("utf8 ready path");
+
+    let mut first = spawn_held_det_exec(shm_arg, "111", ready_arg);
+    wait_for_child_ready(&mut first, &ready_path);
+
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path).expect("open shm").seed(),
+        111
+    );
+
+    let second = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--seed",
+            "222",
+            "--no-namespaces",
+            "--",
+            "/bin/echo",
+            "BEE",
+        ])
+        .output()
+        .expect("run second det exec while first is alive");
+    let seed_after_second = tear_det::TearShm::open(&shm_path).expect("open shm").seed();
+    assert_eq!(
+        second.status.code(),
+        Some(3),
+        "second det exec must fail fast with exit 3 while the first child is alive; stdout={:?} stderr={:?} seed_after_second={seed_after_second}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_err = String::from_utf8_lossy(&second.stderr);
+    assert!(second_err.contains("in use"), "stderr: {second_err}");
+    assert!(second_err.contains("lock"), "stderr: {second_err}");
+    assert!(
+        second_err.contains(shm_arg),
+        "stderr must name the shm path: {second_err}"
+    );
+    assert_eq!(
+        seed_after_second, 111,
+        "blocked second launcher must not rewrite the live SHM seed"
+    );
+
+    let missing_while_locked = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--no-namespaces",
+            "--",
+            "/nope/prog-xyz",
+        ])
+        .output()
+        .expect("run missing program while shm lock is held");
+    assert_eq!(
+        missing_while_locked.status.code(),
+        Some(3),
+        "stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&missing_while_locked.stdout),
+        String::from_utf8_lossy(&missing_while_locked.stderr)
+    );
+    let missing_err = String::from_utf8_lossy(&missing_while_locked.stderr);
+    assert!(
+        missing_err.contains("failed to exec"),
+        "program validation must run before the lock check; stderr: {missing_err}"
+    );
+    assert!(
+        !missing_err.contains("already in use"),
+        "missing program must report the exec error, not the held lock; stderr: {missing_err}"
+    );
+
+    release_held_det_exec(first);
+
+    let after = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--seed",
+            "222",
+            "--no-namespaces",
+            "--",
+            "/bin/echo",
+            "AFTER",
+        ])
+        .output()
+        .expect("run det exec after first child exits");
+    assert!(
+        after.status.success(),
+        "sequential det exec after first exit failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&after.stdout),
+        String::from_utf8_lossy(&after.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&after.stdout), "AFTER\n");
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path).expect("open shm").seed(),
+        222
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn det_exec_shm_symlink_alias_shares_lock_with_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_path = dir.path().join("real.shm");
+    let alias_path = dir.path().join("alias.shm");
+    let ready_path = dir.path().join("alias-ready");
+    let real_arg = real_path.to_str().expect("utf8 real shm path");
+    let alias_arg = alias_path.to_str().expect("utf8 alias shm path");
+    let ready_arg = ready_path.to_str().expect("utf8 ready path");
+
+    let mut first = spawn_held_det_exec(real_arg, "111", ready_arg);
+    wait_for_child_ready(&mut first, &ready_path);
+    symlink(&real_path, &alias_path).expect("symlink alias to real shm");
+
+    let second = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            alias_arg,
+            "--seed",
+            "222",
+            "--no-namespaces",
+            "--",
+            "/bin/echo",
+            "BEE",
+        ])
+        .output()
+        .expect("run det exec through shm symlink alias while real path is locked");
+    assert_eq!(
+        second.status.code(),
+        Some(3),
+        "alias det exec must fail fast with exit 3 while real path is locked; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_err = String::from_utf8_lossy(&second.stderr);
+    assert!(second_err.contains("in use"), "stderr: {second_err}");
+    assert!(second_err.contains("lock"), "stderr: {second_err}");
+    assert!(
+        second_err.contains(alias_arg),
+        "stderr must name the alias shm path: {second_err}"
+    );
+    assert_eq!(
+        tear_det::TearShm::open(&real_path)
+            .expect("open real shm")
+            .seed(),
+        111,
+        "blocked alias launcher must not rewrite the live SHM seed"
+    );
+    assert!(
+        !dir.path().join("alias.shm.lock").exists(),
+        "alias must use the canonical target lock sidecar, not its own"
+    );
+
+    release_held_det_exec(first);
+
+    let after = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            alias_arg,
+            "--seed",
+            "222",
+            "--no-namespaces",
+            "--",
+            "/bin/echo",
+            "ALIAS_AFTER",
+        ])
+        .output()
+        .expect("run det exec through alias after first exits");
+    assert!(
+        after.status.success(),
+        "sequential alias det exec after first exit failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&after.stdout),
+        String::from_utf8_lossy(&after.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&after.stdout), "ALIAS_AFTER\n");
+    assert_eq!(
+        tear_det::TearShm::open(&real_path)
+            .expect("open real shm")
+            .seed(),
+        222
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn det_exec_validates_program_before_touching_shm() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_prog = "/nope/prog-xyz";
+
+    let garbage_path = dir.path().join("garbage.shm");
+    let garbage = b"GARBAGE";
+    std::fs::write(&garbage_path, garbage).expect("write garbage shm");
+    let mut entries_before: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir before")
+        .map(|entry| entry.expect("entry before").file_name())
+        .collect();
+    entries_before.sort();
+    let hash_before = sha256_hex(&std::fs::read(&garbage_path).expect("read garbage shm"));
+
+    let out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            garbage_path.to_str().expect("utf8 shm path"),
+            "--",
+            missing_prog,
+        ])
+        .output()
+        .expect("run det exec with missing program");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "missing program must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("No such file or directory"),
+        "stderr: {stderr}"
+    );
+
+    let bytes_after = std::fs::read(&garbage_path).expect("read garbage shm after");
+    assert!(
+        bytes_after == garbage,
+        "missing program must not replace the existing --shm file: expected {} bytes, got {} bytes",
+        garbage.len(),
+        bytes_after.len()
+    );
+    assert_eq!(
+        sha256_hex(&bytes_after),
+        hash_before,
+        "existing --shm hash must be unchanged"
+    );
+    let mut entries_after: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir after")
+        .map(|entry| entry.expect("entry after").file_name())
+        .collect();
+    entries_after.sort();
+    assert_eq!(
+        entries_after, entries_before,
+        "missing program must not create a lock sidecar or other file"
+    );
+
+    let missing_parent = dir.path().join("missing-parent");
+    let nested_shm = missing_parent.join("deeper").join("det.shm");
+    let nested = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            nested_shm.to_str().expect("utf8 nested shm path"),
+            "--",
+            missing_prog,
+        ])
+        .output()
+        .expect("run det exec with missing program and missing shm parents");
+    assert_eq!(
+        nested.status.code(),
+        Some(3),
+        "missing program must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&nested.stdout),
+        String::from_utf8_lossy(&nested.stderr)
+    );
+    let nested_err = String::from_utf8_lossy(&nested.stderr);
+    assert!(
+        nested_err.contains("failed to exec"),
+        "stderr: {nested_err}"
+    );
+    assert!(
+        nested_err.contains("No such file or directory"),
+        "stderr: {nested_err}"
+    );
+    assert!(
+        !nested_shm.exists(),
+        "missing program must not create the --shm file"
+    );
+    assert!(
+        !missing_parent.exists(),
+        "missing program must not create --shm parent directories"
+    );
+
+    {
+        let non_exec = dir.path().join("not-executable.sh");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").expect("write non-executable program");
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
+            .expect("set non-executable mode");
+        let non_exec_shm = dir.path().join("non-exec.shm");
+        let out = Command::new(tear_bin())
+            .args([
+                "det",
+                "exec",
+                "--no-namespaces",
+                "--shm",
+                non_exec_shm.to_str().expect("utf8 non-exec shm path"),
+                "--",
+                non_exec.to_str().expect("utf8 non-exec program path"),
+            ])
+            .output()
+            .expect("run det exec with non-executable program");
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "non-executable program must exit 3; stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("failed to exec"), "stderr: {err}");
+        assert!(err.contains("Permission denied"), "stderr: {err}");
+        assert!(
+            !non_exec_shm.exists(),
+            "non-executable program must not create the --shm file"
+        );
+    }
+
+    // A script whose shebang interpreter is missing must fail validation too,
+    // leaving the existing SHM bytes and directory untouched.
+    let missing_interp = dir.path().join("missing-interp.sh");
+    std::fs::write(&missing_interp, "#!/nope/interp --flag\nexit 0\n")
+        .expect("write script with missing interpreter");
+    std::fs::set_permissions(&missing_interp, std::fs::Permissions::from_mode(0o755))
+        .expect("set script executable");
+    let script_shm = dir.path().join("script.shm");
+    std::fs::write(&script_shm, garbage).expect("write garbage shm for script");
+    let mut entries_before_script: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir before script")
+        .map(|entry| entry.expect("entry before script").file_name())
+        .collect();
+    entries_before_script.sort();
+    let script_out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            script_shm.to_str().expect("utf8 script shm path"),
+            "--",
+            missing_interp.to_str().expect("utf8 script path"),
+        ])
+        .output()
+        .expect("run det exec with missing shebang interpreter");
+    assert_eq!(
+        script_out.status.code(),
+        Some(3),
+        "missing shebang interpreter must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&script_out.stdout),
+        String::from_utf8_lossy(&script_out.stderr)
+    );
+    let script_err = String::from_utf8_lossy(&script_out.stderr);
+    assert!(
+        script_err.contains("failed to exec"),
+        "stderr: {script_err}"
+    );
+    assert!(
+        script_err.contains("No such file or directory"),
+        "stderr: {script_err}"
+    );
+    let script_bytes = std::fs::read(&script_shm).expect("read script shm");
+    assert!(
+        script_bytes == garbage,
+        "missing shebang interpreter must not replace the existing --shm file: expected {} bytes, got {} bytes",
+        garbage.len(),
+        script_bytes.len()
+    );
+    let mut entries_after_script: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir after script")
+        .map(|entry| entry.expect("entry after script").file_name())
+        .collect();
+    entries_after_script.sort();
+    assert_eq!(
+        entries_after_script, entries_before_script,
+        "missing shebang interpreter must not create a lock sidecar or other file"
+    );
+
+    // A script whose shebang interpreter exists but is not executable must fail too.
+    let non_exec_interp = dir.path().join("interp-not-exec");
+    std::fs::write(&non_exec_interp, "#!/bin/sh\nexit 0\n")
+        .expect("write non-executable interpreter");
+    std::fs::set_permissions(&non_exec_interp, std::fs::Permissions::from_mode(0o644))
+        .expect("set interpreter non-executable");
+    let bad_interp_script = dir.path().join("bad-interp.sh");
+    let bad_interp_content = format!(
+        "#!{}\nexit 0\n",
+        non_exec_interp.to_str().expect("utf8 interpreter path")
+    );
+    std::fs::write(&bad_interp_script, bad_interp_content)
+        .expect("write script with non-executable interpreter");
+    std::fs::set_permissions(&bad_interp_script, std::fs::Permissions::from_mode(0o755))
+        .expect("set bad-interp script executable");
+    let bad_interp_shm = dir.path().join("bad-interp.shm");
+    std::fs::write(&bad_interp_shm, garbage).expect("write garbage shm for bad interpreter");
+    let bad_interp_out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            bad_interp_shm.to_str().expect("utf8 bad interp shm path"),
+            "--",
+            bad_interp_script
+                .to_str()
+                .expect("utf8 bad interp script path"),
+        ])
+        .output()
+        .expect("run det exec with non-executable shebang interpreter");
+    assert_eq!(
+        bad_interp_out.status.code(),
+        Some(3),
+        "non-executable shebang interpreter must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&bad_interp_out.stdout),
+        String::from_utf8_lossy(&bad_interp_out.stderr)
+    );
+    let bad_interp_err = String::from_utf8_lossy(&bad_interp_out.stderr);
+    assert!(
+        bad_interp_err.contains("failed to exec"),
+        "stderr: {bad_interp_err}"
+    );
+    assert!(
+        bad_interp_err.contains("Permission denied"),
+        "stderr: {bad_interp_err}"
+    );
+    assert_eq!(
+        std::fs::read(&bad_interp_shm).expect("read bad interp shm"),
+        garbage,
+        "non-executable shebang interpreter must not replace the existing --shm file"
+    );
+    assert!(
+        !dir.path().join("bad-interp.shm.lock").exists(),
+        "non-executable shebang interpreter must not create a lock sidecar"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn det_exec_validates_windows_program_before_touching_shm_and_runs_batch_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let garbage = b"GARBAGE".to_vec();
+    let shm_path = dir.path().join("win.shm");
+    std::fs::write(&shm_path, &garbage).expect("write garbage shm");
+
+    let missing = dir.path().join("missing.exe");
+    let out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&missing)
+        .output()
+        .expect("run det exec with missing program");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "missing program must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "missing program must not create a lock sidecar"
+    );
+
+    let bad_exe = dir.path().join("bad.exe");
+    std::fs::write(&bad_exe, b"not a pe executable").expect("write non-PE program");
+    let out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&bad_exe)
+        .output()
+        .expect("run det exec with non-PE program");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "non-PE program must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "non-PE program must not create a lock sidecar"
+    );
+
+    let script_dir = dir.path().join("my dir");
+    std::fs::create_dir_all(&script_dir).expect("mkdir script dir");
+    let script = script_dir.join("echo-arg.cmd");
+    std::fs::write(&script, "@echo off\r\necho %~1\r\n").expect("write cmd script");
+    let out = Command::new(tear_bin())
+        .args(["det", "exec", "--no-namespaces", "--"])
+        .arg(&script)
+        .arg("hello world")
+        .output()
+        .expect("run det exec batch script");
+    assert!(
+        out.status.success(),
+        "batch script failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello world");
+
+    let out_rejected_arg = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&script)
+        .arg("bad\"arg")
+        .output()
+        .expect("run det exec batch script with quote arg");
+    assert_eq!(out_rejected_arg.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out_rejected_arg.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "rejected batch argument must not create a lock sidecar"
+    );
+
+    let out_rejected_percent = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&script)
+        .arg("%TEMP%")
+        .output()
+        .expect("run det exec batch script with percent arg");
+    assert_eq!(out_rejected_percent.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out_rejected_percent.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert!(stderr.contains('%'), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "rejected percent batch argument must not create a lock sidecar"
+    );
+
+    let percent_dir = dir.path().join("percent %TEMP%");
+    std::fs::create_dir_all(&percent_dir).expect("mkdir percent script dir");
+    let percent_script = percent_dir.join("echo-arg.cmd");
+    std::fs::write(&percent_script, "@echo off\r\necho %~1\r\n").expect("write percent cmd script");
+    let out_rejected_percent_path = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            shm_path.to_str().expect("utf8 shm path"),
+            "--",
+        ])
+        .arg(&percent_script)
+        .arg("plain")
+        .output()
+        .expect("run det exec percent batch script path");
+    assert_eq!(out_rejected_percent_path.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out_rejected_percent_path.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert!(stderr.contains('%'), "stderr: {stderr}");
+    assert_eq!(std::fs::read(&shm_path).expect("read shm"), garbage);
+    assert!(
+        !dir.path().join("win.shm.lock").exists(),
+        "rejected percent batch path must not create a lock sidecar"
     );
 }
 

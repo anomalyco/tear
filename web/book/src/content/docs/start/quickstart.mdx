@@ -51,7 +51,7 @@ bun install
 Open `my-test.tear.ts`. The app is a counter, declared as a **local host**: it runs in the test's own process. The test keeps a small oracle, `promised`, updated with each action, and compares the app's reply against it.
 
 ```ts title="my-test/my-test.tear.ts"
-import { assert, choice, expect, host, test } from "@anomaly/tear/mbt";
+import { assert, choice, expect, host, test } from "@tear/mbt";
 
 type Action = { Add: { n: number } };
 type App = { total: number; bug: boolean };
@@ -125,14 +125,16 @@ tear test my-test.tear.ts --plant-bug
 ```text
 FAIL test my-test (my-test.tear.ts) — 0/1 passed, 1 failed (2 steps)
   failed: assert:total (assert)
-    act assertion total failed at step 2: expected 3, observed 4
+    check assertion total failed at step 2: expected 3, observed 4
     expected: 3
     observed: 4
     at value: expected 3, observed 4
   steps:
     1. Add({"n":1})
+       reply: {"total":1}
        state: {"promised":1}
     2. Add({"n":2})
+       reply: {"total":4}
        state: {"promised":3}
        failure: assert:total (total): expected 3, observed 4
   replay: tear test my-test.tear.ts --test my-test --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAACAAAAAAABAgAAAACRIAv8
@@ -147,8 +149,8 @@ Line by line:
 | Line | What it tells you |
 |---|---|
 | `0/1 passed, 1 failed (2 steps)` | The first trial failed after 2 steps. A batch stops at the first failure unless you pass `--keep-going`. |
-| `failed: assert:total (assert)` | The failure's identity: the assertion named `total`, which threw in `act`. |
-| `act assertion total failed at step 2: expected 3, observed 4` | The phase (`act`), the assertion, and what it required next to what it saw. |
+| `failed: assert:total (assert)` | The failure's identity: the assertion named `total`, which threw in `check`. |
+| `check assertion total failed at step 2: expected 3, observed 4` | The phase (`check`), the assertion, and what it required next to what it saw. |
 | `expected: 3` / `observed: 4` | The same comparison, as data. |
 | `steps:` | The minimal sequence, with the optional state after each step; the failing step shows the assertion. |
 | `replay:` | A command that reruns exactly this sequence. |
@@ -166,14 +168,16 @@ tear test my-test.tear.ts --test my-test --plant-bug --replay tpbt1_VFBCVAEBsxiA
 ```text
 FAIL test my-test replay — reproduced the failure (2 steps)
   failed: assert:total (assert)
-    act assertion total failed at step 2: expected 3, observed 4
+    check assertion total failed at step 2: expected 3, observed 4
     expected: 3
     observed: 4
     at value: expected 3, observed 4
   steps:
     1. Add({"n":1})
+       reply: {"total":1}
        state: {"promised":1}
     2. Add({"n":2})
+       reply: {"total":4}
        state: {"promised":3}
        failure: assert:total (total): expected 3, observed 4
   replay: tear test my-test.tear.ts --test my-test --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAACAAAAAAABAgAAAACRIAv8
@@ -189,7 +193,9 @@ tear test my-test.tear.ts --test my-test --fixed --replay tpbt1_VFBCVAEBsxiADk5z
 PASS test my-test replay — passed (2 steps)
   steps:
     1. Add({"n":1})
+       reply: {"total":1}
     2. Add({"n":2})
+       reply: {"total":3}
 ```
 
 `--fixed` selects the app without the planted bug. Without either flag, tear runs the fixed variant too.

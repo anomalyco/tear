@@ -121,7 +121,7 @@ tear skill > .agents/skills/tear/SKILL.md
    COMMANDS:
      test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
                and host commands (guided, --replay, --shrink, --record)
-     export    Compile a tpbt1_ replay token (or tear.pins.json) into standalone Vitest, Jest, or Bun tests
+     export    Compile a replay token (tpbt1_) or tear.pins.json into standalone Vitest, Jest, or Bun tests
      pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
      view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video
      det       Print Ring 0-2 determinism environment (env) or exec a command inside it (exec)
@@ -143,7 +143,7 @@ tear skill > .agents/skills/tear/SKILL.md
 
 </Steps>
 
-Every command prints readable text on a terminal and takes `--json` (one JSON document on stdout) and `--out <FILE>` (the full JSON report saved to a file) for scripts. Exit codes are the same everywhere:
+Every command prints readable text on a terminal and takes `--json` (one JSON document on stdout) and `--out <FILE>` (the full JSON report saved to a file) for scripts, except `tear skill`, which prints Markdown and ignores both. Exit codes are the same everywhere:
 
 | Code | Meaning |
 |---|---|
@@ -189,7 +189,7 @@ You don't install the property-testing libraries globally. Scaffold a project, o
     tear init my-ts-props --lang typescript
     cd my-ts-props && bun install && bun test
     ```
-    The scaffold's `package.json` depends on `@anomaly/tear`, whose `/pbt` subpath is the property-testing library. In an existing project: `npm install --save-dev @anomaly/tear` (or `bun add -d @anomaly/tear`), then import from `@anomaly/tear/pbt`.
+    Outside a checkout, the scaffold's `package.json` depends on `@anomaly/tear`, whose `/pbt` subpath is the property-testing library; inside a tear checkout it depends on `@tear/pbt` by `file:` path instead. In an existing project: `npm install --save-dev @anomaly/tear` (or `bun add -d @anomaly/tear`), then import from `@anomaly/tear/pbt`.
   </TabItem>
   <TabItem label="Rust">
     ```sh
@@ -244,7 +244,7 @@ Ring 1 (`tear-det`) is **default-on across all three desktop platforms**, with n
 | **macOS** | ARM64 (Apple Silicon) & Intel | `libtear_det.dylib` + `tear_spawn` (Seatbelt sandbox) |
 | **Windows** | x64 & ARM64 | `tear_det.dll` + `tear_launch.exe` (Detours inline hooks, 0 Defender detections) |
 
-Non-browser process hosts launched by `tear test`, workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest`, and `@anomaly/tear/bun`, and processes started with `tear det exec` enable Ring 1 by default (set `TEAR_DET=0` to opt out for debugging). `browser()` hosts (including `*.tear.tsx` components) use Ring-2 CDP `VirtualTime`, and local-host tests can opt into Ring 1 with `TEAR_DET=1`.
+A system's non-browser process hosts and the driver of a system or component enable Ring 1 by default (set `TEAR_DET=0` to opt out for debugging). `--host` commands, local-host tests and Rust crate hosts default to Ring 2 and opt in with `TEAR_DET=1`. `browser()` hosts (including `*.tear.tsx` components) use Ring-2 CDP `VirtualTime` and stay on Ring 2 even with `TEAR_DET=1`. Processes started with `tear det exec` and workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest` and `@anomaly/tear/bun` always apply Ring 1: they use `tear det env` or `tear det exec`, which ignore `TEAR_DET`.
 
 Ring 1 is a desktop feature. A host inside an iOS or Android app gets no native sandbox and no injected shims: a mobile run's determinism is what the host provides (its virtual clock, its task scheduler) and the platform's own scheduling. That is why the [mobile page](/tear-docs/mbt/mobile/) talks about host-side determinism rather than rings.
 
