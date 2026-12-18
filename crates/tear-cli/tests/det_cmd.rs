@@ -1,6 +1,7 @@
 //! Integration tests for `tear det env` and `tear det exec`.
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -458,6 +459,35 @@ fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
         "blocked second launcher must not rewrite the live SHM seed"
     );
 
+    let missing_while_locked = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--no-namespaces",
+            "--",
+            "/nope/prog-xyz",
+        ])
+        .output()
+        .expect("run missing program while shm lock is held");
+    assert_eq!(
+        missing_while_locked.status.code(),
+        Some(3),
+        "stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&missing_while_locked.stdout),
+        String::from_utf8_lossy(&missing_while_locked.stderr)
+    );
+    let missing_err = String::from_utf8_lossy(&missing_while_locked.stderr);
+    assert!(
+        missing_err.contains("failed to exec"),
+        "program validation must run before the lock check; stderr: {missing_err}"
+    );
+    assert!(
+        !missing_err.contains("already in use"),
+        "missing program must report the exec error, not the held lock; stderr: {missing_err}"
+    );
+
     let first_status = first.wait().expect("wait first det exec");
     assert!(
         first_status.success(),
@@ -490,6 +520,153 @@ fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
         tear_det::TearShm::open(&shm_path).expect("open shm").seed(),
         222
     );
+}
+
+#[test]
+fn det_exec_validates_program_before_touching_shm() {
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_prog = "/nope/prog-xyz";
+
+    let garbage_path = dir.path().join("garbage.shm");
+    let garbage = b"GARBAGE";
+    std::fs::write(&garbage_path, garbage).expect("write garbage shm");
+    let mut entries_before: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir before")
+        .map(|entry| entry.expect("entry before").file_name())
+        .collect();
+    entries_before.sort();
+    let hash_before = sha256_hex(&std::fs::read(&garbage_path).expect("read garbage shm"));
+
+    let out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            garbage_path.to_str().expect("utf8 shm path"),
+            "--",
+            missing_prog,
+        ])
+        .output()
+        .expect("run det exec with missing program");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "missing program must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to exec"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("No such file or directory"),
+        "stderr: {stderr}"
+    );
+
+    let bytes_after = std::fs::read(&garbage_path).expect("read garbage shm after");
+    assert!(
+        bytes_after == garbage,
+        "missing program must not replace the existing --shm file: expected {} bytes, got {} bytes",
+        garbage.len(),
+        bytes_after.len()
+    );
+    assert_eq!(
+        sha256_hex(&bytes_after),
+        hash_before,
+        "existing --shm hash must be unchanged"
+    );
+    let mut entries_after: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir after")
+        .map(|entry| entry.expect("entry after").file_name())
+        .collect();
+    entries_after.sort();
+    assert_eq!(
+        entries_after, entries_before,
+        "missing program must not create a lock sidecar or other file"
+    );
+
+    let missing_parent = dir.path().join("missing-parent");
+    let nested_shm = missing_parent.join("deeper").join("det.shm");
+    let nested = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            nested_shm.to_str().expect("utf8 nested shm path"),
+            "--",
+            missing_prog,
+        ])
+        .output()
+        .expect("run det exec with missing program and missing shm parents");
+    assert_eq!(
+        nested.status.code(),
+        Some(3),
+        "missing program must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&nested.stdout),
+        String::from_utf8_lossy(&nested.stderr)
+    );
+    let nested_err = String::from_utf8_lossy(&nested.stderr);
+    assert!(
+        nested_err.contains("failed to exec"),
+        "stderr: {nested_err}"
+    );
+    assert!(
+        nested_err.contains("No such file or directory"),
+        "stderr: {nested_err}"
+    );
+    assert!(
+        !nested_shm.exists(),
+        "missing program must not create the --shm file"
+    );
+    assert!(
+        !missing_parent.exists(),
+        "missing program must not create --shm parent directories"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let non_exec = dir.path().join("not-executable.sh");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").expect("write non-executable program");
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
+            .expect("set non-executable mode");
+        let non_exec_shm = dir.path().join("non-exec.shm");
+        let out = Command::new(tear_bin())
+            .args([
+                "det",
+                "exec",
+                "--no-namespaces",
+                "--shm",
+                non_exec_shm.to_str().expect("utf8 non-exec shm path"),
+                "--",
+                non_exec.to_str().expect("utf8 non-exec program path"),
+            ])
+            .output()
+            .expect("run det exec with non-executable program");
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "non-executable program must exit 3; stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("failed to exec"), "stderr: {err}");
+        assert!(err.contains("Permission denied"), "stderr: {err}");
+        assert!(
+            !non_exec_shm.exists(),
+            "non-executable program must not create the --shm file"
+        );
+    }
 }
 
 #[test]

@@ -203,6 +203,154 @@ fn acquire_shm_lock(shm_path: &Path) -> CliResult<ShmLock> {
     Ok(ShmLock { _file: file })
 }
 
+fn validate_program(prog: &OsStr) -> CliResult<()> {
+    resolve_program(prog)
+        .map(|_| ())
+        .map_err(|err| CliError::new(format!("failed to exec {prog:?}: {err}")))
+}
+
+#[cfg(unix)]
+fn check_program_file(path: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn resolve_program(prog: &OsStr) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = Path::new(prog);
+    if prog.as_bytes().contains(&b'/') {
+        check_program_file(path)?;
+        return Ok(path.to_path_buf());
+    }
+    if prog.is_empty() {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+    }
+
+    let mut denied: Option<std::io::Error> = None;
+    let path_var = std::env::var_os("PATH");
+    let dirs: Vec<PathBuf> = match path_var {
+        Some(ref value) => std::env::split_paths(value).collect(),
+        None => vec![PathBuf::from("/bin"), PathBuf::from("/usr/bin")],
+    };
+    for dir in dirs {
+        let candidate = dir.join(prog);
+        match check_program_file(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                denied = Some(err);
+            }
+            Err(_) => {}
+        }
+    }
+    Err(denied.unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT)))
+}
+
+#[cfg(not(unix))]
+fn check_program_file(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::metadata(path)?;
+    if meta.is_file() {
+        Ok(())
+    } else {
+        #[cfg(windows)]
+        {
+            Err(std::io::Error::from_raw_os_error(5))
+        }
+        #[cfg(not(windows))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "not a file",
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn program_candidates(base: PathBuf) -> Vec<PathBuf> {
+    if base.extension().is_some() {
+        return vec![base];
+    }
+    let mut candidates = Vec::new();
+    let pathext =
+        std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+    for ext in pathext
+        .to_string_lossy()
+        .split(';')
+        .filter(|ext| !ext.is_empty())
+    {
+        let mut name = base.as_os_str().to_os_string();
+        name.push(ext);
+        candidates.push(PathBuf::from(name));
+    }
+    candidates.push(base);
+    candidates
+}
+
+#[cfg(not(unix))]
+fn find_program_candidate(
+    candidates: Vec<PathBuf>,
+    denied: &mut Option<std::io::Error>,
+) -> Option<PathBuf> {
+    for candidate in candidates {
+        match check_program_file(&candidate) {
+            Ok(()) => return Some(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                *denied = Some(err);
+            }
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn resolve_program(prog: &OsStr) -> std::io::Result<PathBuf> {
+    let prog_path = Path::new(prog);
+    let text = prog.to_string_lossy();
+    let has_dir = text.contains('/') || text.contains('\\');
+    let mut denied: Option<std::io::Error> = None;
+    if has_dir {
+        let base = prog_path.to_path_buf();
+        #[cfg(windows)]
+        let candidates = program_candidates(base);
+        #[cfg(not(windows))]
+        let candidates = vec![base];
+        if let Some(found) = find_program_candidate(candidates, &mut denied) {
+            return Ok(found);
+        }
+        return Err(denied.unwrap_or_else(|| std::io::Error::from_raw_os_error(2)));
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Err(std::io::Error::from_raw_os_error(2));
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let base = dir.join(prog);
+        #[cfg(windows)]
+        let candidates = program_candidates(base);
+        #[cfg(not(windows))]
+        let candidates = vec![base];
+        if let Some(found) = find_program_candidate(candidates, &mut denied) {
+            return Ok(found);
+        }
+    }
+    Err(denied.unwrap_or_else(|| std::io::Error::from_raw_os_error(2)))
+}
+
 fn cmd_env(args: &[String]) -> CliResult<Outcome> {
     let mut engine = EngineKind::Generic;
     let mut timer_mode: Option<TimerMode> = None;
@@ -450,6 +598,11 @@ pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> Cli
             return Err(CliError::new("--vpid requires --shm <path>"));
         }
     }
+
+    // Validate the target before locking the SHM path or creating its parents and page,
+    // so a missing program leaves every filesystem entry untouched and reports the exec
+    // error even when another launcher holds the lock.
+    validate_program(prog)?;
 
     // Ensure SHM file is valid (initializing it if missing, undersized, or uninitialized)
     // and keep CLI --seed / --vpid in lockstep with the SHM page.
