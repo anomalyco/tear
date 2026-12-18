@@ -140,8 +140,23 @@ struct ShmLock {
     _file: std::fs::File,
 }
 
+/// Sibling lock sidecar path for a `--shm` path.
+///
+/// Existing symlink targets and symlinked parent directories resolve to their
+/// canonical path so aliases share one lock. Hard links have different paths
+/// and do not share a lock.
 fn shm_lock_path(shm_path: &Path) -> PathBuf {
-    let mut lock_name = shm_path.as_os_str().to_os_string();
+    let lock_target = std::fs::canonicalize(shm_path).unwrap_or_else(|_| {
+        let parent = shm_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match (std::fs::canonicalize(parent), shm_path.file_name()) {
+            (Ok(canonical_parent), Some(name)) => canonical_parent.join(name),
+            _ => shm_path.to_path_buf(),
+        }
+    });
+    let mut lock_name = lock_target.into_os_string();
     lock_name.push(".lock");
     PathBuf::from(lock_name)
 }

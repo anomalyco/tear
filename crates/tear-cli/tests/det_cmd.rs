@@ -5,6 +5,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::process::Command;
 #[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 fn tear_bin() -> &'static str {
@@ -383,6 +385,51 @@ fn tear_det_exec_scrubs_inherited_seed_and_syncs_explicit_seed_with_shm() {
 }
 
 #[cfg(unix)]
+fn spawn_held_det_exec(shm_arg: &str, seed: &str, ready_arg: &str) -> std::process::Child {
+    Command::new(tear_bin())
+        .stdin(Stdio::piped())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--seed",
+            seed,
+            "--no-namespaces",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf ready > "$1"; read _ || true"#,
+            "sh",
+            ready_arg,
+        ])
+        .spawn()
+        .expect("spawn held det exec")
+}
+
+#[cfg(unix)]
+fn wait_for_child_ready(child: &mut std::process::Child, ready_path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready_path.exists() {
+        if let Some(status) = child.try_wait().expect("try_wait det exec") {
+            panic!("det exec exited early with {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for child to start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn release_held_det_exec(mut child: std::process::Child) {
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait det exec");
+    assert!(status.success(), "det exec failed: {status}");
+}
+
+#[cfg(unix)]
 #[test]
 fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -391,36 +438,8 @@ fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
     let shm_arg = shm_path.to_str().expect("utf8 shm path");
     let ready_arg = ready_path.to_str().expect("utf8 ready path");
 
-    let mut first = Command::new(tear_bin())
-        .args([
-            "det",
-            "exec",
-            "--shm",
-            shm_arg,
-            "--seed",
-            "111",
-            "--no-namespaces",
-            "--",
-            "/bin/sh",
-            "-c",
-            r#"printf ready > "$1"; sleep 2"#,
-            "sh",
-            ready_arg,
-        ])
-        .spawn()
-        .expect("spawn first det exec");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready_path.exists() {
-        if let Some(status) = first.try_wait().expect("try_wait first det exec") {
-            panic!("first det exec exited early with {status}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for first child to start"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let mut first = spawn_held_det_exec(shm_arg, "111", ready_arg);
+    wait_for_child_ready(&mut first, &ready_path);
 
     assert_eq!(
         tear_det::TearShm::open(&shm_path).expect("open shm").seed(),
@@ -491,11 +510,7 @@ fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
         "missing program must report the exec error, not the held lock; stderr: {missing_err}"
     );
 
-    let first_status = first.wait().expect("wait first det exec");
-    assert!(
-        first_status.success(),
-        "first det exec failed: {first_status}"
-    );
+    release_held_det_exec(first);
 
     let after = Command::new(tear_bin())
         .args([
@@ -521,6 +536,96 @@ fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
     assert_eq!(String::from_utf8_lossy(&after.stdout), "AFTER\n");
     assert_eq!(
         tear_det::TearShm::open(&shm_path).expect("open shm").seed(),
+        222
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn det_exec_shm_symlink_alias_shares_lock_with_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_path = dir.path().join("real.shm");
+    let alias_path = dir.path().join("alias.shm");
+    let ready_path = dir.path().join("alias-ready");
+    let real_arg = real_path.to_str().expect("utf8 real shm path");
+    let alias_arg = alias_path.to_str().expect("utf8 alias shm path");
+    let ready_arg = ready_path.to_str().expect("utf8 ready path");
+
+    let mut first = spawn_held_det_exec(real_arg, "111", ready_arg);
+    wait_for_child_ready(&mut first, &ready_path);
+    symlink(&real_path, &alias_path).expect("symlink alias to real shm");
+
+    let second = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            alias_arg,
+            "--seed",
+            "222",
+            "--no-namespaces",
+            "--",
+            "/bin/echo",
+            "BEE",
+        ])
+        .output()
+        .expect("run det exec through shm symlink alias while real path is locked");
+    assert_eq!(
+        second.status.code(),
+        Some(3),
+        "alias det exec must fail fast with exit 3 while real path is locked; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_err = String::from_utf8_lossy(&second.stderr);
+    assert!(second_err.contains("in use"), "stderr: {second_err}");
+    assert!(second_err.contains("lock"), "stderr: {second_err}");
+    assert!(
+        second_err.contains(alias_arg),
+        "stderr must name the alias shm path: {second_err}"
+    );
+    assert_eq!(
+        tear_det::TearShm::open(&real_path)
+            .expect("open real shm")
+            .seed(),
+        111,
+        "blocked alias launcher must not rewrite the live SHM seed"
+    );
+    assert!(
+        !dir.path().join("alias.shm.lock").exists(),
+        "alias must use the canonical target lock sidecar, not its own"
+    );
+
+    release_held_det_exec(first);
+
+    let after = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            alias_arg,
+            "--seed",
+            "222",
+            "--no-namespaces",
+            "--",
+            "/bin/echo",
+            "ALIAS_AFTER",
+        ])
+        .output()
+        .expect("run det exec through alias after first exits");
+    assert!(
+        after.status.success(),
+        "sequential alias det exec after first exit failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&after.stdout),
+        String::from_utf8_lossy(&after.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&after.stdout), "ALIAS_AFTER\n");
+    assert_eq!(
+        tear_det::TearShm::open(&real_path)
+            .expect("open real shm")
+            .seed(),
         222
     );
 }
