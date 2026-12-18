@@ -1,5 +1,10 @@
 import Foundation
 
+/// The largest PCT `depth` accepted on the wire and applied by `StepScheduler`: 1024, matching
+/// `tear-protocol`'s `MAX_PCT_DEPTH`. Larger depths are rejected by the wire decoder and clamped
+/// by the scheduler.
+public let maxPctDepth = 1024
+
 public enum ScheduleKind: String, Sendable, Equatable {
     case random
     case pct
@@ -247,7 +252,7 @@ public struct StepScheduler: Sendable {
         if case .strategy(let kind, let seed, let depthOpt, let pointsOpt, _) = schedule {
             var r = SplitMix64(seed)
             if kind == .pct {
-                let depth = max(depthOpt ?? opts.pctDepth, 1)
+                let depth = min(max(depthOpt ?? opts.pctDepth, 1), maxPctDepth)
                 let k = max(pointsOpt ?? opts.pctExpectedPoints, 1)
                 if depth > 1 {
                     for _ in 1..<depth {

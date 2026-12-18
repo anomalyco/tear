@@ -56,6 +56,7 @@ export {
   MAX_COLLECT_LABELS,
   MAX_COLLECT_TAG_BYTES,
   MAX_COLLECT_CATEGORY_BYTES,
+  MAX_PCT_DEPTH,
   MESSAGE_KINDS,
   type Message,
   type MessageKind,

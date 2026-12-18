@@ -1,5 +1,12 @@
 package dev.tear.host.schedule
 
+/**
+ * The largest PCT `depth` accepted on the wire and applied by [StepScheduler]: 1024, matching
+ * `tear-protocol`'s `MAX_PCT_DEPTH`. Larger depths are rejected by the wire decoder and clamped
+ * by the scheduler.
+ */
+const val MAX_PCT_DEPTH: Int = 1024
+
 /** The kind of strategy a host's in-process scheduler follows during a step. */
 enum class ScheduleKind(val wire: String) {
     /** At each choice point, run the default task with probability 1/2, otherwise one of the others. */

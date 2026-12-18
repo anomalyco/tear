@@ -25,9 +25,9 @@
  *   `ws-message` carries its frame as `body`.
  * - An HTTP `status` is an integer in 100..599; a `ws-close` `code` an integer in 0..65535.
  */
-import { ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "../protocol.ts";
+import { MAX_PCT_DEPTH, ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "../protocol.ts";
 
-export { ProtocolError, type Schedule, type ScheduleDecision, type ScheduleLog };
+export { MAX_PCT_DEPTH, ProtocolError, type Schedule, type ScheduleDecision, type ScheduleLog };
 
 export const SYSTEM_PROTOCOL_VERSION = 4;
 
@@ -593,7 +593,7 @@ function encodeSchedule(s: Schedule): Json {
     return out;
   }
   const out: Record<string, Json> = { strategy: s.strategy, seed: u64(s.seed, "seed") };
-  if (s.depth !== undefined) out["depth"] = s.depth;
+  if (s.depth !== undefined) out["depth"] = checkInt(s.depth, "depth", 1, MAX_PCT_DEPTH);
   if (s.points !== undefined) out["points"] = s.points;
   if (s.calls !== undefined) out["calls"] = s.calls;
   return out;
@@ -1495,7 +1495,8 @@ function readSchedules(r: Reader, o: Obj): StepSchedules {
 function readSchedule(r: Reader, value: unknown, field: string): Schedule {
   if (value === null) r.fail("'" + field + "' must be a schedule object");
   const s = r.obj(value, field);
-  const count = (key: string, min: number): number | undefined => (key in s ? r.int(s, key, min) : undefined);
+  const count = (key: string, min: number, max = Number.MAX_SAFE_INTEGER): number | undefined =>
+    key in s ? r.int(s, key, min, max) : undefined;
   if ("replay" in s) {
     r.keys(s, ["replay", "calls"]);
     const replay = r.array(s, "replay").map((d, i): ReplayDecision => {
@@ -1513,7 +1514,9 @@ function readSchedule(r: Reader, value: unknown, field: string): Schedule {
   const strategy = r.str(s, "strategy");
   if (strategy !== "random" && strategy !== "pct") r.fail("'" + field + ".strategy' must be \"random\" or \"pct\"");
   const out: Schedule = { strategy, seed: r.u64(s, "seed") };
-  for (const key of ["depth", "points", "calls"] as const) {
+  const depth = count("depth", 1, MAX_PCT_DEPTH);
+  if (depth !== undefined) out["depth"] = depth;
+  for (const key of ["points", "calls"] as const) {
     const v = count(key, 1);
     if (v !== undefined) out[key] = v;
   }
