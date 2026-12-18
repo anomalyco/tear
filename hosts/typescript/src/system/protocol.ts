@@ -26,6 +26,7 @@
  * - An HTTP `status` is an integer in 100..599; a `ws-close` `code` an integer in 0..65535.
  */
 import { MAX_PCT_DEPTH, ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "../protocol.ts";
+import { StrictJsonError, jsonDepth, parseStrictJson } from "../strict-json.ts";
 
 export { MAX_PCT_DEPTH, ProtocolError, type Schedule, type ScheduleDecision, type ScheduleLog };
 
@@ -1524,32 +1525,12 @@ function readSchedule(r: Reader, value: unknown, field: string): Schedule {
 }
 
 const MAX_JSON_DEPTH = 64;
-const STRICT_U32_PATHS = new Set(["$.v", "$.chunk.seq", "$.chunk.total"]);
-
-class JsonSyntaxError extends Error {}
-
-function jsonDepth(text: string): number {
-  let inString = false;
-  let escaped = false;
-  let depth = 0;
-  let maxDepth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (c === 0x5c) escaped = true;
-      else if (c === 0x22) inString = false;
-    } else if (c === 0x22) {
-      inString = true;
-    } else if (c === 0x7b || c === 0x5b) {
-      depth += 1;
-      if (depth > maxDepth) maxDepth = depth;
-    } else if (c === 0x7d || c === 0x5d) {
-      depth = depth > 0 ? depth - 1 : 0;
-    }
-  }
-  return maxDepth;
-}
+const FRAME_STRICT_INTEGERS: ReadonlyMap<string, number> = new Map([
+  ["$.v", 0xffff_ffff],
+  ["$.id", Number.POSITIVE_INFINITY],
+  ["$.chunk.seq", 0xffff_ffff],
+  ["$.chunk.total", 0xffff_ffff],
+]);
 
 function checkFrameDepth(text: string): void {
   if (jsonDepth(text) > MAX_JSON_DEPTH) {
@@ -1557,254 +1538,14 @@ function checkFrameDepth(text: string): void {
   }
 }
 
-class StrictJsonScanner {
-  private readonly text: string;
-  private pos = 0;
-
-  constructor(text: string) {
-    this.text = text;
-  }
-
-  private syntax(message: string): never {
-    throw new JsonSyntaxError(message);
-  }
-
-  private strict(message: string): never {
-    throw new ProtocolError(message);
-  }
-
-  private skipWhitespace(): void {
-    while (this.pos < this.text.length) {
-      const c = this.text.charCodeAt(this.pos);
-      if (c !== 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) break;
-      this.pos += 1;
-    }
-  }
-
-  private scanStringToken(): string {
-    const start = this.pos;
-    if (this.pos >= this.text.length || this.text.charCodeAt(this.pos) !== 0x22) {
-      this.syntax("expected JSON string");
-    }
-    this.pos += 1;
-    while (this.pos < this.text.length) {
-      const c = this.text.charCodeAt(this.pos);
-      if (c === 0x22) {
-        this.pos += 1;
-        return this.text.slice(start, this.pos);
-      }
-      if (c === 0x5c) {
-        this.pos += 1;
-        if (this.pos >= this.text.length) this.syntax("unterminated JSON string escape");
-        const esc = this.text.charCodeAt(this.pos);
-        this.pos += 1;
-        if (esc === 0x22 || esc === 0x5c || esc === 0x2f || esc === 0x62 || esc === 0x66 || esc === 0x6e || esc === 0x72 || esc === 0x74) {
-          continue;
-        }
-        if (esc !== 0x75) this.syntax("invalid JSON string escape");
-        for (let i = 0; i < 4; i++) {
-          const h = this.pos < this.text.length ? this.text.charCodeAt(this.pos) : -1;
-          const hex = (h >= 0x30 && h <= 0x39) || (h >= 0x61 && h <= 0x66) || (h >= 0x41 && h <= 0x46);
-          if (!hex) this.syntax("invalid JSON unicode escape");
-          this.pos += 1;
-        }
-        continue;
-      }
-      if (c < 0x20) this.syntax("unescaped control character in JSON string");
-      this.pos += 1;
-    }
-    return this.syntax("unterminated JSON string");
-  }
-
-  private scanNumber(path: string): void {
-    const start = this.pos;
-    const text = this.text;
-    const len = text.length;
-    let negative = false;
-    let allZero = true;
-    if (text.charCodeAt(this.pos) === 0x2d) {
-      negative = true;
-      this.pos += 1;
-    }
-    const first = this.pos < len ? text.charCodeAt(this.pos) : -1;
-    if (first === 0x30) {
-      this.pos += 1;
-      const next = this.pos < len ? text.charCodeAt(this.pos) : -1;
-      if (next >= 0x30 && next <= 0x39) this.syntax("leading zero in JSON number");
-    } else if (first >= 0x31 && first <= 0x39) {
-      allZero = false;
-      this.pos += 1;
-      while (this.pos < len) {
-        const c = text.charCodeAt(this.pos);
-        if (c < 0x30 || c > 0x39) break;
-        this.pos += 1;
-      }
-    } else {
-      this.syntax("expected digit in JSON number");
-    }
-    if (this.pos < len && text.charCodeAt(this.pos) === 0x2e) {
-      this.pos += 1;
-      const fracStart = this.pos;
-      while (this.pos < len) {
-        const c = text.charCodeAt(this.pos);
-        if (c < 0x30 || c > 0x39) break;
-        if (c !== 0x30) allZero = false;
-        this.pos += 1;
-      }
-      if (this.pos === fracStart) this.syntax("expected digit after decimal point");
-    }
-    if (this.pos < len) {
-      const exp = text.charCodeAt(this.pos);
-      if (exp === 0x65 || exp === 0x45) {
-        this.pos += 1;
-        if (this.pos < len) {
-          const sign = text.charCodeAt(this.pos);
-          if (sign === 0x2b || sign === 0x2d) this.pos += 1;
-        }
-        const expStart = this.pos;
-        while (this.pos < len) {
-          const c = text.charCodeAt(this.pos);
-          if (c < 0x30 || c > 0x39) break;
-          this.pos += 1;
-        }
-        if (this.pos === expStart) this.syntax("expected digit in exponent");
-      }
-    }
-    const raw = text.slice(start, this.pos);
-    if (negative && allZero) this.strict(`${path}: negative zero (-0) is not preserved across JSON`);
-    const value = Number(raw);
-    if (!Number.isFinite(value)) this.strict(`${path}: non-finite number is not valid protocol JSON`);
-    if (Object.is(value, -0)) this.strict(`${path}: negative zero (-0) is not preserved across JSON`);
-    if (STRICT_U32_PATHS.has(path)) {
-      if (!/^(?:0|[1-9][0-9]*)$/.test(raw) || value > 0xffff_ffff) {
-        this.strict(`${path}: expected a nonnegative integer number`);
-      }
-    }
-  }
-
-  private scanObject(path: string): void {
-    this.pos += 1;
-    this.skipWhitespace();
-    if (this.pos < this.text.length && this.text.charCodeAt(this.pos) === 0x7d) {
-      this.pos += 1;
-      return;
-    }
-    const seen = new Set<string>();
-    for (;;) {
-      this.skipWhitespace();
-      const rawKey = this.scanStringToken();
-      let key: string;
-      try {
-        key = JSON.parse(rawKey) as string;
-      } catch {
-        return this.syntax("invalid JSON string");
-      }
-      const keyPath = path + "." + key;
-      if (seen.has(key)) this.strict(`${keyPath}: duplicate JSON object key`);
-      if (key === "__proto__") this.strict(`${keyPath}: '__proto__' key is forbidden in protocol values`);
-      seen.add(key);
-      this.skipWhitespace();
-      if (this.pos >= this.text.length || this.text.charCodeAt(this.pos) !== 0x3a) {
-        this.syntax("expected ':' in JSON object");
-      }
-      this.pos += 1;
-      this.scanValue(keyPath);
-      this.skipWhitespace();
-      if (this.pos >= this.text.length) this.syntax("unterminated JSON object");
-      const c = this.text.charCodeAt(this.pos);
-      if (c === 0x2c) {
-        this.pos += 1;
-        continue;
-      }
-      if (c === 0x7d) {
-        this.pos += 1;
-        return;
-      }
-      this.syntax("expected ',' or '}' in JSON object");
-    }
-  }
-
-  private scanArray(path: string): void {
-    this.pos += 1;
-    this.skipWhitespace();
-    if (this.pos < this.text.length && this.text.charCodeAt(this.pos) === 0x5d) {
-      this.pos += 1;
-      return;
-    }
-    let index = 0;
-    for (;;) {
-      this.scanValue(path + "[" + index + "]");
-      index += 1;
-      this.skipWhitespace();
-      if (this.pos >= this.text.length) this.syntax("unterminated JSON array");
-      const c = this.text.charCodeAt(this.pos);
-      if (c === 0x2c) {
-        this.pos += 1;
-        continue;
-      }
-      if (c === 0x5d) {
-        this.pos += 1;
-        return;
-      }
-      this.syntax("expected ',' or ']' in JSON array");
-    }
-  }
-
-  private scanValue(path: string): void {
-    this.skipWhitespace();
-    if (this.pos >= this.text.length) this.syntax("unexpected end of JSON value");
-    const c = this.text.charCodeAt(this.pos);
-    if (c === 0x7b) {
-      this.scanObject(path);
-      return;
-    }
-    if (c === 0x5b) {
-      this.scanArray(path);
-      return;
-    }
-    if (c === 0x22) {
-      this.scanStringToken();
-      return;
-    }
-    if (c === 0x2d || (c >= 0x30 && c <= 0x39)) {
-      this.scanNumber(path);
-      return;
-    }
-    if (c === 0x74 && this.text.startsWith("true", this.pos)) {
-      this.pos += 4;
-      return;
-    }
-    if (c === 0x66 && this.text.startsWith("false", this.pos)) {
-      this.pos += 5;
-      return;
-    }
-    if (c === 0x6e && this.text.startsWith("null", this.pos)) {
-      this.pos += 4;
-      return;
-    }
-    this.syntax("invalid JSON value");
-  }
-
-  scan(): void {
-    this.skipWhitespace();
-    this.scanValue("$");
-    this.skipWhitespace();
-    if (this.pos !== this.text.length) this.syntax("trailing characters after JSON value");
-  }
-}
-
-function validateStrictJson(text: string): void {
-  new StrictJsonScanner(text).scan();
-}
-
 function parseLine(line: string): Obj {
-  checkFrameDepth(line);
   let parsed: unknown;
   try {
-    validateStrictJson(line);
-    parsed = JSON.parse(line);
+    parsed = parseStrictJson(line, { maxDepth: MAX_JSON_DEPTH, strictIntegers: FRAME_STRICT_INTEGERS });
   } catch (err) {
-    if (err instanceof ProtocolError) throw err;
+    if (err instanceof StrictJsonError) {
+      throw new ProtocolError(err.syntax ? "invalid JSON: " + err.message : err.message);
+    }
     throw new ProtocolError("invalid JSON: " + (err instanceof Error ? err.message : String(err)));
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -2359,10 +2100,65 @@ interface PartialFrame {
 }
 
 /**
+ * Cheaply reports whether a line's root object may have a top-level "chunk" key (literal or
+ * escaped). It tracks only strings and nesting, so ordinary frames skip strict parsing in pushLine.
+ */
+function mayBeChunkEnvelope(line: string): boolean {
+  const n = line.length;
+  let i = 0;
+  while (i < n) {
+    const c = line.charCodeAt(i);
+    if (c !== 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) break;
+    i += 1;
+  }
+  if (i >= n || line.charCodeAt(i) !== 0x7b) return false;
+  i += 1;
+  let depth = 0;
+  let expectingKey = true;
+  let inString = false;
+  let escaped = false;
+  let stringStart = -1;
+  let keyString = false;
+  for (; i < n; i++) {
+    const c = line.charCodeAt(i);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === 0x5c) escaped = true;
+      else if (c === 0x22) {
+        inString = false;
+        if (keyString) {
+          const raw = line.slice(stringStart, i + 1);
+          if (raw === '"chunk"' || raw.includes("\\")) return true;
+        }
+      }
+      continue;
+    }
+    if (c === 0x22) {
+      inString = true;
+      stringStart = i;
+      keyString = depth === 0 && expectingKey;
+      if (keyString) expectingKey = false;
+      continue;
+    }
+    if (depth === 0) {
+      if (c === 0x7b || c === 0x5b) depth = 1;
+      else if (c === 0x2c) expectingKey = true;
+      else if (c === 0x7d) return false;
+    } else if (c === 0x7b || c === 0x5b) {
+      depth += 1;
+    } else if (c === 0x7d || c === 0x5d) {
+      depth -= 1;
+    }
+  }
+  return false;
+}
+
+/**
  * Pure, I/O-free reassembler for chunked host-protocol frames (T28).
  *
- * Ordinary non-chunk lines pass straight through. Chunk lines are validated and reassembled
- * deterministically up to `maxReassembledBytes`.
+ * Every line is checked for frame size and JSON depth. Chunk envelope candidates are parsed
+ * strictly and reassembled deterministically up to `maxReassembledBytes`. Ordinary non-chunk
+ * frames pass straight through without strict JSON validation; the frame decoders apply that.
  */
 export class FrameReassembler {
   private readonly maxFrameBytes: number;
@@ -2389,7 +2185,8 @@ export class FrameReassembler {
   /**
    * Feeds one raw line (with or without trailing newline).
    * Returns the complete frame string when ready, or `null` when more chunks are needed.
-   * Throws `ProtocolError` if the chunk envelope is invalid or the reassembled payload is not valid UTF-8.
+   * Throws `ProtocolError` if the line exceeds the frame size or depth limit, the chunk envelope
+   * is invalid, or the reassembled payload is not valid UTF-8.
    */
   pushLine(line: string): string | null {
     const byteLen = Buffer.byteLength(line, "utf8");
@@ -2398,15 +2195,14 @@ export class FrameReassembler {
     }
     checkFrameDepth(line);
     const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) {
+    if (!trimmed.startsWith("{") || !mayBeChunkEnvelope(trimmed)) {
       return line;
     }
     let parsed: unknown;
     try {
-      validateStrictJson(trimmed);
-      parsed = JSON.parse(trimmed);
+      parsed = parseStrictJson(trimmed, { maxDepth: MAX_JSON_DEPTH, strictIntegers: FRAME_STRICT_INTEGERS });
     } catch (err) {
-      if (err instanceof ProtocolError) throw err;
+      if (err instanceof StrictJsonError && !err.syntax) throw new ProtocolError(err.message);
       // Not valid JSON; let the downstream decoder report the exact parse error.
       return line;
     }
