@@ -7,7 +7,7 @@ sidebar:
 
 import { Aside, FileTree, LinkCard, CardGrid, Steps } from '@astrojs/starlight/components';
 
-A test run finds bugs by exploring; a **pin** keeps one found. `tear pin` records a `tpbt1_` or `tpbt2_` replay token in `tear.pins.json`, and `tear export --pins` compiles every pinned token into a standalone Vitest, Jest or Bun test. The static test opens the same test object, runs the recorded actions, and runs its own `reply` and `check` hooks, so the bug's assertions still fail the build without starting tear. Both commands generate TypeScript tests only: a Rust crate, a `--host` command or a Swift host keeps its failure with `tear test --replay`.
+A test run finds bugs by exploring; a **pin** keeps one found. `tear pin` records a `tpbt1_` replay token in `tear.pins.json`, and `tear export --pins` compiles every pinned token into a standalone Vitest, Jest or Bun test. The static test opens the same test object, runs the recorded actions, and runs its own `reply` and `check` hooks, so the bug's assertions still fail the build without starting tear. Both commands generate TypeScript tests only: a Rust crate, a `--host` command or a Swift host keeps its failure with `tear test --replay`.
 
 **You'll build:** a regression pin for the two-host chat race, exported as a Vitest test, plus the CI check that keeps the generated files in sync. Pins are the reviewed record of found bugs.
 

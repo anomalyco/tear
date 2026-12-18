@@ -14,7 +14,7 @@ tear <COMMAND> [OPTIONS]
 | Command | What it does |
 |---|---|
 | [`tear test`](#tear-test) | Run tests: `*.tear.ts` files, `*.system.ts` systems, `*.tear.tsx` components, Rust crates and host commands |
-| [`tear export`](#tear-export) | Compile a `tpbt1_` or `tpbt2_` replay token, or a pin, into a standalone Vitest, Jest or Bun regression test |
+| [`tear export`](#tear-export) | Compile a `tpbt1_` replay token, or a pin, into a standalone Vitest, Jest or Bun regression test |
 | [`tear pin`](#tear-pin) | Record replay tokens in `tear.pins.json` |
 | [`tear view`](#tear-view) | Play a recording written by `tear test --record`, or explore a test's state tree live |
 | [`tear det`](#tear-det) | Print the Ring 0–2 determinism environment, or run a command inside it |
@@ -35,8 +35,8 @@ USAGE:
 COMMANDS:
   test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
             and host commands (guided, --replay, --shrink, --record)
-  export    Compile a replay token (tpbt1_/tpbt2_) or tear.pins.json into standalone Vitest, Jest, or Bun tests
-  pin       Pin tpbt1_/tpbt2_ regression and property-witness tokens in tear.pins.json
+  export    Compile a replay token (tpbt1_) or tear.pins.json into standalone Vitest, Jest, or Bun tests
+  pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
   view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video
   det       Print Ring 0-2 determinism environment (env) or exec a command inside it (exec)
   pbt       Cross-language property-based testing conformance (verify)

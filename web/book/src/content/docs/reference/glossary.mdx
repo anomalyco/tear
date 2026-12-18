@@ -85,7 +85,7 @@ Short definitions of the terms used across this book, in alphabetical order. Eac
 
 **Quiet.** The state in which no work is runnable, no timer is due and no message is in flight. tear checks the test and observes the app at quiet. See [Quiet and observation](/tear-docs/mbt/systems/).
 
-**Replay token.** The `tpbt1_` string that encodes a trial's seed, action choices and scheduling decisions, enough to reproduce it exactly with `tear test --replay`. Property tests use the same token format. See [Replay](/tear-docs/mbt/guided-runs/).
+**Replay token.** For model-based tests and systems, the `tpbt1_` string that encodes a trial's seed, action choices and scheduling decisions, enough to reproduce it exactly with `tear test --replay`. Property tests use `tpbt2_` tokens with an identity block, replayed with `PBT_REPLAY` (pre-identity `tpbt1_` tokens are still accepted as input). See [Replay](/tear-docs/mbt/guided-runs/) and [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/).
 
 **Round.** A host's runner for a concurrent step: `round(app, actions, ctx)` returns one reply per action. The default acts each action in order; a host may overlap them (Rust `parallel_round`, Swift its own queues). The test declares `concurrency`; `--concurrency` sizes a run. See [Concurrency](/tear-docs/mbt/concurrency/).
 

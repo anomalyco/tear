@@ -116,8 +116,8 @@ Reducing a failure to the smallest run that fails the same way: fewer steps, sim
 → [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/), [Failures](/tear-docs/mbt/failures/)
 
 ### Replay token
-A `tpbt1_…` string that encodes every choice a failing trial made, including scheduling decisions. `tear test <target> --test <test> --replay <token>` reproduces the run.
-→ [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/)
+A `tpbt1_…` string that encodes every choice a failing model test trial made, including scheduling decisions. `tear test <target> --test <test> --replay <token>` reproduces the run. Property tests use `tpbt2_` tokens with an identity block, replayed with `PBT_REPLAY`.
+→ [Runs, shrinking and replay](/tear-docs/mbt/guided-runs/), [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/)
 
 ### Failure identity
 A structured name for what went wrong: `assert:{name}` (plus `@{path}` for the first differing field), `error:{phase}`, `known-bug:{name}`, or a built-in such as `no-quiet` or `unhooked-traffic:client>server`. Shrinking only accepts runs with the same identity; it is a triage bucket, not a root cause.

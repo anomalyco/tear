@@ -57,7 +57,7 @@ A failure found in a small piece is a strong lead, not the final word. Confirm i
 | **Written in** | Your language | TypeScript, Rust or Swift | TypeScript (`*.tear.ts`), Rust (`tear-host`), Swift (`TearHost`) | TypeScript (`*.system.ts`, `*.tear.tsx`) |
 | **Runs in** | Your test runner | Your test runner (`bun test`, Vitest, Jest, `cargo test`, Swift Testing, XCTest) | `tear test` | `tear test` |
 | **Finds** | Regressions you anticipated | Edge cases in parsers, encoders, data structures and pure functions | Wrong replies, broken invariants, races between requests, wrong outgoing requests | Races between apps, message orderings, lost or duplicated work across nodes |
-| **Replay** | Rerun the test | `tpbt1_` token, `.tear-failures/` database | `tpbt1_` token | `tpbt1_` token, `--twice`, `--record` and `tear view` |
+| **Replay** | Rerun the test | `tpbt2_` token, `.tear-failures/` database, `PBT_REPLAY` | `tpbt1_` token | `tpbt1_` token, `--twice`, `--record` and `tear view` |
 | **Needs** | Nothing | The library for your language | The `tear` CLI, plus Bun, Cargo or Swift | The `tear` CLI and Bun, on Linux, macOS, or Windows |
 
 ## Scenarios
