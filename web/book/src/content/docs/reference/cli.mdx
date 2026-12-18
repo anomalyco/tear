@@ -339,6 +339,8 @@ tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
 
 `--check` exits 1 when a generated file is missing or stale; every other export error exits 3. The generated test imports the original target module, finds the test by id, opens it with `openTest` (a local-host test), `openSystem` (a process-host test) or `openComponent` (a component), and replays the recorded actions. Assertions inside `act`, `reply` and `check` run again, so the regression fails on the bug and passes when fixed.
 
+`tear export` writes an output file atomically through a sibling temp file and rename. Symlinks are followed, not replaced: if `--out` or a pins manifest is a symlink, the target file is updated and the link stays in place; a dangling link's target file is created. `--pins` requires every pin to resolve to a distinct output path after manifest `out`, `outDir`, `--out-dir` and symlink resolution. Collisions exit 3 before anything is written or pruned, and paths differing only in letter case collide on macOS and Windows.
+
 ```sh
 tear export examples/query-cache-ts/gc.tear.ts --plant-bug --replay tpbt1_... --out gc.dst.test.ts
 tear export examples/two-host-race/chat.system.ts --plant-bug --replay tpbt1_... --runner jest
@@ -383,6 +385,8 @@ tear pin examples/two-host-race/chat.system.ts tpbt1_... --plant-bug --id chat-a
 tear pin list
 tear export --pins --check
 ```
+
+`tear pin` serializes concurrent updates with an exclusive lock on the persistent hidden sibling `.tear.pins.json.lock` beside the manifest's resolved target path, so a symlinked alias and the real manifest share one lock. That file is safe to commit or ignore; don't delete it while a pin update might be running, because waiters rely on its inode. Every pin must resolve to a distinct output path after `out`, `outDir`, `--out-dir`, `--pin-out`, absolute paths and symlinks; collisions (including paths differing only in letter case on macOS and Windows) exit 3. Manifest symlinks are followed: updates replace the target file and keep the link.
 
 ## tear view
 
