@@ -244,7 +244,7 @@ Ring 1 (`tear-det`) is **default-on across all three desktop platforms**, with n
 | **macOS** | ARM64 (Apple Silicon) & Intel | `libtear_det.dylib` + `tear_spawn` (Seatbelt sandbox) |
 | **Windows** | x64 & ARM64 | `tear_det.dll` + `tear_launch.exe` (Detours inline hooks, 0 Defender detections) |
 
-Non-browser process hosts launched by `tear test` enable Ring 1 by default (set `TEAR_DET=0` to opt out for debugging). Processes started with `tear det exec` and workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest` and `@anomaly/tear/bun` always apply Ring 1: they use `tear det env` or `tear det exec`, which ignore `TEAR_DET`. `browser()` hosts (including `*.tear.tsx` components) use Ring-2 CDP `VirtualTime`, and local-host tests can opt into Ring 1 with `TEAR_DET=1`.
+A system's non-browser process hosts and the driver of a system or component enable Ring 1 by default (set `TEAR_DET=0` to opt out for debugging). `--host` commands, local-host tests and Rust crate hosts default to Ring 2 and opt in with `TEAR_DET=1`. `browser()` hosts (including `*.tear.tsx` components) use Ring-2 CDP `VirtualTime` and stay on Ring 2 even with `TEAR_DET=1`. Processes started with `tear det exec` and workers launched by `@anomaly/tear/vitest`, `@anomaly/tear/jest` and `@anomaly/tear/bun` always apply Ring 1: they use `tear det env` or `tear det exec`, which ignore `TEAR_DET`.
 
 Ring 1 is a desktop feature. A host inside an iOS or Android app gets no native sandbox and no injected shims: a mobile run's determinism is what the host provides (its virtual clock, its task scheduler) and the platform's own scheduling. That is why the [mobile page](/tear-docs/mbt/mobile/) talks about host-side determinism rather than rings.
 

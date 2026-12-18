@@ -187,7 +187,7 @@ const size = gen.frequency([[6, gen.constant("small")], [1, gen.constant("huge")
 | Language | Dependency |
 |---|---|
 | TypeScript | `npm install --save-dev @anomaly/tear` (or `bun add -d @anomaly/tear`), then import from `@anomaly/tear/pbt` and `@anomaly/tear/pbt/{bun,vitest,jest,node}`. The package ships compiled ESM with type declarations, so no TypeScript transform is needed for it. |
-| Rust | `tear-pbt = { path = "/path/to/tear/crates/tear-pbt" }`, or `{ git = "https://github.com/anomalyco/tear", branch = "dev" }` |
-| Swift | `.package(url: "https://github.com/anomalyco/tear", from: "0.3.1")` (the release is tagged `v<version>`; SwiftPM reads the leading `v`), with products named `package: "tear"`. In a checkout, `.package(name: "TearPBT", path: "/path/to/tear")` keeps the local name. |
+| Rust | `tear-pbt = { path = "/path/to/tear/crates/tear-pbt" }`, or `{ git = "https://github.com/anomalyco/tear", tag = "v0.4.0" }` |
+| Swift | `.package(url: "https://github.com/anomalyco/tear", from: "0.4.0")` (the release is tagged `v<version>`; SwiftPM reads the leading `v`), with products named `package: "tear"`. In a checkout, `.package(name: "TearPBT", path: "/path/to/tear")` keeps the local name. |
 
 The [TypeScript](/tear-docs/pbt/typescript/#install), [Rust](/tear-docs/pbt/rust/#install) and [Swift](/tear-docs/pbt/swift/#install) pages show full manifests.
