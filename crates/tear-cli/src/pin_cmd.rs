@@ -1310,6 +1310,110 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_manifest_update_keeps_the_link_and_changes_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("tear.pins.json");
+        let mut initial = PinsManifest::default();
+        initial.pins.push(pin_entry("aaa"));
+        initial.save(&real).unwrap();
+        let alias = dir.path().join("alias.pins.json");
+        std::os::unix::fs::symlink("tear.pins.json", &alias).unwrap();
+        let before = fs::read(&real).unwrap();
+
+        update_pins_manifest(&alias, PinsManifest::load_or_default, |manifest| {
+            manifest.pins.push(pin_entry("bbb"));
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&alias)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "saving through a symlinked manifest replaced the link"
+        );
+        assert_eq!(
+            fs::read_link(&alias).unwrap(),
+            PathBuf::from("tear.pins.json")
+        );
+        assert_ne!(fs::read(&real).unwrap(), before);
+        let ids: Vec<String> = PinsManifest::load(&real)
+            .unwrap()
+            .pins
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, vec!["aaa", "bbb"]);
+        assert!(
+            dir.path().join(".tear.pins.json.lock").exists(),
+            "the lock file was not beside the real manifest"
+        );
+        assert!(
+            !dir.path().join(".alias.pins.json.lock").exists(),
+            "the alias created a second lock file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locked_update_through_alias_waits_for_real_manifest_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("tear.pins.json");
+        let mut initial = PinsManifest::default();
+        initial.pins.push(pin_entry("aaa"));
+        initial.save(&real).unwrap();
+        let alias = dir.path().join("alias.pins.json");
+        std::os::unix::fs::symlink("tear.pins.json", &alias).unwrap();
+        let held = exclusive_lock(&lock_sibling_path(&real).unwrap()).unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let update_alias = alias.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            update_pins_manifest(&update_alias, PinsManifest::load_or_default, |manifest| {
+                entered_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                manifest.pins.push(pin_entry("ccc"));
+                Ok(())
+            })
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let entered_early = entered_rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_ok();
+
+        let mut external = PinsManifest::load(&real).unwrap();
+        external.pins.push(pin_entry("bbb"));
+        external.save(&real).unwrap();
+        let _ = go_tx.send(());
+        drop(held);
+
+        worker.join().unwrap().unwrap();
+        assert!(
+            !entered_early,
+            "an update through a symlink alias entered while the real manifest lock was held"
+        );
+        assert!(fs::symlink_metadata(&alias)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let final_manifest = PinsManifest::load(&real).unwrap();
+        let ids: Vec<&str> = final_manifest.pins.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["aaa", "bbb", "ccc"],
+            "the alias update did not serialize with the real manifest lock"
+        );
+    }
+
     #[test]
     fn locked_update_waits_and_reloads_before_saving() {
         let dir = tempfile::tempdir().unwrap();

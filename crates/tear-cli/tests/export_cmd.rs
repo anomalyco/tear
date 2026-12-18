@@ -338,6 +338,46 @@ fn a_single_host_export_fails_on_the_bug_and_passes_fixed() {
 }
 
 #[test]
+fn symlinked_export_output_keeps_the_link_and_updates_its_target() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    let real = "real-export.test.ts";
+    std::fs::write(project.path().join(real), "old contents\n").unwrap();
+    let link = "linked-export.test.ts";
+    std::os::unix::fs::symlink(real, project.path().join(link)).unwrap();
+
+    let meta = json(
+        &project.tear(&[
+            "export",
+            "counter.tear.ts",
+            "counter-ts",
+            "--plant-bug",
+            "--replay",
+            &token,
+            "--out",
+            link,
+        ]),
+        0,
+    );
+
+    assert!(
+        std::fs::symlink_metadata(project.path().join(link))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "tear export replaced the destination symlink"
+    );
+    assert_eq!(
+        std::fs::read_link(project.path().join(link)).unwrap(),
+        std::path::PathBuf::from(real)
+    );
+    let code = std::fs::read_to_string(project.path().join(real)).unwrap();
+    assert_eq!(code, meta["code"].as_str().unwrap());
+    assert_valid_ts(&code);
+}
+
+#[test]
 fn a_service_step_exports_as_act_and_runs() {
     let project = Project::new();
     project.install("service.tear.ts", fixtures::SERVICE_EXPORT);
@@ -555,12 +595,71 @@ fn pins_export_with_a_late_invalid_pin_writes_no_files() {
 }
 
 #[test]
+fn pin_through_a_symlinked_manifest_updates_the_target_and_keeps_the_link() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let alias = "alias.pins.json";
+    std::os::unix::fs::symlink("tear.pins.json", project.path().join(alias)).unwrap();
+
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "counter.tear.ts",
+            &token,
+            "--plant-bug",
+            "--test",
+            "counter-ts",
+            "--id",
+            "linked-pin",
+            "--pins",
+            alias,
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["pin"]["id"], "linked-pin", "{pinned}");
+    assert!(
+        std::fs::symlink_metadata(project.path().join(alias))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "tear pin replaced the symlinked manifest"
+    );
+    assert_eq!(
+        std::fs::read_link(project.path().join(alias)).unwrap(),
+        std::path::PathBuf::from("tear.pins.json")
+    );
+    let raw = std::fs::read_to_string(project.path().join("tear.pins.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(manifest["pins"][0]["id"], "linked-pin", "{raw}");
+    assert!(
+        project.path().join(".tear.pins.json.lock").exists(),
+        "the lock file was not beside the real manifest"
+    );
+    assert!(
+        !project.path().join(".alias.pins.json.lock").exists(),
+        "the symlink alias created a separate lock file"
+    );
+}
+
+#[test]
 fn pin_waits_for_the_manifest_lock_and_reloads_concurrent_updates() {
     use std::time::{Duration, Instant};
 
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
     let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"tests/tear-regressions\",\"pins\":[]}\n",
+    );
+    let alias = "alias.pins.json";
+    std::os::unix::fs::symlink("tear.pins.json", project.path().join(alias)).unwrap();
 
     let lock_file = std::fs::OpenOptions::new()
         .read(true)
@@ -582,7 +681,7 @@ fn pin_waits_for_the_manifest_lock_and_reloads_concurrent_updates() {
             "--id",
             "held-pin",
             "--pins",
-            "tear.pins.json",
+            alias,
         ])
         .current_dir(project.path())
         .stdout(std::process::Stdio::null())
@@ -626,6 +725,17 @@ fn pin_waits_for_the_manifest_lock_and_reloads_concurrent_updates() {
     };
     assert_eq!(status.code(), Some(0), "tear pin failed after lock release");
 
+    assert!(
+        std::fs::symlink_metadata(project.path().join(alias))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "tear pin replaced the symlinked manifest"
+    );
+    assert!(
+        !project.path().join(".alias.pins.json.lock").exists(),
+        "the symlink alias created a separate lock file"
+    );
     let raw = std::fs::read_to_string(project.path().join("tear.pins.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let ids: Vec<&str> = manifest["pins"]

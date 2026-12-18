@@ -10,21 +10,75 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_SYMLINK_DEPTH: usize = 40;
 
-/// The hidden sibling lock path for `path`: `tear.pins.json` locks on
-/// `.tear.pins.json.lock` in the same directory.
+/// Follows destination symlinks to the final target path. Relative targets resolve
+/// against the link's directory, chained links keep resolving, and a dangling link
+/// resolves to the path its target would occupy (which may not exist yet).
+fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&current).map_err(|e| {
+                    CliError::new(format!(
+                        "failed resolving symlink {}: {e}",
+                        current.display()
+                    ))
+                })?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    let parent = current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    parent.join(target)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(e) => {
+                return Err(CliError::new(format!(
+                    "failed inspecting {}: {e}",
+                    current.display()
+                )))
+            }
+        }
+    }
+    Err(CliError::new(format!(
+        "failed resolving symlink {}: too many levels of symbolic links",
+        path.display()
+    )))
+}
+
+/// The canonical path identity of `path`: symlinks resolve to their target and a
+/// missing path canonicalizes its existing ancestors, keeping its file name.
+fn canonical_identity(path: &Path) -> CliResult<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| CliError::new(format!("failed reading current directory: {e}")))?;
+        cwd.join(path)
+    };
+    let resolved = resolve_symlink_target(&absolute)?;
+    Ok(crate::export_cmd::canonicalize_best_effort(&resolved))
+}
+
+/// The hidden sibling lock path for `path`'s canonical target identity:
+/// `tear.pins.json` locks on `.tear.pins.json.lock` beside its target, so a
+/// symlink alias and the real manifest share one lock file.
 pub fn lock_sibling_path(path: &Path) -> CliResult<PathBuf> {
-    let Some(name) = path.file_name() else {
+    let identity = canonical_identity(path)?;
+    let Some(name) = identity.file_name() else {
         return Err(CliError::new(format!(
             "failed locking {}: path has no file name",
             path.display()
         )));
     };
     let hidden = format!(".{}.lock", name.to_string_lossy());
-    Ok(match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(hidden),
-        _ => PathBuf::from(hidden),
-    })
+    Ok(identity.with_file_name(hidden))
 }
 
 /// An exclusive lock held until dropped. Dropping unlocks explicitly; closing the
@@ -68,17 +122,26 @@ pub fn exclusive_lock(lock_path: &Path) -> CliResult<FileLock> {
 /// Replaces the destination with `bytes` by writing a temp file in the same
 /// directory, syncing it, and renaming it over the destination, so concurrent
 /// readers see either the old or the new complete contents, never a torn mix.
-/// An existing destination keeps its permissions; a new one gets the usual
-/// creation mode. On failure the destination is left untouched and the temp
-/// file is removed.
+/// A destination symlink is followed (relative, chained and dangling links
+/// included): the temp file is created beside the final target and renamed over
+/// it, so the link stays in place and its target receives the new contents; a
+/// dangling link's target file is created.
+///
+/// On Unix an existing target keeps its mode bits (the file's permissions
+/// field); ownership, ACLs and other metadata are not copied. A new target gets
+/// the usual creation mode. On Windows `fs::rename` requests replacing the
+/// existing destination file, but a destination another process holds open
+/// without delete sharing can make the rename fail. On failure the destination
+/// is left untouched and the temp file is removed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> CliResult<()> {
-    let Some(file_name) = path.file_name() else {
+    let target = resolve_symlink_target(path)?;
+    let Some(file_name) = target.file_name() else {
         return Err(CliError::new(format!(
             "failed writing {}: path has no file name",
             path.display()
         )));
     };
-    let dir = path
+    let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -118,7 +181,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> CliResult<()> {
     let write_result = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         #[cfg(unix)]
-        if let Ok(meta) = fs::metadata(path) {
+        if let Ok(meta) = fs::metadata(&target) {
             use std::os::unix::fs::PermissionsExt;
             let _ = file.set_permissions(fs::Permissions::from_mode(meta.permissions().mode()));
         }
@@ -134,7 +197,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> CliResult<()> {
         )));
     }
 
-    if let Err(e) = fs::rename(&temp, path) {
+    if let Err(e) = fs::rename(&temp, &target) {
         let _ = fs::remove_file(&temp);
         return Err(CliError::new(format!(
             "failed writing {}: {e}",
@@ -152,14 +215,111 @@ mod tests {
 
     #[test]
     fn lock_sibling_path_is_a_hidden_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = fs::canonicalize(dir.path()).unwrap();
         assert_eq!(
-            lock_sibling_path(Path::new("tear.pins.json")).unwrap(),
-            PathBuf::from(".tear.pins.json.lock")
+            lock_sibling_path(&dir.path().join("tear.pins.json")).unwrap(),
+            canon.join(".tear.pins.json.lock")
         );
         assert_eq!(
-            lock_sibling_path(Path::new("ci/tear.pins.json")).unwrap(),
-            PathBuf::from("ci/.tear.pins.json.lock")
+            lock_sibling_path(&dir.path().join("ci/tear.pins.json")).unwrap(),
+            canon.join("ci/.tear.pins.json.lock")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_sibling_path_matches_symlinks_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = fs::canonicalize(dir.path()).unwrap();
+        let real = dir.path().join("real/tear.pins.json");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, b"{}").unwrap();
+        let alias = dir.path().join("alias.json");
+        std::os::unix::fs::symlink("real/tear.pins.json", &alias).unwrap();
+        let chained = dir.path().join("chained.json");
+        std::os::unix::fs::symlink("alias.json", &chained).unwrap();
+        let expected = canon.join("real/.tear.pins.json.lock");
+        assert_eq!(lock_sibling_path(&real).unwrap(), expected);
+        assert_eq!(lock_sibling_path(&alias).unwrap(), expected);
+        assert_eq!(lock_sibling_path(&chained).unwrap(), expected);
+
+        let missing = dir.path().join("real/new.pins.json");
+        let dangling = dir.path().join("dangling.json");
+        std::os::unix::fs::symlink("real/new.pins.json", &dangling).unwrap();
+        let expected_missing = canon.join("real/.new.pins.json.lock");
+        assert_eq!(lock_sibling_path(&missing).unwrap(), expected_missing);
+        assert_eq!(lock_sibling_path(&dangling).unwrap(), expected_missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_follows_relative_and_chained_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("real")).unwrap();
+        fs::create_dir_all(dir.path().join("links")).unwrap();
+        let target = dir.path().join("real/out.txt");
+        fs::write(&target, b"old").unwrap();
+        let first = dir.path().join("links/first.txt");
+        std::os::unix::fs::symlink("../real/out.txt", &first).unwrap();
+        let second = dir.path().join("second.txt");
+        std::os::unix::fs::symlink("links/first.txt", &second).unwrap();
+        let first_target = fs::read_link(&first).unwrap();
+        let second_target = fs::read_link(&second).unwrap();
+
+        atomic_write(&second, b"new contents").unwrap();
+
+        assert!(
+            fs::symlink_metadata(&second)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "atomic_write replaced the destination symlink"
+        );
+        assert!(fs::symlink_metadata(&first)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&second).unwrap(), second_target);
+        assert_eq!(fs::read_link(&first).unwrap(), first_target);
+        assert_eq!(fs::read(&target).unwrap(), b"new contents");
+        for path in [
+            dir.path(),
+            &dir.path().join("real"),
+            &dir.path().join("links"),
+        ] {
+            let leftovers: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.file_name()))
+                .filter(|n| n.to_string_lossy().contains(".tmp-"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "temp files left in {}: {leftovers:?}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_creates_a_dangling_symlink_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new-target.txt");
+        let link = dir.path().join("out.txt");
+        std::os::unix::fs::symlink("new-target.txt", &link).unwrap();
+
+        atomic_write(&link, b"created").unwrap();
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("new-target.txt")
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"created");
     }
 
     #[test]
