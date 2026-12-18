@@ -288,6 +288,61 @@ fn errors_are_human_on_stderr_and_exit_3() {
 }
 
 #[test]
+fn view_info_rejects_manifests_that_are_not_recordings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases = [
+        ("empty-object", "{}", "version"),
+        (
+            "version",
+            r#"{"version":999,"testId":"t","steps":[]}"#,
+            "version",
+        ),
+        ("array", "[]", "object"),
+        ("string", "\"hello\"", "object"),
+        ("null", "null", "object"),
+        (
+            "test-id",
+            r#"{"version":1,"testId":123,"steps":[]}"#,
+            "testId",
+        ),
+        (
+            "steps-object",
+            r#"{"version":1,"testId":"t","steps":{}}"#,
+            "steps",
+        ),
+        (
+            "steps-null",
+            r#"{"version":1,"testId":"t","steps":null}"#,
+            "steps",
+        ),
+    ];
+    for (name, manifest, problem) in cases {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manifest.json");
+        std::fs::write(&path, manifest).unwrap();
+        for json_flag in [false, true] {
+            let mut args = vec!["view", dir.to_str().unwrap(), "--info"];
+            if json_flag {
+                args.push("--json");
+            }
+            let out = run(&args);
+            assert_eq!(
+                out.status.code(),
+                Some(3),
+                "{name} {args:?}: {}",
+                said(&out)
+            );
+            assert!(out.stdout.is_empty(), "{name}: {}", said(&out));
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.starts_with("error:"), "{name}: {err}");
+            assert!(err.contains(path.to_str().unwrap()), "{name}: {err}");
+            assert!(err.contains(problem), "{name}: {err}");
+        }
+    }
+}
+
+#[test]
 fn pbt_verify_refuses_a_mistyped_runner_or_family_as_a_usage_error() {
     let runners = "expected python-reference, typescript, rust, or swift\n";
     let families = "expected prng, generators, tokens, targeting, shrinking, or loop\n";

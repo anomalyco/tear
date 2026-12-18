@@ -347,7 +347,7 @@ fn info(dir: &Path, m: &Value, node: Option<&str>, frame_ms: u64, pause_ms: u64)
         "system": m["system"],
         "operation": m["operation"],
         "status": m["status"],
-        "verdict": m["verdict"],
+        "recordingVerdict": m["verdict"],
         "seed": m["seed"],
         "replayToken": m["replayToken"],
         "failure": m["failure"],
@@ -1069,8 +1069,9 @@ mod tests {
         );
         std::fs::write(rec.path().join("web").join("frames.jsonl"), jsonl).unwrap();
         let manifest = json!({
+            "version": 1,
             "testId": "overflow-info",
-            "status": "passed",
+            "status": "pass",
             "epochNs": "0",
             "steps": [],
             "artifacts": [{
@@ -1141,8 +1142,10 @@ mod tests {
         );
         std::fs::write(rec.path().join("web").join("frames.jsonl"), jsonl).unwrap();
         let manifest = json!({
+            "version": 1,
             "testId": "det-video",
-            "status": "passed",
+            "status": "pass",
+            "steps": [],
             "epochNs": "1767225600000000000",
             "artifacts": [{
                 "host": "web",
