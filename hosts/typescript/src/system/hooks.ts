@@ -2347,8 +2347,10 @@ function makeXhr(): unknown {
         this.responseHeaders = res.headers;
         this.readyState = HEADERS_RECEIVED;
         this.fire("readystatechange");
+        if (this.controller !== controller) return;
         this.readyState = LOADING;
         this.fire("readystatechange");
+        if (this.controller !== controller) return;
         let buf: ArrayBuffer;
         try {
           buf = await res.arrayBuffer();

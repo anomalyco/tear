@@ -208,6 +208,48 @@ describe("XMLHttpRequest through the switch", () => {
       ["loadend"],
     ]);
     expect(ok(await h2.act({ kind: "log" })).result).toEqual([]);
+
+    // Caller abort() synchronously from the HEADERS_RECEIVED (state 2) readystatechange handler.
+    const log3: unknown[] = [];
+    let state3 = 0;
+    const h3 = track(
+      drive(
+        js<null, { kind: string }>({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => {
+            if (a.kind === "send") {
+              const X = (globalThis as unknown as { XMLHttpRequest: new () => TestXHR }).XMLHttpRequest;
+              const x = new X();
+              x.onreadystatechange = () => {
+                state3 = x.readyState as number;
+                log3.push(["state", x.readyState]);
+                if (x.readyState === 2) x.abort();
+              };
+              x.onerror = () => log3.push(["error", x.status]);
+              x.onabort = () => log3.push(["abort", x.status]);
+              x.onloadend = () => log3.push(["loadend"]);
+              x.open("GET", "http://server.tear.test/stream");
+              x.send();
+            }
+            return { log: log3.splice(0), readyState: state3 };
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h3.open());
+    ok(await h3.act({ kind: "send" }));
+    ok(await h3.deliver(msg.streamHead("client/0", "server", "client")));
+    expect(ok(await h3.act({ kind: "log" })).result).toEqual({
+      log: [
+        ["state", 2],
+        ["state", 4],
+        ["abort", 0],
+        ["loadend"],
+      ],
+      readyState: 4,
+    });
   });
 });
 
