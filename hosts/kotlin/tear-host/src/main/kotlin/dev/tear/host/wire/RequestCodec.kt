@@ -410,11 +410,15 @@ object RequestCodec {
     }
 
     private fun optionalDepth(obj: JsonObject, field: String, id: Long): Int? {
-        val depth = optionalPositive(obj, "depth", field, id) ?: return null
-        if (depth > MAX_PCT_DEPTH) {
+        val entry = obj.entries["depth"] ?: return null
+        if (entry == JsonNull) return null
+        val value = entry.asLong()
+            ?: refuse(id, "'" + field + ".depth' must be an integer")
+        if (value < 1L) refuse(id, "'" + field + ".depth' must be at least 1")
+        if (value > MAX_PCT_DEPTH.toLong()) {
             refuse(id, "'" + field + ".depth' must be at most " + MAX_PCT_DEPTH)
         }
-        return depth
+        return value.toInt()
     }
 
     private fun optionalPositive(obj: JsonObject, name: String, field: String, id: Long): Int? {

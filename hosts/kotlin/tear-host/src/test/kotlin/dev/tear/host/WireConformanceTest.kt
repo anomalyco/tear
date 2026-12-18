@@ -212,6 +212,14 @@ class WireConformanceTest {
             """{"v":4,"id":3,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"db":{"strategy":"pct","seed":"9","depth":${MAX_PCT_DEPTH + 1}}}}""",
             "a schedule depth above the maximum",
         )
+        refuses(
+            """{"v":4,"id":3,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"db":{"strategy":"pct","seed":"9","depth":4294967295}}}""",
+            "a schedule depth at u32 max",
+        )
+        refuses(
+            """{"v":4,"id":3,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"db":{"strategy":"pct","seed":"9","depth":2147483648}}}""",
+            "a schedule depth that would wrap a signed Int",
+        )
 
         refuses("""{"v":4,"id":3,"op":"act","node":"app","nowNs":"5"}""", "an act without action")
         refuses("""{"v":4,"id":3,"op":"act","node":"","nowNs":"5","action":null,"schedules":{}}""", "an empty node")
