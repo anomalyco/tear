@@ -386,4 +386,45 @@ describe("the ws package, shimmed", () => {
     expect(m.WebSocket).toBe(WsSocket);
     expect(m.default.WebSocketServer).toBe(WsServer);
   });
+
+  test("WsSocket.send handles ArrayBufferView slices with binary:false and strings with binary:true", async () => {
+    const h = track(
+      drive(
+        js<null, unknown>({
+          runtime: builtins(),
+          start: () => {
+            const wss = new WsServer({ port: 8081, path: "/frames" });
+            wss.on("connection", (socket: WsSocket) => {
+              const backing = Buffer.from("xxhello!!");
+              const view = new DataView(backing.buffer, backing.byteOffset + 2, 5);
+              socket.send(view, { binary: false });
+
+              const hi = new Uint8Array(Buffer.from("hi"));
+              const i16 = new Int16Array(hi.buffer, hi.byteOffset, 1);
+              socket.send(i16, { binary: false });
+
+              socket.send("hello", { binary: true });
+            });
+            return null;
+          },
+          act: () => null,
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    const r = ok(await h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/frames")));
+    expect(json(r.out)).toEqual([
+      { conn: "c/0", from: "server", to: "c", kind: "ws-accept", protocol: null },
+      { conn: "c/0", from: "server", to: "c", kind: "ws-message", body: { text: "hello" } },
+      { conn: "c/0", from: "server", to: "c", kind: "ws-message", body: { text: "hi" } },
+      {
+        conn: "c/0",
+        from: "server",
+        to: "c",
+        kind: "ws-message",
+        body: { bytes: Buffer.from("hello").toString("base64") },
+      },
+    ]);
+  });
 });
