@@ -132,10 +132,8 @@ export function encodeStructured(value: unknown): unknown {
     if (ref !== undefined) return { [TAG]: "ref", id: ref };
 
     if (obj instanceof Date) {
-      const time = obj.getTime();
-      // An invalid date's time is NaN, which JSON turns to null (and then the epoch on decode):
-      // tag it as a string instead, like the number tags above, and keep numeric times numeric.
-      return { [TAG]: "date", v: Number.isNaN(time) ? "NaN" : time };
+      const t = obj.getTime();
+      return { [TAG]: "date", v: Number.isNaN(t) ? "NaN" : t };
     }
     if (obj instanceof RegExp) return { [TAG]: "regexp", s: obj.source, f: obj.flags };
     if (obj instanceof ArrayBuffer) return { [TAG]: "ab", v: toBase64(new Uint8Array(obj)) };
