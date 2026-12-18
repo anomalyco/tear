@@ -80,6 +80,7 @@ fn delivery_allocations(text: String) -> usize {
         url: "http://receiver.tear.test/upload".to_owned(),
         headers: Default::default(),
         body: Some(Body::text(text)),
+        cf: false,
     };
     let expected = serde_json::to_string(&kind).unwrap();
     let mut adapter = OneDelivery {

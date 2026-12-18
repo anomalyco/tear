@@ -1490,6 +1490,7 @@ mod tests {
                                 url: "http://b.tear.test/x".to_owned(),
                                 headers: Headers::new(),
                                 body: None,
+                                cf: false,
                             },
                         });
                         Ok(SystemAnswer::Host(reply))

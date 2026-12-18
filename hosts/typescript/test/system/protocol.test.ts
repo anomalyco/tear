@@ -59,6 +59,8 @@ const messages: Message[] = [
   { ...base, kind: "call-return", result: null },
   { ...base, kind: "call-return", error: "sold out" },
   { ...base, kind: "enqueue", queue: "emails", body: { text: "welcome" } },
+  { ...base, kind: "request", method: "GET", url: "http://server.tear.test/forward", headers: {}, body: null, cf: true },
+  { ...base, kind: "ws-open", url: "ws://server.tear.test/forward", protocols: [], cf: true },
 ];
 
 const call: OpenCall = {
@@ -106,6 +108,7 @@ describe("system protocol messages", () => {
       [{ ...ok, seq: "1" }, /no 'seq'/],
       [{ ...ok, kind: "telepathy" }, /unknown message kind/],
       [{ ...ok, extra: 1 }, /unknown field 'extra'/],
+      [{ ...ok, cf: false }, /'cf' must be true/],
       [{ ...ok, body: "raw" }, /must be an object/],
       [{ ...ok, body: { text: "a", bytes: "" } }, /\{ text \} or \{ bytes \}/],
       [{ ...ok, body: { bytes: "not base64!" } }, /base64/],

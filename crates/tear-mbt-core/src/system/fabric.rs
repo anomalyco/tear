@@ -961,6 +961,7 @@ impl<'c> Fabric<'c> {
                 url,
                 headers,
                 body,
+                cf: _,
             } => {
                 let path = match url.find("://") {
                     Some(i) => {

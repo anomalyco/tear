@@ -50,17 +50,36 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
       }
     }
     case "/blob-fetch": {
+      const url = URL.createObjectURL(new Blob(["hello blob"]));
       try {
-        const url = URL.createObjectURL(new Blob(["hello blob"]));
-        try {
-          const r = await fetch(url);
-          return new Response(await r.text());
-        } finally {
-          URL.revokeObjectURL(url);
-        }
+        const r = await fetch(url);
+        return new Response(await r.text());
       } catch (err) {
         return new Response(`caught:${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        URL.revokeObjectURL(url);
       }
+    }
+    case "/forward-cf": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName("p")).fetch(req);
+    }
+    case "/new-request-cf": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName("p")).fetch(new Request("http://do.internal/new-request-cf"));
+    }
+    case "/fetch-url-cf": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName("p")).fetch("http://do.internal/fetch-url-cf");
+    }
+    case "/ws/forward-cf": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName("p")).fetch(req);
+    }
+    case "/ws/new-request-cf": {
+      const ns = env.PROBE;
+      const headers = new Headers({ upgrade: "websocket", connection: "Upgrade" });
+      return ns.get(ns.idFromName("p")).fetch(new Request("http://do.internal/ws/new-request-cf", { headers }));
     }
     case "/module":
       moduleCounter += 1;
@@ -204,9 +223,21 @@ export class Probe {
     const tag = url.searchParams.get("tag") ?? "?";
     const storage = this.state.storage;
     if (url.pathname === "/bad-return") return "not a response" as unknown as Response;
-    if (url.pathname === "/cf") {
+    if (
+      url.pathname === "/cf" ||
+      url.pathname === "/forward-cf" ||
+      url.pathname === "/new-request-cf" ||
+      url.pathname === "/fetch-url-cf" ||
+      url.pathname === "/ws/forward-cf" ||
+      url.pathname === "/ws/new-request-cf"
+    ) {
       const cf = (req as Request & { cf?: { colo?: string } }).cf;
       return Response.json({ colo: cf?.colo ?? null, hasCf: cf != null });
+    }
+    if (url.pathname === "/body") {
+      const bodyIsNull = req.body === null;
+      const text = await req.text();
+      return Response.json({ bodyIsNull, text });
     }
     const pay = () => fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST", body: tag });
     switch (url.pathname) {

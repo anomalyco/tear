@@ -53,13 +53,13 @@ export type HeaderMap = Readonly<Record<string, HeaderValue>>;
 
 /** The kind-specific part of a message. */
 export type MessagePayload =
-  | { readonly kind: "request"; readonly method: string; readonly url: string; readonly headers: HeaderMap; readonly body: Body | null }
+  | { readonly kind: "request"; readonly method: string; readonly url: string; readonly headers: HeaderMap; readonly body: Body | null; readonly cf?: true }
   | { readonly kind: "response"; readonly status: number; readonly headers: HeaderMap; readonly body: Body }
   | { readonly kind: "response"; readonly status: number; readonly headers: HeaderMap; readonly stream: true }
   | { readonly kind: "chunk"; readonly body: Body }
   | { readonly kind: "end" }
   | { readonly kind: "reset"; readonly reason: string }
-  | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[] }
+  | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly cf?: true }
   | { readonly kind: "ws-accept"; readonly protocol: string | null }
   | { readonly kind: "ws-message"; readonly body: Body }
   | { readonly kind: "ws-close"; readonly code: number; readonly reason: string }
@@ -892,6 +892,10 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
   switch (m.kind) {
     case "request":
       Object.assign(out, { method: m.method, url: m.url, headers: checkHeaders(m.headers), body: m.body });
+      if (m.cf !== undefined) {
+        if (m.cf !== true) throw new ProtocolError("field 'cf' must be true when present");
+        out["cf"] = true;
+      }
       break;
     case "response":
       Object.assign(out, { status: checkInt(m.status, "status", 100, 599), headers: checkHeaders(m.headers) });
@@ -909,6 +913,10 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
       break;
     case "ws-open":
       Object.assign(out, { url: m.url, protocols: [...m.protocols] });
+      if (m.cf !== undefined) {
+        if (m.cf !== true) throw new ProtocolError("field 'cf' must be true when present");
+        out["cf"] = true;
+      }
       break;
     case "ws-accept":
       out["protocol"] = m.protocol;
@@ -1192,12 +1200,12 @@ class Reader {
 
 const MESSAGE_COMMON = ["seq", "conn", "from", "to", "kind"] as const;
 const MESSAGE_FIELDS: Record<MessageKind, readonly string[]> = {
-  request: ["method", "url", "headers", "body"],
+  request: ["method", "url", "headers", "body", "cf"],
   response: ["status", "headers", "body", "stream"],
   chunk: ["body"],
   end: [],
   reset: ["reason"],
-  "ws-open": ["url", "protocols"],
+  "ws-open": ["url", "protocols", "cf"],
   "ws-accept": ["protocol"],
   "ws-message": ["body"],
   "ws-close": ["code", "reason"],
@@ -1210,12 +1218,15 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
   switch (kind) {
     case "request": {
       const raw = r.has(o, "body");
+      const cf = "cf" in o ? o["cf"] : undefined;
+      if (cf !== undefined && cf !== true) r.fail("'cf' must be true when present");
       return {
         kind,
         method: r.nonEmpty(o, "method"),
         url: r.nonEmpty(o, "url"),
         headers: r.headers(o, "headers"),
         body: raw === null ? null : r.body(raw, "body"),
+        ...(cf === true ? { cf: true as const } : {}),
       };
     }
     case "response": {
@@ -1235,8 +1246,11 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
       return { kind };
     case "reset":
       return { kind, reason: r.str(o, "reason") };
-    case "ws-open":
-      return { kind, url: r.nonEmpty(o, "url"), protocols: r.strings(o, "protocols") };
+    case "ws-open": {
+      const cf = "cf" in o ? o["cf"] : undefined;
+      if (cf !== undefined && cf !== true) r.fail("'cf' must be true when present");
+      return { kind, url: r.nonEmpty(o, "url"), protocols: r.strings(o, "protocols"), ...(cf === true ? { cf: true as const } : {}) };
+    }
     case "ws-accept":
       return { kind, protocol: r.strOrNull(o, "protocol") };
     case "ws-close":

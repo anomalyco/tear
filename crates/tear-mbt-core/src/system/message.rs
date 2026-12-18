@@ -185,6 +185,8 @@ pub enum MessageKind {
         headers: Headers,
         #[serde(default)]
         body: Option<Body>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cf: bool,
     },
     /// Either a whole response (`body`) or the head of a stream (`"stream": true`, its body
     /// following as `chunk`s and an `end` or `reset`), never both.
@@ -212,6 +214,8 @@ pub enum MessageKind {
         url: String,
         #[serde(default)]
         protocols: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cf: bool,
     },
     WsAccept {
         #[serde(default)]
@@ -798,6 +802,15 @@ mod wire_tests {
         );
         assert_eq!(err["error"], json!("nope"));
         assert!(err.get("result").is_none(), "{err}");
+        let with_cf = wire(
+            json!({ "conn": "a/4", "from": "a", "to": "b", "kind": "request", "method": "GET", "url": "http://b/", "headers": {}, "body": null, "cf": true }),
+        );
+        assert_eq!(with_cf["cf"], json!(true));
+        assert!(out.get("cf").is_none(), "{out}");
+        let ws_cf = wire(
+            json!({ "conn": "a/5", "from": "a", "to": "b", "kind": "ws-open", "url": "ws://b/", "protocols": [], "cf": true }),
+        );
+        assert_eq!(ws_cf["cf"], json!(true));
         for bad in [
             json!({ "conn": "a/3", "from": "b", "to": "a", "kind": "call-return" }),
             json!({ "conn": "a/3", "from": "b", "to": "a", "kind": "call-return", "result": 1, "error": "x" }),

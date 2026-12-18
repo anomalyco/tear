@@ -71,6 +71,8 @@ export class Wire {
   private readonly inboundControllers = new Map<string, AbortController>();
   /** Local work in flight (reading a body): the node isn't quiet until it settles. */
   private readonly local = new Set<Promise<unknown>>();
+  /** Requests received on this node's inbound connections; forwarding one carries `cf`. */
+  private readonly inboundRequests = new WeakSet<Request>();
   private nextConn = 1;
   private dead = false;
   /** Outbound connections this node closed (answered, aborted): crossing messages on them are dropped. */
@@ -105,6 +107,11 @@ export class Wire {
     return this.inbound.size;
   }
 
+  /** Records a request the node received on an inbound connection, so forwarding it carries `cf`. */
+  markInbound(request: Request): void {
+    this.inboundRequests.add(request);
+  }
+
   async settleLocal(): Promise<void> {
     while (this.local.size > 0) await Promise.allSettled([...this.local]);
   }
@@ -131,14 +138,21 @@ export class Wire {
     } catch {
       origin = null;
     }
-    if (protocol === "data:" || protocol === "blob:") {
-      // Pure in-memory decodings with no network traffic, as the js() host treats them (its T34
-      // case): pass them to the raw fetch, tracked as local work so the node is not quiet until
-      // they settle, and record no failure. Whether workerd itself accepts data: fetches was not
+    if (protocol === "data:") {
+      // Pure in-memory decoding with no network traffic, as the js() host treats it (its T34
+      // case): pass it to the raw fetch, tracked as local work so the node is not quiet until it
+      // settles, and record no failure. Whether workerd itself accepts data: fetches was not
       // verified against a deployed Worker; parity with js() is the claim here.
       const local = raw.fetch(input, init);
       this.track(local);
       return local;
+    }
+    if (protocol === "blob:") {
+      // workerd has no blob: fetch: the rejection is local work, and a caught TypeError leaves
+      // no failure or network traffic behind.
+      const rejected = Promise.reject(new TypeError(`Fetch API cannot load: ${url}`));
+      this.track(rejected);
+      return rejected;
     }
     const to = this.origins.find(([o]) => o === origin)?.[1];
     if (to === undefined) {
@@ -156,6 +170,7 @@ export class Wire {
   request(to: string, input: string | URL | Request, init?: RequestInit): Promise<Response> {
     if (this.dead) return Promise.reject(new Error(`${this.node}'s connections are closed (it was evicted or the trial ended)`));
     const request = input instanceof Request ? input : null;
+    const cf = request !== null && this.inboundRequests.has(request);
     const url = request !== null ? request.url : input instanceof URL ? input.href : String(input);
     const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
     const headers = headerMapOf(new Headers(init?.headers ?? request?.headers));
@@ -204,8 +219,8 @@ export class Wire {
         });
         if (upgrade) {
           const protocols = (headerOf(headers, "sec-websocket-protocol") ?? "").split(",").map((p) => p.trim()).filter((p) => p !== "");
-          this.emit({ conn, from: this.node, to, kind: "ws-open", url, protocols });
-        } else this.emit({ conn, from: this.node, to, kind: "request", method, url, headers, body: body === null || body.length === 0 ? null : bodyOf(body) });
+          this.emit({ conn, from: this.node, to, kind: "ws-open", url, protocols, ...(cf ? { cf: true } : {}) });
+        } else this.emit({ conn, from: this.node, to, kind: "request", method, url, headers, body: body === null ? null : bodyOf(body), ...(cf ? { cf: true } : {}) });
       };
       const fail = (err: unknown) => {
         if (state !== "reading") return;
