@@ -2091,6 +2091,7 @@ export class FrameReassembler {
   /**
    * Feeds one raw line (with or without trailing newline).
    * Returns the complete frame string when ready, or `null` when more chunks are needed.
+   * Throws `ProtocolError` if the chunk envelope is invalid or the reassembled payload is not valid UTF-8.
    */
   pushLine(line: string): string | null {
     const byteLen = Buffer.byteLength(line, "utf8");
@@ -2193,7 +2194,12 @@ export class FrameReassembler {
       return null;
     }
     const finished = this.removeStream(idStr)!;
-    return Buffer.concat(finished.parts as Buffer[], finished.bytes).toString("utf8");
+    const combined = Buffer.concat(finished.parts as Buffer[], finished.bytes);
+    try {
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(combined);
+    } catch {
+      throw new ProtocolError("chunk: reassembled payload is not valid UTF-8");
+    }
   }
 
   inFlightCount(): number {
