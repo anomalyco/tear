@@ -145,6 +145,70 @@ describe("XMLHttpRequest through the switch", () => {
       ["load", 200, "application/json", { rev: 4 }],
     ]);
   });
+
+  test("handles mid-stream reset and abort during LOADING without unhandled rejections", async () => {
+    type TestXHR = Record<string, unknown> & {
+      open(m: string, u: string): void;
+      send(b?: string): void;
+      abort(): void;
+    };
+    const makeClient = () => {
+      const log: unknown[] = [];
+      let current: TestXHR | null = null;
+      return track(
+        drive(
+          js<null, { kind: string }>({
+            runtime: builtins(),
+            start: () => null,
+            act: (_app, a) => {
+              if (a.kind === "send") {
+                const X = (globalThis as unknown as { XMLHttpRequest: new () => TestXHR }).XMLHttpRequest;
+                const x = new X();
+                current = x;
+                x.onreadystatechange = () => log.push(["state", x.readyState]);
+                x.onerror = () => log.push(["error", x.status]);
+                x.onabort = () => log.push(["abort", x.status]);
+                x.onloadend = () => log.push(["loadend"]);
+                x.open("GET", "http://server.tear.test/stream");
+                x.send();
+              }
+              if (a.kind === "abort") current?.abort();
+              return log.splice(0);
+            },
+          }),
+          "client",
+        ),
+      );
+    };
+
+    // Mid-stream server reset while reading the response body.
+    const h1 = makeClient();
+    ok(await h1.open());
+    ok(await h1.act({ kind: "send" }));
+    ok(await h1.deliver(msg.streamHead("client/0", "server", "client")));
+    ok(await h1.deliver(msg.reset("client/0", "server", "client", "cut")));
+    expect(ok(await h1.act({ kind: "log" })).result).toEqual([
+      ["state", 2],
+      ["state", 3],
+      ["state", 4],
+      ["error", 0],
+      ["loadend"],
+    ]);
+
+    // Caller abort() while the response body is LOADING.
+    const h2 = makeClient();
+    ok(await h2.open());
+    ok(await h2.act({ kind: "send" }));
+    ok(await h2.deliver(msg.streamHead("client/0", "server", "client")));
+    expect(ok(await h2.act({ kind: "abort" })).result).toEqual([
+      ["state", 2],
+      ["state", 3],
+      ["state", 4],
+      ["abort", 0],
+      ["loadend"],
+    ]);
+    expect(ok(await h2.act({ kind: "log" })).result).toEqual([]);
+  });
 });
 
 type Mode = "buffered" | "sse" | "twice" | "destroy" | "hang";
