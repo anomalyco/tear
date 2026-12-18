@@ -141,6 +141,8 @@ tear test examples/fiber-race --plant-bug --schedule pct:3 --runs 100
 | `pct:<depth>` | Allows `depth - 1` change points. | Bugs that need a couple of changes, when the estimate of choice points is adequate. |
 | `random` | Deviates at each choice point with probability 1/2. | Reaches any interleaving, including deep ones, each with low probability. |
 
+`depth` is an integer from 1 to 1024 (default 2). The cap bounds the change-point draws a host makes at the start of a step; larger values are rejected.
+
 Start with `pct`; add `random` runs when the bug needs several deviations late in a step. Whichever finds it, shrinking keeps the decisions the failure needs and drops the rest.
 
 `--twice` replays a token twice (or, for a system, runs twice) and compares every exchange. It's the quickest way to prove the race is deterministic before pinning it.

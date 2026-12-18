@@ -285,7 +285,7 @@ A host that runs its own tasks (an Effect scheduler, a cooperative runtime) is s
 { "replay": [{ "at": 0, "pick": 1, "among": ["charge", "cashback"], "nth": 1 }], "calls": 2 }
 ```
 
-A `strategy` is `random` or `pct`; `seed` is a decimal string; `depth` (PCT's change points + 1), `points` (PCT's expected choice points) and `calls` (a round's size) are optional. A `replay` lists the deviations to follow: at choice point `at`, run the task at index `pick` of the default order; `among` addresses it by the runnable tasks' names instead, and `nth` picks the occurrence of that set.
+A `strategy` is `random` or `pct`; `seed` is a decimal string; `depth` (PCT's change points + 1, an integer from 1 to 1024, default 2), `points` (PCT's expected choice points) and `calls` (a round's size) are optional. A `depth` above 1024 is malformed. A `replay` lists the deviations to follow: at choice point `at`, run the task at index `pick` of the default order; `among` addresses it by the runnable tasks' names instead, and `nth` picks the occurrence of that set.
 
 Each reply reports what the host decided:
 

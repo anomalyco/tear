@@ -150,7 +150,7 @@ The TypeScript test opens the wallet on `EffectHostScheduler` from `@anomaly/tea
      replay: tear test examples/fiber-race/host/wallet.tear.ts --test fiber-race-ts --plant-bug --replay tpbt1_VFBCVAEBzQlIAqJdUVUCAAADAAEBDAABAAABAEACAwABAQwAAQAAAQABC3J1bnRpbWU6YXBwAgYBBwIId2l0aGRyYXcFYXVkaXQIAQkCBWF1ZGl0CHdpdGhkcmF3vlvysA
    ```
 
-   `--schedule` picks the strategy that explores the interleavings: `random`, `pct`, or `pct:<depth>`. The test declares the scheduler; without `--schedule` it runs its default order, and this bug never shows.
+   `--schedule` picks the strategy that explores the interleavings: `random`, `pct`, or `pct:<depth>` (depth 1 to 1024). The test declares the scheduler; without `--schedule` it runs its default order, and this bug never shows.
 
 2. **Replay it.** The replay command needs no `--schedule`: the deviations are in the token, so the same interleaving runs again. Add `--twice` to prove it.
 

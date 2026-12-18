@@ -79,7 +79,7 @@ Short definitions of the terms used across this book, in alphabetical order. Eac
 
 **Owned server.** The unmodified `mysqld` a MySQL proxy host starts for its host process: found through `TEAR_MYSQLD` or on `PATH`, 8.4.3 or newer, on tmpfs, one database per trial reset at `open`, and an ungated admin URL for seeding and observation. See [The owned server](/tear-docs/mbt/databases/#the-owned-server).
 
-**PCT.** Probabilistic concurrency testing: a schedule that deviates at a bounded number of choice points drawn early in a step. `--schedule pct` or `pct:<depth>`. See [Schedules](/tear-docs/mbt/hosts/).
+**PCT.** Probabilistic concurrency testing: a schedule that deviates at a bounded number of choice points drawn early in a step. `--schedule pct` or `pct:<depth>` (depth 1 to 1024). See [Schedules](/tear-docs/mbt/hosts/).
 
 **Property test.** A single-input test of the form "for all generated inputs, this holds", from `@anomaly/tear/pbt`, `tear-pbt` or `TearPBT`. No app, no scheduler, no stateful sequence. See [Property-based testing](/tear-docs/pbt/overview/).
 

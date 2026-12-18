@@ -437,6 +437,8 @@ tear test chat.system.ts --schedule random,runtime:server=pct:3
 | `default` | The default order, still recorded (replays and shrinking work as usual). |
 | `none` | Send no schedule: the host keeps its own order. |
 
+For `pct:<depth>`, `depth` is an integer from 1 to 1024 (default 2); larger depths are rejected.
+
 ## Tokens and shrinking
 
 Each step's frame in the token stores a list of **streams**, each the deviations from its default order, addressed by label and occurrence. A stream with no deviations is left out. Streams are named `switch`, `platform:<node>`, `runtime:<node>` and `db:<node>`. The system's shipped adapters don't run database gates yet, so `db:<node>` stays empty there; a local host's gates use `db:app`.
