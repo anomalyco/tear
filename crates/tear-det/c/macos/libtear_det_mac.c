@@ -332,6 +332,88 @@ void tear_note_cfproxy_hook(void) { CNT(cnt_cfproxy_hook); }
 void tear_note_ident_hook(void) { CNT(cnt_uname); }
 static void install_swift_concurrency_hooks(void);
 
+
+/* Whether DYLD_INSERT_LIBRARIES names this library: a launch dyld interposed, the variable SIP
+ * strips through /bin/sh and /usr/bin/env. A later dlopen of the library (sqlite's
+ * loadExtension) or another inserted library doesn't count. */
+static bool dyld_inserted_this_shim(void) {
+    const char *list = getenv("DYLD_INSERT_LIBRARIES");
+    if (!list || !list[0] || !g_dylib_path[0]) return false;
+    char self_real[PATH_MAX];
+    if (!realpath(g_dylib_path, self_real)) strlcpy(self_real, g_dylib_path, sizeof self_real);
+    for (const char *p = list; *p;) {
+        const char *end = strchr(p, ':');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len > 0 && len < PATH_MAX) {
+            char entry[PATH_MAX], entry_real[PATH_MAX];
+            memcpy(entry, p, len);
+            entry[len] = '\0';
+            if (!strcmp(realpath(entry, entry_real) ? entry_real : entry, self_real)) return true;
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    return false;
+}
+
+/* With TEAR_SIMULATE_SIP_SHELL_STRIP set, an image under a SIP-protected path that loaded the
+ * shim anyway (a Mac with SIP disabled) acts as SIP would have made it: no DYLD_* in its
+ * environment, no claim, no hooks, so what it execs runs without the shim, as with SIP on. */
+static bool is_sip_protected_path(const char *p) {
+    static const char *const prefixes[] = {"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/",
+                                           "/usr/libexec/", "/System/"};
+    for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
+        if (!strncmp(p, prefixes[i], strlen(prefixes[i]))) return true;
+    }
+    return false;
+}
+
+static void simulate_sip_strip_of_this_image(void) {
+    if (!getenv("TEAR_SIMULATE_SIP_SHELL_STRIP")) return;
+    char exe[PATH_MAX], exe_real[PATH_MAX];
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0) return;
+    if (!is_sip_protected_path(realpath(exe, exe_real) ? exe_real : exe)) return;
+    char **env = *_NSGetEnviron();
+    for (size_t i = 0; env && env[i];) {
+        if (!strncmp(env[i], "DYLD_", 5)) {
+            char name[256];
+            const char *eq = strchr(env[i], '=');
+            size_t n = eq ? (size_t)(eq - env[i]) : strlen(env[i]);
+            if (n >= sizeof name) n = sizeof name - 1;
+            memcpy(name, env[i], n);
+            name[n] = '\0';
+            unsetenv(name);
+            continue; /* unsetenv shifted the entries down */
+        }
+        i++;
+    }
+    g_off_all = true;
+}
+
+/* tear_shm_t.shim_pid: the first image launched with the shim claims the page with its pid. */
+static void shim_claim_page(void) {
+    if (!dyld_inserted_this_shim()) return;
+    uint32_t expected = 0;
+    __atomic_compare_exchange_n(&g_shm->shim_pid, &expected, (uint32_t)getpid(), false,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+/* An execve replaces this image: give the claim up first, so the next image holds it only if
+ * it loads the shim too. Returns whether it was ours, to take back if the exec fails. */
+static bool shim_release_for_exec(void) {
+    uint32_t me = (uint32_t)getpid();
+    return __atomic_compare_exchange_n(&g_shm->shim_pid, &me, 0, false, __ATOMIC_SEQ_CST,
+                                       __ATOMIC_SEQ_CST);
+}
+
+static void shim_reclaim_after_failed_exec(bool released) {
+    if (!released) return;
+    uint32_t expected = 0;
+    __atomic_compare_exchange_n(&g_shm->shim_pid, &expected, (uint32_t)getpid(), false,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
 static void tear_init_once(void) {
     int expected = 0;
     if (!__atomic_compare_exchange_n(&g_init_state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -350,6 +432,8 @@ static void tear_init_once(void) {
     if (dladdr((const void *)&tear_init_once, &dli) && dli.dli_fname) {
         strlcpy(g_dylib_path, dli.dli_fname, sizeof g_dylib_path);
     }
+
+    simulate_sip_strip_of_this_image();
 
     const char *shm_path = getenv("TEAR_SHM_PATH");
     if (shm_path && shm_path[0]) {
@@ -373,7 +457,10 @@ static void tear_init_once(void) {
             }
             void *p = mmap(NULL, sizeof(tear_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             close(fd);
-            if (p != MAP_FAILED) g_shm = (tear_shm_t *)p;
+            if (p != MAP_FAILED) {
+                g_shm = (tear_shm_t *)p;
+                shim_claim_page();
+            }
         }
     }
 
@@ -2561,44 +2648,69 @@ static child_env_t augment_child_env(const char *prog, char *const envp[]) {
     return ce;
 }
 
+/* POSIX_SPAWN_SETEXEC replaces the caller's image, as execve does. */
+static bool spawn_execs_in_place(const posix_spawnattr_t *attrp) {
+    short flags = 0;
+    return attrp && posix_spawnattr_getflags(attrp, &flags) == 0 && (flags & POSIX_SPAWN_SETEXEC);
+}
+
 static int t_posix_spawn(pid_t *restrict pid, const char *restrict path,
                          const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *restrict attrp,
                          char *const argv[restrict], char *const envp[restrict]) {
-    if (!READY()) return posix_spawn(pid, path, fa, attrp, argv, envp);
-    CNT(cnt_execve);
-    char *rcmd = NULL;
-    char **a2 = is_no_child_preload_target(path, envp) ? (char **)argv : maybe_rewrite_shell_argv(path, argv, &rcmd);
-    child_env_t ce = augment_child_env(path, envp);
-    int rc = posix_spawn(pid, path, fa, attrp, a2, ce.envp);
-    free_child_env(&ce, envp);
-    if (a2 != (char **)argv) free(a2);
-    if (rcmd) free(rcmd);
+    /* The claim is given up whether or not the hooks are on: the image is replaced either way. */
+    bool released = spawn_execs_in_place(attrp) && shim_release_for_exec();
+    int rc;
+    if (!READY()) {
+        rc = posix_spawn(pid, path, fa, attrp, argv, envp);
+    } else {
+        CNT(cnt_execve);
+        char *rcmd = NULL;
+        char **a2 = is_no_child_preload_target(path, envp) ? (char **)argv : maybe_rewrite_shell_argv(path, argv, &rcmd);
+        child_env_t ce = augment_child_env(path, envp);
+        rc = posix_spawn(pid, path, fa, attrp, a2, ce.envp);
+        free_child_env(&ce, envp);
+        if (a2 != (char **)argv) free(a2);
+        if (rcmd) free(rcmd);
+    }
+    shim_reclaim_after_failed_exec(released);
     return rc;
 }
 static int t_posix_spawnp(pid_t *restrict pid, const char *restrict file,
                           const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *restrict attrp,
                           char *const argv[restrict], char *const envp[restrict]) {
-    if (!READY()) return posix_spawnp(pid, file, fa, attrp, argv, envp);
-    CNT(cnt_execve);
-    char *rcmd = NULL;
-    char **a2 = is_no_child_preload_target(file, envp) ? (char **)argv : maybe_rewrite_shell_argv(file, argv, &rcmd);
-    child_env_t ce = augment_child_env(file, envp);
-    int rc = posix_spawnp(pid, file, fa, attrp, a2, ce.envp);
-    free_child_env(&ce, envp);
-    if (a2 != (char **)argv) free(a2);
-    if (rcmd) free(rcmd);
+    bool released = spawn_execs_in_place(attrp) && shim_release_for_exec();
+    int rc;
+    if (!READY()) {
+        rc = posix_spawnp(pid, file, fa, attrp, argv, envp);
+    } else {
+        CNT(cnt_execve);
+        char *rcmd = NULL;
+        char **a2 = is_no_child_preload_target(file, envp) ? (char **)argv : maybe_rewrite_shell_argv(file, argv, &rcmd);
+        child_env_t ce = augment_child_env(file, envp);
+        rc = posix_spawnp(pid, file, fa, attrp, a2, ce.envp);
+        free_child_env(&ce, envp);
+        if (a2 != (char **)argv) free(a2);
+        if (rcmd) free(rcmd);
+    }
+    shim_reclaim_after_failed_exec(released);
     return rc;
 }
 static int t_execve(const char *path, char *const argv[], char *const envp[]) {
-    if (!READY()) return execve(path, argv, envp);
-    CNT(cnt_execve);
-    char *rcmd = NULL;
-    char **a2 = is_no_child_preload_target(path, envp) ? (char **)argv : maybe_rewrite_shell_argv(path, argv, &rcmd);
-    child_env_t ce = augment_child_env(path, envp);
-    int rc = execve(path, a2, ce.envp);
-    free_child_env(&ce, envp);
-    if (a2 != (char **)argv) free(a2);
-    if (rcmd) free(rcmd);
+    bool released = shim_release_for_exec();
+    int rc;
+    if (!READY()) {
+        rc = execve(path, argv, envp);
+    } else {
+        CNT(cnt_execve);
+        char *rcmd = NULL;
+        char **a2 = is_no_child_preload_target(path, envp) ? (char **)argv : maybe_rewrite_shell_argv(path, argv, &rcmd);
+        child_env_t ce = augment_child_env(path, envp);
+        rc = execve(path, a2, ce.envp);
+        free_child_env(&ce, envp);
+        if (a2 != (char **)argv) free(a2);
+        if (rcmd) free(rcmd);
+    }
+    shim_reclaim_after_failed_exec(released);
     return rc;
 }
 static int t_execv(const char *path, char *const argv[]) {

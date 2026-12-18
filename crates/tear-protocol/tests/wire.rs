@@ -82,6 +82,8 @@ const DELIVERED: &[&str] = &[
     r#"{"seq":"12","conn":"worker/1","from":"do:Inventory/a","to":"worker","kind":"call-return","result":{"held":true}}"#,
     r#"{"seq":"13","conn":"worker/1","from":"do:Inventory/a","to":"worker","kind":"call-return","error":"sold out"}"#,
     r#"{"seq":"14","conn":"worker/4","from":"worker","to":"do:Inventory/a","kind":"enqueue","queue":"jobs","body":{"text":"x"}}"#,
+    r#"{"seq":"15","conn":"worker/5","from":"worker","to":"do:Inventory/a","kind":"request","method":"GET","url":"http://do.internal/cf","headers":{},"body":null,"cf":true}"#,
+    r#"{"seq":"16","conn":"worker/6","from":"worker","to":"do:Inventory/a","kind":"ws-open","url":"ws://do.internal/ws","protocols":[],"cf":true}"#,
 ];
 
 fn requests() -> Vec<Request> {

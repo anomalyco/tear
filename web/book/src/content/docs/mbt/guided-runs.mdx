@@ -58,6 +58,8 @@ There is no novelty mode, no choice subsets and no start prefix. If you want a s
 Weights only affect which choice is picked. Each step still records the chosen choice's index in the full list, so shrinking and replay ignore weights: a token found with `--weight client/esc=20` replays identically without it.
 </Aside>
 
+Each exploring run tallies action coverage by tag: each offered action tag counts once per step, even when several choices share it, every pick counts (including each action of a concurrent round), and `trials` counts explored trials that chose it. The human summary adds a short `actions never chosen: …` line when an offered action was never picked; `--json` has the full `actions` table, with `actionsDropped` when more than 256 distinct tags were offered. Replay, shrink and stepping never add to the tally, while failing explored trials do: the tally describes exploration, not correctness.
+
 ## Concurrency
 
 A **concurrent step** runs several actions together, in one step, overlapping in the app. It finds races inside one process (two requests to the same cache, a write and a read of one store) without needing a second app.
@@ -126,7 +128,7 @@ FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 0/1 passed,
   failed: assert:reply@/committed (assert)
     act assertion reply failed at step 6: expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
     at /committed: expected 1, observed 0
-    shrunk from 22 to 6 steps in 50 trials
+    shrunk from 22 to 6 steps in 56 trials
   steps:
     …
   replay: tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMGAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAQUAAAAAAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAgUAAAAANvs5sQ
@@ -141,7 +143,7 @@ Things change with shrinking: seeds, generated values and step count all differ 
 
 ```text
 $ tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --shrink tpbt1_VFBCVAEDsxiADk5zZUMW…
-FAIL test rare-path-ts shrink — shrunk 22 -> 6 steps in 50 trials
+FAIL test rare-path-ts shrink — shrunk 22 -> 6 steps in 56 trials
   failed: assert:reply@/committed (assert)
     act assertion reply failed at step 6: expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
     at /committed: expected 1, observed 0

@@ -86,6 +86,17 @@ pub const SHARED_DIR: &str = "shared";
 /// A reply line and its reply, or why there is none.
 type Answered = Result<(Vec<u8>, Reply), String>;
 
+fn normalize_reply<R>(reply: &Result<(Vec<u8>, R), String>, root: &[u8]) -> Vec<u8> {
+    match reply {
+        Ok((line, _)) => write_data_root(line, root, DATA_ROOT.as_bytes()),
+        Err(e) => write_data_root(
+            format!("(no reply: {e})").as_bytes(),
+            root,
+            DATA_ROOT.as_bytes(),
+        ),
+    }
+}
+
 /// The address the switch knows a node or fake service by.
 pub fn node_url(name: &str) -> String {
     format!("http://{name}.tear.test")
@@ -410,15 +421,11 @@ impl SystemHosts {
                 (frame, result) = self.send_recv(i, req);
             }
         }
-        let reply_bytes = match &result {
-            Ok((line, _)) => line.clone(),
-            Err(e) => format!("(no reply: {e})").into_bytes(),
-        };
-        let name = self.hosts[i].name.clone();
         if !self.transcript.is_off() {
             // The data directory is the run's own: two runs compare equal wherever theirs is.
             let root = self.data_root.as_bytes();
-            let normalized_reply = write_data_root(&reply_bytes, root, DATA_ROOT.as_bytes());
+            let normalized_reply = normalize_reply(&result, root);
+            let name = &self.hosts[i].name;
             let artifacts_hash = if matches!(req, Request::Close) {
                 let mut log_segments = self.hosts[i].trial_log_segments.clone();
                 log_segments.push(self.hosts[i].link.drain_stderr_digest());
@@ -737,10 +744,6 @@ impl SystemHosts {
             return Err("the system has no driver (give one with with_driver)".to_owned());
         };
         let exchange = driver.exchange_need(need)?;
-        let reply_bytes = match &exchange.reply {
-            Ok((line, _)) => line.clone(),
-            Err(e) => format!("(no reply: {e})").into_bytes(),
-        };
         if !self.transcript.is_off() {
             let root = self.data_root.as_bytes();
             self.transcript.note_with_artifacts(
@@ -748,7 +751,7 @@ impl SystemHosts {
                 index,
                 || format!("driver {what}"),
                 &write_data_root(&exchange.frame, root, DATA_ROOT.as_bytes()),
-                &write_data_root(&reply_bytes, root, DATA_ROOT.as_bytes()),
+                &normalize_reply(&exchange.reply, root),
                 0,
             );
         }
@@ -998,6 +1001,15 @@ mod tests {
         let mut hosts = SystemHosts::new(vec![spec("a")], ["a"], Path::new("/t"));
         hosts.set_next_trial(5);
         assert_eq!(hosts.trial, 4, "the next open makes it trial 5");
+    }
+
+    #[test]
+    fn transcript_normalizes_a_missing_reply_error() {
+        let reply: Answered = Err("host exited below %2Ft%2Fa+b".into());
+        assert_eq!(
+            normalize_reply(&reply, b"/t/a b"),
+            b"(no reply: host exited below <dataRoot>)"
+        );
     }
 
     #[test]

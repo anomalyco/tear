@@ -15,6 +15,7 @@ import {
   type ReplyPart,
   type Sent,
   type World,
+  type CheckWorld,
 } from "@anomaly/tear/mbt";
 import { browser, type MountContext } from "@anomaly/tear-browser";
 import { createRoot } from "react-dom/client";
@@ -191,7 +192,7 @@ export default test({
     }
     pairCalls(w);
   },
-  check(w: World<Ref>) {
+  check(w: CheckWorld<Ref>) {
     const s = snapOf(w);
     expect(s.items, "items").toEqual(w.state.items.map((n) => `${n.pending ? LABEL : ""}${n.text}`));
     assert(s.step !== "closed" || !s.items.some((row) => row.startsWith(LABEL)), "no-pending-when-closed", "the closed dialog still shows a pending note");

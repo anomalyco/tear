@@ -2,7 +2,8 @@
  * One node of the two-node chat system: counts the messages it sends and receives, and with the
  * planted bug b drops the second message. Speaks protocol v4 on tear's channel.
  */
-import { createReadStream, writeSync } from "node:fs";
+import { createReadStream, writeFileSync, writeSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const [inFd, outFd] = (process.env["TEAR_CHANNEL_FDS"] ?? "0,1").split(",").map(Number);
@@ -32,6 +33,8 @@ function reply(request: Record<string, unknown>, extra: Record<string, unknown> 
 
 export async function serveNode(): Promise<void> {
   const lines = createInterface({ input: createReadStream("", { fd: inFd! }), crlfDelay: Infinity });
+  const artifact = process.env["TEAR_TEST_ARTIFACT"];
+  let dataDir: string | undefined;
   for await (const line of lines) {
     if (line.trim() === "") continue;
     const request = JSON.parse(line) as Record<string, any>;
@@ -40,6 +43,7 @@ export async function serveNode(): Promise<void> {
         sent = 0;
         received = 0;
         bug = request.bug ?? undefined;
+        dataDir = request.dataDir;
         reply(request);
         break;
       case "act": {
@@ -79,6 +83,9 @@ export async function serveNode(): Promise<void> {
         reply(request, { result: node === "a" ? { sent } : { received } });
         break;
       case "close":
+        if (artifact !== undefined && dataDir !== undefined) {
+          writeFileSync(join(dataDir, "artifact.txt"), artifact);
+        }
         reply(request);
         break;
       default:

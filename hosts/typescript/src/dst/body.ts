@@ -6,8 +6,9 @@
  *
  * JSON with newlines comes back parsed, so it compacts when written and can never split an NDJSON
  * frame. JSON that parses but the protocol forbids — duplicate object keys, a `__proto__` key,
- * `-0` or a non-finite number — comes through as its UTF-8 string rather than a value the protocol
- * codec would refuse, so one rule holds for both the Rust and TypeScript hosts.
+ * `-0`, a non-finite number, or a lone-surrogate string or key — comes through as its UTF-8 string
+ * rather than a value the protocol codec would refuse, so one rule holds for both the Rust and
+ * TypeScript hosts.
  */
 export function decodeOpenCallBody(contentType: string, bytes: Uint8Array): unknown {
   if (bytes.length === 0) return null;
@@ -24,11 +25,13 @@ export function decodeOpenCallBody(contentType: string, bytes: Uint8Array): unkn
   return text;
 }
 
+const isWellFormed = (s: string): boolean => (s as string & { isWellFormed(): boolean }).isWellFormed();
+
 /**
  * The parsed value of `text` when it is one JSON value the protocol allows, or `null` when it is
- * not JSON or is forbidden: a duplicate object key anywhere, a `__proto__` key, or `-0`/a
- * non-finite number. Matches `tear-protocol`'s `validate_raw_json` (including `1e999`, which
- * JavaScript parses as `Infinity`).
+ * not JSON or is forbidden: a duplicate object key anywhere, a `__proto__` key, `-0`/a non-finite
+ * number, or a lone-surrogate string or key. Matches `tear-protocol`'s `validate_raw_json`
+ * (including `1e999`, which JavaScript parses as `Infinity`).
  */
 function parseProtocolJson(text: string): { value: unknown } | null {
   let value: unknown;
@@ -42,7 +45,7 @@ function parseProtocolJson(text: string): { value: unknown } | null {
   const skipWhitespace = (): void => {
     while (i < n && " \t\r\n".includes(text[i]!)) i++;
   };
-  const scanString = (): string => {
+  const scanString = (): string | null => {
     const start = i;
     i += 1; // the opening quote
     while (i < n) {
@@ -50,7 +53,8 @@ function parseProtocolJson(text: string): { value: unknown } | null {
       if (c === "\\") i += 1;
       else if (c === '"') break;
     }
-    return JSON.parse(text.slice(start, i)) as string;
+    const decoded = JSON.parse(text.slice(start, i)) as string;
+    return isWellFormed(decoded) ? decoded : null;
   };
   const scanValue = (): boolean => {
     skipWhitespace();
@@ -66,7 +70,7 @@ function parseProtocolJson(text: string): { value: unknown } | null {
       for (;;) {
         skipWhitespace();
         const key = scanString();
-        if (key === "__proto__" || seen.has(key)) return false;
+        if (key === null || key === "__proto__" || seen.has(key)) return false;
         seen.add(key);
         skipWhitespace();
         if (text[i] !== ":") return false;
@@ -106,8 +110,7 @@ function parseProtocolJson(text: string): { value: unknown } | null {
       }
     }
     if (c === '"') {
-      scanString();
-      return true;
+      return scanString() !== null;
     }
     const start = i;
     while (i < n && !",}] \t\r\n".includes(text[i]!)) i++;

@@ -4,6 +4,7 @@
 
 use crate::output::{CliError, CliResult};
 use serde_json::Value;
+use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,7 +52,7 @@ pub(super) fn condition_args(conditions: &[String]) -> Vec<String> {
 }
 
 /// `@tear/mbt/cli`, resolved from the test file's directory like the file's own imports.
-pub(crate) fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
+fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
     const SCRIPT: &str = "const cli = (specs, base) => { for (const s of specs) { try { return Bun.resolveSync(s, base); } catch {} } return null; };\
         const found = cli(['@anomaly/tear/mbt/cli', '@tear/mbt/cli'], process.cwd());\
         if (!found) throw new Error('cannot resolve @anomaly/tear/mbt/cli or @tear/mbt/cli');\
@@ -81,17 +82,45 @@ pub(crate) fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
     Ok(PathBuf::from(cli))
 }
 
+/// One command's successful lookups, with a fixed set of Bun export conditions.
+pub(super) struct MbtCliResolver<'a> {
+    conditions: &'a [String],
+    paths: HashMap<PathBuf, PathBuf>,
+}
+
+impl<'a> MbtCliResolver<'a> {
+    pub(super) fn new(conditions: &'a [String]) -> Self {
+        Self {
+            conditions,
+            paths: HashMap::new(),
+        }
+    }
+
+    pub(super) fn conditions(&self) -> &[String] {
+        self.conditions
+    }
+
+    /// Describes a canonical file and returns the runner to use for its later processes.
+    pub(super) fn describe(&mut self, file: &Path) -> CliResult<(PathBuf, Value)> {
+        let dir = file.parent().unwrap_or(Path::new("."));
+        let cli = match self.paths.entry(dir.to_path_buf()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(mbt_cli(dir, self.conditions)?),
+        };
+        let described = describe_file(file, dir, cli, self.conditions)?;
+        Ok((cli.clone(), described))
+    }
+}
+
 /// Reads a file's declaration: `{tests}` for a test file, a system's declaration for
 /// `*.system.ts`, a component's for `*.tear.tsx`, or `{error}`.
-pub(super) fn describe_file(file: &Path, conditions: &[String]) -> CliResult<Value> {
-    let dir = file.parent().unwrap_or(Path::new("."));
-    let cli = mbt_cli(dir, conditions)?;
+fn describe_file(file: &Path, dir: &Path, cli: &Path, conditions: &[String]) -> CliResult<Value> {
     let out = private_temp_dir("describe")
         .map_err(CliError::new)?
         .join(format!("{}.json", unique_suffix()));
     let run = Command::new(bun())
         .args(condition_args(conditions))
-        .arg(&cli)
+        .arg(cli)
         .arg("describe")
         .arg(file)
         .arg(&out)
@@ -134,14 +163,13 @@ pub(crate) struct TsFileWorker {
 
 impl TsFileWorker {
     /// Reads `file`'s tests; a file with none is refused.
-    pub(crate) fn start(file: &Path, conditions: &[String]) -> CliResult<Self> {
+    pub(super) fn start(file: &Path, resolver: &mut MbtCliResolver<'_>) -> CliResult<Self> {
         let named = file;
         let file = std::fs::canonicalize(file)
             .map(strip_verbatim)
             .map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
         let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let cli = mbt_cli(&dir, conditions)?;
-        let described = describe_file(&file, conditions)?;
+        let (cli, described) = resolver.describe(&file)?;
         let tests: Vec<TestInfo> = described
             .get("tests")
             .cloned()
@@ -167,7 +195,7 @@ impl TsFileWorker {
             file,
             dir,
             cli,
-            conditions: conditions.to_vec(),
+            conditions: resolver.conditions().to_vec(),
             tests,
         })
     }

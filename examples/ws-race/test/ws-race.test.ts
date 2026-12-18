@@ -10,7 +10,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TestFailure, type World } from "@anomaly/tear/mbt";
+import { TestFailure, type CheckWorld } from "@anomaly/tear/mbt";
 import { type Message, type SystemReply, type SystemRequest, TEAR_EPOCH_NS, type WireMessage } from "@anomaly/tear/host/system";
 import room, { type Act } from "../room.system.ts";
 import { USER, clientHost, type ClientSnap } from "../hosts/client.ts";
@@ -20,7 +20,7 @@ const ROOT = join(import.meta.dir, "..");
 const URLS = { client: "http://client.tear.test", server: "http://server.tear.test" };
 
 type Snapshots = Record<string, unknown>;
-type RoomWorld = World<undefined, typeof room.hosts>;
+type RoomWorld = CheckWorld<undefined, typeof room.hosts>;
 
 /** The world `choices` and `check` read: the two snapshots; the harness drives the hosts itself. */
 function world(snapshots: Snapshots): RoomWorld {
@@ -40,6 +40,7 @@ function world(snapshots: Snapshots): RoomWorld {
     services: {},
     env: { hold: unused, release: unused, advance: unused, cut: unused, restart: unused, evict: unused },
     emit: unused,
+    collect: unused,
   };
 }
 

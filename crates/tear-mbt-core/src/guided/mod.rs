@@ -11,6 +11,7 @@ pub use types::{
     GuidedStep, IdentityCount, Masks, ProgressCallback, StepFailure, StopCallback,
 };
 
+use crate::actions::ActionTally;
 use crate::labels::{cover_of, CoverageTracker, LabelAggregate};
 use crate::run::{drive, Port, Run};
 use crate::schedule::shrink_schedules;
@@ -172,6 +173,10 @@ fn empty_report(test_id: String) -> GuidedReport {
         coverage_verdict: None,
         coverage_message: None,
         coverage_replay_token: None,
+        actions: Vec::new(),
+        actions_dropped: 0,
+        actions_dropped_at_least: false,
+        actions_dropped_tags: Default::default(),
     }
 }
 
@@ -223,6 +228,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
     let requirements = cover_of(&info);
     let tracker = CoverageTracker::new(requirements.clone());
     let mut aggregate = LabelAggregate::new();
+    let mut action_tally = ActionTally::new();
     aggregate.pre_register(&requirements);
     let mut report = empty_report(test_id.clone());
     let mut seen_origins: HashSet<FailureOrigin> = HashSet::new();
@@ -258,6 +264,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
             StepSource::Explore { rng },
         )
         .await;
+        action_tally.commit_trial(&outcome.actions);
         let boot = (
             outcome.boot_state.clone(),
             outcome.boot_snapshot.clone(),
@@ -368,6 +375,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
                 boot_snapshot: outcome.boot_snapshot,
                 check_points: outcome.check_points,
                 boot_labels: outcome.boot_labels,
+                actions: outcome.actions,
             },
         )
         .await;
@@ -418,6 +426,10 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
     report.coverage_verdict = coverage.verdict;
     report.coverage_message = coverage.message;
     report.coverage_replay_token = coverage.replay_token;
+    report.actions = action_tally.summaries();
+    report.actions_dropped = action_tally.dropped();
+    report.actions_dropped_at_least = action_tally.dropped_at_least();
+    report.actions_dropped_tags = action_tally.dropped_tags().clone();
 
     if let Some(first) = report.failures.first().cloned() {
         let secondary_failures = if cfg.keep_going {

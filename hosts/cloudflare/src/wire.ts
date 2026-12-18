@@ -5,7 +5,7 @@
  * response is a message the platform hands to tear, and responses come back through
  * {@link Wire.deliver}. Bodies are read whole (no streaming in this spike).
  */
-import { SystemFailure, headerMapOf, headerOf, webHeaders } from "@tear/host/system";
+import { SystemFailure, headerMapOf, headerOf, raw, webHeaders } from "@tear/host/system";
 import type { Body, Message, WireMessage } from "@tear/host/system";
 import { PlatformResponse, type TearWebSocket } from "./websocket.ts";
 
@@ -71,6 +71,8 @@ export class Wire {
   private readonly inboundControllers = new Map<string, AbortController>();
   /** Local work in flight (reading a body): the node isn't quiet until it settles. */
   private readonly local = new Set<Promise<unknown>>();
+  /** Requests received on this node's inbound connections; forwarding one carries `cf`. */
+  private readonly inboundRequests = new WeakSet<Request>();
   private nextConn = 1;
   private dead = false;
   /** Outbound connections this node closed (answered, aborted): crossing messages on them are dropped. */
@@ -105,13 +107,19 @@ export class Wire {
     return this.inbound.size;
   }
 
+  /** Records a request the node received on an inbound connection, so forwarding it carries `cf`. */
+  markInbound(request: Request): void {
+    this.inboundRequests.add(request);
+  }
+
   async settleLocal(): Promise<void> {
     while (this.local.size > 0) await Promise.allSettled([...this.local]);
   }
 
   private track(p: Promise<unknown>): void {
     this.local.add(p);
-    void p.finally(() => this.local.delete(p));
+    const done = () => this.local.delete(p);
+    void p.then(done, done);
   }
 
   private emit(m: Message): void {
@@ -122,10 +130,29 @@ export class Wire {
   readonly fetch = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
     let origin: string | null = null;
+    let protocol: string | null = null;
     try {
-      origin = new URL(url).origin;
+      const parsed = new URL(url);
+      origin = parsed.origin;
+      protocol = parsed.protocol;
     } catch {
       origin = null;
+    }
+    if (protocol === "data:") {
+      // Pure in-memory decoding with no network traffic, as the js() host treats it (its T34
+      // case): pass it to the raw fetch, tracked as local work so the node is not quiet until it
+      // settles, and record no failure. Whether workerd itself accepts data: fetches was not
+      // verified against a deployed Worker; parity with js() is the claim here.
+      const local = raw.fetch(input, init);
+      this.track(local);
+      return local;
+    }
+    if (protocol === "blob:") {
+      // workerd has no blob: fetch: the rejection is local work, and a caught TypeError leaves
+      // no failure or network traffic behind.
+      const rejected = Promise.reject(new TypeError(`Fetch API cannot load: ${url}`));
+      this.track(rejected);
+      return rejected;
     }
     const to = this.origins.find(([o]) => o === origin)?.[1];
     if (to === undefined) {
@@ -143,6 +170,7 @@ export class Wire {
   request(to: string, input: string | URL | Request, init?: RequestInit): Promise<Response> {
     if (this.dead) return Promise.reject(new Error(`${this.node}'s connections are closed (it was evicted or the trial ended)`));
     const request = input instanceof Request ? input : null;
+    const cf = request !== null && this.inboundRequests.has(request);
     const url = request !== null ? request.url : input instanceof URL ? input.href : String(input);
     const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
     const headers = headerMapOf(new Headers(init?.headers ?? request?.headers));
@@ -191,8 +219,8 @@ export class Wire {
         });
         if (upgrade) {
           const protocols = (headerOf(headers, "sec-websocket-protocol") ?? "").split(",").map((p) => p.trim()).filter((p) => p !== "");
-          this.emit({ conn, from: this.node, to, kind: "ws-open", url, protocols });
-        } else this.emit({ conn, from: this.node, to, kind: "request", method, url, headers, body: body === null ? null : bodyOf(body) });
+          this.emit({ conn, from: this.node, to, kind: "ws-open", url, protocols, ...(cf ? { cf: true } : {}) });
+        } else this.emit({ conn, from: this.node, to, kind: "request", method, url, headers, body: body === null ? null : bodyOf(body), ...(cf ? { cf: true } : {}) });
       };
       const fail = (err: unknown) => {
         if (state !== "reading") return;
@@ -301,25 +329,38 @@ export class Wire {
   respond(conn: string, res: Response): void {
     const to = this.inbound.get(conn);
     if (to === undefined) return;
-    if (res.status === 101) {
-      this.inbound.delete(conn);
-      this.inboundControllers.delete(conn);
-      if (this.opts.upgrade?.(conn, to, res) === true) return;
-      this.inbound.set(conn, to);
-      this.respondError(conn, new Error("a 101 response needs a WebSocket the platform accepted (ctx.acceptWebSocket, or a stub's)"));
+    if (!(res instanceof Response)) {
+      this.respondError(conn, new Error("the fetch handler didn't return a Response"));
       return;
     }
-    const headers = headerMapOf(res.headers);
-    this.track(
-      res.arrayBuffer().then(
-        (buf) => {
-          if (this.inbound.get(conn) !== to) return;
+    let headers: ReturnType<typeof headerMapOf>;
+    try {
+      if (res.status === 101) {
+        if (this.opts.upgrade?.(conn, to, res) === true) {
           this.inbound.delete(conn);
           this.inboundControllers.delete(conn);
-          this.emit({ conn, from: this.node, to, kind: "response", status: res.status, headers, body: bodyOf(new Uint8Array(buf)) });
-        },
-        (err: unknown) => this.respondError(conn, err),
-      ),
+          return;
+        }
+        this.respondError(conn, new Error("a 101 response needs a WebSocket the platform accepted (ctx.acceptWebSocket, or a stub's)"));
+        return;
+      }
+      headers = headerMapOf(res.headers);
+    } catch (err) {
+      this.respondError(conn, err);
+      return;
+    }
+    this.track(
+      Promise.resolve()
+        .then(() => res.arrayBuffer())
+        .then(
+          (buf) => {
+            if (this.inbound.get(conn) !== to) return;
+            this.inbound.delete(conn);
+            this.inboundControllers.delete(conn);
+            this.emit({ conn, from: this.node, to, kind: "response", status: res.status, headers, body: bodyOf(new Uint8Array(buf)) });
+          },
+          (err: unknown) => this.respondError(conn, err),
+        ),
     );
   }
 

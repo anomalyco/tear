@@ -392,7 +392,13 @@ interface NodeStreamState {
 function callBody(headers: Readonly<Record<string, HeaderValue>>, body: Body | null): unknown {
   if (body === null) return null;
   const bytes = "text" in body ? Buffer.from(body.text, "utf8") : Buffer.from(body.bytes, "base64");
-  const raw = headers["content-type"];
+  let raw: HeaderValue | undefined;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === "content-type") {
+      raw = v;
+      break;
+    }
+  }
   const contentType = (Array.isArray(raw) ? raw[0] : raw) ?? "";
   return decodeOpenCallBody(contentType, bytes);
 }
@@ -419,6 +425,27 @@ function normalizeHeaders(headers?: Readonly<Record<string, HeaderValue>>): Reco
   if (!headers) return out;
   for (const [k, v] of Object.entries(headers)) {
     out[k.toLowerCase()] = Array.isArray(v) ? [...v] : v;
+  }
+  return out;
+}
+
+function normalizeRequestHeaders(headers: HeaderMap): Record<string, string | string[]> {
+  const out: Record<string, string | string[]> = {};
+  for (const k of Object.keys(headers).sort()) {
+    const v = headers[k];
+    if (v === undefined) continue;
+    const key = k.toLowerCase();
+    const values = typeof v === "string" ? [v] : v;
+    for (const item of values) {
+      const existing = out[key];
+      if (existing === undefined) {
+        out[key] = item;
+      } else if (typeof existing === "string") {
+        out[key] = [existing, item];
+      } else {
+        existing.push(item);
+      }
+    }
   }
   return out;
 }
@@ -1143,7 +1170,7 @@ export class ReplaySwitch {
         service: m.to,
         method: m.method.toUpperCase(),
         path: extractUrlPath(m.url),
-        headers: m.headers,
+        headers: normalizeRequestHeaders(m.headers),
         body: m.body,
         open: true,
         streaming: false,
@@ -1383,11 +1410,15 @@ export class ReplaySwitch {
       if (
         typeof p["json"] !== "undefined" ||
         typeof p["status"] === "number" ||
-        typeof p["headers"] === "object" ||
+        (typeof p["headers"] === "object" && p["headers"] !== null) ||
         typeof p["body"] === "string" ||
         p["body"] instanceof Uint8Array
       ) {
-        const headers = (p["headers"] ?? {}) as Record<string, HeaderValue>;
+        const headers = normalizeHeaders(
+          typeof p["headers"] === "object" && p["headers"] !== null
+            ? (p["headers"] as Readonly<Record<string, HeaderValue>>)
+            : undefined,
+        );
         let body: Body = { text: typeof p["text"] === "string" ? p["text"] : "" };
         if (typeof p["json"] !== "undefined") {
           body = { text: JSON.stringify(p["json"]) };
@@ -1445,7 +1476,11 @@ export class ReplaySwitch {
       return;
     }
     if (typeof p["status"] === "number" || typeof p["json"] !== "undefined" || typeof p["text"] === "string" || typeof p["body"] === "string") {
-      const headers = (p["headers"] ?? {}) as Record<string, HeaderValue>;
+      const headers = normalizeHeaders(
+        typeof p["headers"] === "object" && p["headers"] !== null
+          ? (p["headers"] as Readonly<Record<string, HeaderValue>>)
+          : undefined,
+      );
       let body: Body;
       if (typeof p["json"] !== "undefined") {
         body = { text: JSON.stringify(p["json"]) };

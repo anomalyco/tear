@@ -8,6 +8,7 @@ use crate::export_cmd::{
 };
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::system_cmd::{SystemExportReplayRequest, SystemFile};
+use crate::ts_worker::MbtCliResolver;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -30,7 +31,7 @@ fn quote_ts(s: &str) -> String {
 /// Invokes the component build cache (component_build.rs) and prints the resolved outDir,
 /// hostEntryPath / hostEntry, hash, and component metadata for the dst component cache.
 pub(crate) fn prepare_component_cmd(opts: &ExportOpts, flags: &GlobalFlags) -> CliResult<Outcome> {
-    let sys = SystemFile::load(&opts.file, &opts.conditions)?;
+    let sys = SystemFile::load(&opts.file, &mut MbtCliResolver::new(&opts.conditions))?;
     let prepared = sys.prepare_component(opts.no_build)?;
     let meta = json!({
         "outDir": prepared.out_dir.to_string_lossy(),
@@ -77,7 +78,7 @@ pub(crate) fn generate_system_export(
         ));
     }
 
-    let sys = SystemFile::load(&opts.file, &opts.conditions)?;
+    let sys = SystemFile::load(&opts.file, &mut MbtCliResolver::new(&opts.conditions))?;
     let data = sys.replay_for_export(&SystemExportReplayRequest {
         token: &opts.token,
         plant_bug: opts.plant_bug,

@@ -2,8 +2,8 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DoStore, StorageFile, detLibPath } from "../src/index.ts";
+import { basename, dirname, join } from "node:path";
+import { DoStore, StorageFile, detLibPath, storagePath } from "../src/index.ts";
 
 describe("storage files", () => {
   test("reopening a file (a restarted host) re-arms an alarm that fired but never finished", () => {
@@ -40,6 +40,44 @@ describe("storage files", () => {
     expect([...store.list({ prefix: "🎉" }).keys()]).toEqual(["🎉:a", "🎉:b", "🎉x"]);
     expect([...store.list({ prefix: "é🎉" }).keys()]).toEqual([]);
     expect([...new StorageFile(path).list({ prefix: "🎉:" }).keys()]).toEqual(["🎉:a", "🎉:b"]);
+    store.close();
+  });
+
+  test("storagePath: one file per name, the same on every call, that any file system can hold", () => {
+    const file = (name: string) => basename(storagePath("/data", "Counter", name));
+    expect(file("Room")).toBe(file("Room"));
+    const names = ["Room", "room", "a b", "a_b", "é", "e\u0301", "\ufffd", "", "..", "房".repeat(20), "x".repeat(100_000)];
+    const files = names.map(file);
+    // Distinct even after folding case, as APFS and NTFS do.
+    expect(new Set(files.map((f) => f.toLowerCase())).size).toBe(names.length);
+    for (const f of files) {
+      expect(f).toMatch(/^[0-9a-f]{32}\+[A-Za-z0-9._-]{0,64}\.sqlite$/);
+      expect(Buffer.byteLength(f)).toBeLessThanOrEqual(255);
+    }
+    // A lone surrogate is refused, as it was when the file was named `encodeURIComponent(name)`.
+    expect(() => file("\ud800")).toThrow(URIError);
+    // Windows reserves CON, NUL, COM1, … even with an extension: the hash comes first.
+    for (const name of ["CON.txt", "NUL.foo", "COM1.x"]) expect(file(name)).toMatch(/^[0-9a-f]{32}\+/);
+    // Older versions named the file `encodeURIComponent(name).sqlite`: an object whose name is
+    // another's new file name (`<hash>-Room` was one, before `+`) still gets a file of its own.
+    const room = file("Room");
+    const legacy = room.slice(0, -".sqlite".length);
+    expect(`${encodeURIComponent(legacy)}.sqlite`).not.toBe(room);
+  });
+
+  test("storagePath: a class gets a directory of its own, that any file system can hold, and its objects' files", () => {
+    const dir = (className: string) => basename(dirname(storagePath("/data", className, "x")));
+    const long = "C".repeat(300);
+    // Distinct even after folding case, as APFS and NTFS do; bounded however long the class name.
+    expect(dir("Room").toLowerCase()).not.toBe(dir("room").toLowerCase());
+    for (const d of [dir("Room"), dir(long)]) {
+      expect(d).toMatch(/^[0-9a-f]{32}\+[A-Za-z0-9._-]{0,64}$/);
+      expect(Buffer.byteLength(d)).toBeLessThanOrEqual(255);
+    }
+    // The class is in the file's hash too: one object name in two classes is two files, even side by side.
+    expect(basename(storagePath("/data", "Room", "x"))).not.toBe(basename(storagePath("/data", "Other", "x")));
+    // A 300-character class name opens like any other.
+    const store = new DoStore(storagePath(mkdtempSync(join(tmpdir(), "tear-cf-")), long, "x"));
     store.close();
   });
 });

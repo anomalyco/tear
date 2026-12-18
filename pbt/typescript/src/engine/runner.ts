@@ -221,11 +221,14 @@ class PropertyDriver<Args extends unknown[]> {
   }
 
   private report(src: ChoiceSource | null, cx: TrialContextImpl | null, outcome: TrialOutcome, startedMs: number): void {
+    // The core reads a passing exploration trial's tape only for its target scores, so a trial
+    // without scores reports no tape. Its labels still count toward statistics and coverage.
+    const sendTape = src !== null && !(src.isExploring && outcome.kind === "passed" && (cx?.targets.length ?? 0) === 0);
     this.run.reportTrial({
       outcome,
-      words: src?.words() ?? NO_WORDS,
-      atoms: src?.atomCount ?? 0,
-      spans: src?.spanList() ?? [],
+      words: sendTape ? src.words() : NO_WORDS,
+      atoms: sendTape ? src.atomCount : 0,
+      spans: sendTape ? src.spanList() : [],
       labels: src?.labels ?? [],
       events: cx?.events ?? [],
       targets: cx?.targets ?? [],

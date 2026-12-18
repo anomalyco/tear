@@ -377,6 +377,102 @@ struct GeneratorTests {
         let replayed = try gen.drawRoot(from: ChoiceSource(replayTape: decoded.tape))
         #expect(String(reflecting: replayed) == "(0, 0, 0, 0, 0, 0, 0, 0)")
     }
+
+    @Test("Float exponent buckets match §4.4 step 2's sorted list in binary64 and binary32")
+    func floatExpBucketsMatchSortedList() throws {
+        for format in [FloatFormat.binary64, FloatFormat.binary32] {
+            let mant = Int(format.mantissaBits)
+            let maxBits = format.toBits(format.greatestFinite)
+            let maxExp = UInt64(maxBits >> format.mantissaBits)
+            let bias = UInt64(format.exponentBias)
+            // Bit patterns at every edge the order depends on: zero, the subnormal/normal
+            // boundary, the exponents around the bias, partial mantissas and the largest finite.
+            var edges: Set<UInt64> = [0, 1, 2, format.mantissaMask, maxBits, maxBits - 1]
+            for e in [1, 2, 3, bias - 2, bias - 1, bias, bias + 1, bias + 2, maxExp - 1, maxExp] {
+                for m in [0, 1, format.mantissaMask / 2, format.mantissaMask] {
+                    edges.insert((e << UInt64(mant)) | m)
+                }
+            }
+            let sorted = edges.sorted()
+            for (i, lo) in sorted.enumerated() {
+                for hi in sorted[i...] {
+                    try expectSameBuckets(loBits: lo, hiBits: hi, format: format)
+                }
+            }
+            // -0.0 endpoints count as +0.0.
+            let negZero: UInt64 = 1 << format.signShift
+            for hi in sorted {
+                try expectSameBuckets(loBits: negZero, hiBits: hi, format: format)
+            }
+            try expectSameBuckets(loBits: 0, hiBits: negZero, format: format)
+            var rng = SplitMix64(seed: 0x7EA2_F10A)
+            for _ in 0..<500 {
+                let a = rng.below(maxBits + 1)
+                let b = rng.below(maxBits + 1)
+                try expectSameBuckets(loBits: Swift.min(a, b), hiBits: Swift.max(a, b), format: format)
+            }
+        }
+    }
+
+    @Test("ExpBuckets rejects an index past the last bucket")
+    func floatExpBucketsRejectIndexPastLastBucket() async {
+        await #expect(processExitsWith: .failure) {
+            // [1.0, 1.0] has one bucket: exponent 1023.
+            _ = ExpBuckets(magLo: 1.0, magHi: 1.0, format: .binary64).bucket(at: 1)
+        }
+    }
+}
+
+/// §4.4 step 2 as written: sort the normal exponents, then build a bucket for each one.
+private func bucketList(magLo: Double, magHi: Double, format: FloatFormat) -> [ExpBucket] {
+    let bitsLo = format.toBits(magLo == 0.0 ? 0.0 : magLo)
+    let bitsHi = format.toBits(magHi == 0.0 ? 0.0 : magHi)
+    var buckets: [ExpBucket] = []
+    if bitsLo == 0 {
+        buckets.append(ExpBucket(isZero: true, e: 0, mantLo: 0, mantHi: 0))
+    }
+    if bitsHi > 0 {
+        let posLo = Swift.max(bitsLo, 1)
+        let eMin = Int(posLo >> format.mantissaBits)
+        let eMax = Int(bitsHi >> format.mantissaBits)
+        let bias = format.exponentBias
+        var exps: [Int] = Swift.max(1, eMin) <= eMax ? Array(Swift.max(1, eMin)...eMax) : []
+        exps.sort { (abs($0 - bias), $0 < bias ? 1 : 0) < (abs($1 - bias), $1 < bias ? 1 : 0) }
+        if eMin == 0 {
+            exps.append(0)
+        }
+        for e in exps {
+            var mantLo: UInt64 = e == 0 ? 1 : 0
+            var mantHi = format.mantissaMask
+            if e == Int(posLo >> format.mantissaBits) {
+                mantLo = Swift.max(mantLo, posLo & format.mantissaMask)
+            }
+            if e == eMax {
+                mantHi = Swift.min(mantHi, bitsHi & format.mantissaMask)
+            }
+            buckets.append(ExpBucket(isZero: false, e: UInt64(e), mantLo: mantLo, mantHi: mantHi))
+        }
+    }
+    return buckets
+}
+
+/// Stops at the first interval that differs, so that a failure reports one interval.
+private func expectSameBuckets(loBits: UInt64, hiBits: UInt64, format: FloatFormat) throws {
+    let (magLo, magHi) = (format.fromBits(loBits), format.fromBits(hiBits))
+    let want = bucketList(magLo: magLo, magHi: magHi, format: format)
+    let got = ExpBuckets(magLo: magLo, magHi: magHi, format: format)
+    let gotList = (0..<got.count).map { got.bucket(at: $0) }
+    let wantIndexes = want.indices.map { want[$0].isZero ? -1 : $0 }
+    let gotIndexes = want.map { $0.isZero ? -1 : got.index(of: Int($0.e)) }
+    let interval = "\(String(loBits, radix: 16))...\(String(hiBits, radix: 16))"
+    // Require only the first difference, so that a failure stops the test and prints two values.
+    try #require(gotList.count == want.count, "bucket count for \(interval)")
+    if let idx = want.indices.first(where: { gotList[$0] != want[$0] }) {
+        try #require(gotList[idx] == want[idx], "bucket \(idx) for \(interval)")
+    }
+    if let idx = want.indices.first(where: { gotIndexes[$0] != wantIndexes[$0] }) {
+        try #require(gotIndexes[idx] == wantIndexes[idx], "index of e=\(want[idx].e) for \(interval)")
+    }
 }
 
 

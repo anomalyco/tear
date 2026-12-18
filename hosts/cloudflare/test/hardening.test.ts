@@ -4,6 +4,10 @@
  * is retried with workerd's backoff.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cloudflare } from "../src/platform.ts";
 import { ALARM_FIRST_BACKOFF_MS, ALARM_MAX_RETRIES } from "../src/storage.ts";
 import { log } from "./fixtures/log.ts";
 import { MS, Rig, T0, T0_MS, fixtureHost } from "./helpers.ts";
@@ -66,6 +70,116 @@ describe("restart", () => {
     expect(log).toEqual(["alarm:getAlarm=null"]);
     // The object keeps its id: the Worker's stub reaches the same node and file.
     const c = rig.send("/counter/r2/x");
+    await rig.run();
+    expect(JSON.parse(rig.response(c)!.text)).toEqual({ n: 2 });
+  });
+
+  test("a restarted host finds objects whose names differ only in case or are long, each with its own storage, in the same order", async () => {
+    // 28 CJK characters: 252 bytes once percent-encoded, past what a file name can hold.
+    const long = "房".repeat(28);
+    const names = ["Room", "room", long, "a", "a!", "a b"];
+    const url = (name: string) => `/counter/x/incr?json-name=${encodeURIComponent(JSON.stringify(name))}`;
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    for (const [i, name] of names.entries()) {
+      for (let n = 0; n <= i; n++) rig.send(url(name));
+    }
+    await rig.run();
+    const paths = names.map((name) => rig!.platform.storageFile(`do:Counter/${name}`).path);
+    const dataDir = rig.dataDir;
+    await rig.close();
+
+    rig = new Rig(fixtureHost());
+    const reopened = await rig.open(1n, dataDir, true);
+    // The order a restart always reported: that of the old file names, `encodeURIComponent(name).sqlite`.
+    expect(reopened.nodes.map((n) => n.name)).toEqual([long, "Room", "a!", "a b", "a", "room"].map((name) => `do:Counter/${name}`));
+    // The same name is the same file, and the object's count goes on from where it was.
+    expect(names.map((name) => rig!.platform.storageFile(`do:Counter/${name}`).path)).toEqual(paths);
+    const cs = names.map((name) => rig!.send(url(name)));
+    await rig.run();
+    expect(cs.map((c) => JSON.parse(rig!.response(c)!.text))).toEqual([{ n: 2 }, { n: 3 }, { n: 4 }, { n: 5 }, { n: 6 }, { n: 7 }]);
+  });
+});
+
+describe("classes", () => {
+  test("classes that differ only in case, or have a long name, each keep their own objects, across a restart too", async () => {
+    // Three classes: `Room`, `room` and a 300-character name, each with one object named "x".
+    const long = `L${"o".repeat(299)}`;
+    const dir = mkdtempSync(join(tmpdir(), "tear-cf-classes-"));
+    writeFileSync(
+      join(dir, "worker.ts"),
+      `class Counter {
+        state: any;
+        constructor(state: any) { this.state = state; }
+        async fetch() {
+          const n = ((await this.state.storage.get("n")) ?? 0) + 1;
+          await this.state.storage.put("n", n);
+          return Response.json({ n });
+        }
+      }
+      export class Room extends Counter {}
+      export class room extends Counter {}
+      export class ${long} extends Counter {}
+      export default {
+        async fetch(req: Request, env: any) {
+          const ns = env[new URL(req.url).pathname.slice(1)];
+          return ns.get(ns.idFromName("x")).fetch("http://do/");
+        },
+      };`,
+    );
+    const bindings = [
+      ["UPPER", "Room"],
+      ["LOWER", "room"],
+      ["LONG", long],
+    ];
+    writeFileSync(
+      join(dir, "wrangler.toml"),
+      `main = "./worker.ts"\n${bindings.map(([name, cls]) => `[[durable_objects.bindings]]\nname = "${name}"\nclass_name = "${cls}"\n`).join("")}`,
+    );
+    const nodes = ["do:Room/x", "do:room/x", `do:${long}/x`];
+    const counts = async (times: number[]) => {
+      const cs = bindings.flatMap(([name], i) => Array.from({ length: times[i]! }, () => rig!.send(`/${name}`)));
+      await rig!.run();
+      return cs.map((c) => rig!.response(c)!.text);
+    };
+
+    rig = new Rig(cloudflare({ wrangler: join(dir, "wrangler.toml") }));
+    await rig.open();
+    expect(await counts([1, 2, 3])).toEqual(['{"n":1}', '{"n":1}', '{"n":2}', '{"n":1}', '{"n":2}', '{"n":3}']);
+    expect(rig.nodes).toEqual(nodes);
+    const dataDir = rig.dataDir;
+    await rig.close();
+
+    // A restart finds each class's object in its own directory, and only there.
+    rig = new Rig(cloudflare({ wrangler: join(dir, "wrangler.toml") }));
+    const reopened = await rig.open(1n, dataDir, true);
+    expect(reopened.nodes.map((n) => n.name)).toEqual(nodes);
+    expect(await counts([1, 1, 1])).toEqual(['{"n":2}', '{"n":3}', '{"n":4}']);
+  });
+});
+
+describe("object metadata", () => {
+  test("a new object's own SQL sees only the platform's two writes for its id and name", async () => {
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    const c = rig.send("/probe/fresh/sql-changes", "GET");
+    await rig.run();
+    expect(JSON.parse(rig.response(c)!.text)).toEqual({ n: 2, id: 2 });
+  });
+
+  test("an object first reached through idFromString keeps its name across a restart", async () => {
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    rig.send("/counter/hexed/incr?by-hex");
+    await rig.run();
+    expect(rig.nodes).toEqual(["do:Counter/hexed"]);
+    const dataDir = rig.dataDir;
+    await rig.close();
+
+    rig = new Rig(fixtureHost());
+    const reopened = await rig.open(1n, dataDir, true);
+    expect(reopened.nodes.map((n) => n.name)).toEqual(["do:Counter/hexed"]);
+    const c = rig.send("/counter/hexed/incr");
     await rig.run();
     expect(JSON.parse(rig.response(c)!.text)).toEqual({ n: 2 });
   });

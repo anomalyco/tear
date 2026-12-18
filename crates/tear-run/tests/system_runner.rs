@@ -77,8 +77,8 @@ fn run_config(bug: Option<&str>) -> SystemRunConfig<'static> {
     }
 }
 
-fn hosts(data: &Path, transcript: Transcript) -> SystemHosts {
-    SystemHosts::new(vec![host_spec("a"), host_spec("b")], ["a", "b"], data)
+fn hosts(data: &Path, transcript: Transcript, a: SystemHostSpec) -> SystemHosts {
+    SystemHosts::new(vec![a, host_spec("b")], ["a", "b"], data)
         .with_transcript(transcript)
         .with_driver(driver())
 }
@@ -86,7 +86,7 @@ fn hosts(data: &Path, transcript: Transcript) -> SystemHosts {
 #[test]
 fn a_two_node_system_finds_shrinks_and_replays_its_bug() {
     let data = tempfile::tempdir().unwrap();
-    let mut test = SystemTest::new(hosts(data.path(), Transcript::Off));
+    let mut test = SystemTest::new(hosts(data.path(), Transcript::Off, host_spec("a")));
     let report = test
         .run(&system(), &run_config(Some("b-drops-second")))
         .expect("no transcript divergence");
@@ -129,22 +129,51 @@ fn a_two_node_system_finds_shrinks_and_replays_its_bug() {
 }
 
 #[test]
-fn transcripts_include_the_drivers_exchanges() {
-    let run_once = |transcript: Transcript| -> (bool, Vec<tear_run::system::Exchange>) {
+fn transcripts_compare_host_and_driver_replies_and_close_artifacts() {
+    let config = run_config(None);
+    let run_once = |transcript: Transcript, artifact: &str| {
         let data = tempfile::tempdir().unwrap();
-        let mut test = SystemTest::new(hosts(data.path(), transcript));
-        let ok = test.run(&system(), &run_config(None)).is_ok();
-        let exchanges = test.hosts_mut().take_transcript().into_exchanges();
-        (ok, exchanges)
+        let mut a = host_spec("a");
+        a.command = a.command.env("TEAR_TEST_ARTIFACT", artifact);
+        let mut test = SystemTest::new(hosts(data.path(), transcript, a));
+        test.run(&system(), &config).map(|report| {
+            assert!(report.failure.is_none(), "{:?}", report.failure);
+            assert_eq!(report.runs_executed, config.runs);
+            test.hosts_mut().take_transcript().into_exchanges()
+        })
     };
-    let (ok, first) = run_once(Transcript::Record(Vec::new()));
-    assert!(ok);
-    assert!(
-        first.iter().any(|e| e.what.starts_with("driver ")),
-        "no driver exchange in {:?}",
-        first.iter().map(|e| &e.what).collect::<Vec<_>>()
-    );
-    let (ok, second) = run_once(Transcript::compare(first.clone()));
-    assert!(ok, "the second run diverged");
-    assert_eq!(second.len(), first.len());
+    let first =
+        run_once(Transcript::Record(Vec::new()), "first").expect("recording does not diverge");
+    assert_eq!(first.last().unwrap().trial, config.runs);
+    run_once(Transcript::compare(first.clone()), "first").expect("the second run matches");
+
+    for prefix in ["open a:", "driver open "] {
+        let at = first
+            .iter()
+            .position(|e| e.what.starts_with(prefix))
+            .expect("both host and driver opens were recorded");
+        let exchange = &first[at];
+        let reply: serde_json::Value = serde_json::from_str(&exchange.reply).unwrap();
+        assert_eq!(reply["ok"], true, "{}", exchange.what);
+
+        let mut different = first.clone();
+        different[at].reply = "a different reply".to_owned();
+        let divergence = run_once(Transcript::compare(different), "first")
+            .expect_err("comparison must check this reply's text");
+        assert_eq!(
+            (divergence.trial, divergence.index),
+            (exchange.trial, exchange.index)
+        );
+        assert_eq!(divergence.second.unwrap().reply, exchange.reply);
+    }
+
+    let divergence = run_once(Transcript::compare(first), "second")
+        .expect_err("the changed file must appear in the transcript");
+    assert!(divergence
+        .describe()
+        .contains("out-of-band output or files differed"));
+    let first = divergence.first.unwrap();
+    let second = divergence.second.unwrap();
+    assert!(first.what.starts_with("close a:"));
+    assert_eq!(first.reply, second.reply);
 }

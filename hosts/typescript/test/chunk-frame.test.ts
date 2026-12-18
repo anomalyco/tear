@@ -92,6 +92,36 @@ describe("T28 ChunkEnvelope (>1 MiB frame chunking)", () => {
     expect(() => r.finish()).toThrow(/truncated chunked frame at EOF/);
   });
 
+  test("rejects invalid UTF-8 in reassembled chunked frames while preserving valid multi-byte UTF-8 split across chunks", () => {
+    const r = new FrameReassembler();
+    const badPayload = Buffer.concat([
+      Buffer.from('{"v":4,"id":1,"op":"act","node":"app","nowNs":"0","action":"', "utf8"),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('","schedules":{}}\n', "utf8"),
+    ]);
+    const badChunk = JSON.stringify({
+      v: 4,
+      chunk: { id: "50", seq: 0, total: 1, data: badPayload.toString("base64") },
+    });
+    expect(() => r.pushLine(badChunk)).toThrow(ProtocolError);
+    expect(r.inFlightCount()).toBe(0);
+
+    // Valid 4-byte UTF-8 character split across two chunks must still reassemble cleanly.
+    const goodBytes = Buffer.from('{"v":4,"action":"😀"}\n', "utf8");
+    const split = goodBytes.indexOf(0xf0) + 2;
+    const c0 = JSON.stringify({
+      v: 4,
+      chunk: { id: "51", seq: 0, total: 2, data: goodBytes.subarray(0, split).toString("base64") },
+    });
+    const c1 = JSON.stringify({
+      v: 4,
+      chunk: { id: "51", seq: 1, total: 2, data: goodBytes.subarray(split).toString("base64") },
+    });
+    expect(r.pushLine(c0)).toBeNull();
+    expect(r.pushLine(c1)).toBe('{"v":4,"action":"😀"}\n');
+    expect(r.inFlightCount()).toBe(0);
+  });
+
   test("serveTestsOn round-trips >1.5 MiB request & reply and fails loudly on truncated EOF", async () => {
     const app = host<{ last: string }, { blob: string }, number>({
       open: () => ({ last: "" }),

@@ -3,7 +3,7 @@
 //! regression test that replays the recorded actions through the test itself.
 
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
-use crate::ts_worker::TsFileWorker;
+use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -670,7 +670,7 @@ fn generate_single_host_export(
     out_path: Option<&Path>,
     seed: u64,
 ) -> CliResult<ExportGenerated> {
-    let worker = TsFileWorker::start(&opts.file, &opts.conditions)?;
+    let worker = TsFileWorker::start(&opts.file, &mut MbtCliResolver::new(&opts.conditions))?;
     let file = worker.file().to_path_buf();
     let tests = worker.tests();
     let test_id = resolve_test_id(tests, opts.test.as_deref(), &opts.file)?;

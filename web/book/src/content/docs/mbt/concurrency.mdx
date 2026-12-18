@@ -30,7 +30,7 @@ export default test({
 
 A step is then drawn as either one action or up to `concurrency` actions. The engine takes the first action from the test's `choices` and draws the others from the same list, excluding actions routed to a fake service or `env`. A concurrent step is one step: its actions run together, the engine waits for quiet, `reply` gets each host reply that arrived, and `check` runs once after all of them.
 
-`tear test --concurrency <N>` chooses the width for a run; `--concurrency` with no value means 3, and 0 or 1 means no concurrency. Keep the width at or below the test's `concurrency`: a wider step than the test declares is refused. Leave `--concurrency` off to use the test's own setting.
+`tear test --concurrency <N>` chooses the width for a run; `--concurrency` with no value means 3, and 0 or 1 means no concurrency. Keep the width at or below the test's `concurrency`: a width wider than a test declares, or a width of 2 or more for a test that declares none, is a usage error (exit 3) before the first trial, naming the test and both widths. Leave `--concurrency` off to use the test's own setting.
 
 The step's width is recorded with the step, so shrinking can narrow a step of three to two, or to a single action, as long as the failure stays.
 

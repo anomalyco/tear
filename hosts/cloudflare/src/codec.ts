@@ -3,6 +3,12 @@
  * message bodies (`T69`). Preserves `Date`, `Map`, `Set`, `RegExp`, `BigInt`, `ArrayBuffer`,
  * all TypedArrays, `undefined`, `NaN`, `Infinity`, `-Infinity`, `-0`, shared DAG references,
  * and object/array cycles, while remaining backwards-compatible with plain JSON values.
+ *
+ * Known gaps, deliberately not encoded here: an `Error` value falls through to a plain object of
+ * its enumerable properties, and two views over one buffer decode over separate buffers. Both
+ * need the shared-reference scan to traverse non-enumerable Error fields and buffer identity
+ * through views, which that scan currently exempts; that is a format change of its own, not a
+ * tag addition, so it stays split out rather than half-encoded here.
  */
 
 const TAG = "$tear_sc";
@@ -33,6 +39,11 @@ const TYPED_ARRAYS: Record<string, TypedArrayCtor> = {
   BigInt64Array,
   BigUint64Array,
 };
+
+// Float16Array is newer than this package's ES2023 lib types: add it where the runtime has it, so
+// its views decode as themselves instead of falling back to a Uint8Array of the raw bytes.
+const float16Ctor = (globalThis as unknown as { Float16Array?: TypedArrayCtor }).Float16Array;
+if (float16Ctor !== undefined) TYPED_ARRAYS["Float16Array"] = float16Ctor;
 
 function setOwnProp(obj: Record<string, unknown>, key: string, value: unknown): void {
   if (key === "__proto__") {

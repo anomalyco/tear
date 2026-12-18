@@ -2385,142 +2385,568 @@ pub fn decode_reassembled_reply(frame: &[u8], limits: Limits) -> Result<Reply, P
     )
 }
 
+enum PathNode<'a> {
+    Root,
+    Key {
+        parent: &'a PathNode<'a>,
+        key: &'a str,
+    },
+    Index {
+        parent: &'a PathNode<'a>,
+        idx: usize,
+    },
+}
+
+impl PathNode<'_> {
+    #[cold]
+    #[inline(never)]
+    fn format(&self) -> String {
+        enum Seg<'a> {
+            Key(&'a str),
+            Index(usize),
+        }
+        let mut segs = Vec::new();
+        let mut cur = self;
+        while !matches!(cur, PathNode::Root) {
+            match cur {
+                PathNode::Root => break,
+                PathNode::Key { parent, key } => {
+                    segs.push(Seg::Key(key));
+                    cur = parent;
+                }
+                PathNode::Index { parent, idx } => {
+                    segs.push(Seg::Index(*idx));
+                    cur = parent;
+                }
+            }
+        }
+        let mut out = String::from("$");
+        for seg in segs.into_iter().rev() {
+            match seg {
+                Seg::Key(k) => {
+                    out.push('.');
+                    out.push_str(k);
+                }
+                Seg::Index(i) => {
+                    use std::fmt::Write;
+                    let _ = write!(out, "[{i}]");
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Validates a JSON value for strict protocol fidelity (T76):
 /// rejects non-finite numbers, negative zero (`-0.0`), and `__proto__` object keys,
 /// naming the offending JSON path in the error.
 pub fn validate_json_value(value: &serde_json::Value) -> Result<(), ProtocolError> {
-    validate_value_at(value, "$")
+    validate_value_at(value, &PathNode::Root)
 }
 
 /// Validates raw JSON bytes for strict protocol fidelity (T76):
 /// rejects non-JSON tokens (`NaN`, `Infinity`, `-Infinity`, `undefined`), negative zero
 /// (`-0`), duplicate object keys at the same level, and `__proto__` keys.
 pub fn validate_raw_json(raw: &RawValue) -> Result<(), ProtocolError> {
-    let text = raw.get();
-    check_no_duplicate_keys(text)?;
-    let v: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| malformed(format!("invalid JSON value: {e}")))?;
-    validate_value_at(&v, "$")
+    validate_raw_json_str(raw.get(), false).map(|_| ())
 }
 
-/// Checks that no JSON object anywhere in `text` defines the same key twice, naming the path.
-fn check_no_duplicate_keys(text: &str) -> Result<(), ProtocolError> {
+pub(crate) enum RootObjectKind<'a> {
+    NotObject,
+    Object {
+        kind: Option<std::borrow::Cow<'a, str>>,
+    },
+}
+
+/// Validates raw JSON bytes in a single pass and reports whether the root is a JSON object along
+/// with its top-level string `"kind"` field, if present.
+pub(crate) fn validate_raw_json_object_kind(
+    raw: &RawValue,
+) -> Result<RootObjectKind<'_>, ProtocolError> {
+    validate_raw_json_str(raw.get(), true)
+}
+
+const INLINE_OBJECT_KEYS: usize = 12;
+
+enum SeenKeys<'a> {
+    Inline {
+        keys: [&'a str; INLINE_OBJECT_KEYS],
+        len: usize,
+    },
+    Set(std::collections::HashSet<std::borrow::Cow<'a, str>>),
+}
+
+impl<'a> SeenKeys<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            keys: [""; INLINE_OBJECT_KEYS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: &str) -> bool {
+        match self {
+            Self::Inline { keys, len } => keys[..*len].contains(&key),
+            Self::Set(set) => set.contains(key),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: std::borrow::Cow<'a, str>) {
+        match self {
+            Self::Inline { keys, len } => match key {
+                std::borrow::Cow::Borrowed(s) if *len < INLINE_OBJECT_KEYS => {
+                    keys[*len] = s;
+                    *len += 1;
+                }
+                other => {
+                    let mut set = std::collections::HashSet::with_capacity(INLINE_OBJECT_KEYS * 2);
+                    for &existing in &keys[..*len] {
+                        set.insert(std::borrow::Cow::Borrowed(existing));
+                    }
+                    set.insert(other);
+                    *self = Self::Set(set);
+                }
+            },
+            Self::Set(set) => {
+                set.insert(key);
+            }
+        }
+    }
+}
+
+fn validate_raw_json_str(
+    text: &str,
+    capture_root_kind: bool,
+) -> Result<RootObjectKind<'_>, ProtocolError> {
     struct Scanner<'a> {
+        text: &'a str,
         bytes: &'a [u8],
         pos: usize,
+        remaining_depth: u8,
     }
     impl<'a> Scanner<'a> {
+        #[inline]
         fn skip_ws(&mut self) {
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            let bytes = self.bytes;
+            while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+            {
                 self.pos += 1;
             }
         }
-        fn parse_string(&mut self) -> Result<String, ProtocolError> {
-            let start = self.pos;
+
+        fn parse_hex4(&mut self) -> Result<u16, ProtocolError> {
+            if self.pos + 4 > self.bytes.len() {
+                return Err(malformed("invalid JSON string: truncated unicode escape"));
+            }
+            let mut val = 0u16;
+            for &b in &self.bytes[self.pos..self.pos + 4] {
+                let digit = match b {
+                    b'0'..=b'9' => u16::from(b - b'0'),
+                    b'a'..=b'f' => u16::from(b - b'a' + 10),
+                    b'A'..=b'F' => u16::from(b - b'A' + 10),
+                    _ => return Err(malformed("invalid JSON string: non-hex unicode escape")),
+                };
+                val = (val << 4) | digit;
+            }
+            self.pos += 4;
+            Ok(val)
+        }
+
+        fn skip_escape(&mut self) -> Result<(), ProtocolError> {
+            let Some(&esc) = self.bytes.get(self.pos) else {
+                return Err(malformed("unterminated JSON string escape"));
+            };
+            self.pos += 1;
+            match esc {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Ok(()),
+                b'u' => {
+                    let code = self.parse_hex4()?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if self.bytes.get(self.pos) != Some(&b'\\')
+                            || self.bytes.get(self.pos + 1) != Some(&b'u')
+                        {
+                            return Err(malformed("invalid JSON string: lone leading surrogate"));
+                        }
+                        self.pos += 2;
+                        let low = self.parse_hex4()?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(malformed(
+                                "invalid JSON string: invalid trailing surrogate",
+                            ));
+                        }
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err(malformed("invalid JSON string: lone trailing surrogate"));
+                    }
+                    Ok(())
+                }
+                _ => Err(malformed("invalid JSON string escape")),
+            }
+        }
+
+        #[inline]
+        fn skip_string(&mut self) -> Result<(), ProtocolError> {
+            let bytes = self.bytes;
+            self.pos += 1; // opening quote
+            while self.pos < bytes.len() {
+                let b = bytes[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    self.skip_escape()?;
+                    continue;
+                }
+                if b < 0x20 {
+                    return Err(malformed(
+                        "invalid JSON string: unescaped control character",
+                    ));
+                }
+                self.pos += 1;
+            }
+            Err(malformed("unterminated JSON string"))
+        }
+
+        #[inline]
+        fn parse_string_cow(&mut self) -> Result<std::borrow::Cow<'a, str>, ProtocolError> {
+            let quote_start = self.pos;
             if self.bytes.get(self.pos) != Some(&b'"') {
                 return Err(malformed("invalid JSON string"));
             }
             self.pos += 1;
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
-                self.pos += 1;
-                if b == b'\\' {
-                    if self.pos >= self.bytes.len() {
-                        return Err(malformed("unterminated JSON string escape"));
-                    }
+            let content_start = self.pos;
+            let bytes = self.bytes;
+            while self.pos < bytes.len() {
+                let b = bytes[self.pos];
+                if b == b'"' {
+                    let s = &self.text[content_start..self.pos];
                     self.pos += 1;
-                } else if b == b'"' {
-                    let slice = &self.bytes[start..self.pos];
-                    return serde_json::from_slice::<String>(slice)
-                        .map_err(|e| malformed(format!("invalid JSON string: {e}")));
+                    return Ok(std::borrow::Cow::Borrowed(s));
+                }
+                if b == b'\\' {
+                    return self.parse_escaped_string(quote_start);
+                }
+                if b < 0x20 {
+                    return Err(malformed(
+                        "invalid JSON string: unescaped control character",
+                    ));
+                }
+                self.pos += 1;
+            }
+            Err(malformed("unterminated JSON string"))
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn parse_escaped_string(
+            &mut self,
+            quote_start: usize,
+        ) -> Result<std::borrow::Cow<'a, str>, ProtocolError> {
+            self.pos += 1; // backslash
+            self.skip_escape()?;
+            let bytes = self.bytes;
+            while self.pos < bytes.len() {
+                let b = bytes[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    let slice = &self.text[quote_start..self.pos];
+                    let decoded: String = serde_json::from_str(slice)
+                        .map_err(|e| malformed(format!("invalid JSON string: {e}")))?;
+                    return Ok(std::borrow::Cow::Owned(decoded));
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    self.skip_escape()?;
+                } else if b < 0x20 {
+                    return Err(malformed(
+                        "invalid JSON string: unescaped control character",
+                    ));
+                } else {
+                    self.pos += 1;
                 }
             }
             Err(malformed("unterminated JSON string"))
         }
-        fn scan_value(&mut self, path: &str) -> Result<(), ProtocolError> {
+
+        #[cold]
+        #[inline(never)]
+        fn validate_number_slow(slice: &str, path: &PathNode<'_>) -> Result<(), ProtocolError> {
+            let n: serde_json::Number = serde_json::from_str(slice)
+                .map_err(|e| malformed(format!("invalid JSON value: {e}")))?;
+            if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    return Err(malformed(format!(
+                        "{}: non-finite number is not valid protocol JSON",
+                        path.format()
+                    )));
+                }
+                if f == 0.0 && f.is_sign_negative() {
+                    return Err(malformed(format!(
+                        "{}: negative zero (-0) is not preserved across JSON",
+                        path.format()
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        #[inline]
+        fn scan_number(&mut self, path: &PathNode<'_>) -> Result<(), ProtocolError> {
+            let start = self.pos;
+            let bytes = self.bytes;
+            let mut neg = false;
+            if self.pos < bytes.len() && bytes[self.pos] == b'-' {
+                neg = true;
+                self.pos += 1;
+            }
+            let int_start = self.pos;
+            let mut has_nonzero = false;
+            match bytes.get(self.pos).copied() {
+                Some(b'0') => {
+                    self.pos += 1;
+                    if matches!(bytes.get(self.pos), Some(b'0'..=b'9')) {
+                        return Err(malformed("invalid JSON value: leading zero in number"));
+                    }
+                }
+                Some(b'1'..=b'9') => {
+                    has_nonzero = true;
+                    self.pos += 1;
+                    while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(malformed("invalid JSON value: expected digit in number")),
+            }
+            let int_digits = self.pos - int_start;
+
+            let mut has_frac = false;
+            let mut frac_digits = 0usize;
+            if self.pos < bytes.len() && bytes[self.pos] == b'.' {
+                has_frac = true;
+                self.pos += 1;
+                let frac_start = self.pos;
+                while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                    if bytes[self.pos] != b'0' {
+                        has_nonzero = true;
+                    }
+                    self.pos += 1;
+                }
+                frac_digits = self.pos - frac_start;
+                if frac_digits == 0 {
+                    return Err(malformed(
+                        "invalid JSON value: expected digit after decimal point",
+                    ));
+                }
+            }
+
+            let mut has_exp = false;
+            if self.pos < bytes.len() && matches!(bytes[self.pos], b'e' | b'E') {
+                has_exp = true;
+                self.pos += 1;
+                if self.pos < bytes.len() && matches!(bytes[self.pos], b'+' | b'-') {
+                    self.pos += 1;
+                }
+                let exp_start = self.pos;
+                while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+                if self.pos == exp_start {
+                    return Err(malformed("invalid JSON value: expected digit in exponent"));
+                }
+            }
+
+            if neg && !has_nonzero {
+                return Err(malformed(format!(
+                    "{}: negative zero (-0) is not preserved across JSON",
+                    path.format()
+                )));
+            }
+
+            if !has_exp {
+                if !has_frac && int_digits <= 18 {
+                    return Ok(());
+                }
+                if has_frac && int_digits <= 15 && frac_digits <= 15 && has_nonzero {
+                    return Ok(());
+                }
+                if has_frac && !neg && !has_nonzero {
+                    return Ok(());
+                }
+            }
+
+            Self::validate_number_slow(&self.text[start..self.pos], path)
+        }
+
+        fn scan_object(
+            &mut self,
+            path: &PathNode<'_>,
+            mut root_kind: Option<&mut Option<std::borrow::Cow<'a, str>>>,
+        ) -> Result<(), ProtocolError> {
+            self.remaining_depth -= 1;
+            if self.remaining_depth == 0 {
+                return Err(malformed("invalid JSON value: recursion limit exceeded"));
+            }
+            self.pos += 1; // '{'
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'}') {
+                self.pos += 1;
+                self.remaining_depth += 1;
+                return Ok(());
+            }
+            let mut seen = SeenKeys::new();
+            loop {
+                self.skip_ws();
+                let key = self.parse_string_cow()?;
+                if seen.contains(key.as_ref()) {
+                    let dup_path = PathNode::Key {
+                        parent: path,
+                        key: key.as_ref(),
+                    };
+                    return Err(malformed(format!(
+                        "{}: duplicate JSON object key",
+                        dup_path.format()
+                    )));
+                }
+                if key.as_ref() == "__proto__" {
+                    let proto_path = PathNode::Key {
+                        parent: path,
+                        key: "__proto__",
+                    };
+                    return Err(malformed(format!(
+                        "{}: '__proto__' key is forbidden in protocol values",
+                        proto_path.format()
+                    )));
+                }
+                self.skip_ws();
+                if self.bytes.get(self.pos) != Some(&b':') {
+                    return Err(malformed("expected ':' in JSON object"));
+                }
+                self.pos += 1;
+                let mut captured_kind = false;
+                if key.as_ref() == "kind" {
+                    if let Some(kind_slot) = root_kind.as_deref_mut() {
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) == Some(&b'"') {
+                            *kind_slot = Some(self.parse_string_cow()?);
+                            captured_kind = true;
+                        }
+                    }
+                }
+                if !captured_kind {
+                    let key_path = PathNode::Key {
+                        parent: path,
+                        key: key.as_ref(),
+                    };
+                    self.scan_value(&key_path)?;
+                }
+                seen.insert(key);
+                self.skip_ws();
+                match self.bytes.get(self.pos).copied() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        self.remaining_depth += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(malformed("expected ',' or '}' in JSON object")),
+                }
+            }
+        }
+
+        fn scan_array(&mut self, path: &PathNode<'_>) -> Result<(), ProtocolError> {
+            self.remaining_depth -= 1;
+            if self.remaining_depth == 0 {
+                return Err(malformed("invalid JSON value: recursion limit exceeded"));
+            }
+            self.pos += 1; // '['
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b']') {
+                self.pos += 1;
+                self.remaining_depth += 1;
+                return Ok(());
+            }
+            let mut idx = 0usize;
+            loop {
+                let item_path = PathNode::Index { parent: path, idx };
+                self.scan_value(&item_path)?;
+                idx += 1;
+                self.skip_ws();
+                match self.bytes.get(self.pos).copied() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        self.remaining_depth += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(malformed("expected ',' or ']' in JSON array")),
+                }
+            }
+        }
+
+        fn scan_value(&mut self, path: &PathNode<'_>) -> Result<(), ProtocolError> {
             self.skip_ws();
             match self.bytes.get(self.pos).copied() {
-                Some(b'{') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    let mut seen = std::collections::BTreeSet::new();
-                    if self.bytes.get(self.pos) == Some(&b'}') {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                    loop {
-                        self.skip_ws();
-                        let key = self.parse_string()?;
-                        if !seen.insert(key.clone()) {
-                            return Err(malformed(format!(
-                                "{path}.{key}: duplicate JSON object key"
-                            )));
-                        }
-                        self.skip_ws();
-                        if self.bytes.get(self.pos) != Some(&b':') {
-                            return Err(malformed("expected ':' in JSON object"));
-                        }
-                        self.pos += 1;
-                        self.scan_value(&format!("{path}.{key}"))?;
-                        self.skip_ws();
-                        match self.bytes.get(self.pos).copied() {
-                            Some(b',') => self.pos += 1,
-                            Some(b'}') => {
-                                self.pos += 1;
-                                return Ok(());
-                            }
-                            _ => return Err(malformed("expected ',' or '}' in JSON object")),
-                        }
+                Some(b'{') => self.scan_object(path, None),
+                Some(b'[') => self.scan_array(path),
+                Some(b'"') => self.skip_string(),
+                Some(b'-' | b'0'..=b'9') => self.scan_number(path),
+                Some(b't') => {
+                    if self.bytes[self.pos..].starts_with(b"true") {
+                        self.pos += 4;
+                        Ok(())
+                    } else {
+                        Err(malformed("invalid JSON value: expected 'true'"))
                     }
                 }
-                Some(b'[') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    if self.bytes.get(self.pos) == Some(&b']') {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                    let mut idx = 0usize;
-                    loop {
-                        self.scan_value(&format!("{path}[{idx}]"))?;
-                        idx += 1;
-                        self.skip_ws();
-                        match self.bytes.get(self.pos).copied() {
-                            Some(b',') => self.pos += 1,
-                            Some(b']') => {
-                                self.pos += 1;
-                                return Ok(());
-                            }
-                            _ => return Err(malformed("expected ',' or ']' in JSON array")),
-                        }
+                Some(b'f') => {
+                    if self.bytes[self.pos..].starts_with(b"false") {
+                        self.pos += 5;
+                        Ok(())
+                    } else {
+                        Err(malformed("invalid JSON value: expected 'false'"))
                     }
                 }
-                Some(b'"') => {
-                    let _ = self.parse_string()?;
-                    Ok(())
-                }
-                Some(_) => {
-                    while self.pos < self.bytes.len() {
-                        let b = self.bytes[self.pos];
-                        if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') {
-                            break;
-                        }
-                        self.pos += 1;
+                Some(b'n') => {
+                    if self.bytes[self.pos..].starts_with(b"null") {
+                        self.pos += 4;
+                        Ok(())
+                    } else {
+                        Err(malformed("invalid JSON value: expected 'null'"))
                     }
-                    Ok(())
                 }
+                Some(_) => Err(malformed("invalid JSON value")),
                 None => Err(malformed("unexpected end of JSON value")),
             }
         }
     }
+
     let mut s = Scanner {
+        text,
         bytes: text.as_bytes(),
         pos: 0,
+        remaining_depth: 128,
     };
-    s.scan_value("$")
+    s.skip_ws();
+    let out = if capture_root_kind && s.bytes.get(s.pos) == Some(&b'{') {
+        let mut kind = None;
+        s.scan_object(&PathNode::Root, Some(&mut kind))?;
+        RootObjectKind::Object { kind }
+    } else {
+        s.scan_value(&PathNode::Root)?;
+        RootObjectKind::NotObject
+    };
+    s.skip_ws();
+    if s.pos != s.bytes.len() {
+        return Err(malformed("invalid JSON value: trailing characters"));
+    }
+    Ok(out)
 }
 
-fn validate_value_at(value: &serde_json::Value, path: &str) -> Result<(), ProtocolError> {
+fn validate_value_at(value: &serde_json::Value, path: &PathNode<'_>) -> Result<(), ProtocolError> {
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
             Ok(())
@@ -2529,12 +2955,14 @@ fn validate_value_at(value: &serde_json::Value, path: &str) -> Result<(), Protoc
             if let Some(f) = n.as_f64() {
                 if !f.is_finite() {
                     return Err(malformed(format!(
-                        "{path}: non-finite number is not valid protocol JSON"
+                        "{}: non-finite number is not valid protocol JSON",
+                        path.format()
                     )));
                 }
                 if f == 0.0 && f.is_sign_negative() {
                     return Err(malformed(format!(
-                        "{path}: negative zero (-0) is not preserved across JSON"
+                        "{}: negative zero (-0) is not preserved across JSON",
+                        path.format()
                     )));
                 }
             }
@@ -2542,18 +2970,27 @@ fn validate_value_at(value: &serde_json::Value, path: &str) -> Result<(), Protoc
         }
         serde_json::Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                validate_value_at(item, &format!("{path}[{i}]"))?;
+                let item_path = PathNode::Index {
+                    parent: path,
+                    idx: i,
+                };
+                validate_value_at(item, &item_path)?;
             }
             Ok(())
         }
         serde_json::Value::Object(map) => {
             for (k, v) in map {
+                let key_path = PathNode::Key {
+                    parent: path,
+                    key: k.as_str(),
+                };
                 if k == "__proto__" {
                     return Err(malformed(format!(
-                        "{path}.{k}: '__proto__' key is forbidden in protocol values"
+                        "{}: '__proto__' key is forbidden in protocol values",
+                        key_path.format()
                     )));
                 }
-                validate_value_at(v, &format!("{path}.{k}"))?;
+                validate_value_at(v, &key_path)?;
             }
             Ok(())
         }

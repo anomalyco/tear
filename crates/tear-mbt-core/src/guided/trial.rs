@@ -1,5 +1,6 @@
 //! One guided or replayed trial against a host.
 
+use crate::actions::TrialActions;
 use crate::guided::types::{GuidedConfig, GuidedFailureKind, GuidedStep, Masks, StepFailure};
 use crate::labels::CheckPoint;
 use crate::run::{HostCaps, HostError, Idle, Port, StreamLogs};
@@ -27,6 +28,8 @@ pub(crate) struct TrialRun {
     pub check_points: Vec<CheckPoint>,
     /// The boot check's labels.
     pub boot_labels: Vec<Label>,
+    /// Offered and chosen action tags from this explored trial (empty on replay/candidates).
+    pub actions: TrialActions,
 }
 
 impl TrialRun {
@@ -42,6 +45,7 @@ impl TrialRun {
             boot_snapshot: None,
             check_points: Vec::new(),
             boot_labels: Vec::new(),
+            actions: TrialActions::default(),
         }
     }
 }
@@ -619,6 +623,7 @@ pub(crate) async fn run_single_trial(
     let mut frames: Vec<StepFrame> = Vec::new();
     let mut steps: Vec<GuidedStep> = Vec::new();
     let mut failure: Option<GuidedFailureKind> = None;
+    let mut actions = TrialActions::default();
 
     let frames_to_run: Vec<Option<StepFrame>> = match &source {
         StepSource::Explore { .. } => vec![None; max_steps],
@@ -673,6 +678,9 @@ pub(crate) async fn run_single_trial(
         else {
             break;
         };
+        if matches!(source, StepSource::Explore { .. }) {
+            actions.record_step(&choices, &frame);
+        }
         session.begin_step();
         let mut events = Vec::new();
         let mut reply = None;
@@ -1052,6 +1060,7 @@ pub(crate) async fn run_single_trial(
         boot_snapshot,
         check_points,
         boot_labels,
+        actions,
     }
 }
 

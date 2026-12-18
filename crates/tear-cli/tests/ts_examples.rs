@@ -324,6 +324,26 @@ fn query_cache_stale_timer_is_found_on_the_virtual_clock_and_replays_quickly() {
     assert_eq!(code, 0, "the fixed cache passes: {fixed}");
 }
 
+/// #205: at the default seed the first failing run is 7 steps with a Subscribe/Unsubscribe
+/// pair that only goes as a pair. Halving chunk sizes for 7 steps are [3, 1], so it used to
+/// stop at 6 steps.
+#[test]
+fn query_cache_gc_shrinks_away_a_redundant_subscribe_pair_at_the_default_seed() {
+    let (code, rep) = tear_test(GC, &["--plant-bug"]);
+    assert_eq!(code, 1, "{rep}");
+    assert_eq!(operator(&rep), "assert:observers-agree", "{rep}");
+    assert_eq!(
+        rep["failure"]["unshrunkSteps"], 7,
+        "the default seed's first failing run changed, so this no longer tests #205: {rep}"
+    );
+    assert_eq!(
+        steps(&rep),
+        ["Unsubscribe", "Fetch", "Subscribe", "advance"],
+        "{rep}"
+    );
+    assert_replays(GC, &["--plant-bug"], &rep);
+}
+
 #[test]
 fn rare_path_ts_finds_its_bug_shrinks_it_and_replays() {
     let file = "examples/rare-path-ts/rare-path.tear.ts";

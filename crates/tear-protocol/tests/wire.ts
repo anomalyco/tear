@@ -49,6 +49,8 @@ const every: Message[] = [
   { conn: "worker/1", from: "do:Inventory/a", to: "worker", kind: "call-return", result: null },
   { conn: "worker/1", from: "do:Inventory/a", to: "worker", kind: "call-return", error: "sold out" },
   { conn: "worker/4", from: "worker", to: "jobs", kind: "enqueue", queue: "jobs", body: { text: "x" } },
+  { conn: "worker/5", from: "worker", to: "do:Inventory/a", kind: "request", method: "GET", url: "http://do.internal/cf", headers: {}, body: null, cf: true },
+  { conn: "worker/6", from: "worker", to: "do:Inventory/a", kind: "ws-open", url: "ws://do.internal/ws", protocols: [], cf: true },
 ];
 
 const replies: SystemReply[] = [

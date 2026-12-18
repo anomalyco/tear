@@ -744,6 +744,12 @@ mod tests {
             );
             assert!(!manifest.contains("branch"), "{name}: {manifest}");
             assert!(!manifest.contains("path = "), "{name}: {manifest}");
+            if sub == "host-rust" {
+                assert!(
+                    manifest.contains("[profile.dev.package.tear-protocol]\nopt-level = 3\n"),
+                    "the host's codecs build optimized: {manifest}"
+                );
+            }
         }
         let dest = dir.path().join("swift");
         fs::create_dir_all(&dest).unwrap();

@@ -309,7 +309,7 @@ pub fn scaffold_host_rust(dest: &Path, name: &str, repo_root: Option<&Path>) -> 
     let host_dep = host_dep.replace(" }", ", optional = true }");
     let package = cargo_package(name, true);
     let cargo_toml = format!(
-        "[package]\nname = {package:?}\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nserde_json = \"=1.0.154\"\ntear-protocol = {protocol_dep}\n# Optional: a crate whose binary speaks the host protocol itself still counts as a tear host.\ntear-host = {host_dep}\n"
+        "[package]\nname = {package:?}\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nserde_json = \"=1.0.154\"\ntear-protocol = {protocol_dep}\n# Optional: a crate whose binary speaks the host protocol itself still counts as a tear host.\ntear-host = {host_dep}\n\n# tear test builds the host in the dev profile; the host protocol's codecs run optimized.\n[profile.dev.package.tear-protocol]\nopt-level = 3\n"
     );
     let main_rs = include_str!("templates/rust_host_main.rs");
     let readme = format!(

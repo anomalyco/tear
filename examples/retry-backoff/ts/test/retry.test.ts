@@ -7,7 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { TestFailure, type Choice, type HostCtx, type OpenCall, type Sent, type World } from "@anomaly/tear/mbt";
+import { TestFailure, type CheckWorld, type Choice, type HostCtx, type OpenCall, type Sent } from "@anomaly/tear/mbt";
 import retry, { BUG, chatHost } from "../retry.tear.ts";
 import type { Act, ChatAction, Obs, Oracle } from "../retry.types.ts";
 import { ChatApp } from "../chat-app.ts";
@@ -46,7 +46,7 @@ const call: OpenCall = {
 
 interface Harness {
   app: ChatApp;
-  world: World<Oracle, Hosts>;
+  world: CheckWorld<Oracle, Hosts>;
   /** The calls the app has open; `choices` reads them from the world. */
   calls: OpenCall[];
   /** One tear step: act, the host answers each send, then reply and check. */
@@ -60,7 +60,7 @@ async function start(bug?: string): Promise<Harness> {
   const calls: OpenCall[] = [];
   const sent: Sent<ChatAction>[] = [];
   let step = 0;
-  const world: World<Oracle, Hosts> = {
+  const world: CheckWorld<Oracle, Hosts> = {
     state: { finished: [], busy: false, attempt: 0, text: false, interrupted: false },
     get step() {
       return step;
@@ -88,6 +88,7 @@ async function start(bug?: string): Promise<Harness> {
     services: { llm: { reply() {} } },
     env: { hold() {}, release() {}, advance() {}, cut() {}, restart() {}, evict() {} },
     emit() {},
+    collect() {},
   };
   return {
     app,

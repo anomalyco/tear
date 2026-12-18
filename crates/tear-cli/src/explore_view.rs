@@ -9,6 +9,7 @@
 use crate::output::{CliError, CliResult, Outcome, Verdict};
 use crate::recording::{collect_artifacts, inside, read_frames, FRAME_SERIES};
 use crate::system_cmd::{data_dir, SystemFile};
+use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -2401,7 +2402,8 @@ pub fn run(opts: &ExploreOpts) -> CliResult<Outcome> {
                 &cache_root,
             )?
         } else {
-            let worker = crate::ts_worker::TsFileWorker::start(&canonical, &opts.conditions)?;
+            let worker =
+                TsFileWorker::start(&canonical, &mut MbtCliResolver::new(&opts.conditions))?;
             let source = worker.display_file().to_owned();
             let test_id = resolve_test_id(worker.tests(), opts.test.as_deref(), &source)
                 .map_err(CliError::new)?;
@@ -2589,7 +2591,7 @@ fn explore_system(
     identity: &str,
     cache_root: &Path,
 ) -> CliResult<(TreeMeta, DriverKind, Option<StoredNode>)> {
-    let system_file = SystemFile::load(canonical, &opts.conditions)?;
+    let system_file = SystemFile::load(canonical, &mut MbtCliResolver::new(&opts.conditions))?;
     if let Some(wanted) = &opts.test {
         if wanted != system_file.id() {
             return Err(CliError::new(format!(

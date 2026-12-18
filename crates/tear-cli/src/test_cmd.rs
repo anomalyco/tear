@@ -5,7 +5,7 @@ use super::rust_host::CrateHost;
 use super::system_cmd::{data_dir, max_steps_flag, SystemFile, SystemMode, SystemOpts};
 use super::test_format as fmt;
 use super::test_targets::{self, Target};
-use super::ts_worker::TsFileWorker;
+use super::ts_worker::{MbtCliResolver, TsFileWorker};
 use crate::output::{
     badge_with_masked, shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict,
 };
@@ -214,6 +214,15 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         return Err(CliError::new("--listen takes one test"));
     }
     check_mode_flags(&opts, matches!(plans[0].kind, PlanKind::System(_)))?;
+    for plan in &plans {
+        if let PlanKind::Ts { test, .. }
+        | PlanKind::Crate { test, .. }
+        | PlanKind::Host { test, .. }
+        | PlanKind::Listen { test } = &plan.kind
+        {
+            check_width(&opts, test)?;
+        }
+    }
     if opts.record.is_some() && plans.len() != 1 {
         return Err(CliError::new(format!(
             "--record records one trial, but {} tests matched: name one with --test (--runs picks its trials, not the test)",
@@ -713,10 +722,11 @@ fn select(tests: &[TestInfo], filters: &[String]) -> Vec<TestInfo> {
 
 fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<Vec<Plan>> {
     let mut plans = Vec::new();
+    let mut resolver = MbtCliResolver::new(&opts.conditions);
     for target in targets {
         match target {
             Target::TestFile(file) => {
-                let worker = Arc::new(TsFileWorker::start(file, &opts.conditions)?);
+                let worker = Arc::new(TsFileWorker::start(file, &mut resolver)?);
                 for test in select(worker.tests(), filters) {
                     plans.push(Plan {
                         id: test.id.clone(),
@@ -766,7 +776,7 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
                 }
             }
             Target::System(file) => {
-                let sys = SystemFile::load(file, &opts.conditions)?;
+                let sys = SystemFile::load(file, &mut resolver)?;
                 if filters.is_empty() || filters.iter().any(|f| f == sys.id()) {
                     plans.push(Plan {
                         id: sys.id().to_owned(),
@@ -802,6 +812,25 @@ fn check_mode_flags(opts: &Opts, is_system: bool) -> CliResult<()> {
         ));
     }
     Ok(())
+}
+
+/// `--concurrency` wider than the test declares is refused once `describe` has said what it
+/// declares, before any trial: the host would refuse every such round, and that is not the app
+/// failing.
+fn check_width(opts: &Opts, test: &TestInfo) -> CliResult<()> {
+    if opts.rounds < 2 {
+        return Ok(());
+    }
+    let declared = test.concurrency.map(|n| n as usize);
+    if declared.is_some_and(|n| n >= opts.rounds) {
+        return Ok(());
+    }
+    Err(CliError::new(format!(
+        "--concurrency {} is wider than test {:?} declares ({})",
+        opts.rounds,
+        test.id,
+        declared.map_or_else(|| "none".to_owned(), |n| n.to_string())
+    )))
 }
 
 fn run_plan(plan: &Plan, opts: &Opts, one: bool, budget: &Budget) -> CliResult<Outcome> {
@@ -921,6 +950,7 @@ fn run_dialed_in(filters: &[String], opts: &Opts, budget: &Budget) -> CliResult<
             )));
         }
     };
+    check_width(opts, &test)?;
     let plan = Plan {
         id: test.id.clone(),
         // The address it bound, not `--listen`'s value: a `127.0.0.1:0` run's report and replay

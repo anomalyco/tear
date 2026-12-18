@@ -103,6 +103,65 @@ fn equal_range_collections_list_each_elem_once() {
     assert_eq!(got, vec![(spans[2], vec![spans[1], spans[3], spans[4]])]);
 }
 
+#[test]
+fn collection_groups_keep_span_order() {
+    use SpanKind::{Collection, Custom, Elem};
+    let spans = [
+        span(Elem, 0, 1), // No containing collection.
+        span(Collection, 1, 9),
+        span(Elem, 1, 6),
+        span(Custom, 1, 1), // An empty wrapper does not break the equal-range run.
+        span(Collection, 1, 6),
+        span(Elem, 1, 6),
+        span(Elem, 2, 4),
+        span(Elem, 6, 9), // The outer collection only gets an element after the inner one.
+        span(Collection, 9, 9),
+        span(Collection, 9, 12),
+        span(Elem, 10, 12),
+    ];
+    assert_eq!(
+        direct_collection_elems(&spans),
+        vec![
+            (spans[1], vec![spans[7]]),
+            (spans[4], vec![spans[2], spans[5], spans[6]]),
+            (spans[9], vec![spans[10]]),
+        ]
+    );
+}
+
+#[test]
+fn collection_groups_preserve_boundary_and_crossing_owners() {
+    use SpanKind::{Collection, Elem};
+    let left = span(Collection, 0, 2);
+    let right = span(Collection, 2, 4);
+    let point = span(Elem, 2, 2);
+    let empty = span(Collection, 2, 2);
+    assert_eq!(
+        direct_collection_elems(&[left, point, right]),
+        vec![(left, vec![point]), (right, vec![point])]
+    );
+    assert_eq!(
+        direct_collection_elems(&[left, point, empty, empty, right]),
+        vec![(empty, vec![point])]
+    );
+
+    let crossing = span(Collection, 1, 4);
+    let overlap = span(Elem, 1, 2);
+    for spans in [[left, crossing, overlap], [overlap, crossing, left]] {
+        let expected = spans
+            .iter()
+            .filter(|span| span.kind == Collection)
+            .map(|&col| (col, vec![overlap]))
+            .collect::<Vec<_>>();
+        assert_eq!(direct_collection_elems(&spans), expected);
+    }
+    let late = span(Collection, 5, 8);
+    assert_eq!(
+        direct_collection_elems(&[late, overlap, left]),
+        vec![(left, vec![overlap])]
+    );
+}
+
 /// An atom slot whose target records a narrower atom with another shrink_toward once a
 /// candidate is kept, as a non-deterministic live host can.
 struct Shifting {

@@ -53,13 +53,13 @@ export type HeaderMap = Readonly<Record<string, HeaderValue>>;
 
 /** The kind-specific part of a message. */
 export type MessagePayload =
-  | { readonly kind: "request"; readonly method: string; readonly url: string; readonly headers: HeaderMap; readonly body: Body | null }
+  | { readonly kind: "request"; readonly method: string; readonly url: string; readonly headers: HeaderMap; readonly body: Body | null; readonly cf?: true }
   | { readonly kind: "response"; readonly status: number; readonly headers: HeaderMap; readonly body: Body }
   | { readonly kind: "response"; readonly status: number; readonly headers: HeaderMap; readonly stream: true }
   | { readonly kind: "chunk"; readonly body: Body }
   | { readonly kind: "end" }
   | { readonly kind: "reset"; readonly reason: string }
-  | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[] }
+  | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly cf?: true }
   | { readonly kind: "ws-accept"; readonly protocol: string | null }
   | { readonly kind: "ws-message"; readonly body: Body }
   | { readonly kind: "ws-close"; readonly code: number; readonly reason: string }
@@ -456,11 +456,56 @@ export type SystemReply =
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
+const BIGINT = "a bigint inside an app value can't be sent as JSON; convert it first";
+
 function rejectBigint(_key: string, value: unknown): unknown {
-  if (typeof value === "bigint") {
-    throw new ProtocolError("a bigint inside an app value can't be sent as JSON; convert it first");
-  }
+  if (typeof value === "bigint") throw new ProtocolError(BIGINT);
   return value;
+}
+
+/** The `TypeError` JavaScriptCore's `JSON.stringify` throws at a bigint. */
+const JSC_BIGINT_MESSAGE = "JSON.stringify cannot serialize BigInt.";
+
+// Taken at load, so app code running inside `JSON.stringify` can't swap them before an error is read.
+const { getOwnPropertyDescriptor, getPrototypeOf, hasOwn } = Object;
+const TYPE_ERROR = TypeError.prototype;
+
+/** `o`'s own data property `key`, never a getter's result or an inherited `value`. */
+function ownData(o: object, key: PropertyKey): unknown {
+  const d = getOwnPropertyDescriptor(o, key);
+  return d !== undefined && hasOwn(d, "value") ? d.value : undefined;
+}
+
+/**
+ * `Error.isError` under Bun, else `undefined`. Only Bun's own global counts (a non-writable,
+ * non-configurable data property), and nothing here runs a getter. Elsewhere (Node, browsers,
+ * workerd) frames keep the replacer: V8 recurses to a different depth without one, and an engine
+ * without `Error.isError` can't tell its own errors from a proxy without running traps.
+ */
+const bunIsError = ((): ((e: unknown) => boolean) | undefined => {
+  const bun = getOwnPropertyDescriptor(globalThis, "Bun");
+  if (bun === undefined || !hasOwn(bun, "value") || bun.writable || bun.configurable || typeof bun.value !== "object") return undefined;
+  const isError = ownData(Error, "isError");
+  return typeof isError === "function" ? (isError as (e: unknown) => boolean) : undefined;
+})();
+
+/**
+ * `value` as JSON text, in one walk, with a bigint refused as a `ProtocolError`. Under Bun a
+ * replacer function takes JavaScriptCore off its fast stringify path, so the plain call runs and
+ * the engine's own bigint error is turned into that `ProtocolError` (a boxed bigint too). It is
+ * recognized by `Error.isError`, its prototype and its own `message` data property, so no app code
+ * runs; any other thrown value comes out as the same object. Exported for its equivalence test.
+ */
+export function appJson(value: unknown): string {
+  if (bunIsError === undefined) return JSON.stringify(value, rejectBigint);
+  try {
+    return JSON.stringify(value);
+  } catch (e) {
+    if (bunIsError(e) && getPrototypeOf(e) === TYPE_ERROR && ownData(e as object, "message") === JSC_BIGINT_MESSAGE) {
+      throw new ProtocolError(BIGINT);
+    }
+    throw e;
+  }
 }
 
 type Unicode = string & { isWellFormed(): boolean; toWellFormed(): string };
@@ -847,6 +892,10 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
   switch (m.kind) {
     case "request":
       Object.assign(out, { method: m.method, url: m.url, headers: checkHeaders(m.headers), body: m.body });
+      if (m.cf !== undefined) {
+        if (m.cf !== true) throw new ProtocolError("field 'cf' must be true when present");
+        out["cf"] = true;
+      }
       break;
     case "response":
       Object.assign(out, { status: checkInt(m.status, "status", 100, 599), headers: checkHeaders(m.headers) });
@@ -864,6 +913,10 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
       break;
     case "ws-open":
       Object.assign(out, { url: m.url, protocols: [...m.protocols] });
+      if (m.cf !== undefined) {
+        if (m.cf !== true) throw new ProtocolError("field 'cf' must be true when present");
+        out["cf"] = true;
+      }
       break;
     case "ws-accept":
       out["protocol"] = m.protocol;
@@ -957,7 +1010,7 @@ function requestToJson(id: number, r: SystemRequest): Record<string, unknown> {
 
 /** Encodes a request as one line. */
 export function encodeSystemRequest(id: number, request: SystemRequest): string {
-  return unicodeOnly(JSON.stringify(requestToJson(id, request), rejectBigint)) + "\n";
+  return unicodeOnly(appJson(requestToJson(id, request))) + "\n";
 }
 
 function timer(n: bigint | null, field: string): string | null {
@@ -1018,7 +1071,7 @@ export function encodeSystemReply(reply: SystemReply): string {
   if (reply.nowNs !== undefined) out["nowNs"] = u64(reply.nowNs, "nowNs");
   if (reply.state !== undefined) out["state"] = reply.state;
   if (encodedLabels !== undefined) out["labels"] = encodedLabels;
-  return unicodeOnly(JSON.stringify(out, rejectBigint)) + "\n";
+  return unicodeOnly(appJson(out)) + "\n";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1147,12 +1200,12 @@ class Reader {
 
 const MESSAGE_COMMON = ["seq", "conn", "from", "to", "kind"] as const;
 const MESSAGE_FIELDS: Record<MessageKind, readonly string[]> = {
-  request: ["method", "url", "headers", "body"],
+  request: ["method", "url", "headers", "body", "cf"],
   response: ["status", "headers", "body", "stream"],
   chunk: ["body"],
   end: [],
   reset: ["reason"],
-  "ws-open": ["url", "protocols"],
+  "ws-open": ["url", "protocols", "cf"],
   "ws-accept": ["protocol"],
   "ws-message": ["body"],
   "ws-close": ["code", "reason"],
@@ -1165,12 +1218,15 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
   switch (kind) {
     case "request": {
       const raw = r.has(o, "body");
+      const cf = "cf" in o ? o["cf"] : undefined;
+      if (cf !== undefined && cf !== true) r.fail("'cf' must be true when present");
       return {
         kind,
         method: r.nonEmpty(o, "method"),
         url: r.nonEmpty(o, "url"),
         headers: r.headers(o, "headers"),
         body: raw === null ? null : r.body(raw, "body"),
+        ...(cf === true ? { cf: true as const } : {}),
       };
     }
     case "response": {
@@ -1190,8 +1246,11 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
       return { kind };
     case "reset":
       return { kind, reason: r.str(o, "reason") };
-    case "ws-open":
-      return { kind, url: r.nonEmpty(o, "url"), protocols: r.strings(o, "protocols") };
+    case "ws-open": {
+      const cf = "cf" in o ? o["cf"] : undefined;
+      if (cf !== undefined && cf !== true) r.fail("'cf' must be true when present");
+      return { kind, url: r.nonEmpty(o, "url"), protocols: r.strings(o, "protocols"), ...(cf === true ? { cf: true as const } : {}) };
+    }
     case "ws-accept":
       return { kind, protocol: r.strOrNull(o, "protocol") };
     case "ws-close":
@@ -1800,7 +1859,7 @@ function driverRequestToJson(id: number, r: DriverRequest): Record<string, unkno
 
 /** Encodes a driver request as one line. */
 export function encodeDriverRequest(id: number, request: DriverRequest): string {
-  return unicodeOnly(JSON.stringify(driverRequestToJson(id, request), rejectBigint)) + "\n";
+  return unicodeOnly(appJson(driverRequestToJson(id, request))) + "\n";
 }
 
 /** Encodes a driver reply as one line. */
@@ -1821,7 +1880,7 @@ export function encodeDriverReply(reply: DriverReply): string {
   }
   if (reply.state !== undefined) out["state"] = reply.state;
   if (encodedLabels !== undefined) out["labels"] = encodedLabels;
-  return unicodeOnly(JSON.stringify(out, rejectBigint)) + "\n";
+  return unicodeOnly(appJson(out)) + "\n";
 }
 
 function readDelivery(r: Reader, value: unknown, field: string): Delivery {
@@ -2046,6 +2105,7 @@ export class FrameReassembler {
   /**
    * Feeds one raw line (with or without trailing newline).
    * Returns the complete frame string when ready, or `null` when more chunks are needed.
+   * Throws `ProtocolError` if the chunk envelope is invalid or the reassembled payload is not valid UTF-8.
    */
   pushLine(line: string): string | null {
     const byteLen = Buffer.byteLength(line, "utf8");
@@ -2148,7 +2208,12 @@ export class FrameReassembler {
       return null;
     }
     const finished = this.removeStream(idStr)!;
-    return Buffer.concat(finished.parts as Buffer[], finished.bytes).toString("utf8");
+    const combined = Buffer.concat(finished.parts as Buffer[], finished.bytes);
+    try {
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(combined);
+    } catch {
+      throw new ProtocolError("chunk: reassembled payload is not valid UTF-8");
+    }
   }
 
   inFlightCount(): number {

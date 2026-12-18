@@ -1,8 +1,10 @@
 //! Primitive boolean, integer, and IEEE-754 float32/float64 generators (§4.2–§4.4).
 
 use std::cmp::Ordering;
+use std::marker::PhantomData;
 use std::ops::Neg;
 
+use crate::prng::SplitMix64;
 use crate::source::ChoiceSource;
 use crate::tape::{DrawAbort, SpanKind};
 
@@ -49,6 +51,9 @@ const WIDE_U128_EDGES: [u128; 8] = [
     u128::MAX,
 ];
 
+// Origin, bounds and neighbors, plus the largest built-in constant list (wide signed).
+const INLINE_INT_EDGES: usize = 5 + INT_EDGE_CONSTANTS.len() + WIDE_I128_EDGES.len();
+
 /// Draws a boolean with probability p of true (§4.2).
 pub fn draw_bool(src: &mut ChoiceSource, p: f64) -> Result<bool, DrawAbort> {
     if p <= 0.0 {
@@ -84,15 +89,18 @@ pub fn draw_int_i128(
     );
     let orig = checked_origin_i128(min_val, max_val, origin);
     let z = (orig - min_val) as u64;
-    let cands = i128_edge_candidates(
-        min_val,
-        max_val,
-        orig,
-        custom_edges.unwrap_or(&INT_EDGE_CONSTANTS),
-        &[],
-    );
-    let edges: Vec<u64> = cands.iter().map(|c| (c - min_val) as u64).collect();
-    let offset = draw_narrow_offset(src, narrow_width(span), z, &edges)?;
+    let offset = draw_narrow_offset(src, narrow_width(span), z, |rng| {
+        let extra = custom_edges.unwrap_or(&INT_EDGE_CONSTANTS);
+        let chosen = pick_integer_edge(
+            rng,
+            min_val,
+            max_val,
+            orig,
+            [orig.checked_add(1), orig.checked_sub(1)],
+            extra.iter().copied(),
+        );
+        (chosen - min_val) as u64
+    })?;
     Ok(min_val + i128::from(offset))
 }
 
@@ -110,19 +118,18 @@ pub fn draw_int_i128_range(
         return draw_int_i128(src, min_val, max_val, origin, None);
     }
     let orig = checked_origin_i128(min_val, max_val, origin);
-    let cands = i128_edge_candidates(
-        min_val,
-        max_val,
-        orig,
-        &INT_EDGE_CONSTANTS,
-        &WIDE_I128_EDGES,
-    );
-    let edges: Vec<u128> = cands
-        .iter()
-        .map(|c| (*c as u128).wrapping_sub(min_val as u128))
-        .collect();
     let z = (orig as u128).wrapping_sub(min_val as u128);
-    let offset = draw_wide_offset(src, span, z, &edges)?;
+    let offset = draw_wide_offset(src, span, z, |rng| {
+        let chosen = pick_integer_edge(
+            rng,
+            min_val,
+            max_val,
+            orig,
+            [orig.checked_add(1), orig.checked_sub(1)],
+            INT_EDGE_CONSTANTS.iter().chain(&WIDE_I128_EDGES).copied(),
+        );
+        (chosen as u128).wrapping_sub(min_val as u128)
+    })?;
     Ok(min_val.wrapping_add(offset as i128))
 }
 
@@ -142,14 +149,24 @@ pub fn draw_int_u128_range(
         "integer origin outside [min_val, max_val]"
     );
     let origin_offset = orig - min_val;
-    let cands = u128_edge_candidates(min_val, max_val, orig, &WIDE_U128_EDGES);
+    let pick_edge = |rng: &mut SplitMix64| {
+        let chosen = pick_integer_edge(
+            rng,
+            min_val,
+            max_val,
+            orig,
+            [orig.checked_add(1), orig.checked_sub(1)],
+            WIDE_U128_EDGES.iter().copied(),
+        );
+        chosen - min_val
+    };
     if span <= u128::from(u64::MAX) {
-        let edges: Vec<u64> = cands.iter().map(|c| (c - min_val) as u64).collect();
-        let offset = draw_narrow_offset(src, narrow_width(span), origin_offset as u64, &edges)?;
+        let offset = draw_narrow_offset(src, narrow_width(span), origin_offset as u64, |rng| {
+            pick_edge(rng) as u64
+        })?;
         return Ok(min_val + u128::from(offset));
     }
-    let edges: Vec<u128> = cands.iter().map(|c| c - min_val).collect();
-    let offset = draw_wide_offset(src, span, origin_offset, &edges)?;
+    let offset = draw_wide_offset(src, span, origin_offset, pick_edge)?;
     Ok(min_val + offset)
 }
 
@@ -187,70 +204,57 @@ fn narrow_width(span: u128) -> u64 {
     }
 }
 
-fn i128_edge_candidates(
-    min_val: i128,
-    max_val: i128,
-    orig: i128,
-    extra: &[i128],
-    wide: &[i128],
-) -> Vec<i128> {
-    let mut out = Vec::with_capacity(5 + extra.len() + wide.len());
-    for c in [
-        Some(orig),
-        Some(min_val),
-        Some(max_val),
-        orig.checked_add(1),
-        orig.checked_sub(1),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(extra.iter().copied())
-    .chain(wide.iter().copied())
-    {
-        if min_val <= c && c <= max_val && !out.contains(&c) {
-            out.push(c);
+/// Picks from the first occurrence of each in-range candidate (§4.3).
+fn pick_integer_edge<T: Copy + Ord>(
+    rng: &mut SplitMix64,
+    min: T,
+    max: T,
+    origin: T,
+    [successor, predecessor]: [Option<T>; 2],
+    extra: impl Iterator<Item = T>,
+) -> T {
+    let mut candidates = [Some(origin), Some(min), Some(max), successor, predecessor]
+        .into_iter()
+        .flatten()
+        .chain(extra)
+        .filter(|&candidate| min <= candidate && candidate <= max);
+    let mut edges = [origin; INLINE_INT_EDGES];
+    let mut len = 0;
+    for candidate in candidates.by_ref() {
+        if edges[..len].contains(&candidate) {
+            continue;
         }
-    }
-    out
-}
-
-fn u128_edge_candidates(min_val: u128, max_val: u128, orig: u128, extra: &[u128]) -> Vec<u128> {
-    let mut out = Vec::with_capacity(5 + extra.len());
-    for c in [
-        Some(orig),
-        Some(min_val),
-        Some(max_val),
-        orig.checked_add(1),
-        orig.checked_sub(1),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(extra.iter().copied())
-    {
-        if min_val <= c && c <= max_val && !out.contains(&c) {
-            out.push(c);
+        if len == edges.len() {
+            // Only a custom edge slice can overflow. Keep the full prefix in order.
+            let mut overflow = Vec::with_capacity(len + 1);
+            overflow.extend_from_slice(&edges);
+            overflow.push(candidate);
+            for candidate in candidates {
+                if !overflow.contains(&candidate) {
+                    overflow.push(candidate);
+                }
+            }
+            return overflow[rng.below(overflow.len() as u64) as usize];
         }
+        edges[len] = candidate;
+        len += 1;
     }
-    out
+    // The validated origin is always in range, even if the custom slice is empty.
+    edges[rng.below(len as u64) as usize]
 }
 
 fn draw_narrow_offset(
     src: &mut ChoiceSource,
     width: u64,
     z: u64,
-    edges: &[u64],
+    pick_edge: impl FnOnce(&mut SplitMix64) -> u64,
 ) -> Result<u64, DrawAbort> {
     if width == 1 {
         src.draw_atom(1, 0)?;
         return Ok(0);
     }
-    if !edges.is_empty()
-        && src.is_exploring()
-        && src.bias_enabled()
-        && src.rng_mut().unwrap().below(8) == 0
-    {
-        let pick = src.rng_mut().unwrap().below(edges.len() as u64) as usize;
-        let chosen = edges[pick];
+    if src.is_exploring() && src.bias_enabled() && src.rng_mut().unwrap().below(8) == 0 {
+        let chosen = pick_edge(src.rng_mut().unwrap());
         src.record_explored_atom(chosen, width, z)?;
         return Ok(chosen);
     }
@@ -292,7 +296,7 @@ fn draw_wide_offset(
     src: &mut ChoiceSource,
     span: u128,
     origin_offset: u128,
-    edges: &[u128],
+    pick_edge: impl FnOnce(&mut SplitMix64) -> u128,
 ) -> Result<u128, DrawAbort> {
     assert!(
         span > u128::from(u64::MAX),
@@ -303,7 +307,7 @@ fn draw_wide_offset(
         "integer origin outside [min_val, max_val]"
     );
     let sp = src.begin_span(SpanKind::Custom);
-    let res = draw_wide_offset_inner(src, span, origin_offset, edges);
+    let res = draw_wide_offset_inner(src, span, origin_offset, pick_edge);
     src.end_span(sp);
     res
 }
@@ -312,19 +316,14 @@ fn draw_wide_offset_inner(
     src: &mut ChoiceSource,
     span: u128,
     origin_offset: u128,
-    edges: &[u128],
+    pick_edge: impl FnOnce(&mut SplitMix64) -> u128,
 ) -> Result<u128, DrawAbort> {
     let hi_max = (span >> 64) as u64;
     let lo_max = span as u64;
     let hi_z = (origin_offset >> 64) as u64;
     let lo_z = origin_offset as u64;
-    if !edges.is_empty()
-        && src.is_exploring()
-        && src.bias_enabled()
-        && src.rng_mut().unwrap().below(8) == 0
-    {
-        let pick = src.rng_mut().unwrap().below(edges.len() as u64) as usize;
-        let chosen = edges[pick];
+    if src.is_exploring() && src.bias_enabled() && src.rng_mut().unwrap().below(8) == 0 {
+        let chosen = pick_edge(src.rng_mut().unwrap());
         record_wide_atoms(src, hi_max, lo_max, chosen, hi_z, lo_z)?;
         return Ok(chosen);
     }
@@ -465,7 +464,7 @@ impl FloatFmt for f32 {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExpBucket {
     is_zero: bool,
     e: u64,
@@ -505,45 +504,144 @@ fn fmax<F: FloatFmt>(a: F, b: F) -> F {
     }
 }
 
-fn build_exp_buckets<F: FloatFmt>(mag_lo: F, mag_hi: F) -> Vec<ExpBucket> {
-    let bits_lo = canonical_bits(normalize_pos_zero(mag_lo));
-    let bits_hi = canonical_bits(normalize_pos_zero(mag_hi));
-    let mut buckets = Vec::new();
-    if bits_lo == 0 {
-        buckets.push(ExpBucket {
-            is_zero: true,
-            e: 0,
-            mant_lo: 0,
-            mant_hi: 0,
-        });
-    }
-    if bits_hi > 0 {
+/// The exponent buckets of §4.4 step 2 for one magnitude interval, in simplicity order. `ZERO`
+/// comes first when the interval holds `+0.0`. The normal exponents `normal_lo..=normal_hi` follow,
+/// sorted by `(|e - bias|, 1 if e < bias else 0)`. The subnormal exponent `0` comes last. A draw
+/// reads one bucket by index (`get`) or finds the index of one exponent (`index_of`). Neither
+/// builds or sorts the list.
+struct ExpBuckets<F: FloatFmt> {
+    pos_lo: u64,
+    bits_hi: u64,
+    zero: bool,
+    subnormal: bool,
+    normal_lo: u64,
+    normal_hi: u64,
+    normal_len: u64,
+    fmt: PhantomData<F>,
+}
+
+impl<F: FloatFmt> ExpBuckets<F> {
+    fn new(mag_lo: F, mag_hi: F) -> Self {
+        let bits_lo = canonical_bits(normalize_pos_zero(mag_lo));
+        let bits_hi = canonical_bits(normalize_pos_zero(mag_hi));
         let pos_lo = bits_lo.max(1);
         let e_min = pos_lo >> F::MANT_BITS;
-        let e_max = bits_hi >> F::MANT_BITS;
-        let mut exps: Vec<u64> = (e_min.max(1)..=e_max).collect();
-        exps.sort_by_key(|&e| (e.abs_diff(F::EXP_BIAS), u8::from(e < F::EXP_BIAS)));
-        if e_min == 0 {
-            exps.push(0);
-        }
-        for e in exps {
-            let mut m_lo = if e == 0 { 1 } else { 0 };
-            let mut m_hi = F::MANT_MASK;
-            if e == (pos_lo >> F::MANT_BITS) {
-                m_lo = m_lo.max(pos_lo & F::MANT_MASK);
-            }
-            if e == (bits_hi >> F::MANT_BITS) {
-                m_hi = m_hi.min(bits_hi & F::MANT_MASK);
-            }
-            buckets.push(ExpBucket {
-                is_zero: false,
-                e,
-                mant_lo: m_lo,
-                mant_hi: m_hi,
-            });
+        let normal_lo = e_min.max(1);
+        let normal_hi = bits_hi >> F::MANT_BITS;
+        let has_positive = bits_hi > 0;
+        Self {
+            pos_lo,
+            bits_hi,
+            zero: bits_lo == 0,
+            subnormal: has_positive && e_min == 0,
+            normal_lo,
+            normal_hi,
+            normal_len: if has_positive && normal_hi >= normal_lo {
+                normal_hi - normal_lo + 1
+            } else {
+                0
+            },
+            fmt: PhantomData,
         }
     }
-    buckets
+
+    fn len(&self) -> u64 {
+        u64::from(self.zero) + self.normal_len + u64::from(self.subnormal)
+    }
+
+    fn is_normal(&self, e: u64) -> bool {
+        self.normal_len > 0 && (self.normal_lo..=self.normal_hi).contains(&e)
+    }
+
+    /// How many normal exponents lie closer than `d` to the bias.
+    fn closer_than(&self, d: u64) -> u64 {
+        if self.normal_len == 0 || d == 0 {
+            return 0;
+        }
+        let lo = self.normal_lo.max(F::EXP_BIAS.saturating_sub(d - 1));
+        let hi = self.normal_hi.min(F::EXP_BIAS + (d - 1));
+        if hi >= lo {
+            hi - lo + 1
+        } else {
+            0
+        }
+    }
+
+    /// The normal exponent at position `k` (`k < normal_len`) of the sorted order.
+    fn normal_at(&self, k: u64) -> u64 {
+        // `closer_than` never decreases. The search keeps `closer_than(d) <= k <
+        // closer_than(past)` and stops at `past == d + 1`. Then position `k` holds an exponent at
+        // distance `d`. At one distance, the exponent above the bias comes first.
+        let max_d = self
+            .normal_lo
+            .abs_diff(F::EXP_BIAS)
+            .max(self.normal_hi.abs_diff(F::EXP_BIAS));
+        let (mut d, mut past) = (0, max_d + 1);
+        while past - d > 1 {
+            let mid = d + (past - d) / 2;
+            if self.closer_than(mid) <= k {
+                d = mid;
+            } else {
+                past = mid;
+            }
+        }
+        let above = F::EXP_BIAS + d;
+        if self.is_normal(above) && k == self.closer_than(d) {
+            above
+        } else {
+            F::EXP_BIAS - d
+        }
+    }
+
+    fn get(&self, idx: u64) -> ExpBucket {
+        assert!(
+            idx < self.len(),
+            "bucket {idx} out of range [0, {})",
+            self.len()
+        );
+        let first_normal = u64::from(self.zero);
+        if self.zero && idx == 0 {
+            return ExpBucket {
+                is_zero: true,
+                e: 0,
+                mant_lo: 0,
+                mant_hi: 0,
+            };
+        }
+        let e = if idx - first_normal < self.normal_len {
+            self.normal_at(idx - first_normal)
+        } else {
+            0
+        };
+        let mut m_lo = if e == 0 { 1 } else { 0 };
+        let mut m_hi = F::MANT_MASK;
+        if e == (self.pos_lo >> F::MANT_BITS) {
+            m_lo = m_lo.max(self.pos_lo & F::MANT_MASK);
+        }
+        if e == (self.bits_hi >> F::MANT_BITS) {
+            m_hi = m_hi.min(self.bits_hi & F::MANT_MASK);
+        }
+        ExpBucket {
+            is_zero: false,
+            e,
+            mant_lo: m_lo,
+            mant_hi: m_hi,
+        }
+    }
+
+    /// The index of the non-zero bucket with exponent `e`, which must be in the interval.
+    fn index_of(&self, e: u64) -> u64 {
+        debug_assert!(
+            (e == 0 && self.subnormal) || self.is_normal(e),
+            "exponent {e} is not in the interval"
+        );
+        if e == 0 {
+            return self.len() - 1;
+        }
+        let d = e.abs_diff(F::EXP_BIAS);
+        let mirror_first = e < F::EXP_BIAS && self.is_normal(F::EXP_BIAS + d);
+        u64::from(self.zero) + self.closer_than(d) + u64::from(mirror_first)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -753,9 +851,8 @@ fn draw_float_inner<F: FloatFmt>(
     } else {
         (fmax(F::MIN_SUBNORMAL, -spec.max), -spec.min)
     };
-    let buckets = build_exp_buckets(mag_lo, mag_hi);
-    let b_idx = src.draw_atom(buckets.len() as u64, 0)? as usize;
-    let b = buckets[b_idx];
+    let buckets = ExpBuckets::new(mag_lo, mag_hi);
+    let b = buckets.get(src.draw_atom(buckets.len(), 0)?);
     if b.is_zero {
         src.draw_atom(1, 0)?;
         return Ok(F::ZERO);
@@ -786,19 +883,168 @@ fn record_finite_float_atoms<F: FloatFmt>(
     } else {
         (fmax(F::MIN_SUBNORMAL, -max_v), -min_v)
     };
-    let buckets = build_exp_buckets(mag_lo, mag_hi);
+    let buckets = ExpBuckets::new(mag_lo, mag_hi);
     let abs_bits = bits & ((1u64 << F::SIGN_SHIFT) - 1);
     if abs_bits == 0 {
-        src.record_explored_atom(0, buckets.len() as u64, 0)?;
+        src.record_explored_atom(0, buckets.len(), 0)?;
         src.record_explored_atom(0, 1, 0)?;
         return Ok(());
     }
     let e = abs_bits >> F::MANT_BITS;
     let mant = abs_bits & F::MANT_MASK;
-    let b_idx = buckets.iter().position(|b| !b.is_zero && b.e == e).unwrap();
-    let b = buckets[b_idx];
-    src.record_explored_atom(b_idx as u64, buckets.len() as u64, 0)?;
+    let b_idx = buckets.index_of(e);
+    let b = buckets.get(b_idx);
+    src.record_explored_atom(b_idx, buckets.len(), 0)?;
     let m_width = b.mant_hi - b.mant_lo + 1;
     src.record_explored_atom(mant - b.mant_lo, m_width, 0)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prng::SplitMix64;
+
+    /// §4.4 step 2 as written: sort the normal exponents, then build a bucket for each one.
+    fn bucket_list<F: FloatFmt>(mag_lo: F, mag_hi: F) -> Vec<ExpBucket> {
+        let bits_lo = canonical_bits(normalize_pos_zero(mag_lo));
+        let bits_hi = canonical_bits(normalize_pos_zero(mag_hi));
+        let mut buckets = Vec::new();
+        if bits_lo == 0 {
+            buckets.push(ExpBucket {
+                is_zero: true,
+                e: 0,
+                mant_lo: 0,
+                mant_hi: 0,
+            });
+        }
+        if bits_hi > 0 {
+            let pos_lo = bits_lo.max(1);
+            let e_min = pos_lo >> F::MANT_BITS;
+            let mut exps: Vec<u64> = (e_min.max(1)..=bits_hi >> F::MANT_BITS).collect();
+            exps.sort_by_key(|&e| (e.abs_diff(F::EXP_BIAS), u8::from(e < F::EXP_BIAS)));
+            if e_min == 0 {
+                exps.push(0);
+            }
+            for e in exps {
+                let mut mant_lo = u64::from(e == 0);
+                let mut mant_hi = F::MANT_MASK;
+                if e == pos_lo >> F::MANT_BITS {
+                    mant_lo = mant_lo.max(pos_lo & F::MANT_MASK);
+                }
+                if e == bits_hi >> F::MANT_BITS {
+                    mant_hi = mant_hi.min(bits_hi & F::MANT_MASK);
+                }
+                buckets.push(ExpBucket {
+                    is_zero: false,
+                    e,
+                    mant_lo,
+                    mant_hi,
+                });
+            }
+        }
+        buckets
+    }
+
+    fn assert_same_buckets<F: FloatFmt>(lo_bits: u64, hi_bits: u64) {
+        let (mag_lo, mag_hi) = (F::from_bits(lo_bits), F::from_bits(hi_bits));
+        let want = bucket_list(mag_lo, mag_hi);
+        let got = ExpBuckets::new(mag_lo, mag_hi);
+        assert_eq!(
+            got.len(),
+            want.len() as u64,
+            "len for {lo_bits:#x}..={hi_bits:#x}"
+        );
+        for (idx, bucket) in want.iter().enumerate() {
+            assert_eq!(
+                got.get(idx as u64),
+                *bucket,
+                "bucket {idx} for {lo_bits:#x}..={hi_bits:#x}"
+            );
+            if !bucket.is_zero {
+                assert_eq!(
+                    got.index_of(bucket.e),
+                    idx as u64,
+                    "index of e={} for {lo_bits:#x}..={hi_bits:#x}",
+                    bucket.e
+                );
+            }
+        }
+    }
+
+    /// Bit patterns at every edge the order depends on: zero, the subnormal/normal boundary, the
+    /// exponents around the bias, partial mantissas and the largest finite value.
+    fn edge_bits<F: FloatFmt>() -> Vec<u64> {
+        let e = |exp: u64, mant: u64| (exp << F::MANT_BITS) | mant;
+        let max_exp = F::MAX.to_bits() >> F::MANT_BITS;
+        let mut bits = vec![
+            0,
+            1,
+            2,
+            F::MANT_MASK,
+            F::MAX.to_bits(),
+            F::MAX.to_bits() - 1,
+        ];
+        for exp in [
+            1,
+            2,
+            3,
+            F::EXP_BIAS - 2,
+            F::EXP_BIAS - 1,
+            F::EXP_BIAS,
+            F::EXP_BIAS + 1,
+            F::EXP_BIAS + 2,
+            max_exp - 1,
+            max_exp,
+        ] {
+            bits.extend([
+                e(exp, 0),
+                e(exp, 1),
+                e(exp, F::MANT_MASK / 2),
+                e(exp, F::MANT_MASK),
+            ]);
+        }
+        bits.sort_unstable();
+        bits.dedup();
+        bits
+    }
+
+    fn check_format<F: FloatFmt>() {
+        let edges = edge_bits::<F>();
+        for (i, &lo) in edges.iter().enumerate() {
+            for &hi in &edges[i..] {
+                assert_same_buckets::<F>(lo, hi);
+            }
+        }
+        // -0.0 endpoints count as +0.0.
+        let neg_zero = 1u64 << F::SIGN_SHIFT;
+        for &hi in &edges {
+            assert_same_buckets::<F>(neg_zero, hi);
+        }
+        assert_same_buckets::<F>(0, neg_zero);
+        let max_bits = F::MAX.to_bits();
+        let mut rng = SplitMix64::new(0x7ea2_f10a);
+        for _ in 0..4000 {
+            let a = rng.below(max_bits + 1);
+            let b = rng.below(max_bits + 1);
+            assert_same_buckets::<F>(a.min(b), a.max(b));
+        }
+    }
+
+    #[test]
+    fn f64_buckets_match_the_sorted_list() {
+        check_format::<f64>();
+    }
+
+    #[test]
+    fn f32_buckets_match_the_sorted_list() {
+        check_format::<f32>();
+    }
+
+    #[test]
+    #[should_panic(expected = "bucket 1 out of range [0, 1)")]
+    fn get_rejects_an_index_past_the_last_bucket() {
+        // [1.0, 1.0] has one bucket: exponent 1023.
+        ExpBuckets::new(1.0_f64, 1.0).get(1);
+    }
 }

@@ -98,6 +98,8 @@ fn same(a: &SystemReport, b: &SystemReport) {
     assert_eq!(a.failed_runs, b.failed_runs);
     assert_eq!(a.occurrences, b.occurrences);
     assert_eq!(failure_summary(a), failure_summary(b));
+    assert_eq!(a.actions, b.actions);
+    assert_eq!(a.actions_dropped, b.actions_dropped);
 }
 
 #[test]

@@ -137,7 +137,14 @@ typedef struct {
     uint32_t net_strict;                                  /* 1696: TEAR_NET_STRICT_{UNSET,EXTERNAL,ALL} */
     uint32_t allow_loopback_ports_len;                    /* 1700: 0..=16 active entries */
     uint16_t allow_loopback_ports[TEAR_SHM_ALLOW_PORTS_LEN]; /* 1704: dynamic loopback port allowlist */
-    uint8_t  reserved[4096 - 1736];                       /* 1736..4096: pad to one 4 KiB page */
+
+    /* 1736: the pid of the process image the macOS shim was launched into through
+     * DYLD_INSERT_LIBRARIES (the first to claim it; released across an execve). tear checks it
+     * names the host it started once the host replies, so a host that lost the variable (SIP
+     * drops it through /bin/sh and /usr/bin/env) fails at open instead of running on the real
+     * clock. 0 = unclaimed; the Linux shim leaves it at 0. */
+    uint32_t shim_pid;
+    uint8_t  reserved[4096 - 1740];                       /* 1740..4096: pad to one 4 KiB page */
 } tear_shm_t;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -148,6 +155,7 @@ _Static_assert(offsetof(tear_shm_t, trial_gen) == 1692, "trial_gen offset must s
 _Static_assert(offsetof(tear_shm_t, net_strict) == 1696, "net_strict offset must be 1696");
 _Static_assert(offsetof(tear_shm_t, allow_loopback_ports_len) == 1700, "allow_loopback_ports_len offset must be 1700");
 _Static_assert(offsetof(tear_shm_t, allow_loopback_ports) == 1704, "allow_loopback_ports offset must be 1704");
+_Static_assert(offsetof(tear_shm_t, shim_pid) == 1736, "shim_pid offset must be 1736");
 _Static_assert(sizeof(tear_shm_t) == 4096, "tear_shm_t must be exactly one 4 KiB page");
 #endif
 

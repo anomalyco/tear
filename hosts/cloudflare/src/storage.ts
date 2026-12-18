@@ -1,7 +1,8 @@
 /**
  * A Durable Object's storage: one `bun:sqlite` file per object, under the trial's `dataDir` at
- * `do/<Class>/<name>.sqlite`. The platform owns it, not the object: eviction drops the object's
- * memory and keeps this file, its key-value pairs, its own SQL tables and its alarm.
+ * `do/<hash>+<Class>/<hash>+<name>.sqlite` ({@link storagePath}). The platform owns it, not the
+ * object: eviction drops the object's memory and keeps this file, its key-value pairs, its own SQL
+ * tables and its alarm.
  *
  * {@link DoStore} is the synchronous store the platform keeps open; the object sees it through the
  * asynchronous storage API in `state.ts`, which suspends at the input gate. {@link StorageFile}
@@ -9,6 +10,7 @@
  */
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { configureJournal, openDatabase } from "./sqlite.ts";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { deserializeStructured, serializeStructured } from "./codec.ts";
@@ -17,7 +19,7 @@ import { type SqlEnv, splitStatements, tokenize } from "./sql.ts";
 /** Tables the platform keeps in every object's file. */
 export const KV_TABLE = "_tear_kv";
 export const ALARM_TABLE = "_tear_alarm";
-/** The object's id and name, so a restarted host finds the object again from its file. */
+/** The object's id, name and node name (`object`), so a restarted host finds the object again from its file. */
 export const META_TABLE = "_tear_meta";
 /** Hibernatable WebSockets the object accepted: their connection, peer, tags, attachment and url. */
 export const WS_TABLE = "_tear_ws";
@@ -104,9 +106,30 @@ export function runSql<Row = Record<string, unknown>>(db: Database, env: SqlEnv,
   return env.withSlot !== undefined ? env.withSlot(exec) : exec();
 }
 
-/** Where a Durable Object's file lives in `dataDir`. */
+/**
+ * A path segment for a name that's case-sensitive and unbounded, on file systems that may be neither
+ * (APFS and NTFS fold case; a file name is at most 255 bytes): a hash of `key` (128 bits of SHA-256),
+ * then a readable copy of the name's first 64 safe characters, at most 97 bytes. The same key always
+ * gets the same segment, on any file system, and two keys don't share one. The hash goes first: a
+ * name like `CON.txt` would otherwise start a file name Windows reserves. `+` never appears in the
+ * names older versions wrote (`encodeURIComponent(name)`), so an old file can't be taken for a new one.
+ */
+function pathSegment(key: string, name: string): string {
+  const hash = createHash("sha256").update(key).digest("hex").slice(0, 32);
+  return `${hash}+${name.slice(0, 64).replace(/[^A-Za-z0-9._-]/g, "_")}`;
+}
+
+/** The directory of a Durable Object class's files in `dataDir`. */
+export function storageDir(dataDir: string, className: string): string {
+  // encodeURIComponent is one-to-one, and throws on a lone surrogate, as the old path did.
+  return join(dataDir, "do", pathSegment(encodeURIComponent(className), className));
+}
+
+/** Where a Durable Object's file lives in `dataDir`. Its hash covers the class too, so it names one object of one class. */
 export function storagePath(dataDir: string, className: string, name: string): string {
-  return join(dataDir, "do", className, `${encodeURIComponent(name)}.sqlite`);
+  // encodeURIComponent escapes `/`, so the key is one-to-one in the class and the name.
+  const key = `${encodeURIComponent(className)}/${encodeURIComponent(name)}`;
+  return join(storageDir(dataDir, className), `${pathSegment(key, name)}.sqlite`);
 }
 
 /** The pending alarm row: its time, whether it fired and its handler hasn't finished, and its retries. */

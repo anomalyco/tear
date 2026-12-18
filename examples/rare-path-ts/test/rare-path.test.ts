@@ -7,7 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { TestFailure, type Choice, type HostCtx, type Sent, type Test, type World } from "@anomaly/tear/mbt";
+import { TestFailure, type CheckWorld, type Choice, type HostCtx, type Sent, type Test } from "@anomaly/tear/mbt";
 import rarePath, { BUG, type Act, type Hosts, type Ref, uploadChoices, uploadHost } from "../rare-path.tear.ts";
 import triaged from "../rare-path-triaged.tear.ts";
 import type { Status } from "../src/upload-store.ts";
@@ -50,7 +50,7 @@ async function start(t: Test<Act, Ref, Hosts>, bug?: string) {
   let step = 0;
   let snapshots: { store: Status } = { store: await uploadHost.observe!(store, ctx) };
 
-  const world: World<Ref, Hosts> = {
+  const world: CheckWorld<Ref, Hosts> = {
     state,
     get step() {
       return step;
@@ -76,6 +76,7 @@ async function start(t: Test<Act, Ref, Hosts>, bug?: string) {
     services: {},
     env: { hold() {}, release() {}, advance() {}, cut() {}, restart() {}, evict() {} },
     emit() {},
+    collect() {},
   };
 
   return {

@@ -3,11 +3,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::tape::{
-    EndingMode, StatefulHeader, StatefulTape, StepFrame, StepPhase, StreamDecisions,
-};
+use crate::tape::{EndingMode, StatefulHeader, StatefulTape, StepFrame, StepPhase};
 use tear_pbt_core::shrink::common::{
-    delete_elems_candidate, direct_collection_elems, halving_chunks, minimize_single_atom, AtomSlot,
+    delete_candidate_matches, delete_elems_candidate, direct_collection_elems, halving_chunks,
+    minimize_single_atom, AtomSlot,
 };
 use tear_pbt_core::shrink::plain_pairs::{
     redistribute_pairs_on_tape, swap_collection_elems_on_tape, TapeSlot,
@@ -17,39 +16,97 @@ use tear_pbt_core::shrink::{
 };
 use tear_pbt_core::{ChoiceAtom, FailureOrigin, PlainTape, SpanKind};
 
-/// A candidate's identity: every step's choices and its schedule deviations, so steps that
-/// differ only in how their tasks were scheduled aren't taken for one already tried.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct StatefulSig {
-    header: StatefulHeader,
-    steps: Vec<StepSig>,
+/// A candidate's identity digest: every step's choices and its schedule deviations, so steps
+/// that differ only in how their tasks were scheduled aren't taken for one already tried.
+///
+/// The digest is two independent 64-bit mixes streamed over the tape by
+/// reference. The previous form cloned every step's atoms, schedule tape
+/// and streams into a signature vector per candidate, so each duplicate
+/// proposal cost a second full copy of the tape on top of the candidate
+/// the pass had already built, and the seen set held a full copy per
+/// candidate run. Two mixes make an accidental collision negligible
+/// (128 bits of digest); lengths are fed at every level so atoms cannot
+/// shift between fields undetected. Spans are excluded, as they were from
+/// the signature this replaces.
+type SigDigest = (u64, u64);
+
+fn digest_feed(digest: &mut SigDigest, value: u64) {
+    digest.0 = (digest.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut z = digest.1 ^ value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    digest.1 = z ^ (z >> 31);
 }
 
-type StepSig = (
-    StepPhase,
-    ChoiceAtom,
-    Vec<ChoiceAtom>,
-    Vec<ChoiceAtom>,
-    Vec<StreamDecisions>,
-);
+fn digest_atom(digest: &mut SigDigest, atom: &ChoiceAtom) {
+    digest_feed(digest, atom.value);
+    digest_feed(digest, atom.width);
+    digest_feed(digest, atom.shrink_toward);
+}
 
-fn sig_of(t: &StatefulTape) -> StatefulSig {
-    StatefulSig {
-        header: t.header,
-        steps: t
-            .steps
-            .iter()
-            .map(|s| {
-                (
-                    s.phase,
-                    s.action_choice,
-                    s.args_tape.atoms.clone(),
-                    s.sched_tape.clone(),
-                    s.streams.clone(),
-                )
-            })
-            .collect(),
+fn digest_atoms(digest: &mut SigDigest, atoms: &[ChoiceAtom]) {
+    digest_feed(digest, atoms.len() as u64);
+    for atom in atoms {
+        digest_atom(digest, atom);
     }
+}
+
+/// Step-deletion chunk sizes: the halving sizes, plus 2 where halving skips it (runs of 6-7,
+/// 12-15, 24-31, 48-63 steps, ...), so a pair of steps that only fail together, such as a
+/// subscribe and its unsubscribe, can be deleted in one candidate.
+fn step_chunks(len: usize) -> Vec<usize> {
+    let mut chunks = halving_chunks(len);
+    if len >= 4 && !chunks.contains(&2) {
+        // Halving always ends in 1, so 2 goes just before it and the sizes stay descending.
+        chunks.insert(chunks.len() - 1, 2);
+    }
+    chunks
+}
+
+fn digest_bytes(digest: &mut SigDigest, bytes: &[u8]) {
+    digest_feed(digest, bytes.len() as u64);
+    for chunk in bytes.chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        digest_feed(digest, u64::from_le_bytes(word));
+    }
+}
+
+fn sig_digest(t: &StatefulTape) -> SigDigest {
+    let mut digest: SigDigest = (0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4);
+    digest_feed(&mut digest, t.header.ending_mode as u64);
+    digest_feed(&mut digest, u64::from(t.header.fault_budget));
+    digest_feed(&mut digest, t.header.swarm_mask);
+    digest_feed(&mut digest, t.steps.len() as u64);
+    for step in &t.steps {
+        digest_feed(&mut digest, step.phase as u64);
+        digest_atom(&mut digest, &step.action_choice);
+        digest_atoms(&mut digest, &step.args_tape.atoms);
+        digest_atoms(&mut digest, &step.sched_tape);
+        digest_feed(&mut digest, step.streams.len() as u64);
+        for stream in &step.streams {
+            digest_bytes(&mut digest, stream.stream.as_bytes());
+            digest_feed(&mut digest, stream.decisions.len() as u64);
+            for decision in &stream.decisions {
+                digest_feed(&mut digest, u64::from(decision.at));
+                digest_feed(&mut digest, u64::from(decision.pick));
+                digest_feed(&mut digest, decision.nth.map_or(u64::MAX, u64::from));
+                digest_feed(
+                    &mut digest,
+                    decision
+                        .among
+                        .as_ref()
+                        .map_or(u64::MAX, |among| among.len() as u64),
+                );
+                if let Some(among) = &decision.among {
+                    for name in among {
+                        digest_bytes(&mut digest, name.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+    digest
 }
 
 struct StatefulSession<'a, T, R> {
@@ -58,8 +115,9 @@ struct StatefulSession<'a, T, R> {
     target_origin: &'a FailureOrigin,
     cfg: ShrinkConfig,
     run: R,
-    seen: HashSet<StatefulSig>,
+    seen: HashSet<SigDigest>,
     trials: usize,
+    duplicates: usize,
     stalls: usize,
     accepted_in_sweep: bool,
     secondary: BTreeMap<FailureOrigin, HarvestedBug<StatefulTape, T>>,
@@ -71,17 +129,30 @@ where
 {
     #[inline]
     fn budget_ok(&self) -> bool {
-        self.trials < self.cfg.max_trials && self.stalls < self.cfg.max_stalls
+        self.trials < self.cfg.max_trials
+            && self.stalls < self.cfg.max_stalls
+            && self.duplicates < self.cfg.duplicate_budget()
     }
 
     async fn try_tape(&mut self, cand: StatefulTape) -> bool {
-        if !self.budget_ok() || !self.seen.insert(sig_of(&cand)) {
+        if !self.budget_ok() {
             return false;
         }
+        // Digest the candidate by reference, so a duplicate costs one
+        // streaming pass over the tape already built and no clone of it.
+        // Duplicates charge the duplicate budget, as in the plain
+        // shrinker: neither trials nor stalls, but enough to stop the
+        // pass loops from constructing candidates without bound.
+        let digest = sig_digest(&cand);
+        if self.seen.contains(&digest) {
+            self.duplicates += 1;
+            return false;
+        }
+        self.seen.insert(digest);
         self.trials += 1;
         match (self.run)(&cand).await {
             CandidateOutcome::NonFailing { effective_tape } => {
-                self.seen.insert(sig_of(&effective_tape));
+                self.seen.insert(sig_digest(&effective_tape));
                 self.stalls += 1;
                 false
             }
@@ -90,7 +161,7 @@ where
                 effective_tape,
                 value,
             } => {
-                self.seen.insert(sig_of(&effective_tape));
+                self.seen.insert(sig_digest(&effective_tape));
                 if &origin != self.target_origin {
                     self.stalls += 1;
                     if self.secondary.len() < MAX_SECONDARY_BUGS
@@ -195,11 +266,28 @@ where
     }
 
     async fn pass_delete_step_chunks(&mut self) {
-        for chunk in halving_chunks(self.best_tape.steps.len()) {
+        for chunk in step_chunks(self.best_tape.steps.len()) {
             let mut start_plus = self.best_tape.steps.len().saturating_sub(chunk) + 1;
+            // Deleted step interval of the previous position in this scan,
+            // as in the plain delete pass: a position whose candidate
+            // repeats the previous one (identical steps) is skipped before
+            // its steps are cloned. The suffix position that also tries
+            // the HealAndDrain header is always the first position
+            // scanned, so it is never skipped here. An accepted candidate
+            // replaces the best tape, so the tracked interval resets.
+            let mut prev_del: Option<(usize, usize)> = None;
             while start_plus >= 1 && self.budget_ok() {
                 let start = start_plus - 1;
                 if start + chunk <= self.best_tape.steps.len() {
+                    let cur_del = (start, start + chunk);
+                    if prev_del.is_some_and(|prev| {
+                        delete_candidate_matches(&self.best_tape.steps, prev, cur_del)
+                    }) {
+                        prev_del = Some(cur_del);
+                        start_plus -= 1;
+                        continue;
+                    }
+                    prev_del = Some(cur_del);
                     let is_suffix = start + chunk == self.best_tape.steps.len();
                     let mut sub = Vec::with_capacity(self.best_tape.steps.len() - chunk);
                     sub.extend_from_slice(&self.best_tape.steps[..start]);
@@ -211,6 +299,7 @@ where
                         })
                         .await
                     {
+                        prev_del = None;
                         start_plus =
                             start.min(self.best_tape.steps.len().saturating_sub(chunk)) + 1;
                         continue;
@@ -227,6 +316,7 @@ where
                             })
                             .await
                     {
+                        prev_del = None;
                         start_plus =
                             start.min(self.best_tape.steps.len().saturating_sub(chunk)) + 1;
                         continue;
@@ -259,14 +349,32 @@ where
                 }
             }
             if s_idx < self.best_tape.steps.len() {
-                let spans2 = self.best_tape.steps[s_idx].args_tape.spans.clone();
-                for (col, elems) in direct_collection_elems(&spans2) {
+                let groups = direct_collection_elems(&self.best_tape.steps[s_idx].args_tape.spans);
+                for (col, elems) in groups {
                     let mut changed = false;
                     for chunk in halving_chunks(elems.len()) {
                         let mut i_plus = elems.len() + 1 - chunk;
+                        // Previous delete position in this scan, as in the
+                        // plain delete pass: skip positions whose args
+                        // candidate repeats it before cloning the tape.
+                        let mut prev_del: Option<(usize, usize)> = None;
                         while i_plus >= 1 && self.budget_ok() && s_idx < self.best_tape.steps.len()
                         {
                             let i = i_plus - 1;
+                            let cur_del =
+                                (elems[i].start as usize, elems[i + chunk - 1].end as usize);
+                            if prev_del.is_some_and(|prev| {
+                                delete_candidate_matches(
+                                    &self.best_tape.steps[s_idx].args_tape.atoms,
+                                    prev,
+                                    cur_del,
+                                )
+                            }) {
+                                prev_del = Some(cur_del);
+                                i_plus -= 1;
+                                continue;
+                            }
+                            prev_del = Some(cur_del);
                             let mut cand = self.best_tape.clone();
                             cand.steps[s_idx].args_tape.atoms = delete_elems_candidate(
                                 &self.best_tape.steps[s_idx].args_tape.atoms,
@@ -468,7 +576,7 @@ pub async fn search<T>(
     run: impl AsyncFnMut(&StatefulTape) -> CandidateOutcome<StatefulTape, T>,
 ) -> ShrinkResult<StatefulTape, T> {
     let mut seen = HashSet::new();
-    seen.insert(sig_of(&initial_tape));
+    seen.insert(sig_digest(&initial_tape));
     let mut session = StatefulSession {
         best_tape: initial_tape,
         best_value: initial_value,
@@ -477,6 +585,7 @@ pub async fn search<T>(
         run,
         seen,
         trials: 0,
+        duplicates: 0,
         stalls: 0,
         accepted_in_sweep: false,
         secondary: BTreeMap::new(),
@@ -495,6 +604,7 @@ pub async fn search<T>(
         best_tape: session.best_tape,
         best_value: session.best_value,
         trials: session.trials,
+        duplicates: session.duplicates,
         secondary: session.secondary,
     }
 }
@@ -502,8 +612,137 @@ pub async fn search<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schedule::ReplayDecision;
     use crate::shrink::shrink_stateful;
-    use tear_pbt_core::Span;
+    use crate::tape::StreamDecisions;
+    use tear_pbt_core::{gen, shrink::ready, ChoiceSource, Span};
+
+    #[test]
+    fn sig_digest_distinguishes_missing_nth_from_zero() {
+        let tape_with_nth = |nth: Option<u32>| StatefulTape {
+            header: StatefulHeader::default(),
+            steps: vec![StepFrame {
+                phase: StepPhase::Fuzz,
+                action_choice: ChoiceAtom::new(0, 2, 0),
+                args_tape: PlainTape::new(Vec::new(), Vec::new()),
+                sched_tape: Vec::new(),
+                streams: vec![StreamDecisions {
+                    stream: "runtime:app".to_owned(),
+                    decisions: vec![ReplayDecision {
+                        at: 1,
+                        pick: 1,
+                        among: None,
+                        nth,
+                    }],
+                }],
+            }],
+        };
+        assert_ne!(
+            sig_digest(&tape_with_nth(None)),
+            sig_digest(&tape_with_nth(Some(0)))
+        );
+    }
+
+    #[test]
+    fn step_chunks_add_two_only_where_halving_skips_it() {
+        for len in 0..=130 {
+            let halving = halving_chunks(len);
+            let chunks = step_chunks(len);
+            let added: Vec<usize> = chunks
+                .iter()
+                .copied()
+                .filter(|c| !halving.contains(c))
+                .collect();
+            let want_added = if len >= 4 && !halving.contains(&2) {
+                vec![2]
+            } else {
+                vec![]
+            };
+            assert_eq!(added, want_added, "len {len}: {chunks:?}");
+            assert_eq!(chunks.len(), halving.len() + added.len(), "len {len}");
+            assert!(
+                chunks.windows(2).all(|w| w[0] > w[1]),
+                "len {len}: sizes must stay descending: {chunks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collection_deletion_uses_each_steps_replayed_spans() {
+        let inner = gen::vec(gen::u8_range(0..=9), 0..=2);
+        let generators = [gen::vec(inner.clone(), 1..=1), gen::vec(inner, 2..=2)];
+        let slot = ChoiceAtom::new(0, 1, 0);
+        let stop = ChoiceAtom::new(0, 2, 0);
+        let more = ChoiceAtom::new(1, 2, 0);
+        let five = ChoiceAtom::new(5, 10, 0);
+        let six = ChoiceAtom::new(6, 10, 0);
+        let replay = |step: usize, tape: PlainTape| {
+            let mut src = ChoiceSource::replaying(tape);
+            generators[step].draw_arg(&mut src).unwrap();
+            src.finish()
+        };
+        let initial = StatefulTape {
+            header: StatefulHeader {
+                ending_mode: EndingMode::StopDead,
+                fault_budget: 0,
+                swarm_mask: u64::MAX,
+            },
+            steps: [
+                vec![slot, more, five, more, six],
+                vec![slot, more, five, stop, slot, stop],
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(step, atoms)| StepFrame {
+                phase: StepPhase::Fuzz,
+                action_choice: slot,
+                args_tape: replay(step, PlainTape::new(atoms, Vec::new())),
+                sched_tape: Vec::new(),
+                streams: Vec::new(),
+            })
+            .collect(),
+        };
+        let origin = FailureOrigin::new("prop", "assert", "fail");
+        let mut tried = Vec::new();
+        let mut session = StatefulSession {
+            seen: HashSet::from([sig_digest(&initial)]),
+            best_tape: initial,
+            best_value: (),
+            target_origin: &origin,
+            cfg: ShrinkConfig::default(),
+            run: async |candidate: &StatefulTape| {
+                candidate.validate().unwrap();
+                let mut effective_tape = candidate.clone();
+                tried.push([
+                    candidate.steps[0].args_tape.atoms.clone(),
+                    candidate.steps[1].args_tape.atoms.clone(),
+                ]);
+                for (i, step) in effective_tape.steps.iter_mut().enumerate() {
+                    step.args_tape = replay(i, std::mem::take(&mut step.args_tape));
+                }
+                CandidateOutcome::Failed {
+                    origin: origin.clone(),
+                    effective_tape,
+                    value: (),
+                }
+            },
+            trials: 0,
+            duplicates: 0,
+            stalls: 0,
+            accepted_in_sweep: false,
+            secondary: BTreeMap::new(),
+        };
+        ready(session.pass_step_args_and_atoms());
+        assert_eq!(session.trials, 4);
+        assert_eq!(session.best_tape.steps[0].args_tape.atoms, [slot, stop]);
+        assert_eq!(
+            session.best_tape.steps[1].args_tape.atoms,
+            [slot, stop, slot, stop]
+        );
+        drop(session);
+        assert_eq!(tried[1][0], [stop]);
+        assert_eq!(tried[3][1], [slot, stop, stop]);
+    }
 
     #[test]
     fn shrinking_collection_args_never_produces_out_of_bounds_spans() {

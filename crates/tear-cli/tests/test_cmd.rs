@@ -46,6 +46,75 @@ fn run_tear_human_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output
 
 const LABEL_TESTS: &[(&str, &str)] = &[("RUST_LABEL_TESTS", "1")];
 
+#[cfg(unix)]
+#[test]
+fn discovery_resolves_the_bun_cli_once_per_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    project.install("first/counter.tear.ts", fixtures::COUNTER);
+    project.install("first/pair.system.ts", fixtures::SYSTEM);
+    project.install("second/counter.tear.ts", fixtures::COUNTER);
+    project.install(
+        "second/node_modules/@anomaly/tear/package.json",
+        r#"{"name":"@anomaly/tear","exports":{"./mbt/cli":{"tear-discovery":"./alternate.ts"}}}"#,
+    );
+    project.install(
+        "second/node_modules/@anomaly/tear/alternate.ts",
+        r#"import { runCli } from "@tear/mbt/cli";
+runCli(process.argv.slice(2));"#,
+    );
+
+    let wrapper = project.install(
+        "bun-wrapper",
+        r#"#!/bin/sh
+if [ "$1" = "--conditions=tear-discovery" ]; then
+    case "$2" in
+        -e) printf '%s resolve\n' "${PWD##*/}" >> "$TEAR_TEST_BUN_LOG" ;;
+        *)  printf '%s %s %s\n' "${PWD##*/}" "$3" "${2##*/}" >> "$TEAR_TEST_BUN_LOG" ;;
+    esac
+fi
+exec "$TEAR_TEST_REAL_BUN" "$@"
+"#,
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = project.path().join("bun-launches");
+    // A missing id stops the command after all targets have been described.
+    let out = project.tear_env(
+        &[
+            "test",
+            "first/counter.tear.ts",
+            "first/pair.system.ts",
+            "second/counter.tear.ts",
+            "--conditions=tear-discovery",
+            "--test=missing",
+        ],
+        &[
+            ("TEAR_BUN", wrapper.to_str().unwrap()),
+            ("TEAR_TEST_BUN_LOG", log.to_str().unwrap()),
+            ("TEAR_TEST_REAL_BUN", &support::bun()),
+        ],
+    );
+    assert!(
+        said(&out).contains(r#"no test "missing" found"#),
+        "{}",
+        said(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "first resolve",
+            "first describe cli.ts",
+            "first describe cli.ts",
+            "second resolve",
+            "second describe alternate.ts",
+        ]
+    );
+}
+
 fn operator(rep: &Value) -> &str {
     rep["failure"]["origin"]["operator"].as_str().unwrap_or("")
 }
@@ -1233,14 +1302,60 @@ fn a_rust_crate_is_rebuilt_after_a_path_dependency_edit_and_reused_when_unchange
 #[test]
 fn a_rerun_if_changed_dot_host_is_not_rebuilt_when_unchanged() {
     let project = rust_host_with_a_path_dependency();
+    let target = project.path().join("host/target");
+    assert_a_rerun_if_changed_host_is_not_rebuilt(&project, &target, ".");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rerun_if_changed_dot_host_with_a_symlinked_target_dir_is_not_rebuilt_when_unchanged() {
+    let project = rust_host_with_a_path_dependency();
+    // `CARGO_TARGET_DIR` reached through a symlink, as `/tmp` and `/var` are on macOS: tear
+    // reads the crate from its real path, so the target dir must be compared the same way.
+    let link = project.path().join("link");
+    std::os::unix::fs::symlink(project.path(), &link).unwrap();
+    assert_a_rerun_if_changed_host_is_not_rebuilt(&project, &link.join("host/target"), ".");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rerun_if_changed_dot_host_whose_target_dir_is_a_symlink_is_not_rebuilt_when_unchanged() {
+    let project = rust_host_with_a_path_dependency();
+    // `target` itself a symlink to a build cache in the crate, named by its canonical path so
+    // only the link is in play.
+    let host = std::fs::canonicalize(project.path().join("host")).unwrap();
+    let cache = host.join("build-cache");
+    std::fs::create_dir(&cache).unwrap();
+    let target = host.join("target");
+    std::os::unix::fs::symlink(&cache, &target).unwrap();
+    assert_a_rerun_if_changed_host_is_not_rebuilt(&project, &target, ".");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rerun_if_changed_target_host_with_a_symlinked_parent_is_not_rebuilt_when_unchanged() {
+    let project = rust_host_with_a_path_dependency();
+    // The build script names the target dir itself, which cargo lists by the crate's real
+    // path, while `CARGO_TARGET_DIR` reaches it through a symlinked parent.
+    let link = project.path().join("link");
+    std::os::unix::fs::symlink(project.path(), &link).unwrap();
+    assert_a_rerun_if_changed_host_is_not_rebuilt(&project, &link.join("host/target"), "target");
+}
+
+/// Runs the host whose build script prints `cargo:rerun-if-changed=<listed>` three times
+/// against `target`: unchanged it is reused, and after an edit the new code is tested.
+fn assert_a_rerun_if_changed_host_is_not_rebuilt(
+    project: &tempfile::TempDir,
+    target: &Path,
+    listed: &str,
+) {
     std::fs::write(
         project.path().join("host/build.rs"),
-        "fn main() {\n    println!(\"cargo:rerun-if-changed=.\");\n}\n",
+        format!("fn main() {{\n    println!(\"cargo:rerun-if-changed={listed}\");\n}}\n"),
     )
     .unwrap();
     let manifest = project.path().join("host/Cargo.toml");
     let manifest = manifest.to_str().unwrap().to_owned();
-    let target = project.path().join("host/target");
     let bin = target.join("debug").join(format!(
         "tear-cli-test-host{}",
         std::env::consts::EXE_SUFFIX
@@ -1249,7 +1364,7 @@ fn a_rerun_if_changed_dot_host_is_not_rebuilt_when_unchanged() {
         Command::new(tear_bin())
             .args(["--json", "test", &manifest, "--runs", "3"])
             .current_dir(project.path())
-            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_TARGET_DIR", target)
             .output()
             .unwrap()
     };
@@ -1258,7 +1373,7 @@ fn a_rerun_if_changed_dot_host_is_not_rebuilt_when_unchanged() {
     assert_eq!(first["status"], "pass", "{first}");
     let built = std::fs::metadata(&bin).unwrap().modified().unwrap();
 
-    // The build script names the crate root, which contains `target/`: the files cargo writes
+    // The build script names the target dir or a directory holding it: the files cargo writes
     // there after linking must not make the binary stale.
     let again = run();
     json(&again, 0);
@@ -1272,6 +1387,17 @@ fn a_rerun_if_changed_dot_host_is_not_rebuilt_when_unchanged() {
         built,
         "nothing changed, so the binary must not be rebuilt"
     );
+
+    // The app's step changes: the next run must test the new code, not the old binary.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        project.path().join("rust-host-step/src/lib.rs"),
+        "pub const STEP: u64 = 2;\n",
+    )
+    .unwrap();
+    let changed = json(&run(), 1);
+    assert_eq!(operator(&changed), "assert:count-agrees", "{changed}");
+    assert_eq!(changed["failure"]["kind"]["phase"], "check", "{changed}");
 }
 
 #[test]
@@ -1955,6 +2081,106 @@ fn a_label_free_run_keeps_the_report_shape_without_label_fields() {
     let text = said(&human);
     assert!(!text.contains("labels ("), "{text}");
     assert!(!text.contains("coverage:"), "{text}");
+}
+
+#[test]
+fn explore_reports_actions_offered_and_never_chosen() {
+    const ACTIONS: &str = r#"import { assert, choice, host, test } from "@tear/mbt";
+
+type Act = { op: "Inc" } | { op: "Skip" };
+class Counter {
+  count = 0;
+}
+
+const app = host<Counter, Act, { count: number }, { count: number }>({
+  open: () => new Counter(),
+  act(counter, action) {
+    if (action.op === "Inc") counter.count += 1;
+    return { count: counter.count };
+  },
+  observe: (counter) => ({ count: counter.count }),
+});
+
+export default test<Act, { count: number }, { app: typeof app }>({
+  id: "actions-never",
+  maxSteps: 3,
+  hosts: { app },
+  state: () => ({ count: 0 }),
+  choices: () => [choice({ op: "Inc" as const }), choice<Act>({ op: "Skip" })],
+  act(w, action) {
+    if (action.op === "Inc") w.state.count += 1;
+    w.hosts.app.send(action);
+  },
+  check(w) {
+    assert(w.snapshots.app.count === w.state.count, "count-agrees");
+  },
+});
+"#;
+    let project = Project::new();
+    project.install("actions.tear.ts", ACTIONS);
+    let args = [
+        "test",
+        "actions.tear.ts",
+        "--runs",
+        "2",
+        "--seed",
+        "1",
+        "--max-steps",
+        "3",
+        "--weight",
+        "Skip=0",
+    ];
+    let rep = json(&project.tear(&args), 0);
+    assert_eq!(rep["status"], "pass", "{rep}");
+    assert_eq!(
+        rep["actions"],
+        json!([
+            { "tag": "Inc", "offered": 6, "chosen": 6, "trials": 2 },
+            { "tag": "Skip", "offered": 6, "chosen": 0, "trials": 0 },
+        ]),
+        "{rep}"
+    );
+    assert!(rep.get("actionsDropped").is_none(), "{rep}");
+
+    let human = project.tear_human(&args);
+    assert_eq!(human.status.code(), Some(0), "{}", said(&human));
+    let text = said(&human);
+    assert!(
+        text.contains("  actions never chosen: Skip (offered 6 steps)"),
+        "{text}"
+    );
+
+    let token = rep["lastReplayToken"].as_str().expect("a token");
+    let replay = json(
+        &project.tear(&["test", "actions.tear.ts", "--replay", token]),
+        0,
+    );
+    assert_eq!(replay["status"], "pass", "{replay}");
+    assert!(replay.get("actions").is_none(), "{replay}");
+
+    let seeds = json(
+        &project.tear(&[
+            "test",
+            "actions.tear.ts",
+            "--seeds",
+            "1..2",
+            "--runs",
+            "1",
+            "--max-steps",
+            "2",
+            "--weight",
+            "Skip=0",
+        ]),
+        0,
+    );
+    assert_eq!(
+        seeds["actions"],
+        json!([
+            { "tag": "Inc", "offered": 4, "chosen": 4, "trials": 2 },
+            { "tag": "Skip", "offered": 4, "chosen": 0, "trials": 0 },
+        ]),
+        "{seeds}"
+    );
 }
 
 #[test]
@@ -2779,5 +3005,162 @@ export default test({ id: "m", choices: () => [] });
         "error: service did not start",
         "{}",
         said(&out)
+    );
+}
+
+/// `tear test` with `--concurrency` (`--json` unless `human`), expected to stop as a usage error.
+fn refused_width(project: &Project, args: &[&str], human: bool, says: &str) {
+    let out = if human {
+        project.tear_human(args)
+    } else {
+        project.tear(args)
+    };
+    let text = said(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{args:?} is a usage error, not a failing test: {text}"
+    );
+    assert!(text.contains(says), "{args:?} must say {says:?}: {text}");
+    // Refused before any trial: no test of the run printed a report, a pass included.
+    assert!(
+        out.stdout.is_empty(),
+        "{args:?}: no test runs before the refusal: {text}"
+    );
+    assert!(
+        !text.contains("tpbt1_") && !text.contains("replay:"),
+        "{args:?}: a usage error prints no replay token: {text}"
+    );
+}
+
+#[test]
+fn a_concurrency_wider_than_the_test_declares_is_refused_before_any_trial() {
+    // Wider than the test declares, the host refuses the round, and that refusal used to come back
+    // as a failing test with a replay token that "reproduced" it (#206).
+    let project = Project::new();
+    project.install("concurrency.tear.ts", fixtures::CONCURRENCY);
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    assert!(
+        fixtures::CONCURRENCY.contains("concurrency: 2,")
+            && !fixtures::COUNTER.contains("concurrency"),
+        "the fixtures' declared widths changed"
+    );
+
+    let wider = r#"--concurrency 3 is wider than test "concurrency-ts" declares (2)"#;
+    for human in [false, true] {
+        refused_width(
+            &project,
+            &["test", "concurrency.tear.ts", "--concurrency", "3"],
+            human,
+            wider,
+        );
+    }
+    // A bare --concurrency means 3; a test with no `concurrency` takes none.
+    refused_width(
+        &project,
+        &["test", "counter.tear.ts", "--concurrency"],
+        false,
+        r#"--concurrency 3 is wider than test "counter-ts" declares (none)"#,
+    );
+    // Every test a directory finds is checked, and the message names the one that stops the run.
+    refused_width(
+        &project,
+        &["test", "--concurrency", "2"],
+        true,
+        r#"--concurrency 2 is wider than test "counter-ts" declares (none)"#,
+    );
+    // A Rust crate host's tests are checked against what its `describe` says.
+    let manifest = rust_host_manifest();
+    refused_width(
+        &project,
+        &["test", manifest.to_str().unwrap(), "--concurrency", "2"],
+        false,
+        r#"--concurrency 2 is wider than test "rust-counter" declares (none)"#,
+    );
+    // So is a host started with --host (the crate above built its binary).
+    let bin = rust_host_bin();
+    refused_width(
+        &project,
+        &[
+            "test",
+            "--host",
+            bin.to_str().unwrap(),
+            "--concurrency",
+            "2",
+        ],
+        false,
+        r#"--concurrency 2 is wider than test "rust-counter" declares (none)"#,
+    );
+
+    // A token found at the declared width replays at it, and is refused wider.
+    let found = json(
+        &project.tear(&[
+            "test",
+            "concurrency.tear.ts",
+            "--plant-bug",
+            "--concurrency",
+            "2",
+            "--runs",
+            "50",
+        ]),
+        1,
+    );
+    let token = found["failure"]["replayToken"].as_str().unwrap().to_owned();
+    for mode in ["--replay", "--shrink"] {
+        refused_width(
+            &project,
+            &[
+                "test",
+                "concurrency.tear.ts",
+                "--plant-bug",
+                "--concurrency",
+                "3",
+                mode,
+                &token,
+            ],
+            false,
+            wider,
+        );
+    }
+    let replayed = json(
+        &project.tear(&[
+            "test",
+            "concurrency.tear.ts",
+            "--plant-bug",
+            "--concurrency",
+            "2",
+            "--replay",
+            &token,
+        ]),
+        1,
+    );
+    assert_eq!(operator(&replayed), "assert:count-agrees", "{replayed}");
+
+    // At or below the declared width nothing is refused: the check is not a ban on the flag.
+    for (file, width) in [
+        ("concurrency.tear.ts", "2"),
+        ("concurrency.tear.ts", "1"),
+        ("counter.tear.ts", "1"),
+        ("counter.tear.ts", "0"),
+    ] {
+        let run = json(
+            &project.tear(&["test", file, "--concurrency", width, "--runs", "5"]),
+            0,
+        );
+        assert_eq!(run["status"], "pass", "{file} --concurrency {width}: {run}");
+    }
+    // Narrower than declared runs too: the width need not equal the test's.
+    let wider_test = Project::new();
+    wider_test.install(
+        "wide.tear.ts",
+        &fixtures::CONCURRENCY.replace("concurrency: 2,", "concurrency: 3,"),
+    );
+    let run = json(
+        &wider_test.tear(&["test", "wide.tear.ts", "--concurrency", "2", "--runs", "5"]),
+        0,
+    );
+    assert_eq!(
+        run["status"], "pass",
+        "--concurrency 2 under a declared 3: {run}"
     );
 }

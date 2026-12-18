@@ -118,27 +118,44 @@ export const core = {
 const EMPTY_WORDS = new BigUint64Array(0);
 const EMPTY_BYTES = new Uint8Array(0);
 
+/** Views over the module's memory. Growing the memory replaces its buffer, so they follow it. */
+let memBuffer: ArrayBufferLike | null = null;
+let mem8 = EMPTY_BYTES;
+let mem32 = new Uint32Array(0);
+let mem64 = EMPTY_WORDS;
+function views(): void {
+  const buffer = core.memory.buffer;
+  if (buffer === memBuffer) return;
+  memBuffer = buffer;
+  mem8 = new Uint8Array(buffer);
+  mem32 = new Uint32Array(buffer);
+  mem64 = new BigUint64Array(buffer);
+}
+
 /**
  * Puts a call's input in the scratch area: `count` words of `words` (atoms as value, width,
  * shrink-toward triples), then `msg`. Returns the word count, for the call.
  */
 export function send(msg: Uint8Array = EMPTY_BYTES, words: BigUint64Array = EMPTY_WORDS, count = words.length): number {
   const ptr = core.scratch(count * 8 + msg.length);
-  const buffer = core.memory.buffer;
-  if (count > 0) new BigUint64Array(buffer, ptr, count).set(count === words.length ? words : words.subarray(0, count));
-  if (msg.length > 0) new Uint8Array(buffer, ptr + count * 8, msg.length).set(msg);
+  views();
+  if (count > 0) mem64.set(count === words.length ? words : words.subarray(0, count), ptr / 8);
+  if (msg.length > 0) mem8.set(msg, ptr + count * 8);
   return count;
 }
 
-/** The last call's output: its words (copied) and a reader over its message. */
-export function receive(): { readonly words: BigUint64Array; readonly msg: Reader } {
+/**
+ * The last call's output: its words (copied) and a reader over its message. With `borrow`, the
+ * reader reads the output area in place, so it is valid only until the next call into the module.
+ */
+export function receive(borrow = false): { readonly words: BigUint64Array; readonly msg: Reader } {
   const ptr = core.out_ptr();
-  const buffer = core.memory.buffer;
-  const header = new Uint32Array(buffer, ptr, 2);
-  const count = header[0]!;
-  const len = header[1]!;
-  const words = count === 0 ? EMPTY_WORDS : new BigUint64Array(buffer, ptr + 8, count).slice();
-  const msg = new Uint8Array(buffer, ptr + 8 + count * 8, len).slice();
+  views();
+  const count = mem32[ptr / 4]!;
+  const len = mem32[ptr / 4 + 1]!;
+  const words = count === 0 ? EMPTY_WORDS : mem64.slice(ptr / 8 + 1, ptr / 8 + 1 + count);
+  const start = ptr + 8 + count * 8;
+  const msg = borrow ? mem8.subarray(start, start + len) : mem8.slice(start, start + len);
   return { words, msg: new Reader(msg) };
 }
 

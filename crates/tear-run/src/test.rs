@@ -6,7 +6,7 @@ use crate::host_link::{HostCommand, HostLink, LinkHost, ProcessLink, SocketLink}
 use crate::system::{self, Divergence, SystemHosts};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 use tear_mbt_core::diff_values;
@@ -22,9 +22,10 @@ use tear_mbt_core::system::{
 use tear_mbt_core::tape::StepFrame;
 use tear_mbt_core::test::CoverRequirement;
 use tear_mbt_core::{
-    coverage_status, evaluate_coverage, format_coverage_failure, merge_label_summaries,
-    BootOutcome, CoverageOutcome, CoverageStatus, CoverageVerdict, HostAdapter, LabelAggregate,
-    LabelSummary, Masks, Need, StepCommand, StepNext, StepOutcome, TestStepper,
+    coverage_status, evaluate_coverage, format_coverage_failure, merge_action_summaries,
+    merge_label_summaries, ActionMergePart, ActionSummary, BootOutcome, CoverageOutcome,
+    CoverageStatus, CoverageVerdict, HostAdapter, LabelAggregate, LabelSummary, Masks, Need,
+    StepCommand, StepNext, StepOutcome, TestStepper,
 };
 use tear_pbt_core::shrink::ShrinkConfig;
 use tear_pbt_core::TokenDecodeError;
@@ -175,6 +176,14 @@ pub struct BatchReport {
     pub coverage_message: Option<String>,
     /// The first unmet cover label's witness token, when it has one.
     pub coverage_replay_token: Option<String>,
+    /// How often each choice action was offered and chosen over explored trials.
+    pub actions: Vec<ActionSummary>,
+    /// Distinct dropped action tags when the 256-tag cap was reached.
+    pub actions_dropped: usize,
+    /// The dropped count is a lower bound (the dropped-tag set filled).
+    pub actions_dropped_at_least: bool,
+    /// Distinct dropped action tag identities, kept for merging seeds.
+    pub actions_dropped_tags: BTreeSet<String>,
 }
 
 impl BatchReport {
@@ -383,6 +392,10 @@ impl<L: HostLink> SingleTest<L> {
             coverage_verdict: None,
             coverage_message: None,
             coverage_replay_token: None,
+            actions: Vec::new(),
+            actions_dropped: 0,
+            actions_dropped_at_least: false,
+            actions_dropped_tags: BTreeSet::new(),
         };
         for seed in &out.seeds {
             let report = &seed.report;
@@ -438,6 +451,10 @@ impl<L: HostLink> SingleTest<L> {
                 out.coverage_verdict = report.coverage_verdict;
                 out.coverage_message = report.coverage_message.clone();
                 out.coverage_replay_token = report.coverage_replay_token.clone();
+                out.actions = report.actions.clone();
+                out.actions_dropped = report.actions_dropped;
+                out.actions_dropped_at_least = report.actions_dropped_at_least;
+                out.actions_dropped_tags = report.actions_dropped_tags.clone();
             }
         } else {
             let passing: Vec<usize> = out
@@ -459,6 +476,20 @@ impl<L: HostLink> SingleTest<L> {
             out.coverage_verdict = verdict;
             out.coverage_message = message;
             out.coverage_replay_token = token;
+            let parts: Vec<ActionMergePart> = out
+                .seeds
+                .iter()
+                .map(|s| ActionMergePart {
+                    actions: s.report.actions.clone(),
+                    dropped_tags: s.report.actions_dropped_tags.clone(),
+                    dropped_at_least: s.report.actions_dropped_at_least,
+                })
+                .collect();
+            let merged = merge_action_summaries(&parts);
+            out.actions_dropped = merged.dropped();
+            out.actions_dropped_at_least = merged.dropped_at_least;
+            out.actions = merged.actions;
+            out.actions_dropped_tags = merged.dropped_tags;
         }
         out
     }
@@ -474,7 +505,7 @@ impl<L: HostLink> SingleTest<L> {
         // The describe before open counts requests too: start both runs at 1.
         self.host.reset_request_ids();
         let (first, first_wire) =
-            capture_wire_hashes(|| replay_guided(&mut self.host, token, &guided));
+            capture_wire_hashes(twice, || replay_guided(&mut self.host, token, &guided));
         let first = first?;
         if !twice {
             return Ok(ReplayReport {
@@ -486,7 +517,7 @@ impl<L: HostLink> SingleTest<L> {
         }
         self.host.reset_request_ids();
         let (second, second_wire) =
-            capture_wire_hashes(|| replay_guided(&mut self.host, token, &guided));
+            capture_wire_hashes(true, || replay_guided(&mut self.host, token, &guided));
         let second = second?;
         let divergence = replay_divergence(&first, &second, &first_wire, &second_wire);
         let identical = if divergence.is_some() {
@@ -1049,8 +1080,112 @@ impl SystemTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_link::WIRE_REPLY_HASH_CALLS;
     use tear_mbt_core::guided::GuidedStep;
     use tear_mbt_core::tape_walk::TraceStep;
+    use tear_protocol::{decode_request, encode_reply, Limits, ReplyOutcome, Request};
+
+    #[derive(Default)]
+    struct ReplayLink {
+        reply: Vec<u8>,
+        replies: usize,
+        opens: usize,
+        act_whitespace: bool,
+    }
+
+    impl HostLink for ReplayLink {
+        fn start(&mut self, _: u64, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+            let (id, request) = decode_request(frame, Limits::default()).unwrap();
+            let mut reply = tear_protocol::Reply::quiet(id);
+            let result = match &request {
+                Request::Describe => Some(json!({"tests": [{"id": "wire", "hosts": ["app"]}]})),
+                Request::Open { .. } => {
+                    self.opens += 1;
+                    None
+                }
+                Request::Choices { .. } => {
+                    Some(json!({"choices": [{"weight": 1, "action": "go"}]}))
+                }
+                Request::Act { .. } => Some(json!(1)),
+                _ => None,
+            };
+            if let Some(result) = result {
+                reply.outcome =
+                    ReplyOutcome::Result(serde_json::value::to_raw_value(&result).unwrap());
+            }
+            self.reply = encode_reply(&reply).unwrap();
+            if self.opens.is_multiple_of(2) && matches!(request, Request::Act { .. }) {
+                if self.act_whitespace {
+                    // Leading whitespace is valid and ignored by the decoder.
+                    self.reply.insert(0, b' ');
+                } else {
+                    self.reply.extend_from_slice(b" \r\n");
+                }
+            }
+            Ok(())
+        }
+
+        fn recv(&mut self, _: Duration) -> Result<Vec<u8>, String> {
+            self.replies += 1;
+            Ok(std::mem::take(&mut self.reply))
+        }
+    }
+
+    #[test]
+    fn only_twice_replay_hashes_replies_even_inside_another_capture() {
+        let mut test = SingleTest::<ReplayLink>::new(LinkHost::new(ReplayLink::default()));
+        let cfg = BatchConfig {
+            runs: 1,
+            max_steps: 1,
+            ..BatchConfig::default()
+        };
+        WIRE_REPLY_HASH_CALLS.set(0);
+        let run = test.run(&cfg);
+        assert!(run.is_ok());
+        assert_eq!(run.total_steps, 1);
+        assert_eq!(WIRE_REPLY_HASH_CALLS.get(), 0, "batch hashed replies");
+        let token = run.last_replay_token.unwrap();
+
+        let (plain, outer) =
+            capture_wire_hashes(true, || test.replay(&cfg, &token, false).unwrap());
+        assert_eq!(plain.identical, None);
+        assert!(
+            outer.is_empty(),
+            "plain replay leaked into its parent capture"
+        );
+        assert_eq!(
+            WIRE_REPLY_HASH_CALLS.get(),
+            0,
+            "plain replay hashed replies"
+        );
+
+        let before = test.host().link().replies;
+        let twice = test.replay(&cfg, &token, true).unwrap();
+        assert_eq!(
+            twice.identical,
+            Some(true),
+            "trailing whitespace is ignored"
+        );
+        assert_eq!(
+            WIRE_REPLY_HASH_CALLS.get(),
+            test.host().link().replies - before
+        );
+
+        test.host_mut().link_mut().act_whitespace = true;
+        let twice = test.replay(&cfg, &token, true).unwrap();
+        assert_eq!(twice.identical, Some(false));
+        let divergence = twice.divergence.unwrap();
+        assert_eq!(divergence.field, "replyFrame");
+
+        let hashes = WIRE_REPLY_HASH_CALLS.get();
+        test.replay(&cfg, &token, false).unwrap();
+        assert!(test.run(&cfg).is_ok());
+        assert_eq!(WIRE_REPLY_HASH_CALLS.get(), hashes, "capture was left on");
+    }
 
     fn report() -> GuidedReport {
         GuidedReport {
@@ -1077,6 +1212,10 @@ mod tests {
             coverage_verdict: None,
             coverage_message: None,
             coverage_replay_token: None,
+            actions: Vec::new(),
+            actions_dropped: 0,
+            actions_dropped_at_least: false,
+            actions_dropped_tags: BTreeSet::new(),
         }
     }
 

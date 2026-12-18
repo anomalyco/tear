@@ -135,6 +135,24 @@ export const g = {
   },
 };
 
+const GEN_KINDS: Readonly<Record<GenDesc["kind"], true>> = {
+  const: true,
+  bool: true,
+  int: true,
+  string: true,
+  element: true,
+  oneOf: true,
+  frequency: true,
+  option: true,
+  array: true,
+  tuple: true,
+  object: true,
+};
+
 export function isGen(v: unknown): v is Gen<unknown> {
-  return typeof v === "object" && v !== null && "desc" in v && typeof (v as Gen<unknown>).desc === "object";
+  if (typeof v !== "object" || v === null || !("desc" in v)) return false;
+  const desc = (v as { desc: unknown }).desc;
+  if (typeof desc !== "object" || desc === null || Array.isArray(desc) || !("kind" in desc)) return false;
+  const kind = (desc as { kind: unknown }).kind;
+  return typeof kind === "string" && Object.prototype.hasOwnProperty.call(GEN_KINDS, kind);
 }

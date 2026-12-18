@@ -1,6 +1,6 @@
 {
   "name": "@anomaly/tear",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Deterministic simulation testing, model-based testing, property-based testing, and CLI for TypeScript",
   "type": "module",
   "license": "MIT",
@@ -168,12 +168,12 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@anomaly/tear-cli-linux-x64": "0.3.1",
-    "@anomaly/tear-cli-linux-arm64": "0.3.1",
-    "@anomaly/tear-cli-darwin-arm64": "0.3.1",
-    "@anomaly/tear-cli-darwin-x64": "0.3.1",
-    "@anomaly/tear-cli-win32-x64": "0.3.1",
-    "@anomaly/tear-cli-win32-arm64": "0.3.1"
+    "@anomaly/tear-cli-linux-x64": "0.4.0",
+    "@anomaly/tear-cli-linux-arm64": "0.4.0",
+    "@anomaly/tear-cli-darwin-arm64": "0.4.0",
+    "@anomaly/tear-cli-darwin-x64": "0.4.0",
+    "@anomaly/tear-cli-win32-x64": "0.4.0",
+    "@anomaly/tear-cli-win32-arm64": "0.4.0"
   },
   "peerDependencies": {
     "@jest/globals": ">=29.0.0",

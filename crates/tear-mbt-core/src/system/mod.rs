@@ -41,6 +41,7 @@ pub use run::{
 };
 pub use trial::{BootOutcome, StepCommand, StepNext, StepOutcome, SystemStepper};
 
+use crate::actions::{ActionSummary, ActionTally};
 use crate::assert_diff::FieldDiff;
 use crate::guided::{ActionWeight, BatchProgress, Masks, ProgressCallback, StopCallback};
 use crate::labels::{
@@ -54,7 +55,7 @@ use crate::test::{assert_operators, error_origin, known_bug_origin, Name};
 use run::SysPort;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tear_pbt_core::shrink::{CandidateOutcome, ShrinkConfig};
 use tear_pbt_core::{FailureOrigin, SplitMix64, TokenDecodeError};
 use tear_protocol::{CoverRequirement, Event, Label, ReplayDecision};
@@ -434,6 +435,14 @@ pub struct SystemReport {
     pub coverage_message: Option<String>,
     /// The first unmet cover label's witness token, when it has one.
     pub coverage_replay_token: Option<String>,
+    /// How often each choice action was offered and chosen over explored trials.
+    pub actions: Vec<ActionSummary>,
+    /// Distinct dropped action tags when the 256-tag cap was reached.
+    pub actions_dropped: usize,
+    /// The dropped count is a lower bound (the dropped-tag set filled).
+    pub actions_dropped_at_least: bool,
+    /// Distinct dropped action tag identities, kept for merging seeds.
+    pub actions_dropped_tags: BTreeSet<String>,
 }
 
 /// One de-framed wire part produced by a fake-service delivery step, for static test export.
@@ -729,6 +738,7 @@ pub struct SystemBatch {
     progress: Option<ProgressCallback>,
     labels: LabelAggregate,
     coverage: CoverageTracker,
+    actions: ActionTally,
 }
 
 impl SystemBatch {
@@ -763,6 +773,10 @@ impl SystemBatch {
                 coverage_verdict: None,
                 coverage_message: None,
                 coverage_replay_token: None,
+                actions: Vec::new(),
+                actions_dropped: 0,
+                actions_dropped_at_least: false,
+                actions_dropped_tags: BTreeSet::new(),
             },
             found: Vec::new(),
             stopped: false,
@@ -771,6 +785,7 @@ impl SystemBatch {
             progress: rc.progress.clone(),
             labels,
             coverage,
+            actions: ActionTally::new(),
         }
     }
 
@@ -820,6 +835,7 @@ impl SystemBatch {
     pub fn commit(&mut self, trial: BatchTrial) {
         assert!(self.takes(&trial), "trial {} is not the next", trial.run);
         let out = &trial.out;
+        self.actions.commit_trial(&out.actions);
         for ((stream, tag), n) in &out.points {
             let pct = matches!(
                 self.schedule.for_stream(stream),
@@ -976,6 +992,10 @@ async fn conclude(
     report.coverage_verdict = coverage.verdict;
     report.coverage_message = coverage.message;
     report.coverage_replay_token = coverage.replay_token;
+    report.actions = batch.actions.summaries();
+    report.actions_dropped = batch.actions.dropped();
+    report.actions_dropped_at_least = batch.actions.dropped_at_least();
+    report.actions_dropped_tags = batch.actions.dropped_tags().clone();
     if !batch.found.is_empty() {
         for t in &batch.found {
             let kind = t.out.failure.clone().expect("a failing trial");
@@ -1470,6 +1490,7 @@ mod tests {
                                 url: "http://b.tear.test/x".to_owned(),
                                 headers: Headers::new(),
                                 body: None,
+                                cf: false,
                             },
                         });
                         Ok(SystemAnswer::Host(reply))

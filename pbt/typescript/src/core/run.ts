@@ -223,7 +223,9 @@ export class CoreRun {
   /** Runs until the run needs something; frees the run when it's done. */
   next(): Need {
     const tag = NEED_TAGS[core.run_next(this.handle)]!;
-    const { words, msg } = receive();
+    // A trial need's message is read here, before any other call into the module, so it is not
+    // copied. Its words are still copied: the trial keeps them.
+    const { words, msg } = receive(tag === "trial");
     switch (tag) {
       case "done":
         this.free();

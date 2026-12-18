@@ -145,6 +145,112 @@ describe("XMLHttpRequest through the switch", () => {
       ["load", 200, "application/json", { rev: 4 }],
     ]);
   });
+
+  test("handles mid-stream reset and abort during LOADING without unhandled rejections", async () => {
+    type TestXHR = Record<string, unknown> & {
+      open(m: string, u: string): void;
+      send(b?: string): void;
+      abort(): void;
+    };
+    const makeClient = () => {
+      const log: unknown[] = [];
+      let current: TestXHR | null = null;
+      return track(
+        drive(
+          js<null, { kind: string }>({
+            runtime: builtins(),
+            start: () => null,
+            act: (_app, a) => {
+              if (a.kind === "send") {
+                const X = (globalThis as unknown as { XMLHttpRequest: new () => TestXHR }).XMLHttpRequest;
+                const x = new X();
+                current = x;
+                x.onreadystatechange = () => log.push(["state", x.readyState]);
+                x.onerror = () => log.push(["error", x.status]);
+                x.onabort = () => log.push(["abort", x.status]);
+                x.onloadend = () => log.push(["loadend"]);
+                x.open("GET", "http://server.tear.test/stream");
+                x.send();
+              }
+              if (a.kind === "abort") current?.abort();
+              return log.splice(0);
+            },
+          }),
+          "client",
+        ),
+      );
+    };
+
+    // Mid-stream server reset while reading the response body.
+    const h1 = makeClient();
+    ok(await h1.open());
+    ok(await h1.act({ kind: "send" }));
+    ok(await h1.deliver(msg.streamHead("client/0", "server", "client")));
+    ok(await h1.deliver(msg.reset("client/0", "server", "client", "cut")));
+    expect(ok(await h1.act({ kind: "log" })).result).toEqual([
+      ["state", 2],
+      ["state", 3],
+      ["state", 4],
+      ["error", 0],
+      ["loadend"],
+    ]);
+
+    // Caller abort() while the response body is LOADING.
+    const h2 = makeClient();
+    ok(await h2.open());
+    ok(await h2.act({ kind: "send" }));
+    ok(await h2.deliver(msg.streamHead("client/0", "server", "client")));
+    expect(ok(await h2.act({ kind: "abort" })).result).toEqual([
+      ["state", 2],
+      ["state", 3],
+      ["state", 4],
+      ["abort", 0],
+      ["loadend"],
+    ]);
+    expect(ok(await h2.act({ kind: "log" })).result).toEqual([]);
+
+    // Caller abort() synchronously from the HEADERS_RECEIVED (state 2) readystatechange handler.
+    const log3: unknown[] = [];
+    let state3 = 0;
+    const h3 = track(
+      drive(
+        js<null, { kind: string }>({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => {
+            if (a.kind === "send") {
+              const X = (globalThis as unknown as { XMLHttpRequest: new () => TestXHR }).XMLHttpRequest;
+              const x = new X();
+              x.onreadystatechange = () => {
+                state3 = x.readyState as number;
+                log3.push(["state", x.readyState]);
+                if (x.readyState === 2) x.abort();
+              };
+              x.onerror = () => log3.push(["error", x.status]);
+              x.onabort = () => log3.push(["abort", x.status]);
+              x.onloadend = () => log3.push(["loadend"]);
+              x.open("GET", "http://server.tear.test/stream");
+              x.send();
+            }
+            return { log: log3.splice(0), readyState: state3 };
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h3.open());
+    ok(await h3.act({ kind: "send" }));
+    ok(await h3.deliver(msg.streamHead("client/0", "server", "client")));
+    expect(ok(await h3.act({ kind: "log" })).result).toEqual({
+      log: [
+        ["state", 2],
+        ["state", 4],
+        ["abort", 0],
+        ["loadend"],
+      ],
+      readyState: 4,
+    });
+  });
 });
 
 type Mode = "buffered" | "sse" | "twice" | "destroy" | "hang";
@@ -351,6 +457,33 @@ describe("S1 SF-R1: an abort before the body is read sends nothing", () => {
     const r = ok(await h.act({}));
     expect(r.out).toEqual([]);
     expect(ok(await h.settle()).result).toEqual({ inFlight: 0, seen: ["AbortError"] });
+  });
+});
+
+describe("ServerResponse.end(chunk, cb)", () => {
+  test("invokes the completion callback once after finish", async () => {
+    const events: string[] = [];
+    const h = track(
+      drive(
+        js<null, unknown>({
+          runtime: builtins(),
+          start: async () => {
+            const http = await import("node:http");
+            const server = http.createServer((_req, res) => {
+              res.on("finish", () => events.push("finish"));
+              res.end("hello", () => events.push("cb"));
+            });
+            server.listen(80);
+            return null;
+          },
+          observe: () => events.slice(),
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/")));
+    expect(ok(await h.settle()).result).toEqual(["finish", "cb"]);
   });
 });
 

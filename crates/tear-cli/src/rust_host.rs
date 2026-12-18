@@ -4,6 +4,7 @@
 use crate::output::{err, CliError, CliResult};
 use crate::ts_worker::display_path;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -255,6 +256,20 @@ fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
 /// Whether every binary is fresh against `target_dir`, which cargo built it into.
 fn bins_are_fresh_in(manifest: &Path, target_dir: &Path, bins: &[PathBuf]) -> bool {
     let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+    // Cargo writes its outputs under the target dir as given, so that is what its list names.
+    let listed = |p: &Path| p.starts_with(target_dir);
+    // The walk of a listed directory meets canonical paths, though, and `CARGO_TARGET_DIR` may
+    // reach the target dir through a symlink (`/tmp` on macOS), or be one: it stops at the
+    // target dir under either spelling. Only that directory: a listed input directory can sit
+    // under where it resolves to, as a path dependency in a linked target dir's tree does.
+    let mut target = vec![target_dir.to_path_buf()];
+    target.extend(fs::canonicalize(target_dir).ok());
+    let is_target = |p: &Path| target.iter().any(|t| p == t);
+    // A listed path that is the target dir, named another way (`rerun-if-changed=target` under a
+    // symlinked parent, or a link to it), is not an input either.
+    let names_target =
+        |p: &Path| is_target(p) || fs::canonicalize(p).is_ok_and(|real| is_target(&real));
+    let input = |p: &Path| !listed(p) && !names_target(p);
     // Cargo's list leaves out the manifest, and a build script's inputs when it names none:
     // cargo then reruns it for any change in the package, so the crate's `src/` is watched.
     // The lockfile is not: a touch that keeps its content builds nothing, so the binary would
@@ -262,26 +277,48 @@ fn bins_are_fresh_in(manifest: &Path, target_dir: &Path, bins: &[PathBuf]) -> bo
     let mut own = vec![manifest.to_path_buf()];
     own.extend(Some(dir.join("src")).filter(|src| src.is_dir()));
     bins.iter().all(|bin| {
-        let Some(built) = newest_mtime(bin, target_dir) else {
+        let Some(built) = newest_mtime(bin, &is_target) else {
             return false;
         };
         let Ok(dep_info) = fs::read_to_string(bin.with_extension("d")) else {
             return false;
         };
         let read = dep_info_paths(&dep_info);
-        read.iter()
-            .any(|p| p.starts_with(dir) && !p.starts_with(target_dir))
+        read.iter().any(|p| p.starts_with(dir) && input(p))
             && read
                 .iter()
                 .chain(&own)
-                .filter(|p| !p.starts_with(target_dir))
-                .all(|p| newest_mtime(p, target_dir).is_some_and(|t| t <= built))
+                .filter(|p| input(p))
+                .all(|p| newest_mtime(p, &is_target).is_some_and(|t| t <= built))
     })
 }
 
-/// A file's mtime, or for a directory the newest of its own and everything inside it but
-/// `skip` (the target directory, which cargo writes to).
-fn newest_mtime(path: &Path, skip: &Path) -> Option<SystemTime> {
+/// A file's mtime, or for a directory the newest of its own and everything inside it but the
+/// directories `skip` matches (the target directory, which cargo writes to). The directory
+/// and each symlink in it are walked by the path they resolve to, so a target dir under a
+/// link is matched as well, and each directory is walked once however many links reach it:
+/// a cycle ends, and so does a tree that links to the same directory from many places. More
+/// than [`MAX_LINK_DEPTH`] links deep is never fresh, as when the OS refused the path.
+fn newest_mtime(path: &Path, skip: &impl Fn(&Path) -> bool) -> Option<SystemTime> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return meta.modified().ok();
+    }
+    let real = fs::canonicalize(path).ok()?;
+    newest_mtime_within(&real, skip, &mut HashSet::from([real.clone()]), 0)
+}
+
+/// How many links deep [`newest_mtime`] follows: the symlink limit macOS and Linux resolve a
+/// path through (`MAXSYMLINKS`, `ELOOP`).
+const MAX_LINK_DEPTH: usize = 32;
+
+/// [`newest_mtime`] for a canonical `path`, `links` deep, past the directories in `walked`.
+fn newest_mtime_within(
+    path: &Path,
+    skip: &impl Fn(&Path) -> bool,
+    walked: &mut HashSet<PathBuf>,
+    links: usize,
+) -> Option<SystemTime> {
     let meta = fs::metadata(path).ok()?;
     let own = meta.modified().ok()?;
     if !meta.is_dir() {
@@ -289,10 +326,25 @@ fn newest_mtime(path: &Path, skip: &Path) -> Option<SystemTime> {
     }
     let mut newest = own;
     for entry in fs::read_dir(path).ok()?.flatten() {
-        if entry.path().starts_with(skip) {
+        let path = entry.path();
+        if skip(&path) {
             continue;
         }
-        newest = newest.max(newest_mtime(&entry.path(), skip)?);
+        let kind = entry.file_type().ok()?;
+        if !kind.is_symlink() {
+            if !kind.is_dir() || walked.insert(path.clone()) {
+                newest = newest.max(newest_mtime_within(&path, skip, walked, links)?);
+            }
+            continue;
+        }
+        let real = fs::canonicalize(&path).ok()?;
+        if skip(&real) || !walked.insert(real.clone()) {
+            continue;
+        }
+        if links == MAX_LINK_DEPTH {
+            return None;
+        }
+        newest = newest.max(newest_mtime_within(&real, skip, walked, links + 1)?);
     }
     Some(newest)
 }
@@ -540,6 +592,334 @@ mod tests {
             &target_dir,
             std::slice::from_ref(&bin)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_crate_root_does_not_watch_a_symlinked_target_dir() {
+        use std::os::unix::fs::symlink;
+        // The crate is read from its canonical path, as `CrateHost::load` does.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        symlink(&root, root.join("link")).unwrap();
+        // `CARGO_TARGET_DIR` through a symlinked parent (`/tmp` on macOS); a target dir that is
+        // itself a symlink to a build cache in the crate ("b") or beside it ("c", with the
+        // symlinked parent too); a chain, `target -> cache-link -> ../build-cache` ("d"); and a
+        // target dir under a symlink in the crate, `cache -> ../shared` with `cache/out` ("e").
+        for (name, through_link) in [
+            ("a", true),
+            ("b", false),
+            ("c", true),
+            ("d", false),
+            ("e", true),
+        ] {
+            let host = root.join(name).join("host");
+            let src = write_at(&host.join("src/main.rs"), "", at(100));
+            let manifest = write_at(&host.join("Cargo.toml"), "", at(100));
+            let real = match name {
+                "a" => host.join("target"),
+                "b" => host.join("build-cache"),
+                "e" => root.join(name).join("shared/out"),
+                _ => root.join(name).join("build-cache"),
+            };
+            fs::create_dir_all(&real).unwrap();
+            match name {
+                "b" | "c" => symlink(&real, host.join("target")).unwrap(),
+                "d" => {
+                    symlink(&real, host.join("cache-link")).unwrap();
+                    symlink(host.join("cache-link"), host.join("target")).unwrap();
+                }
+                "e" => symlink(real.parent().unwrap(), host.join("cache")).unwrap(),
+                _ => {}
+            }
+            let in_crate = if name == "e" {
+                "host/cache/out"
+            } else {
+                "host/target"
+            };
+            let target_dir = if through_link {
+                root.join("link").join(name).join(in_crate)
+            } else {
+                root.join(name).join(in_crate)
+            };
+            let bin = write_at(&target_dir.join("debug/host"), "", at(300));
+            write_at(
+                &bin.with_extension("d"),
+                &format!("{}: {} {}\n", bin.display(), host.display(), src.display()),
+                at(300),
+            );
+            // Cargo writes these into the target dir after linking.
+            write_at(&real.join("CACHEDIR.TAG"), "", at(400));
+            set_mtime(&host, at(100));
+            if name == "e" {
+                set_mtime(real.parent().unwrap(), at(100));
+            }
+            assert!(
+                bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+                "{name}: files cargo writes into a symlinked target dir are not inputs"
+            );
+            if name == "e" {
+                // The rest of the linked directory is still the crate's.
+                write_at(&real.with_file_name("inputs/data.txt"), "", at(450));
+                assert!(
+                    !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+                    "e: a file beside the target dir under the link still rebuilds"
+                );
+            }
+
+            write_at(&src, "fn main() {}", at(500));
+            assert!(
+                !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+                "{name}: a source edit still rebuilds"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cycle_in_a_listed_directory_ends_and_still_sees_edits() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        // A link to its own crate, and a directory beside it that links back.
+        for (name, links) in [
+            ("self", &[("host/up", "host")][..]),
+            (
+                "pair",
+                &[("host/other", "other"), ("other/back", "host")][..],
+            ),
+        ] {
+            let host = root.join(name).join("host");
+            let src = write_at(&host.join("src/main.rs"), "", at(100));
+            let manifest = write_at(&host.join("Cargo.toml"), "", at(100));
+            let other = write_at(&root.join(name).join("other/notes.txt"), "", at(100));
+            for (link, to) in links {
+                symlink(root.join(name).join(to), root.join(name).join(link)).unwrap();
+            }
+            let target_dir = host.join("target");
+            let bin = write_at(&target_dir.join("debug/host"), "", at(300));
+            write_at(
+                &bin.with_extension("d"),
+                &format!("{}: {} {}\n", bin.display(), host.display(), src.display()),
+                at(300),
+            );
+            set_mtime(&host, at(100));
+            set_mtime(other.parent().unwrap(), at(100));
+            assert!(
+                bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+                "{name}: the walk ends at a cycle"
+            );
+            // "pair" reaches `other` only through its link.
+            let edited = if name == "pair" { &other } else { &src };
+            write_at(edited, "edited", at(500));
+            assert!(
+                !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+                "{name}: an edit inside a cycle still rebuilds"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_path_that_resolves_to_the_target_dir_is_not_an_input() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        symlink(&root, root.join("link")).unwrap();
+        // `rerun-if-changed=target`, listed by the crate's real path while `CARGO_TARGET_DIR`
+        // goes through a symlinked parent ("target"); and a listed link, `out -> target`, that
+        // resolves to the target dir ("link").
+        for (name, listed) in [("target", "target"), ("link", "out")] {
+            let host = root.join(name).join("host");
+            let src = write_at(&host.join("src/main.rs"), "", at(100));
+            let manifest = write_at(&host.join("Cargo.toml"), "", at(100));
+            let target_dir = root.join("link").join(name).join("host/target");
+            let bin = write_at(&target_dir.join("debug/host"), "", at(300));
+            if listed == "out" {
+                symlink(host.join("target"), host.join("out")).unwrap();
+            }
+            write_at(
+                &bin.with_extension("d"),
+                &format!(
+                    "{}: {} {}\n",
+                    bin.display(),
+                    host.join(listed).display(),
+                    src.display()
+                ),
+                at(300),
+            );
+            // Cargo writes these into the target dir after linking.
+            write_at(&host.join("target/CACHEDIR.TAG"), "", at(400));
+            assert!(
+                bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+                "{name}: a listed path that is the target dir is not an input"
+            );
+
+            write_at(&src, "fn main() {}", at(500));
+            assert!(
+                !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+                "{name}: a source edit still rebuilds"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_source_under_the_resolved_target_dir_is_still_watched() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        // `target -> ../shared`, with a path dependency in `shared/step` that cargo lists, and
+        // the `assets` directory its build script names with `rerun-if-changed`.
+        let host = root.join("host");
+        let src = write_at(&host.join("src/main.rs"), "", at(100));
+        let manifest = write_at(&host.join("Cargo.toml"), "", at(100));
+        let step = write_at(&root.join("shared/step/src/lib.rs"), "", at(100));
+        let data = write_at(&root.join("shared/step/assets/data.txt"), "", at(100));
+        symlink(root.join("shared"), host.join("target")).unwrap();
+        let target_dir = host.join("target");
+        let bin = write_at(&target_dir.join("debug/host"), "", at(300));
+        write_at(
+            &bin.with_extension("d"),
+            &format!(
+                "{}: {} {} {} {}\n",
+                bin.display(),
+                host.display(),
+                src.display(),
+                step.display(),
+                data.parent().unwrap().display()
+            ),
+            at(300),
+        );
+        set_mtime(&host, at(100));
+        assert!(bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
+
+        // Edited in place: the file is newer, its directory is not.
+        write_at(&data, "edited", at(500));
+        set_mtime(data.parent().unwrap(), at(100));
+        assert!(
+            !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+            "an edit in a listed directory rebuilds, wherever the target dir resolves to"
+        );
+        write_at(&data, "edited", at(100));
+        set_mtime(data.parent().unwrap(), at(100));
+        assert!(bins_are_fresh_in(
+            &manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
+
+        write_at(&step, "pub const STEP: u64 = 2;", at(500));
+        assert!(
+            !bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+            "an edited path dependency rebuilds, wherever the target dir resolves to"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_symlinked_directory_does_not_watch_the_target_dir_under_it() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        // `rerun-if-changed=cache` with `cache -> ../shared`, building into `shared/out`.
+        let host = root.join("host");
+        let src = write_at(&host.join("src/main.rs"), "", at(100));
+        let manifest = write_at(&host.join("Cargo.toml"), "", at(100));
+        let target_dir = root.join("shared/out");
+        let bin = write_at(&target_dir.join("debug/host"), "", at(300));
+        symlink(root.join("shared"), host.join("cache")).unwrap();
+        write_at(
+            &bin.with_extension("d"),
+            &format!(
+                "{}: {} {}\n",
+                bin.display(),
+                host.join("cache").display(),
+                src.display()
+            ),
+            at(300),
+        );
+        write_at(&target_dir.join("CACHEDIR.TAG"), "", at(400));
+        set_mtime(&root.join("shared"), at(100));
+        set_mtime(&host, at(100));
+        assert!(
+            bins_are_fresh_in(&manifest, &target_dir, std::slice::from_ref(&bin)),
+            "the listed link is walked by its real path, so the target dir under it is skipped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_many_links_reach_is_walked_once() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        // Each level links twice to the next: walked link by link, that is 2^30 visits of the
+        // last level.
+        let levels = 30;
+        let file = write_at(&root.join(format!("d{levels}/file")), "", at(100));
+        for level in 0..levels {
+            let dir = root.join(format!("d{level}"));
+            fs::create_dir_all(&dir).unwrap();
+            for name in ["a", "b"] {
+                symlink(root.join(format!("d{}", level + 1)), dir.join(name)).unwrap();
+            }
+            set_mtime(&dir, at(100));
+        }
+        let skip = |_: &Path| false;
+        assert_eq!(newest_mtime(&root.join("d0"), &skip), Some(at(100)));
+        write_at(&file, "", at(500));
+        assert_eq!(newest_mtime(&root.join("d0"), &skip), Some(at(500)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_a_link_and_its_parent_both_reach_is_walked_once() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        // `d/d/d/...`, each level also holding `alias -> d` beside its child.
+        let levels = 30;
+        let mut dir = root.join("top");
+        for _ in 0..levels {
+            fs::create_dir_all(dir.join("d")).unwrap();
+            symlink(dir.join("d"), dir.join("alias")).unwrap();
+            dir = dir.join("d");
+        }
+        let seen = std::cell::Cell::new(0);
+        let skip = |_: &Path| {
+            seen.set(seen.get() + 1);
+            false
+        };
+        assert!(newest_mtime(&root.join("top"), &skip).is_some());
+        // Each level once: its child, and its link and where that resolves to. Walked again
+        // per link, that is levels^2 / 2.
+        assert_eq!(seen.get(), 3 * levels);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_more_links_deep_than_the_os_follows_is_never_fresh() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        // `l0/next -> l1`, `l1/next -> l2`, ...: thousands deep would overflow the stack.
+        let chain = |name: &str, len: usize| {
+            for i in 0..len {
+                let dir = root.join(format!("{name}{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                symlink(root.join(format!("{name}{}", i + 1)), dir.join("next")).unwrap();
+            }
+            write_at(&root.join(format!("{name}{len}/file")), "", at(100));
+            root.join(format!("{name}0"))
+        };
+        let skip = |_: &Path| false;
+        assert!(newest_mtime(&chain("ok", MAX_LINK_DEPTH), &skip).is_some());
+        assert_eq!(newest_mtime(&chain("deep", 5000), &skip), None);
     }
 
     #[test]

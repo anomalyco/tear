@@ -5,6 +5,7 @@ use super::fabric::{Fabric, ReadyItem, Unhooked};
 use super::message::{HostError, HostErrorKind, HostReply};
 use super::run::{SysPort, SystemNeed, TurnItem};
 use super::{ExportServiceStep, SystemExportStep, SystemFailureKind, SystemRunConfig, SystemStep};
+use crate::actions::TrialActions;
 use crate::guided::types::Masks;
 use crate::labels::CheckPoint;
 use crate::schedule::{
@@ -77,6 +78,7 @@ pub(crate) struct TrialOut {
     pub stop_batch: bool,
     pub check_points: Vec<CheckPoint>,
     pub boot_labels: Vec<Label>,
+    pub actions: TrialActions,
 }
 
 /// A send that went pending: its reply is delivered when its done entry arrives.
@@ -474,17 +476,6 @@ impl<'a> Trial<'a> {
                 timer_firings = timer_firings.saturating_add(1);
                 self.fabric.note_timers(&node);
             }
-            let data = match &msg {
-                Some(m) => json!({
-                    "seq": m.seq, "conn": m.conn, "from": m.from, "to": m.to,
-                    "kind": m.kind.name(), "payloads": m.kind.json_payloads(),
-                }),
-                None => json!({ "seq": item.seq(), "kind": "timers", "to": node, "payloads": [] }),
-            };
-            if self.capture_trace {
-                self.fabric.note_op("delivery", data.clone());
-            }
-            let _ = data;
             self.touched.insert(node.clone());
             let host = self.fabric.host_of(&node).unwrap_or_default().to_owned();
             let schedules = self.node_schedules(&node);
@@ -1665,6 +1656,8 @@ pub(crate) async fn run_trial(
     let capture: Capture = capture.into();
     let mut trial = Trial::new(port, sys, rc, seed, capture);
     let explicit_replay = matches!(&source, Source::Replay { .. });
+    let exploring = matches!(source, Source::Explore { .. });
+    let mut actions = TrialActions::default();
     let (frames, what, max_steps) = match &source {
         Source::Explore {
             max_steps, points, ..
@@ -1708,6 +1701,7 @@ pub(crate) async fn run_trial(
             stop_batch: false,
             check_points: Vec::new(),
             boot_labels: Vec::new(),
+            actions: TrialActions::default(),
         };
     }
 
@@ -1810,6 +1804,9 @@ pub(crate) async fn run_trial(
             }
             break;
         };
+        if exploring {
+            actions.record_step(&drawable, &frame);
+        }
         let action = match trace_step {
             TraceStep::Action(a) => a,
             TraceStep::Round { .. } => {
@@ -1974,6 +1971,7 @@ pub(crate) async fn run_trial(
         stop_batch: trial.stop_batch,
         check_points: trial.check_points,
         boot_labels: trial.boot_labels,
+        actions,
     }
 }
 

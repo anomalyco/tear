@@ -259,6 +259,7 @@ class ShrinkResult:
     best_value: Any
     trials: int
     secondary: Dict[Tuple[str, str, str], Tuple[Any, Any]] = field(default_factory=dict)
+    duplicates: int = 0
 
 
 def shrink_plain(
@@ -276,18 +277,27 @@ def shrink_plain(
         tuple((a.value, a.width, a.shrink_toward) for a in best_tape.atoms)
     }
     trials = 0
+    duplicates = 0
     stalls = 0
     secondary: Dict[Tuple[str, str, str], Tuple[PlainTape, Any]] = {}
+    # Duplicate proposals charge neither trials nor stalls (no property
+    # run happens for them), but the candidate was still constructed, so
+    # they share a separate budget: four per allowed trial and twenty per
+    # allowed stall, matching the Rust core. Without it, a pass over a
+    # tape with many identical elements constructs a fresh candidate per
+    # position per chunk and the work grows with the input size alone.
+    duplicate_budget = max(4 * max_trials, 20 * max_stalls)
 
     def budget_ok() -> bool:
-        return trials < max_trials and stalls < max_stalls
+        return trials < max_trials and stalls < max_stalls and duplicates < duplicate_budget
 
     def try_atoms(cand_atoms: List[ChoiceAtom]) -> bool:
-        nonlocal best_tape, best_val, best_k, trials, stalls
+        nonlocal best_tape, best_val, best_k, trials, duplicates, stalls
         if not budget_ok():
             return False
         sig = tuple((a.value, a.width, a.shrink_toward) for a in cand_atoms)
         if sig in seen:
+            duplicates += 1
             return False
         seen.add(sig)
         trials += 1
@@ -336,7 +346,23 @@ def shrink_plain(
             for col, elems in _direct_collection_elems(best_tape.spans):
                 for chunk in _build_halving_chunks(len(elems)):
                     i = len(elems) - chunk
+                    # Deleted atom interval of the previous position in
+                    # this scan. When the gap slices match, this splice
+                    # equals the previous one (the suffix is shared), so
+                    # its candidate is already seen and would be rejected
+                    # without running: skip constructing it. The tape
+                    # does not change during the scan unless accepted.
+                    prev_del = None
                     while i >= 0 and budget_ok():
+                        cur_del = (elems[i].start, elems[i + chunk - 1].end)
+                        if prev_del is not None and (
+                            best_tape.atoms[cur_del[0] : prev_del[0]]
+                            == best_tape.atoms[cur_del[1] : prev_del[1]]
+                        ):
+                            prev_del = cur_del
+                            i -= 1
+                            continue
+                        prev_del = cur_del
                         cand = _delete_elems_candidate(best_tape.atoms, col, elems, i, chunk)
                         if try_atoms(cand):
                             col_changed = True
@@ -371,4 +397,6 @@ def shrink_plain(
         if best_k == prev_k:
             break
 
-    return ShrinkResult(best_tape=best_tape, best_value=best_val, trials=trials, secondary=secondary)
+    return ShrinkResult(
+        best_tape=best_tape, best_value=best_val, trials=trials, secondary=secondary, duplicates=duplicates
+    )

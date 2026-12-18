@@ -11,3 +11,11 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 tear-host = { path = "../../crates/tear-host" }
 tempfile = "3"
+
+# tear test builds the host in the dev profile; the host-protocol crates it serves through run
+# optimized, so a long run spends its time in the app, not in JSON. This crate keeps the dev profile.
+[profile.dev.package.tear-host]
+opt-level = 3
+
+[profile.dev.package.tear-protocol]
+opt-level = 3

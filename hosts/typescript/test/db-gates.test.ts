@@ -1235,6 +1235,8 @@ describe("summarizeSql", () => {
       ["SELECT * FROM accounts", "SELECT accounts"],
       ["select id from accounts where id = 7", "SELECT accounts"],
       ["SELECT * FROM `accounts` FOR UPDATE", "SELECT accounts FOR UPDATE"],
+      ["SELECT * FROM `t\\` FOR UPDATE", "SELECT t\\ FOR UPDATE"],
+      ["SELECT * FROM `a\\`.`b` WHERE x = 'FROM nope'", "SELECT b"],
       ["SELECT * FROM `shop`.`accounts` WHERE x = 'FROM nope'", "SELECT accounts"],
       ['SELECT * FROM "weird table"', "SELECT weird table"],
       ["SELECT * FROM accounts FOR SHARE", "SELECT accounts FOR SHARE"],

@@ -22,7 +22,8 @@ export type LlmAction = { call: string; part: ReplyPart };
 export type EnvAction =
   | { kind: "hold"; link: "client>server" }
   | { kind: "release"; link: "client>server" }
-  | { kind: "advance"; by: { ms: number } };
+  | { kind: "advance"; by: { ms: number } }
+  | { kind: "restart"; host: string };
 
 export type Act = { client: ClientAction } | { llm: LlmAction } | { env: EnvAction };
 

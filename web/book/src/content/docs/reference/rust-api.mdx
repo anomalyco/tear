@@ -308,6 +308,16 @@ fn main() {
 
 `tear test path/to/Cargo.toml` builds the crate's binary and runs it; `tear test --host '<cmd>'` runs any command. `serve_tests_on` and `serve_tests_on_chunked` serve over any reader and writer, for an embedder or a test.
 
+`tear test` builds the crate in Cargo's dev profile, so the host keeps its debug assertions and overflow checks. Every step decodes and encodes host-protocol frames; unoptimized, that JSON work can take most of a long run. Optimizing only tear's crates keeps your code in the dev profile; on tear's `counter` and `stream-race` examples it cut the host's instructions retired by more than half and a long run's CPU time by about a third, and the first build of a fresh target takes longer. Add this to the manifest of the workspace the host builds in (`tear init --kind host --lang rust` writes the `tear-protocol` part):
+
+```toml title="Cargo.toml"
+[profile.dev.package.tear-host]
+opt-level = 3
+
+[profile.dev.package.tear-protocol]
+opt-level = 3
+```
+
 ## A complete test
 
 {/* check: rust-test */}

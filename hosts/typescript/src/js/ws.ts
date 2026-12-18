@@ -423,7 +423,15 @@ export class WsSocket extends EventEmitter {
   send(data: Frame, opts?: unknown, cb?: (err?: Error) => void): void {
     const done = typeof opts === "function" ? (opts as (err?: Error) => void) : cb;
     const binary = typeof opts === "object" && opts !== null ? (opts as { binary?: boolean }).binary : undefined;
-    const frame = binary === false && typeof data !== "string" ? Buffer.from(data as ArrayBuffer).toString() : data;
+    let frame: Frame = data;
+    if (binary === false && typeof data !== "string") {
+      const buf = ArrayBuffer.isView(data)
+        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+        : Buffer.from(data);
+      frame = buf.toString("utf8");
+    } else if (binary === true && typeof data === "string") {
+      frame = Buffer.from(data, "utf8");
+    }
     this.inner.send(frame);
     if (done !== undefined) queueMicrotask(() => done());
   }

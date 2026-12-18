@@ -6,6 +6,101 @@ use crate::tape::{ChoiceAtom, Span, SpanKind};
 ///
 /// Of two collections with the same atom range, the later one in pre-order is the inner one.
 pub fn direct_collection_elems(spans: &[Span]) -> Vec<(Span, Vec<Span>)> {
+    let Some(first) = spans
+        .iter()
+        .position(|span| span.kind == SpanKind::Collection)
+    else {
+        return Vec::new();
+    };
+    let col = spans[first];
+    if col.start <= col.end
+        && !spans[first + 1..]
+            .iter()
+            .any(|span| span.kind == SpanKind::Collection)
+    {
+        let elems: Vec<_> = spans
+            .iter()
+            .copied()
+            .filter(|s| s.kind == SpanKind::Elem && col.start <= s.start && s.end <= col.end)
+            .collect();
+        return if elems.is_empty() {
+            Vec::new()
+        } else {
+            vec![(col, elems)]
+        };
+    }
+
+    preorder_collection_elems(spans).unwrap_or_else(|| collection_elems_by_containment(spans))
+}
+
+type CollectionGroups = Vec<(Span, Vec<Span>)>;
+
+/// Linear on preorder spans with nonempty elements. Equal positive ranges form one run after
+/// ignoring wrappers and empty collections. The whole run belongs to its last Collection, even
+/// when an Elem precedes that Collection in the tape.
+fn preorder_collection_elems(spans: &[Span]) -> Option<CollectionGroups> {
+    let mut relevant = spans
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.kind == SpanKind::Elem || (s.kind == SpanKind::Collection && s.start != s.end)
+        })
+        .peekable();
+    let mut groups = Vec::new();
+    // Each open range stores its end and the nearest collection's group index.
+    let mut open: Vec<(u32, Option<usize>)> = Vec::new();
+    let mut previous_start = 0;
+    while let Some(span) = relevant.next() {
+        if span.start >= span.end || span.start < previous_start {
+            return None;
+        }
+        previous_start = span.start;
+        while open.last().is_some_and(|&(end, _)| end <= span.start) {
+            open.pop();
+        }
+        let mut owner = None;
+        if let Some(&(end, parent)) = open.last() {
+            if span.end > end {
+                return None;
+            }
+            owner = parent;
+        }
+
+        let mut collection = span.kind == SpanKind::Collection;
+        let mut elem_count = usize::from(span.kind == SpanKind::Elem);
+        while let Some(equal) = relevant.next_if(|s| s.start == span.start && s.end == span.end) {
+            collection |= equal.kind == SpanKind::Collection;
+            elem_count += usize::from(equal.kind == SpanKind::Elem);
+        }
+        if collection {
+            owner = Some(groups.len());
+            groups.push((
+                Span {
+                    kind: SpanKind::Collection,
+                    ..span
+                },
+                Vec::new(),
+            ));
+        }
+        if let Some(index) = owner {
+            let elems = &mut groups[index].1;
+            elems.resize(
+                elems.len() + elem_count,
+                Span {
+                    kind: SpanKind::Elem,
+                    ..span
+                },
+            );
+        }
+        open.push((span.end, owner));
+    }
+    groups.retain(|(_, elems)| !elems.is_empty());
+    Some(groups)
+}
+
+/// Empty elements can belong to collections on both sides of their boundary. Callers can also
+/// provide non-preorder spans through the public helper, so keep the range rule in those cases.
+fn collection_elems_by_containment(spans: &[Span]) -> CollectionGroups {
     let cols: Vec<(usize, Span)> = spans
         .iter()
         .copied()
@@ -68,6 +163,33 @@ pub fn delete_elems_candidate(
         cand.extend_from_slice(&atoms[del_end..]);
     }
     cand
+}
+
+/// Whether deleting the interval `cur` from `tape` yields the same
+/// candidate as deleting the interval `prev` did, where `prev` was the
+/// immediately preceding position of the same delete scan (so
+/// `prev.0 >= cur.0` and `prev.1 >= cur.1`, and the tape has not changed
+/// between the two positions).
+///
+/// Both candidates are `tape` with one interval spliced out (plus, for a
+/// full collection, the same terminator atom at the same collection end).
+/// Writing `d = prev.0 - cur.0`, the two splices are equal exactly when
+/// `tape[cur.0..prev.0] == tape[cur.1..prev.1]`: the suffix after `prev.1`
+/// is shared, and the middle segment of the earlier deletion aligns with
+/// the head of the later one. In particular the deleted intervals must
+/// have the same length, which the slice lengths already require. The
+/// comparison touches only the gap between the two positions, so a scan
+/// over one collection costs O(collection length) of comparisons in
+/// total, however many positions repeat a candidate. When this holds,
+/// the earlier candidate is already in the session's seen set, so the
+/// later one would be rejected as a duplicate without running: skipping
+/// its construction cannot change the shrink outcome.
+pub fn delete_candidate_matches<T: PartialEq>(
+    tape: &[T],
+    prev: (usize, usize),
+    cur: (usize, usize),
+) -> bool {
+    tape[cur.0..prev.0] == tape[cur.1..prev.1]
 }
 
 /// Builds adaptive halving chunk sizes [m / 2, ..., 1] (§6.2 Pass 1 & Pass 3).
@@ -168,6 +290,68 @@ async fn ray_bsearch(slot: &mut impl AtomSlot) {
             hi = c_after.value.abs_diff(c_after.shrink_toward);
         } else {
             lo = mid + 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen::{i64_range, unique_vec, vec};
+    use crate::{ChoiceSource, SplitMix64};
+
+    #[test]
+    fn collection_groups_match_containment_after_explore_and_replay() {
+        let generator = vec(unique_vec(i64_range(0..=5), 0..=5), 3..=12);
+        for seed in 0..64 {
+            let mut source = ChoiceSource::exploring(SplitMix64::new(seed), true);
+            let value = generator.draw_arg(&mut source).unwrap();
+            let tape = source.finish();
+            let mut replay = ChoiceSource::replaying(tape.clone());
+            assert_eq!(generator.draw_arg(&mut replay).unwrap(), value);
+            for tape in [tape, replay.finish()] {
+                // Ordinary generator tapes must not need the containment fallback.
+                assert_eq!(
+                    preorder_collection_elems(&tape.spans),
+                    Some(collection_elems_by_containment(&tape.spans)),
+                    "seed {seed}"
+                );
+            }
+        }
+    }
+
+    fn deleted(tape: &[u64], interval: (usize, usize)) -> Vec<u64> {
+        tape[..interval.0]
+            .iter()
+            .chain(&tape[interval.1..])
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn delete_candidate_matches_agrees_with_splice_equality() {
+        let tapes: Vec<Vec<u64>> = vec![
+            vec![7, 7, 7, 7, 7],
+            vec![1, 9, 1, 9],
+            vec![1, 2, 3, 1, 2, 3],
+            vec![5, 5, 1, 5, 5],
+            vec![1, 1, 2, 1, 1],
+        ];
+        for tape in &tapes {
+            for chunk in 1..=tape.len() {
+                let mut prev: Option<(usize, usize)> = None;
+                for start in (0..=tape.len() - chunk).rev() {
+                    let cur = (start, start + chunk);
+                    if let Some(prev) = prev {
+                        assert_eq!(
+                            delete_candidate_matches(tape, prev, cur),
+                            deleted(tape, prev) == deleted(tape, cur),
+                            "tape {tape:?} prev {prev:?} cur {cur:?}"
+                        );
+                    }
+                    prev = Some(cur);
+                }
+            }
         }
     }
 }

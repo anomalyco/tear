@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { ChoiceAtom, SpanKind } from "../src/engine/atom.ts";
 import { ChoiceRng, MASK64, TAG_RUN_INDEX, deriveSubseed, mix64 } from "../src/core/prng.ts";
-import { core, u64 } from "../src/core/wasm.ts";
+import { encodeToken } from "../src/core/token.ts";
+import { core, receive, u64 } from "../src/core/wasm.ts";
 import { ChoiceSource, OverrunAbortError } from "../src/engine/source.ts";
 import { MAX_TAPE_ATOMS, MAX_TAPE_SPANS, PlainTape } from "../src/engine/tape.ts";
 
@@ -217,5 +218,24 @@ describe("PlainTape & ChoiceSource", () => {
         })),
       }),
     ).toThrow(/MAX_TAPE_SPANS/);
+  });
+});
+
+describe("The module's output area", () => {
+  test("receive() copies the words and the message; a borrowed message reads the area in place", () => {
+    core.prng_fill(1n, 4);
+    const words = receive().words;
+    const first = [...words];
+    core.prng_fill(2n, 4);
+    expect([...words]).toEqual(first);
+    expect([...receive().words]).not.toEqual(first);
+
+    const token = encodeToken(1n, new PlainTape([], []));
+    const at = core.out_ptr() + 12; // No words; the message is a string: its length, then its bytes.
+    const copied = receive().msg;
+    const borrowed = receive(true).msg;
+    new Uint8Array(core.memory.buffer)[at] = 0x58; // "X", with no call into the module in between.
+    expect(copied.str()).toBe(token);
+    expect(borrowed.str()).toBe("X" + token.slice(1));
   });
 });

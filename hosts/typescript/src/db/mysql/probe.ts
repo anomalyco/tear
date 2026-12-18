@@ -189,9 +189,8 @@ class ScopedProbe implements ScopedLockProbe {
   private metadata: ReadonlySet<string> = new Set();
   /** Monitor operations run one at a time: a track is visible before the statement it makes room for. */
   private chain: Promise<unknown> = Promise.resolve();
-  /** Sessions whose track is still resolving their THREAD_ID, and those untracked meanwhile. */
-  private readonly tracking = new Set<string>();
-  private readonly forgotten = new Set<string>();
+  /** Sessions whose track is still resolving their THREAD_ID, keyed to a cancellation token. */
+  private readonly tracking = new Map<string, { cancelled: boolean }>();
   private closing = false;
   private pending = 0;
 
@@ -204,30 +203,32 @@ class ScopedProbe implements ScopedLockProbe {
       return Promise.reject(new Error(`scopedLockProbe: "${serverId}" is not a server connection id`));
     }
     if (this.threadOf.has(serverId)) return Promise.resolve();
-    this.tracking.add(serverId);
-    this.forgotten.delete(serverId);
+    const pending = { cancelled: false };
+    this.tracking.set(serverId, pending);
     return this.operation(async (session) => {
-      try {
-        const result = await session.query(
-          `SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = ${serverId}`,
-        );
-        // The session closed while its thread id was resolving: never start watching it.
-        if (this.forgotten.has(serverId)) return;
-        const threadId = threadIdOf(result.rows[0]?.[0]);
-        if (threadId === null) {
-          throw new Error(`scopedLockProbe: no performance_schema thread for connection ${serverId}`);
-        }
-        this.threadOf.set(serverId, threadId);
-        this.serverOf.set(threadId, serverId);
-      } finally {
-        this.tracking.delete(serverId);
-        this.forgotten.delete(serverId);
+      if (pending.cancelled) return;
+      const result = await session.query(
+        `SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = ${serverId}`,
+      );
+      // The session closed while its thread id was resolving: never start watching it.
+      if (pending.cancelled) return;
+      const threadId = threadIdOf(result.rows[0]?.[0]);
+      if (threadId === null) {
+        throw new Error(`scopedLockProbe: no performance_schema thread for connection ${serverId}`);
       }
+      this.threadOf.set(serverId, threadId);
+      this.serverOf.set(threadId, serverId);
+    }).finally(() => {
+      if (this.tracking.get(serverId) === pending) this.tracking.delete(serverId);
     });
   }
 
   untrack(serverId: string): void {
-    if (this.tracking.has(serverId)) this.forgotten.add(serverId);
+    const pending = this.tracking.get(serverId);
+    if (pending !== undefined) {
+      pending.cancelled = true;
+      this.tracking.delete(serverId);
+    }
     const threadId = this.threadOf.get(serverId);
     if (threadId === undefined) return;
     this.threadOf.delete(serverId);

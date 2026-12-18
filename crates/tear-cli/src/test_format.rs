@@ -4,7 +4,7 @@ use crate::output::{badge, badge_with_masked, Outcome, Verdict};
 use serde_json::{json, Value};
 use tear_mbt_core::guided::{GuidedFailure, GuidedFailureKind, GuidedStep, StepFailure};
 use tear_mbt_core::test::{action_label, Label};
-use tear_mbt_core::{CoverageOutcome, CoverageVerdict, LabelSummary};
+use tear_mbt_core::{ActionSummary, CoverageOutcome, CoverageVerdict, LabelSummary};
 use tear_run::test::{BatchReport, ReplayReport};
 
 /// The JSON for collected labels, with categories omitted when they are `events`.
@@ -15,6 +15,46 @@ pub fn labels_json(labels: &[LabelSummary]) -> Value {
 /// The JSON for declared cover outcomes, in declaration order.
 pub fn coverage_json(coverage: &[CoverageOutcome]) -> Value {
     serde_json::to_value(coverage).unwrap_or(Value::Null)
+}
+
+/// The JSON for action offered/chosen totals, sorted by tag.
+pub fn actions_json(actions: &[ActionSummary]) -> Value {
+    serde_json::to_value(actions).unwrap_or(Value::Null)
+}
+
+/// Adds explore action totals to a report, with drops only when some tags exceeded the cap.
+pub fn insert_action_report_fields(
+    out: &mut Value,
+    actions: &[ActionSummary],
+    dropped: usize,
+    dropped_at_least: bool,
+) {
+    out["actions"] = actions_json(actions);
+    if dropped > 0 {
+        out["actionsDropped"] = json!(dropped);
+        if dropped_at_least {
+            out["actionsDroppedAtLeast"] = json!(true);
+        }
+    }
+}
+
+/// The short human line naming offered actions that were never chosen.
+pub fn actions_never_chosen_line(actions: &Value) -> Option<String> {
+    let actions = actions.as_array()?;
+    let never: Vec<String> = actions
+        .iter()
+        .filter(|a| {
+            a["offered"].as_u64().unwrap_or(0) > 0 && a["chosen"].as_u64().unwrap_or(0) == 0
+        })
+        .map(|a| {
+            format!(
+                "{} (offered {} steps)",
+                a["tag"].as_str().unwrap_or("?"),
+                a["offered"].as_u64().unwrap_or(0)
+            )
+        })
+        .collect();
+    (!never.is_empty()).then(|| format!("  actions never chosen: {}", never.join(", ")))
 }
 
 /// The dropped label count, always a number. When the hashed set filled the count is a lower
@@ -536,6 +576,7 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
     let mut lines = vec![head];
     let labels_value = labels_json(&rep.labels);
     let coverage_value = coverage_json(&rep.coverage);
+    let actions_value = actions_json(&rep.actions);
     if !rep.labels.is_empty() || !rep.coverage.is_empty() {
         lines.extend(label_summary_lines(&labels_value, passed, |token| {
             replay_command(target, id, suffix, token)
@@ -552,6 +593,9 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
                 rep.labels_dropped
             ));
         }
+    }
+    if let Some(line) = actions_never_chosen_line(&actions_value) {
+        lines.push(line);
     }
     if rep.seeds.len() > 1 {
         lines.extend(rep.seeds.iter().map(seed_line));
@@ -624,6 +668,12 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
             message: rep.coverage_message.as_deref(),
             token: rep.coverage_replay_token.as_deref(),
         },
+    );
+    insert_action_report_fields(
+        &mut json,
+        &rep.actions,
+        rep.actions_dropped,
+        rep.actions_dropped_at_least,
     );
     Outcome::Result {
         verdict,

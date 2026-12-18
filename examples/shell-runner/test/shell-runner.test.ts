@@ -10,7 +10,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type SystemReply, type SystemRequest, TEAR_EPOCH_NS } from "@anomaly/tear/host/system";
-import { TestFailure, type Choice, type OpenCall, type ReplyPart, type Sent, type World } from "@anomaly/tear/mbt";
+import { TestFailure, type CheckWorld, type Choice, type OpenCall, type ReplyPart, type Sent } from "@anomaly/tear/mbt";
 import type { Job, RunnerSnap, Status } from "../app/runner.ts";
 import { runnerHost } from "../hosts/runner.ts";
 import shellRunnerTest, { type Action, type Ref, TIMEOUT_MS } from "../runner.system.ts";
@@ -54,7 +54,7 @@ const spawnCall = (id: string, cmd: string[]): OpenCall => ({
 
 /** A world the test's hooks see, with its commands recorded instead of sent. */
 interface Harness {
-  world: World<Ref>;
+  world: CheckWorld<Ref>;
   sends: { host: string; action: unknown }[];
   replies: { service: string; call: string; part: ReplyPart }[];
   advances: number[];
@@ -62,7 +62,7 @@ interface Harness {
 
 function harness(snap: RunnerSnap, calls: OpenCall[] = [], state?: Ref): Harness {
   const out: Harness = {
-    world: undefined as unknown as World<Ref>,
+    world: undefined as unknown as CheckWorld<Ref>,
     sends: [],
     replies: [],
     advances: [],
@@ -104,6 +104,7 @@ function harness(snap: RunnerSnap, calls: OpenCall[] = [], state?: Ref): Harness
       evict: () => {},
     },
     emit: () => {},
+    collect: () => {},
   };
   return out;
 }

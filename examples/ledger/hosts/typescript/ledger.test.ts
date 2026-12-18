@@ -15,7 +15,7 @@ import {
   type Sent,
   type SystemEvent,
   type Test,
-  type World,
+  type CheckWorld,
 } from "@anomaly/tear/mbt";
 import ledgerTest, { BUG, type Hosts, type Ref, expectedReply, ledgerHost } from "./ledger.tear.ts";
 import { Ledger, type LedgerAction, type LedgerSnapshot } from "./ledger.ts";
@@ -52,7 +52,7 @@ async function start(t: Test<LedgerAction, Ref, Hosts>, bug?: string) {
   let step = 0;
   let snapshots: { ledger: LedgerSnapshot } = { ledger: await ledgerHost.observe!(app, ctx) };
 
-  const world: World<Ref, Hosts> = {
+  const world: CheckWorld<Ref, Hosts> = {
     state,
     get step() {
       return step;
@@ -82,6 +82,7 @@ async function start(t: Test<LedgerAction, Ref, Hosts>, bug?: string) {
     emit(name, data) {
       events.push(data === undefined ? { node: "app", name, tNs: 0n } : { node: "app", name, tNs: 0n, data });
     },
+    collect() {},
   };
 
   const run = async (actions: LedgerAction[]): Promise<void> => {

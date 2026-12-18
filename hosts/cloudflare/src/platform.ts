@@ -92,7 +92,7 @@ import {
   gateOpen,
   makeState,
 } from "./state.ts";
-import { DoStore, StorageFile, storagePath } from "./storage.ts";
+import { DoStore, StorageFile, storageDir, storagePath } from "./storage.ts";
 import { TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
 import { Wire, bytesOf } from "./wire.ts";
 import { type WranglerConfig, loadWrangler } from "./wrangler.ts";
@@ -592,11 +592,24 @@ export class CloudflarePlatform implements PlatformAdapter {
     const root = join(t.req.dataDir, "do");
     if (!existsSync(root)) return;
     for (const b of this.wrangler.durableObjects) {
-      const dir = join(root, b.className);
+      const dir = storageDir(t.req.dataDir, b.className);
       if (!existsSync(dir)) continue;
-      for (const file of readdirSync(dir).sort()) {
-        if (!file.endsWith(".sqlite")) continue;
-        const objectName = decodeURIComponent(file.slice(0, -".sqlite".length));
+      // A file is named by a hash (storagePath); its object's name is inside it (createDo). Objects
+      // come back in the order of the file names older versions wrote, so a restart reports its
+      // nodes as before.
+      const legacyFile = (name: string) => `${encodeURIComponent(name)}.sqlite`;
+      const objectNames = readdirSync(dir)
+        .filter((file) => file.endsWith(".sqlite"))
+        .flatMap(
+          (file) =>
+            new StorageFile(join(dir, file)).sql<{ value: string | null }>`select coalesce(
+              (select value from _tear_meta where key = 'object'),
+              (select value from _tear_meta where key = 'name'),
+              (select value from _tear_meta where key = 'id')) as value`,
+        )
+        .flatMap((row) => (row.value === null ? [] : [row.value]))
+        .sort((x, y) => (legacyFile(x) < legacyFile(y) ? -1 : 1));
+      for (const objectName of objectNames) {
         const node = `do:${b.className}/${objectName}`;
         if (t.dos.has(node)) continue;
         const d = this.createDo(t, b.className, objectName, node, null);
@@ -662,6 +675,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const base = t.req.urls[this.workerNode] ?? `http://${this.workerNode}.tear.test`;
     const body = r.body === undefined ? undefined : typeof r.body === "string" ? r.body : JSON.stringify(r.body);
     const request = attachCf(new Request(new URL(r.path, base).href, { method: r.method ?? (body === undefined ? "GET" : "POST"), headers: r.headers, body }));
+    t.worker.markInbound(request);
     let finished: { value: unknown } | null = null;
     await this.isolate(t, "worker");
     this.begin(t);
@@ -669,11 +683,16 @@ export class CloudflarePlatform implements PlatformAdapter {
     try {
       ran = await t.runtime.run(this.workerNode, () => this.workerFetch(t, request), t.clock.nowNs());
     } catch (err) {
-      this.end(t);
-      throw err;
+      if (err instanceof SystemFailure) {
+        this.end(t);
+        throw err;
+      }
+      // Like the client-request path: a handler that threw is a 500 answer, not a failed act.
+      ran = { done: false, result: Promise.reject(err) };
     }
     const settled = (ran.done ? Promise.resolve(ran.value) : ran.result)
       .then(async (res) => {
+        if (!(res instanceof Response)) return { status: 500, body: "the fetch handler didn't return a Response" };
         const text = await res.text();
         let parsed: unknown = text;
         try {
@@ -682,6 +701,10 @@ export class CloudflarePlatform implements PlatformAdapter {
           // Plain text stays text.
         }
         return { status: res.status, body: parsed };
+      })
+      .catch((err: unknown) => {
+        if (err instanceof SystemFailure) throw err;
+        return { status: 500, body: err instanceof Error ? err.message : String(err) };
       })
       .finally(() => this.end(t));
     settled.then(
@@ -1277,6 +1300,10 @@ export class CloudflarePlatform implements PlatformAdapter {
         store.meta("jurisdiction") ?? undefined,
       );
     if (store.meta("id") === null) {
+      // The node's object name, for a restarted host, only where `name` or `id` doesn't already hold
+      // it (an id from idFromString that reached a named node): every write shows in the object's
+      // own `total_changes()` and `last_insert_rowid()`.
+      if (objectName !== (known.name ?? known.toString())) store.setMeta("object", objectName);
       store.setMeta("id", known.toString());
       if (known.name !== undefined) store.setMeta("name", known.name);
       if (known.jurisdiction !== undefined) store.setMeta("jurisdiction", known.jurisdiction);
@@ -1765,7 +1792,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       const conn = ev.msg.conn;
       const signal = d.wire.accept(conn, ev.msg.from);
       if (ev.msg.kind === "ws-open") d.pendingWsUrls.set(conn, ev.msg.url);
-      const request = toRequest(ev.msg, signal, false);
+      const request = toRequest(ev.msg, signal, ev.msg.cf === true);
+      if (ev.msg.cf === true) d.wire.markInbound(request);
       // T71: Workers RPC dispatch when called via stub.<method>(...args).
       const rpcMatch = ev.msg.kind === "request" ? /^http:\/\/do\.internal\/__tear_rpc\/(.+)$/.exec(ev.msg.url) : null;
       const ran = await this.invoke<Response>(() => {
@@ -1911,6 +1939,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     await this.isolate(t, "worker");
     const signal = t.worker.accept(msg.conn, msg.from);
     const request = toRequest(msg, signal, true);
+    t.worker.markInbound(request);
     this.begin(t);
     let ran: Ran<Response>;
     try {

@@ -14,7 +14,7 @@ private let defaultUnsignedEdgeConstants: [UInt64] = [
     1, 127, 255, 32767, 65535, 2_147_483_647, 4_294_967_295,
 ]
 
-private struct ExpBucket {
+struct ExpBucket: Equatable {
     let isZero: Bool
     let e: UInt64
     let mantLo: UInt64
@@ -39,7 +39,7 @@ internal func f64ToCanonicalBits(_ x: Double) -> UInt64 {
 
 /// One IEEE-754 binary format's fields and conversions, so §4.4's decomposition is written once
 /// for both binary64 and binary32 (§4.4.1).
-private struct FloatFormat: Sendable {
+struct FloatFormat: Sendable {
     let mantissaBits: UInt64
     let mantissaMask: UInt64
     let signShift: UInt64
@@ -84,46 +84,95 @@ private struct FloatFormat: Sendable {
     )
 }
 
-private func buildExpBuckets(magLo: Double, magHi: Double, format: FloatFormat) -> [ExpBucket] {
-    let normLo = (magLo == 0.0) ? 0.0 : magLo
-    let normHi = (magHi == 0.0) ? 0.0 : magHi
-    let bitsLo = format.toBits(normLo)
-    let bitsHi = format.toBits(normHi)
-    var buckets: [ExpBucket] = []
-    if bitsLo == 0 {
-        buckets.append(ExpBucket(isZero: true, e: 0, mantLo: 0, mantHi: 0))
-    }
-    if bitsHi > 0 {
-        let posLo = Swift.max(bitsLo, 1)
+/// The exponent buckets of §4.4 step 2 for one magnitude interval, in simplicity order. ZERO comes
+/// first when the interval holds +0.0. The normal exponents `normalLo...normalHi` follow, sorted by
+/// `(|e - bias|, 1 if e < bias else 0)`. The subnormal exponent 0 comes last. A draw reads one
+/// bucket by index (`bucket(at:)`) or finds the index of one exponent (`index(of:)`). Neither
+/// builds or sorts the list.
+struct ExpBuckets {
+    let count: Int
+    private let format: FloatFormat
+    private let posLo: UInt64
+    private let bitsHi: UInt64
+    private let zero: Bool
+    private let normalLo: Int
+    private let normalHi: Int
+    private let normalCount: Int
+
+    init(magLo: Double, magHi: Double, format: FloatFormat) {
+        let bitsLo = format.toBits((magLo == 0.0) ? 0.0 : magLo)
+        self.format = format
+        bitsHi = format.toBits((magHi == 0.0) ? 0.0 : magHi)
+        posLo = Swift.max(bitsLo, 1)
+        zero = bitsLo == 0
         let eMin = Int(posLo >> format.mantissaBits)
-        let eMax = Int(bitsHi >> format.mantissaBits)
-        let loExp = Swift.max(1, eMin)
-        var exps: [Int] = loExp <= eMax ? Array(loExp...eMax) : []
-        let bias = format.exponentBias
-        exps.sort { a, b in
-            let da = abs(a - bias)
-            let db = abs(b - bias)
-            if da != db { return da < db }
-            let sa = a >= bias ? 0 : 1
-            let sb = b >= bias ? 0 : 1
-            return sa < sb
-        }
-        if eMin == 0 {
-            exps.append(0)
-        }
-        for e in exps {
-            var mLo: UInt64 = (e == 0) ? 1 : 0
-            var mHi: UInt64 = format.mantissaMask
-            if e == Int(posLo >> format.mantissaBits) {
-                mLo = Swift.max(mLo, posLo & format.mantissaMask)
-            }
-            if e == Int(bitsHi >> format.mantissaBits) {
-                mHi = Swift.min(mHi, bitsHi & format.mantissaMask)
-            }
-            buckets.append(ExpBucket(isZero: false, e: UInt64(e), mantLo: mLo, mantHi: mHi))
-        }
+        normalLo = Swift.max(1, eMin)
+        normalHi = Int(bitsHi >> format.mantissaBits)
+        let hasPositive = bitsHi > 0
+        normalCount = hasPositive && normalHi >= normalLo ? normalHi - normalLo + 1 : 0
+        let subnormal = hasPositive && eMin == 0
+        count = (zero ? 1 : 0) + normalCount + (subnormal ? 1 : 0)
     }
-    return buckets
+
+    private func isNormal(_ e: Int) -> Bool {
+        normalCount > 0 && (normalLo...normalHi).contains(e)
+    }
+
+    /// How many normal exponents lie closer than `d` to the bias.
+    private func closer(than d: Int) -> Int {
+        if normalCount == 0 || d == 0 { return 0 }
+        let lo = Swift.max(normalLo, format.exponentBias - (d - 1))
+        let hi = Swift.min(normalHi, format.exponentBias + (d - 1))
+        return hi >= lo ? hi - lo + 1 : 0
+    }
+
+    /// The normal exponent at position `k` (`k < normalCount`) of the sorted order.
+    private func normal(at k: Int) -> Int {
+        // `closer(than:)` never decreases. The search keeps `closer(than: d) <= k <
+        // closer(than: past)` and stops at `past == d + 1`. Then position `k` holds an exponent at
+        // distance `d`. At one distance, the exponent above the bias comes first.
+        let bias = format.exponentBias
+        var d = 0
+        var past = Swift.max(abs(normalLo - bias), abs(normalHi - bias)) + 1
+        while past - d > 1 {
+            let mid = d + (past - d) / 2
+            if closer(than: mid) <= k {
+                d = mid
+            } else {
+                past = mid
+            }
+        }
+        let above = bias + d
+        return isNormal(above) && k == closer(than: d) ? above : bias - d
+    }
+
+    func bucket(at idx: Int) -> ExpBucket {
+        precondition(idx >= 0 && idx < count, "bucket \(idx) out of range [0, \(count))")
+        if zero && idx == 0 {
+            return ExpBucket(isZero: true, e: 0, mantLo: 0, mantHi: 0)
+        }
+        let k = idx - (zero ? 1 : 0)
+        let e = k < normalCount ? normal(at: k) : 0
+        var mLo: UInt64 = (e == 0) ? 1 : 0
+        var mHi: UInt64 = format.mantissaMask
+        if e == Int(posLo >> format.mantissaBits) {
+            mLo = Swift.max(mLo, posLo & format.mantissaMask)
+        }
+        if e == Int(bitsHi >> format.mantissaBits) {
+            mHi = Swift.min(mHi, bitsHi & format.mantissaMask)
+        }
+        return ExpBucket(isZero: false, e: UInt64(e), mantLo: mLo, mantHi: mHi)
+    }
+
+    /// The index of the non-zero bucket with exponent `e`, which must be in the interval.
+    func index(of e: Int) -> Int {
+        assert((e == 0 && count > (zero ? 1 : 0) + normalCount) || isNormal(e), "exponent \(e) is not in the interval")
+        if e == 0 { return count - 1 }
+        let bias = format.exponentBias
+        let d = abs(e - bias)
+        let mirrorFirst = e < bias && isNormal(bias + d)
+        return (zero ? 1 : 0) + closer(than: d) + (mirrorFirst ? 1 : 0)
+    }
 }
 
 private func encodeFiniteFloatAtoms(
@@ -143,17 +192,16 @@ private func encodeFiniteFloatAtoms(
     }
     let magLo: Double = sign == 0 ? Swift.max(0.0, minVal) : Swift.max(format.leastSubnormal, -maxVal)
     let magHi: Double = sign == 0 ? maxVal : -minVal
-    let buckets = buildExpBuckets(magLo: magLo, magHi: magHi, format: format)
+    let buckets = ExpBuckets(magLo: magLo, magHi: magHi, format: format)
     let absBits = bits & format.magnitudeMask
     if absBits == 0 {
         atoms.append((0, UInt64(buckets.count), 0))
         atoms.append((0, 1, 0))
         return atoms
     }
-    let e = absBits >> format.mantissaBits
     let mant = absBits & format.mantissaMask
-    let bIdx = buckets.firstIndex(where: { !$0.isZero && $0.e == e })!
-    let b = buckets[bIdx]
+    let bIdx = buckets.index(of: Int(absBits >> format.mantissaBits))
+    let b = buckets.bucket(at: bIdx)
     atoms.append((UInt64(bIdx), UInt64(buckets.count), 0))
     let mWidth = b.mantHi - b.mantLo + 1
     let mc = mant - b.mantLo
@@ -370,9 +418,8 @@ private func drawFloat(
         }
         let magLo: Double = sign == 0 ? Swift.max(0.0, minVal) : Swift.max(format.leastSubnormal, -maxVal)
         let magHi: Double = sign == 0 ? maxVal : -minVal
-        let buckets = buildExpBuckets(magLo: magLo, magHi: magHi, format: format)
-        let bIdx = Int(try src.drawAtom(width: UInt64(buckets.count), shrinkToward: 0))
-        let b = buckets[bIdx]
+        let buckets = ExpBuckets(magLo: magLo, magHi: magHi, format: format)
+        let b = buckets.bucket(at: Int(try src.drawAtom(width: UInt64(buckets.count), shrinkToward: 0)))
         if b.isZero {
             try src.drawAtom(width: 1, shrinkToward: 0)
             return 0.0

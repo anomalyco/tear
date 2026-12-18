@@ -7,7 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { isLocalHost, type Sent } from "@anomaly/tear/mbt";
+import { isLocalHost, type CheckWorld, type Sent } from "@anomaly/tear/mbt";
 import bankTest from "../bank.tear.ts";
 
 const ROOT = join(import.meta.dir, "..");
@@ -16,6 +16,7 @@ const MYSQLD = process.env["TEAR_MYSQLD"];
 
 type BankWorld = Parameters<typeof bankTest.choices>[0];
 type State = BankWorld["state"];
+type BankCheckWorld = CheckWorld<State, typeof bankTest.hosts>;
 
 /** A send as a reply hook receives it. */
 const sent = <A>(action: A): Sent<A> => ({ id: "bank#1", step: 1, host: "bank", action });
@@ -23,19 +24,20 @@ const sent = <A>(action: A): Sent<A> => ({ id: "bank#1", step: 1, host: "bank", 
 const noEnv = { hold() {}, release() {}, advance() {}, cut() {}, restart() {}, evict() {} };
 
 /** The world the check and reply hooks see: the balance Alice holds, and the test's oracle. */
-const world = (state: State, balance: number): BankWorld => ({
+const world = (state: State, balance: number): BankCheckWorld => ({
   state,
   step: 1,
   seed: 1n,
   nowNs: 0n,
   snapshots: { bank: balance },
-  apps: {} as BankWorld["apps"],
+  apps: {} as BankCheckWorld["apps"],
   calls: [],
   events: [],
   hosts: { bank: { send: (action) => sent(action) } },
   services: {},
   env: noEnv,
   emit() {},
+  collect() {},
 });
 
 /** The failure an assertion throws, by name. */

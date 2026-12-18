@@ -4,7 +4,7 @@
  * act, reply and check over the same steps tear takes.
  */
 import { describe, expect, test } from "bun:test";
-import { TestFailure, isLocalHost, type Choice, type HostCtx, type Sent, type Test, type World } from "@anomaly/tear/mbt";
+import { TestFailure, isLocalHost, type CheckWorld, type Choice, type HostCtx, type Sent, type Test } from "@anomaly/tear/mbt";
 import type { ReplayDecision, Schedule } from "@anomaly/tear/host";
 import { EffectHostScheduler } from "@anomaly/tear/host/effect";
 import { walletHost, type WalletSnapshot } from "./wallet-host.ts";
@@ -98,7 +98,7 @@ async function start(t: Test<WalletAction, Ref, Hosts>, bug?: string) {
   let step = 0;
   let snapshots: { wallet: WalletSnapshot } = { wallet: await walletHost.observe!(app, ctx) };
 
-  const world: World<Ref, Hosts> = {
+  const world: CheckWorld<Ref, Hosts> = {
     state,
     get step() {
       return step;
@@ -124,6 +124,7 @@ async function start(t: Test<WalletAction, Ref, Hosts>, bug?: string) {
     services: {},
     env: { hold() {}, release() {}, advance() {}, cut() {}, restart() {}, evict() {} },
     emit() {},
+    collect() {},
   };
 
   await t.check?.(world);

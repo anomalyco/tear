@@ -43,6 +43,7 @@
 #include <sys/eventfd.h>
 #include <sys/uio.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <spawn.h>
 #include <ucontext.h>
 #include <elf.h>
@@ -109,6 +110,21 @@ static bool g_strict_exec = false;
 static bool g_strict_sleep = false;
 static bool g_fixed_ino = false;
 static bool g_tsc_trap = false;
+static bool g_segv_handler_installed = false;
+// True when libtear_det owns the SIGSEGV disposition (the TSC emulator on
+// x86_64, or the fault guard handler installed with it): app handlers are
+// chained behind ours and SIGSEGV stays unblocked in emulated masks.
+static inline bool segv_owned(void) {
+    return g_tsc_trap || g_segv_handler_installed;
+}
+// Per-thread EFAULT fault guard (see the SIGSEGV handlers near the seccomp
+// trap): points at the innermost active setjmp buffer, or NULL. Guards use
+// _setjmp/longjmp, never sigsetjmp/siglongjmp: saving the signal mask makes
+// an rt_sigprocmask syscall, which this process seccomp-traps, so a
+// mask-saving guard inside the SIGSYS handler would recurse forever. The
+// handlers run with empty sa_masks and SA_NODEFER, so the interrupted mask
+// already matches what the guard needs to restore.
+static __thread sigjmp_buf *tls_fault_guard = NULL;
 static uint16_t g_switch_port = 0;
 static uint16_t g_udp_switch_port = 0;
 static uint16_t g_link_port = 0;
@@ -333,6 +349,17 @@ static inline uint64_t ensure_bg_rng_tag(void) {
 
 static ssize_t fill_det_random(void *buf, size_t buflen) {
     if (!buf && buflen > 0) return -EFAULT;
+    // Fault guard: a bad user buffer faults on the first memcpy store; the
+    // SIGSEGV handler longjmps here and the caller sees -EFAULT, matching
+    // the kernel getrandom contract instead of killing the process. This
+    // covers the libc, vdso, and seccomp callers of this fill.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     uint8_t *out = (uint8_t *)buf;
     size_t pos = 0;
     uint32_t slot = __atomic_load_n(&g_shm->active_slot, __ATOMIC_RELAXED);
@@ -363,11 +390,19 @@ static ssize_t fill_det_random(void *buf, size_t buflen) {
         memcpy(out + pos, &word, chunk);
         pos += chunk;
     }
+    tls_fault_guard = prev_guard;
     return (ssize_t)buflen;
 }
 
 static ssize_t fill_det_priv_random(void *buf, size_t buflen) {
     if (!buf && buflen > 0) return -EFAULT;
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     uint8_t *out = (uint8_t *)buf;
     size_t pos = 0;
     uint32_t slot = __atomic_load_n(&g_shm->active_slot, __ATOMIC_RELAXED);
@@ -393,6 +428,7 @@ static ssize_t fill_det_priv_random(void *buf, size_t buflen) {
         memcpy(out + pos, &word, chunk);
         pos += chunk;
     }
+    tls_fault_guard = prev_guard;
     return (ssize_t)buflen;
 }
 
@@ -494,18 +530,87 @@ static uint64_t v_clock_ns(clockid_t clk_id) {
     }
 }
 
+// Clock id validation matching the host kernel (probed on Linux):
+// accepted fixed ids are 0..9 and 11 (CLOCK_TAI); 10 is undefined and the
+// kernel returns EINVAL for it, as it does for other positive ids outside
+// the fixed set except the 16..23 device range, which we also reject here
+// with EINVAL (host clock_gettime there returns ENODEV and clock_getres
+// succeeds; no glibc API generates those ids). Accepted dynamic ids are
+// negative: glibc encodes per-thread and per-process CPU clock ids as
+// -(tid<<3)-2 (pthread_getcpuclockid) and -(pid<<3)-6 (clock_getcpuclockid,
+// with pid 0 giving -6 for the caller). In magnitude-residue terms the
+// low 3 bits are 2, 3, 6, or 7: residues 2 and 6 are subclock 2
+// (CPUCLOCK_SCHED) and residues 3 and 7 are subclock 1 (CPUCLOCK_VIRT),
+// each pair with or without the per-thread bit 4.
+// CPUCLOCK_PROF uses subclock 0: the process form -(pid<<3)-8 (pid 0 gives
+// -8) and the per-thread form with bit 4 set (current thread gives -4), so
+// magnitude residues 0 and 4 are valid too (probed on the host for both
+// clock_gettime and clock_getres). Residues 1 and 5 are subclock 3
+// (>= CPUCLOCK_MAX), which the kernel rejects, so they stay EINVAL,
+// matching the host. The pid/tid part is not resolved against
+// host tasks: virtual tids have no host task to look up, so any dynamic id
+// with valid type bits is served from the fixed virtual CPU clock.
+// Everything else returns EINVAL.
+static bool det_clockid_valid(clockid_t clk_id) {
+    int32_t id = (int32_t)clk_id;
+    if (id >= 0) return id <= 9 || id == 11;
+    uint32_t mag = (uint32_t)(-(int64_t)id);
+    uint32_t type = mag & 7u;
+    return type == 0u || type == 2u || type == 3u || type == 4u || type == 6u || type == 7u;
+}
+
 static int fill_det_clock(clockid_t clk_id, struct timespec *tp) {
     if (__builtin_expect(is_passthrough(), 0)) {
         return (int)tear_raw_syscall6(SYS_clock_gettime, clk_id, (long)tp, 0, 0, 0, 0);
     }
+    if (!det_clockid_valid(clk_id)) return -EINVAL;
     if (clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE) {
         CNT_MAIN_RT_CLK();
     }
     if (!tp) return -EFAULT;
+    // Fault guard around the user store (see fill_det_random): a bad tp
+    // returns -EFAULT instead of killing the process on the libc, vdso,
+    // and seccomp paths that share this fill.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     uint64_t ns = v_clock_ns(clk_id);
     tp->tv_sec  = (time_t)(ns / 1000000000ULL);
     tp->tv_nsec = (long)(ns % 1000000000ULL);
+    tls_fault_guard = prev_guard;
     return 0;
+}
+
+static int fill_det_clock_getres(clockid_t clk_id, struct timespec *tp) {
+    if (!det_clockid_valid(clk_id)) return -EINVAL;
+    if (!tp) return 0;
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
+    tp->tv_sec = 0; tp->tv_nsec = 1;
+    tls_fault_guard = prev_guard;
+    return 0;
+}
+
+// getrandom flag validation: only GRND_NONBLOCK (0x1), GRND_RANDOM (0x2),
+// and GRND_INSECURE (0x4) are defined; any other bit is EINVAL on the host,
+// including for zero-length calls (probed). GRND_RANDOM and GRND_INSECURE
+// together are also EINVAL (both bits set, probed for lengths 0 and 4 on
+// the host). Reject before filling in every path that shares this helper
+// (libc wrapper, seccomp trap, vdso hook) so a rejected call, including a
+// zero-length one, never advances the deterministic stream.
+static bool det_getrandom_flags_valid(unsigned int flags) {
+    if ((flags & ~0x7u) != 0) return false;
+    if ((flags & 0x2u) != 0 && (flags & 0x4u) != 0) return false;
+    return true;
 }
 
 static int fill_det_gettimeofday(struct timeval *tv, void *tz) {
@@ -513,12 +618,20 @@ static int fill_det_gettimeofday(struct timeval *tv, void *tz) {
         return (int)tear_raw_syscall6(SYS_gettimeofday, (long)tv, (long)tz, 0, 0, 0, 0);
     }
     CNT_MAIN_RT_CLK();
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
     if (tz) memset(tz, 0, sizeof(struct timezone));
     if (tv) {
         uint64_t rt = v_real();
         tv->tv_sec  = (time_t)(rt / 1000000000ULL);
         tv->tv_usec = (suseconds_t)((rt / 1000ULL) % 1000000ULL);
     }
+    tls_fault_guard = prev_guard;
     return 0;
 }
 
@@ -528,9 +641,7 @@ static int vdso_clock_gettime_hook(clockid_t clk, struct timespec *tp) {
     return fill_det_clock(clk, tp);
 }
 static int vdso_clock_getres_hook(clockid_t clk, struct timespec *tp) {
-    (void)clk;
-    if (tp) { tp->tv_sec = 0; tp->tv_nsec = 1; }
-    return 0;
+    return fill_det_clock_getres(clk, tp);
 }
 static int vdso_gettimeofday_hook(struct timeval *tv, void *tz) {
     CNT(cnt_vdso_clock);
@@ -554,6 +665,7 @@ static ssize_t vdso_getrandom_hook(void *buf, size_t len, unsigned int flags, vo
     if (__builtin_expect(is_passthrough(), 0)) {
         return (ssize_t)tear_raw_syscall6(SYS_getrandom, (long)buf, (long)len, flags, 0, 0, 0);
     }
+    if (!det_getrandom_flags_valid(flags)) return -EINVAL;
     CNT(cnt_vdso_rand);
     CNT_MAIN_RND();
     return fill_det_random(buf, len);
@@ -2379,6 +2491,23 @@ static long handle_timerfd_settime(int fd, int flags, const struct itimerspec *n
         return tear_raw_syscall6(SYS_timerfd_settime, fd, flags, (long)new_val, (long)old_val, 0, 0);
     }
     if (!new_val) { spin_unlock(&g_vtfd_lk); return -EFAULT; }
+    // The user accesses below (old_val store, new_val load) run under
+    // g_vtfd_lk, so a fault there must not reach the whole handler guard in
+    // sigsys_handler: it would longjmp past the unlock and leave every
+    // later timerfd op spinning on the lock. This inner guard is the
+    // innermost tls_fault_guard, so it lands here first, restores the
+    // previous guard, releases the lock, and reports -EFAULT like the
+    // clock and random fills (which hold no spinlock, so their own inner
+    // guards need no unlock). No early return between _setjmp and the
+    // restore at the end of this function.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        spin_unlock(&g_vtfd_lk);
+        return -EFAULT;
+    }
     uint64_t now = v_clock_ns(g_vtfd[fd].clockid);
     if (old_val) {
         memset(old_val, 0, sizeof(*old_val));
@@ -2412,6 +2541,7 @@ static long handle_timerfd_settime(int fd, int flags, const struct itimerspec *n
         }
     }
     spin_unlock(&g_vtfd_lk);
+    tls_fault_guard = prev_guard;
     recompute_vtimerfd_next_ns();
     return 0;
 }
@@ -2426,6 +2556,18 @@ static long handle_timerfd_gettime(int fd, struct itimerspec *curr_val) {
         return tear_raw_syscall6(SYS_timerfd_gettime, fd, (long)curr_val, 0, 0, 0, 0);
     }
     if (!curr_val) { spin_unlock(&g_vtfd_lk); return -EFAULT; }
+    // Inner guard with unlock on fault, as in handle_timerfd_settime: the
+    // curr_val store runs under g_vtfd_lk, and a bad pointer must return
+    // -EFAULT with the lock released, not longjmp to the whole handler
+    // guard past the unlock.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        spin_unlock(&g_vtfd_lk);
+        return -EFAULT;
+    }
     memset(curr_val, 0, sizeof(*curr_val));
     uint64_t now = v_clock_ns(g_vtfd[fd].clockid);
     if (g_vtfd[fd].due_ns > now) {
@@ -2436,6 +2578,7 @@ static long handle_timerfd_gettime(int fd, struct itimerspec *curr_val) {
     curr_val->it_interval.tv_sec = (time_t)(g_vtfd[fd].interval_ns / 1000000000ULL);
     curr_val->it_interval.tv_nsec = (long)(g_vtfd[fd].interval_ns % 1000000000ULL);
     spin_unlock(&g_vtfd_lk);
+    tls_fault_guard = prev_guard;
     return 0;
 }
 
@@ -2577,7 +2720,7 @@ static long handle_epoll_unified(pid_t tid, int epfd, struct epoll_event *events
         if (sigsetsize == 8) {
             memcpy(&safe_mask, sigmask, 8);
             safe_mask &= ~(1ULL << (SIGSYS - 1));
-            if (g_tsc_trap) safe_mask &= ~(1ULL << (SIGSEGV - 1));
+            if (segv_owned()) safe_mask &= ~(1ULL << (SIGSEGV - 1));
             sigmask = (const sigset_t *)&safe_mask;
         }
     }
@@ -2693,7 +2836,7 @@ static long handle_ppoll_unified(struct pollfd *fds, nfds_t nfds, bool infinite_
     } else if (sigsetsize == 8) {
         memcpy(&safe_mask, sigmask, 8);
         safe_mask &= ~(1ULL << (SIGSYS - 1));
-        if (g_tsc_trap) safe_mask &= ~(1ULL << (SIGSEGV - 1));
+        if (segv_owned()) safe_mask &= ~(1ULL << (SIGSEGV - 1));
         sigmask = (const sigset_t *)&safe_mask;
     }
     check_and_fire_vtimerfds();
@@ -2708,10 +2851,14 @@ static long handle_ppoll_unified(struct pollfd *fds, nfds_t nfds, bool infinite_
         bool has_vtfd = false;
         uint64_t min_delta = UINT64_MAX;
         if (fds && nfds > 0) {
-            spin_lock(&g_vtfd_lk);
+            // Read each user pollfd outside g_vtfd_lk (see the timerfd
+            // handlers): a bad fds pointer faults with no spinlock held, so
+            // the handler fault guard cannot strand the lock.
             for (nfds_t i = 0; i < nfds; i++) {
                 int pfd = fds[i].fd;
-                if (pfd >= 0 && pfd < MAX_VTIMERFDS && g_vtfd[pfd].active) {
+                if (pfd < 0 || pfd >= MAX_VTIMERFDS) continue;
+                spin_lock(&g_vtfd_lk);
+                if (g_vtfd[pfd].active) {
                     has_vtfd = true;
                     if (g_vtfd[pfd].due_ns > 0) {
                         uint64_t now = v_clock_ns(g_vtfd[pfd].clockid);
@@ -2719,8 +2866,8 @@ static long handle_ppoll_unified(struct pollfd *fds, nfds_t nfds, bool infinite_
                         if (d < min_delta) min_delta = d;
                     }
                 }
+                spin_unlock(&g_vtfd_lk);
             }
-            spin_unlock(&g_vtfd_lk);
         }
         if (!has_vtfd) {
             return tear_raw_syscall6(SYS_ppoll, (long)fds, (long)nfds, 0, (long)sigmask, (long)sigsetsize, 0);
@@ -3495,8 +3642,113 @@ static long handle_execve(const char *filename, char *const argv[], char *const 
 }
 
 // ---------------- PR_SET_TSC SIGSEGV Emulator (x86_64 rdtsc / rdtscp) ----------------
+// This SIGSEGV handler also implements the EFAULT fault guard:
+//   1. rdtsc/rdtscp faults are emulated (existing TSC behavior, unchanged).
+//   2. A synchronous hardware fault on a thread with an active
+//      tls_fault_guard (a _setjmp in a fill helper or in the seccomp
+//      SIGSYS wrapper) longjmps back to the guard, which reports -EFAULT
+//      for that syscall instead of dying.
+//   3. Every other fault chains to the previously installed app handler,
+//      or dies with SIGSEGV exactly as before this handler existed. That
+//      includes user-generated signals (kill/tgkill/tkill/sigqueue carry a
+//      non-SEGV si_code such as SI_USER or SI_TKILL) even when a guard
+//      happens to be armed on this thread, for example the whole-handler
+//      guard in the seccomp trap around a forwarded kill: those must run
+//      the app handler and let the kill return 0, not be swallowed as a
+//      spurious EFAULT.
+// The guard is per-thread, so a genuine fault on another thread, or in app
+// code on this thread outside a guarded region, never takes the longjmp.
 static struct sigaction g_chained_sigsegv;
 static bool g_has_chained_sigsegv = false;
+
+#ifndef SEGV_MAPERR
+#define SEGV_MAPERR 1
+#endif
+#ifndef SEGV_ACCERR
+#define SEGV_ACCERR 2
+#endif
+
+// True only for a synchronous hardware memory fault: the faulting access
+// generated the signal, so si_code is a SEGV_* fault code. User-generated
+// signals carry a different si_code (SI_USER from kill, SI_TKILL from
+// tgkill/tkill, SI_QUEUE from sigqueue) and are not synchronous faults.
+static bool segv_is_synchronous_fault(const siginfo_t *info) {
+    if (!info) return false;
+    switch (info->si_code) {
+        case SEGV_MAPERR:
+        case SEGV_ACCERR:
+#ifdef SEGV_BNDERR
+        case SEGV_BNDERR:
+#endif
+#ifdef SEGV_PKUERR
+        case SEGV_PKUERR:
+#endif
+#ifdef SEGV_ACCADI
+        case SEGV_ACCADI:
+#endif
+#ifdef SEGV_ADIDERR
+        case SEGV_ADIDERR:
+#endif
+#ifdef SEGV_ADIPERR
+        case SEGV_ADIPERR:
+#endif
+#ifdef SEGV_MTEAERR
+        case SEGV_MTEAERR:
+#endif
+#ifdef SEGV_MTESERR
+        case SEGV_MTESERR:
+#endif
+#ifdef SEGV_CPERR
+        case SEGV_CPERR:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void sigsegv_chain_or_die(int sig, siginfo_t *info, void *uctx) {
+    if (g_has_chained_sigsegv) {
+        // Clear the fault guard while the chained app handler runs: the
+        // handler may siglongjmp out, abandoning the guarded frame (for
+        // example the seccomp trap frame around a forwarded kill) that
+        // tls_fault_guard points at, and the next synchronous fault would
+        // longjmp into that dead frame. Restore the guard only if the
+        // handler returns normally.
+        if ((g_chained_sigsegv.sa_flags & SA_SIGINFO) && g_chained_sigsegv.sa_sigaction) {
+            sigjmp_buf *volatile saved_guard = tls_fault_guard;
+            tls_fault_guard = NULL;
+            g_chained_sigsegv.sa_sigaction(sig, info, uctx);
+            tls_fault_guard = saved_guard;
+            return;
+        }
+        if (g_chained_sigsegv.sa_handler == SIG_IGN && info && info->si_code <= 0) {
+            return;
+        }
+        if (g_chained_sigsegv.sa_handler != SIG_DFL && g_chained_sigsegv.sa_handler != SIG_IGN) {
+            sigjmp_buf *volatile saved_guard = tls_fault_guard;
+            tls_fault_guard = NULL;
+            g_chained_sigsegv.sa_handler(sig);
+            tls_fault_guard = saved_guard;
+            return;
+        }
+    }
+    g_tsc_trap = false;
+    g_segv_handler_installed = false;
+    struct {
+        void (*ksa_handler)(int);
+        unsigned long ksa_flags;
+        void (*ksa_restorer)(void);
+        uint64_t ksa_mask;
+    } dfl_ksa = {0};
+    dfl_ksa.ksa_handler = SIG_DFL;
+    tear_raw_syscall6(SYS_rt_sigaction, SIGSEGV, (long)&dfl_ksa, 0, 8, 0, 0);
+    if (info && info->si_code <= 0) {
+        long real_pid = tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        long real_tid = tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+        tear_raw_syscall6(SYS_tgkill, real_pid, real_tid, SIGSEGV, 0, 0, 0);
+    }
+}
 
 #if defined(__x86_64__)
 static void tsc_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
@@ -3523,33 +3775,13 @@ static void tsc_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             return;
         }
     }
-    if (g_has_chained_sigsegv) {
-        if ((g_chained_sigsegv.sa_flags & SA_SIGINFO) && g_chained_sigsegv.sa_sigaction) {
-            g_chained_sigsegv.sa_sigaction(sig, info, uctx);
-            return;
-        }
-        if (g_chained_sigsegv.sa_handler == SIG_IGN && info && info->si_code <= 0) {
-            return;
-        }
-        if (g_chained_sigsegv.sa_handler != SIG_DFL && g_chained_sigsegv.sa_handler != SIG_IGN) {
-            g_chained_sigsegv.sa_handler(sig);
-            return;
-        }
-    }
-    g_tsc_trap = false;
-    struct {
-        void (*ksa_handler)(int);
-        unsigned long ksa_flags;
-        void (*ksa_restorer)(void);
-        uint64_t ksa_mask;
-    } dfl_ksa = {0};
-    dfl_ksa.ksa_handler = SIG_DFL;
-    tear_raw_syscall6(SYS_rt_sigaction, SIGSEGV, (long)&dfl_ksa, 0, 8, 0, 0);
-    if (info && info->si_code <= 0) {
-        long real_pid = tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-        long real_tid = tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
-        tear_raw_syscall6(SYS_tgkill, real_pid, real_tid, SIGSEGV, 0, 0, 0);
-    }
+    if (tls_fault_guard && segv_is_synchronous_fault(info)) longjmp(*tls_fault_guard, 1);
+    sigsegv_chain_or_die(sig, info, uctx);
+}
+#else
+static void segv_fault_guard_handler(int sig, siginfo_t *info, void *uctx) {
+    if (tls_fault_guard && segv_is_synchronous_fault(info)) longjmp(*tls_fault_guard, 1);
+    sigsegv_chain_or_die(sig, info, uctx);
 }
 #endif
 
@@ -3705,6 +3937,195 @@ static pid_t translate_vpid_to_real(pid_t pid) {
     return pid;
 }
 
+// Virtual session and process-group identity: every known virtual process
+// lives in the single session and process group led by the SHM root process,
+// so both virtual ids are the root vpid (shm.vpid, default 4242). This mirrors
+// getppid virtualization, where the root reports shm.vppid and children report
+// their parent vpid: the root terms in TEAR_SHM are the canonical virtual
+// identity anchors, never the host session or group leader.
+static pid_t virtual_root_vpid(void) {
+    return (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED);
+}
+
+// Lazy liveness check for pid_map entries, in the same style as the
+// register_pid_map slot reuse pass and the /proc readdir pid filter above:
+// the shim does not trap wait4 and installs no SIGCHLD handler, so there is
+// no event that clears an entry when a child dies. Instead, every query
+// that resolves a mapped pid first checks the real pid with kill(real, 0);
+// ESRCH means the process is gone (reaped, or dead and reaped by someone
+// else), the stale entry is cleared in place, and the pid resolves as
+// unknown. This also covers a warm reset that leaves dead entries from an
+// earlier trial in the same SHM: they fail this check on first use and are
+// cleared without needing a reset hook. Limits, stated plainly: a zombie
+// (exited but not yet reaped) still passes kill(pid, 0), so it resolves as
+// known until it is reaped, matching task existence rather than exit; and
+// if the host reuses a dead child's real pid for an unrelated process
+// before the next query, kill(pid, 0) cannot tell the two apart.
+static bool det_real_pid_exists(pid_t real_pid) {
+    if (real_pid <= 0) return false;
+    return tear_raw_syscall6(SYS_kill, real_pid, 0, 0, 0, 0, 0) != -ESRCH;
+}
+
+static bool det_clear_pid_map_slot(int idx, uint64_t expected) {
+    uint64_t cur = expected;
+    return __atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[idx], &cur, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+}
+
+// Resolve a caller supplied pid handle to its virtual and real pids.
+// Two handle spellings are accepted for a mapped process: its virtual pid
+// (returned by getpid in that process) and its real pid (returned by
+// fork() and posix_spawn() in the parent, which this shim does not
+// translate). Virtual matches win when a number is both a virtual pid and
+// a different process's real pid, preserving the pre-existing meaning of
+// virtual numbers. Map entries are validated for liveness as described
+// above and cleared when stale. The root vpid and the root parent sentinel
+// (shm.vppid) keep their existing virtual-only resolution when they have
+// no live map entry, with real_out left 0 for the sentinel: callers that
+// need a real target (pidfd_open) must reject that case.
+// Returns true when the handle is known, with any requested outputs set.
+static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
+    if (virt_out) *virt_out = 0;
+    if (real_out) *real_out = 0;
+    if (pid <= 0 || !g_shm) return false;
+    pid_t my_vp = current_vpid();
+    pid_t my_rp = g_cached_real_pid > 0
+        ? g_cached_real_pid
+        : (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    if (pid == my_vp) {
+        if (virt_out) *virt_out = pid;
+        if (real_out) *real_out = my_rp;
+        return true;
+    }
+    bool stale_virtual_match = false;
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.virt_pid == 0 || u.e.real_pid == 0 || (pid_t)u.e.virt_pid != pid) continue;
+        if (det_real_pid_exists((pid_t)u.e.real_pid)) {
+            if (virt_out) *virt_out = pid;
+            if (real_out) *real_out = (pid_t)u.e.real_pid;
+            return true;
+        }
+        stale_virtual_match = true;
+        det_clear_pid_map_slot(i, u.u64);
+    }
+    // Real handle spellings, checked only after every virtual match above.
+    if (pid == my_rp) {
+        if (virt_out) *virt_out = my_vp;
+        if (real_out) *real_out = my_rp;
+        return true;
+    }
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.virt_pid == 0 || u.e.real_pid == 0 || (pid_t)u.e.real_pid != pid) continue;
+        if (det_real_pid_exists((pid_t)u.e.real_pid)) {
+            if (virt_out) *virt_out = (pid_t)u.e.virt_pid;
+            if (real_out) *real_out = pid;
+            return true;
+        }
+        det_clear_pid_map_slot(i, u.u64);
+    }
+    if (!stale_virtual_match && pid == virtual_root_vpid()) {
+        if (virt_out) *virt_out = pid;
+        return true;
+    }
+    if (pid == (pid_t)__atomic_load_n(&g_shm->vppid, __ATOMIC_RELAXED)) {
+        if (virt_out) *virt_out = pid;
+        return true;
+    }
+    return false;
+}
+
+static bool is_known_virtual_pid(pid_t pid) {
+    return det_resolve_pid(pid, NULL, NULL);
+}
+
+typedef struct {
+    uint32_t size;
+    uint32_t sched_policy;
+    uint64_t sched_flags;
+    int32_t sched_nice;
+    uint32_t sched_priority;
+    uint64_t sched_runtime;
+    uint64_t sched_deadline;
+    uint64_t sched_period;
+    uint32_t sched_util_min;
+    uint32_t sched_util_max;
+} tear_sched_attr_t;
+_Static_assert(sizeof(tear_sched_attr_t) == 56, "tear_sched_attr_t must match struct sched_attr layout");
+
+static long det_getsid(pid_t pid) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_getsid, pid, 0, 0, 0, 0, 0);
+    if (pid == 0) return virtual_root_vpid();
+    if (pid < 0 || !is_known_virtual_pid(pid)) return -ESRCH;
+    return virtual_root_vpid();
+}
+
+static long det_getpgid(pid_t pid) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_getpgid, pid, 0, 0, 0, 0, 0);
+    if (pid == 0) return virtual_root_vpid();
+    if (pid < 0 || !is_known_virtual_pid(pid)) return -ESRCH;
+    return virtual_root_vpid();
+}
+
+static long det_sched_getattr(pid_t pid, tear_sched_attr_t *attr, unsigned int size, unsigned int flags) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_sched_getattr, pid, (long)attr, size, flags, 0, 0);
+    // Kernel order (probed on host): argument validation yields EINVAL
+    // before pid lookup. That covers a nonzero flags argument, a NULL
+    // attr, a size below the legacy 48 byte struct, and a size above
+    // PAGE_SIZE (4096 on x86_64, probed: an unknown pid with size 4097
+    // returns EINVAL, not ESRCH, and size 8192 returns EINVAL). A negative
+    // pid is also EINVAL, an unknown positive pid is ESRCH, and only then
+    // does a bad destination pointer return EFAULT. getauxval reads the
+    // auxv cached at process start, so it is safe to call from the seccomp
+    // handler path as well as the libc wrapper.
+    unsigned long page_size = getauxval(AT_PAGESZ);
+    if (page_size == 0) page_size = 4096;
+    if (flags != 0 || !attr || size < 48 || (unsigned long)size > page_size) return -EINVAL;
+    if (pid < 0) return -EINVAL;
+    if (pid != 0 && !is_known_virtual_pid(pid)) return -ESRCH;
+    tear_sched_attr_t a;
+    memset(&a, 0, sizeof(a));
+    a.size = size < sizeof(a) ? size : (uint32_t)sizeof(a);
+    a.sched_policy = 0; // SCHED_OTHER on the single virtual CPU
+    size_t copy_len = size < sizeof(a) ? size : sizeof(a);
+    // Fault guard around the destination copy, as in the clock and random
+    // fills: the syscall path was already covered by the whole handler
+    // guard in sigsys_handler, but the libc wrapper reaches this memcpy
+    // with no guard and a bad destination killed the process. This fill
+    // holds no spinlock, so no unlock is needed on the fault path.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
+    memcpy(attr, &a, copy_len);
+    tls_fault_guard = prev_guard;
+    return 0;
+}
+
+static long det_pidfd_open(pid_t pid, unsigned int flags) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_pidfd_open, pid, flags, 0, 0, 0, 0);
+    // Unlike getsid/getpgid/sched_getattr, pidfd_open does not accept 0 as
+    // the calling process: the host kernel returns EINVAL for pid <= 0.
+    if (pid <= 0) return -EINVAL;
+    // Require a resolved, live mapping before opening a host pidfd.
+    // translate_vpid_to_real falls back to its argument on a miss, so using
+    // it here would open a host process for an unmapped virtual pid:
+    // pidfd_open(1) opened host pid 1 instead of failing. det_resolve_pid
+    // accepts both the virtual pid and the real pid returned by fork() to
+    // the parent, validates the mapped real pid is still alive, clears
+    // stale entries, and leaves real_pid 0 for the virtual parent sentinel,
+    // which has no real process to open.
+    pid_t virt_pid = 0;
+    pid_t real_pid = 0;
+    if (!det_resolve_pid(pid, &virt_pid, &real_pid) || real_pid <= 0) return -ESRCH;
+    return tear_raw_syscall6(SYS_pidfd_open, real_pid, flags, 0, 0, 0, 0);
+}
+
 // ---------------- Safe FUTEX_WAIT_BITSET Virtual Abstime Conversion ----------------
 static long do_futex_wait_bitset(long a1, long a2, long a3, long a4, long a6) {
     uint32_t bitset = (uint32_t)a6;
@@ -3766,7 +4187,7 @@ static long handle_adjtimex_common(struct timex *tx) {
     return TIME_OK;
 }
 
-static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
+static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
     (void)sig;
     if (info->si_code != 1 /* SYS_SECCOMP */) return;
     ucontext_t *uc = (ucontext_t *)uctx;
@@ -3824,7 +4245,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
             if (a1 == SIGSYS) {
                 if (a3 && a4) memset((void *)a3, 0, (size_t)a4);
                 ret = 0;
-            } else if (g_tsc_trap && a1 == SIGSEGV) {
+            } else if (segv_owned() && a1 == SIGSEGV) {
                 if (a3 && a4) memset((void *)a3, 0, (size_t)a4);
                 ret = 0;
             } else if ((uintptr_t)a2 >= 0x1000 && (uintptr_t)a2 < (uintptr_t)-4096ULL && a4 == 8) {
@@ -3836,7 +4257,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 } ksa;
                 memcpy(&ksa, (const void *)a2, sizeof(ksa));
                 ksa.ksa_mask &= ~(1ULL << (SIGSYS - 1));
-                if (g_tsc_trap) ksa.ksa_mask &= ~(1ULL << (SIGSEGV - 1));
+                if (segv_owned()) ksa.ksa_mask &= ~(1ULL << (SIGSEGV - 1));
                 ret = tear_raw_syscall6(nr, a1, (long)&ksa, a3, a4, a5, a6);
             } else {
                 ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
@@ -3856,7 +4277,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 else if (a1 == SIG_SETMASK) cur = req;
                 else { ret = -EINVAL; break; }
                 uint64_t keep = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) | (1ULL << (SIGSYS - 1));
-                if (g_tsc_trap) keep |= (1ULL << (SIGSEGV - 1));
+                if (segv_owned()) keep |= (1ULL << (SIGSEGV - 1));
                 cur &= ~keep;
                 memcpy(&uc->uc_sigmask, &cur, 8);
             }
@@ -3870,8 +4291,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
             break;
 
         case SYS_clock_getres:
-            if (a2) { ((struct timespec *)a2)->tv_sec = 0; ((struct timespec *)a2)->tv_nsec = 1; }
-            ret = 0;
+            ret = fill_det_clock_getres((clockid_t)a1, (struct timespec *)a2);
             break;
 
         case SYS_gettimeofday:
@@ -3905,6 +4325,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
                 break;
             }
+            if (!det_getrandom_flags_valid((unsigned int)a3)) { ret = -EINVAL; break; }
             CNT(cnt_seccomp_rand);
             CNT_MAIN_RND();
             if ((size_t)a2 == 1 && ((unsigned int)a3 & 0x0001U /* GRND_NONBLOCK */) && !tls_is_main) {
@@ -4436,10 +4857,13 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 fd_set *rfds = (fd_set *)a2;
                 bool has_vtfd = false;
                 uint64_t min_delta = UINT64_MAX;
-                spin_lock(&g_vtfd_lk);
                 int lim = nfds < MAX_VTIMERFDS ? nfds : MAX_VTIMERFDS;
                 for (int fd = 0; fd < lim && fd < FD_SETSIZE; fd++) {
-                    if (FD_ISSET(fd, rfds) && g_vtfd[fd].active) {
+                    // FD_ISSET reads the user fd_set: keep it outside
+                    // g_vtfd_lk so a bad pointer faults with no lock held.
+                    if (!FD_ISSET(fd, rfds)) continue;
+                    spin_lock(&g_vtfd_lk);
+                    if (g_vtfd[fd].active) {
                         has_vtfd = true;
                         if (g_vtfd[fd].due_ns > 0) {
                             uint64_t now = v_clock_ns(g_vtfd[fd].clockid);
@@ -4447,8 +4871,8 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                             if (d < min_delta) min_delta = d;
                         }
                     }
+                    spin_unlock(&g_vtfd_lk);
                 }
-                spin_unlock(&g_vtfd_lk);
                 if (!has_vtfd) {
                     ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
                 } else {
@@ -4492,7 +4916,7 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 if (ps_copy.ss && ps_copy.ss_len == 8) {
                     memcpy(&ps_safe_mask, ps_copy.ss, 8);
                     ps_safe_mask &= ~(1ULL << (SIGSYS - 1));
-                    if (g_tsc_trap) ps_safe_mask &= ~(1ULL << (SIGSEGV - 1));
+                    if (segv_owned()) ps_safe_mask &= ~(1ULL << (SIGSEGV - 1));
                     ps_copy.ss = &ps_safe_mask;
                     ps_a6 = (long)&ps_copy;
                 }
@@ -4529,10 +4953,13 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 fd_set *rfds = (fd_set *)a2;
                 bool has_vtfd = false;
                 uint64_t min_delta = UINT64_MAX;
-                spin_lock(&g_vtfd_lk);
                 int lim = nfds < MAX_VTIMERFDS ? nfds : MAX_VTIMERFDS;
                 for (int fd = 0; fd < lim && fd < FD_SETSIZE; fd++) {
-                    if (FD_ISSET(fd, rfds) && g_vtfd[fd].active) {
+                    // FD_ISSET reads the user fd_set: keep it outside
+                    // g_vtfd_lk so a bad pointer faults with no lock held.
+                    if (!FD_ISSET(fd, rfds)) continue;
+                    spin_lock(&g_vtfd_lk);
+                    if (g_vtfd[fd].active) {
                         has_vtfd = true;
                         if (g_vtfd[fd].due_ns > 0) {
                             uint64_t now = v_clock_ns(g_vtfd[fd].clockid);
@@ -4540,8 +4967,8 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                             if (d < min_delta) min_delta = d;
                         }
                     }
+                    spin_unlock(&g_vtfd_lk);
                 }
-                spin_unlock(&g_vtfd_lk);
                 if (!has_vtfd) {
                     ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, ps_a6);
                 } else {
@@ -4652,6 +5079,26 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
             if (is_passthrough()) { ret = tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0); break; }
             ret = current_vppid();
             break;
+#ifdef SYS_getsid
+        case SYS_getsid:
+            ret = det_getsid((pid_t)a1);
+            break;
+#endif
+#ifdef SYS_getpgid
+        case SYS_getpgid:
+            ret = det_getpgid((pid_t)a1);
+            break;
+#endif
+#ifdef SYS_sched_getattr
+        case SYS_sched_getattr:
+            ret = det_sched_getattr((pid_t)a1, (tear_sched_attr_t *)a2, (unsigned int)a3, (unsigned int)a4);
+            break;
+#endif
+#ifdef SYS_pidfd_open
+        case SYS_pidfd_open:
+            ret = det_pidfd_open((pid_t)a1, (unsigned int)a2);
+            break;
+#endif
         case SYS_kill:
             ret = tear_raw_syscall6(SYS_kill, translate_vpid_to_real((pid_t)a1), a2, 0, 0, 0, 0);
             break;
@@ -4750,6 +5197,42 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
 #endif
 }
 
+// Seccomp trap entry point: wraps the whole handler body in a _setjmp
+// fault guard. Trapped syscalls run in user space here, so a bad user
+// pointer anywhere in the body (the fill_det_clock/fill_det_random style
+// stores and the other per-syscall fills) faults with SIGSEGV on this
+// thread; the SIGSEGV handler longjmps back here and the syscall returns
+// -EFAULT, matching the host kernel, instead of killing the process.
+// Only synchronous hardware faults (SEGV_MAPERR/SEGV_ACCERR and kin)
+// recover here: a user-generated SIGSEGV forwarded by this body (an
+// explicit kill of self) chains to the app handler instead, so the kill
+// returns 0 with the handler run once. rdtsc faults and faults outside
+// this guard keep the existing TSC and app-handler chaining (see
+// sigsegv_chain_or_die). Nested guards from the
+// fill helpers restore this buffer as their previous guard. Lock audit for
+// this longjmp: the clock and random fills hold no spinlock, so their inner
+// guards suffice; the timerfd handlers take their own inner guard and
+// unlock g_vtfd_lk on fault because their user accesses run under that
+// lock; and the ppoll/select/pselect vtfd scans now read user memory
+// outside g_vtfd_lk. A fault recovered here must never skip an unlock.
+static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        ucontext_t *uc = (ucontext_t *)uctx;
+#if defined(__x86_64__)
+        uc->uc_mcontext.gregs[REG_RAX] = -EFAULT;
+#elif defined(__aarch64__)
+        uc->uc_mcontext.regs[0] = (uint64_t)(-EFAULT);
+#endif
+        return;
+    }
+    sigsys_handler_body(sig, info, uctx);
+    tls_fault_guard = prev_guard;
+}
+
 // ---------------- Signal & pthread Interceptors ----------------
 static int g_sigsys_installed = 0;
 
@@ -4760,7 +5243,7 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
         if (old) memset(old, 0, sizeof(*old));
         return 0;
     }
-    if (sig == SIGSEGV && act && g_tsc_trap) {
+    if (sig == SIGSEGV && act && segv_owned()) {
         if (old) {
             if (g_has_chained_sigsegv) *old = g_chained_sigsegv;
             else memset(old, 0, sizeof(*old));
@@ -4769,10 +5252,10 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
         g_has_chained_sigsegv = true;
         return 0;
     }
-    if (act && (g_sigsys_installed || g_tsc_trap)) {
+    if (act && (g_sigsys_installed || segv_owned())) {
         struct sigaction sa_copy = *act;
         if (g_sigsys_installed) sigdelset(&sa_copy.sa_mask, SIGSYS);
-        if (g_tsc_trap) sigdelset(&sa_copy.sa_mask, SIGSEGV);
+        if (segv_owned()) sigdelset(&sa_copy.sa_mask, SIGSEGV);
         return real_sa(sig, &sa_copy, old);
     }
     return real_sa(sig, act, old);
@@ -4781,10 +5264,10 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
 int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
     static int (*real_spm)(int, const sigset_t *, sigset_t *);
     if (!real_spm) real_spm = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "sigprocmask");
-    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && (g_sigsys_installed || g_tsc_trap)) {
+    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && (g_sigsys_installed || segv_owned())) {
         sigset_t copy = *set;
         if (g_sigsys_installed) sigdelset(&copy, SIGSYS);
-        if (g_tsc_trap) sigdelset(&copy, SIGSEGV);
+        if (segv_owned()) sigdelset(&copy, SIGSEGV);
         return real_spm(how, &copy, oldset);
     }
     return real_spm(how, set, oldset);
@@ -4793,10 +5276,10 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
     static int (*real_psm)(int, const sigset_t *, sigset_t *);
     if (!real_psm) real_psm = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "pthread_sigmask");
-    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && (g_sigsys_installed || g_tsc_trap)) {
+    if (set && (how == SIG_BLOCK || how == SIG_SETMASK) && (g_sigsys_installed || segv_owned())) {
         sigset_t copy = *set;
         if (g_sigsys_installed) sigdelset(&copy, SIGSYS);
-        if (g_tsc_trap) sigdelset(&copy, SIGSEGV);
+        if (segv_owned()) sigdelset(&copy, SIGSEGV);
         return real_psm(how, &copy, oldset);
     }
     return real_psm(how, set, oldset);
@@ -4932,6 +5415,33 @@ static void find_ldso_rx_bounds(uintptr_t *lo_out, uintptr_t *hi_out) {
     tear_raw_syscall6(SYS_munmap, (long)buf, (long)cap, 0, 0, 0, 0);
 }
 
+// Installs the SIGSEGV handler that backs both the TSC emulator (x86_64)
+// and the EFAULT fault guard, if the constructor did not already. The
+// previously installed app handler (if any) is chained via
+// sigsegv_chain_or_die, so genuine faults keep their old disposition.
+static void ensure_segv_guard_handler(void) {
+    if (g_segv_handler_installed) return;
+    static int (*real_sa)(int, const struct sigaction *, struct sigaction *);
+    if (!real_sa) real_sa = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+    if (!real_sa) return;
+    struct sigaction old_segv = {0};
+    struct sigaction segv_sa = {0};
+#if defined(__x86_64__)
+    segv_sa.sa_sigaction = tsc_sigsegv_handler;
+#else
+    segv_sa.sa_sigaction = segv_fault_guard_handler;
+#endif
+    segv_sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&segv_sa.sa_mask);
+    if (real_sa(SIGSEGV, &segv_sa, &old_segv) == 0) {
+        if (old_segv.sa_handler != SIG_DFL && old_segv.sa_handler != SIG_IGN) {
+            g_chained_sigsegv = old_segv;
+            g_has_chained_sigsegv = true;
+        }
+        g_segv_handler_installed = true;
+    }
+}
+
 static void install_seccomp_trap(void) {
     // Check if an execve'd parent already installed our seccomp-bpf filter.
     long existing_seccomp = tear_raw_syscall6(SYS_prctl, PR_GET_SECCOMP, 0, 0, 0, 0, 0);
@@ -4954,12 +5464,13 @@ static void install_seccomp_trap(void) {
     sigemptyset(&sa.sa_mask);
     real_sa(SIGSYS, &sa, NULL);
     g_sigsys_installed = 1;
+    ensure_segv_guard_handler();
 
     // Make sure SIGSYS is unblocked right now
     sigset_t unblk;
     sigemptyset(&unblk);
     sigaddset(&unblk, SIGSYS);
-    if (g_tsc_trap) sigaddset(&unblk, SIGSEGV);
+    if (segv_owned()) sigaddset(&unblk, SIGSEGV);
     pthread_sigmask(SIG_UNBLOCK, &unblk, NULL);
 
     // If we are an execve'd child process, our parent's seccomp-bpf filter is ALREADY installed
@@ -5090,6 +5601,18 @@ static void install_seccomp_trap(void) {
 #endif
     ADD_SC(SYS_getpid);
     ADD_SC(SYS_getppid);
+#ifdef SYS_getsid
+    ADD_SC(SYS_getsid);
+#endif
+#ifdef SYS_getpgid
+    ADD_SC(SYS_getpgid);
+#endif
+#ifdef SYS_sched_getattr
+    ADD_SC(SYS_sched_getattr);
+#endif
+#ifdef SYS_pidfd_open
+    ADD_SC(SYS_pidfd_open);
+#endif
     ADD_SC(SYS_kill);
     ADD_SC(SYS_tgkill);
     ADD_SC(SYS_tkill);
@@ -5209,14 +5732,15 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
 }
 
 int clock_getres(clockid_t clk_id, struct timespec *tp) {
-    (void)clk_id;
-    if (tp) { tp->tv_sec = 0; tp->tv_nsec = 1; }
+    int r = fill_det_clock_getres(clk_id, tp);
+    if (r < 0) { errno = -r; return -1; }
     return 0;
 }
 
 int gettimeofday(struct timeval *tv, void *tz) {
     CNT(cnt_libc_clock);
-    fill_det_gettimeofday(tv, tz);
+    int r = fill_det_gettimeofday(tv, tz);
+    if (r < 0) { errno = -r; return -1; }
     return 0;
 }
 
@@ -5240,6 +5764,7 @@ ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
         if (r < 0) { errno = (int)(-r); return -1; }
         return (ssize_t)r;
     }
+    if (!det_getrandom_flags_valid(flags)) { errno = EINVAL; return -1; }
     CNT(cnt_libc_rand);
     CNT_MAIN_RND();
     ssize_t r = fill_det_random(buf, buflen);
@@ -5272,6 +5797,41 @@ pid_t getppid(void) {
         return (pid_t)tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
     }
     return current_vppid();
+}
+
+pid_t getsid(pid_t pid) {
+    long r = det_getsid(pid);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
+pid_t getpgid(pid_t pid) {
+    long r = det_getpgid(pid);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
+// glibc 2.44 <sched.h> declares sched_getattr with struct sched_attr *.
+// Declaring the tag here is compatible in both worlds: where the header
+// already defined the struct this is a redundant forward declaration, and
+// where it did not (older glibc) the tag stays incomplete and this wrapper
+// never dereferences it as struct sched_attr. The layout that is actually
+// filled is the private tear_sched_attr_t above, reached by a cast through
+// void *, so no header-provided layout is assumed. _GNU_SOURCE is defined
+// at the top of this file before <sched.h>, which is what makes the glibc
+// declaration visible there.
+struct sched_attr;
+
+int sched_getattr(pid_t pid, struct sched_attr *attr, unsigned int size, unsigned int flags) {
+    long r = det_sched_getattr(pid, (tear_sched_attr_t *)(void *)attr, size, flags);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int pidfd_open(pid_t pid, unsigned int flags) {
+    long r = det_pidfd_open(pid, flags);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (int)r;
 }
 
 int kill(pid_t pid, int sig) {
@@ -6567,6 +7127,7 @@ static void tear_det_init(void) {
                 g_chained_sigsegv = old_segv;
                 g_has_chained_sigsegv = true;
             }
+            g_segv_handler_installed = true;
             if (tear_raw_syscall6(SYS_prctl, PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0, 0) == 0) {
                 g_tsc_trap = true;
             }

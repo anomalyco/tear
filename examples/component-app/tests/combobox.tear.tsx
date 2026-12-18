@@ -14,6 +14,7 @@ import {
   type OpenCall,
   type ReplyPart,
   type World,
+  type CheckWorld,
 } from "@anomaly/tear/mbt";
 import { browser, type MountContext } from "@anomaly/tear-browser";
 import { createRoot } from "react-dom/client";
@@ -125,7 +126,7 @@ export default test({
     // A UI action's own requests reach the switch by quiet: remember them before the next choices.
     trackCalls(w);
   },
-  check(w: World<Ref>) {
+  check(w: CheckWorld<Ref>) {
     const s = snapOf(w);
     expect(s.shownFor, "shown-for").toEqual(w.state.shown ?? "");
     expect(s.items, "suggestions").toEqual(w.state.shown === null ? [] : results(w.state.shown));

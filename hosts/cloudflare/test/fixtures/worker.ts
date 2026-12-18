@@ -37,6 +37,50 @@ interface Ctx {
 async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Response | null> {
   const q = url.searchParams;
   switch (url.pathname) {
+    case "/bad-return":
+      return "not a response" as unknown as Response;
+    case "/throw":
+      throw new Error("worker boom");
+    case "/data-fetch": {
+      try {
+        const r = await fetch("data:text/plain,hello%20data");
+        return new Response(await r.text());
+      } catch (err) {
+        return new Response(`caught:${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    case "/blob-fetch": {
+      const url = URL.createObjectURL(new Blob(["hello blob"]));
+      try {
+        const r = await fetch(url);
+        return new Response(await r.text());
+      } catch (err) {
+        return new Response(`caught:${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    case "/forward-cf": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName("p")).fetch(req);
+    }
+    case "/new-request-cf": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName("p")).fetch(new Request("http://do.internal/new-request-cf"));
+    }
+    case "/fetch-url-cf": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName("p")).fetch("http://do.internal/fetch-url-cf");
+    }
+    case "/ws/forward-cf": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName("p")).fetch(req);
+    }
+    case "/ws/new-request-cf": {
+      const ns = env.PROBE;
+      const headers = new Headers({ upgrade: "websocket", connection: "Upgrade" });
+      return ns.get(ns.idFromName("p")).fetch(new Request("http://do.internal/ws/new-request-cf", { headers }));
+    }
     case "/module":
       moduleCounter += 1;
       return Response.json({ module: moduleCounter });
@@ -95,7 +139,11 @@ export default {
     if (binding === "unique") return Response.json({ a: env.COUNTER.newUniqueId().toString(), b: env.COUNTER.newUniqueId().toString() });
     const ns = binding === "counter" ? env.COUNTER : binding === "probe" ? env.PROBE : binding === "efx" ? env.EFX : binding === "echo" ? env.LIVE : null;
     if (ns === null || name === undefined) return new Response("no such binding", { status: 404 });
-    const stub = ns.get(ns.idFromName(name));
+    // `?json-name=` carries a name as is, where a URL path segment would arrive percent-encoded.
+    const jsonName = url.searchParams.get("json-name");
+    const id = ns.idFromName(jsonName === null ? name : (JSON.parse(jsonName) as string));
+    // `?by-hex` reaches the object through idFromString: an id with no name.
+    const stub = ns.get(url.searchParams.has("by-hex") ? ns.idFromString(id.toString()) : id);
     const body = req.method === "GET" ? undefined : await req.text();
     return stub.fetch(`http://do.internal/${rest.join("/")}${url.search}`, { method: req.method, body });
   },
@@ -174,6 +222,23 @@ export class Probe {
     const url = new URL(req.url);
     const tag = url.searchParams.get("tag") ?? "?";
     const storage = this.state.storage;
+    if (url.pathname === "/bad-return") return "not a response" as unknown as Response;
+    if (
+      url.pathname === "/cf" ||
+      url.pathname === "/forward-cf" ||
+      url.pathname === "/new-request-cf" ||
+      url.pathname === "/fetch-url-cf" ||
+      url.pathname === "/ws/forward-cf" ||
+      url.pathname === "/ws/new-request-cf"
+    ) {
+      const cf = (req as Request & { cf?: { colo?: string } }).cf;
+      return Response.json({ colo: cf?.colo ?? null, hasCf: cf != null });
+    }
+    if (url.pathname === "/body") {
+      const bodyIsNull = req.body === null;
+      const text = await req.text();
+      return Response.json({ bodyIsNull, text });
+    }
     const pay = () => fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST", body: tag });
     switch (url.pathname) {
       case "/enter":
@@ -233,6 +298,8 @@ export class Probe {
         }
         return Response.json({ t: await storage.get("t"), u: (await storage.get("u")) ?? null });
       }
+      case "/sql-changes":
+        return Response.json(storage.sql.exec("select total_changes() as n, last_insert_rowid() as id").one());
       case "/sql": {
         storage.sql.exec("create table if not exists seats (seat text primary key, user text)");
         storage.sql.exec("insert into seats values (?, ?)", tag, "alice");

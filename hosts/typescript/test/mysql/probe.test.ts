@@ -345,6 +345,44 @@ describe("scopedLockProbe monitor", () => {
     expect([...snapshot.waiting]).toEqual(["34"]);
     probe.close();
   });
+
+  test("does not resurrect an untracked session when track retries on a dropped monitor connection", async () => {
+    const empty: MysqlQueryResult = { columns: [], rows: [], affectedRows: 0, insertId: 0, status: 0 };
+    let rejectFirst!: (err: Error) => void;
+    let connections = 0;
+    const probe = scopedLockProbe({
+      connect: async () => {
+        connections += 1;
+        const attempt = connections;
+        return {
+          threadId: attempt,
+          query: async (sql: string): Promise<MysqlQueryResult> => {
+            if (sql.includes("performance_schema.threads")) {
+              if (attempt === 1) {
+                return new Promise<MysqlQueryResult>((_, reject) => {
+                  rejectFirst = reject;
+                });
+              }
+              return { ...empty, rows: [["77"]] };
+            }
+            if (sql.includes("data_locks")) return { ...empty, rows: [["77"]] };
+            return empty;
+          },
+          close: async () => {},
+        };
+      },
+    });
+
+    const tracking = probe.track("42");
+    await delay(10);
+    probe.untrack("42");
+    rejectFirst(new Error("MysqlClient: the connection closed"));
+    await tracking;
+
+    const snap = await probe.snapshot();
+    expect([...snap.waiting]).toEqual([]);
+    probe.close();
+  });
 });
 
 describeMysql("scopedLockProbe", () => {

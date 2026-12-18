@@ -455,3 +455,23 @@ fn a_targetless_listen_refuses_flags_it_cannot_honour() {
         );
     }
 }
+
+/// A dialed-in host's test is checked against `--concurrency` once it has said what it declares,
+/// as a usage error before any trial (#206): the counter declares no concurrency.
+#[test]
+fn a_dialed_in_test_wider_than_it_declares_is_a_usage_error() {
+    let root = repo_root();
+    let (_, code, stdout, stderr) = run_dialed(
+        &root,
+        &["test", "--listen", "127.0.0.1:0", "--concurrency", "2"],
+    );
+    assert_eq!(code, 3, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stderr.contains(r#"--concurrency 2 is wider than test "rust-counter" declares (none)"#),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("tpbt1_") && !stderr.contains("tpbt1_"),
+        "a usage error prints no replay token: {stdout}{stderr}"
+    );
+}

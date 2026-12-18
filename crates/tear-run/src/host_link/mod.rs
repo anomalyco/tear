@@ -46,9 +46,13 @@ use tear_protocol::{
 
 thread_local! {
     static WIRE_REPLY_CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    pub(crate) static WIRE_REPLY_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn wire_reply_hash(bytes: &[u8]) -> u64 {
+    #[cfg(test)]
+    WIRE_REPLY_HASH_CALLS.set(WIRE_REPLY_HASH_CALLS.get() + 1);
     bytes
         .trim_ascii_end()
         .iter()
@@ -58,31 +62,30 @@ fn wire_reply_hash(bytes: &[u8]) -> u64 {
 }
 
 fn record_wire_reply(raw: &[u8]) {
-    let h = wire_reply_hash(raw);
     WIRE_REPLY_CAPTURE.with(|slot| {
         if let Some(buf) = slot.borrow_mut().as_mut() {
-            buf.push(h);
+            buf.push(wire_reply_hash(raw));
         }
     });
 }
 
-/// Runs f while capturing raw per-reply wire frame hashes from any LinkHost on this thread:
-/// two replays that answer every request the same way make the same list.
-pub(crate) fn capture_wire_hashes<T>(f: impl FnOnce() -> T) -> (T, Vec<u64>) {
+/// Runs f with its own wire capture scope. A plain replay disables any enclosing capture
+/// while it runs, so its replies do not appear in the enclosing replay's comparison.
+pub(crate) fn capture_wire_hashes<T>(enabled: bool, f: impl FnOnce() -> T) -> (T, Vec<u64>) {
     struct Guard {
         prev: Option<Vec<u64>>,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
             WIRE_REPLY_CAPTURE.with(|slot| {
-                *slot.borrow_mut() = self.prev.take();
+                slot.replace(self.prev.take());
             });
         }
     }
-    let prev = WIRE_REPLY_CAPTURE.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let prev = WIRE_REPLY_CAPTURE.with(|slot| slot.replace(enabled.then(Vec::new)));
     let _guard = Guard { prev };
     let out = f();
-    let hashes = WIRE_REPLY_CAPTURE.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    let hashes = WIRE_REPLY_CAPTURE.with(|slot| slot.take().unwrap_or_default());
     (out, hashes)
 }
 
@@ -588,14 +591,16 @@ impl<L: HostLink> LinkHost<L> {
             .recv(timeout)
             .map_err(|problem| self.error(op, id, &problem))?;
         record_wire_reply(&raw);
-        let reply = decode_reassembled_reply(&raw, self.limits)
+        let mut reply = decode_reassembled_reply(&raw, self.limits)
             .map_err(|e| self.fault(op, id, &e.to_string(), true))?;
         check_reply_labels(op, &reply).map_err(|e| self.fault(op, id, &e.to_string(), true))?;
         if let Some(t) = reply.now_ns {
             self.now_ns = self.now_ns.max(t);
         }
-        self.sched.absorb(reply.decisions.runtime.clone());
-        self.db_sched.absorb(reply.decisions.db.clone());
+        self.sched
+            .absorb(std::mem::take(&mut reply.decisions.runtime));
+        self.db_sched
+            .absorb(std::mem::take(&mut reply.decisions.db));
         Ok(reply)
     }
 
@@ -1267,7 +1272,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_round_keeps_the_last_replys_state() {
+    fn a_round_keeps_the_last_state_and_both_streams_in_reply_order() {
+        use tear_protocol::ScheduleDecision;
+
         struct Scripted {
             replies: std::collections::VecDeque<Vec<u8>>,
         }
@@ -1302,12 +1309,28 @@ mod tests {
                             .map_err(|e| e.to_string())
                     })
                     .collect::<Result<_, _>>()?;
-                for (id, n) in ids.into_iter().zip([2, 1]) {
+                for (id, n) in ids.into_iter().rev().zip([2, 1]) {
                     let mut reply = WireReply::quiet(id);
-                    reply.outcome = ReplyOutcome::Result(
-                        serde_json::value::to_raw_value(&serde_json::json!(null)).unwrap(),
-                    );
-                    reply.state = Self::state(n);
+                    reply.outcome =
+                        ReplyOutcome::Result(serde_json::value::to_raw_value(&n).unwrap());
+                    reply.state = Self::state(u64::from(n));
+                    reply.decisions.runtime.decisions.push(ScheduleDecision {
+                        pick: n - 1,
+                        runnable: vec!["r1".into(), "r2".into()],
+                    });
+                    reply.decisions.runtime.forced = u64::from(n);
+                    if n == 2 {
+                        reply
+                            .decisions
+                            .db
+                            .labels
+                            .insert("d1".into(), "query".into());
+                    } else {
+                        reply.decisions.db.decisions.push(ScheduleDecision {
+                            pick: 1,
+                            runnable: vec!["d1".into(), "d2".into()],
+                        });
+                    }
                     self.replies
                         .push_back(tear_protocol::encode_reply(&reply).map_err(|e| e.to_string())?);
                 }
@@ -1336,6 +1359,30 @@ mod tests {
             Some(serde_json::json!({ "n": 1 })),
             "the state after every reply, not the first reply's"
         );
+        assert_eq!(
+            round
+                .results
+                .into_iter()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>(),
+            [serde_json::json!(1), serde_json::json!(2)],
+            "results stay in request order"
+        );
+        let logs = round.log.expect("both replies contributed decisions");
+        let runtime = logs.runtime.unwrap();
+        let db = logs.db.unwrap();
+        assert_eq!(runtime.forced, 3);
+        assert_eq!(
+            runtime
+                .decisions
+                .iter()
+                .map(ScheduleDecision::ran)
+                .collect::<Vec<_>>(),
+            ["r2", "r1"]
+        );
+        assert_eq!(db.labels, BTreeMap::from([("d1".into(), "query".into())]));
+        assert_eq!(db.decisions.len(), 1);
+        assert_eq!(db.decisions[0].ran(), "d2");
     }
 
     /// A link that answers every request with a quiet reply, keeping the recordDir each open
@@ -1392,6 +1439,60 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| "no reply".to_owned())
         }
+    }
+
+    #[test]
+    fn capture_includes_invalid_replies_and_restores_its_parent_on_unwind() {
+        let malformed = b"{not-json}\r\n";
+        let wrong_id = tear_protocol::encode_reply(&WireReply::quiet(7)).unwrap();
+        let mut link = Quiet::new();
+        link.replies.push_back(malformed.to_vec());
+        link.replies.push_back(wrong_id.clone());
+        let mut host = LinkHost::<Quiet>::new(link);
+        let ((), hashes) = capture_wire_hashes(true, || {
+            assert!(host.recv_reply("close", 1, Duration::ZERO).is_err());
+            let inner = std::panic::catch_unwind(|| {
+                capture_wire_hashes(false, || panic!("abort nested replay"))
+            });
+            assert!(inner.is_err());
+            let error = host
+                .exchange(1, &Request::Close, Duration::ZERO)
+                .unwrap_err();
+            assert!(error.message().contains("unexpected reply id 7"));
+        });
+        assert_eq!(
+            hashes,
+            [wire_reply_hash(malformed), wire_reply_hash(&wrong_id)]
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_still_reports_its_schedule_logs() {
+        let mut reply = WireReply::quiet(1);
+        reply.outcome = ReplyOutcome::Failed(ReplyError {
+            kind: ErrorKind::Defect,
+            message: "turn failed".into(),
+            stack: None,
+            phase: None,
+            failure: None,
+        });
+        reply.decisions.runtime.forced = 1;
+        reply
+            .decisions
+            .db
+            .labels
+            .insert("task".into(), "query".into());
+        let expected = reply.decisions.clone();
+        let mut link = Quiet::new();
+        link.replies
+            .push_back(tear_protocol::encode_reply(&reply).unwrap());
+        let mut host = LinkHost::<Quiet>::new(link);
+        let Err(failed) = host.turn(StepSchedules::default()) else {
+            panic!("the turn should fail");
+        };
+        let logs = failed.log.unwrap();
+        assert_eq!(logs.runtime, Some(expected.runtime));
+        assert_eq!(logs.db, Some(expected.db));
     }
 
     #[test]

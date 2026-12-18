@@ -37,6 +37,7 @@ Identify every `Collection` span `C` on `best_tape.spans` and its direct child `
 - For `chunk` in `[m // 2, ..., 2, 1]` (halving down to `1`):
   - Scan back-to-front `i = m - chunk` down to `0`: propose splicing out `atoms[E_i.start .. E_{i + chunk - 1}.end]`!
   - **Full collections:** if `E_{m-1}.end == C.end`, the collection drew no terminating continuation coin (it stopped at `max_len`, or `set`/`map` stopped on `dup_streak`), so replaying the bare splice would read the atom after `C` as a continuation coin and shift every later draw. In that case the candidate is `atoms[0 .. E_i.start] + atoms[E_{i + chunk - 1}.end .. C.end] + [ChoiceAtom(0, width = 2, shrink_toward = 0)] + atoms[C.end ..]`: the same splice plus a terminator coin at the collection's end. Otherwise the candidate is the bare splice. *(changed in [D19](../DECISIONS.md#d19): the terminator coin is appended when deleting from a full collection.)*
+  - **Skip rule:** In a delete scan the tape does not change unless a candidate is accepted (which ends the scan), so a position whose splice equals the previous position's candidate is skipped before construction. Let `cur` and `prev` be the deleted atom intervals of the current and previous positions (`cur.start <= prev.start` and `cur.end <= prev.end`). The splices are equal exactly when `atoms[cur.start .. prev.start] == atoms[cur.end .. prev.end]`. A skipped position builds no candidate, so it charges neither `trials`, `stalls`, nor the duplicate budget (§6.3). *(changed in [D35](../DECISIONS.md#d35): the skip is stated here so the duplicate budget is not charged for candidates that are never built.)*
   - Whenever a splice is accepted, immediately break out and recompute all `(C, elems)` groups from the updated `best_tape.spans`, repeating until a full pass across all collections accepts no deletion.
 
 ### Pass 4 — `MinimizeAtoms` *(all atoms, ray-monotonic binary search + sign mirror)*
@@ -71,7 +72,7 @@ Within the `PlainTape`, snapshot `var_idxs = [idx for idx, a in enumerate(best_t
 ## §6.3 Termination, Memoization, and Trial/Stall Budgets
 
 - **Deduplication cache:** Maintain a hash set of canonical atom sequences already evaluated during the current shrink session; if a proposed candidate matches an already-rejected sequence, skip re-running it without charging `trials` or `stalls`.
-- **Budgets:** Stop shrinking when a full sweep of Passes 2–6 accepts `0` candidates, OR `trials >= profile.max_shrink_trials` (`1_000` in `pr`), OR `consecutive_stalls >= profile.max_shrink_stalls` (`200` in `pr`). Reset `consecutive_stalls = 0` on every accepted shrink.
+- **Budgets:** Stop shrinking when a full sweep of Passes 2–6 accepts `0` candidates, OR `trials >= profile.max_shrink_trials` (`1_000` in `pr`), OR `consecutive_stalls >= profile.max_shrink_stalls` (`200` in `pr`). Reset `consecutive_stalls = 0` on every accepted shrink. Duplicates charge neither `trials` nor `stalls` but charge a separate cumulative duplicate budget of `max(4*profile.max_shrink_trials, 20*profile.max_shrink_stalls)` that never resets, and shrinking stops when that budget is exhausted.
 - **Usage errors:** a candidate whose property run is a usage error (for example `target(NaN)` reached only by a smaller input) counts as non-failing: the shrinker keeps going rather than stopping the run *([D30](../DECISIONS.md#d30))*.
 
 ---

@@ -15,6 +15,7 @@ import { ChoiceAtom, SpanKind } from "../src/engine/atom.ts";
 import { PropertyFailureError } from "../src/engine/report.ts";
 import { canonicalValueKey } from "../src/gen/collections.ts";
 import { gen } from "../src/gen/combinators.ts";
+import { DBL_MAX, ExpBuckets, bitsToFloat64, float64ToBits } from "../src/gen/float64.ts";
 import { type Gen } from "../src/gen/gen-core.ts";
 import { property } from "../src/property.ts";
 import { sample } from "../src/sample.ts";
@@ -151,6 +152,67 @@ describe("Core generators & combinators", () => {
     for (const v of seen) {
       if (Number.isFinite(v)) expect(v >= 0 && v <= 1).toBe(true);
     }
+  });
+
+  test("gen.float64's exponent buckets match §4.4 step 2's sorted list", () => {
+    // §4.4 step 2 as written: sort the normal exponents, then build a bucket for each one.
+    function bucketList(magLo: number, magHi: number) {
+      const bitsLo = float64ToBits(magLo === 0 ? 0 : magLo);
+      const bitsHi = float64ToBits(magHi === 0 ? 0 : magHi);
+      const mantMask = (1n << 52n) - 1n;
+      const buckets: { isZero: boolean; e: bigint; mantLo: bigint; mantHi: bigint }[] = [];
+      if (bitsLo === 0n) buckets.push({ isZero: true, e: 0n, mantLo: 0n, mantHi: 0n });
+      if (bitsHi > 0n) {
+        const posLo = bitsLo > 1n ? bitsLo : 1n;
+        const eMin = Number(posLo >> 52n);
+        const exps: number[] = [];
+        for (let e = Math.max(eMin, 1); e <= Number(bitsHi >> 52n); e++) exps.push(e);
+        exps.sort((a, b) => Math.abs(a - 1023) - Math.abs(b - 1023) || (a < 1023 ? 1 : 0) - (b < 1023 ? 1 : 0));
+        if (eMin === 0) exps.push(0);
+        for (const e of exps) {
+          let mantLo = e === 0 ? 1n : 0n;
+          let mantHi = mantMask;
+          if (BigInt(e) === posLo >> 52n && (posLo & mantMask) > mantLo) mantLo = posLo & mantMask;
+          if (BigInt(e) === bitsHi >> 52n && (bitsHi & mantMask) < mantHi) mantHi = bitsHi & mantMask;
+          buckets.push({ isZero: false, e: BigInt(e), mantLo, mantHi });
+        }
+      }
+      return buckets;
+    }
+
+    function expectSameBuckets(loBits: bigint, hiBits: bigint): void {
+      const [magLo, magHi] = [bitsToFloat64(loBits), bitsToFloat64(hiBits)];
+      const want = bucketList(magLo, magHi);
+      const got = new ExpBuckets(magLo, magHi);
+      const where = `${loBits.toString(16)}..=${hiBits.toString(16)}`;
+      const gotList = Array.from({ length: got.length }, (_, idx) => got.get(idx));
+      const wantIndexes = want.map((bucket, idx) => (bucket.isZero ? -1 : idx));
+      const gotIndexes = want.map((bucket) => (bucket.isZero ? -1 : got.indexOf(Number(bucket.e))));
+      expect({ where, buckets: gotList, indexes: gotIndexes }).toEqual({ where, buckets: want, indexes: wantIndexes });
+    }
+
+    // Bit patterns at every edge the order depends on: zero, the subnormal/normal boundary, the
+    // exponents around the bias, partial mantissas and the largest finite value.
+    const mantMask = (1n << 52n) - 1n;
+    const maxBits = float64ToBits(DBL_MAX);
+    const edges = new Set([0n, 1n, 2n, mantMask, maxBits, maxBits - 1n]);
+    for (const e of [1n, 2n, 3n, 1021n, 1022n, 1023n, 1024n, 1025n, 2045n, 2046n]) {
+      for (const mant of [0n, 1n, mantMask / 2n, mantMask]) edges.add((e << 52n) | mant);
+    }
+    const sorted = [...edges].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    sorted.forEach((lo, i) => sorted.slice(i).forEach((hi) => expectSameBuckets(lo, hi)));
+    // -0.0 endpoints count as +0.0.
+    const negZero = 1n << 63n;
+    sorted.forEach((hi) => expectSameBuckets(negZero, hi));
+    expectSameBuckets(0n, negZero);
+    const rng = new SplitMix64(0x7ea2f10an);
+    for (let i = 0; i < 500; i++) {
+      const a = rng.below(maxBits + 1n);
+      const b = rng.below(maxBits + 1n);
+      expectSameBuckets(a < b ? a : b, a < b ? b : a);
+    }
+    // [1.0, 1.0] has one bucket: exponent 1023.
+    expect(() => new ExpBuckets(1, 1).get(1)).toThrow(new RangeError("Bucket 1 out of range [0, 1)"));
   });
 
   describe("WTF-16 edge bias", () => {

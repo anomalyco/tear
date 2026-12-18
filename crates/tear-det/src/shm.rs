@@ -225,7 +225,10 @@ pub struct TearShmRaw {
     pub net_strict: AtomicU32,
     pub allow_loopback_ports_len: AtomicU32,
     pub allow_loopback_ports: [AtomicU16; TEAR_SHM_ALLOW_PORTS_LEN],
-    pub reserved: [u8; 4096 - 1736],
+    /// The pid of the process image the macOS shim was launched into (0 = none; the Linux
+    /// shim leaves it at 0).
+    pub shim_pid: AtomicU32,
+    pub reserved: [u8; 4096 - 1740],
 }
 
 const _: () = assert!(std::mem::size_of::<TearShmRaw>() == 4096);
@@ -736,6 +739,12 @@ impl TearShm {
     /// Sets the execution mode.
     pub fn set_mode(&self, mode: DetMode) {
         self.raw().mode.store(mode.as_u32(), Ordering::SeqCst);
+    }
+
+    /// The pid of the process image the macOS shim was launched into through
+    /// `DYLD_INSERT_LIBRARIES`, or 0. Only the macOS shim sets it.
+    pub fn shim_pid(&self) -> u32 {
+        self.raw().shim_pid.load(Ordering::SeqCst)
     }
 
     /// Reads the dynamic network strictness override (`0` = unset/env fallback,

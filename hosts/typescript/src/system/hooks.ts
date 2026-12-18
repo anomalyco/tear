@@ -2329,46 +2329,52 @@ function makeXhr(): unknown {
       } catch {
         url = this.url;
       }
+      const onError = (err: unknown): void => {
+        if (this.controller !== controller) return;
+        this.controller = null;
+        this.readyState = DONE;
+        this.status = 0;
+        this.fire("readystatechange");
+        this.fire(err instanceof DOMException && err.name === "AbortError" ? "abort" : "error");
+        this.fire("loadend");
+      };
       const sent = (globalThis.fetch as typeof fetch)(url, init);
-      sent.then(
-        async (res) => {
-          if (this.controller !== controller) return;
-          this.status = res.status;
-          this.statusText = res.statusText;
-          this.responseURL = url;
-          this.responseHeaders = res.headers;
-          this.readyState = HEADERS_RECEIVED;
-          this.fire("readystatechange");
-          this.readyState = LOADING;
-          this.fire("readystatechange");
-          const buf = await res.arrayBuffer();
-          if (this.controller !== controller) return;
-          const text = new TextDecoder().decode(buf);
-          this.responseText = this.responseType === "" || this.responseType === "text" ? text : "";
-          this.response =
-            this.responseType === "json"
-              ? safeJson(text)
-              : this.responseType === "arraybuffer"
-                ? buf
-                : this.responseType === "blob"
-                  ? new Blob([buf])
-                  : text;
-          this.readyState = DONE;
-          this.fire("readystatechange");
-          this.fire("progress");
-          this.fire("load");
-          this.fire("loadend");
-        },
-        (err: unknown) => {
-          if (this.controller !== controller) return;
-          this.controller = null;
-          this.readyState = DONE;
-          this.status = 0;
-          this.fire("readystatechange");
-          this.fire(err instanceof DOMException && err.name === "AbortError" ? "abort" : "error");
-          this.fire("loadend");
-        },
-      );
+      sent.then(async (res) => {
+        if (this.controller !== controller) return;
+        this.status = res.status;
+        this.statusText = res.statusText;
+        this.responseURL = url;
+        this.responseHeaders = res.headers;
+        this.readyState = HEADERS_RECEIVED;
+        this.fire("readystatechange");
+        if (this.controller !== controller) return;
+        this.readyState = LOADING;
+        this.fire("readystatechange");
+        if (this.controller !== controller) return;
+        let buf: ArrayBuffer;
+        try {
+          buf = await res.arrayBuffer();
+        } catch (err) {
+          onError(err);
+          return;
+        }
+        if (this.controller !== controller) return;
+        const text = new TextDecoder().decode(buf);
+        this.responseText = this.responseType === "" || this.responseType === "text" ? text : "";
+        this.response =
+          this.responseType === "json"
+            ? safeJson(text)
+            : this.responseType === "arraybuffer"
+              ? buf
+              : this.responseType === "blob"
+                ? new Blob([buf])
+                : text;
+        this.readyState = DONE;
+        this.fire("readystatechange");
+        this.fire("progress");
+        this.fire("load");
+        this.fire("loadend");
+      }, onError);
     }
 
     abort(): void {

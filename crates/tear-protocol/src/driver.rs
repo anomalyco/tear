@@ -15,8 +15,8 @@
 use crate::wire::{
     check_commands, check_frame, check_id, check_labels, check_open_call, check_reply_error,
     check_version, dec, malformed, opt_dec, present, present_str, some_raw, validate_raw_json,
-    Command, Event, FailureWire, Label, Limits, OpenCall, ProtocolError, ReplyError,
-    PROTOCOL_VERSION,
+    validate_raw_json_object_kind, Command, Event, FailureWire, Label, Limits, OpenCall,
+    ProtocolError, ReplyError, RootObjectKind, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -227,15 +227,14 @@ fn check_delivery(delivery: &Delivery, at: &str) -> Result<(), ProtocolError> {
             delivery.kind
         )));
     }
-    validate_raw_json(&delivery.payload).map_err(|e| malformed(format!("{at}.payload: {e}")))?;
-    let payload: serde_json::Value = serde_json::from_str(delivery.payload.get())
-        .map_err(|e| malformed(format!("{at}.payload: {e}")))?;
-    let Some(payload) = payload.as_object() else {
+    let RootObjectKind::Object { kind } = validate_raw_json_object_kind(&delivery.payload)
+        .map_err(|e| malformed(format!("{at}.payload: {e}")))?
+    else {
         return Err(malformed(format!(
             "{at}.payload: a message payload must be an object"
         )));
     };
-    match payload.get("kind").and_then(serde_json::Value::as_str) {
+    match kind.as_deref() {
         Some(kind) if kind == delivery.kind => Ok(()),
         Some(kind) => Err(malformed(format!(
             "{at}.payload: kind '{kind}' does not match '{at}.kind' ('{}')",

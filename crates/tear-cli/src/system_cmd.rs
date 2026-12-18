@@ -14,7 +14,7 @@
 //! its `recordDir`, and `<DIR>` gets the trial's `manifest.json` and a player (`tear view`).
 
 use super::component_build::{build_component, ComponentRef};
-use super::ts_worker::{bun, condition_args, describe_file, display_path, node};
+use super::ts_worker::{bun, condition_args, display_path, node, MbtCliResolver};
 use crate::output::{badge, badge_with_masked, shell_word, CliError, CliResult, Outcome, Verdict};
 use crate::recording;
 use crate::time_budget::{self, Budget};
@@ -35,8 +35,9 @@ use tear_mbt_core::system::{
 };
 use tear_mbt_core::test::{glob_match, CoverRequirement, TestInfo};
 use tear_mbt_core::{
-    coverage_status, evaluate_coverage, format_coverage_failure, merge_label_summaries,
-    CoverageOutcome, CoverageStatus, CoverageVerdict, LabelAggregate, LabelSummary,
+    coverage_status, evaluate_coverage, format_coverage_failure, merge_action_summaries,
+    merge_label_summaries, ActionMergePart, CoverageOutcome, CoverageStatus, CoverageVerdict,
+    LabelAggregate, LabelSummary,
 };
 use tear_pbt_core::shrink::ShrinkConfig;
 use tear_run::system::{drive, DriverProcess, SystemHostSpec, SystemHosts, Transcript};
@@ -135,13 +136,12 @@ pub struct SystemFile {
 
 impl SystemFile {
     /// Reads `file`'s declaration (`@tear/mbt/cli describe`), with Bun's export `conditions`.
-    pub fn load(file: &Path, conditions: &[String]) -> CliResult<Self> {
+    pub(super) fn load(file: &Path, resolver: &mut MbtCliResolver<'_>) -> CliResult<Self> {
         let file = std::fs::canonicalize(file)
             .map(strip_verbatim)
             .map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
         let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let cli = super::ts_worker::mbt_cli(&dir, conditions)?;
-        let described = describe_file(&file, conditions)?;
+        let (cli, described) = resolver.describe(&file)?;
         let decl = decode_declaration(described).map_err(|e| {
             CliError::new(format!(
                 "bad system declaration from {}: {e}",
@@ -159,7 +159,7 @@ impl SystemFile {
             dir,
             cli,
             decl,
-            conditions: conditions.to_vec(),
+            conditions: resolver.conditions().to_vec(),
         })
     }
 
@@ -642,6 +642,21 @@ impl SystemFile {
                         },
                     );
                 }
+                let action_parts: Vec<ActionMergePart> = seed_reports
+                    .iter()
+                    .map(|r| ActionMergePart {
+                        actions: r.actions.clone(),
+                        dropped_tags: r.actions_dropped_tags.clone(),
+                        dropped_at_least: r.actions_dropped_at_least,
+                    })
+                    .collect();
+                let merged_actions = merge_action_summaries(&action_parts);
+                crate::test_format::insert_action_report_fields(
+                    &mut out,
+                    &merged_actions.actions,
+                    merged_actions.dropped(),
+                    merged_actions.dropped_at_least,
+                );
                 (out, None)
             }
             SystemMode::Explore if workers > 1 => {
@@ -1110,6 +1125,12 @@ fn explore_json(rep: &SystemReport, keep_going: bool) -> Value {
             message: rep.coverage_message.as_deref(),
             token: rep.coverage_replay_token.as_deref(),
         },
+    );
+    crate::test_format::insert_action_report_fields(
+        &mut out,
+        &rep.actions,
+        rep.actions_dropped,
+        rep.actions_dropped_at_least,
     );
     out
 }
@@ -1908,6 +1929,11 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
                     .as_u64()
                     .map_or_else(|| dropped.to_string(), |n| n.to_string())
             ));
+        }
+    }
+    if let Some(actions) = r.get("actions") {
+        if let Some(line) = crate::test_format::actions_never_chosen_line(actions) {
+            lines.push(line);
         }
     }
     let f = &r["failure"];
@@ -3230,6 +3256,10 @@ mod tests {
             coverage_verdict: verdict,
             coverage_message: message.map(str::to_owned),
             coverage_replay_token: token.map(str::to_owned),
+            actions: Vec::new(),
+            actions_dropped: 0,
+            actions_dropped_at_least: false,
+            actions_dropped_tags: Default::default(),
         }
     }
 
