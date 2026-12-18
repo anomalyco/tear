@@ -320,7 +320,7 @@ tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
 | Flag | Meaning |
 |---|---|
 | `--replay <TOKEN>` | The `tpbt1_` token to compile. |
-| `--from-record <DIR>` | Read the file, token, test, bug and conditions from `<DIR>/manifest.json`. |
+| `--from-record <DIR>` | Read the file, token, test, bug and conditions from `<DIR>/manifest.json`. Its `bug` and recorded verdict are checked against the replay. |
 | `--runner <vitest\|jest\|bun>` | Target framework (default `vitest`). |
 | `--out <FILE>` | Write the generated test to `FILE` (default stdout; not with `--pins`). |
 | `--pins [<PATH>]` | Batch-export every entry of `tear.pins.json` (or `PATH`). |
@@ -328,8 +328,8 @@ tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
 | `--check` | With `--pins`: exit 1 with a diff if a generated file is missing or stale. |
 | `--prune` | With `--pins`: delete stale tear-exported files in `--out-dir` that aren't in the manifest. |
 | `--name <TITLE>` | Custom test title (default `"<testId>: <origin> (<token-prefix>)"`). |
-| `--plant-bug` | Replay with the planted-bug variant. |
-| `--bug-name <NAME>` | Replay a specific named bug (implies `--plant-bug`). |
+| `--plant-bug` | Replay with the planted-bug variant; requires the replay to reproduce a failure. |
+| `--bug-name <NAME>` | Replay a specific named bug (implies `--plant-bug`); requires the replay to reproduce a failure. |
 | `--include-bug` | Emit `{ bug }` in `openTest`/`openSystem`/`openComponent` (omitted by default). |
 | `--concurrency [LEN]` | The concurrent-step setting the token was found with. |
 | `--conditions <C>` | Bun export conditions, as for `tear test`. |
@@ -338,6 +338,8 @@ tear export --prepare-component <FILE.tear.tsx> [--no-build] [--json]
 | `--json` | Emit JSON metadata (`runner`, `testId`, `origin`, `seed`, `steps`, `reproducedFailure`, `code`, `outPath`). |
 
 `--check` exits 1 when a generated file is missing or stale; every other export error exits 3. The generated test imports the original target module, finds the test by id, opens it with `openTest` (a local-host test), `openSystem` (a process-host test) or `openComponent` (a component), and replays the recorded actions. Assertions inside `act`, `reply` and `check` run again, so the regression fails on the bug and passes when fixed.
+
+`tear export` replays the token before writing anything. With `--plant-bug` or `--bug-name`, the replay must reproduce a failure: if it passes, export exits 3 and writes nothing. Export a passing property witness without either bug flag. With `--from-record`, a malformed `bug` value (anything other than `null` or a non-empty string) and a recorded trial verdict that disagrees with the replay (for example a failing recording whose bug was deleted, or a passing verdict on a replay that fails) exit 3 and write nothing. A manifest with neither `verdict` nor `status` skips the outcome check for legacy recordings. When both are present, `verdict` is the recorded trial's outcome and `status` is the run/batch outcome, so `status` can be `fail` while the trial passed; `verdict` governs the replay check and `status` is the fallback when `verdict` is absent.
 
 `tear export` writes an output file atomically through a sibling temp file and rename. Symlinks are followed, not replaced: if `--out` or a pins manifest is a symlink, the target file is updated and the link stays in place; a dangling link's target file is created. `--pins` requires every pin to resolve to a distinct output path after manifest `out`, `outDir`, `--out-dir` and symlink resolution. Collisions exit 3 before anything is written or pruned, and paths differing only in letter case collide on macOS and Windows.
 
@@ -368,7 +370,7 @@ tear pin remove <ID> [--pins <PATH>]
 | `--title <TEXT>` | Custom title for the exported test. |
 | `--test <TEST>` | Test id, for a multi-test `*.tear.ts` file. |
 | `--replay <TOKEN>` | The token, as an alternative to the positional. |
-| `--from <RECORD_DIR>`, `--from-record <DIR>` | Read the target, token, bug, verdict, test id and conditions from a recording's `manifest.json`. |
+| `--from <RECORD_DIR>`, `--from-record <DIR>` | Read the target, token, bug, verdict, test id and conditions from a recording's `manifest.json`. Its `bug` and recorded verdict are checked against the replay; a mismatch exits 3 and leaves `tear.pins.json` unchanged. |
 | `--concurrency [LEN]` | The concurrent-step setting used when the token was found. |
 | `--conditions <C>` | Bun export conditions. |
 | `--no-build` | Reuse the latest cached component build. |
@@ -387,6 +389,8 @@ tear export --pins --check
 ```
 
 `tear pin` serializes concurrent updates with an exclusive lock on the persistent hidden sibling `.tear.pins.json.lock` beside the manifest's resolved target path, so a symlinked alias and the real manifest share one lock. That file is safe to commit or ignore; don't delete it while a pin update might be running, because waiters rely on its inode. Every pin must resolve to a distinct output path after `out`, `outDir`, `--out-dir`, `--pin-out`, absolute paths and symlinks; collisions (including paths differing only in letter case on macOS and Windows) exit 3. Manifest symlinks are followed: updates replace the target file and keep the link.
+
+`tear pin --from` validates the recording manifest the same way as `tear export --from-record`: `bug` must be `null` or a non-empty string, and the recorded trial verdict must match the replay outcome. A failing recording must replay a failure and a passing recording must replay a pass, so deleting a bug from a failing manifest or editing its verdict exits 3 and leaves `tear.pins.json` unchanged. `verdict` is the trial verdict and `status` is the fallback for legacy manifests that lack `verdict`; manifests with neither field skip the outcome check. When a pin is accepted, `recordingVerdict` in the JSON output is that validated recorded verdict. `--kind property` remains the explicit override for pinning a passing run when bug flags are set.
 
 ## tear view
 
