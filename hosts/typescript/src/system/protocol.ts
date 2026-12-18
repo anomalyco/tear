@@ -2255,6 +2255,7 @@ export class FrameReassembler {
     const seq = c["seq"];
     const dataStr = c["data"];
     if (typeof total !== "number" || typeof seq !== "number" || typeof dataStr !== "string") return line;
+    if (typeof env["v"] !== "number") return line;
     if (env["v"] !== SYSTEM_PROTOCOL_VERSION) {
       throw new ProtocolError(
         `unsupported protocol version: ${String(env["v"])} (expected ${SYSTEM_PROTOCOL_VERSION})`,
