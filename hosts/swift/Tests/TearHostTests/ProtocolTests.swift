@@ -396,8 +396,10 @@ final class ProtocolTests: XCTestCase {
     func testSchedulesBoundPctDepth() throws {
         let prefix = #"{"v":4,"id":2,"op":"act","node":"app","nowNs":"1","action":null,"schedules":{"runtime":{"strategy":"pct","seed":"1","depth":"#
         _ = try request(prefix + "\(maxPctDepth)}}}")
-        XCTAssertThrowsError(try request(prefix + "\(maxPctDepth + 1)}}}")) { error in
-            XCTAssertTrue("\(error)".contains("at most \(maxPctDepth)"), "\(error)")
+        for depth in [maxPctDepth + 1, 2_147_483_648, 4_294_967_295] {
+            XCTAssertThrowsError(try request(prefix + "\(depth)}}}")) { error in
+                XCTAssertTrue("\(error)".contains("at most \(maxPctDepth)"), "\(error)")
+            }
         }
     }
 

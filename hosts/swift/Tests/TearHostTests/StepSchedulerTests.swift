@@ -84,6 +84,10 @@ final class StepSchedulerTests: XCTestCase {
             12
         )
         XCTAssertEqual(huge, capped)
+        var fromOpts = StepScheduler(StepSchedulerOptions(pctDepth: 1_000_000))
+        fromOpts.begin(.strategy(kind: .pct, seed: UInt64.max, depth: nil, points: 6, calls: nil))
+        let optsDraws = (0..<12).map { _ in mixed[fromOpts.pick(mixed)].id }.joined(separator: ",")
+        XCTAssertEqual(optsDraws, capped)
     }
 
     /// The same order and the same seeded draws as `tear-protocol`'s
