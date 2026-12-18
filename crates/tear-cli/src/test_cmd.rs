@@ -162,7 +162,7 @@ impl Plan {
 
 pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        return Ok(Outcome::Help(fmt::TEST_HELP.to_owned()));
+        return Ok(Outcome::Help(fmt::test_help()));
     }
     let (mut opts, positionals) = Opts::parse(args)?;
     opts.progress = time_budget::progress_wanted(opts.progress, flags.json);

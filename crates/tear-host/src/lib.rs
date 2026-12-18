@@ -23,6 +23,6 @@ pub use serve::{serve_tests, serve_tests_on, serve_tests_on_chunked};
 pub use tear_protocol::{
     CoverRequirement, FailureWire, HeaderValue, Label, OpenCall, ReplayDecision, Schedule,
     ScheduleDecision, ScheduleKind, ScheduleLog, StepScheduler, StepSchedulerOptions, Task,
-    TestInfo,
+    TestInfo, MAX_PCT_DEPTH,
 };
 pub use test::{parallel_round, Choice, Event, Host, HostCtx, HostRng, Hosts, Sent, Test, World};

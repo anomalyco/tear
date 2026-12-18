@@ -50,7 +50,8 @@ impl Task {
 pub struct StepSchedulerOptions {
     /// PCT: choice points to expect when the schedule has no `points` (default 8).
     pub pct_expected_points: u32,
-    /// PCT depth when the schedule has no `depth` (default 2: one change point).
+    /// PCT depth when the schedule has no `depth` (default 2: one change point), clamped to
+    /// 1 to [`MAX_PCT_DEPTH`] by [`StepScheduler`].
     pub pct_depth: u32,
 }
 

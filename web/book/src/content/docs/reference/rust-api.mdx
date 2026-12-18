@@ -475,7 +475,7 @@ impl StepScheduler {
 }
 ```
 
-`StepSchedulerOptions { pct_expected_points, pct_depth }` defaults to 8 points and depth 2. The helper sends the schedule with each step and carries the decisions back to tear. See [Hosts that schedule their own tasks](/tear-docs/mbt/hosts/#schedulers).
+`StepSchedulerOptions { pct_expected_points, pct_depth }` defaults to 8 points and depth 2. A PCT depth above `tear_host::MAX_PCT_DEPTH` (1024) is clamped to it, matching the engine and the wire. The helper sends the schedule with each step and carries the decisions back to tear. See [Hosts that schedule their own tasks](/tear-docs/mbt/hosts/#schedulers).
 
 ## Next
 
