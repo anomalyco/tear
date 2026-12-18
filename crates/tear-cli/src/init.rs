@@ -385,6 +385,7 @@ mod tests {
         let test_ts = fs::read_to_string(dir.path().join("my-test.tear.ts")).unwrap();
         assert!(pkg.contains(&npm_pin()), "{pkg}");
         assert!(!pkg.contains("@tear/mbt"), "{pkg}");
+        assert!(!pkg.contains("overrides"), "{pkg}");
         assert!(test_ts.contains("from \"@anomaly/tear/mbt\""), "{test_ts}");
         assert!(test_ts.contains("export default test<"), "{test_ts}");
         assert!(test_ts.contains("choices: () =>"), "{test_ts}");
@@ -485,6 +486,7 @@ mod tests {
         let host_ts = fs::read_to_string(dir.path().join("host.ts")).unwrap();
         assert!(pkg.contains(&npm_pin()), "{pkg}");
         assert!(!pkg.contains("@tear/host"), "{pkg}");
+        assert!(!pkg.contains("overrides"), "{pkg}");
         assert!(
             host_ts.contains("import { assert, choice, host, test } from \"@anomaly/tear/mbt\";"),
             "{host_ts}"
@@ -497,6 +499,38 @@ mod tests {
             host_ts.contains("hosts: { counter: counterHost }"),
             "{host_ts}"
         );
+    }
+
+    #[test]
+    fn checkout_scaffolds_override_both_workspace_packages() {
+        let checkout = tempfile::tempdir().unwrap();
+        for sub in ["mbt/typescript", "hosts/typescript"] {
+            fs::create_dir_all(checkout.path().join(sub)).unwrap();
+        }
+        let mbt = format!("file:{}", checkout.path().join("mbt/typescript").display());
+        let host = format!(
+            "file:{}",
+            checkout.path().join("hosts/typescript").display()
+        );
+        for (label, scaffold) in [
+            ("test", scaffold_test as Scaffold),
+            ("host", scaffold_host_ts as Scaffold),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            scaffold(dir.path(), "my-app", Some(checkout.path())).unwrap();
+            let raw = fs::read_to_string(dir.path().join("package.json")).unwrap();
+            let pkg: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                pkg["overrides"]["@tear/mbt"].as_str(),
+                Some(mbt.as_str()),
+                "{label}: {raw}"
+            );
+            assert_eq!(
+                pkg["overrides"]["@tear/host"].as_str(),
+                Some(host.as_str()),
+                "{label}: {raw}"
+            );
+        }
     }
 
     #[test]
