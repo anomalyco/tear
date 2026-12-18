@@ -15,6 +15,7 @@ import {
   g,
   generated,
   host,
+  isGen,
   knownBug,
   service,
   serveTestsOn,
@@ -91,6 +92,27 @@ describe("declarations", () => {
     expect(generated("x", g.bool(), 3)).toEqual({ weight: 3, name: "x", gen: { desc: { kind: "bool" } } });
     expect(() => generated("", g.bool())).toThrow("non-empty name");
     expect(() => choice("x", 0)).toThrow("weight");
+  });
+
+  test("isGen rejects null, arrays, and plain objects that happen to have a desc property", () => {
+    expect(isGen({ desc: null })).toBe(false);
+    expect(isGen({ desc: [] })).toBe(false);
+    expect(isGen({ id: 2, desc: { text: "hi" } })).toBe(false);
+    expect(isGen({ desc: { kind: "unknown" } })).toBe(false);
+    expect(isGen(g.int(1, 2))).toBe(true);
+
+    const payload = { id: 2, desc: { text: "hi" } };
+    const nullDesc = { desc: null };
+    const obj = g.object({ a: payload, b: nullDesc, n: g.int(1, 2) });
+    expect(obj.desc).toEqual({
+      kind: "object",
+      fields: {
+        a: { kind: "const", value: payload },
+        b: { kind: "const", value: nullDesc },
+        n: { kind: "int", min: 1, max: 2 },
+      },
+    });
+    expect(() => generated("bad", { desc: null } as never)).toThrow("gen must be a generator");
   });
 });
 
