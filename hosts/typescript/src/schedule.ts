@@ -1,5 +1,6 @@
 import { SplitMix64 } from "./effect/prng.ts";
 import { MAX_PCT_DEPTH, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "./protocol.ts";
+export { MAX_PCT_DEPTH } from "./protocol.ts";
 
 /** A runnable task as the host's runtime reports it: an opaque id, and an optional stable label. */
 export interface TaskRef {

@@ -3,8 +3,14 @@ import * as Effect from "effect/Effect";
 import { type Host, type HostScheduler, type Schedule, type Test, host, serveTestsOn } from "../src/index.ts";
 import { decodeSystemRequest } from "../src/system/protocol.ts";
 import { T0, act, close, fromLines, open, replies, reply, settle, turn } from "./wire.ts";
-import { StepScheduler, addressed, type StepSchedulerOptions, type TaskRef } from "../src/schedule.ts";
-import { MAX_PCT_DEPTH, type ReplayDecision, type ScheduleDecision, type ScheduleLog } from "../src/protocol.ts";
+import {
+    MAX_PCT_DEPTH,
+    StepScheduler,
+    addressed,
+    type StepSchedulerOptions,
+    type TaskRef,
+} from "../src/schedule.ts";
+import { type ReplayDecision, type ScheduleDecision, type ScheduleLog } from "../src/protocol.ts";
 import { SplitMix64 } from "../src/effect/prng.ts";
 import { EffectHostScheduler, labelTask } from "../src/effect/index.ts";
 
