@@ -42,7 +42,7 @@ describe("ReplaySwitch service headers", () => {
           kind: "request",
           method: "POST",
           url: "http://api.tear.test/items",
-          headers: { "Content-Type": "application/json", "X-Trace": "a", "x-trace": ["b", "c"] },
+          headers: { "Content-Type": "application/json", "x-trace": ["b", "c"], "X-Trace": "a" },
           body: { text: '{"ok":true}' },
         },
       ]),

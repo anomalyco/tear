@@ -431,7 +431,9 @@ function normalizeHeaders(headers?: Readonly<Record<string, HeaderValue>>): Reco
 
 function normalizeRequestHeaders(headers: HeaderMap): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
-  for (const [k, v] of Object.entries(headers)) {
+  for (const k of Object.keys(headers).sort()) {
+    const v = headers[k];
+    if (v === undefined) continue;
     const key = k.toLowerCase();
     const values = typeof v === "string" ? [v] : v;
     for (const item of values) {
