@@ -130,6 +130,79 @@ fn take_opt<'a>(args: &'a [String], i: &mut usize, flag: &str) -> CliResult<&'a 
     Ok(val.as_str())
 }
 
+/// Exclusive lifetime lock for a `--shm` path.
+///
+/// On Unix the lock file descriptor is kept open across `exec` (FD_CLOEXEC is
+/// cleared), so the kernel holds the lock until the launched process exits and
+/// releases it on exit or exec failure. On Windows the launcher waits for the
+/// child before exiting, so the open handle covers the child's lifetime.
+struct ShmLock {
+    _file: std::fs::File,
+}
+
+fn shm_lock_path(shm_path: &Path) -> PathBuf {
+    let mut lock_name = shm_path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    PathBuf::from(lock_name)
+}
+
+fn acquire_shm_lock(shm_path: &Path) -> CliResult<ShmLock> {
+    let lock_path = shm_lock_path(shm_path);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CliError::new(format!(
+                "failed to create directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).map_err(|e| {
+        CliError::new(format!(
+            "failed to open lock file {} for TEAR_SHM {}: {e}",
+            lock_path.display(),
+            shm_path.display()
+        ))
+    })?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(CliError::new(format!(
+                "TEAR_SHM {} is already in use (lock {} is held by another tear det exec)",
+                shm_path.display(),
+                lock_path.display()
+            )));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(CliError::new(format!(
+                "failed to lock TEAR_SHM {}: {e}",
+                shm_path.display()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns the open descriptor; clearing FD_CLOEXEC keeps the
+        // lock open in the exec'd process until it exits.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
+        if rc == -1 {
+            let err = std::io::Error::last_os_error();
+            return Err(CliError::new(format!(
+                "failed to keep lock open for TEAR_SHM {}: {err}",
+                shm_path.display()
+            )));
+        }
+    }
+    Ok(ShmLock { _file: file })
+}
+
 fn cmd_env(args: &[String]) -> CliResult<Outcome> {
     let mut engine = EngineKind::Generic;
     let mut timer_mode: Option<TimerMode> = None;
@@ -400,6 +473,11 @@ pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> Cli
         cfg.enable_namespaces = false;
     }
 
+    let shm_lock = match shm_path.as_deref() {
+        Some(shm_p) => Some(acquire_shm_lock(shm_p)?),
+        None => None,
+    };
+
     if let Some(ref shm_p) = shm_path {
         match TearShm::open(shm_p) {
             Ok(shm) => {
@@ -462,7 +540,14 @@ pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> Cli
     }
 
     let scrub_tear_seed = shm_path.is_some();
-    exec_in_place(prog, prog_args, &det_env, &extra_env, scrub_tear_seed)
+    exec_in_place(
+        prog,
+        prog_args,
+        &det_env,
+        &extra_env,
+        scrub_tear_seed,
+        shm_lock.as_ref(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -472,6 +557,7 @@ fn exec_in_place(
     det_env: &DetEnv,
     extra_env: &[(String, String)],
     scrub_tear_seed: bool,
+    _lock: Option<&ShmLock>,
 ) -> CliResult<Outcome> {
     use std::os::unix::process::CommandExt;
 
@@ -500,6 +586,7 @@ fn exec_in_place(
     det_env: &DetEnv,
     extra_env: &[(String, String)],
     scrub_tear_seed: bool,
+    _lock: Option<&ShmLock>,
 ) -> CliResult<Outcome> {
     use std::os::unix::process::CommandExt;
 
@@ -552,6 +639,7 @@ fn exec_in_place(
     det_env: &DetEnv,
     extra_env: &[(String, String)],
     scrub_tear_seed: bool,
+    _lock: Option<&ShmLock>,
 ) -> CliResult<Outcome> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
@@ -727,6 +815,7 @@ fn exec_in_place(
     det_env: &DetEnv,
     extra_env: &[(String, String)],
     scrub_tear_seed: bool,
+    _lock: Option<&ShmLock>,
 ) -> CliResult<Outcome> {
     let mut cmd = det_env.build_command_os(prog, prog_args);
     if scrub_tear_seed {

@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn tear_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tear")
@@ -375,6 +376,119 @@ fn tear_det_exec_scrubs_inherited_seed_and_syncs_explicit_seed_with_shm() {
         tear_det::TearShm::open(&shm_path).unwrap().seed(),
         999,
         "explicit --seed must update existing SHM seed"
+    );
+}
+
+#[test]
+fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shm_path = dir.path().join("exclusive.shm");
+    let ready_path = dir.path().join("ready");
+    let shm_arg = shm_path.to_str().expect("utf8 shm path");
+    let ready_arg = ready_path.to_str().expect("utf8 ready path");
+
+    let mut first = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--seed",
+            "111",
+            "--no-namespaces",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf ready > "$1"; sleep 2"#,
+            "sh",
+            ready_arg,
+        ])
+        .spawn()
+        .expect("spawn first det exec");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready_path.exists() {
+        if let Some(status) = first.try_wait().expect("try_wait first det exec") {
+            panic!("first det exec exited early with {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for first child to start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path).expect("open shm").seed(),
+        111
+    );
+
+    let second = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--seed",
+            "222",
+            "--no-namespaces",
+            "--",
+            "/bin/echo",
+            "BEE",
+        ])
+        .output()
+        .expect("run second det exec while first is alive");
+    let seed_after_second = tear_det::TearShm::open(&shm_path).expect("open shm").seed();
+    assert_eq!(
+        second.status.code(),
+        Some(3),
+        "second det exec must fail fast with exit 3 while the first child is alive; stdout={:?} stderr={:?} seed_after_second={seed_after_second}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_err = String::from_utf8_lossy(&second.stderr);
+    assert!(second_err.contains("in use"), "stderr: {second_err}");
+    assert!(second_err.contains("lock"), "stderr: {second_err}");
+    assert!(
+        second_err.contains(shm_arg),
+        "stderr must name the shm path: {second_err}"
+    );
+    assert_eq!(
+        seed_after_second, 111,
+        "blocked second launcher must not rewrite the live SHM seed"
+    );
+
+    let first_status = first.wait().expect("wait first det exec");
+    assert!(
+        first_status.success(),
+        "first det exec failed: {first_status}"
+    );
+
+    let after = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--seed",
+            "222",
+            "--no-namespaces",
+            "--",
+            "/bin/echo",
+            "AFTER",
+        ])
+        .output()
+        .expect("run det exec after first child exits");
+    assert!(
+        after.status.success(),
+        "sequential det exec after first exit failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&after.stdout),
+        String::from_utf8_lossy(&after.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&after.stdout), "AFTER\n");
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path).expect("open shm").seed(),
+        222
     );
 }
 
