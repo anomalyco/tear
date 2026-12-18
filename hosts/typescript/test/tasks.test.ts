@@ -467,4 +467,25 @@ describe("TaskHostScheduler", () => {
     expect(await activeSettle).toEqual({ settled: false, reason: "teardown", pendingIo: [], nextTimerNs: null });
     expect(await sched.settle()).toEqual({ settled: true, reason: "idle", pendingIo: [], nextTimerNs: null });
   });
+
+  test("settle reports nextTimerNs for fractional-millisecond timer deadlines", async () => {
+    const sched = new TaskHostScheduler({ settleHorizonMs: 50 });
+    void sched.sleep(100.5);
+    expect(await sched.settle()).toEqual({
+      settled: true,
+      reason: "idle",
+      pendingIo: [],
+      nextTimerNs: BigInt(TASK_EPOCH_MS) * 1_000_000n + 100_500_000n,
+    });
+
+    const offset = new TaskHostScheduler({ settleHorizonMs: 50 });
+    offset.advance(0.25);
+    void offset.sleep(100);
+    expect(await offset.settle()).toEqual({
+      settled: true,
+      reason: "idle",
+      pendingIo: [],
+      nextTimerNs: BigInt(TASK_EPOCH_MS) * 1_000_000n + 100_250_000n,
+    });
+  });
 });

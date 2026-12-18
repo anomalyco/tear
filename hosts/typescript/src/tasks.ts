@@ -498,7 +498,9 @@ export class TaskHostScheduler implements HostScheduler {
 
   private nextTimerNs(): bigint | null {
     const next = this.earliestTimer();
-    return next === null ? null : BigInt(next.due) * 1_000_000n;
+    if (next === null) return null;
+    const whole = Math.trunc(next.due);
+    return BigInt(whole) * 1_000_000n + BigInt(Math.round((next.due - whole) * 1e6));
   }
 
   private pendingSummary(): string {
