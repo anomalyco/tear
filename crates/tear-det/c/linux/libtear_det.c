@@ -538,13 +538,16 @@ static uint64_t v_clock_ns(clockid_t clk_id) {
 // succeeds; no glibc API generates those ids). Accepted dynamic ids are
 // negative: glibc encodes per-thread and per-process CPU clock ids as
 // -(tid<<3)-2 (pthread_getcpuclockid) and -(pid<<3)-6 (clock_getcpuclockid,
-// with pid 0 giving -6 for the caller), so the low 3 bits of the magnitude
-// are 2, 3, 6, or 7 (subclock 2/3 with or without the per-thread bit 4).
-// CPUCLOCK_PROF uses subclock 0: the process form -(pid<<3)-0 (pid 1 gives
+// with pid 0 giving -6 for the caller). In magnitude-residue terms the
+// low 3 bits are 2, 3, 6, or 7: residues 2 and 6 are subclock 2
+// (CPUCLOCK_SCHED) and residues 3 and 7 are subclock 1 (CPUCLOCK_VIRT),
+// each pair with or without the per-thread bit 4.
+// CPUCLOCK_PROF uses subclock 0: the process form -(pid<<3)-8 (pid 0 gives
 // -8) and the per-thread form with bit 4 set (current thread gives -4), so
 // magnitude residues 0 and 4 are valid too (probed on the host for both
-// clock_gettime and clock_getres). Residues 1 and 5 (subclock 1) stay
-// EINVAL, matching the host. The pid/tid part is not resolved against
+// clock_gettime and clock_getres). Residues 1 and 5 are subclock 3
+// (>= CPUCLOCK_MAX), which the kernel rejects, so they stay EINVAL,
+// matching the host. The pid/tid part is not resolved against
 // host tasks: virtual tids have no host task to look up, so any dynamic id
 // with valid type bits is served from the fixed virtual CPU clock.
 // Everything else returns EINVAL.
@@ -3706,15 +3709,27 @@ static bool segv_is_synchronous_fault(const siginfo_t *info) {
 
 static void sigsegv_chain_or_die(int sig, siginfo_t *info, void *uctx) {
     if (g_has_chained_sigsegv) {
+        // Clear the fault guard while the chained app handler runs: the
+        // handler may siglongjmp out, abandoning the guarded frame (for
+        // example the seccomp trap frame around a forwarded kill) that
+        // tls_fault_guard points at, and the next synchronous fault would
+        // longjmp into that dead frame. Restore the guard only if the
+        // handler returns normally.
         if ((g_chained_sigsegv.sa_flags & SA_SIGINFO) && g_chained_sigsegv.sa_sigaction) {
+            sigjmp_buf *volatile saved_guard = tls_fault_guard;
+            tls_fault_guard = NULL;
             g_chained_sigsegv.sa_sigaction(sig, info, uctx);
+            tls_fault_guard = saved_guard;
             return;
         }
         if (g_chained_sigsegv.sa_handler == SIG_IGN && info && info->si_code <= 0) {
             return;
         }
         if (g_chained_sigsegv.sa_handler != SIG_DFL && g_chained_sigsegv.sa_handler != SIG_IGN) {
+            sigjmp_buf *volatile saved_guard = tls_fault_guard;
+            tls_fault_guard = NULL;
             g_chained_sigsegv.sa_handler(sig);
+            tls_fault_guard = saved_guard;
             return;
         }
     }

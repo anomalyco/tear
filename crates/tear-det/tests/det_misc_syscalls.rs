@@ -345,6 +345,54 @@ static int mode_segv_explicit(void) {
     return 0;
 }
 
+static sigjmp_buf longjmp_segv_jb;
+static volatile sig_atomic_t longjmp_segv_count;
+static volatile unsigned char *longjmp_fault_ptr;
+static void fault_longjmp_outside(void) {
+    volatile unsigned char *p = longjmp_fault_ptr;
+    *p = 1;
+}
+static void longjmp_segv_info_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)sig; (void)info; (void)uctx;
+    longjmp_segv_count++;
+    siglongjmp(longjmp_segv_jb, 1);
+}
+static void longjmp_segv_plain_handler(int sig) {
+    (void)sig;
+    longjmp_segv_count++;
+    siglongjmp(longjmp_segv_jb, 1);
+}
+static int mode_segv_longjmp_after_kill(int use_info) {
+    const char *label = use_info ? "info" : "plain";
+    struct sigaction sa; memset(&sa, 0, sizeof(sa));
+    if (use_info) {
+        sa.sa_sigaction = longjmp_segv_info_handler;
+        sa.sa_flags = SA_SIGINFO;
+    } else {
+        sa.sa_handler = longjmp_segv_plain_handler;
+    }
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, NULL) != 0) { printf("segv_longjmp_%s install_failed errno=%d\n", label, errno); return 2; }
+    longjmp_segv_count = 0;
+    if (sigsetjmp(longjmp_segv_jb, 1) == 0) {
+        errno = 0;
+        long r = syscall(SYS_kill, getpid(), SIGSEGV);
+        printf("segv_longjmp_%s kill_returned r=%ld errno=%d count=%d no_longjmp\n", label, r, errno, (int)longjmp_segv_count);
+        return 3;
+    }
+    printf("segv_longjmp_%s kill_delivered count=%d\n", label, (int)longjmp_segv_count); fflush(stdout);
+    if (sigsetjmp(longjmp_segv_jb, 1) == 0) {
+        fault_longjmp_outside();
+        printf("segv_longjmp_%s no_fault2\n", label);
+        return 4;
+    }
+    printf("segv_longjmp_%s fault2 chained count=%d\n", label, (int)longjmp_segv_count); fflush(stdout);
+    struct timespec tp;
+    errno = 0; long cr = clock_gettime(CLOCK_MONOTONIC, &tp);
+    printf("segv_longjmp_%s clock_after r=%ld errno=%d alive\n", label, cr, errno); fflush(stdout);
+    return 0;
+}
+
 static int mode_segv_rdtsc(void) {
 #if defined(__x86_64__)
     unsigned int lo = 0, hi = 0, aux = 0;
@@ -369,6 +417,8 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "bad_timerfd")) return mode_bad_timerfd();
     if (!strcmp(m, "segv_app")) return mode_segv_app();
     if (!strcmp(m, "segv_explicit")) return mode_segv_explicit();
+    if (!strcmp(m, "segv_longjmp_info")) return mode_segv_longjmp_after_kill(1);
+    if (!strcmp(m, "segv_longjmp_plain")) return mode_segv_longjmp_after_kill(0);
     if (!strcmp(m, "segv_rdtsc")) return mode_segv_rdtsc();
     if (!strcmp(m, "rand_bad")) return mode_rand(1);
     if (!strcmp(m, "rand_clean")) return mode_rand(0);
@@ -858,6 +908,35 @@ fn det_segv_app_handler_recovers_outside_guards_and_rdtsc_is_virtual() {
         .parse()
         .expect("parse rdtsc ticks");
     assert!(ticks > 0, "rdtsc virtual ticks must be nonzero: {first}");
+}
+
+#[test]
+fn det_segv_handler_siglongjmp_after_kill_leaves_no_dangling_fault_guard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    // Regression sequence: a SIGSEGV handler that siglongjmps out is first
+    // reached through an explicit raw kill forwarded inside the seccomp
+    // trap, whose whole-handler fault guard frame is abandoned by the
+    // siglongjmp. A later genuine bad write must then chain to the app
+    // handler again, not longjmp into the dead guard frame. Before the fix
+    // the second fault crashed the probe instead of recovering. Both
+    // handler forms are covered: SA_SIGINFO and plain sa_handler.
+    for (mode, label) in [
+        ("segv_longjmp_info", "info"),
+        ("segv_longjmp_plain", "plain"),
+    ] {
+        let out = run_det(&bin, mode);
+        for needle in [
+            format!("segv_longjmp_{label} kill_delivered count=1"),
+            format!("segv_longjmp_{label} fault2 chained count=2"),
+            format!("segv_longjmp_{label} clock_after r=0 errno=0 alive"),
+        ] {
+            assert!(
+                out.contains(&needle),
+                "{mode} probe missing {needle:?}; full output:\n{out}"
+            );
+        }
+    }
 }
 
 #[test]
