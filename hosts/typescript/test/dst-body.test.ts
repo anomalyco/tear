@@ -27,6 +27,11 @@ describe("decodeOpenCallBody", () => {
     expect(decodeOpenCallBody(JSON_TYPE, bytes("[-0]"))).toBe("[-0]");
     // JavaScript parses 1e999 as Infinity, which no protocol frame can carry.
     expect(decodeOpenCallBody(JSON_TYPE, bytes("1e999"))).toBe("1e999");
+    // Lone surrogates fail wire encoding; valid surrogate pairs still parse.
+    expect(decodeOpenCallBody(JSON_TYPE, bytes('{"a":"\\uD800"}'))).toBe('{"a":"\\uD800"}');
+    expect(decodeOpenCallBody(JSON_TYPE, bytes('{"\\uD800":1}'))).toBe('{"\\uD800":1}');
+    expect(decodeOpenCallBody(JSON_TYPE, bytes('"\\uDC00"'))).toBe('"\\uDC00"');
+    expect(decodeOpenCallBody(JSON_TYPE, bytes('{"a":"\\uD83D\\uDE00"}'))).toEqual({ a: "😀" });
   });
 
   test("other content types and JSON that does not parse are the UTF-8 string", () => {

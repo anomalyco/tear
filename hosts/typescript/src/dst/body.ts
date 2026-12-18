@@ -30,6 +30,8 @@ export function decodeOpenCallBody(contentType: string, bytes: Uint8Array): unkn
  * non-finite number. Matches `tear-protocol`'s `validate_raw_json` (including `1e999`, which
  * JavaScript parses as `Infinity`).
  */
+const isWellFormed = (s: string): boolean => (s as string & { isWellFormed(): boolean }).isWellFormed();
+
 function parseProtocolJson(text: string): { value: unknown } | null {
   let value: unknown;
   try {
@@ -42,7 +44,7 @@ function parseProtocolJson(text: string): { value: unknown } | null {
   const skipWhitespace = (): void => {
     while (i < n && " \t\r\n".includes(text[i]!)) i++;
   };
-  const scanString = (): string => {
+  const scanString = (): string | null => {
     const start = i;
     i += 1; // the opening quote
     while (i < n) {
@@ -50,7 +52,8 @@ function parseProtocolJson(text: string): { value: unknown } | null {
       if (c === "\\") i += 1;
       else if (c === '"') break;
     }
-    return JSON.parse(text.slice(start, i)) as string;
+    const decoded = JSON.parse(text.slice(start, i)) as string;
+    return isWellFormed(decoded) ? decoded : null;
   };
   const scanValue = (): boolean => {
     skipWhitespace();
@@ -66,7 +69,7 @@ function parseProtocolJson(text: string): { value: unknown } | null {
       for (;;) {
         skipWhitespace();
         const key = scanString();
-        if (key === "__proto__" || seen.has(key)) return false;
+        if (key === null || key === "__proto__" || seen.has(key)) return false;
         seen.add(key);
         skipWhitespace();
         if (text[i] !== ":") return false;
@@ -106,8 +109,7 @@ function parseProtocolJson(text: string): { value: unknown } | null {
       }
     }
     if (c === '"') {
-      scanString();
-      return true;
+      return scanString() !== null;
     }
     const start = i;
     while (i < n && !",}] \t\r\n".includes(text[i]!)) i++;
