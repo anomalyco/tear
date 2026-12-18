@@ -384,13 +384,22 @@ mod tests {
         atomic_write(&dest, &content_a).unwrap();
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
         let reader = {
             let dest = dest.clone();
             let stop = Arc::clone(&stop);
             let content_a = content_a.clone();
             let content_b = content_b.clone();
+            let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
-                let mut reads = 0usize;
+                let first = fs::read(&dest).expect("initial read before writers start");
+                assert!(
+                    first == content_a || first == content_b,
+                    "reader saw {} torn bytes",
+                    first.len()
+                );
+                let mut reads = 1usize;
+                barrier.wait();
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok(bytes) = fs::read(&dest) {
                         reads += 1;
@@ -410,7 +419,9 @@ mod tests {
             let dest = dest.clone();
             let content_a = content_a.clone();
             let content_b = content_b.clone();
+            let barrier = Arc::clone(&barrier);
             writers.push(std::thread::spawn(move || {
+                barrier.wait();
                 for i in 0..4 {
                     let content = if i % 2 == 0 { &content_a } else { &content_b };
                     atomic_write(&dest, content).unwrap();

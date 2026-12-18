@@ -223,12 +223,28 @@ impl PinsManifest {
     }
 
     /// Rejects two pins that resolve to the same output test file. Comparing
-    /// canonical paths folds relative segments, absolute paths, and symlinks.
+    /// canonical paths folds relative segments, absolute paths, and symlinks;
+    /// on case-insensitive platforms it also folds letter case.
     pub fn validate_unique_out_paths(
         &self,
         manifest_path: &Path,
         manifest_dir: &Path,
         out_dir_override: Option<&Path>,
+    ) -> CliResult<()> {
+        self.validate_unique_out_paths_with_case_fold(
+            manifest_path,
+            manifest_dir,
+            out_dir_override,
+            platform_case_folds_paths(),
+        )
+    }
+
+    fn validate_unique_out_paths_with_case_fold(
+        &self,
+        manifest_path: &Path,
+        manifest_dir: &Path,
+        out_dir_override: Option<&Path>,
+        case_fold: bool,
     ) -> CliResult<()> {
         let out_dir = match out_dir_override {
             Some(dir) => dir.to_path_buf(),
@@ -237,7 +253,7 @@ impl PinsManifest {
         let mut seen: HashMap<PathBuf, &str> = HashMap::new();
         for pin in &self.pins {
             let out_path = resolve_pin_out(manifest_dir, &out_dir, pin);
-            let key = canonicalize_best_effort(&out_path);
+            let key = duplicate_output_key(&out_path, case_fold);
             if let Some(previous) = seen.insert(key, pin.id.as_str()) {
                 return Err(CliError::new(format!(
                     "duplicate resolved output path {} for pins {:?} and {:?} in {}",
@@ -415,6 +431,21 @@ fn push_conditions(dst: &mut Vec<String>, raw: &str) {
         if !dst.iter().any(|c| c == part) {
             dst.push(part.to_owned());
         }
+    }
+}
+
+/// macOS and Windows usually use case-insensitive filesystems, so paths that
+/// differ only in letter case name the same output file there.
+fn platform_case_folds_paths() -> bool {
+    cfg!(any(target_os = "macos", windows))
+}
+
+fn duplicate_output_key(path: &Path, case_fold: bool) -> PathBuf {
+    let canonical = canonicalize_best_effort(path);
+    if case_fold {
+        PathBuf::from(canonical.to_string_lossy().to_lowercase())
+    } else {
+        canonical
     }
 }
 
@@ -1578,6 +1609,34 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("duplicate"), "{}", err.message);
         assert!(err.message.contains("plain.dst.test.ts"), "{}", err.message);
+    }
+
+    #[test]
+    fn duplicate_output_paths_fold_case_when_case_fold_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tear.pins.json");
+        let mut upper = pin_entry("upper");
+        upper.out = Some("out/Foo.dst.test.ts".to_owned());
+        let mut lower = pin_entry("lower");
+        lower.out = Some("out/foo.dst.test.ts".to_owned());
+        let manifest = PinsManifest {
+            out_dir: "out".to_owned(),
+            pins: vec![upper, lower],
+            ..Default::default()
+        };
+
+        manifest
+            .validate_unique_out_paths_with_case_fold(&path, dir.path(), None, false)
+            .expect("case-sensitive paths that differ only by case are distinct");
+        let err = manifest
+            .validate_unique_out_paths_with_case_fold(&path, dir.path(), None, true)
+            .unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        assert!(
+            err.message.contains("Foo.dst.test.ts") || err.message.contains("foo.dst.test.ts"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
