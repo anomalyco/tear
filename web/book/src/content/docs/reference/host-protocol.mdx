@@ -105,7 +105,7 @@ A `--listen` run has one more deadline: the **dial-in accept timeout of 30 secon
 - **Time is tear's.** `nowNs` is tear's clock, Unix-epoch nanoseconds, starting at `1767225600000000000` (2026-01-01T00:00:00Z). A host reads it; it never moves its own clock past it, and it never goes backwards. A host that runs its own clock slightly ahead may report the node's `nowNs` in a reply, and tear catches up to it.
 - **App values travel as raw JSON:** an action, a result, a snapshot, an event's data. tear passes them on byte for byte. A request body's JSON is the exception: JSON with newlines is re-serialized compactly so it can never split a frame (see `body` below).
 - **Decoding is strict** on both sides: an unknown field, a missing one, a number where a decimal string belongs, a duplicate JSON key, `-0` or `__proto__` is a malformed frame. The Rust, TypeScript and Swift helpers send an app value's `-0.0` as positive zero, as `JSON.stringify` does. Lines may end in `\r\n`; leading and trailing ASCII whitespace is ignored.
-- **Frames are capped** at 1 MiB and 64 levels of nesting. A larger frame may be split into `{"v":4,"chunk":{"id":"…","seq":0,"total":2,"data":"<base64>"}}` lines by either side; the helper reassembles them. A line that isn't a JSON object is stray output.
+- **Wire lines are capped** at 1 MiB, frames at 64 levels of nesting and 64 MiB reassembled. A larger frame may be split into `{"v":4,"chunk":{"id":"…","seq":0,"total":2,"data":"<base64>"}}` lines by either side; the helper reassembles them. A line that isn't a JSON object is stray output.
 
 ## Requests (tear → host)
 

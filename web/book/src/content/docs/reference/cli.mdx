@@ -14,13 +14,14 @@ tear <COMMAND> [OPTIONS]
 | Command | What it does |
 |---|---|
 | [`tear test`](#tear-test) | Run tests: `*.tear.ts` files, `*.system.ts` systems, `*.tear.tsx` components, Rust crates and host commands |
-| [`tear export`](#tear-export) | Compile a `tpbt1_` replay token, or a pin, into a standalone Vitest, Jest or Bun regression test |
+| [`tear export`](#tear-export) | Compile a `tpbt1_` or `tpbt2_` replay token, or a pin, into a standalone Vitest, Jest or Bun regression test |
 | [`tear pin`](#tear-pin) | Record replay tokens in `tear.pins.json` |
 | [`tear view`](#tear-view) | Play a recording written by `tear test --record`, or explore a test's state tree live |
 | [`tear det`](#tear-det) | Print the Ring 0–2 determinism environment, or run a command inside it |
 | [`tear pbt`](#tear-pbt-verify) | Run the cross-language property-testing conformance suite |
 | [`tear doctor`](#tear-doctor) | Check the host and the toolchains tear uses |
 | [`tear init`](#tear-init) | Scaffold a test, a property-testing project or a host |
+| [`tear skill`](#tear-skill) | Print the tear agent skill to stdout |
 
 `tear help`, `tear -h` and `tear --help` print the top-level help:
 
@@ -34,13 +35,14 @@ USAGE:
 COMMANDS:
   test      Run tests: *.tear.ts files, *.system.ts systems, *.tear.tsx components, Rust crates
             and host commands (guided, --replay, --shrink, --record)
-  export    Compile a tpbt1_ replay token (or tear.pins.json) into standalone Vitest, Jest, or Bun tests
-  pin       Pin tpbt1_ regression and property-witness tokens in tear.pins.json
+  export    Compile a replay token (tpbt1_/tpbt2_) or tear.pins.json into standalone Vitest, Jest, or Bun tests
+  pin       Pin tpbt1_/tpbt2_ regression and property-witness tokens in tear.pins.json
   view      Play a system trial's recording (tear test --record <DIR>): player, --info, --video
   det       Print Ring 0-2 determinism environment (env) or exec a command inside it (exec)
   pbt       Cross-language property-based testing conformance (verify)
   doctor    Check the host OS and architecture and the toolchains tear uses (cargo, bun, node, swift, ffmpeg)
   init      Scaffold a test, a tear-pbt setup, or a host process (--kind test|pbt|host)
+  skill     Print the tear agent skill (skills/tear/SKILL.md) to stdout
 
 GLOBAL OPTIONS:
   --json        Emit structured JSON to stdout for scripts (default: human-readable output)
@@ -57,11 +59,12 @@ EXIT CODES:
 EXAMPLES:
   tear test
   tear test examples/counter --plant-bug
-  tear test examples/stream-race --seeds 1..5
-  tear test examples/two-host-race/chat.system.ts --record ./rec
+  tear test stream-race --seeds 1..5
+  tear test app.system.ts --record ./rec
   tear view ./rec --video rec.mp4
   tear pbt verify
   tear doctor
+  tear skill > .agents/skills/tear/SKILL.md
   tear init my-test --kind test
   tear init my-host --kind host --lang typescript
 ```
@@ -484,7 +487,7 @@ tear pbt verify --runner typescript --family shrinking
 tear doctor
 ```
 
-Prints the OS and architecture, then one line per toolchain: `cargo`, `rustc`, `bun` (or `TEAR_BUN`), `node` (or `TEAR_NODE`), `swift`, `java`, `adb`, `simctl` (macOS), and `ffmpeg` (or `TEAR_FFMPEG`). `cargo`, `rustc` and `bun` are core; `node` (optional: needed for `js({ engine: "node" })` hosts and to run the npm package's `tear` launcher directly, which needs Node.js 18+ on `PATH`; on Bun-only machines use `bunx --bun tear` or `bun --bun x tear`, or the standalone binary), `swift`, `java` (Kotlin hosts), `adb` (Android Emulator/devices), `simctl` (iOS Simulator on macOS), and `ffmpeg` (`tear view --video`) are optional. A missing toolchain is reported as `not found` and never fails the check. On an OS tear doesn't know, the header says `(untested)` and the command exits 2.
+Prints the OS and architecture, then one line per toolchain: `cargo`, `rustc`, `bun` (or `TEAR_BUN`), `node` (or `TEAR_NODE`), `swift`, `java` (or `TEAR_JAVA`), `adb` (or `TEAR_ADB`; that comes first, then `adb` on `PATH`, then the Android SDK), `simctl` (macOS; `TEAR_XCRUN` overrides the `xcrun` launcher), and `ffmpeg` (or `TEAR_FFMPEG`). `cargo`, `rustc` and `bun` are core; `node` (optional: needed for `js({ engine: "node" })` hosts and to run the npm package's `tear` launcher directly, which needs Node.js 18+ on `PATH`; on Bun-only machines use `bunx --bun tear` or `bun --bun x tear`, or the standalone binary), `swift`, `java` (Kotlin hosts), `adb` (Android Emulator/devices), `simctl` (iOS Simulator on macOS), and `ffmpeg` (`tear view --video`) are optional. A missing toolchain is reported as `not found` and never fails the check. On an OS tear doesn't know, the header says `(untested)` and the command exits 2.
 
 ```text
 PASS tear doctor
@@ -518,7 +521,7 @@ tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift|kotlin] [--
 | `<DIR>` | required | A new or empty directory. Its name must start with an ASCII letter or digit and contain only `A-Z a-z 0-9 _ -`. A Rust scaffold names its package after it, with `p_` before a leading digit (`9lives` becomes `p_9lives`) and `_` after a name cargo can't build: `test`, `std` and `core` for `pbt`, and `build`, `deps`, `examples` and `incremental` for `host`. |
 | `--kind <test\|pbt\|host>` | `test`, or `pbt` when `--lang` is given | What to scaffold. `test` writes a `*.tear.ts` file and its `package.json`; `pbt` a property-testing project; `host` a host process serving a `Test`. |
 | `--lang <typescript\|rust\|swift\|kotlin>` | `typescript` | Language for `pbt` and `host`. `ts`, `rs` and `kt` are accepted. `kotlin` is host-only: pass `--kind host`. `--kind test` writes a TypeScript test; a host test is written in the host's language (`Test` / `TearTest`). |
-| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Without one, TypeScript scaffolds use the npm package and Rust ones the release's Git tag; a Swift or Kotlin host scaffold fails. A checkout in cargo's source cache (`$CARGO_HOME/git/checkouts`, where `cargo install --git` builds from) is never used, so an installed CLI writes dependencies you can commit. |
+| `--tear-path <DIR>` | auto-detected | The tear checkout to depend on. Without a checkout, TypeScript scaffolds use the npm package and Rust ones the release's Git tag; a Swift or Kotlin host scaffold fails. A checkout in cargo's source cache (`$CARGO_HOME/git/checkouts`, where `cargo install --git` builds from) is never used, so an installed CLI writes dependencies you can commit. |
 
 | Kind and language | Printed next command |
 |---|---|
@@ -538,6 +541,14 @@ PASS initialized test (typescript) in /home/me/my-test
 ```
 
 With `--json`: `operation: "init"`, `name`, `kind`, `language`, `directory`, `nextCommand`.
+
+## tear skill
+
+```text
+tear skill
+```
+
+Prints `skills/tear/SKILL.md` exactly as shipped (the same file the npm package ships at `node_modules/@anomaly/tear/skills/tear/SKILL.md`) to stdout and exits 0. `tear skill --help` prints its usage. `--json` and `--out` are ignored; any other argument is refused with exit 3. The output is Markdown, for example `tear skill > .agents/skills/tear/SKILL.md`.
 
 ## A checked walkthrough
 

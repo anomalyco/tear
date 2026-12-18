@@ -25,7 +25,7 @@ Use `@anomaly/tear/pbt` for TypeScript code you can call from a test: parsers, f
 npm install --save-dev @anomaly/tear     # or: bun add -d / pnpm add -D / yarn add -D @anomaly/tear
 ```
 
-`@anomaly/tear` also ships the `tear` CLI and the model-based testing packages; the property-testing library is its `/pbt` subpath. The quickest start is to let `tear init` create a project that depends on it:
+`@anomaly/tear` also ships the `tear` CLI and the model-based testing packages; the property-testing library is its `/pbt` subpath. The quickest start is to let `tear init` create a project. Outside a tear checkout it depends on `@anomaly/tear`; inside a checkout it uses a `file:` dependency on `@tear/pbt`:
 
 ```sh
 tear init my-ts-props --lang typescript
@@ -34,7 +34,7 @@ bun install
 bun test
 ```
 
-It writes three files:
+It writes three files. Outside a checkout, `package.json` pins the release the CLI ships with:
 
 ```json title="package.json"
 {
@@ -42,12 +42,12 @@ It writes three files:
   "private": true,
   "type": "module",
   "devDependencies": {
-    "@anomaly/tear": "^0.3.1"
+    "@anomaly/tear": "^0.4.0"
   }
 }
 ```
 
-To add it to an existing project instead, run the install command above.
+Inside a tear checkout, `package.json` instead has `"@tear/pbt": "file:<checkout>/pbt/typescript"`. To add the library to an existing project, run the install command above.
 
 `@anomaly/tear/pbt` is compiled ESM with type declarations, so Bun, Node.js, Vitest and Jest run it without a TypeScript transform. Vitest and Jest are optional peer dependencies (`vitest`, `@jest/globals`), used only when you import their adapters; `effect` is not a peer of the PBT library. For Jest's ESM requirement, see the Jest tab under [Test-runner adapters](#test-runner-adapters).
 
@@ -61,7 +61,7 @@ To add it to an existing project instead, run the install command above.
 
 ## Your first property
 
-This is the test `tear init` generates:
+This is the test `tear init` generates outside a checkout; inside a checkout the same test imports from `@tear/pbt` and `@tear/pbt/bun` instead:
 
 ```ts title="example.prop.test.ts"
 import { expect } from "bun:test";

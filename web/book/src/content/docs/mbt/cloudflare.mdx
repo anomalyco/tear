@@ -142,12 +142,13 @@ Each replays from its token, identically with `--twice`, and the fixed app passe
 - A Durable Object is the **dynamic** node `do:<Class>/<name>`, created the first time a namespace's `get(id)` makes its stub: `<name>` is the name given to `idFromName` (`do:Inventory/concert-42`), or the object's id. It's reported in the reply's `nodes`, and instantiated lazily, when its first event is delivered. Links and actions use the full name or a pattern (`do:Inventory/*`).
 - **Isolates.** The Worker and each Durable Object class run in an isolate of their own: one copy of the Worker's module per isolate per trial, so module globals are shared by every object of a class (as in workerd) and are reset only by an isolate reset, never by eviction.
 
-**Worker actions.** An action routed to `worker` is one request through its `fetch` (`{ method?, path, headers?, body? }`, whose result is `{ status, body }`), or one of two platform events:
+**Worker actions.** An action routed to `worker` is one request through its `fetch` (`{ method?, path, headers?, body? }`, whose result is `{ status, body }`), or one of three platform events:
 
 | Action | Effect |
 |---|---|
 | `{ worker: { kind: "redeliver", queue: "booking-emails" } }` | The queue delivers its last acknowledged batch again, as Cloudflare may after an acknowledgement is lost (at-least-once delivery). Its result is `{ redelivered: n }`. |
 | `{ worker: { kind: "reset-isolate", isolate: "Inventory" } }` | Resets an isolate's module globals (`"worker"` or a Durable Object class), as a new isolate would start. |
+| `{ worker: { kind: "scheduled", cron?: "*/5 * * * *", scheduledTime?: 1767225600000 } }` | Runs the Worker's `scheduled(event, env, ctx)` handler with that cron and time in milliseconds (defaults `"* * * * *"` and the current clock). Its result is `{ scheduled, scheduledTime }`. |
 
 ## The input gate
 

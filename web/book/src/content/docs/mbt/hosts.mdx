@@ -370,7 +370,7 @@ A step is drawn as one action or up to `concurrency` actions from one `choices` 
 
 ## Limits and failure modes
 
-- **One frame is at most 1 MiB and 64 levels deep.** A bigger action, reply or snapshot is a protocol error, so keep snapshots summary-sized.
+- **Large frames are chunked.** A wire line is at most 1 MiB, nesting at most 64 levels and a reassembled frame at most 64 MiB. Larger actions, replies and snapshots are split into chunk lines and reassembled by the helper; anything past those limits is a protocol error, so keep snapshots summary-sized.
 - **A host call times out after 10 seconds.** Set `TEAR_CALL_TIMEOUT_MS` to change it (up to 24 hours). A host process's first `open` gets 120 seconds, its own startup included (set `TEAR_OPEN_TIMEOUT_MS`); its later opens get 30 seconds.
 - **`no-quiet`** means the app never went quiet: I/O is still open, a scheduler didn't settle, or virtual time is waiting for the test to move it. The message says which.
 - **`settle-did-work`** means `choices`, `check` or `observe` changed the app: scheduled a timer, ran a task or sent a message while it was only being read. Gated database statements are the exception: a read-only hook's statements are released in default order and never become decisions.
