@@ -26,7 +26,7 @@
  * - An HTTP `status` is an integer in 100..599; a `ws-close` `code` an integer in 0..65535.
  */
 import { MAX_PCT_DEPTH, ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "../protocol.ts";
-import { StrictJsonError, jsonDepth, parseStrictJson } from "../strict-json.ts";
+import { parseStrictJson } from "../strict-json.ts";
 
 export { MAX_PCT_DEPTH, ProtocolError, type Schedule, type ScheduleDecision, type ScheduleLog };
 
@@ -1525,29 +1525,80 @@ function readSchedule(r: Reader, value: unknown, field: string): Schedule {
 }
 
 const MAX_JSON_DEPTH = 64;
-const FRAME_STRICT_INTEGERS: ReadonlyMap<string, number> = new Map([
-  ["$.v", 0xffff_ffff],
-  ["$.id", Number.POSITIVE_INFINITY],
-  ["$.chunk.seq", 0xffff_ffff],
-  ["$.chunk.total", 0xffff_ffff],
-]);
 
-function checkFrameDepth(text: string): void {
-  if (jsonDepth(text) > MAX_JSON_DEPTH) {
+function checkFrameDepth(value: unknown, depth: number): void {
+  if (typeof value !== "object" || value === null) return;
+  if (depth > MAX_JSON_DEPTH) {
     throw new ProtocolError(`frame too deep: nesting exceeds limit ${MAX_JSON_DEPTH}`);
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const child = value[i];
+      if (typeof child === "object" && child !== null) checkFrameDepth(child, depth + 1);
+    }
+  } else {
+    for (const key in value) {
+      const child = (value as Obj)[key];
+      if (typeof child === "object" && child !== null) checkFrameDepth(child, depth + 1);
+    }
+  }
+}
+
+const isWellFormed = (s: string): boolean => (s as string & { isWellFormed(): boolean }).isWellFormed();
+
+function assertWellFormedString(s: string): void {
+  if (isWellFormed(s)) return;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      throw new ProtocolError("invalid JSON string: lone leading surrogate");
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new ProtocolError("invalid JSON string: lone trailing surrogate");
+    }
+  }
+}
+
+function checkFrameSurrogates(line: string, value: unknown): void {
+  if (!line.includes("\\") && isWellFormed(line)) return;
+  if (isWellFormed(line) && !line.includes("\\u")) return;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current === "string") {
+      assertWellFormedString(current);
+      continue;
+    }
+    if (typeof current !== "object" || current === null) continue;
+    if (Array.isArray(current)) {
+      for (let i = 0; i < current.length; i++) {
+        const child = current[i];
+        if (typeof child === "string" || (typeof child === "object" && child !== null)) stack.push(child);
+      }
+    } else {
+      for (const key in current) {
+        assertWellFormedString(key);
+        const child = (current as Obj)[key];
+        if (typeof child === "string" || (typeof child === "object" && child !== null)) stack.push(child);
+      }
+    }
   }
 }
 
 function parseLine(line: string): Obj {
   let parsed: unknown;
   try {
-    parsed = parseStrictJson(line, { maxDepth: MAX_JSON_DEPTH, strictIntegers: FRAME_STRICT_INTEGERS });
+    parsed = JSON.parse(line);
   } catch (err) {
-    if (err instanceof StrictJsonError) {
-      throw new ProtocolError(err.syntax ? "invalid JSON: " + err.message : err.message);
-    }
     throw new ProtocolError("invalid JSON: " + (err instanceof Error ? err.message : String(err)));
   }
+  checkFrameDepth(parsed, 1);
+  checkFrameSurrogates(line, parsed);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new ProtocolError("frame must be a JSON object");
   }
@@ -2099,66 +2150,32 @@ interface PartialFrame {
   parts: (Buffer | undefined)[];
 }
 
-/**
- * Cheaply reports whether a line's root object may have a top-level "chunk" key (literal or
- * escaped). It tracks only strings and nesting, so ordinary frames skip strict parsing in pushLine.
- */
-function mayBeChunkEnvelope(line: string): boolean {
-  const n = line.length;
-  let i = 0;
-  while (i < n) {
-    const c = line.charCodeAt(i);
-    if (c !== 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) break;
-    i += 1;
-  }
-  if (i >= n || line.charCodeAt(i) !== 0x7b) return false;
-  i += 1;
-  let depth = 0;
-  let expectingKey = true;
-  let inString = false;
-  let escaped = false;
-  let stringStart = -1;
-  let keyString = false;
-  for (; i < n; i++) {
-    const c = line.charCodeAt(i);
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (c === 0x5c) escaped = true;
-      else if (c === 0x22) {
-        inString = false;
-        if (keyString) {
-          const raw = line.slice(stringStart, i + 1);
-          if (raw === '"chunk"' || raw.includes("\\")) return true;
-        }
-      }
-      continue;
-    }
-    if (c === 0x22) {
-      inString = true;
-      stringStart = i;
-      keyString = depth === 0 && expectingKey;
-      if (keyString) expectingKey = false;
-      continue;
-    }
-    if (depth === 0) {
-      if (c === 0x7b || c === 0x5b) depth = 1;
-      else if (c === 0x2c) expectingKey = true;
-      else if (c === 0x7d) return false;
-    } else if (c === 0x7b || c === 0x5b) {
-      depth += 1;
-    } else if (c === 0x7d || c === 0x5d) {
-      depth -= 1;
-    }
-  }
-  return false;
+const CHUNK_ENVELOPE_INTEGERS: ReadonlyMap<string, number> = new Map([
+  ["$.v", 0xffff_ffff],
+  ["$.chunk.seq", 0xffff_ffff],
+  ["$.chunk.total", 0xffff_ffff],
+]);
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+
+function hasExactKeys(o: Obj, allowed: readonly string[]): boolean {
+  const keys = Object.keys(o);
+  if (keys.length !== allowed.length) return false;
+  return keys.every((k) => allowed.includes(k));
+}
+
+function parseCanonicalU64(raw: string): bigint | null {
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) return null;
+  const value = BigInt(raw);
+  return value <= MAX_U64 ? value : null;
 }
 
 /**
  * Pure, I/O-free reassembler for chunked host-protocol frames (T28).
  *
- * Every line is checked for frame size and JSON depth. Chunk envelope candidates are parsed
- * strictly and reassembled deterministically up to `maxReassembledBytes`. Ordinary non-chunk
- * frames pass straight through without strict JSON validation; the frame decoders apply that.
+ * Ordinary non-chunk lines pass straight through. A line is consumed only when it is a valid
+ * ChunkEnvelope, matching Rust push_line; malformed envelopes and non-envelope frames pass
+ * through for the decoder to accept or report. Valid chunk lines are reassembled
+ * deterministically up to `maxReassembledBytes`.
  */
 export class FrameReassembler {
   private readonly maxFrameBytes: number;
@@ -2185,73 +2202,78 @@ export class FrameReassembler {
   /**
    * Feeds one raw line (with or without trailing newline).
    * Returns the complete frame string when ready, or `null` when more chunks are needed.
-   * Throws `ProtocolError` if the line exceeds the frame size or depth limit, the chunk envelope
-   * is invalid, or the reassembled payload is not valid UTF-8.
+   * Throws `ProtocolError` if the line exceeds the frame size limit, a valid chunk envelope has
+   * invalid values, or the reassembled payload is not valid UTF-8.
    */
   pushLine(line: string): string | null {
     const byteLen = Buffer.byteLength(line, "utf8");
     if (byteLen > this.maxFrameBytes) {
       throw new ProtocolError(`frame too large: ${byteLen} bytes exceeds limit ${this.maxFrameBytes}`);
     }
-    checkFrameDepth(line);
     const trimmed = line.trim();
-    if (!trimmed.startsWith("{") || !mayBeChunkEnvelope(trimmed)) {
+    if (!trimmed.startsWith("{")) return line;
+    if (!trimmed.includes('"chunk"') && (!trimmed.includes("\\") || !trimmed.includes("\\u"))) {
+      return line;
+    }
+    let candidate: unknown;
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      // Not valid JSON; let the downstream decoder report the exact parse error.
+      return line;
+    }
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      Array.isArray(candidate) ||
+      !Object.prototype.hasOwnProperty.call(candidate, "chunk")
+    ) {
       return line;
     }
     let parsed: unknown;
     try {
-      parsed = parseStrictJson(trimmed, { maxDepth: MAX_JSON_DEPTH, strictIntegers: FRAME_STRICT_INTEGERS });
-    } catch (err) {
-      if (err instanceof StrictJsonError && !err.syntax) throw new ProtocolError(err.message);
-      // Not valid JSON; let the downstream decoder report the exact parse error.
+      parsed = parseStrictJson(trimmed, {
+        maxDepth: MAX_JSON_DEPTH,
+        strictIntegers: CHUNK_ENVELOPE_INTEGERS,
+      });
+    } catch {
+      // Only an exact ChunkEnvelope is consumed here. Anything else passes through.
       return line;
     }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed) || !("chunk" in parsed)) {
-      return line;
-    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return line;
     const env = parsed as Obj;
-    for (const k of Object.keys(env)) {
-      if (k !== "v" && k !== "chunk") {
-        throw new ProtocolError(`chunk: unknown envelope field '${k}'`);
-      }
-    }
+    if (!hasExactKeys(env, ["v", "chunk"])) return line;
+    const cRaw = env["chunk"];
+    if (typeof cRaw !== "object" || cRaw === null || Array.isArray(cRaw)) return line;
+    const c = cRaw as Obj;
+    if (!hasExactKeys(c, ["id", "seq", "total", "data"])) return line;
+    const idStr = c["id"];
+    if (typeof idStr !== "string") return line;
+    const idBig = parseCanonicalU64(idStr);
+    if (idBig === null) return line;
+    const total = c["total"];
+    const seq = c["seq"];
+    const dataStr = c["data"];
+    if (typeof total !== "number" || typeof seq !== "number" || typeof dataStr !== "string") return line;
     if (env["v"] !== SYSTEM_PROTOCOL_VERSION) {
       throw new ProtocolError(
         `unsupported protocol version: ${String(env["v"])} (expected ${SYSTEM_PROTOCOL_VERSION})`,
       );
     }
-    const cRaw = env["chunk"];
-    if (typeof cRaw !== "object" || cRaw === null || Array.isArray(cRaw)) {
-      throw new ProtocolError("chunk: 'chunk' must be an object");
-    }
-    const c = cRaw as Obj;
-    for (const k of Object.keys(c)) {
-      if (k !== "id" && k !== "seq" && k !== "total" && k !== "data") {
-        throw new ProtocolError(`chunk: unknown field '${k}'`);
-      }
-    }
-    const idStr = c["id"];
-    if (typeof idStr !== "string" || !/^(0|[1-9][0-9]*)$/.test(idStr)) {
-      throw new ProtocolError("chunk: 'id' must be a decimal u64 string");
-    }
-    const idBig = BigInt(idStr);
     if (idBig > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new ProtocolError(`chunk: id ${idStr} exceeds MAX_ID`);
     }
-    const total = c["total"];
-    if (typeof total !== "number" || !Number.isInteger(total) || total < 1) {
+    if (total < 1) {
       throw new ProtocolError("chunk: 'total' must be at least 1");
     }
     const maxChunks = Math.min(MAX_CHUNKS_PER_FRAME, Math.max(1, this.maxReassembledBytes));
     if (total > maxChunks) {
       throw new ProtocolError(`chunk: 'total' ${total} exceeds limit ${maxChunks}`);
     }
-    const seq = c["seq"];
-    if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0 || seq >= total) {
+    if (seq < 0 || seq >= total) {
       throw new ProtocolError(`chunk: seq ${String(seq)} is out of range for total ${total}`);
     }
-    const dataStr = c["data"];
-    if (typeof dataStr !== "string" || !STRICT_BASE64_RE.test(dataStr)) {
+    if (!STRICT_BASE64_RE.test(dataStr)) {
       throw new ProtocolError("chunk: invalid base64 payload");
     }
     const decoded = Buffer.from(dataStr, "base64");

@@ -1,7 +1,8 @@
 /**
- * One strict JSON parser for the host protocol: syntax checked, values built once, and the
- * protocol's forbidden values rejected (duplicate keys, decoded `__proto__` keys, negative zero,
- * non-finite numbers, lone surrogates, and non-canonical integer lexemes at chosen paths).
+ * One strict JSON parser for the host protocol's JSON-valued inputs (dst open-call bodies and
+ * chunk envelope candidates): syntax checked, values built once, and the protocol's forbidden
+ * values rejected (duplicate keys, decoded `__proto__` keys, negative zero, non-finite numbers,
+ * lone surrogates, and non-canonical integer lexemes at chosen paths).
  *
  * `StrictJsonError.syntax` is true for JSON that does not parse, and false for valid JSON holding
  * a value the protocol refuses (including lone surrogates, which JSON grammar allows as escapes
@@ -23,30 +24,6 @@ export interface StrictJsonOptions {
   readonly maxDepth?: number;
   /** JSON paths whose number must be a canonical nonnegative integer no larger than the bound. */
   readonly strictIntegers?: ReadonlyMap<string, number>;
-}
-
-/** Counts the maximum nesting depth of JSON objects and arrays, ignoring braces in strings. */
-export function jsonDepth(text: string): number {
-  let inString = false;
-  let escaped = false;
-  let depth = 0;
-  let maxDepth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (c === 0x5c) escaped = true;
-      else if (c === 0x22) inString = false;
-    } else if (c === 0x22) {
-      inString = true;
-    } else if (c === 0x7b || c === 0x5b) {
-      depth += 1;
-      if (depth > maxDepth) maxDepth = depth;
-    } else if (c === 0x7d || c === 0x5d) {
-      depth = depth > 0 ? depth - 1 : 0;
-    }
-  }
-  return maxDepth;
 }
 
 const STRICT_NONNEGATIVE_INTEGER = /^(?:0|[1-9][0-9]*)$/;
