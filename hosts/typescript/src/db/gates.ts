@@ -1313,7 +1313,7 @@ export function tokenizeSql(sql: string): SqlToken[] {
           i++;
           break;
         }
-        if (inner === "\\" && i + 1 < sql.length) {
+        if (close !== "`" && inner === "\\" && i + 1 < sql.length) {
           text += sql[i + 1];
           i += 2;
           continue;
