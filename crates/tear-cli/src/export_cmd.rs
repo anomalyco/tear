@@ -36,7 +36,8 @@ SUPPORTED FILES:
 
 OPTIONS:
   --replay <TOKEN>           tpbt1_/tpbt2_ replay token to compile into a static test
-  --from-record <DIR>        Read file, token, test, bug, and conditions from <DIR>/manifest.json
+  --from-record <DIR>        Read file, token, test, bug, and conditions from <DIR>/manifest.json;
+                             its bug and recorded verdict are checked against the replay
   --runner <vitest|jest|bun> Target test framework (default: vitest)
   --out <FILE>               Write generated test to FILE (default: stdout; not with --pins)
   --pins [<PATH>]            Batch-export all entries from tear.pins.json (or PATH)
@@ -44,8 +45,9 @@ OPTIONS:
   --check                    With --pins: exit 1 with a diff if any generated file is missing or stale
   --prune                    With --pins: delete stale tear-exported files in --out-dir not in manifest
   --name <TITLE>             Custom test title (default: \"<testId>: <origin> (<token-prefix>)\")
-  --plant-bug                Replay with the planted-bug test variant (required when capturing a bug repro!)
-  --bug-name <NAME>          Replay with a specific named planted bug (implies --plant-bug)
+  --plant-bug                Replay with the planted-bug test variant; refuses a passing replay
+  --bug-name <NAME>          Replay with a specific named planted bug (implies --plant-bug);
+                             refuses a passing replay
   --include-bug              Emit { bug: ... } in openTest/openSystem/openComponent (omitted by default)
   --concurrency [LEN]         Concurrent-step setting the token was found with (*.tear.ts only)
   --conditions <C>           Bun export conditions (comma-separated or repeated, matching tear test)
@@ -56,7 +58,7 @@ OPTIONS:
 
 EXIT CODES:
   0  generated test emitted
-  3  usage, discovery, or replay error
+  3  usage, discovery, replay, manifest, or replay-outcome mismatch error
 
 EXAMPLES:
   tear export examples/query-cache-ts/gc.tear.ts --plant-bug --replay tpbt1_... --out gc.dst.test.ts
@@ -182,6 +184,34 @@ pub(crate) struct ExportGenerated {
     pub(crate) kind_label: &'static str,
 }
 
+/// The recorded trial outcome from a recording manifest, used to check a replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordedVerdict {
+    Pass,
+    Fail,
+}
+
+impl RecordedVerdict {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// The validated fields of a recording manifest that `--from-record` and `pin --from` read.
+#[derive(Clone, Debug)]
+pub(crate) struct RecordingManifest {
+    pub(crate) path: PathBuf,
+    pub(crate) file: Option<String>,
+    pub(crate) token: Option<String>,
+    pub(crate) test_id: Option<String>,
+    pub(crate) bug: Option<String>,
+    pub(crate) conditions: Vec<String>,
+    pub(crate) verdict: Option<RecordedVerdict>,
+}
+
 pub(crate) struct ExportOpts {
     pub(crate) file: PathBuf,
     pub(crate) display_file: Option<String>,
@@ -197,6 +227,7 @@ pub(crate) struct ExportOpts {
     pub(crate) conditions: Vec<String>,
     pub(crate) no_build: bool,
     pub(crate) prepare_component: bool,
+    pub(crate) recording: Option<RecordingManifest>,
 }
 
 fn take_value(args: &[String], i: usize, flag: &str) -> CliResult<String> {
@@ -213,6 +244,120 @@ fn push_conditions(dst: &mut Vec<String>, raw: &str) {
     }
 }
 
+fn manifest_error(path: &Path, problem: impl std::fmt::Display) -> CliError {
+    CliError::new(format!(
+        "invalid recording manifest {}: {problem}",
+        path.display()
+    ))
+}
+
+fn manifest_trial_verdict(
+    manifest: &serde_json::Map<String, Value>,
+    path: &Path,
+) -> CliResult<Option<RecordedVerdict>> {
+    match manifest.get("verdict") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) if v == "pass" => Ok(Some(RecordedVerdict::Pass)),
+        Some(Value::String(v)) if v == "fail" => Ok(Some(RecordedVerdict::Fail)),
+        Some(_) => Err(manifest_error(path, "verdict must be \"pass\" or \"fail\"")),
+    }
+}
+
+fn manifest_run_status(
+    manifest: &serde_json::Map<String, Value>,
+    path: &Path,
+) -> CliResult<Option<RecordedVerdict>> {
+    match manifest.get("status") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) if v == "pass" => Ok(Some(RecordedVerdict::Pass)),
+        Some(Value::String(v)) if v == "fail" => Ok(Some(RecordedVerdict::Fail)),
+        Some(Value::String(v)) if v == "unknown" || v == "error" => Ok(None),
+        Some(_) => Err(manifest_error(
+            path,
+            "status must be \"pass\", \"fail\", \"unknown\", or \"error\"",
+        )),
+    }
+}
+
+/// Reads and validates the recording manifest fields that `tear export --from-record` and
+/// `tear pin --from` use. A `bug` value must be null or a non-empty string. When both `verdict`
+/// and `status` are present, `verdict` is the recorded trial's outcome and `status` is the
+/// run/batch outcome (a batch failure can leave the trial passing), so `verdict` governs the
+/// replay check and `status` is only the fallback for legacy manifests without `verdict`.
+/// Missing both leaves the recorded outcome unknown, so only the shape checks apply.
+pub(crate) fn load_recording_manifest(rec_dir: &Path) -> CliResult<RecordingManifest> {
+    let manifest_path = rec_dir.join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        CliError::new(format!(
+            "failed reading recording manifest {}: {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+        CliError::new(format!(
+            "invalid JSON in recording manifest {}: {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest = parsed
+        .as_object()
+        .ok_or_else(|| manifest_error(&manifest_path, "manifest must be a JSON object"))?;
+    let bug = match manifest.get("bug") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(b)) if !b.trim().is_empty() => Some(b.clone()),
+        Some(_) => {
+            return Err(manifest_error(
+                &manifest_path,
+                "bug must be a non-empty string or null",
+            ))
+        }
+    };
+    let verdict = manifest_trial_verdict(manifest, &manifest_path)?;
+    let status = manifest_run_status(manifest, &manifest_path)?;
+    let mut conditions = Vec::new();
+    if let Some(arr) = manifest.get("conditions").and_then(Value::as_array) {
+        for c in arr.iter().filter_map(Value::as_str) {
+            push_conditions(&mut conditions, c);
+        }
+    }
+    Ok(RecordingManifest {
+        path: manifest_path,
+        file: manifest
+            .get("system")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        token: manifest
+            .get("replayToken")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        test_id: manifest
+            .get("testId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        bug,
+        conditions,
+        verdict: verdict.or(status),
+    })
+}
+
+/// Refuses a recording whose recorded trial verdict disagrees with the replay outcome.
+pub(crate) fn check_manifest_replay_outcome(
+    recording: &RecordingManifest,
+    reproduced_failure: bool,
+) -> CliResult<()> {
+    match (recording.verdict, reproduced_failure) {
+        (Some(RecordedVerdict::Fail), false) => Err(CliError::new(format!(
+            "recording manifest {} has verdict \"fail\", but replay passed instead of reproducing a failure",
+            recording.path.display()
+        ))),
+        (Some(RecordedVerdict::Pass), true) => Err(CliError::new(format!(
+            "recording manifest {} has verdict \"pass\", but replay reproduced a failure",
+            recording.path.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// True when planted-bug flags were set and the replay passed instead of failing.
 pub(crate) fn bug_intent_without_failure(
     plant_bug: bool,
@@ -220,16 +365,6 @@ pub(crate) fn bug_intent_without_failure(
     reproduced_failure: bool,
 ) -> bool {
     (plant_bug || bug_name.is_some()) && !reproduced_failure
-}
-
-/// Refuses a single-file export whose planted-bug replay passed instead of failing.
-pub(crate) fn check_export_replay(opts: &ExportOpts, reproduced_failure: bool) -> CliResult<()> {
-    if bug_intent_without_failure(opts.plant_bug, opts.bug_name.as_deref(), reproduced_failure) {
-        return Err(CliError::new(
-            "--plant-bug/--bug-name was set, but the replay passed instead of reproducing a failure; remove the bug flags to export a passing witness",
-        ));
-    }
-    Ok(())
 }
 
 fn parse_opts(args: &[String]) -> CliResult<ExportOpts> {
@@ -400,52 +535,34 @@ fn parse_opts(args: &[String]) -> CliResult<ExportOpts> {
         }
     }
 
+    let mut recording: Option<RecordingManifest> = None;
     if let Some(ref rec_dir) = from_record {
-        let manifest_path = rec_dir.join("manifest.json");
-        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
-            CliError::new(format!(
-                "failed reading recording manifest {}: {e}",
-                manifest_path.display()
-            ))
-        })?;
-        let manifest: Value = serde_json::from_str(&raw).map_err(|e| {
-            CliError::new(format!(
-                "invalid JSON in recording manifest {}: {e}",
-                manifest_path.display()
-            ))
-        })?;
+        let manifest = load_recording_manifest(rec_dir)?;
         if file.is_none() {
-            if let Some(s) = manifest.get("system").and_then(Value::as_str) {
+            if let Some(s) = manifest.file.clone() {
                 file = Some(PathBuf::from(s));
             }
         }
         if token.is_none() {
-            if let Some(t) = manifest.get("replayToken").and_then(Value::as_str) {
-                token = Some(t.to_owned());
+            if let Some(t) = manifest.token.clone() {
+                token = Some(t);
             }
         }
         if test.is_none() {
-            if let Some(t) = manifest.get("testId").and_then(Value::as_str) {
-                test = Some(t.to_owned());
+            if let Some(t) = manifest.test_id.clone() {
+                test = Some(t);
             }
         }
         if !plant_bug && bug_name.is_none() {
-            if let Some(b) = manifest
-                .get("bug")
-                .and_then(Value::as_str)
-                .filter(|b| !b.is_empty())
-            {
+            if let Some(b) = manifest.bug.clone() {
                 plant_bug = true;
-                bug_name = Some(b.to_owned());
+                bug_name = Some(b);
             }
         }
         if conditions.is_empty() {
-            if let Some(arr) = manifest.get("conditions").and_then(Value::as_array) {
-                for c in arr.iter().filter_map(Value::as_str) {
-                    push_conditions(&mut conditions, c);
-                }
-            }
+            conditions = manifest.conditions.clone();
         }
+        recording = Some(manifest);
     }
 
     let file = file.ok_or_else(|| {
@@ -478,7 +595,21 @@ fn parse_opts(args: &[String]) -> CliResult<ExportOpts> {
         conditions,
         no_build,
         prepare_component,
+        recording,
     })
+}
+
+/// Checks the recorded verdict and bug intent before a single-file export writes anything.
+pub(crate) fn check_export_replay(opts: &ExportOpts, reproduced_failure: bool) -> CliResult<()> {
+    if let Some(ref recording) = opts.recording {
+        check_manifest_replay_outcome(recording, reproduced_failure)?;
+    }
+    if bug_intent_without_failure(opts.plant_bug, opts.bug_name.as_deref(), reproduced_failure) {
+        return Err(CliError::new(
+            "--plant-bug/--bug-name was set, but the replay passed instead of reproducing a failure; remove the bug flags to export a passing witness",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_system_file(path: &Path) -> bool {
@@ -994,6 +1125,7 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             conditions: pin.conditions.clone(),
             no_build,
             prepare_component: false,
+            recording: None,
         };
 
         let gen = generate_export(&pin_opts, Some(&out_file)).map_err(|e| {
