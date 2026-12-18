@@ -14,6 +14,7 @@ function makeSwitch(): ReplaySwitch {
 
 function replyWith(out: Message[]): SystemReply {
   return {
+    id: 1,
     ok: true,
     result: null,
     out,
