@@ -213,6 +213,25 @@ fn push_conditions(dst: &mut Vec<String>, raw: &str) {
     }
 }
 
+/// True when planted-bug flags were set and the replay passed instead of failing.
+pub(crate) fn bug_intent_without_failure(
+    plant_bug: bool,
+    bug_name: Option<&str>,
+    reproduced_failure: bool,
+) -> bool {
+    (plant_bug || bug_name.is_some()) && !reproduced_failure
+}
+
+/// Refuses a single-file export whose planted-bug replay passed instead of failing.
+pub(crate) fn check_export_replay(opts: &ExportOpts, reproduced_failure: bool) -> CliResult<()> {
+    if bug_intent_without_failure(opts.plant_bug, opts.bug_name.as_deref(), reproduced_failure) {
+        return Err(CliError::new(
+            "--plant-bug/--bug-name was set, but the replay passed instead of reproducing a failure; remove the bug flags to export a passing witness",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_opts(args: &[String]) -> CliResult<ExportOpts> {
     let mut file: Option<PathBuf> = None;
     let mut test: Option<String> = None;
@@ -787,6 +806,7 @@ fn generate_single_host_export(
 
 fn run_export(opts: &ExportOpts, flags: &GlobalFlags, seed: u64) -> CliResult<Outcome> {
     let gen = generate_single_host_export(opts, flags.out_path.as_deref(), seed)?;
+    check_export_replay(opts, gen.reproduced_failure)?;
 
     if let Some(ref out_path) = flags.out_path {
         atomic_write(out_path, gen.code.as_bytes())?;

@@ -17,6 +17,12 @@ fn capture_token(project: &Project, args: &[&str]) -> String {
     capture_token_for(project, "counter.tear.ts", args)
 }
 
+fn fixed_counter_fixture() -> String {
+    let fixed = fixtures::COUNTER.replace("bug: ctx.bug === \"dec_twice\"", "bug: false");
+    assert_ne!(fixed, fixtures::COUNTER);
+    fixed
+}
+
 /// A token whose failure happens only in the post-step `choices()` probe: choices throws once
 /// the counter reaches two, after the recorded steps have run.
 fn choices_boundary_token(project: &Project) -> String {
@@ -1253,4 +1259,83 @@ fn default_pin_ids_keep_distinct_tokens_for_the_same_failure() {
     );
     assert_eq!(updated["action"], "updated");
     assert_eq!(updated["pin"]["token"], first);
+}
+
+#[test]
+fn single_host_export_refuses_bug_flags_when_replay_passes_and_writes_nothing() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.install("counter.tear.ts", &fixed_counter_fixture());
+
+    for (flag, value) in [("--plant-bug", None), ("--bug-name", Some("dec_twice"))] {
+        let out_file = project.path().join(format!(
+            "bug-intent-{}.test.ts",
+            flag.trim_start_matches('-')
+        ));
+        let mut args = vec![
+            "export",
+            "counter.tear.ts",
+            "--replay",
+            token.as_str(),
+            flag,
+        ];
+        if let Some(value) = value {
+            args.push(value);
+        }
+        let out_arg = out_file.to_str().unwrap().to_owned();
+        args.extend(["--out", out_arg.as_str()]);
+        let out = project.tear_human(&args);
+        assert_eq!(out.status.code(), Some(3), "{flag}: {}", said(&out));
+        let text = said(&out);
+        assert!(
+            text.contains("replay passed instead of reproducing a failure"),
+            "{flag}: {text}"
+        );
+        assert!(
+            !out_file.exists(),
+            "{flag}: export wrote {} on the refusal path",
+            out_file.display()
+        );
+    }
+
+    let witness = "counter-witness.test.ts";
+    let meta = json(
+        &project.tear(&[
+            "export",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--out",
+            witness,
+        ]),
+        0,
+    );
+    assert_eq!(meta["reproducedFailure"], false, "{meta}");
+    assert_eq!(meta["origin"], "pass", "{meta}");
+    assert!(project.path().join(witness).is_file());
+}
+
+#[test]
+fn pin_kind_property_still_allows_passing_replay_with_bug_flags() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.install("counter.tear.ts", &fixed_counter_fixture());
+
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "counter.tear.ts",
+            &token,
+            "--plant-bug",
+            "--kind",
+            "property",
+            "--pins",
+            "tear.pins.json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["reproducedFailure"], false, "{pinned}");
+    assert_eq!(pinned["pin"]["kind"], "property", "{pinned}");
 }

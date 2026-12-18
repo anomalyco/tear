@@ -1,8 +1,8 @@
 //! `tear pin`: manage checked-in pinned regression and property-witness tokens in `tear.pins.json`.
 
 use crate::export_cmd::{
-    canonicalize_best_effort, generate_export, is_system_file, reject_host_target,
-    reject_native_target, ExportOpts, Runner,
+    bug_intent_without_failure, canonicalize_best_effort, generate_export, is_system_file,
+    reject_host_target, reject_native_target, ExportOpts, Runner,
 };
 use crate::file_safety::{atomic_write, exclusive_lock, lock_sibling_path, resolve_path_identity};
 use crate::output::{CliError, CliResult, GlobalFlags, Outcome, Verdict};
@@ -1092,7 +1092,11 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                     PinKind::Property
                 }
                 None => {
-                    if (plant_bug || bug_name.is_some()) && !gen.reproduced_failure {
+                    if bug_intent_without_failure(
+                        plant_bug,
+                        bug_name.as_deref(),
+                        gen.reproduced_failure,
+                    ) {
                         return Err(CliError::new(
                             "--plant-bug/--bug was set, but replay passed instead of reproducing a failure; pass --kind property explicitly if pinning a passing run",
                         ));
