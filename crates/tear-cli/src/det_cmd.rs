@@ -203,10 +203,21 @@ fn acquire_shm_lock(shm_path: &Path) -> CliResult<ShmLock> {
     Ok(ShmLock { _file: file })
 }
 
+#[cfg(unix)]
 fn validate_program(prog: &OsStr) -> CliResult<()> {
     resolve_program(prog)
-        .map(|_| ())
+        .and_then(|path| check_shebang_interpreter(&path))
         .map_err(|err| CliError::new(format!("failed to exec {prog:?}: {err}")))
+}
+
+#[cfg(not(unix))]
+fn validate_program(_prog: &OsStr) -> CliResult<()> {
+    // Windows CreateProcessW resolves commands using the application directory,
+    // current directory, system directories and PATH, and can run command scripts
+    // and other forms a preflight check cannot model without rejecting valid
+    // commands. Leave resolution to CreateProcessW; the no-touch-before-exec
+    // guarantee for missing or non-executable programs is Unix only.
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -225,6 +236,61 @@ fn check_program_file(path: &Path) -> std::io::Result<()> {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn check_shebang_interpreter(path: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStringExt;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        // Execute-only files may still be valid binaries; do not reject them.
+        return Ok(());
+    };
+    let mut prefix = [0u8; 4096];
+    let n = match file.read(&mut prefix) {
+        Ok(n) => n,
+        Err(_) => return Ok(()),
+    };
+    let bytes = &prefix[..n];
+    if !bytes.starts_with(b"#!") {
+        return Ok(());
+    }
+    let rest = &bytes[2..];
+    let (line, complete_line) = match rest.iter().position(|&byte| byte == b'\n') {
+        Some(newline) => (&rest[..newline], true),
+        None => (rest, n < prefix.len()),
+    };
+    let mut token_start = None;
+    let mut token_end = None;
+    for (index, &byte) in line.iter().enumerate() {
+        if byte.is_ascii_whitespace() {
+            if token_start.is_some() {
+                token_end = Some(index);
+                break;
+            }
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    let Some(start) = token_start else {
+        if complete_line {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        return Ok(());
+    };
+    let end = match token_end {
+        Some(end) => end,
+        None if complete_line => line.len(),
+        None => return Ok(()),
+    };
+    let token = &line[start..end];
+    let interpreter = PathBuf::from(OsString::from_vec(token.to_vec()));
+    if token.contains(&b'/') {
+        check_program_file(&interpreter)
+    } else {
+        resolve_program(interpreter.as_os_str()).map(|_| ())
     }
 }
 
@@ -258,97 +324,6 @@ fn resolve_program(prog: &OsStr) -> std::io::Result<PathBuf> {
         }
     }
     Err(denied.unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT)))
-}
-
-#[cfg(not(unix))]
-fn check_program_file(path: &Path) -> std::io::Result<()> {
-    let meta = std::fs::metadata(path)?;
-    if meta.is_file() {
-        Ok(())
-    } else {
-        #[cfg(windows)]
-        {
-            Err(std::io::Error::from_raw_os_error(5))
-        }
-        #[cfg(not(windows))]
-        {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "not a file",
-            ))
-        }
-    }
-}
-
-#[cfg(windows)]
-fn program_candidates(base: PathBuf) -> Vec<PathBuf> {
-    if base.extension().is_some() {
-        return vec![base];
-    }
-    let mut candidates = Vec::new();
-    let pathext =
-        std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
-    for ext in pathext
-        .to_string_lossy()
-        .split(';')
-        .filter(|ext| !ext.is_empty())
-    {
-        let mut name = base.as_os_str().to_os_string();
-        name.push(ext);
-        candidates.push(PathBuf::from(name));
-    }
-    candidates.push(base);
-    candidates
-}
-
-#[cfg(not(unix))]
-fn find_program_candidate(
-    candidates: Vec<PathBuf>,
-    denied: &mut Option<std::io::Error>,
-) -> Option<PathBuf> {
-    for candidate in candidates {
-        match check_program_file(&candidate) {
-            Ok(()) => return Some(candidate),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                *denied = Some(err);
-            }
-            Err(_) => {}
-        }
-    }
-    None
-}
-
-#[cfg(not(unix))]
-fn resolve_program(prog: &OsStr) -> std::io::Result<PathBuf> {
-    let prog_path = Path::new(prog);
-    let text = prog.to_string_lossy();
-    let has_dir = text.contains('/') || text.contains('\\');
-    let mut denied: Option<std::io::Error> = None;
-    if has_dir {
-        let base = prog_path.to_path_buf();
-        #[cfg(windows)]
-        let candidates = program_candidates(base);
-        #[cfg(not(windows))]
-        let candidates = vec![base];
-        if let Some(found) = find_program_candidate(candidates, &mut denied) {
-            return Ok(found);
-        }
-        return Err(denied.unwrap_or_else(|| std::io::Error::from_raw_os_error(2)));
-    }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return Err(std::io::Error::from_raw_os_error(2));
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let base = dir.join(prog);
-        #[cfg(windows)]
-        let candidates = program_candidates(base);
-        #[cfg(not(windows))]
-        let candidates = vec![base];
-        if let Some(found) = find_program_candidate(candidates, &mut denied) {
-            return Ok(found);
-        }
-    }
-    Err(denied.unwrap_or_else(|| std::io::Error::from_raw_os_error(2)))
 }
 
 fn cmd_env(args: &[String]) -> CliResult<Outcome> {
@@ -599,9 +574,11 @@ pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> Cli
         }
     }
 
-    // Validate the target before locking the SHM path or creating its parents and page,
-    // so a missing program leaves every filesystem entry untouched and reports the exec
-    // error even when another launcher holds the lock.
+    // Validate the target (and on Unix its shebang interpreter) before locking the
+    // SHM path or creating its parents and page, so a missing or non-executable
+    // program leaves every filesystem entry untouched and reports the exec error
+    // even when another launcher holds the lock. Windows leaves resolution to
+    // CreateProcessW and may touch SHM before a failed exec.
     validate_program(prog)?;
 
     // Ensure SHM file is valid (initializing it if missing, undersized, or uninitialized)

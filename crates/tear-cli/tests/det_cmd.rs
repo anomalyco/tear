@@ -1,8 +1,10 @@
 //! Integration tests for `tear det env` and `tear det exec`.
 
 use serde_json::Value;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::process::Command;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 fn tear_bin() -> &'static str {
@@ -380,6 +382,7 @@ fn tear_det_exec_scrubs_inherited_seed_and_syncs_explicit_seed_with_shm() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -522,8 +525,11 @@ fn det_exec_rejects_concurrent_shm_use_and_releases_lock_after_child_exits() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn det_exec_validates_program_before_touching_shm() {
+    use std::os::unix::fs::PermissionsExt;
+
     fn sha256_hex(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
             .iter()
@@ -631,10 +637,7 @@ fn det_exec_validates_program_before_touching_shm() {
         "missing program must not create --shm parent directories"
     );
 
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-
         let non_exec = dir.path().join("not-executable.sh");
         std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").expect("write non-executable program");
         std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
@@ -667,6 +670,122 @@ fn det_exec_validates_program_before_touching_shm() {
             "non-executable program must not create the --shm file"
         );
     }
+
+    // A script whose shebang interpreter is missing must fail validation too,
+    // leaving the existing SHM bytes and directory untouched.
+    let missing_interp = dir.path().join("missing-interp.sh");
+    std::fs::write(&missing_interp, "#!/nope/interp --flag\nexit 0\n")
+        .expect("write script with missing interpreter");
+    std::fs::set_permissions(&missing_interp, std::fs::Permissions::from_mode(0o755))
+        .expect("set script executable");
+    let script_shm = dir.path().join("script.shm");
+    std::fs::write(&script_shm, garbage).expect("write garbage shm for script");
+    let mut entries_before_script: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir before script")
+        .map(|entry| entry.expect("entry before script").file_name())
+        .collect();
+    entries_before_script.sort();
+    let script_out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            script_shm.to_str().expect("utf8 script shm path"),
+            "--",
+            missing_interp.to_str().expect("utf8 script path"),
+        ])
+        .output()
+        .expect("run det exec with missing shebang interpreter");
+    assert_eq!(
+        script_out.status.code(),
+        Some(3),
+        "missing shebang interpreter must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&script_out.stdout),
+        String::from_utf8_lossy(&script_out.stderr)
+    );
+    let script_err = String::from_utf8_lossy(&script_out.stderr);
+    assert!(
+        script_err.contains("failed to exec"),
+        "stderr: {script_err}"
+    );
+    assert!(
+        script_err.contains("No such file or directory"),
+        "stderr: {script_err}"
+    );
+    let script_bytes = std::fs::read(&script_shm).expect("read script shm");
+    assert!(
+        script_bytes == garbage,
+        "missing shebang interpreter must not replace the existing --shm file: expected {} bytes, got {} bytes",
+        garbage.len(),
+        script_bytes.len()
+    );
+    let mut entries_after_script: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir after script")
+        .map(|entry| entry.expect("entry after script").file_name())
+        .collect();
+    entries_after_script.sort();
+    assert_eq!(
+        entries_after_script, entries_before_script,
+        "missing shebang interpreter must not create a lock sidecar or other file"
+    );
+
+    // A script whose shebang interpreter exists but is not executable must fail too.
+    let non_exec_interp = dir.path().join("interp-not-exec");
+    std::fs::write(&non_exec_interp, "#!/bin/sh\nexit 0\n")
+        .expect("write non-executable interpreter");
+    std::fs::set_permissions(&non_exec_interp, std::fs::Permissions::from_mode(0o644))
+        .expect("set interpreter non-executable");
+    let bad_interp_script = dir.path().join("bad-interp.sh");
+    let bad_interp_content = format!(
+        "#!{}\nexit 0\n",
+        non_exec_interp.to_str().expect("utf8 interpreter path")
+    );
+    std::fs::write(&bad_interp_script, bad_interp_content)
+        .expect("write script with non-executable interpreter");
+    std::fs::set_permissions(&bad_interp_script, std::fs::Permissions::from_mode(0o755))
+        .expect("set bad-interp script executable");
+    let bad_interp_shm = dir.path().join("bad-interp.shm");
+    std::fs::write(&bad_interp_shm, garbage).expect("write garbage shm for bad interpreter");
+    let bad_interp_out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--shm",
+            bad_interp_shm.to_str().expect("utf8 bad interp shm path"),
+            "--",
+            bad_interp_script
+                .to_str()
+                .expect("utf8 bad interp script path"),
+        ])
+        .output()
+        .expect("run det exec with non-executable shebang interpreter");
+    assert_eq!(
+        bad_interp_out.status.code(),
+        Some(3),
+        "non-executable shebang interpreter must exit 3; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&bad_interp_out.stdout),
+        String::from_utf8_lossy(&bad_interp_out.stderr)
+    );
+    let bad_interp_err = String::from_utf8_lossy(&bad_interp_out.stderr);
+    assert!(
+        bad_interp_err.contains("failed to exec"),
+        "stderr: {bad_interp_err}"
+    );
+    assert!(
+        bad_interp_err.contains("Permission denied"),
+        "stderr: {bad_interp_err}"
+    );
+    assert_eq!(
+        std::fs::read(&bad_interp_shm).expect("read bad interp shm"),
+        garbage,
+        "non-executable shebang interpreter must not replace the existing --shm file"
+    );
+    assert!(
+        !dir.path().join("bad-interp.shm.lock").exists(),
+        "non-executable shebang interpreter must not create a lock sidecar"
+    );
 }
 
 #[test]
