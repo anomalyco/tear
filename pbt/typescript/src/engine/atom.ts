@@ -1,12 +1,13 @@
 import { assertU64 } from "../core/prng.ts";
 
-export enum SpanKind {
-  Arg = 0,
-  Collection = 1,
-  Elem = 2,
-  Alt = 3,
-  Custom = 4,
-}
+export const SpanKind = {
+  Arg: 0,
+  Collection: 1,
+  Elem: 2,
+  Alt: 3,
+  Custom: 4,
+} as const;
+export type SpanKind = (typeof SpanKind)[keyof typeof SpanKind];
 
 export type SpanKindName = "arg" | "collection" | "elem" | "alt" | "custom";
 

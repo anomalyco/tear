@@ -23,7 +23,6 @@ export const SEED_TAGS = {
   webCrypto: 0x57454243n, // "WEBC"
   tracer: 0x54524143n, // "TRAC"
   globals: 0x474c4f42n, // "GLOB"
-  hash: 0x48415348n, // "HASH": Effect's Hash.random under pure effect()
 } as const;
 
 /** FNV-1a 64 of a node name: a stable index for sub-seeds. */

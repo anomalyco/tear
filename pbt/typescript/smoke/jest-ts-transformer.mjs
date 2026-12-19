@@ -1,14 +1,7 @@
-import ts from "typescript";
+import { stripTypeScriptTypes } from "node:module";
 
 export default {
-  process(sourceText, sourcePath) {
-    const out = ts.transpileModule(sourceText, {
-      fileName: sourcePath,
-      compilerOptions: {
-        module: ts.ModuleKind.ESNext,
-        target: ts.ScriptTarget.ES2022,
-      },
-    });
-    return { code: out.outputText };
+  process(sourceText) {
+    return { code: stripTypeScriptTypes(sourceText) };
   },
 };

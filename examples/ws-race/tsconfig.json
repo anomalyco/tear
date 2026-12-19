@@ -17,7 +17,6 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
-    "baseUrl": ".",
     "typeRoots": [
       "../../hosts/typescript/node_modules/@types"
     ]

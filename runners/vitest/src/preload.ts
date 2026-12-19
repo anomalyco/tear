@@ -14,6 +14,7 @@
  *   which would freeze forever under Ring 1's virtualized `CLOCK_MONOTONIC`.
  */
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import { TEAR_DEFAULT_EPOCH_NS, initDstWorker } from "@tear/host/dst";
 import { suspendTimeHandler } from "@tear/host/system";
 
@@ -85,7 +86,33 @@ const epochNs = process.env["TEAR_DST_EPOCH_NS"]
 
 const dataDir = process.env["TEAR_DATA_DIR"] ?? "";
 
+let inspectorModule: { url?: () => string | undefined } | undefined;
+try {
+  inspectorModule = createRequire(import.meta.url)("node:inspector");
+} catch {
+  // Node built without the inspector.
+}
+const rawInspectorUrl = inspectorModule?.url;
+
 initDstWorker({ suiteSeed, epochNs, dataDir });
+
+// Vitest 5.1.1+ calls `node:inspector`'s `url()` on every module fetch to decide whether to
+// inline source maps, so a module first imported inside a test hit tear's inspector guard.
+// `url()` only reads whether a debugger is attached: Vitest's own calls get the original,
+// while app code still gets the guard.
+const hookedInspectorUrl = inspectorModule?.url;
+if (
+  inspectorModule !== undefined &&
+  typeof rawInspectorUrl === "function" &&
+  typeof hookedInspectorUrl === "function" &&
+  hookedInspectorUrl !== rawInspectorUrl
+) {
+  inspectorModule.url = function url(): string | undefined {
+    const stack = new Error().stack;
+    const caller = typeof stack === "string" ? stack.split("\n", 3)[2] ?? "" : "";
+    return /[\\/]node_modules[\\/]vitest[\\/]dist[\\/]/.test(caller) ? rawInspectorUrl() : hookedInspectorUrl();
+  };
+}
 
 const hookedSetTimeout = globalThis.setTimeout;
 const hookedClearTimeout = globalThis.clearTimeout;

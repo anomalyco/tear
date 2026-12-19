@@ -17,7 +17,7 @@
 import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import ts from "typescript";
+import ts from "#typescript";
 
 /** Tear packages that never run in the browser page. */
 const TEAR_PACKAGES = [

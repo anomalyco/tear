@@ -1,7 +1,7 @@
 /**
  * The Effect layer surface of the `effect()` runtime and the platforms that host it (plan §14.3),
  * as types: what an `effectHost`'s `layer` function receives, and what its options are called
- * with. Checked against effect 4.1.0. Under `effect()` an app reads time, randomness, fiber order and HTTP through these
+ * with. Checked against effect 4.1.1 and 4.2.1. Under `effect()` an app reads time, randomness, fiber order and HTTP through these
  * services, so tear provides its own versions as layers and patches nothing.
  */
 import type * as Clock from "effect/Clock";
@@ -19,7 +19,7 @@ import type * as HttpPlatform from "effect/http/HttpPlatform";
 import type * as HttpServer from "effect/http/HttpServer";
 
 /**
- * The services `tear.runtime` holds, by their Effect 4.1.0 keys: `Scheduler.Scheduler`,
+ * The services `tear.runtime` holds, by their Effect 4 keys: `Scheduler.Scheduler`,
  * `Scheduler.MaxOpsBeforeYield`, `Clock.Clock`, `Random.Random`, `WebCrypto.WebCrypto` and
  * `Tracer.Tracer` are `Context.Reference`s (they have defaults, so they never show in a layer's
  * requirements); `SecureRandom.SecureRandom` is a `Context.Service`.

@@ -1010,7 +1010,7 @@ fn exported_tests_are_strict_typescript_without_explicit_any() {
         assert_eq!(meta["runner"], runner, "{meta}");
         let code = meta["code"].as_str().unwrap();
         assert_valid_ts(code);
-        assert_strict_ts(&project, code);
+        assert_strict_ts(code);
     }
 }
 

@@ -1,5 +1,5 @@
 /**
- * `tear.httpServer` (plan §14.3): an Effect 4.1.0 `HttpServer` whose `serve(app)` registers the
+ * `tear.httpServer` (plan §14.3): an Effect 4 `HttpServer` whose `serve(app)` registers the
  * app as the node's inbound handler, binding no port. Requests run through
  * `HttpEffect.toWebHandlerWith` with the serving fiber's context, which carries `tear.runtime`
  * (tear's `Scheduler`, `Clock`, `Random`, …), so every request's fiber runs on the node's

@@ -321,7 +321,7 @@ propTest("addition commutes", property(gen.int(), gen.int(), (a, b) => {
 }));
 ```
 
-Run with `node --test --experimental-transform-types` (Node.js 22.7 or later, or any TypeScript loader) for your `.ts` test files: the published package is compiled JavaScript, so it needs no loader.
+Run your `.ts` test files with `node --test` (Node.js 22.18 or later strips the types itself; use a TypeScript loader for enums, namespaces or parameter properties): the published package is compiled JavaScript, so it needs no loader.
 
   </TabItem>
 </Tabs>

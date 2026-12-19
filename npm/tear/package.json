@@ -167,6 +167,10 @@
     "skills",
     "README.md"
   ],
+  "imports": {
+    "#typescript": "./dist/typescript/compiler.cjs",
+    "#typescript/package.json": "./dist/typescript/version.json"
+  },
   "optionalDependencies": {
     "@anomaly/tear-cli-linux-x64": "0.4.0",
     "@anomaly/tear-cli-linux-arm64": "0.4.0",

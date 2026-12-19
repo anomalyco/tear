@@ -17,6 +17,7 @@ import {
   SystemHostDispatcher,
   TEAR_EPOCH_NS,
   rawMacrotask,
+  webHeaders,
   type HeaderMap,
   type Message,
   type SystemReply,
@@ -120,7 +121,7 @@ export async function openCloudflare(transform?: Transform): Promise<ProbeDriver
       if (w === undefined) return
       waiting.delete(m.conn)
       if (m.kind === "response" && "body" in m) {
-        w.resolve(new Response(m.status === 204 ? null : bytesOf(m.body), { status: m.status, headers: m.headers }))
+        w.resolve(new Response(m.status === 204 ? null : bytesOf(m.body), { status: m.status, headers: webHeaders(m.headers) }))
       } else if (m.kind === "reset") w.reject(new Error(m.reason))
       else w.reject(new Error(`unexpected ${m.kind} to client`))
       return

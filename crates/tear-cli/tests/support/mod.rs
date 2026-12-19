@@ -333,7 +333,7 @@ const TS_CONFIG: &str = r#"{
 
 /// Asserts generated TypeScript carries no explicit `any` and, when a TypeScript compiler is
 /// available (`TEAR_TSC`, the repo's install, or PATH), typechecks it under `strict`.
-pub fn assert_strict_ts(project: &Project, code: &str) {
+pub fn assert_strict_ts(code: &str) {
     for banned in [
         ": any",
         "as any",
@@ -360,15 +360,17 @@ pub fn assert_strict_ts(project: &Project, code: &str) {
         .file_name()
         .filter(|_| rel.starts_with("./"))
         .unwrap_or_else(|| panic!("generated test imports {rel:?} from outside its directory"));
-    let dir = project.path().join("typecheck");
-    std::fs::create_dir_all(&dir).unwrap();
+    // Keep the ambient shims separate from Project's runtime node_modules. Otherwise tsc
+    // also checks the Vitest stub and the host source it imports without their Node types.
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     std::fs::write(dir.join("generated.test.ts"), code).unwrap();
     std::fs::write(dir.join(target), TARGET_STUB).unwrap();
     std::fs::write(dir.join("shims.d.ts"), TS_SHIMS).unwrap();
     std::fs::write(dir.join("tsconfig.json"), TS_CONFIG).unwrap();
     let out = Command::new(&tsc)
         .args(["-p", "."])
-        .current_dir(&dir)
+        .current_dir(dir)
         .output()
         .unwrap_or_else(|e| panic!("run {tsc:?}: {e}"));
     assert!(

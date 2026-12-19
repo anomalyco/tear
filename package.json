@@ -88,6 +88,9 @@
     "test:bun-runner": "bun run --cwd runners/bun test"
   },
   "devDependencies": {
-    "happy-dom": "20.9.0"
+    "@tear/host": "workspace:*",
+    "happy-dom": "21.0.4",
+    "typescript": "7.1.2",
+    "typescript-legacy": "npm:typescript@6.0.3"
   }
 }

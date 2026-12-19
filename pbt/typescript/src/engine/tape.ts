@@ -1,4 +1,4 @@
-import { ChoiceAtom, type ChoiceAtomJson, type Span, type SpanJson, spanFromJSON, spanToJSON } from "./atom.ts";
+import { ChoiceAtom, type ChoiceAtomJson, type Span, type SpanJson, type SpanKind, spanFromJSON, spanToJSON } from "./atom.ts";
 import { type Reader, type Writer } from "../core/codec.ts";
 
 /** Maximum atoms on one tape (§2.6, §7.4). */
@@ -124,7 +124,7 @@ export function writeSpans(w: Writer, spans: readonly Span[]): void {
 export function readSpans(r: Reader): Span[] {
   const n = r.u32();
   const spans: Span[] = [];
-  for (let i = 0; i < n; i++) spans.push({ kind: r.u8(), start: r.u32(), end: r.u32() });
+  for (let i = 0; i < n; i++) spans.push({ kind: r.u8() as SpanKind, start: r.u32(), end: r.u32() });
   return spans;
 }
 

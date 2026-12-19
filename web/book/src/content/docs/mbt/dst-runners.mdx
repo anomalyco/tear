@@ -127,7 +127,7 @@ All three runners launch each worker process through `tear det exec` with an iso
 <Tabs syncKey="dst-runner">
 <TabItem label="Vitest (@anomaly/tear/vitest)">
 
-Use `tearVitestPlugin()` in `vitest.config.ts`. It wires `tearPool(opts)` as the custom Vitest pool and registers the per-test setup file automatically.
+The custom pool requires Vitest 5. Use `tearVitestPlugin()` in `vitest.config.ts`. It wires `tearPool(opts)` as the custom Vitest pool and registers the per-test setup file automatically.
 
 ```ts title="vitest.config.ts"
 import { defineConfig } from "vitest/config";

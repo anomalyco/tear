@@ -503,7 +503,6 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
     );
     const errors: unknown[] = [];
     const globals = new SeededBytes(seed, SEED_TAGS.globals);
-    const hashBytes = new SeededBytes(seed, SEED_TAGS.hash);
     // The state is filled in below; the handler reads it lazily.
     const holder: { n: NodeState | null } = { n: null };
     const v7 = { ms: -1, seq: 0 };
@@ -553,7 +552,6 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
           authorizedRand: (delta) => {
             if (holder.n !== null) holder.n.authorizedRandDraws += delta;
           },
-          hashRandom: () => hashBytes.double(),
           nowNs: () => clock.nowNs(),
           random: () => raw.mathRandom(),
           fill: (bytes) => {

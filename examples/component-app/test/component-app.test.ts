@@ -33,7 +33,7 @@ interface Report {
   steps?: { tag: string }[];
 }
 
-function tearTest(file: string, ...args: string[]): { code: number; out: string; report: Report | null } {
+function tearTest(file: string, ...args: string[]): { code: number | null; out: string; report: Report | null } {
   const run = Bun.spawnSync([tear!, "test", file, ...args, "--json"], { cwd: dir, stdout: "pipe", stderr: "pipe" });
   const out = run.stdout.toString();
   let report: Report | null = null;

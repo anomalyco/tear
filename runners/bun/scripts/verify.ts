@@ -661,7 +661,26 @@ test("hangs forever", async () => {
 });
 `,
     );
-    const rw = runCmd(process.execPath, ["test", hangFile], failDir, {
+    const rh = runCmd(process.execPath, ["test", hangFile], failDir, {
+      TEAR_DST_WATCHDOG_MS: "1500",
+    });
+    assert.notEqual(rh.status, 0, "a test that never settles must exit non-zero");
+    // Bun 1.5 fails a pending test itself once the event loop is empty; older Bun leaves it to the watchdog.
+    assert.match(rh.output, /watchdog timeout|never settled/i);
+    assert.ok(rh.wallMs < 15_000, `never-settling test took too long: ${rh.wallMs}ms`);
+
+    const blockFile = path.join(failDir, "block.dst.test.ts");
+    fs.writeFileSync(
+      blockFile,
+      `import { test } from "bun:test";
+import { dst } from ${JSON.stringify(hostDstPath)};
+test("blocks forever", () => {
+  void dst.nowMs();
+  for (;;) {}
+});
+`,
+    );
+    const rw = runCmd(process.execPath, ["test", blockFile], failDir, {
       TEAR_DST_WATCHDOG_MS: "1500",
     });
     assert.notEqual(rw.status, 0, "watchdog timeout must exit non-zero");

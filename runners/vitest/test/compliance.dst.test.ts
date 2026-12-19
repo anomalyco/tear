@@ -177,8 +177,9 @@ describe("DST compliance suite", () => {
     crypto.getRandomValues(grvBuf);
 
     // WebCrypto getRandomValues must reject Float32Array and DataView with DOMException TypeMismatchError
-    expect(() => crypto.getRandomValues(new Float32Array(4) as unknown as Uint8Array)).toThrow(DOMException);
-    expect(() => crypto.getRandomValues(new DataView(new ArrayBuffer(16)) as unknown as Uint8Array)).toThrow(DOMException);
+    type RandomValuesInput = Parameters<typeof crypto.getRandomValues>[0];
+    expect(() => crypto.getRandomValues(new Float32Array(4) as unknown as RandomValuesInput)).toThrow(DOMException);
+    expect(() => crypto.getRandomValues(new DataView(new ArrayBuffer(16)) as unknown as RandomValuesInput)).toThrow(DOMException);
 
     // OpenSSL C hook (Phase 1 Linux)
     const kp = crypto.generateKeyPairSync("ed25519");

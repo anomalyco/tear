@@ -23,7 +23,7 @@ export interface Job {
   stdout: string;
   stderr: string;
   exitCode: number | null;
-  signal: string | null;
+  signal: string | number | null;
 }
 
 export interface RunnerSnap {
@@ -48,7 +48,7 @@ export function createRunner(opts: { bug: string | null }) {
     const job: Job = { kind, pid: 0, status: "running", stdout: "", stderr: "", exitCode: null, signal: null };
     jobs.set(id, job);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const finished = (code: number | null, signal: string | null) => {
+    const finished = (code: number | null, signal: Job["signal"]) => {
       if (opts.bug !== "leaked-timeout") clearTimeout(timer);
       if (job.status === "running") job.status = signal !== null ? "killed" : code === 0 ? "succeeded" : "failed";
       job.exitCode = code;

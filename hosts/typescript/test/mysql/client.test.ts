@@ -39,7 +39,7 @@ class Reader {
   private error: Error | null = null;
 
   constructor(socket: net.Socket) {
-    socket.on("data", (chunk) => {
+    socket.on("data", (chunk: Buffer) => {
       for (const packet of this.parser.push(chunk)) {
         const waiter = this.waiter;
         if (waiter !== null) {

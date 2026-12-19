@@ -193,6 +193,15 @@ try {
   assert(rIsoTest.status === 0, `isolate: "test" check failed (exit=${rIsoTest.status}):\n${rIsoTest.output}`);
   console.log(`[PASS] isolate: "test" dynamic import singleton reset verified (${rIsoTest.wallMs}ms)`);
 
+  // 4b. Vitest's own node:inspector url() probe passes, but app code calling it is still refused
+  const rInspector = runVitest(["--config", "vitest.planted.config.ts", "test/planted/inspector-url.dst.test.ts"]);
+  assert(rInspector.status === 1, `Planted inspector.url() expected exit 1, got ${rInspector.status}:\n${rInspector.output}`);
+  assert(
+    rInspector.output.includes("node:inspector url to inspector called directly"),
+    `Planted inspector.url() missing the refusal:\n${rInspector.output}`,
+  );
+  console.log(`[PASS] App code calling node:inspector url() is still refused (exit=1)`);
+
   // 5. Planted assertion failure -> exit 1 + clean Vitest diff
   const rFail = runVitest(["--config", "vitest.planted.config.ts", "test/planted/planted-fail.dst.test.ts"]);
   assert(rFail.status === 1, `Planted fail expected exit 1, got ${rFail.status}:\n${rFail.output}`);

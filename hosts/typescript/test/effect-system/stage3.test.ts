@@ -2,7 +2,7 @@
  * Stage 3 hardening of effect() (review-sys-s2*.md SF3, SF4, SF5): finalizers never fire under a
  * deterministic runtime, the escape watch covers every clock and randomness source of plan §8,
  * WebCrypto's subtle refuses unseeded entropy, TestClock.withLive is refused, Effect's
- * Hash.random is seeded, NodeNet takes a request on a self-link, and ctx.inFlight.
+ * Hash.random gets a fixed value, NodeNet takes a request on a self-link, and ctx.inFlight.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { createRequire } from "node:module";
@@ -207,34 +207,83 @@ describe("SF4: TestClock.withLive is refused under a system", () => {
   });
 });
 
-describe("SF5: Effect's Hash.random is seeded under pure effect()", () => {
-  const hashHost = () =>
-    effectHost({
-      layer: (tear) => tear.runtime,
-      act: () =>
-        Effect.gen(function* () {
-          const ref = yield* Ref.make(0);
-          const fn = () => 1;
-          return [Hash.hash(ref), Hash.hash(fn), Hash.hash(fn)];
-        }),
-      observe: () => Effect.succeed(null),
-    });
+/** Hashed by reference, and cached by Effect for the life of the process. */
+const sharedFn = () => 2;
+/** Hashing an instance hashes `get` by reference, as hashing a `Ref` hashes its methods (effect 4.1.6+). */
+class Box {
+  get(): number {
+    return 1;
+  }
+}
 
-  test("hashing a Ref or a function doesn't escape, and replays from the seed", async () => {
-    const a = new Driver(hashHost(), "client");
-    expectOk(await a.open({ seed: 5n }));
-    const first = resultOf(expectOk(await a.act({}))) as number[];
-    await a.close();
-    const b = new Driver(hashHost(), "client");
-    expectOk(await b.open({ seed: 5n }));
-    const second = resultOf(expectOk(await b.act({}))) as number[];
+describe("SF5: Effect's Hash.random gets a fixed value", () => {
+  const twice = async (host: () => ReturnType<typeof effectHost>): Promise<unknown[]> => {
+    const runs: unknown[] = [];
+    for (let i = 0; i < 2; i++) {
+      const d = new Driver(host(), "client");
+      expectOk(await d.open({ seed: 5n }));
+      runs.push(resultOf(expectOk(await d.act({}))));
+      await d.close();
+    }
+    return runs;
+  };
+
+  test("hashing a Ref or a function doesn't escape, and hashes the same every trial", async () => {
+    const [first, second] = (await twice(() =>
+      effectHost({
+        layer: (tear) => tear.runtime,
+        act: () =>
+          Effect.gen(function* () {
+            const ref = yield* Ref.make(0);
+            const fn = () => 1;
+            return [Hash.hash(ref), Hash.hash(fn), Hash.hash(fn)];
+          }),
+        observe: () => Effect.succeed(null),
+      }),
+    )) as [number[], number[]];
     expect(second).toEqual(first);
     expect(first[1]).toBe(first[2]!);
+  });
+
+  test("an object an earlier trial hashed doesn't shift the hashes after it", async () => {
+    const [first, second] = await twice(() =>
+      effectHost({
+        layer: (tear) => tear.runtime,
+        act: () => Effect.sync(() => [Hash.hash(sharedFn), Hash.hash(() => 1)]),
+        observe: () => Effect.succeed(null),
+      }),
+    );
+    expect(second).toEqual(first);
+  });
+
+  test("under patchBuiltins, hashing an object with methods doesn't move the app's Math.random", async () => {
+    const [first, second] = await twice(() =>
+      effectHost({
+        runtime: effect({ patchBuiltins: true }),
+        layer: (tear) => tear.runtime,
+        act: () => Effect.sync(() => [Hash.hash(new Box()), Math.random()]),
+        observe: () => Effect.succeed(null),
+      }),
+    );
+    expect(second).toEqual(first);
   });
 
   test("a plain Math.random() still escapes", async () => {
     const d = new Driver(
       effectHost({ layer: (tear) => tear.runtime, act: () => Effect.sync(() => Math.random()), observe: () => Effect.succeed(null) }),
+      "client",
+    );
+    expectOk(await d.open());
+    expect(errorOf(await d.act({})).kind).toBe("unhooked-time");
+  });
+
+  test("an app's custom hash method still has to use Effect's random service", async () => {
+    const d = new Driver(
+      effectHost({
+        layer: (tear) => tear.runtime,
+        act: () => Effect.sync(() => Hash.hash({ [Hash.symbol]: () => Math.floor(Math.random() * 100) })),
+        observe: () => Effect.succeed(null),
+      }),
       "client",
     );
     expectOk(await d.open());

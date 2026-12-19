@@ -9,8 +9,7 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["bun"],
-    "baseUrl": ".",
+    "types": ["bun", "vite/client"],
     "paths": {
       "@/*": ["./src/*"]
     }

@@ -102,7 +102,7 @@ describe("the Effect layer surface", () => {
   });
 });
 
-describe("tear.runtime and tear.httpClient as real Effect 4.1.0 layers (review SF2)", () => {
+describe("tear.runtime and tear.httpClient as real Effect 4 layers (review SF2)", () => {
   test("tear.runtime provides Scheduler, Clock, Random, SecureRandom, WebCrypto and Tracer", async () => {
     const services: TearRuntimeServices = {
       scheduler: new Scheduler.MixedScheduler(),

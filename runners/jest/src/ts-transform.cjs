@@ -1,6 +1,7 @@
 // Lightweight TypeScript transformer for Jest ESM/CJS tests (e.g. `tear export --runner jest`).
 // Uses Node's built-in `module.stripTypeScriptTypes` for erasable ESM TS and falls back to
-// `typescript`'s `transpileModule` for CJS, JSX/TSX, and non-erasable syntax.
+// `typescript`'s `transpileModule` for CJS, JSX/TSX, and non-erasable syntax (the project's
+// TypeScript 5 or 6, else the bundled TypeScript 6).
 "use strict";
 
 const crypto = require("node:crypto");
@@ -17,7 +18,6 @@ const COMMENTS_AND_STRINGS_RE =
   /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\$])*`/g;
 const STAGE3_DECORATOR_OR_ACCESSOR_RE = /(?:^|[^\w$])@[A-Za-z_$]|\baccessor\s+[\w#\[$]/m;
 const USING_DECL_RE = /\b(?:await\s+)?using\s+[\w{$]/;
-const ESM_KEYWORD_RE = /\b(?:import|export)\b/;
 const SOURCE_MAP_URL_RE = /\r?\n?\/\/#\s*sourceMappingURL=[^\r\n]*\s*$/;
 
 const tsCache = new Map();
@@ -67,9 +67,7 @@ function stripWithSuppressedWarning(sourceText) {
 function resolveTypeScript(sourcePath, options) {
   const rootDir = (options && options.config && options.config.rootDir) || process.cwd();
   const rootAnchor = path.join(rootDir, "package.json");
-  const bases = [__filename];
-  if (sourcePath) bases.push(sourcePath);
-  bases.push(rootAnchor);
+  const bases = sourcePath ? [sourcePath, rootAnchor] : [rootAnchor];
 
   for (const base of bases) {
     let req;
@@ -85,33 +83,27 @@ function resolveTypeScript(sourcePath, options) {
       continue;
     }
     const cached = tsCache.get(pkgPath);
-    if (cached !== undefined) return cached;
+    if (cached) return cached;
     try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-      let loaded;
-      const entry = {
-        version: typeof pkg.version === "string" ? pkg.version : "unknown",
-        load() {
-          if (loaded === undefined) {
-            loaded = req("typescript");
-          }
-          return loaded;
-        },
-      };
+      const { version } = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      if (!/^[56]\./.test(version)) continue;
+      const entry = { version, load: () => req("typescript") };
       tsCache.set(pkgPath, entry);
       return entry;
     } catch {
       continue;
     }
   }
-  return null;
+  // TypeScript 7's package has no synchronous `transpileModule`, so projects on it (or with no TypeScript)
+  // get the bundled TypeScript 6.
+  return { version: require("#typescript/package.json").version, load: () => require("#typescript") };
 }
 
 module.exports = {
   getCacheKey(sourceText, sourcePath, options) {
     const isEsm = resolveIsEsm(sourcePath, options);
     const tsInfo = resolveTypeScript(sourcePath, options);
-    const tsVersion = tsInfo ? tsInfo.version : "no-ts";
+    const tsVersion = tsInfo.version;
     return crypto
       .createHash("sha256")
       .update(THIS_SOURCE)
@@ -138,38 +130,15 @@ module.exports = {
     const isEsm = resolveIsEsm(sourcePath, options);
     const isJsx = JSX_EXT_RE.test(sourcePath);
 
-    let stripErr = null;
     if (canUseStripFastPath(sourceText, sourcePath, isEsm)) {
       try {
         return { code: stripWithSuppressedWarning(sourceText) };
-      } catch (err) {
-        stripErr = err;
+      } catch {
+        // Some TypeScript syntax requires the full transpiler.
       }
     }
 
-    const tsInfo = resolveTypeScript(sourcePath, options);
-    if (!tsInfo) {
-      if (stripErr === null && !isJsx && typeof stripTypeScriptTypes === "function") {
-        try {
-          const stripped = stripWithSuppressedWarning(sourceText);
-          const sanitized = stripped.replace(COMMENTS_AND_STRINGS_RE, " ");
-          if (!ESM_KEYWORD_RE.test(sanitized)) {
-            return { code: stripped };
-          }
-        } catch (err) {
-          stripErr = err;
-        }
-      }
-      if (stripErr && stripErr.code === "ERR_INVALID_TYPESCRIPT_SYNTAX" && !isJsx) {
-        throw stripErr;
-      }
-      throw new Error(
-        `@anomaly/tear/jest/ts-transform: cannot transform TypeScript in ${sourcePath} without 'typescript' installed`,
-        stripErr ? { cause: stripErr } : undefined,
-      );
-    }
-
-    const ts = tsInfo.load();
+    const ts = resolveTypeScript(sourcePath, options).load();
     const out = ts.transpileModule(sourceText, {
       fileName: sourcePath,
       reportDiagnostics: true,
