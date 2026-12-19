@@ -5,7 +5,7 @@
 mod support;
 
 use serde_json::Value;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use support::{said, tear_bin, Project};
 
 fn run(args: &[&str]) -> Output {
@@ -460,13 +460,59 @@ fn doctor_and_its_json_agree() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn out_preflight_rejects_piped_dev_stdout_as_non_regular() {
+fn out_preflight_allows_piped_dev_stdout() {
+    use std::os::unix::fs::MetadataExt;
+    let before = std::fs::symlink_metadata("/dev/stdout").unwrap();
+    assert!(before.file_type().is_symlink());
+
     let out = run(&["doctor", "--out", "/dev/stdout"]);
-    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
-    let text = said(&out);
-    assert!(text.contains("destination is not a regular file"), "{text}");
-    assert!(!text.contains("not writable"), "{text}");
-    assert!(out.stdout.is_empty(), "wrote to stdout: {text}");
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(out.stderr.is_empty(), "{}", said(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"operation\": \"doctor\""), "{text}");
+    assert!(text.contains("PASS tear doctor"), "{text}");
+
+    let after = std::fs::symlink_metadata("/dev/stdout").unwrap();
+    assert!(after.file_type().is_symlink());
+    assert_eq!(
+        (after.dev(), after.ino()),
+        (before.dev(), before.ino()),
+        "/dev/stdout was replaced"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn out_preflight_writes_redirected_dev_stdout_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let report = tmp.path().join("redirected-report.json");
+    let file = std::fs::File::create(&report).unwrap();
+    let before = std::fs::metadata(&report).unwrap();
+
+    let out = Command::new(tear_bin())
+        .args(["doctor", "--out", "/dev/stdout"])
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::piped())
+        .current_dir(support::repo_root())
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = std::fs::metadata(&report).unwrap();
+    assert_eq!(
+        (after.dev(), after.ino()),
+        (before.dev(), before.ino()),
+        "redirected /dev/stdout write replaced the inode"
+    );
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(text.starts_with('{'), "{text}");
+    assert!(text.contains("\"operation\": \"doctor\""), "{text}");
 }
 
 #[test]

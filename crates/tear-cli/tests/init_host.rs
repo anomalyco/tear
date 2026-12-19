@@ -732,22 +732,72 @@ fn init_rejects_an_unusable_out_path_before_scaffolding() {
 
 #[cfg(unix)]
 #[test]
-fn init_rejects_a_non_regular_out_target_before_scaffolding() {
+fn init_writes_a_non_regular_out_target_without_replacing_it() {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let temp = tempfile::tempdir().unwrap();
-    let dest = temp.path().join("non-regular-out");
     let before = std::fs::metadata("/dev/null").unwrap();
     assert!(before.file_type().is_char_device());
 
+    let dest = temp.path().join("non-regular-out");
     let out = init(&dest, &["--out", "/dev/null"]);
 
-    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
-    let text = said(&out);
-    assert!(text.contains("destination is not a regular file"), "{text}");
-    assert!(!dest.exists(), "failed init created {}", dest.display());
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(dest.join("package.json").is_file());
     let after = std::fs::metadata("/dev/null").unwrap();
     assert!(after.file_type().is_char_device());
     assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+
+    let link = temp.path().join("null-link");
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    let link_before = std::fs::symlink_metadata(&link).unwrap();
+    let dest2 = temp.path().join("non-regular-link-out");
+    let out2 = init(&dest2, &["--out", link.to_str().unwrap()]);
+
+    assert_eq!(out2.status.code(), Some(0), "{}", said(&out2));
+    assert!(dest2.join("package.json").is_file());
+    let link_after = std::fs::symlink_metadata(&link).unwrap();
+    assert!(link_after.file_type().is_symlink());
+    assert_eq!(
+        (link_after.dev(), link_after.ino()),
+        (link_before.dev(), link_before.ino())
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        PathBuf::from("/dev/null")
+    );
+    let after2 = std::fs::metadata("/dev/null").unwrap();
+    assert_eq!((after2.dev(), after2.ino()), (before.dev(), before.ino()));
+}
+
+#[test]
+fn init_writes_long_and_trailing_dot_report_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let long_name = "a".repeat(250);
+    let long_report = temp.path().join(&long_name);
+    let long_dest = temp.path().join("long-report");
+    let out = init(&long_dest, &["--out", long_report.to_str().unwrap()]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(long_dest.join("package.json").is_file());
+    let written: Value = serde_json::from_slice(&std::fs::read(&long_report).unwrap()).unwrap();
+    assert_eq!(written["operation"], "init", "{written}");
+    let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter(|name| name.to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+
+    let dotted_report = temp.path().join("foo.");
+    let dotted_dest = temp.path().join("dotted-report");
+    let out = init(&dotted_dest, &["--out", dotted_report.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(dotted_dest.join("package.json").is_file());
+    let written: Value = serde_json::from_slice(&std::fs::read(&dotted_report).unwrap()).unwrap();
+    assert_eq!(written["operation"], "init", "{written}");
 }
 
 #[test]

@@ -20,6 +20,40 @@ fn is_fd_pseudo_target(target: &Path) -> bool {
     text.starts_with("pipe:[") || text.starts_with("socket:[") || text.starts_with("anon_inode:")
 }
 
+/// Returns the descriptor number when `path` names a Linux descriptor link:
+/// `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`, or
+/// `/proc/thread-self/fd/N`. Components are normalized lexically and relative
+/// paths never match.
+fn fd_link_descriptor(path: &Path) -> Option<i32> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => parts.clear(),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(part) => {
+                parts.push(part.to_string_lossy().into_owned());
+            }
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let parse_fd = |text: &str| text.parse::<i32>().ok().filter(|fd| *fd >= 0);
+    match parts.as_slice() {
+        ["dev", "stdout"] => Some(1),
+        ["dev", "stderr"] => Some(2),
+        ["dev", "fd", fd] => parse_fd(fd),
+        ["proc", "self", "fd", fd] => parse_fd(fd),
+        ["proc", "thread-self", "fd", fd] => parse_fd(fd),
+        _ => None,
+    }
+}
+
 fn is_path_separator(c: char) -> bool {
     c == '/' || (cfg!(windows) && c == '\\')
 }
@@ -33,21 +67,33 @@ fn ends_with_dot_segment(path: &Path) -> bool {
     matches!(trimmed.rsplit(is_path_separator).next(), Some("." | ".."))
 }
 
+fn path_ends_with_separator(path: &Path) -> bool {
+    path.to_string_lossy()
+        .chars()
+        .last()
+        .is_some_and(|c| c == std::path::MAIN_SEPARATOR || (cfg!(windows) && c == '/'))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ResolvedTarget {
     Path(PathBuf),
-    NonRegular,
+    Direct,
+    DirectFd(i32),
     DirectorySegment,
 }
 
 /// Follows destination symlinks to the final target path. Relative targets resolve
 /// against the link's directory, chained links keep resolving, and a dangling link
-/// resolves to the path its target would occupy (which may not exist yet). A magic
-/// link to a non-path descriptor reports `NonRegular`, and a link target ending in
-/// a `.` or `..` segment reports `DirectorySegment`.
+/// resolves to the path its target would occupy (which may not exist yet). A
+/// descriptor link reports `DirectFd`, a link to a pseudo descriptor reports
+/// `Direct`, and a link target ending in a `.` or `..` segment reports
+/// `DirectorySegment`.
 fn resolve_symlink_target_kind(path: &Path) -> CliResult<ResolvedTarget> {
     let mut current = path.to_path_buf();
     for _ in 0..MAX_SYMLINK_DEPTH {
+        if let Some(fd) = fd_link_descriptor(&current) {
+            return Ok(ResolvedTarget::DirectFd(fd));
+        }
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let target = fs::read_link(&current).map_err(|e| {
@@ -57,7 +103,7 @@ fn resolve_symlink_target_kind(path: &Path) -> CliResult<ResolvedTarget> {
                     ))
                 })?;
                 if is_fd_pseudo_target(&target) {
-                    return Ok(ResolvedTarget::NonRegular);
+                    return Ok(ResolvedTarget::Direct);
                 }
                 if ends_with_dot_segment(&target) {
                     return Ok(ResolvedTarget::DirectorySegment);
@@ -103,8 +149,12 @@ fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
             "failed resolving symlink {}: path names a directory",
             path.display()
         ))),
-        ResolvedTarget::NonRegular => Err(CliError::new(format!(
-            "failed resolving symlink {}: destination is not a regular file",
+        ResolvedTarget::Direct => Err(CliError::new(format!(
+            "failed resolving symlink {}: non-regular target",
+            path.display()
+        ))),
+        ResolvedTarget::DirectFd(_) => Err(CliError::new(format!(
+            "failed resolving symlink {}: descriptor link",
             path.display()
         ))),
     }
@@ -179,34 +229,34 @@ pub fn exclusive_lock(lock_path: &Path) -> CliResult<FileLock> {
     Ok(FileLock { file })
 }
 
-/// Checks that `path` can be written as a file without changing anything on disk.
-/// `atomic_write` follows destination symlinks, so this resolves the final target the
-/// same way. The destination must not be a directory or other non-regular file, every
-/// existing ancestor must be a directory, and the nearest existing directory must be
-/// writable and searchable. This catches unusable paths before a command runs; a race
-/// or an I/O error during the final write can still fail after the command has run.
-pub fn preflight_write(path: &Path) -> CliResult<()> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WriteDestination {
+    /// Replace or create this final path through a sibling temp file and rename.
+    Atomic(PathBuf),
+    /// Open the destination path and write straight to it.
+    Direct,
+    /// Duplicate this existing descriptor and write straight to it.
+    DirectFd(i32),
+}
+
+/// Classifies `path` as an atomic regular-file/new-file target or a direct-write
+/// destination (an existing non-regular target or a descriptor link). Raw paths
+/// ending in a separator or a `.` or `..` segment are rejected as directories, and
+/// existing directories are rejected. `display_path` is used in error messages.
+fn classify_destination(path: &Path, display_path: &Path) -> CliResult<WriteDestination> {
     let names_directory = || {
         CliError::new(format!(
             "failed writing {}: path names a directory",
-            path.display()
-        ))
-    };
-    let non_regular = || {
-        CliError::new(format!(
-            "failed writing {}: destination is not a regular file",
-            path.display()
+            display_path.display()
         ))
     };
     if path.as_os_str().is_empty() {
-        return Err(CliError::new("failed writing --out path: path is empty"));
+        return Err(CliError::new(format!(
+            "failed writing {}: path is empty",
+            display_path.display()
+        )));
     }
-    let trailing = path
-        .to_string_lossy()
-        .chars()
-        .last()
-        .is_some_and(|c| c == std::path::MAIN_SEPARATOR || (cfg!(windows) && c == '/'));
-    if trailing || ends_with_dot_segment(path) {
+    if path_ends_with_separator(path) || ends_with_dot_segment(path) {
         return Err(names_directory());
     }
     let absolute = if path.is_absolute() {
@@ -216,54 +266,66 @@ pub fn preflight_write(path: &Path) -> CliResult<()> {
             .map_err(|e| CliError::new(format!("failed reading current directory: {e}")))?;
         cwd.join(path)
     };
-    let target = match fs::symlink_metadata(&absolute) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            match resolve_symlink_target_kind(&absolute)? {
-                ResolvedTarget::Path(target) if ends_with_dot_segment(&target) => {
-                    return Err(names_directory())
+    match resolve_symlink_target_kind(&absolute)? {
+        ResolvedTarget::DirectorySegment => Err(names_directory()),
+        ResolvedTarget::DirectFd(fd) => Ok(WriteDestination::DirectFd(fd)),
+        ResolvedTarget::Direct => Ok(WriteDestination::Direct),
+        ResolvedTarget::Path(target) => {
+            if ends_with_dot_segment(&target) {
+                return Err(names_directory());
+            }
+            match fs::metadata(&target) {
+                Ok(meta) if meta.is_dir() => Err(CliError::new(format!(
+                    "failed writing {}: is a directory",
+                    display_path.display()
+                ))),
+                Ok(meta) if !meta.is_file() => Ok(WriteDestination::Direct),
+                Ok(_) => Ok(WriteDestination::Atomic(target)),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(WriteDestination::Atomic(target))
                 }
-                ResolvedTarget::Path(target) => target,
-                ResolvedTarget::DirectorySegment => return Err(names_directory()),
-                ResolvedTarget::NonRegular => return Err(non_regular()),
+                Err(e) => Err(CliError::new(format!(
+                    "failed writing {}: {e}",
+                    display_path.display()
+                ))),
             }
         }
-        _ => absolute,
-    };
-    match fs::metadata(&target) {
-        Ok(meta) => {
-            if meta.is_dir() {
+    }
+}
+
+/// Checks that `path` can be written without changing anything on disk. Regular
+/// file targets and new files must not be a directory, every existing ancestor
+/// must be a directory, and the nearest existing directory must be writable and
+/// searchable so the sibling temp file and rename can work. Existing non-regular
+/// destinations and descriptor links are allowed without parent checks because
+/// the final write opens the destination directly; their open or write can still
+/// fail after the command has run, as can a race or I/O error during an atomic
+/// save.
+pub fn preflight_write(path: &Path) -> CliResult<()> {
+    if path.as_os_str().is_empty() {
+        return Err(CliError::new("failed writing --out path: path is empty"));
+    }
+    match classify_destination(path, path)? {
+        WriteDestination::Direct | WriteDestination::DirectFd(_) => Ok(()),
+        WriteDestination::Atomic(target) => {
+            if target.file_name().is_none() {
                 return Err(CliError::new(format!(
-                    "failed writing {}: is a directory",
+                    "failed writing {}: path has no file name",
                     path.display()
                 )));
             }
-            if !meta.is_file() {
-                return Err(non_regular());
-            }
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) => {}
-        Err(e) => {
-            return Err(CliError::new(format!(
-                "failed writing {}: {e}",
-                path.display()
-            )));
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            check_writable_parent(parent, path)
         }
     }
-    if target.file_name().is_none() {
-        return Err(CliError::new(format!(
-            "failed writing {}: path has no file name",
-            path.display()
-        )));
-    }
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    check_writable_parent(parent, path)
 }
 
 fn check_writable_parent(parent: &Path, out_path: &Path) -> CliResult<()> {
@@ -338,28 +400,73 @@ fn directory_is_writable(_dir: &Path, meta: &fs::Metadata) -> bool {
     !meta.permissions().readonly()
 }
 
-/// Replaces the destination with `bytes` by writing a temp file in the same
-/// directory, syncing it, and renaming it over the destination, so concurrent
-/// readers see either the old or the new complete contents, never a torn mix.
-/// A destination symlink is followed (relative, chained and dangling links
-/// included): the temp file is created beside the final target and renamed over
-/// it, so the link stays in place and its target receives the new contents; a
-/// dangling link's target file is created.
+/// Writes `bytes` to `path`. A regular file or new path is replaced atomically by
+/// writing a short-named sibling temp file, syncing it, and renaming it over the
+/// destination, so concurrent readers see either the old or the new complete
+/// contents, never a torn mix. A destination symlink to a regular file is followed
+/// (relative, chained and dangling links included): the temp file is created beside
+/// the final target and renamed over it, so the link stays in place and its target
+/// receives the new contents; a dangling link's target file is created.
 ///
-/// On Unix an existing target keeps its mode bits (the file's permissions
+/// An existing non-regular destination (a device, FIFO, socket, or symlink to one)
+/// and a descriptor link (`/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`)
+/// are written directly with no temp file and no rename, leaving the node in place.
+/// A descriptor link writes through a duplicate of the open descriptor so a
+/// redirected regular file keeps its inode and the stream's offset.
+///
+/// On Unix an existing atomic target keeps its mode bits (the file's permissions
 /// field); ownership, ACLs and other metadata are not copied. A new target gets
 /// the usual creation mode. On Windows `fs::rename` requests replacing the
 /// existing destination file, but a destination another process holds open
-/// without delete sharing can make the rename fail. On failure the destination
+/// without delete sharing can make the rename fail. On failure an atomic target
 /// is left untouched and the temp file is removed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> CliResult<()> {
-    let target = resolve_symlink_target(path)?;
-    let Some(file_name) = target.file_name() else {
+    match classify_destination(path, path)? {
+        WriteDestination::Atomic(target) => atomic_write_target(path, &target, bytes),
+        WriteDestination::Direct => direct_write_path(path, bytes),
+        WriteDestination::DirectFd(fd) => direct_write_fd(fd, path, bytes),
+    }
+}
+
+fn direct_write_path(path: &Path, bytes: &[u8]) -> CliResult<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| CliError::new(format!("failed writing {}: {e}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|e| CliError::new(format!("failed writing {}: {e}", path.display())))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn direct_write_fd(fd: i32, path: &Path, bytes: &[u8]) -> CliResult<()> {
+    use std::os::fd::FromRawFd;
+    let dup = unsafe { libc::dup(fd) };
+    if dup < 0 {
+        return Err(CliError::new(format!(
+            "failed writing {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut file = unsafe { File::from_raw_fd(dup) };
+    file.write_all(bytes)
+        .map_err(|e| CliError::new(format!("failed writing {}: {e}", path.display())))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn direct_write_fd(_fd: i32, path: &Path, bytes: &[u8]) -> CliResult<()> {
+    direct_write_path(path, bytes)
+}
+
+fn atomic_write_target(path: &Path, target: &Path, bytes: &[u8]) -> CliResult<()> {
+    if target.file_name().is_none() {
         return Err(CliError::new(format!(
             "failed writing {}: path has no file name",
             path.display()
         )));
-    };
+    }
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -370,11 +477,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> CliResult<()> {
     let mut created: Option<(File, PathBuf)> = None;
     for _ in 0..64 {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp = dir.join(format!(
-            ".{}.tmp-{}-{n}",
-            file_name.to_string_lossy(),
-            std::process::id()
-        ));
+        let temp = dir.join(format!(".tear.tmp-{}-{n}", std::process::id()));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => {
                 created = Some((file, temp));
@@ -400,7 +503,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> CliResult<()> {
     let write_result = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         #[cfg(unix)]
-        if let Ok(meta) = fs::metadata(&target) {
+        if let Ok(meta) = fs::metadata(target) {
             use std::os::unix::fs::PermissionsExt;
             let _ = file.set_permissions(fs::Permissions::from_mode(meta.permissions().mode()));
         }
@@ -416,7 +519,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> CliResult<()> {
         )));
     }
 
-    if let Err(e) = fs::rename(&temp, &target) {
+    if let Err(e) = fs::rename(&temp, target) {
         let _ = fs::remove_file(&temp);
         return Err(CliError::new(format!(
             "failed writing {}: {e}",
@@ -517,6 +620,10 @@ mod tests {
         fs::create_dir_all(dir.path().join("links")).unwrap();
         let target = dir.path().join("real/out.txt");
         fs::write(&target, b"old").unwrap();
+        let target_inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&target).unwrap().ino()
+        };
         let first = dir.path().join("links/first.txt");
         std::os::unix::fs::symlink("../real/out.txt", &first).unwrap();
         let second = dir.path().join("second.txt");
@@ -540,6 +647,14 @@ mod tests {
         assert_eq!(fs::read_link(&second).unwrap(), second_target);
         assert_eq!(fs::read_link(&first).unwrap(), first_target);
         assert_eq!(fs::read(&target).unwrap(), b"new contents");
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                fs::metadata(&target).unwrap().ino(),
+                target_inode_before,
+                "symlink target should still be replaced atomically"
+            );
+        }
         for path in [
             dir.path(),
             &dir.path().join("real"),
@@ -585,6 +700,11 @@ mod tests {
         let dest = dir.path().join("out.txt");
         fs::write(&dest, b"old").unwrap();
         #[cfg(unix)]
+        let before_inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&dest).unwrap().ino()
+        };
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
@@ -595,11 +715,16 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"new contents");
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             assert_eq!(
                 fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
                 0o640,
                 "an atomic replace must preserve the destination permissions"
+            );
+            assert_ne!(
+                fs::metadata(&dest).unwrap().ino(),
+                before_inode,
+                "a regular file target must be replaced atomically, not truncated in place"
             );
         }
         let leftovers: Vec<_> = fs::read_dir(dir.path())
@@ -613,6 +738,122 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_uses_a_short_temp_name_for_long_and_trailing_dot_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("a".repeat(250));
+        preflight_write(&long).unwrap();
+        atomic_write(&long, b"long report").unwrap();
+        assert_eq!(fs::read(&long).unwrap(), b"long report");
+
+        let dotted = dir.path().join("foo.");
+        preflight_write(&dotted).unwrap();
+        atomic_write(&dotted, b"dotted report").unwrap();
+        assert_eq!(fs::read(&dotted).unwrap(), b"dotted report");
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .filter(|n| n.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_writes_non_regular_targets_directly_without_replacing_them() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let null_before = fs::metadata("/dev/null").unwrap();
+        direct_write_path(Path::new("/dev/null"), b"discard").unwrap();
+        let null_after = fs::metadata("/dev/null").unwrap();
+        assert!(null_after.file_type().is_char_device());
+        assert_eq!(
+            (null_after.dev(), null_after.ino()),
+            (null_before.dev(), null_before.ino())
+        );
+
+        let null_link = dir.path().join("null-link");
+        std::os::unix::fs::symlink("/dev/null", &null_link).unwrap();
+        let link_before = fs::symlink_metadata(&null_link).unwrap();
+        atomic_write(&null_link, b"discard").unwrap();
+        let link_after = fs::symlink_metadata(&null_link).unwrap();
+        assert!(link_after.file_type().is_symlink());
+        assert_eq!(
+            (link_after.dev(), link_after.ino()),
+            (link_before.dev(), link_before.ino())
+        );
+        assert_eq!(
+            fs::read_link(&null_link).unwrap(),
+            PathBuf::from("/dev/null")
+        );
+
+        let fifo = dir.path().join("out.fifo");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let fifo_before = fs::symlink_metadata(&fifo).unwrap();
+        assert!(fifo_before.file_type().is_fifo());
+        let reader_path = fifo.clone();
+        let reader = std::thread::spawn(move || fs::read(reader_path).unwrap());
+        atomic_write(&fifo, b"fifo report").unwrap();
+        assert_eq!(reader.join().unwrap(), b"fifo report");
+        let fifo_after = fs::symlink_metadata(&fifo).unwrap();
+        assert!(fifo_after.file_type().is_fifo());
+        assert_eq!(
+            (fifo_after.dev(), fifo_after.ino()),
+            (fifo_before.dev(), fifo_before.ino())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_reports_a_socket_error_without_replacing_it() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("out.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let before = fs::symlink_metadata(&socket).unwrap();
+        assert!(before.file_type().is_socket());
+
+        let err = atomic_write(&socket, b"report").unwrap_err();
+        assert!(err.message.contains("failed writing"), "{}", err.message);
+        assert!(
+            !err.message.contains("destination is not a regular file"),
+            "{}",
+            err.message
+        );
+        let after = fs::symlink_metadata(&socket).unwrap();
+        assert!(after.file_type().is_socket());
+        assert_eq!(
+            (after.dev(), after.ino()),
+            (before.dev(), before.ino()),
+            "the socket destination was replaced"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_write_fd_shares_offset_and_preserves_inode() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("redirected.txt");
+        let mut file = File::create(&path).unwrap();
+        let before = fs::metadata(&path).unwrap().ino();
+
+        direct_write_fd(file.as_raw_fd(), &path, b"report").unwrap();
+        file.write_all(b" human").unwrap();
+        drop(file);
+
+        assert_eq!(fs::read(&path).unwrap(), b"report human");
+        assert_eq!(fs::metadata(&path).unwrap().ino(), before);
+    }
+
     #[test]
     fn atomic_write_failure_leaves_the_destination_untouched() {
         let dir = tempfile::tempdir().unwrap();
@@ -620,8 +861,8 @@ mod tests {
         fs::create_dir(&dest).unwrap();
         fs::write(dest.join("marker.txt"), b"keep me").unwrap();
 
-        // Renaming a file over a non-empty directory fails; the directory and its
-        // contents must survive and no temp file may be left behind.
+        // Writing over a directory fails; the directory and its contents must
+        // survive and no temp file may be left behind.
         assert!(atomic_write(&dest, b"replacement").is_err());
 
         assert_eq!(fs::read(dest.join("marker.txt")).unwrap(), b"keep me");
@@ -715,6 +956,9 @@ mod tests {
             !dir.path().join("reports").exists(),
             "preflight created parent directories"
         );
+
+        let dotted = dir.path().join("foo.");
+        preflight_write(&dotted).unwrap();
     }
 
     #[test]
@@ -830,18 +1074,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn preflight_write_rejects_non_regular_targets_and_links_to_them() {
+    fn preflight_write_allows_non_regular_targets_and_links_to_them() {
         use std::os::unix::fs::FileTypeExt;
         let dir = tempfile::tempdir().unwrap();
         let null_link = dir.path().join("null-link");
         std::os::unix::fs::symlink("/dev/null", &null_link).unwrap();
         for target in [PathBuf::from("/dev/null"), null_link] {
-            let err = preflight_write(&target).unwrap_err();
-            assert!(
-                err.message.contains("destination is not a regular file"),
-                "{}: {}",
-                target.display(),
-                err.message
+            preflight_write(&target).unwrap();
+            assert_eq!(
+                classify_destination(&target, &target).unwrap(),
+                WriteDestination::Direct
             );
         }
 
@@ -860,12 +1102,10 @@ mod tests {
         std::os::unix::fs::symlink("out.sock", &socket_link).unwrap();
 
         for target in [&fifo, &socket, &socket_link] {
-            let err = preflight_write(target).unwrap_err();
-            assert!(
-                err.message.contains("destination is not a regular file"),
-                "{}: {}",
-                target.display(),
-                err.message
+            preflight_write(target).unwrap();
+            assert_eq!(
+                classify_destination(target, target).unwrap(),
+                WriteDestination::Direct
             );
         }
         assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
@@ -877,6 +1117,42 @@ mod tests {
             fs::read_link(&socket_link).unwrap(),
             PathBuf::from("out.sock")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_write_allows_descriptor_links_without_parent_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, fd) in [
+            ("/dev/stdout", 1),
+            ("/dev/stderr", 2),
+            ("/dev/fd/1", 1),
+            ("/proc/self/fd/1", 1),
+        ] {
+            let path = Path::new(path);
+            preflight_write(path).unwrap();
+            assert_eq!(
+                classify_destination(path, path).unwrap(),
+                WriteDestination::DirectFd(fd)
+            );
+        }
+
+        let link = dir.path().join("stdout-link");
+        std::os::unix::fs::symlink("/dev/stdout", &link).unwrap();
+        preflight_write(&link).unwrap();
+        assert_eq!(
+            classify_destination(&link, &link).unwrap(),
+            WriteDestination::DirectFd(1)
+        );
+
+        let real = dir.path().join("real.txt");
+        fs::write(&real, b"old").unwrap();
+        let regular_link = dir.path().join("regular-link");
+        std::os::unix::fs::symlink("real.txt", &regular_link).unwrap();
+        assert!(matches!(
+            classify_destination(&regular_link, &regular_link).unwrap(),
+            WriteDestination::Atomic(target) if target.ends_with("real.txt")
+        ));
     }
 
     #[test]

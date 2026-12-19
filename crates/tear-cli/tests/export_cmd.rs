@@ -620,7 +620,44 @@ fn pin_rejects_an_existing_directory_out_path_before_writing_the_manifest() {
 
 #[cfg(unix)]
 #[test]
-fn pin_rejects_a_non_regular_out_target_before_writing_the_manifest() {
+fn pin_writes_a_device_out_target_without_replacing_the_node() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let pins_path = project.path().join("tear.pins.json");
+    let before = std::fs::metadata("/dev/null").unwrap();
+    assert!(before.file_type().is_char_device());
+
+    let out = project.tear_human(&[
+        "pin",
+        "counter.tear.ts",
+        &token,
+        "--plant-bug",
+        "--id",
+        "p1",
+        "--pins",
+        "tear.pins.json",
+        "--json",
+        "--out",
+        "/dev/null",
+    ]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&pins_path).unwrap()).unwrap();
+    assert_eq!(manifest["pins"][0]["id"], "p1", "{manifest}");
+    let after = std::fs::metadata("/dev/null").unwrap();
+    assert!(after.file_type().is_char_device());
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+}
+
+#[cfg(unix)]
+#[test]
+fn pin_reports_a_socket_out_write_failure_without_replacing_the_node() {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
@@ -651,22 +688,23 @@ fn pin_rejects_a_non_regular_out_target_before_writing_the_manifest() {
     ]);
 
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("failed writing"), "{text}");
     assert!(
-        said(&out).contains("destination is not a regular file"),
-        "{}",
-        said(&out)
+        !text.contains("destination is not a regular file"),
+        "{text}"
     );
-    assert_eq!(
+    assert_ne!(
         std::fs::read(&pins_path).unwrap(),
         before,
-        "the pins file changed when --out named a non-regular file"
+        "the pin command should run before the final direct write fails"
     );
     let socket_after = std::fs::symlink_metadata(&report_socket).unwrap();
     assert!(socket_after.file_type().is_socket());
     assert_eq!(
         (socket_after.dev(), socket_after.ino()),
         (socket_before.dev(), socket_before.ino()),
-        "the non-regular --out target was replaced"
+        "the socket --out target was replaced"
     );
 }
 
