@@ -15,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.Locale
 
 /**
  * The `frame-series` a recorded host writes into its recording directory: the frames, the
@@ -185,6 +186,24 @@ class FrameSeriesTest {
             listOf(2L, 3L, 4L),
             byPath.entries.sortedBy { it.key }.map { it.value["meta"]!!.asObject!!["width"]!!.asLong },
         )
+    }
+
+    @Test
+    fun frame_names_use_ascii_digits_under_an_arabic_locale() {
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale.forLanguageTag("ar-EG"))
+        try {
+            val dir = tempDir()
+            val writer = FrameSeriesWriter(ctx(dir))
+
+            val file = writer.capture(1, 2, 2) { target -> target.writeBytes(byteArrayOf(1)); true }
+
+            assertEquals(File(dir, "frames/0001.png"), file)
+            val line = JsonParser.parse(File(dir, "frames.jsonl").readLines().single()).asObject!!
+            assertEquals("frames/0001.png", line["file"]!!.asString)
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 
     @Test

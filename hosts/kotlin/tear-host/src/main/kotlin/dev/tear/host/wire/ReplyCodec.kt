@@ -267,7 +267,7 @@ object ReplyCodec {
         map["decisions"] = JsonArray(log.decisions.map { encodeDecision(it) })
         if (log.labels.isNotEmpty()) {
             val labels = LinkedHashMap<String, JsonValue>()
-            for (key in log.labels.keys.sorted()) {
+            for (key in log.labels.keys.sortedWith(UTF8_ORDER)) {
                 labels[key] = JsonString(log.labels.getValue(key))
             }
             map["labels"] = JsonObject(labels)
@@ -281,6 +281,24 @@ object ReplyCodec {
         map["pick"] = JsonLong(decision.pick.toLong())
         map["runnable"] = JsonArray(decision.runnable.map { JsonString(it) })
         return JsonObject(map)
+    }
+
+    /**
+     * Orders strings by Unicode code point (equivalently their UTF-8 bytes), matching Rust's
+     * `BTreeMap<String, _>`; [String.compareTo] orders UTF-16 units and would sort U+1F600 before
+     * U+E000.
+     */
+    private val UTF8_ORDER: Comparator<String> = Comparator { left, right ->
+        var leftIndex = 0
+        var rightIndex = 0
+        while (leftIndex < left.length && rightIndex < right.length) {
+            val leftCode = left.codePointAt(leftIndex)
+            val rightCode = right.codePointAt(rightIndex)
+            if (leftCode != rightCode) return@Comparator leftCode.compareTo(rightCode)
+            leftIndex += Character.charCount(leftCode)
+            rightIndex += Character.charCount(rightCode)
+        }
+        (left.length - leftIndex).compareTo(right.length - rightIndex)
     }
 
     private fun unsigned(value: ULong): JsonValue =
