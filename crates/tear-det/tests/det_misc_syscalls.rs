@@ -773,11 +773,9 @@ fn det_bad_user_pointers_return_efault_and_survive() {
 fn det_child_handles_resolve_alive_and_esrch_after_reap() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = compile_probe(dir.path());
-    // The real handle is the host pid returned by fork() in the parent, so it
-    // differs between runs; parse both handles from the probe output instead
-    // of pinning the virtual number. fork() returning the real pid while
-    // getpid() in the child returns the virtual pid is the planted bug: the
-    // parent only knows the real handle for getsid/getpgid/sched/pidfd.
+    // fork() now returns the virtual pid to the parent, so both handles parsed
+    // from the probe output resolve to the child's virtual pid. Keep querying
+    // both spellings through the lifecycle checks.
     for run in 0..2 {
         let out = run_det(&bin, "child");
         let parse_field = |key: &str| -> String {

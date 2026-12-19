@@ -29,6 +29,7 @@
 #include <sys/utsname.h>
 #include <sys/sysinfo.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/sysmacros.h>
@@ -3949,9 +3950,10 @@ static pid_t virtual_root_vpid(void) {
 
 // Lazy liveness check for pid_map entries, in the same style as the
 // register_pid_map slot reuse pass and the /proc readdir pid filter above:
-// the shim does not trap wait4 and installs no SIGCHLD handler, so there is
-// no event that clears an entry when a child dies. Instead, every query
-// that resolves a mapped pid first checks the real pid with kill(real, 0);
+// the shim installs no SIGCHLD handler and does not clear entries when wait
+// reaps a child, so there is no event that removes an entry on child exit.
+// Instead, every query that resolves a mapped pid first checks the real pid
+// with kill(real, 0);
 // ESRCH means the process is gone (reaped, or dead and reaped by someone
 // else), the stale entry is cleared in place, and the pid resolves as
 // unknown. This also covers a warm reset that leaves dead entries from an
@@ -3973,15 +3975,16 @@ static bool det_clear_pid_map_slot(int idx, uint64_t expected) {
 
 // Resolve a caller supplied pid handle to its virtual and real pids.
 // Two handle spellings are accepted for a mapped process: its virtual pid
-// (returned by getpid in that process) and its real pid (returned by
-// fork() and posix_spawn() in the parent, which this shim does not
-// translate). Virtual matches win when a number is both a virtual pid and
-// a different process's real pid, preserving the pre-existing meaning of
-// virtual numbers. Map entries are validated for liveness as described
-// above and cleared when stale. The root vpid and the root parent sentinel
-// (shm.vppid) keep their existing virtual-only resolution when they have
-// no live map entry, with real_out left 0 for the sentinel: callers that
-// need a real target (pidfd_open) must reject that case.
+// (returned by getpid in that process and by fork()/posix_spawn() in the
+// parent) and its real pid (still accepted for callers that hold a host pid
+// from an untrapped vfork/clone-vfork path or an older handle). Virtual
+// matches win when a number is both a virtual pid and a different process's
+// real pid, preserving the pre-existing meaning of virtual numbers. Map
+// entries are validated for liveness as described above and cleared when
+// stale. The root vpid and the root parent sentinel (shm.vppid) keep their
+// existing virtual-only resolution when they have no live map entry, with
+// real_out left 0 for the sentinel: callers that need a real target
+// (pidfd_open) must reject that case.
 // Returns true when the handle is known, with any requested outputs set.
 static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
     if (virt_out) *virt_out = 0;
@@ -4039,6 +4042,72 @@ static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
 
 static bool is_known_virtual_pid(pid_t pid) {
     return det_resolve_pid(pid, NULL, NULL);
+}
+
+// Wait family translation. A positive wait pid may be a virtual pid or a
+// real handle of a mapped child; both resolve to the real pid passed to the
+// kernel. pid 0 (same process group), -1 (any child) and negative
+// process-group values keep their kernel spelling. The kernel returns real
+// child pids and fills siginfo.si_pid with a real pid, so both are mapped
+// back to the virtual pid when a pid_map entry exists and pass through
+// otherwise (for example an unmapped child from an untrapped path).
+static pid_t det_translate_wait_pid_arg(pid_t pid) {
+    if (is_passthrough() || !g_shm) return pid;
+    if (pid <= 0) return pid;
+    pid_t virt = 0, real = 0;
+    if (det_resolve_pid(pid, &virt, &real) && real > 0) return real;
+    return pid;
+}
+
+static long det_translate_wait_result(long real_pid) {
+    if (is_passthrough() || !g_shm || real_pid <= 0) return real_pid;
+    pid_t virt = lookup_pid_map((pid_t)real_pid);
+    return virt > 0 ? (long)virt : real_pid;
+}
+
+static void det_translate_siginfo_pid(siginfo_t *si) {
+    if (!si || is_passthrough() || !g_shm) return;
+    pid_t real_pid = si->si_pid;
+    if (real_pid <= 0) return;
+    pid_t virt = lookup_pid_map(real_pid);
+    if (virt > 0) si->si_pid = virt;
+}
+
+static long det_wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage) {
+    pid_t real_pid = det_translate_wait_pid_arg(pid);
+    long r = tear_raw_syscall6(SYS_wait4, real_pid, (long)wstatus, options, (long)rusage, 0, 0);
+    if (r > 0) r = det_translate_wait_result(r);
+    return r;
+}
+
+static long det_waitid(int which, id_t id, siginfo_t *infop, int options, struct rusage *rusage) {
+    if (is_passthrough() || !g_shm) {
+        return tear_raw_syscall6(SYS_waitid, which, (long)id, (long)infop, options, (long)rusage, 0);
+    }
+    id_t req_id = id;
+    if (which == P_PID && id > 0) {
+        req_id = (id_t)det_translate_wait_pid_arg((pid_t)id);
+    }
+    if (!infop) {
+        return tear_raw_syscall6(SYS_waitid, which, (long)req_id, 0, options, (long)rusage, 0);
+    }
+    siginfo_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    long r = tear_raw_syscall6(SYS_waitid, which, (long)req_id, (long)&tmp, options, (long)rusage, 0);
+    if (r != 0) return r;
+    det_translate_siginfo_pid(&tmp);
+    // Copyout can fault on a bad siginfo pointer, matching the host kernel
+    // EFAULT after the wait has already been consumed. Hold no lock here.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
+    memcpy(infop, &tmp, sizeof(tmp));
+    tls_fault_guard = prev_guard;
+    return 0;
 }
 
 typedef struct {
@@ -5145,6 +5214,16 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
             break;
         }
 #endif
+#ifdef SYS_wait4
+        case SYS_wait4:
+            ret = det_wait4((pid_t)a1, (int *)a2, (int)a3, (struct rusage *)a4);
+            break;
+#endif
+#ifdef SYS_waitid
+        case SYS_waitid:
+            ret = det_waitid((int)a1, (id_t)a2, (siginfo_t *)a3, (int)a4, (struct rusage *)a5);
+            break;
+#endif
 #ifdef SYS_clone3
         case SYS_clone3:
             // Return -ENOSYS so glibc posix_spawn/pthread_create falls back to clone() without CLONE_CLEAR_SIGHAND,
@@ -5160,12 +5239,24 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                 ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
                 break;
             }
+#ifdef SYS_clone
+            if (nr == SYS_clone && (((unsigned long)a1 & (CLONE_VM | CLONE_THREAD)) != 0 || a2 != 0)) {
+                ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+                break;
+            }
+#endif
             ensure_vpid();
             pid_t parent_vpid = current_vpid();
-            pid_t assigned_vpid = tls_pending_fork_vpid != 0 ? tls_pending_fork_vpid : alloc_next_vpid();
+            bool from_libc_fork = (tls_pending_fork_vpid != 0);
+            pid_t assigned_vpid = from_libc_fork ? tls_pending_fork_vpid : alloc_next_vpid();
             ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
             if (ret > 0) {
                 register_pid_map((pid_t)ret, assigned_vpid);
+                // A direct fork-like syscall returns the virtual pid. The
+                // libc fork and _Fork wrappers set tls_pending_fork_vpid and
+                // translate the raw result themselves, so leave it raw for
+                // them to return the same virtual pid exactly once.
+                if (!from_libc_fork) ret = assigned_vpid;
             } else if (ret == 0) {
                 pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
                 g_vpid_lk = 0;
@@ -5625,6 +5716,12 @@ static void install_seccomp_trap(void) {
 #ifdef SYS_fork
     ADD_SC(SYS_fork);
 #endif
+#ifdef SYS_wait4
+    ADD_SC(SYS_wait4);
+#endif
+#ifdef SYS_waitid
+    ADD_SC(SYS_waitid);
+#endif
     ADD_SC(SYS_getuid);
     ADD_SC(SYS_geteuid);
     ADD_SC(SYS_getgid);
@@ -5853,6 +5950,32 @@ int tgkill(int tgid, int tid, int sig) {
     return 0;
 }
 
+pid_t waitpid(pid_t pid, int *wstatus, int options) {
+    long r = det_wait4(pid, wstatus, options, NULL);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
+pid_t wait(int *wstatus) {
+    return waitpid(-1, wstatus, 0);
+}
+
+pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage) {
+    long r = det_wait4(pid, wstatus, options, rusage);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
+pid_t wait3(int *wstatus, int options, struct rusage *rusage) {
+    return wait4(-1, wstatus, options, rusage);
+}
+
+int waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options) {
+    long r = det_waitid((int)idtype, id, infop, options, NULL);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (int)r;
+}
+
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
     static int (*real_execve)(const char *, char *const[], char *const[]);
     if (!real_execve) real_execve = (int (*)(const char *, char *const[], char *const[]))dlsym(RTLD_NEXT, "execve");
@@ -5905,19 +6028,22 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
     return r;
 }
 
-pid_t fork(void) {
-    static pid_t (*real_fork)(void);
-    if (!real_fork) real_fork = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
-    if (is_passthrough() || !g_shm) return real_fork();
+static pid_t det_fork_common(pid_t (*real_fn)(void)) {
+    if (is_passthrough() || !g_shm) return real_fn();
     ensure_vpid();
     pid_t parent_vpid = current_vpid();
     pid_t assigned_vpid = alloc_next_vpid();
     tls_pending_fork_vpid = assigned_vpid;
-    pid_t r = real_fork();
+    pid_t r = real_fn();
     int saved_err = errno;
     tls_pending_fork_vpid = 0;
     if (r > 0) {
+        // The seccomp clone/fork trap registered the mapping and returned the
+        // raw real pid because tls_pending_fork_vpid was set, or real_fn took
+        // an untrapped path and returned the real pid itself. Register (or
+        // refresh) the mapping and hand the parent the virtual pid.
         register_pid_map(r, assigned_vpid);
+        r = assigned_vpid;
     } else if (r == 0) {
         pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
         g_vpid_lk = 0;
@@ -5931,31 +6057,17 @@ pid_t fork(void) {
     return r;
 }
 
+pid_t fork(void) {
+    static pid_t (*real_fork)(void);
+    if (!real_fork) real_fork = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
+    return det_fork_common(real_fork);
+}
+
 pid_t _Fork(void) {
     static pid_t (*real_Fork)(void);
     if (!real_Fork) real_Fork = (pid_t (*)(void))dlsym(RTLD_NEXT, "_Fork");
     if (!real_Fork) return fork();
-    if (is_passthrough() || !g_shm) return real_Fork();
-    ensure_vpid();
-    pid_t parent_vpid = current_vpid();
-    pid_t assigned_vpid = alloc_next_vpid();
-    tls_pending_fork_vpid = assigned_vpid;
-    pid_t r = real_Fork();
-    int saved_err = errno;
-    tls_pending_fork_vpid = 0;
-    if (r > 0) {
-        register_pid_map(r, assigned_vpid);
-    } else if (r == 0) {
-        pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-        g_vpid_lk = 0;
-        g_is_root_proc = false;
-        g_my_vpid = assigned_vpid;
-        g_my_vppid = parent_vpid;
-        register_pid_map(my_rp, assigned_vpid);
-        __atomic_store_n(&g_cached_real_pid, my_rp, __ATOMIC_RELEASE);
-    }
-    errno = saved_err;
-    return r;
+    return det_fork_common(real_Fork);
 }
 
 static int posix_spawn_common(
@@ -6016,7 +6128,7 @@ static int posix_spawn_common(
 #endif
     if (assigned_vpid > 0 && r == 0) {
         if (local_pid > 0) register_pid_map(local_pid, assigned_vpid);
-        if (pid) *pid = local_pid;
+        if (pid) *pid = assigned_vpid;
     }
     if (heap_env) free(heap_env);
     errno = saved_err;
