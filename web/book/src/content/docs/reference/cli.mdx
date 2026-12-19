@@ -79,6 +79,8 @@ EXAMPLES:
 | `--out <FILE>`, `--out=<FILE>` | Also write the full JSON report, pretty-printed, to `FILE`. Parent directories are created. |
 | `-h`, `--help` | Print help for the command and exit 0. |
 
+Commands that write `--out` check the destination before doing any work: if it is a directory, a parent path is a file, or the nearest existing parent directory isn't writable, they exit 3 without running the command. The JSON report is written atomically through a sibling temp file and renamed over the destination, following symlinks rather than replacing them. A write error during the final save (a full disk, or the path changing while the command runs) can still exit 3 after the command ran.
+
 ## Output and exit codes
 
 **Human output** is the default. `tear test` prints one `PASS`, `FAIL`, `BOUNDED` or `ERROR` block per test. `tear export`, `tear pin`, `tear doctor` and `tear init` print a one-line result, followed by detail lines. Badges are coloured only when stdout is a terminal and `NO_COLOR` isn't set.
