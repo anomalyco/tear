@@ -191,14 +191,20 @@ static inline uint64_t pack_pid_map_entry(uint32_t real_pid, uint32_t virt_pid) 
     u.e.virt_pid = virt_pid;
     return u.u64;
 }
-// A reserved slot sets the high bit of real_pid until the spawn commits its
-// real child pid. The low 31 bits name the real pid of the process that
-// reserved the slot, so a reservation orphaned by a killed spawner can be
-// reclaimed safely once that owner is gone. Kernel pids stay below 2^31.
-// Reserving a slot before fork/clone/posix_spawn lets a full table fail the
-// spawn with EAGAIN instead of creating a child that cannot be mapped; every
-// loop over pid_map skips the marker and treats a reservation as neither
-// empty nor a resolvable mapping.
+// The shared pid_map has TEAR_SHM_PID_MAP_LEN (32) slots: one holds the root
+// mapping, leaving room for at most 31 live mapped children. A reserved slot
+// sets the high bit of real_pid until the spawn commits its real child pid.
+// The low 31 bits name the real pid of the process that reserved the slot, so
+// a reservation orphaned by a killed spawner can be reclaimed safely once that
+// owner is gone. Kernel pids stay below 2^31. Reserving a slot before
+// fork/clone/posix_spawn lets a full table fail the spawn explicitly with
+// EAGAIN instead of creating a child that cannot be mapped, so every returned
+// vpid resolves. Past 31 live mapped children, fork, _Fork, the fork-like
+// seccomp clone trap, posix_spawn and posix_spawnp return EAGAIN before
+// creating a child and consume no vpid; untrapped exec paths fail closed with
+// EAGAIN. Dead entries and orphaned reservations are reclaimed lazily for
+// later spawns. Every loop over pid_map skips the marker and treats a
+// reservation as neither empty nor a resolvable mapping.
 #define TEAR_PID_MAP_RESERVED_BIT 0x80000000u
 static inline bool pid_map_entry_reserved(uint32_t real_pid) {
     return (real_pid & TEAR_PID_MAP_RESERVED_BIT) != 0;
