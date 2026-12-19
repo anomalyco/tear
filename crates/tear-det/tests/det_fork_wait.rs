@@ -1,9 +1,11 @@
 //! Permanent regression tests for Linux fork and wait virtualization in
 //! libtear_det: fork, _Fork, fork-like clone, posix_spawn and posix_spawnp
 //! return the child's virtual pid to the parent, and waitpid, wait4 and
-//! waitid accept virtual pids and report virtual pids back. All probes are C
-//! programs run under a fresh TEAR_SHM via DetEnv, compiled at test time like
-//! the other Ring-1 C probes.
+//! waitid accept virtual pids and report virtual pids back. The libc vfork
+//! wrapper is virtualized on x86_64 only, so vfork probes run only there and
+//! report a skip on other Linux architectures (aarch64 vfork is out of
+//! scope). All probes are C programs run under a fresh TEAR_SHM via DetEnv,
+//! compiled at test time like the other Ring-1 C probes.
 
 #![cfg(target_os = "linux")]
 
@@ -32,6 +34,11 @@ extern pid_t _Fork(void) __attribute__((weak));
 struct child_info {
     pid_t vpid;
     pid_t vppid;
+};
+
+struct real_child_info {
+    pid_t vpid;
+    pid_t real_pid;
 };
 
 static int write_all(int fd, const void *p, size_t n) {
@@ -73,6 +80,30 @@ static pid_t fork_report_child(int exit_code, struct child_info *ci) {
         ci->vppid = -1;
     }
     close(p[0]);
+    return c;
+}
+
+static pid_t fork_report_real_child(int exit_code, struct real_child_info *ci) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    pid_t c = fork();
+    if (c == 0) {
+        close(p[0]);
+        struct real_child_info mine;
+        mine.vpid = getpid();
+        mine.real_pid = (pid_t)syscall(SYS_gettid);
+        (void)!write_all(p[1], &mine, sizeof(mine));
+        close(p[1]);
+        _exit(exit_code);
+    }
+    close(p[1]);
+    memset(ci, 0, sizeof(*ci));
+    if (read_all(p[0], ci, sizeof(*ci)) != 0) {
+        ci->vpid = -1;
+        ci->real_pid = -1;
+    }
+    close(p[0]);
+    ci->vpid = c;
     return c;
 }
 
@@ -170,6 +201,28 @@ static int mode_vfork(int argc, char **argv) {
     printf("vfork_wait child_vpid=%d ret=%d errno=%d match=%d code=%d\n",
            cv, (int)w, e, w == cv ? 1 : 0, status_code(st));
     if (w != cv) {
+        int st2 = 0;
+        (void)waitpid(c, &st2, 0);
+    }
+    return 0;
+}
+
+static int mode_vfork_noexec(void) {
+    // vfork child exits without exec: the parent must allocate and register
+    // a virtual pid for the real child pid itself, then wait on that vpid.
+    pid_t c = vfork();
+    if (c == 0) {
+        _exit(23);
+    }
+    pid_t pv = getpid();
+    printf("vfork_noexec parent_vpid=%d return=%d\n", (int)pv, (int)c);
+    int st = 0;
+    errno = 0;
+    pid_t w = waitpid(c, &st, 0);
+    int e = errno;
+    printf("vfork_noexec_wait handle=%d ret=%d errno=%d match=%d code=%d\n",
+           (int)c, (int)w, e, w == c ? 1 : 0, status_code(st));
+    if (w != c) {
         int st2 = 0;
         (void)waitpid(c, &st2, 0);
     }
@@ -458,6 +511,66 @@ static int mode_wait(void) {
     return 0;
 }
 
+static int mode_system(void) {
+    errno = 0;
+    int r0 = system("exit 0");
+    int e0 = errno;
+    printf("system_zero rc=%d errno=%d exited=%d code=%d\n",
+           r0, e0, WIFEXITED(r0) ? 1 : 0, WIFEXITED(r0) ? WEXITSTATUS(r0) : -1);
+    errno = 0;
+    int r7 = system("exit 7");
+    int e7 = errno;
+    printf("system_seven rc=%d errno=%d exited=%d code=%d\n",
+           r7, e7, WIFEXITED(r7) ? 1 : 0, WIFEXITED(r7) ? WEXITSTATUS(r7) : -1);
+    return 0;
+}
+
+static int mode_real_handle(void) {
+    pid_t pv = getpid();
+    struct real_child_info ci;
+    int st = 0;
+    (void)fork_report_real_child(31, &ci);
+    errno = 0;
+    pid_t w = waitpid(ci.real_pid, &st, 0);
+    int e = errno;
+    printf("wait_real_pid parent_vpid=%d virtual_pid=%d real_pid=%d ret=%d errno=%d match_real=%d is_virtual=%d code=%d\n",
+           (int)pv, (int)ci.vpid, (int)ci.real_pid, (int)w, e,
+           w == ci.real_pid ? 1 : 0, w == ci.vpid ? 1 : 0, status_code(st));
+    if (w != ci.real_pid) {
+        int st2 = 0;
+        (void)waitpid(ci.vpid, &st2, 0);
+    }
+
+    (void)fork_report_real_child(32, &ci);
+    st = 0;
+    errno = 0;
+    long wr = syscall(SYS_wait4, ci.real_pid, &st, 0, NULL);
+    e = errno;
+    printf("wait_real_sys parent_vpid=%d virtual_pid=%d real_pid=%d ret=%ld errno=%d match_real=%d is_virtual=%d code=%d\n",
+           (int)pv, (int)ci.vpid, (int)ci.real_pid, wr, e,
+           wr == ci.real_pid ? 1 : 0, wr == ci.vpid ? 1 : 0, status_code(st));
+    if (wr != ci.real_pid) {
+        int st2 = 0;
+        (void)waitpid(ci.vpid, &st2, 0);
+    }
+
+    (void)fork_report_real_child(33, &ci);
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    errno = 0;
+    int ir = waitid(P_PID, ci.real_pid, &si, WEXITED);
+    e = errno;
+    printf("wait_real_waitid parent_vpid=%d virtual_pid=%d real_pid=%d ret=%d errno=%d si_pid=%d match_real=%d is_virtual=%d code=%d status=%d\n",
+           (int)pv, (int)ci.vpid, (int)ci.real_pid, ir, e, (int)si.si_pid,
+           si.si_pid == ci.real_pid ? 1 : 0, si.si_pid == ci.vpid ? 1 : 0,
+           si.si_code, si.si_status);
+    if (ir != 0) {
+        int st2 = 0;
+        (void)waitpid(ci.vpid, &st2, 0);
+    }
+    return 0;
+}
+
 static int mode_spawn(int argc, char **argv) {
     int p[2];
     if (pipe(p) != 0) return 2;
@@ -560,9 +673,12 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "fork")) return mode_fork();
     if (!strcmp(m, "_fork")) return mode_underscore_fork();
     if (!strcmp(m, "vfork")) return mode_vfork(argc, argv);
+    if (!strcmp(m, "vfork-noexec")) return mode_vfork_noexec();
     if (!strcmp(m, "clone")) return mode_clone();
     if (!strcmp(m, "rawfork")) return mode_raw_fork();
     if (!strcmp(m, "wait")) return mode_wait();
+    if (!strcmp(m, "system")) return mode_system();
+    if (!strcmp(m, "real-handle")) return mode_real_handle();
     if (!strcmp(m, "spawn")) return mode_spawn(argc, argv);
     printf("unknown mode\n");
     return 2;
@@ -660,6 +776,65 @@ fn assert_fork_like(label: &str, out: &str, code: i32) {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+fn assert_vfork_probes(bin: &Path) {
+    let first = run_det(bin, "vfork");
+    let second = run_det(bin, "vfork");
+    assert_eq!(first, second, "vfork probe output must be deterministic");
+    assert_fork_like("vfork", &first, 6);
+
+    let first = run_det(bin, "vfork-noexec");
+    let second = run_det(bin, "vfork-noexec");
+    assert_eq!(
+        first, second,
+        "vfork no-exec probe output must be deterministic"
+    );
+    let line = line_with(&first, "vfork_noexec ");
+    assert_eq!(
+        field(line, "parent_vpid"),
+        "4242",
+        "vfork no-exec parent vpid; line: {line}"
+    );
+    let handle = field(line, "return");
+    assert_eq!(
+        handle, "4243",
+        "vfork no-exec child must get the next virtual pid; line: {line}"
+    );
+    let wait = line_with(&first, "vfork_noexec_wait ");
+    assert_eq!(
+        field(wait, "handle"),
+        handle,
+        "vfork no-exec wait handle; line: {wait}"
+    );
+    assert_eq!(
+        field(wait, "ret"),
+        handle,
+        "vfork no-exec waitpid must return child vpid; line: {wait}"
+    );
+    assert_eq!(
+        field(wait, "errno"),
+        "0",
+        "vfork no-exec waitpid errno; line: {wait}"
+    );
+    assert_eq!(
+        field(wait, "match"),
+        "1",
+        "vfork no-exec waitpid match; line: {wait}"
+    );
+    assert_eq!(
+        field(wait, "code"),
+        "23",
+        "vfork no-exec wait status; line: {wait}"
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn assert_vfork_probes(_bin: &Path) {
+    eprintln!(
+        "skipping vfork assertions: the libc vfork virtual pid wrapper is x86_64 only, and aarch64 vfork is out of scope"
+    );
+}
+
 #[test]
 fn det_fork_and_fork_like_return_virtual_pid() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -679,10 +854,7 @@ fn det_fork_and_fork_like_return_virtual_pid() {
         assert_fork_like("_fork", &first, 11);
     }
 
-    let first = run_det(&bin, "vfork");
-    let second = run_det(&bin, "vfork");
-    assert_eq!(first, second, "vfork probe output must be deterministic");
-    assert_fork_like("vfork", &first, 6);
+    assert_vfork_probes(&bin);
 
     let first = run_det(&bin, "clone");
     if first.contains("clone unsupported") {
@@ -884,6 +1056,102 @@ fn det_wait_translates_virtual_pids_and_results() {
 }
 
 #[test]
+fn det_system_waits_on_glibc_real_child_pid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "system");
+    let second = run_det(&bin, "system");
+    assert_eq!(first, second, "system probe output must be deterministic");
+    for (prefix, code, rc) in [("system_zero", "0", "0"), ("system_seven", "7", "1792")] {
+        let line = line_with(&first, &format!("{prefix} "));
+        assert_eq!(field(line, "rc"), rc, "{prefix} rc; line: {line}");
+        assert_eq!(field(line, "exited"), "1", "{prefix} exited; line: {line}");
+        assert_eq!(
+            field(line, "code"),
+            code,
+            "{prefix} exit code; line: {line}"
+        );
+    }
+}
+
+#[test]
+fn det_wait_real_handles_return_real_pids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    for _run in 0..2 {
+        let out = run_det(&bin, "real-handle");
+        for (prefix, code) in [("wait_real_pid", "31"), ("wait_real_sys", "32")] {
+            let line = line_with(&out, &format!("{prefix} "));
+            let real = field(line, "real_pid");
+            let virt = field(line, "virtual_pid");
+            assert_ne!(
+                real, virt,
+                "{prefix} real and virtual must differ; line: {line}"
+            );
+            assert_eq!(
+                field(line, "ret"),
+                real,
+                "{prefix} wait on real handle must return real pid; line: {line}"
+            );
+            assert_eq!(
+                field(line, "match_real"),
+                "1",
+                "{prefix} match_real; line: {line}"
+            );
+            assert_eq!(
+                field(line, "is_virtual"),
+                "0",
+                "{prefix} is_virtual; line: {line}"
+            );
+            assert_eq!(field(line, "errno"), "0", "{prefix} errno; line: {line}");
+            assert_eq!(field(line, "code"), code, "{prefix} status; line: {line}");
+        }
+        let line = line_with(&out, "wait_real_waitid ");
+        let real = field(line, "real_pid");
+        let virt = field(line, "virtual_pid");
+        assert_ne!(
+            real, virt,
+            "wait_real_waitid real and virtual must differ; line: {line}"
+        );
+        assert_eq!(
+            field(line, "ret"),
+            "0",
+            "wait_real_waitid ret; line: {line}"
+        );
+        assert_eq!(
+            field(line, "errno"),
+            "0",
+            "wait_real_waitid errno; line: {line}"
+        );
+        assert_eq!(
+            field(line, "si_pid"),
+            real,
+            "waitid(P_PID) on real handle must report real pid; line: {line}"
+        );
+        assert_eq!(
+            field(line, "match_real"),
+            "1",
+            "wait_real_waitid match_real; line: {line}"
+        );
+        assert_eq!(
+            field(line, "is_virtual"),
+            "0",
+            "wait_real_waitid is_virtual; line: {line}"
+        );
+        assert_eq!(
+            field(line, "code"),
+            "1",
+            "wait_real_waitid si_code; line: {line}"
+        );
+        assert_eq!(
+            field(line, "status"),
+            "33",
+            "wait_real_waitid si_status; line: {line}"
+        );
+    }
+}
+
+#[test]
 fn det_posix_spawn_and_spawnp_return_virtual_pid() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = compile_probe(dir.path());
@@ -891,7 +1159,14 @@ fn det_posix_spawn_and_spawnp_return_virtual_pid() {
     let second = run_det(&bin, "spawn");
     assert_eq!(first, second, "spawn probe output must be deterministic");
 
+    let spawnp_available = !first.contains("spawnp unavailable");
+    if !spawnp_available {
+        eprintln!("skipping spawnp assertions: /proc/self/exe unavailable on this host");
+    }
     for (prefix, wait_prefix) in [("spawn ", "spawn_wait "), ("spawnp ", "spawnp_wait ")] {
+        if prefix == "spawnp " && !spawnp_available {
+            continue;
+        }
         let line = line_with(&first, prefix);
         let child = field(line, "child_vpid");
         assert_eq!(field(line, "rc"), "0", "{prefix} rc; line: {line}");

@@ -3986,9 +3986,12 @@ static bool det_clear_pid_map_slot(int idx, uint64_t expected) {
 // real_out left 0 for the sentinel: callers that need a real target
 // (pidfd_open) must reject that case.
 // Returns true when the handle is known, with any requested outputs set.
-static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
+// virt_match_out is true when the number resolved as a virtual pid rather
+// than as a real handle.
+static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out, bool *virt_match_out) {
     if (virt_out) *virt_out = 0;
     if (real_out) *real_out = 0;
+    if (virt_match_out) *virt_match_out = false;
     if (pid <= 0 || !g_shm) return false;
     pid_t my_vp = current_vpid();
     pid_t my_rp = g_cached_real_pid > 0
@@ -3997,6 +4000,7 @@ static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
     if (pid == my_vp) {
         if (virt_out) *virt_out = pid;
         if (real_out) *real_out = my_rp;
+        if (virt_match_out) *virt_match_out = true;
         return true;
     }
     bool stale_virtual_match = false;
@@ -4007,6 +4011,7 @@ static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
         if (det_real_pid_exists((pid_t)u.e.real_pid)) {
             if (virt_out) *virt_out = pid;
             if (real_out) *real_out = (pid_t)u.e.real_pid;
+            if (virt_match_out) *virt_match_out = true;
             return true;
         }
         stale_virtual_match = true;
@@ -4031,32 +4036,42 @@ static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
     }
     if (!stale_virtual_match && pid == virtual_root_vpid()) {
         if (virt_out) *virt_out = pid;
+        if (virt_match_out) *virt_match_out = true;
         return true;
     }
     if (pid == (pid_t)__atomic_load_n(&g_shm->vppid, __ATOMIC_RELAXED)) {
         if (virt_out) *virt_out = pid;
+        if (virt_match_out) *virt_match_out = true;
         return true;
     }
     return false;
 }
 
 static bool is_known_virtual_pid(pid_t pid) {
-    return det_resolve_pid(pid, NULL, NULL);
+    return det_resolve_pid(pid, NULL, NULL, NULL);
 }
 
 // Wait family translation. A positive wait pid may be a virtual pid or a
 // real handle of a mapped child; both resolve to the real pid passed to the
-// kernel. pid 0 (same process group), -1 (any child) and negative
-// process-group values keep their kernel spelling. The kernel returns real
-// child pids and fills siginfo.si_pid with a real pid, so both are mapped
-// back to the virtual pid when a pid_map entry exists and pass through
-// otherwise (for example an unmapped child from an untrapped path).
-static pid_t det_translate_wait_pid_arg(pid_t pid) {
-    if (is_passthrough() || !g_shm) return pid;
-    if (pid <= 0) return pid;
+// kernel. The result or siginfo.si_pid is mapped back to the virtual pid
+// only when the caller used a known virtual handle. A caller that passed a
+// real-only handle (for example a real pid from an untrapped clone path such
+// as glibc's internal spawn) or an unresolved positive pid gets the kernel's
+// real pid back, so waitpid(pid) == pid still holds for real handles.
+// pid 0 (same process group), -1 (any child) and negative process-group
+// values keep their kernel spelling and keep result translation for wait-any
+// callers. Returns whether the wait result should be translated to virtual.
+static bool det_translate_wait_pid_arg(pid_t pid, pid_t *real_out) {
+    *real_out = pid;
+    if (is_passthrough() || !g_shm) return false;
+    if (pid <= 0) return true;
     pid_t virt = 0, real = 0;
-    if (det_resolve_pid(pid, &virt, &real) && real > 0) return real;
-    return pid;
+    bool virt_match = false;
+    if (det_resolve_pid(pid, &virt, &real, &virt_match) && real > 0) {
+        *real_out = real;
+        return virt_match;
+    }
+    return false;
 }
 
 static long det_translate_wait_result(long real_pid) {
@@ -4074,9 +4089,10 @@ static void det_translate_siginfo_pid(siginfo_t *si) {
 }
 
 static long det_wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage) {
-    pid_t real_pid = det_translate_wait_pid_arg(pid);
+    pid_t real_pid = pid;
+    bool translate_pid = det_translate_wait_pid_arg(pid, &real_pid);
     long r = tear_raw_syscall6(SYS_wait4, real_pid, (long)wstatus, options, (long)rusage, 0, 0);
-    if (r > 0) r = det_translate_wait_result(r);
+    if (r > 0 && translate_pid) r = det_translate_wait_result(r);
     return r;
 }
 
@@ -4085,8 +4101,15 @@ static long det_waitid(int which, id_t id, siginfo_t *infop, int options, struct
         return tear_raw_syscall6(SYS_waitid, which, (long)id, (long)infop, options, (long)rusage, 0);
     }
     id_t req_id = id;
+    bool translate_pid = false;
     if (which == P_PID && id > 0) {
-        req_id = (id_t)det_translate_wait_pid_arg((pid_t)id);
+        pid_t real_id = (pid_t)id;
+        translate_pid = det_translate_wait_pid_arg((pid_t)id, &real_id);
+        req_id = (id_t)real_id;
+    } else if (which == P_ALL) {
+        // waitid(P_ALL) is wait-any, like waitpid(-1): keep virtual result
+        // translation for mapped children.
+        translate_pid = true;
     }
     if (!infop) {
         return tear_raw_syscall6(SYS_waitid, which, (long)req_id, 0, options, (long)rusage, 0);
@@ -4095,7 +4118,7 @@ static long det_waitid(int which, id_t id, siginfo_t *infop, int options, struct
     memset(&tmp, 0, sizeof(tmp));
     long r = tear_raw_syscall6(SYS_waitid, which, (long)req_id, (long)&tmp, options, (long)rusage, 0);
     if (r != 0) return r;
-    det_translate_siginfo_pid(&tmp);
+    if (translate_pid) det_translate_siginfo_pid(&tmp);
     // Copyout can fault on a bad siginfo pointer, matching the host kernel
     // EFAULT after the wait has already been consumed. Hold no lock here.
     sigjmp_buf jb;
@@ -4191,7 +4214,7 @@ static long det_pidfd_open(pid_t pid, unsigned int flags) {
     // which has no real process to open.
     pid_t virt_pid = 0;
     pid_t real_pid = 0;
-    if (!det_resolve_pid(pid, &virt_pid, &real_pid) || real_pid <= 0) return -ESRCH;
+    if (!det_resolve_pid(pid, &virt_pid, &real_pid, NULL) || real_pid <= 0) return -ESRCH;
     return tear_raw_syscall6(SYS_pidfd_open, real_pid, flags, 0, 0, 0, 0);
 }
 

@@ -241,29 +241,31 @@ static void query_all_child(const char *label, pid_t h) {
 static int mode_child(void) {
     int pfd[2];
     if (pipe(pfd) != 0) { printf("child pipe_failed\n"); return 2; }
-    pid_t real_handle = fork();
-    if (real_handle == 0) {
+    // fork() returns the virtual pid to the parent, so this is the same
+    // virtual handle the child reports as getpid(), not a real host pid.
+    pid_t fork_return = fork();
+    if (fork_return == 0) {
         pid_t vp = getpid();
         close(pfd[0]);
         (void)!write(pfd[1], &vp, sizeof(vp));
         close(pfd[1]);
         for (;;) pause();
     }
-    if (real_handle < 0) { printf("child fork_failed errno=%d\n", errno); return 2; }
+    if (fork_return < 0) { printf("child fork_failed errno=%d\n", errno); return 2; }
     close(pfd[1]);
     pid_t vp = 0; size_t got = 0;
     while (got < sizeof(vp)) { ssize_t n = read(pfd[0], (char *)&vp + got, sizeof(vp) - got); if (n <= 0) break; got += (size_t)n; }
     close(pfd[0]);
-    printf("child_virtual=%d child_real=%d\n", (int)vp, (int)real_handle);
+    printf("child_virtual=%d child_fork_return=%d\n", (int)vp, (int)fork_return);
     fflush(stdout);
     query_all_child("alive_virtual", vp);
-    query_all_child("alive_real", real_handle);
-    long kr = syscall(SYS_kill, real_handle, SIGKILL);
-    int st = 0; pid_t w = waitpid(real_handle, &st, 0);
-    printf("child_kill r=%ld waitpid=%d reaped=%d\n", kr, (int)w, (int)real_handle);
+    query_all_child("alive_fork_return", fork_return);
+    long kr = syscall(SYS_kill, fork_return, SIGKILL);
+    int st = 0; pid_t w = waitpid(fork_return, &st, 0);
+    printf("child_kill r=%ld waitpid=%d reaped=%d\n", kr, (int)w, (int)fork_return);
     fflush(stdout);
     query_all_child("reaped_virtual", vp);
-    query_all_child("reaped_real", real_handle);
+    query_all_child("reaped_fork_return", fork_return);
     return 0;
 }
 
@@ -773,9 +775,9 @@ fn det_bad_user_pointers_return_efault_and_survive() {
 fn det_child_handles_resolve_alive_and_esrch_after_reap() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = compile_probe(dir.path());
-    // fork() now returns the virtual pid to the parent, so both handles parsed
-    // from the probe output resolve to the child's virtual pid. Keep querying
-    // both spellings through the lifecycle checks.
+    // fork() returns the virtual pid to the parent, so both parsed values
+    // are the child's virtual pid. Query both through the lifecycle checks.
+    // This no longer covers the real-pid spelling of det_resolve_pid.
     for run in 0..2 {
         let out = run_det(&bin, "child");
         let parse_field = |key: &str| -> String {
@@ -789,10 +791,10 @@ fn det_child_handles_resolve_alive_and_esrch_after_reap() {
                 .to_owned()
         };
         let vp = parse_field("child_virtual=");
-        let rp = parse_field("child_real=");
+        let fr = parse_field("child_fork_return=");
         assert!(
             vp.parse::<i64>().expect("virtual handle") > 0
-                && rp.parse::<i64>().expect("real handle") > 0,
+                && fr.parse::<i64>().expect("fork return") > 0,
             "child handles must be positive on run {run}; full output:\n{out}"
         );
         for needle in [
@@ -803,14 +805,14 @@ fn det_child_handles_resolve_alive_and_esrch_after_reap() {
             format!("alive_virtual sched_libc h={vp} r=0 errno=0"),
             format!("alive_virtual pidfd_sys h={vp} ok=1 errno=0"),
             format!("alive_virtual pidfd_libc h={vp} ok=1 errno=0"),
-            format!("alive_real getsid_sys h={rp} r=4242 errno=0"),
-            format!("alive_real getpgid_sys h={rp} r=4242 errno=0"),
-            format!("alive_real getpgid_libc h={rp} r=4242 errno=0"),
-            format!("alive_real sched_sys h={rp} r=0 errno=0"),
-            format!("alive_real sched_libc h={rp} r=0 errno=0"),
-            format!("alive_real pidfd_sys h={rp} ok=1 errno=0"),
-            format!("alive_real pidfd_libc h={rp} ok=1 errno=0"),
-            format!("child_kill r=0 waitpid={rp} reaped={rp}"),
+            format!("alive_fork_return getsid_sys h={fr} r=4242 errno=0"),
+            format!("alive_fork_return getpgid_sys h={fr} r=4242 errno=0"),
+            format!("alive_fork_return getpgid_libc h={fr} r=4242 errno=0"),
+            format!("alive_fork_return sched_sys h={fr} r=0 errno=0"),
+            format!("alive_fork_return sched_libc h={fr} r=0 errno=0"),
+            format!("alive_fork_return pidfd_sys h={fr} ok=1 errno=0"),
+            format!("alive_fork_return pidfd_libc h={fr} ok=1 errno=0"),
+            format!("child_kill r=0 waitpid={fr} reaped={fr}"),
             format!("reaped_virtual getsid_sys h={vp} r=-1 errno=3"),
             format!("reaped_virtual getpgid_sys h={vp} r=-1 errno=3"),
             format!("reaped_virtual getpgid_libc h={vp} r=-1 errno=3"),
@@ -818,13 +820,13 @@ fn det_child_handles_resolve_alive_and_esrch_after_reap() {
             format!("reaped_virtual sched_libc h={vp} r=-1 errno=3"),
             format!("reaped_virtual pidfd_sys h={vp} ok=0 errno=3"),
             format!("reaped_virtual pidfd_libc h={vp} ok=0 errno=3"),
-            format!("reaped_real getsid_sys h={rp} r=-1 errno=3"),
-            format!("reaped_real getpgid_sys h={rp} r=-1 errno=3"),
-            format!("reaped_real getpgid_libc h={rp} r=-1 errno=3"),
-            format!("reaped_real sched_sys h={rp} r=-1 errno=3"),
-            format!("reaped_real sched_libc h={rp} r=-1 errno=3"),
-            format!("reaped_real pidfd_sys h={rp} ok=0 errno=3"),
-            format!("reaped_real pidfd_libc h={rp} ok=0 errno=3"),
+            format!("reaped_fork_return getsid_sys h={fr} r=-1 errno=3"),
+            format!("reaped_fork_return getpgid_sys h={fr} r=-1 errno=3"),
+            format!("reaped_fork_return getpgid_libc h={fr} r=-1 errno=3"),
+            format!("reaped_fork_return sched_sys h={fr} r=-1 errno=3"),
+            format!("reaped_fork_return sched_libc h={fr} r=-1 errno=3"),
+            format!("reaped_fork_return pidfd_sys h={fr} ok=0 errno=3"),
+            format!("reaped_fork_return pidfd_libc h={fr} ok=0 errno=3"),
         ] {
             assert!(
                 out.contains(&needle),
