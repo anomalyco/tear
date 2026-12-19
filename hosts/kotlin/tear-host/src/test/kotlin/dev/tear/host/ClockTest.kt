@@ -84,6 +84,39 @@ class ClockTest {
         }
     }
 
+    /** An app that moves its own trial clock ahead, like a host whose clock runs slightly ahead. */
+    private class AdvancingApp(ctx: HostCtx) : TearHostApp {
+        private val clock: HostClock = ctx.clock
+
+        override fun act(action: JsonValue): JsonValue {
+            if (action == jsonObj("jump" to jsonInt(1))) {
+                clock.advanceTo(clock.nowNs + 1_000_000_000u)
+                clock.advanceTo(clock.nowNs + 1_000_000_000u)
+            }
+            return jsonLong(clock.nowNs.toLong())
+        }
+
+        override fun observe(): JsonValue = jsonObj("nowNs" to jsonLong(clock.nowNs.toLong()))
+    }
+
+    private class AdvancingTest : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "advancing", hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { AdvancingApp(it) })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(jsonObj("wait" to jsonInt(1))))
+
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.send("client", action)
+        }
+
+        override fun check(w: World<Int>) {
+            expect(w.nowNs.toLong(), "world-now").toEqual(jsonLong(w.clock.nowNs.toLong()))
+        }
+    }
+
     /** A test that reads the trial clock in its hooks: both must show the step's own nowNs. */
     private class StepClockTest : TearTest<Int> {
         override fun info(): TestInfo = TestInfo(id = "step-clock", hosts = listOf("client"))
@@ -187,5 +220,22 @@ class ClockTest {
         )
         replies.forEachIndexed { index, reply -> reply.requireOk("reply " + (index + 1)) }
         assertEquals("the step ran at its own nowNs", JsonString("5000000000"), replies[2].entries["nowNs"])
+    }
+
+    @Test
+    fun repliesAndLaterStepsFollowAClockThatMovedAheadOfTheRequest() {
+        val replies = serve(
+            listOf(AdvancingTest()),
+            open(1),
+            act(2, 0L, "{\"jump\":1}"),
+            act(3, 0L),
+            check(4, 0L),
+            close,
+        )
+        replies.forEachIndexed { index, reply -> reply.requireOk("reply " + (index + 1)) }
+        assertEquals("the app advanced cumulatively", JsonLong(2_000_000_000L), replies[1].entries["result"])
+        assertEquals("the reply reports the trial clock", JsonString("2000000000"), replies[1].entries["nowNs"])
+        assertEquals("the next reply still reports the trial clock", JsonString("2000000000"), replies[2].entries["nowNs"])
+        assertEquals("a later check reports the trial clock", JsonString("2000000000"), replies[3].entries["nowNs"])
     }
 }
