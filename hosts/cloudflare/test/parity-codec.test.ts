@@ -1,8 +1,10 @@
 /**
  * Codec parity with structured-clone semantics: invalid `Date` values stay invalid,
  * `Float16Array` round-trips as itself, `Error` values keep their standard fields, custom
- * properties, causes, aggregate errors and reference identity, and views over one `ArrayBuffer`
- * round-trip over one decoded buffer. Values that already round-trip are pinned as regressions.
+ * properties, causes, aggregate errors and reference identity, views over one `ArrayBuffer`
+ * round-trip over one decoded buffer, `SharedArrayBuffer` keeps its type, and pool-sized
+ * `Buffer` views preserve sharing or compact snapshots as documented. Values that already
+ * round-trip are pinned as regressions.
  */
 import { describe, expect, test } from "bun:test";
 import { deserializeStructured, serializeStructured } from "../src/codec.ts";
@@ -153,6 +155,34 @@ describe("codec error values", () => {
     expect(rtAgg.errors[1]).toBe("second");
   });
 
+  test("deleted or undefined stack stays missing and absent own message stays absent", () => {
+    const deleted = new Error("deleted stack");
+    delete deleted.stack;
+    const rtDeleted = roundTrip(deleted);
+    expect(Object.hasOwn(rtDeleted, "stack")).toBe(false);
+    expect(rtDeleted.stack).toBeUndefined();
+    expect(rtDeleted.message).toBe("deleted stack");
+
+    const undefinedStack = new Error("undefined stack");
+    undefinedStack.stack = undefined;
+    const rtUndefinedStack = roundTrip(undefinedStack);
+    expect(Object.hasOwn(rtUndefinedStack, "stack")).toBe(true);
+    expect(rtUndefinedStack.stack).toBeUndefined();
+
+    expect(Object.hasOwn(new Error(), "message")).toBe(false);
+    const rtBare = roundTrip(new Error());
+    expect(Object.hasOwn(rtBare, "message")).toBe(false);
+    expect(rtBare.message).toBe("");
+    expect(typeof rtBare.stack).toBe("string");
+
+    const empty = new Error("");
+    expect(Object.hasOwn(empty, "message")).toBe(true);
+    const rtEmpty = roundTrip(empty);
+    expect(Object.hasOwn(rtEmpty, "message")).toBe(true);
+    expect(rtEmpty.message).toBe("");
+    expect(Object.prototype.propertyIsEnumerable.call(rtEmpty, "message")).toBe(false);
+  });
+
   test("errors participate in shared references and cycles through cause and properties", () => {
     const sharedCause = { tag: "shared" };
     const sharedError = new Error("shared", { cause: sharedCause });
@@ -261,6 +291,41 @@ describe("codec shared ArrayBuffer identity", () => {
     expect([...rt.view]).toEqual([1, 2, 3, 4]);
   });
 
+  test("SharedArrayBuffer and views over it keep their type and shared identity", () => {
+    const sab = new SharedArrayBuffer(8);
+    const bytes = new Uint8Array(sab);
+    bytes.set([1, 2, 3, 4, 5, 6, 7, 8]);
+    const u16 = new Uint16Array(sab, 2, 2);
+    const dv = new DataView(sab, 4, 4);
+
+    const rt = roundTrip({ sab, bytes, u16, dv });
+    expect(rt.sab).toBeInstanceOf(SharedArrayBuffer);
+    expect(rt.bytes).toBeInstanceOf(Uint8Array);
+    expect(rt.bytes.buffer).toBeInstanceOf(SharedArrayBuffer);
+    expect(rt.bytes.buffer).toBe(rt.sab);
+    expect(rt.u16.buffer).toBe(rt.sab);
+    expect(rt.dv.buffer).toBe(rt.sab);
+    expect(rt.u16.byteOffset).toBe(2);
+    expect(rt.u16.byteLength).toBe(4);
+    expect(rt.u16.length).toBe(2);
+    expect(rt.dv.byteOffset).toBe(4);
+    expect(rt.dv.byteLength).toBe(4);
+    expect([...rt.bytes]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    rt.bytes[0] = 0xaa;
+    expect(new Uint8Array(rt.sab)[0]).toBe(0xaa);
+    rt.dv.setUint8(0, 0xbb);
+    expect(rt.bytes[4]).toBe(0xbb);
+
+    const standalone = roundTrip(sab) as SharedArrayBuffer;
+    expect(standalone).toBeInstanceOf(SharedArrayBuffer);
+    expect([...new Uint8Array(standalone)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+    const view = roundTrip(new Uint8Array(sab, 0, 4)) as Uint8Array;
+    expect(view.buffer).toBeInstanceOf(SharedArrayBuffer);
+    expect(view.byteOffset).toBe(0);
+    expect(view.byteLength).toBe(4);
+  });
+
   test("independent buffers stay independent", () => {
     const a = new Uint8Array([1, 2, 3]);
     const b = new Uint8Array([4, 5, 6]);
@@ -275,5 +340,76 @@ describe("codec shared ArrayBuffer identity", () => {
     const y = x.slice(0);
     const rt2 = roundTrip({ x, y });
     expect(rt2.x).not.toBe(rt2.y);
+  });
+});
+
+describe("codec Buffer pooling and identity", () => {
+  const poolSize = (Buffer as unknown as { poolSize: number }).poolSize;
+
+  test("a standalone pool-sized Buffer snapshots its own bytes and keeps repeated identity", () => {
+    const ab = new ArrayBuffer(poolSize);
+    const b = Buffer.from(ab, 3, 4);
+    b.set([9, 8, 7, 6]);
+    const encoded = serializeStructured(b);
+    expect(encoded.length).toBeLessThan(256);
+    const rt = deserializeStructured(encoded) as Uint8Array;
+    expect(rt).toBeInstanceOf(Uint8Array);
+    expect(rt.byteOffset).toBe(0);
+    expect(rt.byteLength).toBe(4);
+    expect(rt.buffer.byteLength).toBe(4);
+    expect([...rt]).toEqual([9, 8, 7, 6]);
+
+    const repeated = roundTrip({ a: b, b });
+    expect(repeated.a).toBe(repeated.b);
+    expect(repeated.a.buffer.byteLength).toBe(4);
+    expect([...repeated.b]).toEqual([9, 8, 7, 6]);
+  });
+
+  test("a pool-sized user ArrayBuffer stays shared with its Buffer view", () => {
+    const ab = new ArrayBuffer(poolSize);
+    const b = Buffer.from(ab, 2, 4);
+    b.set([1, 2, 3, 4]);
+    const rt = roundTrip({ ab, b });
+    expect(rt.ab).toBeInstanceOf(ArrayBuffer);
+    expect(rt.ab.byteLength).toBe(poolSize);
+    expect(rt.b).toBeInstanceOf(Uint8Array);
+    expect(rt.b.buffer).toBe(rt.ab);
+    expect(rt.b.byteOffset).toBe(2);
+    expect(rt.b.byteLength).toBe(4);
+    expect([...rt.b]).toEqual([1, 2, 3, 4]);
+    rt.b[0] = 0xaa;
+    expect(new Uint8Array(rt.ab)[2]).toBe(0xaa);
+    new Uint8Array(rt.ab)[3] = 0xbb;
+    expect(rt.b[1]).toBe(0xbb);
+  });
+
+  test("a pool-sized Buffer shared with another view keeps the shared buffer", () => {
+    const ab = new ArrayBuffer(poolSize);
+    const b = Buffer.from(ab, 4, 4);
+    const u = new Uint8Array(ab, 0, 8);
+    b.set([1, 2, 3, 4]);
+    const rt = roundTrip({ b, u });
+    expect(rt.b).toBeInstanceOf(Uint8Array);
+    expect(rt.u).toBeInstanceOf(Uint8Array);
+    expect(rt.b.buffer).toBe(rt.u.buffer);
+    expect(rt.b.buffer.byteLength).toBe(poolSize);
+    expect(rt.b.byteOffset).toBe(4);
+    expect(rt.b.byteLength).toBe(4);
+    expect(rt.u.byteOffset).toBe(0);
+    expect(rt.u.byteLength).toBe(8);
+    rt.b[0] = 0xcc;
+    expect(rt.u[4]).toBe(0xcc);
+    rt.u[0] = 0xdd;
+    expect(new Uint8Array(rt.b.buffer)[0]).toBe(0xdd);
+  });
+
+  test("repeated references to a user Buffer over a pool-sized ArrayBuffer keep identity", () => {
+    const ab = new ArrayBuffer(poolSize);
+    const same = Buffer.from(ab, 0, 4);
+    same.set([5, 6, 7, 8]);
+    const rt = roundTrip({ a: same, b: same });
+    expect(rt.a).toBe(rt.b);
+    expect(rt.a).toBeInstanceOf(Uint8Array);
+    expect([...rt.a]).toEqual([5, 6, 7, 8]);
   });
 });

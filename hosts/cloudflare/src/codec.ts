@@ -1,17 +1,28 @@
 /**
  * Deterministic structured-clone JSON codec for Durable Object storage (`T70`) and Queue `v8`
  * message bodies (`T69`). Preserves `Date`, `Map`, `Set`, `RegExp`, `BigInt`, `ArrayBuffer`,
- * all TypedArrays/DataView (including views that share one buffer), `Error` values,
- * `undefined`, `NaN`, `Infinity`, `-Infinity`, `-0`, shared DAG references, and object/array
- * cycles, while remaining backwards-compatible with plain JSON values and older tagged payloads.
+ * `SharedArrayBuffer`, all TypedArrays/DataView (including views that share one buffer),
+ * `Error` values, `undefined`, `NaN`, `Infinity`, `-Infinity`, `-0`, shared DAG references,
+ * and object/array cycles, while remaining backwards-compatible with plain JSON values and
+ * older tagged payloads.
  *
  * Errors decode to the matching standard constructor (`Error`, `EvalError`, `RangeError`,
  * `ReferenceError`, `SyntaxError`, `TypeError`, `URIError`, `AggregateError`). Subclass prototypes
- * are not recreated, and `name`, `message`, `stack`, `cause` and AggregateError `errors` are
- * normalized to non-enumerable own properties. Own enumerable properties other than those standard
- * fields are preserved. DOMException is not treated as an Error and keeps the plain-object path.
- * Views share decoded buffers by reference. Standalone Node Buffers drawn from the Buffer pool are
- * snapshotted by their own bytes, so a pooled slab is never serialized.
+ * are not recreated. Own `message` and `stack` presence and values survive encoding: present core
+ * fields (`name` when it differs from the constructor default, `message`, `stack`, `cause`,
+ * AggregateError `errors`) decode as non-enumerable own properties, while an absent own message
+ * or stack stays absent instead of gaining an empty message or a fresh stack. Own enumerable
+ * properties other than those standard fields are preserved. DOMException is not treated as an
+ * Error and keeps the plain-object path.
+ *
+ * Views share decoded buffers by reference, and `SharedArrayBuffer` values and views over them
+ * stay `SharedArrayBuffer`. A Node `Buffer` is treated as a possible pool slab only when its
+ * backing buffer is `Buffer.poolSize` bytes and longer than the Buffer. If that backing buffer is
+ * not referenced directly or by any other view in the value, the Buffer snapshots its own bytes
+ * into a compact buffer, and repeated references to that Buffer share the snapshot. If the backing
+ * buffer is observable elsewhere in the value, the Buffer is encoded as a normal shared view so
+ * sharing, byteOffset and byteLength survive. A real pooled Buffer whose slab is shared with
+ * another view therefore still exposes that slab, which is the limit of this heuristic.
  */
 
 const TAG = "$tear_sc";
@@ -87,8 +98,12 @@ function isNonCloneableObject(obj: object): boolean {
   return obj instanceof WeakMap || obj instanceof WeakSet || obj instanceof Promise;
 }
 
+function isSharedArrayBuffer(obj: object): obj is SharedArrayBuffer {
+  return typeof SharedArrayBuffer !== "undefined" && obj instanceof SharedArrayBuffer;
+}
+
 function isArrayBufferLike(obj: object): obj is ArrayBufferLike {
-  return obj instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && obj instanceof SharedArrayBuffer);
+  return obj instanceof ArrayBuffer || isSharedArrayBuffer(obj);
 }
 
 // Bun's DOMException inherits from Error, but it is not an Error value for this codec.
@@ -123,9 +138,9 @@ function errorEnumerableProps(obj: object, kind: string): [string, unknown][] {
   return out;
 }
 
-// Node Buffer.from/allocUnsafe may draw a small Buffer from a shared pool slab. Snapshotting the
-// Buffer's own bytes keeps that process-wide slab out of the encoded payload.
-function isPooledBuffer(obj: Uint8Array): boolean {
+// Node Buffer.from/allocUnsafe may draw a small Buffer from a shared pool slab. A pool-sized
+// Buffer is snapshotted only when its backing buffer is not observable elsewhere in the value.
+function isPoolSizedBuffer(obj: Uint8Array): boolean {
   const poolSize = (Buffer as unknown as { poolSize?: number }).poolSize;
   return (
     typeof poolSize === "number" &&
@@ -134,15 +149,38 @@ function isPooledBuffer(obj: Uint8Array): boolean {
   );
 }
 
-/** First pass: collects every object/array/Map/Set/Error visited >= 2 times (DAGs and cycles). */
-function findSharedOrCyclic(root: unknown): Set<object> {
+interface GraphScan {
+  readonly shared: Set<object>;
+  readonly bufferRefs: Map<ArrayBufferLike, Set<object>>;
+}
+
+/** First pass: collects shared/cyclic objects and which objects reference each buffer. */
+function scanGraph(root: unknown): GraphScan {
   const visited = new Set<object>();
   const shared = new Set<object>();
+  const bufferRefs = new Map<ArrayBufferLike, Set<object>>();
+
+  function noteBuffer(buffer: ArrayBufferLike, referencer: object): void {
+    let refs = bufferRefs.get(buffer);
+    if (refs === undefined) {
+      refs = new Set<object>();
+      bufferRefs.set(buffer, refs);
+    }
+    refs.add(referencer);
+  }
 
   function scan(v: unknown): void {
     if (v === null || typeof v !== "object") return;
     if (isNonCloneableObject(v)) return;
-    if (v instanceof Date || v instanceof RegExp || isArrayBufferLike(v) || ArrayBuffer.isView(v)) return;
+    if (isArrayBufferLike(v)) {
+      noteBuffer(v, v);
+      return;
+    }
+    if (ArrayBuffer.isView(v)) {
+      if (isArrayBufferLike(v.buffer)) noteBuffer(v.buffer, v);
+      return;
+    }
+    if (v instanceof Date || v instanceof RegExp) return;
     if (visited.has(v)) {
       shared.add(v);
       return;
@@ -150,6 +188,8 @@ function findSharedOrCyclic(root: unknown): Set<object> {
     visited.add(v);
     if (isErrorObject(v)) {
       const kind = errorKind(v);
+      if (Object.hasOwn(v, "message")) scan((v as { message?: unknown }).message);
+      if (Object.hasOwn(v, "stack")) scan((v as { stack?: unknown }).stack);
       if (Object.hasOwn(v, "cause")) scan((v as { cause?: unknown }).cause);
       if (kind === "AggregateError" && Object.hasOwn(v, "errors")) {
         scan((v as { errors?: unknown }).errors);
@@ -176,14 +216,23 @@ function findSharedOrCyclic(root: unknown): Set<object> {
   }
 
   scan(root);
-  return shared;
+  return { shared, bufferRefs };
 }
 
 /** Encodes a JS value into a JSON-safe tagged representation that preserves structured-clone types, DAGs, and cycles. */
 export function encodeStructured(value: unknown): unknown {
-  const shared = findSharedOrCyclic(value);
+  const { shared, bufferRefs } = scanGraph(value);
   const seen = new Map<object, number>();
   let nextId = 1;
+
+  function bufferReferencedElsewhere(buffer: ArrayBufferLike, view: object): boolean {
+    const refs = bufferRefs.get(buffer);
+    if (refs === undefined) return false;
+    for (const ref of refs) {
+      if (ref !== view) return true;
+    }
+    return false;
+  }
 
   function visit(v: unknown): unknown {
     if (v === null || typeof v === "string" || typeof v === "boolean") return v;
@@ -221,10 +270,9 @@ export function encodeStructured(value: unknown): unknown {
         id,
         k: kind,
         n: errorString(obj, "name", "Error"),
-        m: errorString(obj, "message", ""),
       };
-      const stack = (obj as { stack?: unknown }).stack;
-      if (typeof stack === "string") rec["s"] = stack;
+      if (Object.hasOwn(obj, "message")) rec["m"] = visit((obj as { message?: unknown }).message);
+      if (Object.hasOwn(obj, "stack")) rec["s"] = visit((obj as { stack?: unknown }).stack);
       if (Object.hasOwn(obj, "cause")) rec["c"] = visit((obj as { cause?: unknown }).cause);
       if (kind === "AggregateError" && Object.hasOwn(obj, "errors")) {
         rec["e"] = visit((obj as { errors?: unknown }).errors);
@@ -237,11 +285,21 @@ export function encodeStructured(value: unknown): unknown {
     if (isArrayBufferLike(obj)) {
       const id = nextId++;
       seen.set(obj, id);
-      return { [TAG]: "ab", id, v: toBase64(new Uint8Array(obj)) };
+      return {
+        [TAG]: isSharedArrayBuffer(obj) ? "sab" : "ab",
+        id,
+        v: toBase64(new Uint8Array(obj)),
+      };
     }
-    if (Buffer.isBuffer(obj) && isPooledBuffer(obj)) {
+    if (
+      Buffer.isBuffer(obj) &&
+      isPoolSizedBuffer(obj) &&
+      !bufferReferencedElsewhere(obj.buffer, obj)
+    ) {
+      const id = nextId++;
+      seen.set(obj, id);
       const bytes = new Uint8Array(obj.buffer, obj.byteOffset, obj.byteLength);
-      return { [TAG]: "view", t: "Uint8Array", v: toBase64(bytes) };
+      return { [TAG]: "view", id, t: "Uint8Array", v: toBase64(bytes) };
     }
     if (ArrayBuffer.isView(obj)) {
       const id = nextId++;
@@ -296,18 +354,19 @@ export function encodeStructured(value: unknown): unknown {
 export function decodeStructured(raw: unknown): unknown {
   const byId = new Map<number, unknown>();
 
-  function makeView(name: string, buffer: ArrayBuffer, byteOffset: number, byteLength: number): ArrayBufferView {
+  function makeView(name: string, buffer: ArrayBufferLike, byteOffset: number, byteLength: number): ArrayBufferView {
     if (name === "DataView") return new DataView(buffer, byteOffset, byteLength);
     const Ctor = Object.hasOwn(TYPED_ARRAYS, name) ? TYPED_ARRAYS[name]! : Uint8Array;
-    return new Ctor(buffer, byteOffset, byteLength / Ctor.BYTES_PER_ELEMENT);
+    // Typed array constructors accept ArrayBufferLike at runtime, including SharedArrayBuffer.
+    return new Ctor(buffer as ArrayBuffer, byteOffset, byteLength / Ctor.BYTES_PER_ELEMENT);
   }
 
-  function makeError(kind: string, hasMessage: boolean, message: string): Error {
+  function makeError(kind: string): Error {
     if (kind === "AggregateError" && typeof AggregateError !== "undefined") {
-      return hasMessage ? new AggregateError([], message) : new AggregateError([]);
+      return new AggregateError([]);
     }
     const Ctor = Object.hasOwn(ERROR_CTORS, kind) ? ERROR_CTORS[kind]! : Error;
-    return hasMessage ? new Ctor(message) : new Ctor();
+    return new Ctor();
   }
 
   function visit(v: unknown): unknown {
@@ -339,11 +398,18 @@ export function decodeStructured(raw: unknown): unknown {
         if (typeof rec["id"] === "number") byId.set(rec["id"] as number, buffer);
         return buffer;
       }
+      case "sab": {
+        const bytes = fromBase64(rec["v"] as string);
+        const buffer = new SharedArrayBuffer(bytes.byteLength);
+        new Uint8Array(buffer).set(bytes);
+        if (typeof rec["id"] === "number") byId.set(rec["id"] as number, buffer);
+        return buffer;
+      }
       case "view": {
         const name = rec["t"] as string;
         let view: ArrayBufferView;
         if (Object.hasOwn(rec, "buf")) {
-          const buffer = visit(rec["buf"]) as ArrayBuffer;
+          const buffer = visit(rec["buf"]) as ArrayBufferLike;
           view = makeView(name, buffer, rec["o"] as number, rec["l"] as number);
         } else if (typeof rec["b"] === "string") {
           const full = fromBase64(rec["b"] as string);
@@ -363,12 +429,14 @@ export function decodeStructured(raw: unknown): unknown {
       }
       case "error": {
         const errorKindName = typeof rec["k"] === "string" ? rec["k"] : "Error";
-        const hasMessage = Object.hasOwn(rec, "m") && typeof rec["m"] === "string";
-        const err = makeError(errorKindName, hasMessage, hasMessage ? (rec["m"] as string) : "");
+        const err = makeError(errorKindName);
         if (typeof rec["id"] === "number") byId.set(rec["id"] as number, err);
         const name = rec["n"];
         if (typeof name === "string" && name !== err.name) setHiddenProp(err, "name", name);
-        if (Object.hasOwn(rec, "s") && typeof rec["s"] === "string") setHiddenProp(err, "stack", rec["s"]);
+        if (Object.hasOwn(rec, "m")) setHiddenProp(err, "message", visit(rec["m"]));
+        else Reflect.deleteProperty(err, "message");
+        if (Object.hasOwn(rec, "s")) setHiddenProp(err, "stack", visit(rec["s"]));
+        else Reflect.deleteProperty(err, "stack");
         if (Object.hasOwn(rec, "c")) setHiddenProp(err, "cause", visit(rec["c"]));
         if (errorKindName === "AggregateError" && Object.hasOwn(rec, "e")) {
           setHiddenProp(err, "errors", visit(rec["e"]));
