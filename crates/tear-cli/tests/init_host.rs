@@ -714,6 +714,94 @@ fn init_host_swift_writes_a_current_api_package() {
     let manifest2 = std::fs::read_to_string(dest2.join("Package.swift")).unwrap();
     assert!(manifest2.contains("name: \"myswifthost\""), "{manifest2}");
 }
+
+#[test]
+fn init_rejects_an_unusable_out_path_before_scaffolding() {
+    let temp = tempfile::tempdir().unwrap();
+    let blocker = temp.path().join("blocker");
+    std::fs::write(&blocker, "keep").unwrap();
+    let dest = temp.path().join("outproj1");
+    let report = blocker.join("r.json");
+
+    let out = init(&dest, &["--out", report.to_str().unwrap()]);
+
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(!dest.exists(), "failed init created {}", dest.display());
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+}
+
+#[test]
+fn init_checks_out_access_before_running_and_creates_nested_parents_on_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let report_dir = temp.path().join("new-report-dir");
+    let report = report_dir.join("nested/report.json");
+
+    // A usage error must not create the report parent directories.
+    let bad_dest = temp.path().join("bad-usage");
+    let bad = init(
+        &bad_dest,
+        &["--out", report.to_str().unwrap(), "--kind", "bogus"],
+    );
+    assert_eq!(bad.status.code(), Some(3), "{}", said(&bad));
+    assert!(
+        !bad_dest.exists(),
+        "failed init created {}",
+        bad_dest.display()
+    );
+    assert!(
+        !report_dir.exists(),
+        "usage error created {}",
+        report_dir.display()
+    );
+
+    // An unwritable report directory fails before the scaffold is created.
+    let readonly = temp.path().join("readonly");
+    std::fs::create_dir(&readonly).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&readonly).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&readonly, perms).unwrap();
+    }
+    let blocked_dest = temp.path().join("unwritable-out");
+    let readonly_report = readonly.join("report.json");
+    let blocked = init(&blocked_dest, &["--out", readonly_report.to_str().unwrap()]);
+    assert_eq!(blocked.status.code(), Some(3), "{}", said(&blocked));
+    assert!(
+        !blocked_dest.exists(),
+        "failed init created {}",
+        blocked_dest.display()
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&readonly).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&readonly, perms).unwrap();
+    }
+
+    // A usable nested destination writes the report and creates its parents.
+    let good_dest = temp.path().join("reported");
+    let out = Command::new(tear_bin())
+        .args([
+            "init",
+            good_dest.to_str().unwrap(),
+            "--out",
+            report.to_str().unwrap(),
+        ])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(good_dest.join("package.json").is_file());
+    let written: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(written["operation"], "init", "{written}");
+    assert_eq!(
+        written["directory"],
+        good_dest.to_str().unwrap(),
+        "{written}"
+    );
+}
+
 #[test]
 fn init_help_names_the_kinds_and_tear_path_refuses_a_directory_that_is_not_tear() {
     let help = Command::new(tear_bin())
