@@ -1426,11 +1426,16 @@ public class TearHostClient(public val tests: List<TearTest<*>>) {
                     }
                 },
                 { frame ->
-                    connection.write(frame)
-                    connection.flush()
+                    try {
+                        connection.write(frame)
+                        connection.flush()
+                    } catch (error: IOException) {
+                        // stop() closes the connection under the writer; that's an ending, not a fault.
+                        if (!stopped) throw error
+                    }
                 },
             ).run()
-            if (!served) throw IOException("the host protocol ended with an error")
+            if (!served && !stopped) throw IOException("the host protocol ended with an error")
         } finally {
             side = null
             runCatching { connection.close() }

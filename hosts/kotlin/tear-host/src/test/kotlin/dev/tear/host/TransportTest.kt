@@ -148,4 +148,19 @@ class TransportTest {
             assertTrue("names the target $raw: " + error.message, error.message.orEmpty().contains(raw))
         }
     }
+
+    @Test
+    fun parseTargetRejectsIPv4MappedLoopbackHosts() {
+        for (raw in listOf(
+            "[::ffff:127.0.0.1]:9000",
+            "tcp://[::ffff:127.0.0.1]:9000",
+            "[::ffff:7f00:1]:9000",
+            "tcp://[::ffff:7f00:1]:9000",
+        )) {
+            val error = assertThrows("expected $raw to be refused", IllegalArgumentException::class.java) {
+                parseTarget(raw)
+            }
+            assertTrue("names the target $raw: " + error.message, error.message.orEmpty().contains(raw))
+        }
+    }
 }

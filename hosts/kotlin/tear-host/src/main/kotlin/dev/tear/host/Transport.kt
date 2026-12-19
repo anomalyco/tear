@@ -11,6 +11,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -153,6 +154,10 @@ private fun isLoopbackIpv4(host: String): Boolean {
     return octets[0] == 127
 }
 
+private val LOOPBACK_IPV6_BYTES: ByteArray = byteArrayOf(
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+)
+
 private fun isLoopbackIpv6(host: String): Boolean {
     if (!host.contains(':') ||
         !host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
@@ -160,7 +165,8 @@ private fun isLoopbackIpv6(host: String): Boolean {
         return false
     }
     return try {
-        InetAddress.getByName(host).isLoopbackAddress
+        val address = InetAddress.getByName(host)
+        address is Inet6Address && address.address.contentEquals(LOOPBACK_IPV6_BYTES)
     } catch (_: Exception) {
         false
     }

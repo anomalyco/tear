@@ -34,6 +34,7 @@ import java.net.UnixDomainSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -1291,6 +1292,120 @@ class ServeAndTransportTest {
             error?.message.orEmpty().contains("host protocol ended"),
         )
         server.close()
+    }
+
+    /** An app whose act blocks until released, so a test can stop the client mid-step. */
+    private class BlockingActApp(
+        private val entered: CountDownLatch,
+        private val release: CountDownLatch,
+    ) : TearHostApp {
+        override fun act(action: JsonValue): JsonValue {
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            return jsonInt(1)
+        }
+
+        override fun observe(): JsonValue = jsonInt(0)
+    }
+
+    private class BlockingActTest(
+        private val entered: CountDownLatch,
+        private val release: CountDownLatch,
+    ) : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "blocking-act", hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> =
+            mapOf("client" to { _ -> BlockingActApp(entered, release) })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(jsonObj("wait" to jsonInt(1))))
+
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.send("client", action)
+        }
+    }
+
+    @Test
+    fun aHostClientStopsCleanlyDuringAReplyWrite() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        server.soTimeout = 10_000
+        val client = TearHostClient(listOf(BlockingActTest(entered, release)))
+        val failure = AtomicReference<Throwable?>()
+        val host = Thread({
+            try {
+                client.connectAndServe("127.0.0.1:" + server.localPort)
+            } catch (t: Throwable) {
+                failure.set(t)
+            }
+        }, "w08-stop-during-reply")
+        host.isDaemon = true
+        host.start()
+        try {
+            server.accept().use { socket ->
+                socket.soTimeout = 10_000
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                readLine(reader)
+                writeLine(
+                    socket.getOutputStream(),
+                    """{"v":4,"id":1,"op":"open","seed":"0","nowNs":"0","nodes":["client"],"urls":{},"dataDir":"/tmp/w08","bug":null,"restart":false}""",
+                )
+                val opened = json(readLine(reader))
+                assertTrue("open ok: " + opened, opened.bool("ok"))
+                writeLine(
+                    socket.getOutputStream(),
+                    """{"v":4,"id":2,"op":"act","node":"client","nowNs":"0","action":{"wait":1},"schedules":{}}""",
+                )
+                assertTrue("the act reached the host", entered.await(5, TimeUnit.SECONDS))
+                client.stop()
+                release.countDown()
+                host.join(10_000)
+                assertFalse("the host returned after stop", host.isAlive)
+                assertNull("stop during a reply write is a clean end: " + failure.get(), failure.get())
+            }
+        } finally {
+            release.countDown()
+            runCatching { server.close() }
+            runCatching { host.join(1_000) }
+        }
+    }
+
+    @Test
+    fun aHostClientThrowsAfterAProtocolErrorWhenNotStopped() {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        server.soTimeout = 10_000
+        val client = TearHostClient(listOf(CounterTest()))
+        val failure = AtomicReference<Throwable?>()
+        val host = Thread({
+            try {
+                client.connectAndServe("127.0.0.1:" + server.localPort)
+            } catch (t: Throwable) {
+                failure.set(t)
+            }
+        }, "w08-client-protocol-error")
+        host.isDaemon = true
+        host.start()
+        try {
+            server.accept().use { socket ->
+                socket.soTimeout = 10_000
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                readLine(reader)
+                writeLine(socket.getOutputStream(), """{"v":4,"id":7,"op":"wat"}""")
+            }
+            host.join(10_000)
+            assertFalse("the host returned after the protocol error", host.isAlive)
+            val error = failure.get()
+            assertTrue("TearHostClient throws IOException: " + error, error is IOException)
+            assertTrue(
+                "the error names the protocol end: " + error?.message,
+                error?.message.orEmpty().contains("host protocol ended"),
+            )
+        } finally {
+            runCatching { server.close() }
+            runCatching { host.join(1_000) }
+        }
     }
 
     /** A host binary's main that serves on stdio, so a subprocess proves its exit code. */
