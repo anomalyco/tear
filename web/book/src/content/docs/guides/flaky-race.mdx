@@ -160,7 +160,9 @@ The TypeScript test opens the wallet on `EffectHostScheduler` from `@anomaly/tea
 
 ## A race inside the database
 
-Some races aren't in a host's tasks at all: two transactions can both read a balance before either writes it, or one can wait on a row lock the other holds. That order belongs to the server unless tear sits between the app and the server. A **MySQL proxy host** from `@anomaly/tear/host/db` does: `mysqlServer()` owns an unmodified `mysqld`, the app connects to `trial.url`, and every statement at the head of a connection becomes a choice point on the `db` stream. Nothing in the app is patched, so the interleaving is found, shrunk and replayed like any other. [Database races](/tear-docs/mbt/databases/) shows the API, the owned server and what it needs.
+Some races aren't in a host's tasks at all: two transactions can both read a balance before either writes it, or one can wait on a row lock the other holds. That order belongs to the server unless tear sits between the app and the server. A database proxy host from `@anomaly/tear/host/db` does: `mysqlServer()` owns an unmodified MySQL server, or `postgresServer()` owns an unmodified PostgreSQL server. The app connects to `trial.url`.
+
+On the `db` stream, tear chooses which connection to release next. For MySQL, it releases one gated command. For PostgreSQL, it releases one nonempty simple `Query` or one extended batch through `Sync` that contains `Execute`. Statements in the same unit stay together. Nothing in the app is patched, so the interleaving is found, shrunk and replayed like any other. [Database races](/tear-docs/mbt/databases/) shows the API, the owned server and what it needs.
 
 ## A race between apps
 
