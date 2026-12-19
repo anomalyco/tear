@@ -111,6 +111,21 @@ fn help_lists_the_commands_and_flags_the_cli_has() {
         assert!(text.contains(needle), "{args:?} missing {needle}:\n{text}");
     }
 
+    let pin_help = help(&["pin", "--help"]);
+    let pin_help_flat = pin_help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        pin_help_flat.contains(
+            "explicit property overrides a --from recorded-verdict mismatch when the replay passes"
+        ),
+        "pin --help must describe the --kind property --from override:\n{pin_help}"
+    );
+    assert!(
+        pin_help_flat.contains(
+            "explicit --kind property bypasses a recorded-verdict mismatch when the replay passes, while a failing replay is still refused and manifest shape checks still apply"
+        ),
+        "pin --help must say --from still refuses a failing replay and validates manifest shape:\n{pin_help}"
+    );
+
     let version = run(&["--version"]);
     assert_eq!(version.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("tear "));

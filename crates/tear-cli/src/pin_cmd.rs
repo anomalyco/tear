@@ -29,14 +29,18 @@ USAGE:
 
 OPTIONS:
   --id <ID>               Stable pin identifier (default: <testId>-<origin>-<token6>)
-  --kind <bug|property>   Pin kind (default: auto-detected from replay outcome)
+  --kind <bug|property>   Pin kind (default: auto-detected from replay outcome; explicit property
+                          overrides a --from recorded-verdict mismatch when the replay passes)
   --bug <NAME>            Replay with a specific named planted bug (stored as \"bug\": \"<NAME>\")
   --plant-bug             Replay with the default planted bug (stored as \"bug\": true)
   --title <TEXT>          Custom test title for exported test
   --test <TEST>           Test ID (for multi-test *.tear.ts files)
   --replay <TOKEN>        tpbt1_/tpbt2_ replay token (alternative to positional <TOKEN>)
   --from <RECORD_DIR>     Read system, replayToken, bug, verdict, testId, conditions from manifest.json;
-                          its bug and recorded verdict are checked against the replay
+                          its bug and definite recorded verdict are checked against the replay;
+                          explicit --kind property bypasses a recorded-verdict mismatch when the
+                          replay passes, while a failing replay is still refused and manifest shape
+                          checks still apply
   --from-record <DIR>     Alias for --from <RECORD_DIR>
   --concurrency [LEN]      Concurrent-step setting the token was found with (*.tear.ts only)
   --conditions <C>        Bun export conditions (comma-separated or repeated)
