@@ -469,6 +469,32 @@ fn out_preflight_rejects_piped_dev_stdout_as_non_regular() {
     assert!(out.stdout.is_empty(), "wrote to stdout: {text}");
 }
 
+#[test]
+fn implicit_help_forms_skip_out_preflight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let unusable = tmp.path().join("report-dir");
+    std::fs::create_dir(&unusable).unwrap();
+    let out_path = unusable.to_str().unwrap();
+
+    for args in [vec!["det"], vec!["det", "help"], vec!["pbt", "help"]] {
+        let mut full = vec!["--out", out_path];
+        full.extend(args.iter().copied());
+        let out = run(&full);
+        assert_eq!(out.status.code(), Some(0), "{full:?}: {}", said(&out));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("USAGE:"), "{full:?}: {text}");
+        assert!(out.stderr.is_empty(), "{full:?}: {}", said(&out));
+    }
+
+    let pbt_verify = run(&["--out", out_path, "pbt", "verify"]);
+    assert_eq!(pbt_verify.status.code(), Some(3), "{}", said(&pbt_verify));
+    assert!(
+        said(&pbt_verify).contains("is a directory"),
+        "{}",
+        said(&pbt_verify)
+    );
+}
+
 fn doctor_json_in(dir: &std::path::Path, envs: &[(&str, &str)]) -> Output {
     let mut command = Command::new(tear_bin());
     command

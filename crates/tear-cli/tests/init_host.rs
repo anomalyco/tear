@@ -751,6 +751,42 @@ fn init_rejects_a_non_regular_out_target_before_scaffolding() {
 }
 
 #[test]
+fn init_rejects_dot_segment_out_paths_before_scaffolding() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let missing_dir = temp.path().join("dotparent");
+    let missing_dot = missing_dir.join(".");
+    let dest = temp.path().join("dotproj");
+    let out = init(&dest, &["--out", missing_dot.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(
+        said(&out).contains("path names a directory"),
+        "{}",
+        said(&out)
+    );
+    assert!(!dest.exists(), "failed init created {}", dest.display());
+    assert!(
+        !missing_dir.exists(),
+        "failed init created {}",
+        missing_dir.display()
+    );
+
+    let blocker = temp.path().join("blocker");
+    std::fs::write(&blocker, b"keep").unwrap();
+    let file_dot = blocker.join(".");
+    let dest2 = temp.path().join("dotproj2");
+    let out2 = init(&dest2, &["--out", file_dot.to_str().unwrap()]);
+    assert_eq!(out2.status.code(), Some(3), "{}", said(&out2));
+    assert!(
+        said(&out2).contains("path names a directory"),
+        "{}",
+        said(&out2)
+    );
+    assert!(!dest2.exists(), "failed init created {}", dest2.display());
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+}
+
+#[test]
 fn init_checks_out_access_before_running_and_creates_nested_parents_on_success() {
     let temp = tempfile::tempdir().unwrap();
     let report_dir = temp.path().join("new-report-dir");

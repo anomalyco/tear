@@ -115,6 +115,16 @@ fn should_preflight_out(args: &[String]) -> bool {
     ) {
         return false;
     }
+    // `det` prints help with no subcommand or with the word `help`; `pbt` prints
+    // help for `help`. Their `-h`/`--help` forms are covered below.
+    let implicit_help = match cmd {
+        "det" => args.len() == 1 || args.get(1).map(String::as_str) == Some("help"),
+        "pbt" => args.get(1).map(String::as_str) == Some("help"),
+        _ => false,
+    };
+    if implicit_help {
+        return false;
+    }
     if cmd == "export"
         && args
             .iter()

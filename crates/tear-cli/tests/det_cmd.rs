@@ -1050,6 +1050,26 @@ fn det_exec_validates_windows_program_before_touching_shm_and_runs_batch_files()
 }
 
 #[test]
+fn tear_det_env_rejects_dot_segment_out_before_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"keep").unwrap();
+    let report = blocker.join(".");
+
+    let out = Command::new(tear_bin())
+        .args(["det", "env", "--out", report.to_str().unwrap()])
+        .output()
+        .expect("run tear det env");
+
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("path names a directory"), "{stderr}");
+    assert!(!stderr.contains("failed inspecting"), "{stderr}");
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+}
+
+#[test]
 fn tear_det_help_lists_rust_and_swift_engines() {
     for args in [&["det", "--help"][..], &["det", "env", "--help"][..]] {
         let out = Command::new(tear_bin())

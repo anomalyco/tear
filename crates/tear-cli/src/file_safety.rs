@@ -20,11 +20,32 @@ fn is_fd_pseudo_target(target: &Path) -> bool {
     text.starts_with("pipe:[") || text.starts_with("socket:[") || text.starts_with("anon_inode:")
 }
 
+fn is_path_separator(c: char) -> bool {
+    c == '/' || (cfg!(windows) && c == '\\')
+}
+
+/// True when the raw path ends with a `.` or `..` segment, including after a
+/// final separator. Rust path normalization drops those segments, so checking
+/// before `file_name` and `parent` keeps a trailing dot from bypassing validation.
+fn ends_with_dot_segment(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(is_path_separator);
+    matches!(trimmed.rsplit(is_path_separator).next(), Some("." | ".."))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedTarget {
+    Path(PathBuf),
+    NonRegular,
+    DirectorySegment,
+}
+
 /// Follows destination symlinks to the final target path. Relative targets resolve
 /// against the link's directory, chained links keep resolving, and a dangling link
-/// resolves to the path its target would occupy (which may not exist yet). Returns
-/// `None` when a magic link resolves to a non-path descriptor pseudo target.
-fn resolve_symlink_target_kind(path: &Path) -> CliResult<Option<PathBuf>> {
+/// resolves to the path its target would occupy (which may not exist yet). A magic
+/// link to a non-path descriptor reports `NonRegular`, and a link target ending in
+/// a `.` or `..` segment reports `DirectorySegment`.
+fn resolve_symlink_target_kind(path: &Path) -> CliResult<ResolvedTarget> {
     let mut current = path.to_path_buf();
     for _ in 0..MAX_SYMLINK_DEPTH {
         match fs::symlink_metadata(&current) {
@@ -36,7 +57,10 @@ fn resolve_symlink_target_kind(path: &Path) -> CliResult<Option<PathBuf>> {
                     ))
                 })?;
                 if is_fd_pseudo_target(&target) {
-                    return Ok(None);
+                    return Ok(ResolvedTarget::NonRegular);
+                }
+                if ends_with_dot_segment(&target) {
+                    return Ok(ResolvedTarget::DirectorySegment);
                 }
                 current = if target.is_absolute() {
                     target
@@ -48,8 +72,10 @@ fn resolve_symlink_target_kind(path: &Path) -> CliResult<Option<PathBuf>> {
                     parent.join(target)
                 };
             }
-            Ok(_) => return Ok(Some(current)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(current)),
+            Ok(_) => return Ok(ResolvedTarget::Path(current)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ResolvedTarget::Path(current))
+            }
             Err(e) => {
                 return Err(CliError::new(format!(
                     "failed inspecting {}: {e}",
@@ -66,8 +92,18 @@ fn resolve_symlink_target_kind(path: &Path) -> CliResult<Option<PathBuf>> {
 
 fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
     match resolve_symlink_target_kind(path)? {
-        Some(target) => Ok(target),
-        None => Err(CliError::new(format!(
+        ResolvedTarget::Path(target) if ends_with_dot_segment(&target) => {
+            Err(CliError::new(format!(
+                "failed resolving symlink {}: path names a directory",
+                path.display()
+            )))
+        }
+        ResolvedTarget::Path(target) => Ok(target),
+        ResolvedTarget::DirectorySegment => Err(CliError::new(format!(
+            "failed resolving symlink {}: path names a directory",
+            path.display()
+        ))),
+        ResolvedTarget::NonRegular => Err(CliError::new(format!(
             "failed resolving symlink {}: destination is not a regular file",
             path.display()
         ))),
@@ -150,6 +186,12 @@ pub fn exclusive_lock(lock_path: &Path) -> CliResult<FileLock> {
 /// writable and searchable. This catches unusable paths before a command runs; a race
 /// or an I/O error during the final write can still fail after the command has run.
 pub fn preflight_write(path: &Path) -> CliResult<()> {
+    let names_directory = || {
+        CliError::new(format!(
+            "failed writing {}: path names a directory",
+            path.display()
+        ))
+    };
     let non_regular = || {
         CliError::new(format!(
             "failed writing {}: destination is not a regular file",
@@ -164,11 +206,8 @@ pub fn preflight_write(path: &Path) -> CliResult<()> {
         .chars()
         .last()
         .is_some_and(|c| c == std::path::MAIN_SEPARATOR || (cfg!(windows) && c == '/'));
-    if trailing {
-        return Err(CliError::new(format!(
-            "failed writing {}: path names a directory",
-            path.display()
-        )));
+    if trailing || ends_with_dot_segment(path) {
+        return Err(names_directory());
     }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -180,8 +219,12 @@ pub fn preflight_write(path: &Path) -> CliResult<()> {
     let target = match fs::symlink_metadata(&absolute) {
         Ok(meta) if meta.file_type().is_symlink() => {
             match resolve_symlink_target_kind(&absolute)? {
-                Some(target) => target,
-                None => return Err(non_regular()),
+                ResolvedTarget::Path(target) if ends_with_dot_segment(&target) => {
+                    return Err(names_directory())
+                }
+                ResolvedTarget::Path(target) => target,
+                ResolvedTarget::DirectorySegment => return Err(names_directory()),
+                ResolvedTarget::NonRegular => return Err(non_regular()),
             }
         }
         _ => absolute,
@@ -708,6 +751,49 @@ mod tests {
 
         let err = preflight_write(Path::new("")).unwrap_err();
         assert!(err.message.contains("path is empty"), "{}", err.message);
+    }
+
+    #[test]
+    fn preflight_write_rejects_dot_and_dot_dot_final_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("existing");
+        fs::write(&file, b"keep").unwrap();
+        let targets = [
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            dir.path().join("missing/."),
+            dir.path().join("missing/.."),
+            file.join("."),
+            file.join(".."),
+            dir.path().join("missing/./"),
+        ];
+        for target in &targets {
+            let err = preflight_write(target).unwrap_err();
+            assert!(
+                err.message.contains("path names a directory"),
+                "{}: {}",
+                target.display(),
+                err.message
+            );
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+
+        #[cfg(unix)]
+        {
+            let file_dot = dir.path().join("link-file-dot");
+            std::os::unix::fs::symlink("existing/.", &file_dot).unwrap();
+            let parent = dir.path().join("link-parent");
+            std::os::unix::fs::symlink("..", &parent).unwrap();
+            for target in [&file_dot, &parent] {
+                let err = preflight_write(target).unwrap_err();
+                assert!(
+                    err.message.contains("path names a directory"),
+                    "{}: {}",
+                    target.display(),
+                    err.message
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
