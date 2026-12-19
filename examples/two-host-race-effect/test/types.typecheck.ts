@@ -54,8 +54,12 @@ test({
   choices: (w) => {
     // The host is registered as "client", but its node is named "edge", so the snapshot is too.
     const view: ClientView = w.snapshots.edge;
-    // @ts-expect-error the snapshot is keyed by the node's name, not the host's key
+    // The host key is not a typed snapshot; through the node-name index it is unknown.
+    expectType<unknown>()(w.snapshots.client);
+    // @ts-expect-error an unknown snapshot has no typed fields
     w.snapshots.client.inFlight;
+    // Any other node name, such as a dynamic Durable Object, is readable as unknown too.
+    expectType<unknown>()(w.snapshots["do:Inventory/concert-42"]);
     const sent = w.hosts.client.send({ kind: "submit", text: "hi" });
     expectType<ClientAction>()(sent.action);
     // @ts-expect-error a named node keeps its action type: the host's send takes only its actions
@@ -79,9 +83,8 @@ test({
   id: "optional-name-types",
   hosts: { client: maybeEdgeHost },
   choices: (w) => {
-    // @ts-expect-error the name isn't definite, so no "edge" snapshot is promised
-    w.snapshots.edge;
-    // The host's key, with an unknown value: the name may or may not be "edge".
+    // The name isn't definite, so no typed "edge" snapshot is promised; both names read as unknown.
+    expectType<unknown>()(w.snapshots.edge);
     expectType<unknown>()(w.snapshots.client);
     return [];
   },

@@ -29,15 +29,31 @@ wrapCryptoBuiltins();
 
 const platform = await import("./platform.ts");
 
-/** A `js()` host: one node, `fetch` and `Bun.serve` through tear, on the given runtime (default `builtins()`). */
+/**
+ * A `js()` host: one node, `fetch` and `Bun.serve` through tear, on the given runtime (default `builtins()`).
+ *
+ * A `node` that is definitely one literal keeps its name in the type, so `SnapshotsOf` keys the
+ * snapshot by it. A name that may be `undefined` (`flag ? "edge" : undefined`), is the broad
+ * `string`, or comes with explicit type arguments isn't known statically, so snapshots fall back
+ * to `unknown`. A call with no `node` keys the snapshot by the host's key.
+ */
+export function js<App = Record<string, unknown>, Action = unknown, Snap = unknown, const Name extends string = "">(
+  options: JsOptions<App, Action, Snap, Name> & { readonly node: Name },
+): Host<App, Action, Snap, Name>;
 export function js<App = Record<string, unknown>, Action = unknown, Snap = unknown>(
-  options: JsOptions<App, Action, Snap>,
-): Host<App, Action, Snap> {
+  options: JsOptions<App, Action, Snap, "">,
+): Host<App, Action, Snap, "">;
+export function js<App = Record<string, unknown>, Action = unknown, Snap = unknown>(
+  options: JsOptions<App, Action, Snap, string>,
+): Host<App, Action, Snap, string>;
+export function js<App = Record<string, unknown>, Action = unknown, Snap = unknown, Name extends string = string>(
+  options: JsOptions<App, Action, Snap, Name>,
+): Host<App, Action, Snap, Name> {
   return new platform.JsHost(options);
 }
 
 export const JsHost = platform.JsHost;
-export type JsHost<App = unknown, Action = unknown, Snap = unknown> = Host<App, Action, Snap>;
+export type JsHost<App = unknown, Action = unknown, Snap = unknown, Name extends string = string> = Host<App, Action, Snap, Name>;
 export const JsPlatform = platform.JsPlatform;
 export type JsPlatform<App = unknown, Action = unknown, Snap = unknown> = Platform<App, Action, Snap>;
 export const JS_PRELOAD = platform.JS_PRELOAD;

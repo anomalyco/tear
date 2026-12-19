@@ -167,7 +167,7 @@ impl<'a, S> World<'a, S> {
 
 - `state` is the optional oracle: whatever `state()` made at open, then whatever `act` and `reply` leave there. Use `()` when the test keeps none.
 - `step` is 0 at boot, then the step being performed.
-- `snapshots` holds every host's `observe` value by host name; `apps` holds every local app as `Any`, for `w.app::<A>(host)`.
+- `snapshots` holds every host's `observe` value by node name (the host's name in a local test); `apps` holds every local app as `Any`, for `w.app::<A>(host)`.
 - `calls` is the stand-in calls tear last reported, each with an engine id (`llm#1`).
 - `events()` holds the events emitted during the current step; `emit` records one at the current step.
 - `now_ns` is tear's clock for the request, in Unix-epoch nanoseconds.

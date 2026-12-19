@@ -321,7 +321,7 @@ test("an abort after a commit keeps it", async () => {
 - `await h.act(action)` runs one action, settles the apps, runs `reply` and checks; it returns the first send's reply, or `null` when the action sent nothing.
 - `await h.round(actions)` runs a concurrent step in one tick and returns one reply per action, in action order.
 - `await h.check()` runs `check` again; `await h.observe()` settles, observes and returns the snapshot.
-- `h.snapshots` is every host's snapshot by name; `h.state` is the test's optional state; `h.calls` are the open stand-in calls; `await h.close()` is idempotent.
+- `h.snapshots` is every host's snapshot by node name; `h.state` is the test's optional state; `h.calls` are the open stand-in calls; `await h.close()` is idempotent.
 
 ### Driving a system or component: `openSystem(file, opts?)` and `openComponent(file, opts?)`
 
