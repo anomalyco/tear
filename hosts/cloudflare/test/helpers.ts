@@ -163,6 +163,13 @@ export class Rig {
     this.queue.push({ conn: m.conn, from: "payments", to: m.from, kind: "response", status, headers: {}, body: { text }, seq: ++this.seq });
   }
 
+  /** Queues a message from a peer or fake service, numbered as the switch numbers it. */
+  sendFrom(m: Message): WireMessage {
+    const msg = { ...m, seq: ++this.seq } as WireMessage;
+    this.queue.push(msg);
+    return msg;
+  }
+
   async timers(node: string, nowNs = this.T, platform?: Schedule): Promise<SystemReply> {
     this.T = nowNs;
     return this.handle({ op: "turn", node, nowNs, timers: true, schedules: platform === undefined ? {} : { platform } });

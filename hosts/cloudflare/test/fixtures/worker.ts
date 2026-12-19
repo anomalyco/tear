@@ -11,6 +11,11 @@ import type { DurableObjectNamespace, DurableObjectState, HibernatableWebSocket 
 /** Module state: shared by every object of a class (one isolate per class), reset with its isolate. */
 let moduleCounter = 0;
 
+/** Worker response streams the tests start, push, end or error across turns. */
+const workerStreams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+const workerStreamCancels: string[] = [];
+const workerEncoder = new TextEncoder();
+
 import { log } from "./log.ts";
 
 export { log };
@@ -107,6 +112,87 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
     case "/bg/wait-until":
       ctx.waitUntil(fetch(`${env.PAYMENTS_URL}/background`, { method: "POST", body: "wu" }).then(() => log.push("wu:done")));
       return new Response("returned");
+    case "/stream/start": {
+      const id = q.get("id") ?? "default";
+      const initial = q.get("initial");
+      const error = q.get("error");
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (error !== null) {
+            controller.error(new Error(error));
+            return;
+          }
+          workerStreams.set(id, controller);
+          if (initial !== null) controller.enqueue(workerEncoder.encode(initial));
+        },
+        cancel(reason) {
+          workerStreamCancels.push(`${id}:${String(reason)}`);
+          workerStreams.delete(id);
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
+    case "/stream/push": {
+      const id = q.get("id") ?? "default";
+      const controller = workerStreams.get(id);
+      if (controller === undefined) return new Response("no stream", { status: 404 });
+      for (const text of q.getAll("text")) controller.enqueue(workerEncoder.encode(text));
+      return new Response("pushed");
+    }
+    case "/stream/end": {
+      const id = q.get("id") ?? "default";
+      const controller = workerStreams.get(id);
+      if (controller === undefined) return new Response("no stream", { status: 404 });
+      controller.close();
+      workerStreams.delete(id);
+      return new Response("ended");
+    }
+    case "/stream/error": {
+      const id = q.get("id") ?? "default";
+      const controller = workerStreams.get(id);
+      if (controller === undefined) return new Response("no stream", { status: 404 });
+      controller.error(new Error(q.get("message") ?? "stream boom"));
+      workerStreams.delete(id);
+      return new Response("errored");
+    }
+    case "/stream/cancelled":
+      return Response.json(workerStreamCancels);
+    case "/service/stream-text": {
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      return new Response(await r.text());
+    }
+    case "/service/stream-reader": {
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      const reader = r.body!.getReader();
+      const decoder = new TextDecoder();
+      const chunks: string[] = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(decoder.decode(value, { stream: true }));
+      }
+      const tail = decoder.decode();
+      if (tail !== "") chunks.push(tail);
+      return Response.json({ chunks, text: chunks.join("") });
+    }
+    case "/service/stream-cancel": {
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      const reader = r.body!.getReader();
+      const { value } = await reader.read();
+      await reader.cancel("done reading");
+      return new Response(`got:${value === undefined ? "" : new TextDecoder().decode(value)}`);
+    }
+    case "/service/stream-error": {
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      try {
+        await r.text();
+        return new Response("unexpected");
+      } catch (err) {
+        return new Response(`caught:${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    case "/service/stream-forward":
+      return fetch(`${env.PAYMENTS_URL}/stream`);
     case "/ws/gated": {
       const ns = env.GATED;
       return ns.get(ns.idFromName(q.get("name") ?? "g")).fetch("http://do.internal/ws", { headers: req.headers });

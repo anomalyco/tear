@@ -629,6 +629,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       if (a.kind === "redeliver") {
         const n = this.redeliver(t, a.queue);
         await this.settleNode(t, node);
+        t.worker.flush();
         this.raiseFailures(t);
         return { kind: "done", result: { redelivered: n } };
       }
@@ -664,6 +665,7 @@ export class CloudflarePlatform implements PlatformAdapter {
           () => {},
         );
         await this.settleNode(t, this.workerNode);
+        t.worker.flush();
         this.raiseFailures(t);
         if (done) return { kind: "done", result: { scheduled: event.cron, scheduledTime: event.scheduledTime } };
         t.acts += 1;
@@ -712,6 +714,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       () => {},
     );
     await this.settleNode(t, this.workerNode);
+    t.worker.flush();
     this.raiseFailures(t);
     if (finished !== null) return { kind: "done", result: (finished as { value: unknown }).value };
     t.acts += 1;
@@ -728,6 +731,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       else if (item.kind === "enqueue") await this.consume(t, item);
       else await t.runtime.run(node, () => t.worker.deliver(item), t.clock.nowNs());
       await this.settleNode(t, node);
+      t.worker.flush();
     } else {
       const d = this.doNode(t, node);
       d.scheduler.begin(schedule);
@@ -754,6 +758,7 @@ export class CloudflarePlatform implements PlatformAdapter {
               const s = d.sockets.get(item.conn)!;
               this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body: { text: auto.response } });
               await this.settleNode(t, node);
+              d.wire.flush();
               this.raiseFailures(t);
               return;
             }
@@ -771,6 +776,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         await t.runtime.run(node, () => d.wire.deliver(item), t.clock.nowNs());
       }
       await this.settleNode(t, node);
+      d.wire.flush();
     }
     this.raiseFailures(t);
   }
@@ -1256,7 +1262,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         ...(id.name === undefined ? {} : { name: id.name }),
         fetch: (input, init) => wire().request(node, input, init),
       };
-      // T71: Workers RPC — calling any custom method on the stub dispatches an RPC request through the switch & DO gate.
+      // T71: Workers RPC - calling any custom method on the stub dispatches an RPC request through the switch & DO gate.
       return new Proxy(base, {
         get(target, prop, receiver) {
           if (typeof prop !== "string" || prop in target || prop === "name" || prop === "then" || prop === "catch" || prop === "finally" || prop === "toJSON") {
