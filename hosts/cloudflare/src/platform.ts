@@ -624,6 +624,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const t = this.live();
     if (node !== this.workerNode) throw new SystemFailure("defect", `only the Worker takes actions; ${node} gets requests through the switch`);
     t.workerScheduler.begin(schedule);
+    t.worker.beginTurn();
     const a = action as WorkerAction;
     if (typeof a === "object" && a !== null && "kind" in a) {
       if (a.kind === "redeliver") {
@@ -725,6 +726,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const t = this.live();
     if (node === this.workerNode) {
       t.workerScheduler.begin(schedule);
+      t.worker.beginTurn();
       if (item === "timers") this.sendDelayed(t);
       else if (t.wsLinks.has(item.conn) && item.kind !== "request" && item.kind !== "ws-open") this.forward(t, item);
       else if (item.kind === "request" || item.kind === "ws-open") await this.workerRequest(t, item);
@@ -735,6 +737,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     } else {
       const d = this.doNode(t, node);
       d.scheduler.begin(schedule);
+      d.wire.beginTurn();
       if (item === "timers") {
         if (this.alarmDue(t, d)) {
           await this.wake(t, d);
@@ -752,21 +755,21 @@ export class CloudflarePlatform implements PlatformAdapter {
           this.liveSocketEvent(d, item);
         } else {
           // T74: Check WebSocket auto-response BEFORE waking a hibernated Durable Object!
+          let autoAnswered = false;
           if (item.kind === "ws-message" && "text" in item.body) {
             const auto = this.getAutoResponse(d);
             if (auto !== null && item.body.text === auto.request) {
               const s = d.sockets.get(item.conn)!;
               this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body: { text: auto.response } });
-              await this.settleNode(t, node);
-              d.wire.flush();
-              this.raiseFailures(t);
-              return;
+              autoAnswered = true;
             }
           }
-          // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
-          // the gate before the frame can go through it, as workerd does.
-          await this.wake(t, d);
-          this.socketEvent(d, item);
+          if (!autoAnswered) {
+            // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
+            // the gate before the frame can go through it, as workerd does.
+            await this.wake(t, d);
+            this.socketEvent(d, item);
+          }
         }
       } else {
         // A response (or frame) on the object's own outbound connection: never gated. Late traffic
@@ -832,10 +835,15 @@ export class CloudflarePlatform implements PlatformAdapter {
       for (const b of t.pendingBatches.values()) take(b.dueNs);
       const now = t.clock.nowNs();
       for (const kv of t.kv.values()) take(kv.nextExpirationNs(now));
+      if (t.worker.hasPausedPumps) take(now);
       return next;
     }
     const d = t.dos.get(node);
-    return d === undefined ? null : d.store.pendingAlarmNs();
+    if (d === undefined) return null;
+    const alarm = d.store.pendingAlarmNs();
+    if (!d.wire.hasPausedPumps) return alarm;
+    const now = t.clock.nowNs();
+    return alarm === null || now < alarm ? now : alarm;
   }
 
   evict(node: string): void {
@@ -1262,7 +1270,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         ...(id.name === undefined ? {} : { name: id.name }),
         fetch: (input, init) => wire().request(node, input, init),
       };
-      // T71: Workers RPC - calling any custom method on the stub dispatches an RPC request through the switch & DO gate.
+      // T71: Workers RPC — calling any custom method on the stub dispatches an RPC request through the switch & DO gate.
       return new Proxy(base, {
         get(target, prop, receiver) {
           if (typeof prop !== "string" || prop in target || prop === "name" || prop === "then" || prop === "catch" || prop === "finally" || prop === "toJSON") {
@@ -2033,7 +2041,7 @@ export class CloudflarePlatform implements PlatformAdapter {
    */
   private maybeCut(t: Trial): boolean {
     if (t.cutAsked || t.inflight > 0 || t.waitUntil.size > 0 || t.worker.serving > 0) return false;
-    const background = t.worker.waiting > 0 || t.runtime.quiet(this.workerNode).nextTimerNs !== null;
+    const background = t.worker.waiting > 0 || t.worker.streaming > 0 || t.runtime.quiet(this.workerNode).nextTimerNs !== null;
     if (!background) return false;
     t.cutAsked = true;
     const keep = String(t.workerNextId++);

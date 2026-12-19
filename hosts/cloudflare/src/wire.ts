@@ -31,8 +31,17 @@ function chunkBytes(chunk: unknown): Uint8Array {
   if (chunk instanceof Uint8Array) return chunk;
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
   if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  return new Uint8Array(chunk as ArrayBuffer);
+  throw new TypeError("Expected an ArrayBuffer, ArrayBufferView, or string chunk");
 }
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Per-turn limits for pumping a response body, so a synchronous pull source yields back. */
+const MAX_PUMP_READS_PER_TURN = 32;
+const MAX_PUMP_CHUNKS_PER_TURN = 32;
+const MAX_PUMP_BYTES_PER_TURN = 32 * 1024;
 
 export function bodyOf(bytes: Uint8Array): Body {
   try {
@@ -86,6 +95,15 @@ interface Inbound {
   failed: boolean;
   error: unknown;
   reader: BodyReader | null;
+  /** A reader.read() promise is in flight. */
+  reading: boolean;
+  /** Yielded after the turn's pump budget; resumed on the next beginTurn. */
+  paused: boolean;
+  /** Remainder of a chunk split at the byte budget. */
+  pending: Uint8Array | null;
+  pumpReads: number;
+  pumpChunks: number;
+  pumpBytes: number;
 }
 
 export interface WireOptions {
@@ -147,9 +165,41 @@ export class Wire {
     return n;
   }
 
+  /** Outbound responses whose stream head arrived and that haven't ended or reset. */
+  get streaming(): number {
+    let n = 0;
+    for (const out of this.outbound.values()) if (out.state === "streaming") n += 1;
+    return n;
+  }
+
   /** Inbound connections not closed yet (awaiting a response or streaming one). */
   get serving(): number {
     return this.inbound.size;
+  }
+
+  /** Response body pumps that yielded at the turn's budget and are waiting for a later turn. */
+  get hasPausedPumps(): boolean {
+    for (const inb of this.inbound.values()) {
+      if (inb.paused && inb.state !== "closed") return true;
+    }
+    return false;
+  }
+
+  /**
+   * Starts a platform turn: resets every stream's per-turn pump budget and resumes any pump that
+   * yielded after reaching the previous turn's budget.
+   */
+  beginTurn(): void {
+    if (this.dead) return;
+    for (const inb of [...this.inbound.values()]) {
+      inb.pumpReads = 0;
+      inb.pumpChunks = 0;
+      inb.pumpBytes = 0;
+      if (inb.paused && inb.state !== "closed") {
+        inb.paused = false;
+        this.pump(inb);
+      }
+    }
   }
 
   /** Records a request the node received on an inbound connection, so forwarding it carries `cf`. */
@@ -326,7 +376,13 @@ export class Wire {
         inb.reader = null;
         this.closeInbound(inb);
         inb.abort.abort(new DOMException(msg.reason || "connection reset", "AbortError"));
-        void reader?.cancel(msg.reason).catch(() => {});
+        if (reader !== null) {
+          try {
+            void reader.cancel(msg.reason).catch(() => {});
+          } catch {
+            // Already failed.
+          }
+        }
       }
       return;
     }
@@ -348,23 +404,46 @@ export class Wire {
       if (out.state !== "waiting") throw new SystemFailure("protocol", `${this.node} got a response on ${out.conn}, which isn't waiting for one`);
       const headers = webHeaders(msg.headers);
       if ("stream" in msg) {
-        out.state = "streaming";
+        let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
         const stream = new ReadableStream<Uint8Array>({
-          start: (controller) => {
-            out.controller = controller;
+          start: (c) => {
+            controller = c;
           },
           cancel: () => {
-            if (out.state === "closed") return;
+            if (out.state !== "streaming") return;
             this.closeOutbound(out);
             this.emit({ conn: out.conn, from: this.node, to: out.to, kind: "reset", reason: "cancelled" });
           },
         });
-        out.resolve(new Response(stream, { status: msg.status, headers }));
+        let res: Response;
+        try {
+          res = new Response(stream, { status: msg.status, headers });
+        } catch (err) {
+          this.closeOutbound(out);
+          try {
+            (controller as ReadableStreamDefaultController<Uint8Array> | null)?.close();
+          } catch {
+            // The controller already errored with the Response.
+          }
+          out.reject(err);
+          return;
+        }
+        out.state = "streaming";
+        out.controller = controller;
+        out.resolve(res);
+        return;
+      }
+      const body = NO_BODY_STATUS.has(msg.status) ? null : bytesOf(msg.body);
+      let res: Response;
+      try {
+        res = new Response(body, { status: msg.status, headers });
+      } catch (err) {
+        this.closeOutbound(out);
+        out.reject(err);
         return;
       }
       this.closeOutbound(out);
-      const body = NO_BODY_STATUS.has(msg.status) ? null : bytesOf(msg.body);
-      out.resolve(new Response(body, { status: msg.status, headers }));
+      out.resolve(res);
       return;
     }
     if (msg.kind === "chunk") {
@@ -443,6 +522,12 @@ export class Wire {
       failed: false,
       error: undefined,
       reader: null,
+      reading: false,
+      paused: false,
+      pending: null,
+      pumpReads: 0,
+      pumpChunks: 0,
+      pumpBytes: 0,
     };
     this.inbound.set(conn, inb);
     return inb.abort.signal;
@@ -451,6 +536,9 @@ export class Wire {
   private closeInbound(inb: Inbound): void {
     if (inb.state === "closed") return;
     inb.state = "closed";
+    inb.paused = false;
+    inb.pending = null;
+    inb.reading = false;
     this.inbound.delete(inb.conn);
   }
 
@@ -473,6 +561,7 @@ export class Wire {
         return;
       }
       headers = headerMapOf(res.headers);
+      if (res.bodyUsed) throw new TypeError("Body already used");
     } catch (err) {
       this.respondError(conn, err);
       return;
@@ -480,44 +569,144 @@ export class Wire {
     inb.state = "responding";
     inb.status = res.status;
     inb.headers = headers;
-    const body = res.body;
+    let body: ReadableStream<Uint8Array> | null;
+    try {
+      body = res.body;
+    } catch (err) {
+      this.respondError(conn, err);
+      return;
+    }
     if (body === null) {
       inb.ended = true;
       this.track(Promise.resolve().then(() => this.finishBuffered(inb)));
       return;
     }
-    const reader = body.getReader() as unknown as BodyReader;
+    let reader: BodyReader;
+    try {
+      reader = body.getReader() as unknown as BodyReader;
+    } catch (err) {
+      this.respondError(conn, err);
+      return;
+    }
     inb.reader = reader;
-    const pump = (): void => {
-      reader.read().then(
-        ({ done, value }) => {
-          if (inb.state === "closed") return;
-          if (done) {
-            inb.ended = true;
-            inb.reader = null;
-            if (inb.state === "responding") this.finishBuffered(inb);
-            return;
-          }
-          if (value !== undefined) inb.parts.push(chunkBytes(value));
-          pump();
-        },
-        (err: unknown) => {
-          if (inb.state === "closed") return;
-          // A body read failure becomes a reset at the turn's flush: after the head, or alone when
-          // nothing was sent yet (as js() does).
-          inb.failed = true;
-          inb.error = err;
-          inb.reader = null;
-        },
-      );
-    };
-    pump();
+    this.pump(inb);
+  }
+
+  private budgetLeft(inb: Inbound): boolean {
+    return inb.pumpReads < MAX_PUMP_READS_PER_TURN && inb.pumpChunks < MAX_PUMP_CHUNKS_PER_TURN && inb.pumpBytes < MAX_PUMP_BYTES_PER_TURN;
+  }
+
+  /** Appends as much of `bytes` as this turn's budget allows, holding any remainder for next turn. */
+  private appendChunk(inb: Inbound, bytes: Uint8Array): void {
+    if (bytes.length === 0) return;
+    const remaining = MAX_PUMP_BYTES_PER_TURN - inb.pumpBytes;
+    const take = Math.max(0, Math.min(bytes.length, remaining));
+    if (take === 0 || inb.pumpChunks >= MAX_PUMP_CHUNKS_PER_TURN) {
+      inb.pending = bytes;
+      return;
+    }
+    inb.parts.push(take === bytes.length ? bytes : bytes.subarray(0, take));
+    inb.pumpBytes += take;
+    inb.pumpChunks += 1;
+    if (take < bytes.length) inb.pending = bytes.subarray(take);
+  }
+
+  private failInbound(inb: Inbound, err: unknown): void {
+    if (inb.state === "closed") return;
+    inb.failed = true;
+    inb.error = err;
+    inb.paused = false;
+    inb.pending = null;
+    inb.reading = false;
+    const reader = inb.reader;
+    inb.reader = null;
+    if (reader !== null) {
+      const reason = errorMessage(err);
+      try {
+        void reader.cancel(reason).catch(() => {});
+      } catch {
+        // The reader already failed.
+      }
+    }
+  }
+
+  /** Reads the next piece of a response body within the current turn's budget. */
+  private pump(inb: Inbound): void {
+    if (this.dead || inb.state === "closed" || inb.state === "handling") return;
+    if (inb.reading || inb.paused) return;
+    const reader = inb.reader;
+    if (reader === null) return;
+    if (inb.pending !== null) {
+      if (!this.budgetLeft(inb)) {
+        inb.paused = true;
+        return;
+      }
+      const pending = inb.pending;
+      inb.pending = null;
+      this.appendChunk(inb, pending);
+      if (inb.pending !== null || !this.budgetLeft(inb)) {
+        inb.paused = true;
+        return;
+      }
+    }
+    if (!this.budgetLeft(inb)) {
+      inb.paused = true;
+      return;
+    }
+    inb.reading = true;
+    let read: Promise<{ done: boolean; value?: unknown }>;
+    try {
+      read = reader.read();
+    } catch (err) {
+      inb.reading = false;
+      this.failInbound(inb, err);
+      return;
+    }
+    Promise.resolve(read).then(
+      (res) => {
+        inb.reading = false;
+        if (this.dead || inb.state === "closed" || inb.reader !== reader) return;
+        try {
+          this.acceptRead(inb, res);
+        } catch (err) {
+          this.failInbound(inb, err);
+        }
+      },
+      (err: unknown) => {
+        inb.reading = false;
+        if (this.dead || inb.state === "closed" || inb.reader !== reader) return;
+        this.failInbound(inb, err);
+      },
+    );
+  }
+
+  private acceptRead(inb: Inbound, res: { done: boolean; value?: unknown }): void {
+    inb.pumpReads += 1;
+    if (res.done) {
+      inb.ended = true;
+      inb.reader = null;
+      inb.paused = false;
+      inb.pending = null;
+      if (inb.state === "responding") this.finishBuffered(inb);
+      return;
+    }
+    if (res.value !== undefined) {
+      const bytes = chunkBytes(res.value);
+      if (bytes.length > 0) this.appendChunk(inb, bytes);
+    }
+    if (inb.pending !== null || !this.budgetLeft(inb)) {
+      inb.paused = true;
+      return;
+    }
+    this.pump(inb);
   }
 
   /** Emits a whole response when its body ended before the turn's first stream flush. */
   private finishBuffered(inb: Inbound): void {
     if (inb.state !== "responding" || !inb.ended || inb.failed) return;
     inb.state = "closed";
+    inb.paused = false;
+    inb.pending = null;
     this.inbound.delete(inb.conn);
     this.emit({
       conn: inb.conn,
@@ -537,22 +726,26 @@ export class Wire {
    */
   flush(): void {
     if (this.dead) return;
-    for (const inb of [...this.inbound.values()]) {
+    const entries = [...this.inbound.values()];
+    // All whole responses, resets before a head, and stream heads first, in send order.
+    for (const inb of entries) {
       if (inb.state === "closed") continue;
-      if (inb.state === "responding") {
-        if (inb.ended) {
-          this.finishBuffered(inb);
-          continue;
-        }
-        if (inb.failed && inb.parts.length === 0) {
-          const reason = inb.error instanceof Error ? inb.error.message : String(inb.error);
-          this.closeInbound(inb);
-          this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "reset", reason });
-          continue;
-        }
-        inb.state = "streaming";
-        this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "response", status: inb.status, headers: inb.headers, stream: true });
+      if (inb.state !== "responding") continue;
+      if (inb.ended) {
+        this.finishBuffered(inb);
+        continue;
       }
+      if (inb.failed && inb.parts.length === 0) {
+        const reason = errorMessage(inb.error);
+        this.closeInbound(inb);
+        this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "reset", reason });
+        continue;
+      }
+      inb.state = "streaming";
+      this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "response", status: inb.status, headers: inb.headers, stream: true });
+    }
+    // Then every streaming connection's chunks and closing frame, in send order.
+    for (const inb of entries) {
       if (inb.state !== "streaming") continue;
       if (inb.parts.length > 0) {
         const body = bodyOf(concat(inb.parts));
@@ -560,11 +753,17 @@ export class Wire {
         this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "chunk", body });
       }
       if (inb.failed) {
-        const reason = inb.error instanceof Error ? inb.error.message : String(inb.error);
+        const reason = errorMessage(inb.error);
         const reader = inb.reader;
         inb.reader = null;
         this.closeInbound(inb);
-        void reader?.cancel(reason).catch(() => {});
+        if (reader !== null) {
+          try {
+            void reader.cancel(reason).catch(() => {});
+          } catch {
+            // Already failed.
+          }
+        }
         this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "reset", reason });
       } else if (inb.ended) {
         this.closeInbound(inb);
@@ -577,8 +776,17 @@ export class Wire {
   respondError(conn: string, err: unknown): void {
     const inb = this.inbound.get(conn);
     if (inb === undefined) return;
+    const reader = inb.reader;
+    inb.reader = null;
     this.closeInbound(inb);
-    const text = err instanceof Error ? err.message : String(err);
+    if (reader !== null) {
+      try {
+        void reader.cancel(errorMessage(err)).catch(() => {});
+      } catch {
+        // Already failed.
+      }
+    }
+    const text = errorMessage(err);
     this.emit({ conn, from: this.node, to: inb.from, kind: "response", status: 500, headers: { "content-type": "text/plain" }, body: { text } });
   }
 
@@ -602,8 +810,17 @@ export class Wire {
       const reader = inb.reader;
       inb.reader = null;
       inb.state = "closed";
+      inb.paused = false;
+      inb.pending = null;
+      inb.reading = false;
       if (reset) inb.abort.abort(new DOMException(reason, "AbortError"));
-      void reader?.cancel(reason).catch(() => {});
+      if (reader !== null) {
+        try {
+          void reader.cancel(reason).catch(() => {});
+        } catch {
+          // Already failed.
+        }
+      }
     }
     if (reset) for (const [conn, sock] of this.sockets) this.send({ conn, from: this.node, to: sock.to, kind: "ws-close", code: 1006, reason });
     this.sockets.clear();
