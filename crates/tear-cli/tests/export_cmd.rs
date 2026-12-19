@@ -618,6 +618,58 @@ fn pin_rejects_an_existing_directory_out_path_before_writing_the_manifest() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn pin_rejects_a_non_regular_out_target_before_writing_the_manifest() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let pins_path = project.path().join("tear.pins.json");
+    let before = std::fs::read(&pins_path).unwrap();
+    let report_socket = project.path().join("report.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&report_socket).unwrap();
+    let socket_before = std::fs::symlink_metadata(&report_socket).unwrap();
+    assert!(socket_before.file_type().is_socket());
+
+    let out = project.tear_human(&[
+        "pin",
+        "counter.tear.ts",
+        &token,
+        "--plant-bug",
+        "--id",
+        "p1",
+        "--pins",
+        "tear.pins.json",
+        "--json",
+        "--out",
+        report_socket.to_str().unwrap(),
+    ]);
+
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(
+        said(&out).contains("destination is not a regular file"),
+        "{}",
+        said(&out)
+    );
+    assert_eq!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pins file changed when --out named a non-regular file"
+    );
+    let socket_after = std::fs::symlink_metadata(&report_socket).unwrap();
+    assert!(socket_after.file_type().is_socket());
+    assert_eq!(
+        (socket_after.dev(), socket_after.ino()),
+        (socket_before.dev(), socket_before.ino()),
+        "the non-regular --out target was replaced"
+    );
+}
+
 #[test]
 fn pin_list_writes_a_nested_out_path_and_overwrites_an_existing_file() {
     let project = Project::new();

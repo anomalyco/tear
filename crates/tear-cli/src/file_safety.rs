@@ -12,10 +12,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_SYMLINK_DEPTH: usize = 40;
 
+/// Linux descriptor magic links such as `/dev/stdout -> /proc/self/fd/1` report
+/// pseudo targets like `pipe:[123]` or `socket:[456]` from readlink. They do not
+/// name filesystem paths and always describe a non-regular descriptor.
+fn is_fd_pseudo_target(target: &Path) -> bool {
+    let text = target.to_string_lossy();
+    text.starts_with("pipe:[") || text.starts_with("socket:[") || text.starts_with("anon_inode:")
+}
+
 /// Follows destination symlinks to the final target path. Relative targets resolve
 /// against the link's directory, chained links keep resolving, and a dangling link
-/// resolves to the path its target would occupy (which may not exist yet).
-fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
+/// resolves to the path its target would occupy (which may not exist yet). Returns
+/// `None` when a magic link resolves to a non-path descriptor pseudo target.
+fn resolve_symlink_target_kind(path: &Path) -> CliResult<Option<PathBuf>> {
     let mut current = path.to_path_buf();
     for _ in 0..MAX_SYMLINK_DEPTH {
         match fs::symlink_metadata(&current) {
@@ -26,6 +35,9 @@ fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
                         current.display()
                     ))
                 })?;
+                if is_fd_pseudo_target(&target) {
+                    return Ok(None);
+                }
                 current = if target.is_absolute() {
                     target
                 } else {
@@ -36,8 +48,8 @@ fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
                     parent.join(target)
                 };
             }
-            Ok(_) => return Ok(current),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Ok(_) => return Ok(Some(current)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(current)),
             Err(e) => {
                 return Err(CliError::new(format!(
                     "failed inspecting {}: {e}",
@@ -50,6 +62,16 @@ fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
         "failed resolving symlink {}: too many levels of symbolic links",
         path.display()
     )))
+}
+
+fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
+    match resolve_symlink_target_kind(path)? {
+        Some(target) => Ok(target),
+        None => Err(CliError::new(format!(
+            "failed resolving symlink {}: destination is not a regular file",
+            path.display()
+        ))),
+    }
 }
 
 /// The canonical path identity used to compare destinations before and after a
@@ -128,6 +150,12 @@ pub fn exclusive_lock(lock_path: &Path) -> CliResult<FileLock> {
 /// writable and searchable. This catches unusable paths before a command runs; a race
 /// or an I/O error during the final write can still fail after the command has run.
 pub fn preflight_write(path: &Path) -> CliResult<()> {
+    let non_regular = || {
+        CliError::new(format!(
+            "failed writing {}: destination is not a regular file",
+            path.display()
+        ))
+    };
     if path.as_os_str().is_empty() {
         return Err(CliError::new("failed writing --out path: path is empty"));
     }
@@ -150,7 +178,12 @@ pub fn preflight_write(path: &Path) -> CliResult<()> {
         cwd.join(path)
     };
     let target = match fs::symlink_metadata(&absolute) {
-        Ok(meta) if meta.file_type().is_symlink() => resolve_symlink_target(&absolute)?,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            match resolve_symlink_target_kind(&absolute)? {
+                Some(target) => target,
+                None => return Err(non_regular()),
+            }
+        }
         _ => absolute,
     };
     match fs::metadata(&target) {
@@ -162,10 +195,7 @@ pub fn preflight_write(path: &Path) -> CliResult<()> {
                 )));
             }
             if !meta.is_file() {
-                return Err(CliError::new(format!(
-                    "failed writing {}: destination is not a regular file",
-                    path.display()
-                )));
+                return Err(non_regular());
             }
         }
         Err(e)
@@ -710,6 +740,57 @@ mod tests {
         std::os::unix::fs::symlink("real/target-dir", &dir_link).unwrap();
         let err = preflight_write(&dir_link).unwrap_err();
         assert!(err.message.contains("is a directory"), "{}", err.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_write_rejects_non_regular_targets_and_links_to_them() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = tempfile::tempdir().unwrap();
+        let null_link = dir.path().join("null-link");
+        std::os::unix::fs::symlink("/dev/null", &null_link).unwrap();
+        for target in [PathBuf::from("/dev/null"), null_link] {
+            let err = preflight_write(&target).unwrap_err();
+            assert!(
+                err.message.contains("destination is not a regular file"),
+                "{}: {}",
+                target.display(),
+                err.message
+            );
+        }
+
+        let fifo = dir.path().join("out.fifo");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+
+        let socket = dir.path().join("out.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket());
+        let socket_link = dir.path().join("socket-link");
+        std::os::unix::fs::symlink("out.sock", &socket_link).unwrap();
+
+        for target in [&fifo, &socket, &socket_link] {
+            let err = preflight_write(target).unwrap_err();
+            assert!(
+                err.message.contains("destination is not a regular file"),
+                "{}: {}",
+                target.display(),
+                err.message
+            );
+        }
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        assert!(fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket());
+        assert_eq!(
+            fs::read_link(&socket_link).unwrap(),
+            PathBuf::from("out.sock")
+        );
     }
 
     #[test]

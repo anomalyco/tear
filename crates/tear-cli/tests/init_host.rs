@@ -730,6 +730,26 @@ fn init_rejects_an_unusable_out_path_before_scaffolding() {
     assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
 }
 
+#[cfg(unix)]
+#[test]
+fn init_rejects_a_non_regular_out_target_before_scaffolding() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("non-regular-out");
+    let before = std::fs::metadata("/dev/null").unwrap();
+    assert!(before.file_type().is_char_device());
+
+    let out = init(&dest, &["--out", "/dev/null"]);
+
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("destination is not a regular file"), "{text}");
+    assert!(!dest.exists(), "failed init created {}", dest.display());
+    let after = std::fs::metadata("/dev/null").unwrap();
+    assert!(after.file_type().is_char_device());
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+}
+
 #[test]
 fn init_checks_out_access_before_running_and_creates_nested_parents_on_success() {
     let temp = tempfile::tempdir().unwrap();

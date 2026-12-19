@@ -458,6 +458,17 @@ fn doctor_and_its_json_agree() {
     assert!(doc["layers"]["ts_models"]["ready"].is_boolean());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn out_preflight_rejects_piped_dev_stdout_as_non_regular() {
+    let out = run(&["doctor", "--out", "/dev/stdout"]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("destination is not a regular file"), "{text}");
+    assert!(!text.contains("not writable"), "{text}");
+    assert!(out.stdout.is_empty(), "wrote to stdout: {text}");
+}
+
 fn doctor_json_in(dir: &std::path::Path, envs: &[(&str, &str)]) -> Output {
     let mut command = Command::new(tear_bin());
     command

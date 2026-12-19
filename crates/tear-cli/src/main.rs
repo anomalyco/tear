@@ -101,6 +101,10 @@ fn dispatch(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     }
 }
 
+/// Commands that print a report and honor `--out`. Keep this list in step with
+/// `dispatch`: a new report command missing here skips the preflight. `export --pins`
+/// ignores `--out` and keeps its existing error precedence, and help never writes a
+/// report, so both skip the preflight.
 fn should_preflight_out(args: &[String]) -> bool {
     let Some(cmd) = args.first().map(String::as_str) else {
         return false;
