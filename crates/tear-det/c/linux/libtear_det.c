@@ -6028,6 +6028,57 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
     return r;
 }
 
+// vfork shares the parent stack and memory until the child execs or exits,
+// so a C wrapper frame around the syscall could be overwritten by the child.
+// On x86_64 the libc vfork wrapper pops the caller return address into a
+// register before the syscall and pushes it back afterwards; the override
+// below uses the same pattern and translates the parent result only after
+// the child has released the shared address space. Python subprocess and
+// Bun spawn use vfork, so their Popen.pid/child.pid must see the virtual pid
+// that handle_execve assigned to the child before the parent resumes.
+#if defined(__x86_64__) && defined(SYS_vfork)
+__attribute__((used, noinline, visibility("hidden")))
+long tear_vfork_parent_result(long r) {
+    if (r < 0) {
+        errno = (int)(-r);
+        return -1;
+    }
+    if (r == 0 || is_passthrough() || !g_shm) return r;
+    pid_t real_pid = (pid_t)r;
+    pid_t virt_pid = lookup_pid_map(real_pid);
+    if (virt_pid == 0) {
+        virt_pid = alloc_next_vpid();
+        register_pid_map(real_pid, virt_pid);
+    }
+    return (long)virt_pid;
+}
+#define TEAR_VFORK_STR1(x) #x
+#define TEAR_VFORK_STR(x) TEAR_VFORK_STR1(x)
+__asm__(
+    ".text\n"
+    ".globl vfork\n"
+    ".type vfork, @function\n"
+    "vfork:\n"
+    "  endbr64\n"
+    "  pop %rdi\n"
+    "  mov $" TEAR_VFORK_STR(SYS_vfork) ", %eax\n"
+    "  syscall\n"
+    "  test %rax, %rax\n"
+    "  jz 1f\n"
+    "  push %rdi\n"
+    "  sub $8, %rsp\n"
+    "  mov %rax, %rdi\n"
+    "  call tear_vfork_parent_result\n"
+    "  add $8, %rsp\n"
+    "  ret\n"
+    "1:\n"
+    "  push %rdi\n"
+    "  xor %eax, %eax\n"
+    "  ret\n"
+    ".size vfork, .-vfork\n"
+);
+#endif
+
 static pid_t det_fork_common(pid_t (*real_fn)(void)) {
     if (is_passthrough() || !g_shm) return real_fn();
     ensure_vpid();

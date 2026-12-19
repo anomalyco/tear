@@ -138,6 +138,44 @@ static int mode_underscore_fork(void) {
     return 0;
 }
 
+static int mode_vfork(int argc, char **argv) {
+    (void)argc;
+    int p[2];
+    if (pipe(p) != 0) return 2;
+    char *cargv[] = { argv[0], "--child", NULL };
+    pid_t c = vfork();
+    if (c == 0) {
+        close(p[0]);
+        dup2(p[1], STDOUT_FILENO);
+        if (p[1] != STDOUT_FILENO) close(p[1]);
+        execv(argv[0], cargv);
+        _exit(127);
+    }
+    close(p[1]);
+    char buf[256];
+    memset(buf, 0, sizeof(buf));
+    ssize_t n = read(p[0], buf, sizeof(buf) - 1);
+    close(p[0]);
+    if (n < 0) n = 0;
+    buf[n] = '\0';
+    int cv = -1, cpp = -1;
+    (void)sscanf(buf, "child_vpid=%d child_vppid=%d", &cv, &cpp);
+    pid_t pv = getpid();
+    printf("vfork parent_vpid=%d return=%d child_vpid=%d child_vppid=%d match=%d ppid_ok=%d\n",
+           (int)pv, (int)c, cv, cpp, c == cv ? 1 : 0, cpp == pv ? 1 : 0);
+    int st = 0;
+    errno = 0;
+    pid_t w = waitpid(cv, &st, 0);
+    int e = errno;
+    printf("vfork_wait child_vpid=%d ret=%d errno=%d match=%d code=%d\n",
+           cv, (int)w, e, w == cv ? 1 : 0, status_code(st));
+    if (w != cv) {
+        int st2 = 0;
+        (void)waitpid(c, &st2, 0);
+    }
+    return 0;
+}
+
 static int mode_clone(void) {
 #ifdef SYS_clone
     int p[2];
@@ -521,6 +559,7 @@ int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "";
     if (!strcmp(m, "fork")) return mode_fork();
     if (!strcmp(m, "_fork")) return mode_underscore_fork();
+    if (!strcmp(m, "vfork")) return mode_vfork(argc, argv);
     if (!strcmp(m, "clone")) return mode_clone();
     if (!strcmp(m, "rawfork")) return mode_raw_fork();
     if (!strcmp(m, "wait")) return mode_wait();
@@ -639,6 +678,11 @@ fn det_fork_and_fork_like_return_virtual_pid() {
         assert_eq!(first, second, "_Fork probe output must be deterministic");
         assert_fork_like("_fork", &first, 11);
     }
+
+    let first = run_det(&bin, "vfork");
+    let second = run_det(&bin, "vfork");
+    assert_eq!(first, second, "vfork probe output must be deterministic");
+    assert_fork_like("vfork", &first, 6);
 
     let first = run_det(&bin, "clone");
     if first.contains("clone unsupported") {
