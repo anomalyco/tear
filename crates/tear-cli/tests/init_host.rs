@@ -836,6 +836,50 @@ fn init_rejects_dot_segment_out_paths_before_scaffolding() {
     assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
 }
 
+#[cfg(unix)]
+#[test]
+fn init_rejects_symlinks_whose_target_ends_in_a_separator_before_scaffolding() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let missing_dir = temp.path().join("missing-dir");
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink("missing-dir/", &link).unwrap();
+    let dest = temp.path().join("trailing-link-out");
+    let out = init(&dest, &["--out", link.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(
+        said(&out).contains("path names a directory"),
+        "{}",
+        said(&out)
+    );
+    assert!(!dest.exists(), "failed init created {}", dest.display());
+    assert!(
+        !missing_dir.exists(),
+        "init created {}",
+        missing_dir.display()
+    );
+
+    let chain_missing = temp.path().join("chain-missing");
+    let second = temp.path().join("second-link");
+    let first = temp.path().join("first-link");
+    std::os::unix::fs::symlink("chain-missing/", &second).unwrap();
+    std::os::unix::fs::symlink("second-link", &first).unwrap();
+    let dest2 = temp.path().join("chain-link-out");
+    let out2 = init(&dest2, &["--out", first.to_str().unwrap()]);
+    assert_eq!(out2.status.code(), Some(3), "{}", said(&out2));
+    assert!(
+        said(&out2).contains("path names a directory"),
+        "{}",
+        said(&out2)
+    );
+    assert!(!dest2.exists(), "failed init created {}", dest2.display());
+    assert!(
+        !chain_missing.exists(),
+        "init created {}",
+        chain_missing.display()
+    );
+}
+
 #[test]
 fn init_checks_out_access_before_running_and_creates_nested_parents_on_success() {
     let temp = tempfile::tempdir().unwrap();

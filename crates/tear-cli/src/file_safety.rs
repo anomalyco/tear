@@ -74,6 +74,69 @@ fn path_ends_with_separator(path: &Path) -> bool {
         .is_some_and(|c| c == std::path::MAIN_SEPARATOR || (cfg!(windows) && c == '/'))
 }
 
+/// True for reserved DOS device names after Windows case folding. The name must
+/// already have had trailing dots and spaces and any extension stripped.
+fn is_reserved_dos_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    for prefix in ["COM", "LPT"] {
+        if let Some(suffix) = upper.strip_prefix(prefix) {
+            if matches!(
+                suffix,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{00b9}"
+                    | "\u{00b2}"
+                    | "\u{00b3}"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True for Windows device namespace paths (`\\.\...`, plus GLOBALROOT, Device
+/// and PIPE under the `\\?\` prefix) and reserved DOS device names in the final
+/// component. Extended `\\?\` filesystem paths such as `\\?\C:\...` stay normal
+/// file paths. This is a pure string check; classification applies it only when
+/// the host is Windows, so Unix files named NUL stay regular files.
+fn is_windows_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('/', "\\");
+    if normalized.starts_with("\\\\.\\") {
+        return true;
+    }
+    if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
+        let upper = rest.to_ascii_uppercase();
+        return upper == "GLOBALROOT"
+            || upper.starts_with("GLOBALROOT\\")
+            || upper == "DEVICE"
+            || upper.starts_with("DEVICE\\")
+            || upper == "PIPE"
+            || upper.starts_with("PIPE\\");
+    }
+    let component = normalized.rsplit('\\').next().unwrap_or("");
+    let trimmed = component.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    !stem.is_empty() && is_reserved_dos_device_name(stem)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ResolvedTarget {
     Path(PathBuf),
@@ -86,11 +149,14 @@ enum ResolvedTarget {
 /// against the link's directory, chained links keep resolving, and a dangling link
 /// resolves to the path its target would occupy (which may not exist yet). A
 /// descriptor link reports `DirectFd`, a link to a pseudo descriptor reports
-/// `Direct`, and a link target ending in a `.` or `..` segment reports
-/// `DirectorySegment`.
+/// `Direct`, and a link target ending in a separator or a `.` or `..` segment
+/// reports `DirectorySegment`.
 fn resolve_symlink_target_kind(path: &Path) -> CliResult<ResolvedTarget> {
     let mut current = path.to_path_buf();
     for _ in 0..MAX_SYMLINK_DEPTH {
+        if path_ends_with_separator(&current) {
+            return Ok(ResolvedTarget::DirectorySegment);
+        }
         if let Some(fd) = fd_link_descriptor(&current) {
             return Ok(ResolvedTarget::DirectFd(fd));
         }
@@ -105,7 +171,7 @@ fn resolve_symlink_target_kind(path: &Path) -> CliResult<ResolvedTarget> {
                 if is_fd_pseudo_target(&target) {
                     return Ok(ResolvedTarget::Direct);
                 }
-                if ends_with_dot_segment(&target) {
+                if path_ends_with_separator(&target) || ends_with_dot_segment(&target) {
                     return Ok(ResolvedTarget::DirectorySegment);
                 }
                 current = if target.is_absolute() {
@@ -138,7 +204,9 @@ fn resolve_symlink_target_kind(path: &Path) -> CliResult<ResolvedTarget> {
 
 fn resolve_symlink_target(path: &Path) -> CliResult<PathBuf> {
     match resolve_symlink_target_kind(path)? {
-        ResolvedTarget::Path(target) if ends_with_dot_segment(&target) => {
+        ResolvedTarget::Path(target)
+            if path_ends_with_separator(&target) || ends_with_dot_segment(&target) =>
+        {
             Err(CliError::new(format!(
                 "failed resolving symlink {}: path names a directory",
                 path.display()
@@ -244,6 +312,14 @@ enum WriteDestination {
 /// ending in a separator or a `.` or `..` segment are rejected as directories, and
 /// existing directories are rejected. `display_path` is used in error messages.
 fn classify_destination(path: &Path, display_path: &Path) -> CliResult<WriteDestination> {
+    classify_destination_on(path, display_path, cfg!(windows))
+}
+
+fn classify_destination_on(
+    path: &Path,
+    display_path: &Path,
+    windows: bool,
+) -> CliResult<WriteDestination> {
     let names_directory = || {
         CliError::new(format!(
             "failed writing {}: path names a directory",
@@ -259,6 +335,9 @@ fn classify_destination(path: &Path, display_path: &Path) -> CliResult<WriteDest
     if path_ends_with_separator(path) || ends_with_dot_segment(path) {
         return Err(names_directory());
     }
+    if windows && is_windows_device_path(path) {
+        return Ok(WriteDestination::Direct);
+    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -271,7 +350,7 @@ fn classify_destination(path: &Path, display_path: &Path) -> CliResult<WriteDest
         ResolvedTarget::DirectFd(fd) => Ok(WriteDestination::DirectFd(fd)),
         ResolvedTarget::Direct => Ok(WriteDestination::Direct),
         ResolvedTarget::Path(target) => {
-            if ends_with_dot_segment(&target) {
+            if path_ends_with_separator(&target) || ends_with_dot_segment(&target) {
                 return Err(names_directory());
             }
             match fs::metadata(&target) {
@@ -962,6 +1041,123 @@ mod tests {
     }
 
     #[test]
+    fn windows_device_path_classifier_matches_device_namespaces_and_dos_names() {
+        for path in [
+            "NUL",
+            "nul",
+            "NUL.txt",
+            "nul.tar.gz",
+            "CON",
+            "con.log",
+            "PRN",
+            "AUX",
+            "CLOCK$",
+            "clock$.json",
+            "CONIN$",
+            "CONOUT$",
+            "COM1",
+            "com9.log",
+            "COM\u{00b9}",
+            "LPT1",
+            "lpt9.txt",
+            "C:\\reports\\NUL",
+            "C:/reports/nul.txt",
+            "\\\\server\\share\\NUL.log",
+            "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\out.json",
+            "\\\\?\\Device\\HarddiskVolume1\\out.json",
+            "\\\\.\\pipe\\tear",
+            "//./pipe/tear",
+            "\\\\.\\NUL",
+            "NUL.",
+            "NUL ",
+            "NUL .txt",
+            "NUL...",
+            "nul..json",
+        ] {
+            assert!(
+                is_windows_device_path(Path::new(path)),
+                "expected Windows device path: {path:?}"
+            );
+        }
+        for path in [
+            "",
+            "report.json",
+            "reports/out.json",
+            "/dev/null",
+            "/proc/self/fd/1",
+            "NUL_FILE",
+            "NULL",
+            "CONSOLE",
+            "COM0",
+            "COM10",
+            "LPT0",
+            "LPT10",
+            ".NUL",
+            "C:\\reports\\out.json",
+            "\\\\?\\C:\\reports\\out.json",
+            "\\\\?\\C:\\reports\\NUL",
+            "\\\\?\\UNC\\server\\share\\out.json",
+            "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\out.json",
+        ] {
+            assert!(
+                !is_windows_device_path(Path::new(path)),
+                "expected regular path: {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_device_classification_is_enabled_only_for_windows() {
+        for path in ["NUL", "nul.txt", "NUL.", "NUL ", "\\\\.\\pipe\\tear"] {
+            let path = Path::new(path);
+            assert_eq!(
+                classify_destination_on(path, path, true).unwrap(),
+                WriteDestination::Direct,
+                "{path:?}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let regular_nul = dir.path().join("NUL");
+        assert!(matches!(
+            classify_destination_on(&regular_nul, &regular_nul, false).unwrap(),
+            WriteDestination::Atomic(target) if target == regular_nul
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_file_named_nul_stays_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("NUL");
+        preflight_write(&dest).unwrap();
+        assert!(matches!(
+            classify_destination(&dest, &dest).unwrap(),
+            WriteDestination::Atomic(_)
+        ));
+        atomic_write(&dest, b"regular file").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"regular file");
+        assert!(fs::metadata(&dest).unwrap().is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_nul_preflights_and_writes_directly() {
+        let nul = Path::new("NUL");
+        preflight_write(nul).unwrap();
+        assert_eq!(
+            classify_destination(nul, nul).unwrap(),
+            WriteDestination::Direct
+        );
+        direct_write_path(nul, b"discard").unwrap();
+        atomic_write(nul, b"discard").unwrap();
+        assert_eq!(
+            classify_destination(Path::new("nul.txt"), Path::new("nul.txt")).unwrap(),
+            WriteDestination::Direct
+        );
+        preflight_write(Path::new("\\\\.\\NUL")).unwrap();
+    }
+
+    #[test]
     fn preflight_write_rejects_directories_file_parents_and_trailing_slashes() {
         let dir = tempfile::tempdir().unwrap();
         let target_dir = dir.path().join("target");
@@ -1038,6 +1234,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_write_rejects_symlinks_whose_target_ends_in_a_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("missing/", &link).unwrap();
+        assert_eq!(
+            resolve_symlink_target_kind(&link).unwrap(),
+            ResolvedTarget::DirectorySegment
+        );
+        let err = preflight_write(&link).unwrap_err();
+        assert!(
+            err.message.contains("path names a directory"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            classify_destination(&link, &link).unwrap_err().message,
+            format!("failed writing {}: path names a directory", link.display())
+        );
+        assert!(atomic_write(&link, b"report").is_err());
+        assert!(!missing.exists());
+
+        let second = dir.path().join("second");
+        let first = dir.path().join("first");
+        std::os::unix::fs::symlink("nested/missing/", &second).unwrap();
+        std::os::unix::fs::symlink("second", &first).unwrap();
+        assert_eq!(
+            resolve_symlink_target_kind(&first).unwrap(),
+            ResolvedTarget::DirectorySegment
+        );
+        let err = preflight_write(&first).unwrap_err();
+        assert!(
+            err.message.contains("path names a directory"),
+            "{}",
+            err.message
+        );
+        assert!(atomic_write(&first, b"report").is_err());
+        assert!(!dir.path().join("nested").exists());
     }
 
     #[cfg(unix)]
