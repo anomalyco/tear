@@ -141,9 +141,9 @@ Every hook receives a `World<S>`:
 | `state` | The test's optional state, made by `state()` at open and kept in the driver process. |
 | `step` | 0 at boot, then 1, 2, … for each step. |
 | `seed`, `bug`, `nowNs` | The trial's seed, planted bug and clock. |
-| `snapshots` | Every node's snapshot at global quiet, keyed by node: `{ client: …, server: …, "do:Inventory/concert-42": … }`. |
+| `snapshots` | Every node's snapshot at global quiet, keyed by node: `{ client: …, server: …, "do:Inventory/concert-42": … }`. Statically known nodes are typed from their host's snapshot type; other node names read as `unknown`. |
 | `calls` | The calls the hosts opened at fake services that are still open, in arrival order. |
-| `events` | The events the hosts emitted during this step (`ctx.emit` and `w.emit`). |
+| `events` | The events the hosts emitted during this step (`ctx.emit`) and the test's own (`w.emit`, node `test`). |
 | `deliveries` | The messages the switch delivered during this step (during boot, for the boot check), in delivery order: `{ from, to, label, conn, kind, tNs, payload }`. `label` is the stable switch label (`server>client:chunk GET /event`); `payload` is the message in the host protocol's shape (`{ kind: "chunk", body: { text } }`). |
 | `hosts` | Each host's send handle: `w.hosts.client.send(action)`. |
 | `services` | Each declared service's reply handle: `w.services.llm.reply(call, part)`. |

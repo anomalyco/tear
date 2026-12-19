@@ -80,7 +80,7 @@ The declaration is checked when the file loads. `id` must be a non-empty string,
 | `horizonMs` | `number` | How far time moves by itself at quiet, per step. Process hosts only; default 250, and `0` holds time. |
 | `concurrency` | `number` | At least 2: up to that many actions are drawn into one step and acted in the same tick. |
 | `allowPending` | `boolean` | Sends still pending at the trial's end are OK. |
-| `hosts` | `Record<string, Host>` | Every host the test composes, by the name actions and snapshots use. |
+| `hosts` | `Record<string, Host>` | Every host the test composes, by registration key. Actions and snapshots use node names, which default to the host's key. |
 | `state` | `() => State` | Makes the optional state at open. Omit it and `w.state` is `undefined`. |
 | `choices` | `(w) => Choice<Act>[]` | What can happen now. Synchronous and read-only. An empty list ends the trial (it passes). |
 | `act` | `(w, action) => void` | Carries the action out: sends, service replies, environment changes. May update `w.state` and assert. |
@@ -131,7 +131,7 @@ export default test<Act, State>({
 });
 ```
 
-A local host's app is at `w.apps.<name>` for read-only use in `choices` and `check`. A process host's app stays in its own process; the test sees its snapshot at `w.snapshots.<name>` and its traffic in `w.deliveries`. Mixing local and process hosts in one test is refused.
+A local host's app is at `w.apps.<name>` for read-only use in `choices` and `check`. A process host's app stays in its own process; the test sees its snapshot at its node's name (`w.snapshots.<node>`) and its traffic in `w.deliveries`. Mixing local and process hosts in one test is refused.
 
 ## The world `w`
 
@@ -144,7 +144,7 @@ The same object reaches `choices`, `act`, `reply` and `check`. `choices` and `ch
 | `seed` | The trial's seed, as a `bigint`. |
 | `bug` | The planted bug this trial runs, or undefined. |
 | `nowNs` | The trial's clock, in Unix-epoch nanoseconds. |
-| `snapshots` | Every host's snapshot at quiet, by host name. Typed from each local host's `observe`. |
+| `snapshots` | Every node's snapshot at quiet, by node name (in a local test, a host's snapshot is keyed by its registration key). Typed from each host's `observe` or process host snapshot type; other names read as `unknown`. |
 | `apps` | Every local host's live app, by host name. Empty when every host runs in its own process. |
 | `calls` | The calls the app has open at its stand-in services, as of this hook. |
 | `events` | The events emitted during the current step. |
@@ -152,7 +152,7 @@ The same object reaches `choices`, `act`, `reply` and `check`. `choices` and `ch
 | `hosts` | Each host's send handle: `w.hosts.client.send(action)`. |
 | `services` | Each declared service's reply handle: `w.services.llm.reply(call, part)`. |
 | `env` | The environment's commands: `hold`, `release`, `advance`, `cut`, `restart`, `evict`. |
-| `emit` | Records an event at the current step: `w.emit(name, data?)`. |
+| `emit` | Records an event at the current step: `w.emit(name, data?)`. Its node is `test` in a process-host test, and `app`, the host process node, in a local test. |
 
 An **open call** is what a stand-in service has received:
 

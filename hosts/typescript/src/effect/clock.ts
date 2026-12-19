@@ -1,6 +1,7 @@
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
 import type { TestClock } from "effect/testing/TestClock";
 
 import { type EntrySource } from "./timeline.ts";
@@ -24,6 +25,19 @@ export const DEFAULT_EPOCH_MILLIS = 1_700_000_000_000;
 
 /** Upper bound for a virtual sleep deadline: fits signed i64 & protocol u64 (~year 2262). */
 const MAX_SLEEP_DUE_NS = (1n << 63n) - 1n;
+
+/**
+ * `TestClock.stateUnsafe` (effect 4.2+): the time in Unix milliseconds and the pending sleeps,
+ * soonest first, each with a `Latch` that opens when it wakes.
+ */
+interface SleepState {
+  stateUnsafe(): { readonly timestamp: number; readonly sleeps: ReadonlyArray<[number, Latch.Latch]> };
+}
+
+interface PendingSleep {
+  readonly dueNs: bigint;
+  readonly latch: Latch.Latch;
+}
 
 export interface EffectVirtualClockOptions {
   /** Unix milliseconds at driver time 0 (default {@link DEFAULT_EPOCH_MILLIS}). */
@@ -67,13 +81,14 @@ export function createEffectVirtualClock(
   const liveClock = Clock.Clock.defaultValue();
 
   const currentTimeNanosUnsafe = (): bigint => epochNs + driver.getNowNs();
-  const currentTimeMillisUnsafe = (): number =>
-    epochMillis + Number(driver.getNowNs() / 1_000_000n);
+  const toMillis = (ns: bigint): number => epochMillis + Number(ns / 1_000_000n);
+  const currentTimeMillisUnsafe = (): number => toMillis(driver.getNowNs());
   const startNs = driver.getNowNs();
   const originNs = opts.originNs ?? (opts.absoluteNs === true ? () => startNs : () => 0n);
   const monotonicTimeNanosUnsafe = (): bigint => driver.getNowNs() - originNs();
+  const pending = new Set<PendingSleep>();
 
-  const testClock: TestClock = {
+  const testClock: TestClock & SleepState = {
     currentTimeMillisUnsafe,
     currentTimeMillis: Effect.sync(currentTimeMillisUnsafe),
     currentTimeNanosUnsafe,
@@ -91,10 +106,17 @@ export function createEffectVirtualClock(
       return Effect.callback<void>((resume) => {
         const rawDueNs = driver.getNowNs() + deltaNs;
         const dueNs = rawDueNs > MAX_SLEEP_DUE_NS ? MAX_SLEEP_DUE_NS : rawDueNs;
+        const entry: PendingSleep = { dueNs, latch: Latch.makeUnsafe() };
+        pending.add(entry);
         const cancel = driver.registerSleep(dueNs, () => {
+          pending.delete(entry);
+          entry.latch.openUnsafe();
           resume(Effect.void);
         });
-        return Effect.sync(cancel);
+        return Effect.sync(() => {
+          pending.delete(entry);
+          cancel();
+        });
       });
     },
     adjust(duration: Duration.Input): Effect.Effect<void> {
@@ -118,6 +140,11 @@ export function createEffectVirtualClock(
         }
         yield* driver.yieldAfterAdjust();
       });
+    },
+    stateUnsafe() {
+      // A stable sort keeps sleeps due at the same time in the order they were registered.
+      const sleeps = [...pending].sort((a, b) => (a.dueNs < b.dueNs ? -1 : a.dueNs > b.dueNs ? 1 : 0));
+      return { timestamp: currentTimeMillisUnsafe(), sleeps: sleeps.map((p): [number, Latch.Latch] => [toMillis(p.dueNs), p.latch]) };
     },
     withLive<A, E, R>(eff: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
       // The live clock reads the OS clock (`Date.now`, `process.hrtime`): never under a system.

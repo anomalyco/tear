@@ -367,7 +367,8 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
     let build_env = extract_fn_body(WIN_C, "static LPVOID build_env_with_shm(");
     assert!(
         build_env.contains("BOOL inherit_on_null")
-            && build_env.contains("if (inherit_on_null && has_shm && all_req) return NULL;")
+            && build_env
+                .contains("if (inherit_on_null && has_shm && all_req && !has_seed && !has_tmode) return NULL;")
             && build_env.contains("GetEnvironmentStringsW()")
             && build_env.contains("CREATE_UNICODE_ENVIRONMENT"),
         "build_env_with_shm must materialize GetEnvironmentStringsW() with CREATE_UNICODE_ENVIRONMENT when !env && !inherit_on_null"
@@ -442,4 +443,65 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
             "Windows hook table missing {hook_entry}"
         );
     }
+}
+
+// Source-level checks for the ambient env guard mirrored into the macOS and Windows shims.
+// Those shims cannot be compiled on this Linux host; these pin the structure of the guards.
+#[test]
+fn ambient_env_refuses_to_override_existing_shm_on_macos_and_windows() {
+    let mac_init = extract_fn_body(MAC_C, "static void tear_init_once(");
+    assert!(mac_init.contains("bool existing_shm_page = false;"));
+    assert!(mac_init.contains("bool file_initialized_shm = false;"));
+    assert!(mac_init.contains(
+        "pread(fd, &magic, sizeof magic, 0) == (ssize_t)sizeof magic && magic == TEAR_SHM_MAGIC"
+    ));
+    assert!(mac_init.contains("if (!existing_shm_page && s && s[0])"));
+    assert!(mac_init.contains("s = existing_shm_page ? NULL : getenv(\"TEAR_TIMER_MODE\");"));
+    assert!(mac_init.contains("g_shm->timer_mode = g_vtimer_mode == 1 ? TEAR_TIMER_AUTO :"));
+    let mac_env = extract_fn_body(MAC_C, "static child_env_t augment_child_env(");
+    assert!(mac_env.contains("const char *child_shm_path = NULL;"));
+    assert!(mac_env.contains("bool same_shm_path = g_shm_path_saved[0] &&"));
+    assert!(mac_env.contains(
+        "(!has_shm || (child_shm_path && child_shm_path[0] && !strcmp(child_shm_path, g_shm_path_saved)))"
+    ));
+    assert!(mac_env.contains("bool strip_shm_env = !no_preload && same_shm_path;"));
+    assert!(mac_env.contains(r#"!strncmp(envp[i], "TEAR_SEED=", 10)"#));
+    assert!(mac_env.contains(r#"!strncmp(envp[i], "TEAR_TIMER_MODE=", 16)"#));
+    assert!(mac_env.contains(r#"!strncmp(envp[i], "TEAR_VIRTUAL_TIMERS=", 20)"#));
+
+    let win_map = extract_fn_body(WIN_C, "static int map_shm(");
+    assert!(win_map.contains("int existing_shm_page = 0;"));
+    assert!(win_map.contains(
+        "ReadFile(f, &magic, sizeof magic, &rd, NULL) && rd == sizeof magic && magic == TEAR_SHM_MAGIC"
+    ));
+    assert!(win_map.contains("return existing_shm_page;"));
+    let win_init = extract_fn_body(WIN_C, "static void init(");
+    assert!(win_init.contains("int existing_shm_page = map_shm();"));
+    assert!(win_init.contains("if (seed && !existing_shm_page) g_shm->seed = seed;"));
+    assert!(win_init.contains(
+        "if (!existing_shm_page && GetEnvironmentVariableW(L\"TEAR_TIMER_MODE\", tm, 32))"
+    ));
+    assert!(win_init.contains("g_shm->timer_mode = TEAR_TIMER_AUTO;"));
+    let win_env = extract_fn_body(WIN_C, "static LPVOID build_env_with_shm(");
+    assert!(WIN_C.contains("static int child_shm_path_matches_saved_w(const wchar_t *child)"));
+    assert!(WIN_C.contains("static int child_shm_path_matches_saved_a(const char *child)"));
+    assert!(win_env.contains("if (!child_shm_val) child_shm_val = p + pfx_w_len;"));
+    assert!(win_env.contains("if (!child_shm_val) child_shm_val = p + pfx_a_len;"));
+    assert!(win_env.contains(
+        "int strip_shm_env = !found_shm || child_shm_path_matches_saved_w(child_shm_val);"
+    ));
+    assert!(win_env.contains(
+        "int strip_shm_env = !found_shm || child_shm_path_matches_saved_a(child_shm_val);"
+    ));
+    assert!(win_env.contains("int dropped_shm_env = strip_shm_env && has_shm_env_entry;"));
+    assert!(win_env.contains(r#"_wcsnicmp(p, L"TEAR_SEED=", 10)"#));
+    assert!(win_env.contains(r#"_wcsnicmp(p, L"TEAR_TIMER_MODE=", 16)"#));
+    assert!(win_env.contains(r#"_strnicmp(p, "TEAR_SEED=", 10)"#));
+    assert!(win_env.contains(r#"_strnicmp(p, "TEAR_TIMER_MODE=", 16)"#));
+    assert!(win_env.contains(
+        r#"if (strip_shm_env && (_wcsnicmp(p, L"TEAR_SEED=", 10) == 0 || _wcsnicmp(p, L"TEAR_TIMER_MODE=", 16) == 0)) continue;"#
+    ));
+    assert!(win_env.contains(
+        r#"if (strip_shm_env && (_strnicmp(p, "TEAR_SEED=", 10) == 0 || _strnicmp(p, "TEAR_TIMER_MODE=", 16) == 0)) continue;"#
+    ));
 }

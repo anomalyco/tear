@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Clock, Effect } from "effect";
+import { Clock, Duration, Effect, Exit, Fiber, Latch } from "effect";
 import { TestClock } from "effect/testing";
 import {
   EffectHostScheduler,
@@ -30,6 +30,45 @@ describe("the Effect clock on tear's absolute T (B3)", () => {
     const doubled = createEffectVirtualClock(driver(() => T), 1_767_225_600_000);
     expect(new Date(doubled.currentTimeMillisUnsafe()).toISOString()).toBe("2082-01-01T00:00:00.000Z");
     expect(() => createEffectVirtualClock(driver(() => T), { absoluteNs: true, epochMillis: 5 })).toThrow(/takes no epochMillis/);
+  });
+
+  test("stateUnsafe lists pending sleeps soonest first, and drops one that wakes or is interrupted", async () => {
+    const wakes: Array<() => void> = [];
+    const clock = createEffectVirtualClock(
+      {
+        getNowNs: () => 0n,
+        advanceToNs: () => {},
+        registerSleep: (_dueNs, wake) => {
+          wakes.push(wake);
+          return () => {};
+        },
+        yieldAfterAdjust: () => Effect.void,
+      },
+      0,
+    );
+    // TestClock.stateUnsafe is effect 4.2+'s, so its type isn't in every supported version.
+    type Sleeps = ReadonlyArray<[number, Latch.Latch]>;
+    const state = () => (clock as unknown as { stateUnsafe(): { timestamp: number; sleeps: Sleeps } }).stateUnsafe();
+    const isOpen = (latch: Latch.Latch) => Exit.isSuccess(Effect.runSyncExit(latch.await));
+
+    const slow = Effect.runFork(clock.sleep(Duration.seconds(2)));
+    const first = Effect.runFork(clock.sleep(Duration.seconds(1)));
+    const tie = Effect.runFork(clock.sleep(Duration.seconds(1)));
+    await rawDelay(0);
+    const before = state();
+    expect(before.timestamp).toBe(0);
+    expect(before.sleeps.map(([at]) => at)).toEqual([1000, 1000, 2000]);
+    const [[, firstLatch], [, tieLatch], [, slowLatch]] = before.sleeps as [Sleeps[0], Sleeps[0], Sleeps[0]];
+    expect(isOpen(firstLatch)).toBe(false);
+
+    wakes[1]!();
+    await Effect.runPromise(Fiber.join(first));
+    expect(isOpen(firstLatch)).toBe(true);
+    await Effect.runPromise(Fiber.interrupt(slow));
+    expect(state().sleeps).toEqual([[1000, tieLatch]]);
+    expect(isOpen(slowLatch)).toBe(false);
+    await Effect.runPromise(Fiber.interrupt(tie));
+    expect(state().sleeps).toEqual([]);
   });
 
   test("EffectRuntime with absoluteNs: Clock, Date.now and sleeps all read T", async () => {

@@ -39,6 +39,7 @@ import {
   setFallbackHandler,
   withHandler,
 } from "./escape-watch.ts";
+import { acquireHashCaches, releaseHashCaches, seedHashes } from "./hash.ts";
 import { SEED_TAGS, SeededBytes, nodeSeed, seededRandom, seededSecureRandom, seededTracer, seededWebCrypto } from "./seeded.ts";
 
 /** One node's runtime in the current trial. */
@@ -123,7 +124,13 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
     this.trialSeed = seed;
     this.clock = clock;
     if (!this.holding) {
-      installHooks(this);
+      acquireHashCaches();
+      try {
+        installHooks(this);
+      } catch (error) {
+        releaseHashCaches();
+        throw error;
+      }
       this.holding = true;
     }
   }
@@ -137,6 +144,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
     this.clock = null;
     if (this.holding) {
       this.holding = false;
+      releaseHashCaches();
       uninstallHooks(this);
     }
   }
@@ -503,7 +511,6 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
     );
     const errors: unknown[] = [];
     const globals = new SeededBytes(seed, SEED_TAGS.globals);
-    const hashBytes = new SeededBytes(seed, SEED_TAGS.hash);
     // The state is filled in below; the handler reads it lazily.
     const holder: { n: NodeState | null } = { n: null };
     const v7 = { ms: -1, seq: 0 };
@@ -553,7 +560,6 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
           authorizedRand: (delta) => {
             if (holder.n !== null) holder.n.authorizedRandDraws += delta;
           },
-          hashRandom: () => hashBytes.double(),
           nowNs: () => clock.nowNs(),
           random: () => raw.mathRandom(),
           fill: (bytes) => {
@@ -568,6 +574,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
           },
           clear: () => false,
         };
+    seedHashes(handler, seed);
     const n: NodeState = {
       node,
       seed,

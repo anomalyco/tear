@@ -714,6 +714,244 @@ fn init_host_swift_writes_a_current_api_package() {
     let manifest2 = std::fs::read_to_string(dest2.join("Package.swift")).unwrap();
     assert!(manifest2.contains("name: \"myswifthost\""), "{manifest2}");
 }
+
+#[test]
+fn init_rejects_an_unusable_out_path_before_scaffolding() {
+    let temp = tempfile::tempdir().unwrap();
+    let blocker = temp.path().join("blocker");
+    std::fs::write(&blocker, "keep").unwrap();
+    let dest = temp.path().join("outproj1");
+    let report = blocker.join("r.json");
+
+    let out = init(&dest, &["--out", report.to_str().unwrap()]);
+
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(!dest.exists(), "failed init created {}", dest.display());
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_writes_a_non_regular_out_target_without_replacing_it() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let temp = tempfile::tempdir().unwrap();
+    let before = std::fs::metadata("/dev/null").unwrap();
+    assert!(before.file_type().is_char_device());
+
+    let dest = temp.path().join("non-regular-out");
+    let out = init(&dest, &["--out", "/dev/null"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(dest.join("package.json").is_file());
+    let after = std::fs::metadata("/dev/null").unwrap();
+    assert!(after.file_type().is_char_device());
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+
+    let link = temp.path().join("null-link");
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    let link_before = std::fs::symlink_metadata(&link).unwrap();
+    let dest2 = temp.path().join("non-regular-link-out");
+    let out2 = init(&dest2, &["--out", link.to_str().unwrap()]);
+
+    assert_eq!(out2.status.code(), Some(0), "{}", said(&out2));
+    assert!(dest2.join("package.json").is_file());
+    let link_after = std::fs::symlink_metadata(&link).unwrap();
+    assert!(link_after.file_type().is_symlink());
+    assert_eq!(
+        (link_after.dev(), link_after.ino()),
+        (link_before.dev(), link_before.ino())
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        PathBuf::from("/dev/null")
+    );
+    let after2 = std::fs::metadata("/dev/null").unwrap();
+    assert_eq!((after2.dev(), after2.ino()), (before.dev(), before.ino()));
+}
+
+#[test]
+fn init_writes_long_and_trailing_dot_report_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let long_name = "a".repeat(250);
+    let long_report = temp.path().join(&long_name);
+    let long_dest = temp.path().join("long-report");
+    let out = init(&long_dest, &["--out", long_report.to_str().unwrap()]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(long_dest.join("package.json").is_file());
+    let written: Value = serde_json::from_slice(&std::fs::read(&long_report).unwrap()).unwrap();
+    assert_eq!(written["operation"], "init", "{written}");
+    let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter(|name| name.to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+
+    let dotted_report = temp.path().join("foo.");
+    let dotted_dest = temp.path().join("dotted-report");
+    let out = init(&dotted_dest, &["--out", dotted_report.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(dotted_dest.join("package.json").is_file());
+    let written: Value = serde_json::from_slice(&std::fs::read(&dotted_report).unwrap()).unwrap();
+    assert_eq!(written["operation"], "init", "{written}");
+}
+
+#[test]
+fn init_rejects_dot_segment_out_paths_before_scaffolding() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let missing_dir = temp.path().join("dotparent");
+    let missing_dot = missing_dir.join(".");
+    let dest = temp.path().join("dotproj");
+    let out = init(&dest, &["--out", missing_dot.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(
+        said(&out).contains("path names a directory"),
+        "{}",
+        said(&out)
+    );
+    assert!(!dest.exists(), "failed init created {}", dest.display());
+    assert!(
+        !missing_dir.exists(),
+        "failed init created {}",
+        missing_dir.display()
+    );
+
+    let blocker = temp.path().join("blocker");
+    std::fs::write(&blocker, b"keep").unwrap();
+    let file_dot = blocker.join(".");
+    let dest2 = temp.path().join("dotproj2");
+    let out2 = init(&dest2, &["--out", file_dot.to_str().unwrap()]);
+    assert_eq!(out2.status.code(), Some(3), "{}", said(&out2));
+    assert!(
+        said(&out2).contains("path names a directory"),
+        "{}",
+        said(&out2)
+    );
+    assert!(!dest2.exists(), "failed init created {}", dest2.display());
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_rejects_symlinks_whose_target_ends_in_a_separator_before_scaffolding() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let missing_dir = temp.path().join("missing-dir");
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink("missing-dir/", &link).unwrap();
+    let dest = temp.path().join("trailing-link-out");
+    let out = init(&dest, &["--out", link.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(
+        said(&out).contains("path names a directory"),
+        "{}",
+        said(&out)
+    );
+    assert!(!dest.exists(), "failed init created {}", dest.display());
+    assert!(
+        !missing_dir.exists(),
+        "init created {}",
+        missing_dir.display()
+    );
+
+    let chain_missing = temp.path().join("chain-missing");
+    let second = temp.path().join("second-link");
+    let first = temp.path().join("first-link");
+    std::os::unix::fs::symlink("chain-missing/", &second).unwrap();
+    std::os::unix::fs::symlink("second-link", &first).unwrap();
+    let dest2 = temp.path().join("chain-link-out");
+    let out2 = init(&dest2, &["--out", first.to_str().unwrap()]);
+    assert_eq!(out2.status.code(), Some(3), "{}", said(&out2));
+    assert!(
+        said(&out2).contains("path names a directory"),
+        "{}",
+        said(&out2)
+    );
+    assert!(!dest2.exists(), "failed init created {}", dest2.display());
+    assert!(
+        !chain_missing.exists(),
+        "init created {}",
+        chain_missing.display()
+    );
+}
+
+#[test]
+fn init_checks_out_access_before_running_and_creates_nested_parents_on_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let report_dir = temp.path().join("new-report-dir");
+    let report = report_dir.join("nested/report.json");
+
+    // A usage error must not create the report parent directories.
+    let bad_dest = temp.path().join("bad-usage");
+    let bad = init(
+        &bad_dest,
+        &["--out", report.to_str().unwrap(), "--kind", "bogus"],
+    );
+    assert_eq!(bad.status.code(), Some(3), "{}", said(&bad));
+    assert!(
+        !bad_dest.exists(),
+        "failed init created {}",
+        bad_dest.display()
+    );
+    assert!(
+        !report_dir.exists(),
+        "usage error created {}",
+        report_dir.display()
+    );
+
+    // An unwritable report directory fails before the scaffold is created.
+    let readonly = temp.path().join("readonly");
+    std::fs::create_dir(&readonly).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&readonly).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&readonly, perms).unwrap();
+    }
+    let blocked_dest = temp.path().join("unwritable-out");
+    let readonly_report = readonly.join("report.json");
+    let blocked = init(&blocked_dest, &["--out", readonly_report.to_str().unwrap()]);
+    assert_eq!(blocked.status.code(), Some(3), "{}", said(&blocked));
+    assert!(
+        !blocked_dest.exists(),
+        "failed init created {}",
+        blocked_dest.display()
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&readonly).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&readonly, perms).unwrap();
+    }
+
+    // A usable nested destination writes the report and creates its parents.
+    let good_dest = temp.path().join("reported");
+    let out = Command::new(tear_bin())
+        .args([
+            "init",
+            good_dest.to_str().unwrap(),
+            "--out",
+            report.to_str().unwrap(),
+        ])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(good_dest.join("package.json").is_file());
+    let written: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(written["operation"], "init", "{written}");
+    assert_eq!(
+        written["directory"],
+        good_dest.to_str().unwrap(),
+        "{written}"
+    );
+}
+
 #[test]
 fn init_help_names_the_kinds_and_tear_path_refuses_a_directory_that_is_not_tear() {
     let help = Command::new(tear_bin())

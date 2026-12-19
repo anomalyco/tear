@@ -46,17 +46,17 @@
     "test": "bun test ./test",
     "test:vitest": "vitest run --config smoke/vitest.config.ts",
     "test:jest": "NODE_OPTIONS=--experimental-vm-modules jest --config smoke/jest.config.mjs",
-    "test:node": "node --test --experimental-transform-types smoke/node.smoke.ts",
-    "typecheck": "tsc --noEmit",
+    "test:node": "node --test smoke/node.smoke.ts",
+    "typecheck": "../../node_modules/.bin/tsc --noEmit",
     "conformance": "bun src/conformance-runner.ts",
     "build:wasm": "bun scripts/build-wasm.ts"
   },
   "devDependencies": {
     "@jest/globals": "30.5.2",
-    "@types/bun": "1.4.2",
-    "@types/node": "24.13.3",
+    "@types/bun": "1.5.0",
+    "@types/node": "26.6.12",
     "jest": "30.5.2",
     "typescript": "5.9.3",
-    "vitest": "5.1.0"
+    "vitest": "5.1.2"
   }
 }

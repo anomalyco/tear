@@ -62,8 +62,9 @@ wrapper files.
 
 `settings.gradle.kts` includes `:tear-host-android` only when it finds a real Android SDK — a
 directory that actually contains `platforms/` — from `-Ptear.androidSdk=<dir>`, `sdk.dir` in
-`local.properties`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, or `~/Library/Android/sdk`. The adapter
-module also has to exist on disk, so this repository builds before and after the adapter lands.
+`local.properties`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `~/Android/Sdk` or
+`~/Library/Android/sdk`. The adapter module also has to exist on disk, so this repository builds
+before and after the adapter lands.
 
 * `-Ptear.android=false` — force the adapter off (CI for the JVM artifact).
 * `-Ptear.android=true` — force it on; a missing SDK is then reported by the adapter itself.

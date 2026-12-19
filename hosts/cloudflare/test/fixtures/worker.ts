@@ -11,6 +11,11 @@ import type { DurableObjectNamespace, DurableObjectState, HibernatableWebSocket 
 /** Module state: shared by every object of a class (one isolate per class), reset with its isolate. */
 let moduleCounter = 0;
 
+/** Worker response streams the tests start, push, end or error across turns. */
+const workerStreams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+const workerStreamCancels: string[] = [];
+const workerEncoder = new TextEncoder();
+
 import { log } from "./log.ts";
 
 export { log };
@@ -107,6 +112,173 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
     case "/bg/wait-until":
       ctx.waitUntil(fetch(`${env.PAYMENTS_URL}/background`, { method: "POST", body: "wu" }).then(() => log.push("wu:done")));
       return new Response("returned");
+    case "/bg/stream": {
+      // The unawaited fetch reaches the stream head before the Worker answers its caller.
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      const reader = r.body?.getReader();
+      if (reader !== undefined) void reader.read().catch(() => {});
+      return new Response("returned");
+    }
+    case "/stream/start": {
+      const id = q.get("id") ?? "default";
+      const initial = q.get("initial");
+      const error = q.get("error");
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (error !== null) {
+            controller.error(new Error(error));
+            return;
+          }
+          workerStreams.set(id, controller);
+          if (initial !== null) controller.enqueue(workerEncoder.encode(initial));
+        },
+        cancel(reason) {
+          workerStreamCancels.push(`${id}:${String(reason)}`);
+          workerStreams.delete(id);
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
+    case "/stream/push": {
+      const id = q.get("id") ?? "default";
+      const controller = workerStreams.get(id);
+      if (controller === undefined) return new Response("no stream", { status: 404 });
+      for (const text of q.getAll("text")) controller.enqueue(workerEncoder.encode(text));
+      return new Response("pushed");
+    }
+    case "/stream/end": {
+      const id = q.get("id") ?? "default";
+      const controller = workerStreams.get(id);
+      if (controller === undefined) return new Response("no stream", { status: 404 });
+      controller.close();
+      workerStreams.delete(id);
+      return new Response("ended");
+    }
+    case "/stream/error": {
+      const id = q.get("id") ?? "default";
+      const controller = workerStreams.get(id);
+      if (controller === undefined) return new Response("no stream", { status: 404 });
+      controller.error(new Error(q.get("message") ?? "stream boom"));
+      workerStreams.delete(id);
+      return new Response("errored");
+    }
+    case "/stream/cancelled":
+      return Response.json(workerStreamCancels);
+    case "/stream/push-start": {
+      const oldId = q.get("old") ?? "default";
+      const old = workerStreams.get(oldId);
+      if (old !== undefined) old.enqueue(workerEncoder.encode(q.get("text") ?? "old"));
+      const newId = q.get("new") ?? "fresh";
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          workerStreams.set(newId, controller);
+        },
+        cancel(reason) {
+          workerStreamCancels.push(`${newId}:${String(reason)}`);
+          workerStreams.delete(newId);
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
+    case "/stream/sync": {
+      const count = Number(q.get("count") ?? "1000");
+      const size = Number(q.get("size") ?? "1");
+      let n = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (n >= count) {
+            controller.close();
+            return;
+          }
+          n += 1;
+          controller.enqueue(workerEncoder.encode("x".repeat(size)));
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/plain" } });
+    }
+    case "/stream/endless": {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(workerEncoder.encode("y"));
+        },
+        cancel(reason) {
+          workerStreamCancels.push(`endless:${String(reason)}`);
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/plain" } });
+    }
+    case "/stream/locked": {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(workerEncoder.encode("locked"));
+          controller.close();
+        },
+      });
+      const res = new Response(stream);
+      const locked = stream.getReader();
+      void locked;
+      return res;
+    }
+    case "/stream/disturbed": {
+      const res = new Response("already read");
+      await res.text();
+      return res;
+    }
+    case "/stream/bad-chunk": {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(123 as unknown as Uint8Array);
+          controller.close();
+        },
+      });
+      return new Response(stream);
+    }
+    case "/stream/bad-chunk-mid": {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(workerEncoder.encode("first"));
+          controller.enqueue(123 as unknown as Uint8Array);
+          controller.close();
+        },
+      });
+      return new Response(stream);
+    }
+    case "/service/stream-text": {
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      return new Response(await r.text());
+    }
+    case "/service/stream-reader": {
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      const reader = r.body!.getReader();
+      const decoder = new TextDecoder();
+      const chunks: string[] = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(decoder.decode(value, { stream: true }));
+      }
+      const tail = decoder.decode();
+      if (tail !== "") chunks.push(tail);
+      return Response.json({ chunks, text: chunks.join("") });
+    }
+    case "/service/stream-cancel": {
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      const reader = r.body!.getReader();
+      const { value } = await reader.read();
+      await reader.cancel("done reading");
+      return new Response(`got:${value === undefined ? "" : new TextDecoder().decode(value)}`);
+    }
+    case "/service/stream-error": {
+      const r = await fetch(`${env.PAYMENTS_URL}/stream`);
+      try {
+        await r.text();
+        return new Response("unexpected");
+      } catch (err) {
+        return new Response(`caught:${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    case "/service/stream-forward":
+      return fetch(`${env.PAYMENTS_URL}/stream`);
     case "/ws/gated": {
       const ns = env.GATED;
       return ns.get(ns.idFromName(q.get("name") ?? "g")).fetch("http://do.internal/ws", { headers: req.headers });
@@ -114,6 +286,10 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
     case "/ws/counter": {
       const ns = env.PROBE;
       return ns.get(ns.idFromName(q.get("name") ?? "w")).fetch(`http://do.internal/ws?tag=${q.get("tag") ?? "t"}`, { headers: req.headers });
+    }
+    case "/ws/probe-auto": {
+      const ns = env.PROBE;
+      return ns.get(ns.idFromName(q.get("name") ?? "a")).fetch("http://do.internal/ws-auto", { headers: req.headers });
     }
     case "/ws/live": {
       const ns = env.LIVE;
@@ -148,6 +324,11 @@ export default {
     return stub.fetch(`http://do.internal/${rest.join("/")}${url.search}`, { method: req.method, body });
   },
 
+  async scheduled(event: { cron: string }): Promise<void> {
+    const controller = workerStreams.get("scheduled");
+    if (controller !== undefined) controller.enqueue(workerEncoder.encode(`cron:${event.cron}\n\n`));
+  },
+
   async queue(batch: MessageBatch, env: Env): Promise<void> {
     for (const m of batch.messages) {
       const job = (m.body as { job: string }).job;
@@ -155,6 +336,10 @@ export default {
       if (job === "retry" && m.attempts === 1) m.retry();
       else if (job === "fail") throw new Error("job failed");
       else if (job === "kv") await env.KV.put("from-queue", m.id);
+      else if (job.startsWith("stream:")) {
+        const controller = workerStreams.get("queue");
+        if (controller !== undefined) controller.enqueue(workerEncoder.encode(job.slice("stream:".length)));
+      }
     }
   },
 };
@@ -206,6 +391,8 @@ export class Counter {
 export class Probe {
   /** In-memory only: an eviction or `abort` resets it. */
   mem = 0;
+  streamCtl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  streamCancelled: string | null = null;
 
   readonly state: DurableObjectState;
   readonly env: Env;
@@ -382,6 +569,60 @@ export class Probe {
       case "/ws": {
         const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, { serializeAttachment(v: unknown): void }] }).WebSocketPair();
         this.state.acceptWebSocket(pair[1], [url.searchParams.get("tag") ?? "t"]);
+        pair[1].serializeAttachment({ n: 0 });
+        return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: pair[0] });
+      }
+      case "/stream/start": {
+        const initial = url.searchParams.get("initial");
+        this.streamCancelled = null;
+        const stream = new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            this.streamCtl = controller;
+            if (initial !== null) controller.enqueue(workerEncoder.encode(initial));
+          },
+          cancel: (reason) => {
+            this.streamCancelled = String(reason);
+            this.streamCtl = null;
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      }
+      case "/stream/push": {
+        if (this.streamCtl === null) return new Response("no stream", { status: 404 });
+        for (const text of url.searchParams.getAll("text")) this.streamCtl.enqueue(workerEncoder.encode(text));
+        return new Response("pushed");
+      }
+      case "/stream/end":
+        this.streamCtl?.close();
+        this.streamCtl = null;
+        return new Response("ended");
+      case "/stream/error":
+        this.streamCtl?.error(new Error(url.searchParams.get("message") ?? "stream boom"));
+        this.streamCtl = null;
+        return new Response("errored");
+      case "/stream/cancelled":
+        return Response.json({ cancelled: this.streamCancelled });
+      case "/stream/sync": {
+        const count = Number(url.searchParams.get("count") ?? "1000");
+        const size = Number(url.searchParams.get("size") ?? "1");
+        let n = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (n >= count) {
+              controller.close();
+              return;
+            }
+            n += 1;
+            controller.enqueue(workerEncoder.encode("z".repeat(size)));
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/plain" } });
+      }
+      case "/ws-auto": {
+        const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, { serializeAttachment(v: unknown): void }] }).WebSocketPair();
+        this.state.acceptWebSocket(pair[1], ["auto"]);
+        const Pair = (globalThis as unknown as { WebSocketRequestResponsePair: new (request: string, response: string) => unknown }).WebSocketRequestResponsePair;
+        this.state.setWebSocketAutoResponse(new Pair("ping", "pong") as never);
         pair[1].serializeAttachment({ n: 0 });
         return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: pair[0] });
       }

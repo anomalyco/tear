@@ -123,7 +123,7 @@ The TypeScript output on this page is copied from real runs with Bun 1.4.5.
        import assert from "node:assert/strict";
        import { propTest } from "@anomaly/tear/pbt/node";
        ```
-       Run with `node --test --experimental-transform-types` (Node.js 22.7 or later) or with your own TypeScript loader.
+       Run with `node --test` (Node.js 22.18 or later strips the types itself) or with your own TypeScript loader. Node.js only erases types, so tests that use enums, namespaces or parameter properties need a loader.
      </TabItem>
    </Tabs>
 

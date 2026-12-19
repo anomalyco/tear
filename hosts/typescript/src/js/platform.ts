@@ -66,7 +66,7 @@ export interface JsContext {
   emit(name: string, data?: unknown): void;
 }
 
-export interface JsOptions<App = unknown, Action = unknown, Snap = unknown> {
+export interface JsOptions<App = unknown, Action = unknown, Snap = unknown, Name extends string = string> {
   /**
    * The engine the host process runs on: `"bun"` (the default) or `"node"`, real Node.js
    * (`TEAR_NODE`, else `node`), started with `--import @tear/host/node-loader` first.
@@ -74,8 +74,13 @@ export interface JsOptions<App = unknown, Action = unknown, Snap = unknown> {
   engine?: JsEngine;
   /** The runtime adapter (default `builtins()`, for plain apps). */
   runtime?: RuntimeAdapter;
-  /** The node's name (default: the one node tear's `open` names for this host). */
-  node?: string;
+  /**
+   * The node's name (default: the one node tear's `open` names for this host, named after its
+   * key). A name that is definitely one literal is kept in the type, so `SnapshotsOf` keys the
+   * snapshot by it; a name that may be `undefined` or is the broad `string` is not known
+   * statically, so snapshots fall back to `unknown`.
+   */
+  node?: Name;
   /**
    * The app's entry module, by path or URL: imported after the hooks are installed, once per
    * trial (a fresh module instance each time, unless `keepModules`), so its `Bun.serve` is captured. Relative paths
@@ -1501,8 +1506,18 @@ export const JS_PRELOAD = ["@tear/host/preload", "@tear/host/js"] as const;
  * a host read before it starts reports one node named after the host), its runtime, the modules
  * to preload, and how to serve them. `nodes` is there only when the host names its node.
  */
-export class JsHost<App = unknown, Action = unknown, Snap = unknown> {
+export class JsHost<App = unknown, Action = unknown, Snap = unknown, Name extends string = string> {
   readonly kind = "tear-js-host" as const;
+  /** The model's actions (type-level only; never set at runtime), read by `ActionOf`. */
+  declare readonly actionType?: Action;
+  /** The node's snapshot (type-level only; never set at runtime), read by `SnapshotsOf`. */
+  declare readonly snapshotType?: Snap;
+  /**
+   * The node's name when it fixes one: a literal, `""` when it names none, or the broad `string`
+   * when the name isn't known statically (type-level only; never set at runtime), read by
+   * `SnapshotsOf`.
+   */
+  declare readonly nodeName?: Name;
   readonly engine: JsEngine;
   readonly preload: readonly string[];
   readonly nodes?: readonly string[];
@@ -1515,7 +1530,7 @@ export class JsHost<App = unknown, Action = unknown, Snap = unknown> {
   readonly platform: () => JsPlatform<App, Action, Snap>;
   private readonly adapter: JsPlatform<App, Action, Snap>;
 
-  constructor(options: JsOptions<App, Action, Snap>) {
+  constructor(options: JsOptions<App, Action, Snap, Name>) {
     this.engine = jsEngine(options.engine);
     this.runtime = options.runtime ?? builtins();
     this.adapter = new JsPlatform({ ...options, runtime: this.runtime });

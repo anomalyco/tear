@@ -1,6 +1,6 @@
+use crate::file_safety::{atomic_write, preflight_write};
 use serde_json::{json, Value};
 use std::fmt;
-use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
@@ -158,6 +158,15 @@ pub fn extract_global_flags(raw_args: &[String]) -> CliResult<(GlobalFlags, Vec<
     Ok((flags, kept))
 }
 
+/// Checks the global `--out` destination before a command runs, so an unusable path is
+/// reported with exit 3 without the command changing anything.
+pub fn preflight_out(flags: &GlobalFlags) -> CliResult<()> {
+    match flags.out_path.as_deref() {
+        Some(path) => preflight_write(path),
+        None => Ok(()),
+    }
+}
+
 pub fn finish(res: CliResult<Outcome>, flags: &GlobalFlags) -> i32 {
     match res {
         Ok(Outcome::Help(text)) => {
@@ -176,16 +185,10 @@ pub fn finish(res: CliResult<Outcome>, flags: &GlobalFlags) -> i32 {
                     .or_insert_with(|| json!(verdict.as_str()));
             }
             if let Some(ref path) = flags.out_path {
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    if let Err(e) = fs::create_dir_all(parent) {
-                        eprintln!("error: failed creating {}: {e}", parent.display());
-                        return Verdict::Error.exit_code();
-                    }
-                }
                 match serde_json::to_vec_pretty(&json) {
                     Ok(bytes) => {
-                        if let Err(e) = fs::write(path, bytes) {
-                            eprintln!("error: failed writing {}: {e}", path.display());
+                        if let Err(e) = atomic_write(path, &bytes) {
+                            eprintln!("error: {}", e.message);
                             return Verdict::Error.exit_code();
                         }
                     }

@@ -129,7 +129,7 @@ describe("pure effect(): a direct global call during a turn fails the request, n
   });
 });
 
-describe("Effect 4.1.0's own internals under tear's layers trip nothing", () => {
+describe("Effect's own internals under tear's layers trip nothing", () => {
   test("HttpRouter (with its logger), HttpClient, Clock, Random, SecureRandom, Tracer, forkScoped and sleep", async () => {
     const Routes = HttpRouter.add(
       "POST",

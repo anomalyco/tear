@@ -193,6 +193,14 @@ try {
   assert(rIsoTest.status === 0, `isolate: "test" check failed (exit=${rIsoTest.status}):\n${rIsoTest.output}`);
   console.log(`[PASS] isolate: "test" dynamic import singleton reset verified (${rIsoTest.wallMs}ms)`);
 
+  // 4b. Run each case alone so one guard failure can't mask a successful spoof.
+  for (const name of ["direct inspector call", "forged prepareStackTrace", "forged sourceURL"]) {
+    const result = runVitest(["--config", "vitest.planted.config.ts", "test/planted/inspector-url.dst.test.ts", "-t", name]);
+    assert(result.status === 1, `${name}: expected exit 1, got ${result.status}:\n${result.output}`);
+    assert(result.output.includes("node:inspector url to inspector called directly"), `${name}: missing refusal:\n${result.output}`);
+    console.log(`[PASS] ${name} refused (exit=1)`);
+  }
+
   // 5. Planted assertion failure -> exit 1 + clean Vitest diff
   const rFail = runVitest(["--config", "vitest.planted.config.ts", "test/planted/planted-fail.dst.test.ts"]);
   assert(rFail.status === 1, `Planted fail expected exit 1, got ${rFail.status}:\n${rFail.output}`);

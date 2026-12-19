@@ -332,7 +332,7 @@ process.on("message", async (rawMsg: unknown) => {
   } finally {
     realClearInterval(keepAlive);
     if (process.connected) {
-      process.disconnect();
+      process.disconnect?.();
     }
     process.exit(sentOk ? 0 : 1);
   }

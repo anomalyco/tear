@@ -5,7 +5,7 @@
  */
 import { assert, choice, expect, test, type Choice } from "@anomaly/tear/mbt";
 import { serverHost } from "./hosts/server.ts";
-import { type WebAction, type WebSnapshot, webHost } from "./hosts/web.ts";
+import { type WebAction, webHost } from "./hosts/web.ts";
 
 type Action = { web: WebAction };
 
@@ -23,7 +23,7 @@ export default test({
   state: (): Ref => ({ said: [] }),
 
   choices: (w): Choice<Action>[] => {
-    const web = w.snapshots["web"] as WebSnapshot;
+    const web = w.snapshots["web"];
     return web.connected
       ? [choice({ web: { kind: "say", text: "hi" } }, 3), choice({ web: { kind: "say", text: "yo" } }, 3)]
       : [];
@@ -36,7 +36,7 @@ export default test({
   },
 
   check(w) {
-    const web = w.snapshots["web"] as WebSnapshot;
+    const web = w.snapshots["web"];
     const server = w.snapshots["server"] as { messages: string[] };
     assert(web.connected, "web-connected", "the page is not connected to the room");
     expect(web.messages, "web-messages").toEqual([...w.state.said]);

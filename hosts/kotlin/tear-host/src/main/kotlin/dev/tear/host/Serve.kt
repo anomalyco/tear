@@ -20,6 +20,7 @@ import dev.tear.host.wire.FailureWire
 import dev.tear.host.wire.FrameReassembler
 import dev.tear.host.wire.HostErrorKind
 import dev.tear.host.wire.LabelWire
+import dev.tear.host.wire.MAX_ID
 import dev.tear.host.wire.OpenCall
 import dev.tear.host.wire.ReplyCodec
 import dev.tear.host.wire.ReplyError
@@ -32,6 +33,7 @@ import dev.tear.host.wire.WireProtocolException
 import dev.tear.host.wire.WireRequest
 import dev.tear.host.wire.encodeChunkedFrame
 import dev.tear.host.wire.validateCover
+import java.io.IOException
 
 /** What tear's open tells a trial: the seed, the clock, the services and the directories. */
 internal data class OpenParams(
@@ -94,6 +96,9 @@ internal interface Trial {
     fun takeDecisions(): StreamDecisions
 
     fun nextTimerNs(): ULong?
+
+    /** The trial's clock now, including any time its own clock moved ahead of a request. */
+    fun currentNowNs(): ULong
 
     fun close()
 }
@@ -184,9 +189,14 @@ internal class GenericTrial<S>(
         val before = progress()
         val beforeTimer = clock.nextTimerNs()
         val world = world(step)
-        val choices = test.choices(world)
+        val choices = try {
+            test.choices(world)
+        } catch (error: Throwable) {
+            recorder.takeError()
+            throw error
+        }
         state = world.state
-        recorder.error?.let { throw TestFailure(it) }
+        recorder.takeError()?.let { throw TestFailure(it) }
         if (progress() > before || clock.nextTimerNs() != beforeTimer) {
             throw HostError.settleDidWork("the app did work while its choices were read")
         }
@@ -209,11 +219,12 @@ internal class GenericTrial<S>(
         } catch (error: Throwable) {
             state = world.state
             recorder.end()
+            recorder.takeError()
             throw error
         }
         state = world.state
         recorder.end()
-        recorder.error?.let { throw TestFailure(it) }
+        recorder.takeError()?.let { throw TestFailure(it) }
         val recorded = ArrayList(recorder.commands)
         recorder.commands.clear()
         checkCommandOrder(recorded, concurrent = false)
@@ -255,11 +266,12 @@ internal class GenericTrial<S>(
         } catch (error: Throwable) {
             state = world.state
             recorder.end()
+            recorder.takeError()
             throw error
         }
         state = world.state
         recorder.end()
-        recorder.error?.let { throw TestFailure(it) }
+        recorder.takeError()?.let { throw TestFailure(it) }
         val recorded = ArrayList(recorder.commands)
         recorder.commands.clear()
         checkCommandOrder(recorded, concurrent = true)
@@ -389,6 +401,8 @@ internal class GenericTrial<S>(
         return earliest
     }
 
+    override fun currentNowNs(): ULong = maxOf(now, clock.nowNs)
+
     override fun close() {
         for ((name, _) in entries.asReversed()) {
             val app = apps.remove(name) ?: continue
@@ -409,6 +423,7 @@ internal class GenericTrial<S>(
         }
         this.calls = calls
         if (nowNs > now) now = nowNs
+        if (clock.nowNs > now) now = clock.nowNs
         advanceClock()
     }
 
@@ -476,6 +491,7 @@ internal class GenericTrial<S>(
             try {
                 test.reply(world, sent, reply)
             } catch (failure: TestFailure) {
+                recorder.takeError()
                 val tag = actionTag(sent.action) ?: sent.host
                 val wire = failure.wire
                 throw TestFailure(
@@ -490,12 +506,14 @@ internal class GenericTrial<S>(
                     ),
                 )
             } catch (error: HostError) {
+                recorder.takeError()
                 if (error.kind == HostErrorKind.DEFECT && error.message == COLLECT_ONLY_IN_CHECK) throw error
                 throw HostError(
                     error.kind,
                     "reply to " + sent.host + " (sent in step " + sent.step + "): " + (error.message ?: ""),
                 )
             } catch (error: Throwable) {
+                recorder.takeError()
                 throw HostError(
                     HostErrorKind.DEFECT,
                     "reply to " + sent.host + " (sent in step " + sent.step + "): " + messageOf(error),
@@ -503,17 +521,23 @@ internal class GenericTrial<S>(
             }
             state = world.state
         }
-        recorder.error?.let { throw TestFailure(it) }
+        recorder.takeError()?.let { throw TestFailure(it) }
     }
 
     private fun checkOn(step: Int) {
         beginSchedulers(null)
         labels.beginCheck()
+        recorder.takeError()
         val before = progress()
         val beforeTimer = clock.nextTimerNs()
         val world = world(step, inCheck = true)
-        test.check(world)
-        recorder.error?.let { throw TestFailure(it) }
+        try {
+            test.check(world)
+        } catch (error: Throwable) {
+            recorder.takeError()
+            throw error
+        }
+        recorder.takeError()?.let { throw TestFailure(it) }
         if (progress() > before || clock.nextTimerNs() != beforeTimer) {
             throw HostError.settleDidWork("the app did work while it was checked")
         }
@@ -714,8 +738,13 @@ internal class ServeLoop(
                 RequestCodec.decodeReassembled(frame)
             } catch (error: WireProtocolException) {
                 val id = error.requestId
-                if (id != null) {
-                    send(bareFailure(id, HostErrorKind.PROTOCOL, messageOf(error)))
+                if (id != null && id in 0..MAX_ID) {
+                    try {
+                        send(bareFailure(id, HostErrorKind.PROTOCOL, messageOf(error)))
+                    } catch (sendError: Throwable) {
+                        complain(sendError)
+                        return false
+                    }
                 }
                 complain(error)
                 return false
@@ -1083,24 +1112,26 @@ internal class ServeLoop(
         commands: List<CommandWire> = emptyList(),
         events: Boolean = true,
         decisions: Boolean = true,
-        parts: ReplyParts = finish(open, events, decisions),
+        parts: ReplyParts? = null,
         labels: List<LabelWire> = emptyList(),
     ) {
+        open.nowNs = maxOf(open.nowNs, open.trial.currentNowNs())
+        val resolved = parts ?: finish(open, events, decisions)
         var final = outcome
-        val failure = parts.failure
+        val failure = resolved.failure
         if (failure != null && (final is ReplyOutcome.Result || final is ReplyOutcome.Plain)) {
             final = failureOutcome(failure)
         }
         val payload = ReplyPayload(
             outcome = final,
-            nextTimerNs = parts.nextTimerNs,
-            timers = mapOf(open.node to parts.nextTimerNs),
-            events = parts.events,
-            decisions = parts.decisions,
+            nextTimerNs = resolved.nextTimerNs,
+            timers = mapOf(open.node to resolved.nextTimerNs),
+            events = resolved.events,
+            decisions = resolved.decisions,
             commands = commands,
             labels = if (final is ReplyOutcome.Failed) emptyList() else labels,
             nowNs = open.nowNs,
-            state = parts.state,
+            state = resolved.state,
         )
         val frame = try {
             ReplyCodec.encode(id, payload)
@@ -1111,7 +1142,7 @@ internal class ServeLoop(
                     outcome = ReplyOutcome.Failed(
                         ReplyError(HostErrorKind.PROTOCOL, "the reply couldn't be encoded: " + messageOf(error)),
                     ),
-                    timers = mapOf(open.node to parts.nextTimerNs),
+                    timers = mapOf(open.node to resolved.nextTimerNs),
                     nowNs = open.nowNs,
                 ),
             )
@@ -1124,6 +1155,7 @@ internal class ServeLoop(
      * reply fails with it even when the request's own hook already succeeded.
      */
     private fun finish(open: Session, events: Boolean, decisions: Boolean): ReplyParts {
+        open.nowNs = maxOf(open.nowNs, open.trial.currentNowNs())
         var failure: Throwable? = null
         fun note(error: Throwable) {
             if (failure == null) failure = error
@@ -1258,13 +1290,14 @@ private fun <S> eraseTest(test: TearTest<S>, info: TestInfo): ErasedTest =
  *
  * The channel is chosen in the protocol's order (see [Transports]); stdio is untouched on every
  * path but the last. The process is never exited and stdout is never redirected, so an embedded
- * host (an instrumentation test, say) keeps its own log and lifetime.
+ * host (an instrumentation test, say) keeps its own log and lifetime. A clean hang-up returns;
+ * a broken channel or protocol throws an [IOException], so an uncaught call fails the process.
  */
 public fun serveTests(tests: List<TearTest<*>>) {
     val erased = eraseAll(tests)
     val side = Transports.openEnvironment()
     try {
-        ServeLoop(
+        val served = ServeLoop(
             erased,
             { side.readLine() },
             { frame ->
@@ -1272,6 +1305,7 @@ public fun serveTests(tests: List<TearTest<*>>) {
                 side.flush()
             },
         ).run()
+        if (!served) throw IOException("the host protocol ended with an error")
     } finally {
         runCatching { side.close() }
     }
@@ -1285,18 +1319,17 @@ public fun <S> serveTests(vararg tests: TearTest<S>): Unit = serveTests(tests.to
 
 /**
  * Serves the tests over any line source and frame sink, in memory: the form a test drives a
- * host with, and what [serveTests] runs on a real channel.
+ * host with, and what [serveTests] runs on a real channel. Returns true after a clean end of
+ * input, false after reporting a channel or protocol error.
  */
 public fun serveTestsOn(
     tests: List<TearTest<*>>,
     readLine: () -> String?,
     write: (String) -> Unit,
-) {
-    ServeLoop(eraseAll(tests), readLine, write).run()
-}
+): Boolean = ServeLoop(eraseAll(tests), readLine, write).run()
 
-/** Serves one test over any line source and frame sink. */
-public fun serveTestsOn(test: TearTest<*>, readLine: () -> String?, write: (String) -> Unit): Unit =
+/** Serves one test over any line source and frame sink; returns false after a protocol error. */
+public fun serveTestsOn(test: TearTest<*>, readLine: () -> String?, write: (String) -> Unit): Boolean =
     serveTestsOn(listOf(test), readLine, write)
 
 /**
@@ -1313,7 +1346,8 @@ public fun dialedHostName(env: (String) -> String? = { System.getenv(it) }): Str
  *
  * This is the embedding path: an Android instrumentation test, a desktop app, or a host started
  * by hand against `tear test --listen`. It never exits the process and closes the connection when
- * tear hangs up or the loop stops.
+ * tear hangs up or the loop stops. A clean hang-up returns; a broken channel or protocol throws an
+ * [IOException].
  */
 public fun connectAndServe(
     tests: List<TearTest<*>>,
@@ -1325,7 +1359,7 @@ public fun connectAndServe(
     val erased = eraseAll(tests)
     val side = Transports.dial(target, hostName, sendHello, token)
     try {
-        ServeLoop(
+        val served = ServeLoop(
             erased,
             { side.readLine() },
             { frame ->
@@ -1333,6 +1367,7 @@ public fun connectAndServe(
                 side.flush()
             },
         ).run()
+        if (!served) throw IOException("the host protocol ended with an error")
     } finally {
         runCatching { side.close() }
     }
@@ -1362,7 +1397,8 @@ public class TearHostClient(public val tests: List<TearTest<*>>) {
 
     /**
      * Connects to [target] and serves until tear hangs up or [stop] is called. The hello carries
-     * [token] when given, else `TEAR_SOCKET_TOKEN` from the environment.
+     * [token] when given, else `TEAR_SOCKET_TOKEN` from the environment. A clean hang-up returns;
+     * a broken channel or protocol throws an [IOException].
      */
     public fun connectAndServe(
         target: String,
@@ -1375,7 +1411,7 @@ public class TearHostClient(public val tests: List<TearTest<*>>) {
         val connection = Transports.dial(target, hostName, sendHello, token)
         side = connection
         try {
-            ServeLoop(
+            val served = ServeLoop(
                 erased,
                 {
                     if (stopped) {
@@ -1390,10 +1426,16 @@ public class TearHostClient(public val tests: List<TearTest<*>>) {
                     }
                 },
                 { frame ->
-                    connection.write(frame)
-                    connection.flush()
+                    try {
+                        connection.write(frame)
+                        connection.flush()
+                    } catch (error: IOException) {
+                        // stop() closes the connection under the writer; that's an ending, not a fault.
+                        if (!stopped) throw error
+                    }
                 },
             ).run()
+            if (!served && !stopped) throw IOException("the host protocol ended with an error")
         } finally {
             side = null
             runCatching { connection.close() }

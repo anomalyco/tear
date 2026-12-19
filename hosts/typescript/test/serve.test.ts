@@ -229,22 +229,12 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect((outcome(refused[0]!) as { error: { message: string } }).error.message).toContain("not a local host");
   });
 
-  test("an open naming its node with half a character fails as protocol, and close still answers", async () => {
-    // tear never sends one, but `JSON.parse` takes `"\ud83d"`; the reply's timers are keyed by that name.
+  test("an open naming its node with half a character is refused by strict JSON decoding", async () => {
+    // tear never sends one, and a lone surrogate escape is not protocol JSON.
     const t = { kind: "tear-test", id: "t1", hosts: { app: counter() }, choices: () => [] } as const;
     const cut = open(1, { test: "t1", nodes: ["app"] }).replace('"nodes":["app"]', '"nodes":["\\ud83d"]');
     expect(cut).toContain('"nodes":["\\ud83d"]');
-    const got = await run([t], [cut, close(2)]);
-    expect(got.map((r) => [r.id, r.ok])).toEqual([
-      [1, false],
-      [2, true],
-    ]);
-    expect(outcome(got[0]!)).toEqual({
-      error: {
-        kind: "protocol",
-        message: 'the reply couldn\'t be encoded: an app key holds half a character (a lone surrogate) and can\'t be sent as JSON: "\\ud83d"',
-      },
-    });
+    await expect(run([t], [cut, close(2)])).rejects.toThrow(/lone leading surrogate/);
   });
 
   test("an action sends to its host, runs reply once, and the act reply carries the commands", async () => {

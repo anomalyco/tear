@@ -13,7 +13,7 @@ const ext = process.platform === "win32" ? ".exe" : "";
 const tear = [process.env["TEAR_BIN"], `${root}target/release/tear${ext}`, `${root}target/debug/tear${ext}`].find((p) => p !== undefined && existsSync(p));
 const booking = fileURLToPath(new URL("../booking.system.ts", import.meta.url));
 
-function run(...args: string[]): { code: number; out: string } {
+function run(...args: string[]): { code: number | null; out: string } {
   const p = Bun.spawnSync([tear!, "test", booking, ...args], { stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode, out: p.stdout.toString() + p.stderr.toString() };
 }

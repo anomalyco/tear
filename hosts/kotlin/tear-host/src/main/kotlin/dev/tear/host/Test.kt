@@ -100,6 +100,13 @@ internal class Recorder {
         if (error == null) error = failure
     }
 
+    /** Takes the first failure recorded since the last take, clearing it so it can't leak. */
+    internal fun takeError(): FailureWire? {
+        val failure = error
+        error = null
+        return failure
+    }
+
     internal fun actOnly(what: String): Boolean {
         if (mode == Mode.ACT) return true
         fail(FailureWire(name = "act", message = what + " is only for act"))

@@ -259,6 +259,11 @@ describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/je
 });
 
 describe("Adapter replay commands are scoped to the failing test (§12.2)", () => {
+  // Bun 1.5 exposes its own testPath through expect.getState(). The synthetic Vitest
+  // host here has no file. The file-scoped cases below supply one explicitly.
+  const vitestWithoutFile = (host: Parameters<typeof createVitestPropTest>[0]) =>
+    createVitestPropTest(host, () => undefined);
+
   const runFailingProperty = async (
     factory: (host: any) => VitestPropTestFn | JestPropTestFn,
     name: string,
@@ -338,7 +343,7 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
     const name = "fails on a+b (and 'quotes')";
     const filter = " -t 'fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
     expect(await runFailingProperty(createBunPropTest, name)).toContain("bun test" + filter);
-    expect(await runFailingProperty(createVitestPropTest, name)).toContain(
+    expect(await runFailingProperty(vitestWithoutFile, name)).toContain(
       "npx vitest run" + filter,
     );
     expect(await runFailingProperty(createJestPropTest, name)).toContain("npx jest" + filter);
@@ -371,7 +376,7 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
   test("every adapter prints a shell-quoted, escaped, end-anchored filter for arbitrary names", async () => {
     const adapters = [
       { base: "bun test", flag: "-t", make: createBunPropTest },
-      { base: "npx vitest run", flag: "-t", make: createVitestPropTest },
+      { base: "npx vitest run", flag: "-t", make: vitestWithoutFile },
       { base: "npx jest", flag: "-t", make: createJestPropTest },
       { base: "node --test", flag: "--test-name-pattern", make: createNodePropTest },
     ] as const;

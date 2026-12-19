@@ -1050,6 +1050,26 @@ fn det_exec_validates_windows_program_before_touching_shm_and_runs_batch_files()
 }
 
 #[test]
+fn tear_det_env_rejects_dot_segment_out_before_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"keep").unwrap();
+    let report = blocker.join(".");
+
+    let out = Command::new(tear_bin())
+        .args(["det", "env", "--out", report.to_str().unwrap()])
+        .output()
+        .expect("run tear det env");
+
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("path names a directory"), "{stderr}");
+    assert!(!stderr.contains("failed inspecting"), "{stderr}");
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+}
+
+#[test]
 fn tear_det_help_lists_rust_and_swift_engines() {
     for args in [&["det", "--help"][..], &["det", "env", "--help"][..]] {
         let out = Command::new(tear_bin())
@@ -1192,4 +1212,130 @@ fn det_exec_supports_timer_mode_flag_and_standalone_timers() {
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "TIMER_FIRED");
     }
+}
+
+#[test]
+fn det_exec_existing_shm_timer_mode_is_page_backed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shm_path = dir.path().join("timer_mode_page.shm");
+    let shm_arg = shm_path.to_str().expect("utf8 shm path");
+    #[cfg(not(windows))]
+    let ok_cmd: &[&str] = &["true"];
+    #[cfg(windows)]
+    let ok_cmd: &[&str] = &["cmd", "/C", "exit", "0"];
+
+    let create = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--shm",
+            shm_arg,
+            "--timer-mode",
+            "external",
+            "--no-namespaces",
+            "--",
+        ])
+        .args(ok_cmd)
+        .status()
+        .expect("create shm with external timer mode");
+    assert!(create.success());
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path)
+            .expect("open created shm")
+            .timer_mode(),
+        tear_det::TimerMode::External,
+        "fresh SHM must store the requested timer mode"
+    );
+
+    #[cfg(unix)]
+    let probe = |extra: &[&str]| -> String {
+        let mut cmd = Command::new(tear_bin());
+        cmd.args(["det", "exec", "--shm", shm_arg]);
+        cmd.args(extra);
+        cmd.args([
+            "--no-namespaces",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf %s "${TEAR_TIMER_MODE-UNSET}""#,
+        ]);
+        let out = cmd.output().expect("run timer mode probe");
+        assert!(
+            out.status.success(),
+            "timer mode probe {extra:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 probe stdout")
+    };
+
+    #[cfg(unix)]
+    assert_eq!(
+        probe(&["--timer-mode", "off"]),
+        "off",
+        "explicit --timer-mode off must reach the child environment"
+    );
+    #[cfg(not(unix))]
+    {
+        let status = Command::new(tear_bin())
+            .args([
+                "det",
+                "exec",
+                "--shm",
+                shm_arg,
+                "--timer-mode",
+                "off",
+                "--no-namespaces",
+                "--",
+            ])
+            .args(ok_cmd)
+            .status()
+            .expect("run det exec with explicit off timer mode");
+        assert!(status.success());
+    }
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path)
+            .expect("open shm after off")
+            .timer_mode(),
+        tear_det::TimerMode::Off,
+        "explicit --timer-mode off must update an existing external SHM page"
+    );
+
+    #[cfg(unix)]
+    assert_eq!(
+        probe(&["--timer-mode", "external"]),
+        "external",
+        "explicit --timer-mode external must reach the child environment"
+    );
+    #[cfg(not(unix))]
+    {
+        let status = Command::new(tear_bin())
+            .args([
+                "det",
+                "exec",
+                "--shm",
+                shm_arg,
+                "--timer-mode",
+                "external",
+                "--no-namespaces",
+                "--",
+            ])
+            .args(ok_cmd)
+            .status()
+            .expect("run det exec with explicit external timer mode");
+        assert!(status.success());
+    }
+    assert_eq!(
+        tear_det::TearShm::open(&shm_path)
+            .expect("open shm after external")
+            .timer_mode(),
+        tear_det::TimerMode::External,
+        "explicit --timer-mode external must update an existing off SHM page"
+    );
+
+    #[cfg(unix)]
+    assert_eq!(
+        probe(&[]),
+        "external",
+        "without --timer-mode an existing SHM must use its stored timer mode"
+    );
 }

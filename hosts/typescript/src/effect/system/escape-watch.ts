@@ -10,11 +10,13 @@
  *   even if the app swallows the throw. Watched: the wall clock (`Date`, `performance.now`,
  *   `performance.timeOrigin`, `process.hrtime`, `Bun.nanoseconds`), timers, `MessageChannel`,
  *   randomness (`Math.random`, `crypto`, `node:crypto`, `Bun.randomUUIDv7`) and the network
- *   (`fetch`, `WebSocket`, `XMLHttpRequest`, `node:http`). Effect's own `Hash.random` (hashing a
- *   `Ref` or a function) is served from a seeded stream instead;
+ *   (`fetch`, `WebSocket`, `XMLHttpRequest`, `node:http`);
  * - a **patching** handler (`effect({ patchBuiltins: true })`): the call goes to the node's virtual
  *   clock, seed, timers and switch `fetch`, the same ones its Effect layers use;
  * - nobody (between requests, or tear's own machinery): the original global, untouched.
+ *
+ * Effect's identity hashes draw from a separate seeded stream at the cache (see `hash.ts`).
+ * Application calls to `Math.random`, including custom hash methods, follow the usual rules.
  *
  * The table is reference-counted: the first holder saves every descriptor it replaces, the last
  * one restores them, so nothing outlives the runtimes that use it.

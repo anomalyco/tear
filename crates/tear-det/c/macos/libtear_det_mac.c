@@ -435,12 +435,14 @@ static void tear_init_once(void) {
 
     simulate_sip_strip_of_this_image();
 
+    bool existing_shm_page = false;
     const char *shm_path = getenv("TEAR_SHM_PATH");
     if (shm_path && shm_path[0]) {
         strlcpy(g_shm_path_saved, shm_path, sizeof g_shm_path_saved);
         int fd = open(shm_path, O_RDWR | O_CREAT, 0600);
         if (fd >= 0) {
             struct stat st;
+            bool file_initialized_shm = false;
             if (fstat(fd, &st) == 0) {
                 g_shm_dev = st.st_dev;
                 g_shm_ino = st.st_ino;
@@ -453,19 +455,25 @@ static void tear_init_once(void) {
                         if (init_buf.vtid_alloc == 0) init_buf.vtid_alloc = 1;
                     }
                     pwrite(fd, &init_buf, sizeof init_buf, 0);
+                } else {
+                    uint64_t magic = 0;
+                    if (pread(fd, &magic, sizeof magic, 0) == (ssize_t)sizeof magic && magic == TEAR_SHM_MAGIC) {
+                        file_initialized_shm = true;
+                    }
                 }
             }
             void *p = mmap(NULL, sizeof(tear_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             close(fd);
             if (p != MAP_FAILED) {
                 g_shm = (tear_shm_t *)p;
+                existing_shm_page = file_initialized_shm;
                 shim_claim_page();
             }
         }
     }
 
     const char *s = getenv("TEAR_SEED");
-    if (s && s[0]) {
+    if (!existing_shm_page && s && s[0]) {
         uint64_t sv = strtoull(s, NULL, 0);
         if (sv) g_shm->seed = sv;
     }
@@ -546,12 +554,14 @@ static void tear_init_once(void) {
     if (getenv("TEAR_CFPROXY_HOOK")) g_cfproxy_hook = true;
     if (getenv("TEAR_SINGLE_WORKER")) g_single_worker = true;
 
-    s = getenv("TEAR_TIMER_MODE");
-    if (!s || !s[0]) s = getenv("TEAR_VIRTUAL_TIMERS");
+    s = existing_shm_page ? NULL : getenv("TEAR_TIMER_MODE");
+    if (!existing_shm_page && (!s || !s[0])) s = getenv("TEAR_VIRTUAL_TIMERS");
     if (s && s[0]) {
         if (!strcmp(s, "1") || !strcmp(s, "auto") || !strcmp(s, "idle")) g_vtimer_mode = 1;
         else if (!strcmp(s, "2") || !strcmp(s, "external")) g_vtimer_mode = 2;
         else g_vtimer_mode = 0;
+        g_shm->timer_mode = g_vtimer_mode == 1 ? TEAR_TIMER_AUTO :
+                            g_vtimer_mode == 2 ? TEAR_TIMER_EXTERNAL : TEAR_TIMER_OFF;
     } else if (g_shm->timer_mode == TEAR_TIMER_AUTO) {
         g_vtimer_mode = 1;
     } else if (g_shm->timer_mode == TEAR_TIMER_EXTERNAL) {
@@ -2554,9 +2564,13 @@ static child_env_t augment_child_env(const char *prog, char *const envp[]) {
     size_t n = 0;
     bool has_dyld = false, has_shm = false, has_strict = false, has_allow = false, has_data = false, has_shared = false, has_ossl = false;
     bool has_tz = false, has_lc_all = false, has_lang = false, has_ossl_ia32 = false, has_ossl_arm = false, has_swift_hash = false;
+    const char *child_shm_path = NULL;
     while (envp && envp[n]) {
         if (!strncmp(envp[n], "DYLD_INSERT_LIBRARIES=", 22)) has_dyld = true;
-        else if (!strncmp(envp[n], "TEAR_SHM_PATH=", 14)) has_shm = true;
+        else if (!strncmp(envp[n], "TEAR_SHM_PATH=", 14)) {
+            has_shm = true;
+            if (!child_shm_path) child_shm_path = envp[n] + 14;
+        }
         else if (!strncmp(envp[n], "TEAR_NET_STRICT=", 16)) has_strict = true;
         else if (!strncmp(envp[n], "TEAR_ALLOW_LOOPBACK_PORTS=", 26)) has_allow = true;
         else if (!strncmp(envp[n], "TEAR_DATA_DIR=", 14)) has_data = true;
@@ -2572,11 +2586,17 @@ static child_env_t augment_child_env(const char *prog, char *const envp[]) {
     }
     char **out = (char **)calloc(n + 32, sizeof(char *));
     if (!out) { ce.envp = (char **)envp; return ce; }
+    bool same_shm_path = g_shm_path_saved[0] &&
+        (!has_shm || (child_shm_path && child_shm_path[0] && !strcmp(child_shm_path, g_shm_path_saved)));
+    bool strip_shm_env = !no_preload && same_shm_path;
     size_t k = 0;
     for (size_t i = 0; i < n; i++) {
         if (!strncmp(envp[i], "TEAR_PARENT_VPID=", 17)) continue;
         if (!strncmp(envp[i], "TEAR_SAVED_DYLD_INSERT=", 23)) continue;
         if (!strncmp(envp[i], "TZDIR=", 6)) continue;
+        if (strip_shm_env && (!strncmp(envp[i], "TEAR_SEED=", 10) ||
+                              !strncmp(envp[i], "TEAR_TIMER_MODE=", 16) ||
+                              !strncmp(envp[i], "TEAR_VIRTUAL_TIMERS=", 20))) continue;
         if (no_preload && (!strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) || !strncmp(envp[i], "TEAR_SHM_PATH=", 14) || !strncmp(envp[i], "TEAR_DET_LIB=", 13))) continue;
         if (sim_sip_strip && !strncmp(envp[i], "DYLD_", 5)) continue;
         out[k++] = envp[i];

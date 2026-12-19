@@ -89,8 +89,6 @@ export interface TimeHandler {
   authorizedRand?(delta: bigint): void;
   /** Records an uncaught synchronous error thrown inside a queueMicrotask callback. */
   onMicrotaskError?(err: unknown): void;
-  /** Watch mode: a seeded double for Effect's `Hash.random` (hashing a `Ref`, a function). */
-  hashRandom?(): number;
   // Patch mode: the node's clock, timers and seeded streams.
   /** Virtual now, Unix-epoch nanoseconds. */
   nowNs(): bigint;
@@ -645,14 +643,6 @@ function urlOf(input: string | URL | Request): string {
   if (typeof input === "string") return input;
   if (input instanceof URL) return input.toString();
   return input.url;
-}
-
-/** Whether Effect's `Hash.random` called `Math.random` (hashing a `Ref`, a function, …). */
-function calledByEffectHash(): boolean {
-  const stack = new Error().stack ?? "";
-  const lines = stack.split("\n");
-  // Scan frames 2..6 to survive JSC/V8 wrapper inlining (Spike 5).
-  return lines.slice(2, 6).some((l) => /[\\/]effect[\\/](?:dist|src)[\\/]Hash\.[jt]s/.test(l));
 }
 
 export const isBunRuntime = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
@@ -1320,10 +1310,7 @@ function install(s: HookState): Saved[] {
   set(Math, "random", function random(): number {
     const c = h();
     if (c === null) return raw.mathRandom();
-    if (c.mode === "watch") {
-      if (c.hashRandom !== undefined && calledByEffectHash()) return c.hashRandom();
-      throw escapeOn(c, "unhooked-time", "Math.random()");
-    }
+    if (c.mode === "watch") throw escapeOn(c, "unhooked-time", "Math.random()");
     return c.random();
   });
   const wrappedGetRandomValues = function getRandomValues<T extends ArrayBufferView | null>(array: T): T {
@@ -4378,10 +4365,7 @@ export function attachRealm(realmGlobal: Record<string, unknown>): () => void {
     set(realmMath, "random", function random(): number {
       const c = h();
       if (c === null) return rawRealmRandom();
-      if (c.mode === "watch") {
-        if (c.hashRandom !== undefined && calledByEffectHash()) return c.hashRandom();
-        throw escapeOn(c, "unhooked-time", "Math.random()");
-      }
+      if (c.mode === "watch") throw escapeOn(c, "unhooked-time", "Math.random()");
       return c.random();
     });
   }
@@ -4523,7 +4507,7 @@ export function attachRealm(realmGlobal: Record<string, unknown>): () => void {
       set(realmCrypto, "getRandomValues", function getRandomValues<T extends ArrayBufferView | null>(array: T): T {
         const c = h();
         if (c === null) return rawRealmGrv(array) as T;
-        return globalThis.crypto.getRandomValues(array as ArrayBufferView) as T;
+        return globalThis.crypto.getRandomValues(array as Parameters<Crypto["getRandomValues"]>[0]) as T;
       });
     }
     if (typeof realmCrypto["randomUUID"] === "function") {

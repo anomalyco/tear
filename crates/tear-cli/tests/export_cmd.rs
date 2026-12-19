@@ -579,6 +579,157 @@ fn pin_refuses_a_boundary_choices_failure_and_leaves_the_pins_file_unchanged() {
 }
 
 #[test]
+fn pin_rejects_an_existing_directory_out_path_before_writing_the_manifest() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let pins_path = project.path().join("tear.pins.json");
+    let before = std::fs::read(&pins_path).unwrap();
+    let report_dir = project.path().join("report-dir");
+    std::fs::create_dir(&report_dir).unwrap();
+
+    let out = project.tear_human(&[
+        "pin",
+        "counter.tear.ts",
+        &token,
+        "--plant-bug",
+        "--id",
+        "p1",
+        "--pins",
+        "tear.pins.json",
+        "--json",
+        "--out",
+        report_dir.to_str().unwrap(),
+    ]);
+
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert_eq!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pins file changed when --out named a directory"
+    );
+    assert!(
+        std::fs::read_dir(&report_dir).unwrap().next().is_none(),
+        "the report directory gained entries"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pin_writes_a_device_out_target_without_replacing_the_node() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let pins_path = project.path().join("tear.pins.json");
+    let before = std::fs::metadata("/dev/null").unwrap();
+    assert!(before.file_type().is_char_device());
+
+    let out = project.tear_human(&[
+        "pin",
+        "counter.tear.ts",
+        &token,
+        "--plant-bug",
+        "--id",
+        "p1",
+        "--pins",
+        "tear.pins.json",
+        "--json",
+        "--out",
+        "/dev/null",
+    ]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&pins_path).unwrap()).unwrap();
+    assert_eq!(manifest["pins"][0]["id"], "p1", "{manifest}");
+    let after = std::fs::metadata("/dev/null").unwrap();
+    assert!(after.file_type().is_char_device());
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+}
+
+#[cfg(unix)]
+#[test]
+fn pin_reports_a_socket_out_write_failure_without_replacing_the_node() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let pins_path = project.path().join("tear.pins.json");
+    let before = std::fs::read(&pins_path).unwrap();
+    let report_socket = project.path().join("report.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&report_socket).unwrap();
+    let socket_before = std::fs::symlink_metadata(&report_socket).unwrap();
+    assert!(socket_before.file_type().is_socket());
+
+    let out = project.tear_human(&[
+        "pin",
+        "counter.tear.ts",
+        &token,
+        "--plant-bug",
+        "--id",
+        "p1",
+        "--pins",
+        "tear.pins.json",
+        "--json",
+        "--out",
+        report_socket.to_str().unwrap(),
+    ]);
+
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("failed writing"), "{text}");
+    assert!(
+        !text.contains("destination is not a regular file"),
+        "{text}"
+    );
+    assert_ne!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pin command should run before the final direct write fails"
+    );
+    let socket_after = std::fs::symlink_metadata(&report_socket).unwrap();
+    assert!(socket_after.file_type().is_socket());
+    assert_eq!(
+        (socket_after.dev(), socket_after.ino()),
+        (socket_before.dev(), socket_before.ino()),
+        "the socket --out target was replaced"
+    );
+}
+
+#[test]
+fn pin_list_writes_a_nested_out_path_and_overwrites_an_existing_file() {
+    let project = Project::new();
+    let out_file = project.path().join("reports/nested/pins.json");
+    let first = json(
+        &project.tear(&["pin", "list", "--out", out_file.to_str().unwrap()]),
+        0,
+    );
+    let written: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
+    assert_eq!(written, first, "the file holds the report");
+    assert!(out_file.parent().unwrap().is_dir());
+
+    std::fs::write(&out_file, b"old contents").unwrap();
+    let second = json(
+        &project.tear(&["pin", "list", "--out", out_file.to_str().unwrap()]),
+        0,
+    );
+    let rewritten: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
+    assert_eq!(rewritten, second, "the overwritten file holds the report");
+}
+
+#[test]
 fn pins_export_refuses_a_boundary_choices_pin_and_writes_no_file() {
     let project = Project::new();
     let token = choices_boundary_token(&project);
@@ -1010,7 +1161,7 @@ fn exported_tests_are_strict_typescript_without_explicit_any() {
         assert_eq!(meta["runner"], runner, "{meta}");
         let code = meta["code"].as_str().unwrap();
         assert_valid_ts(code);
-        assert_strict_ts(&project, code);
+        assert_strict_ts(code);
     }
 }
 
@@ -1373,6 +1524,176 @@ fn pin_kind_property_still_allows_passing_replay_with_bug_flags() {
 }
 
 #[test]
+fn pin_from_kind_property_overrides_recorded_verdict_mismatch() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let (_token, rec) = record_failing_counter(&project, "rec");
+    project.install("counter.tear.ts", &fixed_counter_fixture());
+    let pins_path = project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let before = std::fs::read(&pins_path).unwrap();
+
+    // Without an explicit kind, pin --from still enforces the recorded failing verdict.
+    let out = project.tear_human(&[
+        "pin",
+        "--from",
+        rec.to_str().unwrap(),
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("manifest"), "{text}");
+    assert!(text.contains("verdict \"fail\""), "{text}");
+    assert_eq!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pins file changed without an explicit kind"
+    );
+
+    // An explicit --kind property overrides the recorded-verdict mismatch when the replay passes.
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "--from",
+            rec.to_str().unwrap(),
+            "--kind",
+            "property",
+            "--pins",
+            "tear.pins.json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["reproducedFailure"], false, "{pinned}");
+    assert_eq!(pinned["recordingVerdict"], "fail", "{pinned}");
+    assert_eq!(pinned["pin"]["kind"], "property", "{pinned}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&pins_path).unwrap()).unwrap();
+    assert_eq!(saved["pins"][0]["kind"], "property", "{saved}");
+}
+
+#[test]
+fn pin_from_kind_property_still_rejects_a_failing_replay() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.install("counter.tear.ts", &fixed_counter_fixture());
+    let pass_rec = project.path().join("pass-rec");
+    let passed = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--record",
+            pass_rec.to_str().unwrap(),
+        ]),
+        0,
+    );
+    assert!(passed["recording"].is_object(), "{passed}");
+    // Keep the recorded pass verdict but make the replay reproduce a failure.
+    edit_manifest(&pass_rec, |m| {
+        m.insert("bug".to_owned(), serde_json::json!("dec_twice"));
+    });
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let pins_path = project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let before = std::fs::read(&pins_path).unwrap();
+
+    let out = project.tear_human(&[
+        "pin",
+        "--from",
+        pass_rec.to_str().unwrap(),
+        "--kind",
+        "property",
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("pin --kind property requires a passing replay"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pins file changed on the kind conflict path"
+    );
+}
+
+#[test]
+fn from_record_clarifies_manifest_bug_when_replay_passes() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let token = capture_token(&project, &["--plant-bug", "--runs", "20"]);
+    project.install("counter.tear.ts", &fixed_counter_fixture());
+    let rec = project.path().join("pass-bug-rec");
+    let recorded = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--replay",
+            &token,
+            "--record",
+            rec.to_str().unwrap(),
+        ]),
+        0,
+    );
+    assert!(recorded["recording"].is_object(), "{recorded}");
+    edit_manifest(&rec, |m| {
+        m.insert("bug".to_owned(), serde_json::json!("dec_twice"));
+    });
+
+    let out_file = project.path().join("manifest-bug-pass.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "--from-record",
+        rec.to_str().unwrap(),
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("recording manifest"), "{text}");
+    assert!(text.contains("records bug \"dec_twice\""), "{text}");
+    assert!(text.contains("replay passed"), "{text}");
+    assert!(!text.contains("--plant-bug/--bug-name was set"), "{text}");
+    assert!(
+        !out_file.exists(),
+        "export wrote {} on the refusal path",
+        out_file.display()
+    );
+
+    let pins_path = project.write(
+        "tear.pins.json",
+        "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n",
+    );
+    let before = std::fs::read(&pins_path).unwrap();
+    let out = project.tear_human(&[
+        "pin",
+        "--from",
+        rec.to_str().unwrap(),
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(text.contains("recording manifest"), "{text}");
+    assert!(text.contains("records bug \"dec_twice\""), "{text}");
+    assert!(text.contains("pass --kind property explicitly"), "{text}");
+    assert!(!text.contains("--plant-bug/--bug was set"), "{text}");
+    assert_eq!(
+        std::fs::read(&pins_path).unwrap(),
+        before,
+        "the pins file changed on the manifest bug refusal path"
+    );
+}
+
+#[test]
 fn export_from_record_refuses_mismatched_manifest_verdict_and_writes_nothing() {
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
@@ -1556,6 +1877,26 @@ fn from_record_and_pin_from_reject_malformed_manifest_bug() {
             before_pins,
             "{name}: the pins file changed on the invalid manifest path"
         );
+
+        // An explicit --kind property does not bypass manifest shape validation.
+        let out = project.tear_human(&[
+            "pin",
+            "--from",
+            rec.to_str().unwrap(),
+            "--kind",
+            "property",
+            "--pins",
+            "tear.pins.json",
+        ]);
+        assert_eq!(out.status.code(), Some(3), "{name}: {}", said(&out));
+        let text = said(&out);
+        assert!(text.contains("manifest"), "{name}: {text}");
+        assert!(text.contains("bug"), "{name}: {text}");
+        assert_eq!(
+            std::fs::read(&pins_path).unwrap(),
+            before_pins,
+            "{name}: the pins file changed with explicit kind on the invalid manifest path"
+        );
     }
 }
 
@@ -1664,6 +2005,22 @@ fn valid_and_legacy_recordings_still_export_and_pin() {
             pass_rec.to_str().unwrap(),
             "--pins",
             "pass.pins.json",
+        ]),
+        0,
+    );
+    assert_eq!(pinned["reproducedFailure"], false, "{pinned}");
+    assert_eq!(pinned["recordingVerdict"], "pass", "{pinned}");
+    assert_eq!(pinned["pin"]["kind"], "property", "{pinned}");
+
+    let pinned = json(
+        &project.tear(&[
+            "pin",
+            "--from",
+            pass_rec.to_str().unwrap(),
+            "--kind",
+            "property",
+            "--pins",
+            "pass-property.pins.json",
         ]),
         0,
     );

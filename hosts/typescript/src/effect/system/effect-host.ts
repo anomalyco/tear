@@ -66,7 +66,8 @@ export interface EffectHostOptions<ROut, E = never, Snap = unknown, Action = nev
    * The node's name (default: the one node `open` names for this host, named after its key). A
    * name that is definitely one literal is kept in the type, so `SnapshotsOf` keys the snapshot
    * by it; a name that may be `undefined` (`flag ? "edge" : undefined`) or is the broad `string`
-   * isn't known statically, so snapshots fall back to `unknown`.
+   * isn't known statically: it promises no known key, and stays readable as `unknown` through
+   * `SnapshotsOf`'s node-name index signature.
    */
   readonly name?: Name;
   /** The runtime adapter (default `effect()`; `effect({ patchBuiltins: true })` for a mixed host). */
@@ -375,10 +376,10 @@ export class EffectPlatform<Snap = unknown> implements PlatformAdapter {
  *
  * A `name` that is definitely there keeps its literal in the type, so `SnapshotsOf` keys the
  * snapshot by it. A name that only may be there (`name: flag ? "edge" : undefined`) isn't
- * definite, so it isn't captured: the node is keyed by the host's key and its snapshot is
- * `unknown`, as it is for the broad `string` or a call with explicit type arguments (where
- * inference can't see the name). A call with no `name` at all keys the snapshot by the host's
- * key, typed by `observe`.
+ * definite, so it isn't captured: it promises no known key, and stays readable as `unknown`
+ * through `SnapshotsOf`'s node-name index signature, as do the broad `string` and a call with
+ * explicit type arguments (where inference can't see the name). A call with no `name` at all
+ * keys the snapshot by the host's key, typed by `observe`.
  */
 export function effectHost<
   ROut,

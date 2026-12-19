@@ -130,11 +130,11 @@ printf '%s\n' \
   '[workspace]' \
   '' \
   '[dependencies]' \
-  'serde = { version = "=1.0.229", features = ["derive"] }' \
-  'serde_json = "=1.0.154"' \
+  'serde = { version = "1", features = ["derive"] }' \
+  'serde_json = "1"' \
   "tear-host = { path = \"$ROOT/crates/tear-host\" }" \
   > "$scratch/rust-test/Cargo.toml"
-# The pinned serde above is yanked on crates.io; resolve from the workspace lock instead.
+# Use the workspace's locked serde versions for this temporary crate.
 cp "$ROOT/Cargo.lock" "$scratch/rust-test/Cargo.lock"
 cargo run --quiet --manifest-path "$scratch/rust-test/Cargo.toml" --bin tear-docs-test < /dev/null
 checked=$((checked + 1))

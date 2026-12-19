@@ -11,6 +11,12 @@ import { componentBuild } from "./static.ts";
  */
 export class BrowserHost<Snap = unknown, App = unknown, Action = unknown> {
   readonly kind = "tear-browser-host" as const;
+  /** The model's actions (type-level only; never set at runtime), read by `ActionOf`. */
+  declare readonly actionType?: Action;
+  /** The node's snapshot (type-level only; never set at runtime), read by `SnapshotsOf`. */
+  declare readonly snapshotType?: Snap;
+  /** A browser host names no node (`""`): its node is named after its host key, read by `SnapshotsOf`. */
+  declare readonly nodeName?: "";
   /** Browser hosts use Ring-2 CDP determinism, never Ring-1 libtear_det preload. */
   readonly ring2Only = true as const;
   readonly runtime: BrowserRuntime;

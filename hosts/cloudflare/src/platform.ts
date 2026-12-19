@@ -624,11 +624,13 @@ export class CloudflarePlatform implements PlatformAdapter {
     const t = this.live();
     if (node !== this.workerNode) throw new SystemFailure("defect", `only the Worker takes actions; ${node} gets requests through the switch`);
     t.workerScheduler.begin(schedule);
+    t.worker.beginTurn();
     const a = action as WorkerAction;
     if (typeof a === "object" && a !== null && "kind" in a) {
       if (a.kind === "redeliver") {
         const n = this.redeliver(t, a.queue);
         await this.settleNode(t, node);
+        t.worker.flush();
         this.raiseFailures(t);
         return { kind: "done", result: { redelivered: n } };
       }
@@ -664,6 +666,7 @@ export class CloudflarePlatform implements PlatformAdapter {
           () => {},
         );
         await this.settleNode(t, this.workerNode);
+        t.worker.flush();
         this.raiseFailures(t);
         if (done) return { kind: "done", result: { scheduled: event.cron, scheduledTime: event.scheduledTime } };
         t.acts += 1;
@@ -712,6 +715,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       () => {},
     );
     await this.settleNode(t, this.workerNode);
+    t.worker.flush();
     this.raiseFailures(t);
     if (finished !== null) return { kind: "done", result: (finished as { value: unknown }).value };
     t.acts += 1;
@@ -722,15 +726,18 @@ export class CloudflarePlatform implements PlatformAdapter {
     const t = this.live();
     if (node === this.workerNode) {
       t.workerScheduler.begin(schedule);
+      t.worker.beginTurn();
       if (item === "timers") this.sendDelayed(t);
       else if (t.wsLinks.has(item.conn) && item.kind !== "request" && item.kind !== "ws-open") this.forward(t, item);
       else if (item.kind === "request" || item.kind === "ws-open") await this.workerRequest(t, item);
       else if (item.kind === "enqueue") await this.consume(t, item);
       else await t.runtime.run(node, () => t.worker.deliver(item), t.clock.nowNs());
       await this.settleNode(t, node);
+      t.worker.flush();
     } else {
       const d = this.doNode(t, node);
       d.scheduler.begin(schedule);
+      d.wire.beginTurn();
       if (item === "timers") {
         if (this.alarmDue(t, d)) {
           await this.wake(t, d);
@@ -748,20 +755,21 @@ export class CloudflarePlatform implements PlatformAdapter {
           this.liveSocketEvent(d, item);
         } else {
           // T74: Check WebSocket auto-response BEFORE waking a hibernated Durable Object!
+          let autoAnswered = false;
           if (item.kind === "ws-message" && "text" in item.body) {
             const auto = this.getAutoResponse(d);
             if (auto !== null && item.body.text === auto.request) {
               const s = d.sockets.get(item.conn)!;
               this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body: { text: auto.response } });
-              await this.settleNode(t, node);
-              this.raiseFailures(t);
-              return;
+              autoAnswered = true;
             }
           }
-          // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
-          // the gate before the frame can go through it, as workerd does.
-          await this.wake(t, d);
-          this.socketEvent(d, item);
+          if (!autoAnswered) {
+            // A frame wakes a hibernated object first: its constructor's blockConcurrencyWhile closes
+            // the gate before the frame can go through it, as workerd does.
+            await this.wake(t, d);
+            this.socketEvent(d, item);
+          }
         }
       } else {
         // A response (or frame) on the object's own outbound connection: never gated. Late traffic
@@ -771,6 +779,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         await t.runtime.run(node, () => d.wire.deliver(item), t.clock.nowNs());
       }
       await this.settleNode(t, node);
+      d.wire.flush();
     }
     this.raiseFailures(t);
   }
@@ -826,10 +835,15 @@ export class CloudflarePlatform implements PlatformAdapter {
       for (const b of t.pendingBatches.values()) take(b.dueNs);
       const now = t.clock.nowNs();
       for (const kv of t.kv.values()) take(kv.nextExpirationNs(now));
+      if (t.worker.hasPausedPumps) take(now);
       return next;
     }
     const d = t.dos.get(node);
-    return d === undefined ? null : d.store.pendingAlarmNs();
+    if (d === undefined) return null;
+    const alarm = d.store.pendingAlarmNs();
+    if (!d.wire.hasPausedPumps) return alarm;
+    const now = t.clock.nowNs();
+    return alarm === null || now < alarm ? now : alarm;
   }
 
   evict(node: string): void {
@@ -2027,7 +2041,7 @@ export class CloudflarePlatform implements PlatformAdapter {
    */
   private maybeCut(t: Trial): boolean {
     if (t.cutAsked || t.inflight > 0 || t.waitUntil.size > 0 || t.worker.serving > 0) return false;
-    const background = t.worker.waiting > 0 || t.runtime.quiet(this.workerNode).nextTimerNs !== null;
+    const background = t.worker.waiting > 0 || t.worker.streaming > 0 || t.runtime.quiet(this.workerNode).nextTimerNs !== null;
     if (!background) return false;
     t.cutAsked = true;
     const keep = String(t.workerNextId++);

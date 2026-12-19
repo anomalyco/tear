@@ -31,6 +31,8 @@ describe("decodeOpenCallBody", () => {
     expect(decodeOpenCallBody(JSON_TYPE, bytes('{"a":"\\uD800"}'))).toBe('{"a":"\\uD800"}');
     expect(decodeOpenCallBody(JSON_TYPE, bytes('{"\\uD800":1}'))).toBe('{"\\uD800":1}');
     expect(decodeOpenCallBody(JSON_TYPE, bytes('"\\uDC00"'))).toBe('"\\uDC00"');
+    expect(decodeOpenCallBody(JSON_TYPE, bytes('{"a":"\\uDC00\\uD800"}'))).toBe('{"a":"\\uDC00\\uD800"}');
+    expect(decodeOpenCallBody(JSON_TYPE, bytes('{"a":"\\uD800\\u0041"}'))).toBe('{"a":"\\uD800\\u0041"}');
     expect(decodeOpenCallBody(JSON_TYPE, bytes('{"a":"\\uD83D\\uDE00"}'))).toEqual({ a: "😀" });
   });
 

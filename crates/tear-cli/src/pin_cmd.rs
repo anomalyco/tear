@@ -29,14 +29,18 @@ USAGE:
 
 OPTIONS:
   --id <ID>               Stable pin identifier (default: <testId>-<origin>-<token6>)
-  --kind <bug|property>   Pin kind (default: auto-detected from replay outcome)
+  --kind <bug|property>   Pin kind (default: auto-detected from replay outcome; explicit property
+                          overrides a --from recorded-verdict mismatch when the replay passes)
   --bug <NAME>            Replay with a specific named planted bug (stored as \"bug\": \"<NAME>\")
   --plant-bug             Replay with the default planted bug (stored as \"bug\": true)
   --title <TEXT>          Custom test title for exported test
   --test <TEST>           Test ID (for multi-test *.tear.ts files)
   --replay <TOKEN>        tpbt1_ replay token (alternative to positional <TOKEN>)
   --from <RECORD_DIR>     Read system, replayToken, bug, verdict, testId, conditions from manifest.json;
-                          its bug and recorded verdict are checked against the replay
+                          its bug and definite recorded verdict are checked against the replay;
+                          explicit --kind property bypasses a recorded-verdict mismatch when the
+                          replay passes, while a failing replay is still refused and manifest shape
+                          checks still apply
   --from-record <DIR>     Alias for --from <RECORD_DIR>
   --concurrency [LEN]      Concurrent-step setting the token was found with (*.tear.ts only)
   --conditions <C>        Bun export conditions (comma-separated or repeated)
@@ -985,6 +989,7 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
             let mut recording_path: Option<PathBuf> = None;
             let mut recording_manifest: Option<RecordingManifest> = None;
             let mut manifest_verdict: Option<String> = None;
+            let bug_flags_from_cli = plant_bug || bug_name.is_some();
 
             if let Some(ref rec_dir) = from_record {
                 let manifest = load_recording_manifest(rec_dir)?;
@@ -1041,6 +1046,7 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                 name: title.clone(),
                 plant_bug,
                 bug_name: bug_name.clone(),
+                bug_flags_from_cli,
                 include_bug: false,
                 rounds,
                 round_max_len,
@@ -1053,8 +1059,14 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
             // generate_export refuses a boundary choices failure before the kind derivation below can accept it as a bug, for direct pins and --from pins alike.
             let gen = generate_export(&verify_opts, None)?;
 
-            if let Some(ref manifest) = recording_manifest {
-                check_manifest_replay_outcome(manifest, gen.reproduced_failure)?;
+            // An explicit --kind property overrides a recorded-verdict mismatch on a
+            // recording (for example a failing recording whose bug was fixed), matching the
+            // direct-pin override. The kind check below still requires a passing replay, and
+            // the manifest shape was validated when it was loaded.
+            if kind != Some(PinKind::Property) {
+                if let Some(ref manifest) = recording_manifest {
+                    check_manifest_replay_outcome(manifest, gen.reproduced_failure)?;
+                }
             }
 
             let resolved_kind = match kind {
@@ -1080,6 +1092,17 @@ pub fn command(args: &[String], _flags: &GlobalFlags) -> CliResult<Outcome> {
                         bug_name.as_deref(),
                         gen.reproduced_failure,
                     ) {
+                        if !bug_flags_from_cli {
+                            if let Some(ref manifest) = recording_manifest {
+                                if let Some(ref bug) = manifest.bug {
+                                    return Err(CliError::new(format!(
+                                        "recording manifest {} records bug {:?}, but replay passed instead of reproducing a failure; pass --kind property explicitly if pinning a passing run",
+                                        manifest.path.display(),
+                                        bug
+                                    )));
+                                }
+                            }
+                        }
                         return Err(CliError::new(
                             "--plant-bug/--bug was set, but replay passed instead of reproducing a failure; pass --kind property explicitly if pinning a passing run",
                         ));

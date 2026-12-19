@@ -399,6 +399,16 @@ class TearPoolWorker implements PoolWorker {
 
   send(message: WorkerRequest): void {
     const child = this.fork;
+    if (message?.type === "start") {
+      // Vitest 5.1.1+ checks openInMainProcess || isInspectorOpen() on each module fetch.
+      // Request inline source maps for this worker so dynamic imports never need inspector.url().
+      // Leave inspector.enabled and the project's shared config alone.
+      const { context } = message;
+      const { config } = context;
+      const inspector = { ...config.inspector, openInMainProcess: true };
+      child.send({ ...message, context: { ...context, config: { ...config, inspector } } });
+      return;
+    }
     if (
       message !== null &&
       typeof message === "object" &&

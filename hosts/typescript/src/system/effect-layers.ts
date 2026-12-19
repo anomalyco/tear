@@ -1,5 +1,5 @@
 /**
- * `tear.runtime` and `tear.httpClient` as real Effect 4.1.0 layers (plan §14.3). Exported from
+ * `tear.runtime` and `tear.httpClient` as real Effect 4 layers (plan §14.3). Exported from
  * `@tear/host/effect`, so `@tear/host/system` never loads `effect` for hosts that don't use it.
  */
 import * as Clock from "effect/Clock";

@@ -50,7 +50,7 @@ OPTIONS:
   --shared-dir <dir>                     Set TEAR_SHARED_DIR to <dir>
   --net <loopback|strict|inherit>        Network policy (default: loopback)
   --engine <node|bun|native|rust|swift>  Target engine (default: inferred from <prog>)
-  --timer-mode <off|external|auto>       Ring-1 timer virtualization mode (default: auto without --shm, engine default with --shm)
+  --timer-mode <off|external|auto>       Ring-1 timer virtualization mode (default: stored mode for existing --shm, engine default for new --shm, auto without --shm)
   --seed <u64>                           Initial RNG seed (default: TEAR_DEFAULT_SEED)
   --vpid <u64>                           Root virtual PID written to TEAR_SHM (2..=i32::MAX; requires --shm)
   --no-namespaces                        Skip Linux user/net/uts unshare()";
@@ -871,6 +871,13 @@ pub fn command_exec_os(opt_args: &[String], tail_os: Option<&[OsString]>) -> Cli
                     }
                 } else {
                     cfg.seed = shm.seed();
+                }
+                if let Some(tm) = timer_mode {
+                    if shm.timer_mode() != tm {
+                        shm.set_timer_mode(tm);
+                    }
+                } else {
+                    cfg.timer_mode = shm.timer_mode();
                 }
                 if let Some(vp) = cfg.vpid {
                     shm.set_vpid(vp);

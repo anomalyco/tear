@@ -5,7 +5,7 @@
 mod support;
 
 use serde_json::Value;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use support::{said, tear_bin, Project};
 
 fn run(args: &[&str]) -> Output {
@@ -110,6 +110,21 @@ fn help_lists_the_commands_and_flags_the_cli_has() {
         let text = help(&args);
         assert!(text.contains(needle), "{args:?} missing {needle}:\n{text}");
     }
+
+    let pin_help = help(&["pin", "--help"]);
+    let pin_help_flat = pin_help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        pin_help_flat.contains(
+            "explicit property overrides a --from recorded-verdict mismatch when the replay passes"
+        ),
+        "pin --help must describe the --kind property --from override:\n{pin_help}"
+    );
+    assert!(
+        pin_help_flat.contains(
+            "explicit --kind property bypasses a recorded-verdict mismatch when the replay passes, while a failing replay is still refused and manifest shape checks still apply"
+        ),
+        "pin --help must say --from still refuses a failing replay and validates manifest shape:\n{pin_help}"
+    );
 
     let version = run(&["--version"]);
     assert_eq!(version.status.code(), Some(0));
@@ -441,6 +456,89 @@ fn doctor_and_its_json_agree() {
     );
     assert!(doc["layers"]["ts_property"]["ready"].is_boolean());
     assert!(doc["layers"]["ts_models"]["ready"].is_boolean());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn out_preflight_allows_piped_dev_stdout() {
+    use std::os::unix::fs::MetadataExt;
+    let before = std::fs::symlink_metadata("/dev/stdout").unwrap();
+    assert!(before.file_type().is_symlink());
+
+    let out = run(&["doctor", "--out", "/dev/stdout"]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(out.stderr.is_empty(), "{}", said(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"operation\": \"doctor\""), "{text}");
+    assert!(text.contains("PASS tear doctor"), "{text}");
+
+    let after = std::fs::symlink_metadata("/dev/stdout").unwrap();
+    assert!(after.file_type().is_symlink());
+    assert_eq!(
+        (after.dev(), after.ino()),
+        (before.dev(), before.ino()),
+        "/dev/stdout was replaced"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn out_preflight_writes_redirected_dev_stdout_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let report = tmp.path().join("redirected-report.json");
+    let file = std::fs::File::create(&report).unwrap();
+    let before = std::fs::metadata(&report).unwrap();
+
+    let out = Command::new(tear_bin())
+        .args(["doctor", "--out", "/dev/stdout"])
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::piped())
+        .current_dir(support::repo_root())
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = std::fs::metadata(&report).unwrap();
+    assert_eq!(
+        (after.dev(), after.ino()),
+        (before.dev(), before.ino()),
+        "redirected /dev/stdout write replaced the inode"
+    );
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(text.starts_with('{'), "{text}");
+    assert!(text.contains("\"operation\": \"doctor\""), "{text}");
+}
+
+#[test]
+fn implicit_help_forms_skip_out_preflight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let unusable = tmp.path().join("report-dir");
+    std::fs::create_dir(&unusable).unwrap();
+    let out_path = unusable.to_str().unwrap();
+
+    for args in [vec!["det"], vec!["det", "help"], vec!["pbt", "help"]] {
+        let mut full = vec!["--out", out_path];
+        full.extend(args.iter().copied());
+        let out = run(&full);
+        assert_eq!(out.status.code(), Some(0), "{full:?}: {}", said(&out));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("USAGE:"), "{full:?}: {text}");
+        assert!(out.stderr.is_empty(), "{full:?}: {}", said(&out));
+    }
+
+    let pbt_verify = run(&["--out", out_path, "pbt", "verify"]);
+    assert_eq!(pbt_verify.status.code(), Some(3), "{}", said(&pbt_verify));
+    assert!(
+        said(&pbt_verify).contains("is a directory"),
+        "{}",
+        said(&pbt_verify)
+    );
 }
 
 fn doctor_json_in(dir: &std::path::Path, envs: &[(&str, &str)]) -> Output {

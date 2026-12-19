@@ -55,6 +55,7 @@ val androidSdk: File? =
         ?: usableSdk(localPropertiesSdk())
         ?: usableSdk(providers.environmentVariable("ANDROID_HOME").orNull)
         ?: usableSdk(providers.environmentVariable("ANDROID_SDK_ROOT").orNull)
+        ?: usableSdk(File(System.getProperty("user.home"), "Android/Sdk").path)
         ?: usableSdk(File(System.getProperty("user.home"), "Library/Android/sdk").path)
 
 val forceAndroid: Boolean? = providers.gradleProperty("tear.android").orNull?.let { raw ->
@@ -76,7 +77,8 @@ if (androidEnabled) {
         forceAndroid == false -> "disabled by -Ptear.android=false"
         !androidModulePresent -> "tear-host-android/build.gradle.kts is not present yet"
         else -> "no Android SDK found; set ANDROID_HOME, sdk.dir in local.properties or " +
-            "-Ptear.androidSdk=<dir>, or pass -Ptear.android=true"
+            "-Ptear.androidSdk=<dir>, put it in ~/Android/Sdk or ~/Library/Android/sdk, or pass " +
+            "-Ptear.android=true"
     }
     logger.lifecycle("tear-host-android skipped: $reason")
 }

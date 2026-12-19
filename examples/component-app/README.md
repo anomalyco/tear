@@ -1,6 +1,6 @@
 # component-app
 
-A small React 19 + Vite 7 notes app whose three components are each tested on their own by one
+A small React 19 + Vite 8 notes app whose three components are each tested on their own by one
 `*.tear.tsx` file. `src/` has no tear imports: the tests mount the real components in headless
 Chromium, act on the page and read its DOM at quiet.
 

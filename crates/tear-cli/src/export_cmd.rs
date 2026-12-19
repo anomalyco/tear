@@ -221,6 +221,7 @@ pub(crate) struct ExportOpts {
     pub(crate) name: Option<String>,
     pub(crate) plant_bug: bool,
     pub(crate) bug_name: Option<String>,
+    pub(crate) bug_flags_from_cli: bool,
     pub(crate) include_bug: bool,
     pub(crate) rounds: bool,
     pub(crate) round_max_len: Option<usize>,
@@ -535,6 +536,7 @@ fn parse_opts(args: &[String]) -> CliResult<ExportOpts> {
         }
     }
 
+    let bug_flags_from_cli = plant_bug || bug_name.is_some();
     let mut recording: Option<RecordingManifest> = None;
     if let Some(ref rec_dir) = from_record {
         let manifest = load_recording_manifest(rec_dir)?;
@@ -589,6 +591,7 @@ fn parse_opts(args: &[String]) -> CliResult<ExportOpts> {
         name,
         plant_bug,
         bug_name,
+        bug_flags_from_cli,
         include_bug,
         rounds,
         round_max_len,
@@ -605,6 +608,17 @@ pub(crate) fn check_export_replay(opts: &ExportOpts, reproduced_failure: bool) -
         check_manifest_replay_outcome(recording, reproduced_failure)?;
     }
     if bug_intent_without_failure(opts.plant_bug, opts.bug_name.as_deref(), reproduced_failure) {
+        if !opts.bug_flags_from_cli {
+            if let Some(ref recording) = opts.recording {
+                if let Some(ref bug) = recording.bug {
+                    return Err(CliError::new(format!(
+                        "recording manifest {} records bug {:?}, but replay passed instead of reproducing a failure; remove the recorded bug to export a passing witness",
+                        recording.path.display(),
+                        bug
+                    )));
+                }
+            }
+        }
         return Err(CliError::new(
             "--plant-bug/--bug-name was set, but the replay passed instead of reproducing a failure; remove the bug flags to export a passing witness",
         ));
@@ -1119,6 +1133,7 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             name: pin.title.clone(),
             plant_bug,
             bug_name,
+            bug_flags_from_cli: false,
             include_bug,
             rounds: pin.rounds.unwrap_or(false),
             round_max_len: pin.round_max_len,

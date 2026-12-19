@@ -308,7 +308,8 @@ export class Driver {
       if (typeof value !== "string" || value.length === 0) throw new Error(`env.${kind} needs a name`);
       return kind === "restart" ? { kind, host: value } : { kind, node: value };
     };
-    const node = Object.keys(this.target.hosts)[0] ?? "";
+    // The test is not a host: its own events have node "test".
+    const node = "test";
     const world: Record<string, unknown> = {
       step: wire.step,
       seed: session.seed,

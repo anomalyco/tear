@@ -20,7 +20,9 @@ mod time_budget;
 mod ts_worker;
 mod view_cmd;
 
-use output::{extract_global_flags, finish, CliError, CliResult, GlobalFlags, Outcome};
+use output::{
+    extract_global_flags, finish, preflight_out, CliError, CliResult, GlobalFlags, Outcome,
+};
 
 const TOP_HELP: &str = "\
 tear — run tests against real apps, deterministic systems, and property-based conformance
@@ -99,6 +101,41 @@ fn dispatch(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     }
 }
 
+/// Commands that print a report and honor `--out`. Keep this list in step with
+/// `dispatch`: a new report command missing here skips the preflight. `export --pins`
+/// ignores `--out` and keeps its existing error precedence, and help never writes a
+/// report, so both skip the preflight.
+fn should_preflight_out(args: &[String]) -> bool {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return false;
+    };
+    if !matches!(
+        cmd,
+        "test" | "export" | "pin" | "det" | "pbt" | "view" | "doctor" | "init"
+    ) {
+        return false;
+    }
+    // `det` prints help with no subcommand or with the word `help`; `pbt` prints
+    // help for `help`. Their `-h`/`--help` forms are covered below.
+    let implicit_help = match cmd {
+        "det" => args.len() == 1 || args.get(1).map(String::as_str) == Some("help"),
+        "pbt" => args.get(1).map(String::as_str) == Some("help"),
+        _ => false,
+    };
+    if implicit_help {
+        return false;
+    }
+    if cmd == "export"
+        && args
+            .iter()
+            .any(|a| a == "--pins" || a.starts_with("--pins="))
+    {
+        return false;
+    }
+    let mut before_separator = args.iter().take_while(|arg| arg.as_str() != "--");
+    !before_separator.any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+}
+
 fn main() {
     let raw_os: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let sep = raw_os.iter().position(|s| s == "--");
@@ -139,7 +176,12 @@ fn main() {
                     }
                 }
             }
-            let code = finish(dispatch(&args, &flags), &flags);
+            let res = if should_preflight_out(&args) {
+                preflight_out(&flags).and_then(|()| dispatch(&args, &flags))
+            } else {
+                dispatch(&args, &flags)
+            };
+            let code = finish(res, &flags);
             std::process::exit(code);
         }
         Err(e) => {

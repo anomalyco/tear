@@ -24,6 +24,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedReader
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetAddress
@@ -33,8 +34,10 @@ import java.net.UnixDomainSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The host end to end over the in-memory serve loop and over real loopback sockets: describe,
@@ -379,6 +382,57 @@ class ServeAndTransportTest {
 
         override fun reply(w: World<Int>, sent: Sent, reply: JsonValue) {
             if (hook == "reply") w.collect("bad")
+        }
+    }
+
+    /**
+     * A test whose hook can fail through the recorder: a send in choices, check or reply, or a
+     * bad send in act. The poison fires once, so later requests can prove it was cleared.
+     */
+    private class RecorderLeakTest(private val poison: String) : TearTest<Int> {
+        private var armed: Boolean = true
+
+        override fun info(): TestInfo = TestInfo(id = "recorder-" + poison, hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> = mapOf("client" to { _ -> CounterApp() })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> {
+            if (poison == "choices" && armed) {
+                armed = false
+                w.send("missing", jsonInt(1))
+            }
+            return listOf(Choice.Exact(jsonObj("inc" to jsonInt(1))))
+        }
+
+        override fun act(w: World<Int>, action: JsonValue) {
+            val kind = ((action as? JsonObject)?.entries?.get("kind") as? JsonString)?.value
+            if (kind == "bump") {
+                w.state += 1
+                return
+            }
+            if ((poison == "act" || poison == "act-throw") && armed && kind == "bad") {
+                armed = false
+                w.send("missing", jsonInt(1))
+                if (poison == "act-throw") throw TestFailure.assertion("boom", "boom")
+                return
+            }
+            w.send("client", action)
+        }
+
+        override fun reply(w: World<Int>, sent: Sent, reply: JsonValue) {
+            if (poison == "reply" && armed) {
+                armed = false
+                w.send("missing", jsonInt(1))
+            }
+        }
+
+        override fun check(w: World<Int>) {
+            if (poison == "check" && armed && w.state > 0) {
+                armed = false
+                w.send("missing", jsonInt(1))
+            }
         }
     }
 
@@ -1079,6 +1133,434 @@ class ServeAndTransportTest {
         assertEquals("an open that fails closes the app it made", listOf("client"), closes)
         peer.endInput()
         peer.awaitExit()
+    }
+
+    @Test
+    fun aFailedActDoesNotPoisonLaterReplyChoicesOrCheck() {
+        val peer = Peer(listOf(RecorderLeakTest("act")))
+        described(peer)
+        open(peer, id = 2)
+        peer.send(
+            """{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"kind":"bad"},"schedules":{}}""",
+        )
+        val failed = json(peer.next())
+        assertFalse("the bad act fails: " + failed, failed.bool("ok"))
+        assertEquals(
+            "assert",
+            ((failed.entries["error"] as JsonObject).entries["kind"] as JsonString).value,
+        )
+
+        peer.send("""{"v":4,"id":4,"op":"reply","node":"client","nowNs":"0","calls":[]}""")
+        val replied = json(peer.next())
+        assertTrue("reply after a failed act: " + replied, replied.bool("ok"))
+        peer.send("""{"v":4,"id":5,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertTrue("choices after a failed act: " + chosen, chosen.bool("ok"))
+        peer.send("""{"v":4,"id":6,"op":"check","nowNs":"0","calls":[]}""")
+        val checked = json(peer.next())
+        assertTrue("check after a failed act: " + checked, checked.bool("ok"))
+        close(peer, id = 7)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun aThrowingActClearsTheRecorderErrorForLaterHooks() {
+        val peer = Peer(listOf(RecorderLeakTest("act-throw")))
+        described(peer)
+        open(peer, id = 2)
+        peer.send(
+            """{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"kind":"bad"},"schedules":{}}""",
+        )
+        val failed = json(peer.next())
+        assertFalse("the throwing act fails: " + failed, failed.bool("ok"))
+        peer.send("""{"v":4,"id":4,"op":"choices","nowNs":"0","calls":[]}""")
+        val chosen = json(peer.next())
+        assertTrue("choices after a throwing act: " + chosen, chosen.bool("ok"))
+        close(peer, id = 5)
+        peer.endInput()
+        peer.awaitExit()
+    }
+
+    @Test
+    fun failedChoicesCheckAndReplyHooksDoNotPoisonLaterRequests() {
+        for (poison in listOf("choices", "check", "reply")) {
+            val peer = Peer(listOf(RecorderLeakTest(poison)))
+            described(peer)
+            open(peer, id = 2)
+            when (poison) {
+                "choices" -> {
+                    peer.send("""{"v":4,"id":3,"op":"choices","nowNs":"0","calls":[]}""")
+                    assertFalse("$poison fails once", json(peer.next()).bool("ok"))
+                    peer.send("""{"v":4,"id":4,"op":"choices","nowNs":"0","calls":[]}""")
+                    assertTrue("$poison poison cleared", json(peer.next()).bool("ok"))
+                }
+                "check" -> {
+                    peer.send(
+                        """{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"kind":"bump"},"schedules":{}}""",
+                    )
+                    assertTrue(json(peer.next()).bool("ok"))
+                    peer.send("""{"v":4,"id":4,"op":"check","nowNs":"0","calls":[]}""")
+                    assertFalse("$poison fails once", json(peer.next()).bool("ok"))
+                    peer.send("""{"v":4,"id":5,"op":"check","nowNs":"0","calls":[]}""")
+                    assertTrue("$poison poison cleared", json(peer.next()).bool("ok"))
+                    peer.send("""{"v":4,"id":6,"op":"choices","nowNs":"0","calls":[]}""")
+                    assertTrue("$poison does not poison choices", json(peer.next()).bool("ok"))
+                }
+                "reply" -> {
+                    peer.send(
+                        """{"v":4,"id":3,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{}}""",
+                    )
+                    assertTrue(json(peer.next()).bool("ok"))
+                    peer.send("""{"v":4,"id":4,"op":"reply","node":"client","nowNs":"0","calls":[]}""")
+                    assertFalse("$poison fails once", json(peer.next()).bool("ok"))
+                    peer.send("""{"v":4,"id":5,"op":"check","nowNs":"0","calls":[]}""")
+                    assertTrue("$poison poison cleared", json(peer.next()).bool("ok"))
+                    peer.send("""{"v":4,"id":6,"op":"choices","nowNs":"0","calls":[]}""")
+                    assertTrue("$poison does not poison choices", json(peer.next()).bool("ok"))
+                }
+            }
+            close(peer, id = 9)
+            peer.endInput()
+            peer.awaitExit()
+        }
+    }
+
+    // ---- request ids, protocol replies and entry points -------------------------------------
+
+    @Test
+    fun anUnencodableRequestIdEndsWithFalseAndNoReply() {
+        for (line in listOf(
+            """{"v":4,"id":9007199254740992,"op":"describe"}""",
+            """{"v":4,"id":-1,"op":"describe"}""",
+        )) {
+            val replies = ArrayList<String>()
+            val served = serveTestsOn(listOf(CounterTest()), { line }, { replies.add(it) })
+            assertFalse("an id that can't be replied to ends the loop with false: $line", served)
+            assertTrue("no reply is attempted for $line: $replies", replies.isEmpty())
+        }
+    }
+
+    @Test
+    fun anEncodableMalformedRequestStillGetsItsProtocolReplyAndReturnsFalse() {
+        val replies = ArrayList<String>()
+        val served = serveTestsOn(
+            listOf(CounterTest()),
+            { """{"v":4,"id":7,"op":"wat"}""" },
+            { replies.add(it) },
+        )
+        assertFalse("a malformed request ends the loop with false", served)
+        assertEquals("it still answers with a protocol failure", 1, replies.size)
+        val reply = json(replies[0])
+        assertEquals(7L, (reply.entries["id"] as dev.tear.host.json.JsonLong).value)
+        assertFalse(reply.bool("ok"))
+        val error = reply.entries["error"] as JsonObject
+        assertEquals("protocol", (error.entries["kind"] as JsonString).value)
+    }
+
+    @Test
+    fun aCleanServeLoopReturnsTrue() {
+        assertTrue(serveTestsOn(listOf(CounterTest()), { null }, {}))
+    }
+
+    @Test
+    fun connectAndServeThrowsIOExceptionAfterAProtocolError() {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        server.soTimeout = 10_000
+        val failure = AtomicReference<Throwable?>()
+        val host = Thread({
+            try {
+                connectAndServe(listOf(CounterTest()), "127.0.0.1:" + server.localPort)
+            } catch (t: Throwable) {
+                failure.set(t)
+            }
+        }, "w08-protocol-error-host")
+        host.isDaemon = true
+        host.start()
+        server.accept().use { socket ->
+            socket.soTimeout = 10_000
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+            readLine(reader)
+            writeLine(socket.getOutputStream(), """{"v":4,"id":7,"op":"wat"}""")
+        }
+        host.join(10_000)
+        assertFalse("the host returned after the protocol error", host.isAlive)
+        val error = failure.get()
+        assertTrue("connectAndServe throws IOException: " + error, error is IOException)
+        assertTrue(
+            "the error names the protocol end: " + error?.message,
+            error?.message.orEmpty().contains("host protocol ended"),
+        )
+        server.close()
+    }
+
+    /** An app whose act blocks until released, so a test can stop the client mid-step. */
+    private class BlockingActApp(
+        private val entered: CountDownLatch,
+        private val release: CountDownLatch,
+    ) : TearHostApp {
+        override fun act(action: JsonValue): JsonValue {
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            return jsonInt(1)
+        }
+
+        override fun observe(): JsonValue = jsonInt(0)
+    }
+
+    private class BlockingActTest(
+        private val entered: CountDownLatch,
+        private val release: CountDownLatch,
+    ) : TearTest<Int> {
+        override fun info(): TestInfo = TestInfo(id = "blocking-act", hosts = listOf("client"))
+
+        override fun hosts(): Map<String, (HostCtx) -> TearHostApp> =
+            mapOf("client" to { _ -> BlockingActApp(entered, release) })
+
+        override fun state(): Int = 0
+
+        override fun choices(w: World<Int>): List<Choice> = listOf(Choice.Exact(jsonObj("wait" to jsonInt(1))))
+
+        override fun act(w: World<Int>, action: JsonValue) {
+            w.send("client", action)
+        }
+    }
+
+    @Test
+    fun aHostClientStopsCleanlyDuringAReplyWrite() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        server.soTimeout = 10_000
+        val client = TearHostClient(listOf(BlockingActTest(entered, release)))
+        val failure = AtomicReference<Throwable?>()
+        val host = Thread({
+            try {
+                client.connectAndServe("127.0.0.1:" + server.localPort)
+            } catch (t: Throwable) {
+                failure.set(t)
+            }
+        }, "w08-stop-during-reply")
+        host.isDaemon = true
+        host.start()
+        try {
+            server.accept().use { socket ->
+                socket.soTimeout = 10_000
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                readLine(reader)
+                writeLine(
+                    socket.getOutputStream(),
+                    """{"v":4,"id":1,"op":"open","seed":"0","nowNs":"0","nodes":["client"],"urls":{},"dataDir":"/tmp/w08","bug":null,"restart":false}""",
+                )
+                val opened = json(readLine(reader))
+                assertTrue("open ok: " + opened, opened.bool("ok"))
+                writeLine(
+                    socket.getOutputStream(),
+                    """{"v":4,"id":2,"op":"act","node":"client","nowNs":"0","action":{"wait":1},"schedules":{}}""",
+                )
+                assertTrue("the act reached the host", entered.await(5, TimeUnit.SECONDS))
+                client.stop()
+                release.countDown()
+                host.join(10_000)
+                assertFalse("the host returned after stop", host.isAlive)
+                assertNull("stop during a reply write is a clean end: " + failure.get(), failure.get())
+            }
+        } finally {
+            release.countDown()
+            runCatching { server.close() }
+            runCatching { host.join(1_000) }
+        }
+    }
+
+    @Test
+    fun aHostClientThrowsAfterAProtocolErrorWhenNotStopped() {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        server.soTimeout = 10_000
+        val client = TearHostClient(listOf(CounterTest()))
+        val failure = AtomicReference<Throwable?>()
+        val host = Thread({
+            try {
+                client.connectAndServe("127.0.0.1:" + server.localPort)
+            } catch (t: Throwable) {
+                failure.set(t)
+            }
+        }, "w08-client-protocol-error")
+        host.isDaemon = true
+        host.start()
+        try {
+            server.accept().use { socket ->
+                socket.soTimeout = 10_000
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                readLine(reader)
+                writeLine(socket.getOutputStream(), """{"v":4,"id":7,"op":"wat"}""")
+            }
+            host.join(10_000)
+            assertFalse("the host returned after the protocol error", host.isAlive)
+            val error = failure.get()
+            assertTrue("TearHostClient throws IOException: " + error, error is IOException)
+            assertTrue(
+                "the error names the protocol end: " + error?.message,
+                error?.message.orEmpty().contains("host protocol ended"),
+            )
+        } finally {
+            runCatching { server.close() }
+            runCatching { host.join(1_000) }
+        }
+    }
+
+    /** A host binary's main that serves on stdio, so a subprocess proves its exit code. */
+    object StdioHostMain {
+        @JvmStatic
+        fun main(args: Array<String>) {
+            serveTests(listOf(CounterTest()))
+        }
+    }
+
+    @Test
+    fun serveTestsFailsTheProcessAfterAProtocolError() {
+        val java = File(System.getProperty("java.home"), "bin/java").absolutePath
+        val process = ProcessBuilder(
+            java,
+            "-cp",
+            System.getProperty("java.class.path"),
+            StdioHostMain::class.java.name,
+        ).redirectErrorStream(true).apply {
+            environment().remove("TEAR_CHANNEL_FDS")
+            environment().remove("TEAR_CHANNEL_ADDR")
+            environment().remove("TEAR_SOCKET")
+            environment().remove("TEAR_SOCKET_TOKEN")
+        }.start()
+        try {
+            process.outputStream.use { out ->
+                writeLine(out, """{"v":4,"id":7,"op":"wat"}""")
+            }
+            assertTrue("the host exits after a protocol error", process.waitFor(20, TimeUnit.SECONDS))
+            assertTrue("a protocol error must make serveTests fail the process", process.exitValue() != 0)
+        } finally {
+            process.destroyForcibly()
+        }
+    }
+
+    // ---- empty hello name parity and the dial helper's null sentinel -------------------------
+
+    private fun parseHello(line: String): JsonObject = json(line)
+
+    @Test
+    fun unixDialWithEmptyHelloNameSendsAnEmptyNameHello() {
+        val path = File(System.getProperty("java.io.tmpdir"), "tear-w08-empty-" + ProcessHandle.current().pid() + ".sock")
+        path.delete()
+        val server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)
+        server.bind(UnixDomainSocketAddress.of(path.toPath()), 1)
+        val accepted = AtomicReference<SocketChannel?>()
+        val hello = AtomicReference<String?>()
+        val readerFailure = AtomicReference<Throwable?>()
+        val reader = Thread({
+            try {
+                val channel = server.accept()
+                accepted.set(channel)
+                try {
+                    hello.set(readChannelLine(channel))
+                } finally {
+                    channel.close()
+                }
+            } catch (t: Throwable) {
+                readerFailure.set(t)
+            }
+        }, "w08-unix-empty-hello")
+        reader.isDaemon = true
+        reader.start()
+        val hostFailure = AtomicReference<Throwable?>()
+        val host = Thread({
+            try {
+                connectAndServe(listOf(CounterTest()), path.absolutePath, hostName = "")
+            } catch (t: Throwable) {
+                hostFailure.set(t)
+            }
+        }, "w08-unix-empty-host")
+        host.isDaemon = true
+        host.start()
+        val deadline = System.currentTimeMillis() + 3_000
+        while (hello.get() == null && System.currentTimeMillis() < deadline && reader.isAlive) Thread.sleep(10)
+        val line = hello.get()
+        if (line == null) {
+            runCatching { accepted.get()?.close() }
+            runCatching { server.close() }
+            host.join(1_000)
+            path.delete()
+            fail("Unix host did not send an empty-name hello: reader=" + readerFailure.get())
+            return
+        }
+        val parsed = parseHello(line)
+        assertEquals(4, (parsed.entries["v"] as dev.tear.host.json.JsonLong).value.toInt())
+        assertEquals("host", (parsed.entries["hello"] as JsonString).value)
+        assertEquals("", (parsed.entries["name"] as JsonString).value)
+        assertNull("no token is sent without one", parsed.entries["token"])
+        host.join(5_000)
+        assertFalse("the Unix host returned after the peer hung up", host.isAlive)
+        assertNull("no host failure: " + hostFailure.get(), hostFailure.get())
+        server.close()
+        path.delete()
+    }
+
+    @Test
+    fun unixDialWithoutHelloSendsNoHelloBeforeFrames() {
+        val path = File(System.getProperty("java.io.tmpdir"), "tear-w08-nohello-" + ProcessHandle.current().pid() + ".sock")
+        path.delete()
+        val server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)
+        server.bind(UnixDomainSocketAddress.of(path.toPath()), 1)
+        val hostFailure = AtomicReference<Throwable?>()
+        val host = Thread({
+            try {
+                connectAndServe(listOf(CounterTest()), path.absolutePath, hostName = "", sendHello = false)
+            } catch (t: Throwable) {
+                hostFailure.set(t)
+            }
+        }, "w08-unix-nohello-host")
+        host.isDaemon = true
+        host.start()
+        val channel = server.accept()
+        try {
+            writeChannelLine(channel, """{"v":4,"id":1,"op":"describe"}""")
+            val reply = parseHello(readChannelLine(channel))
+            assertEquals(1L, (reply.entries["id"] as dev.tear.host.json.JsonLong).value)
+            assertTrue("describe succeeds without a hello first: " + reply, (reply.entries["ok"] as dev.tear.host.json.JsonBool).value)
+        } finally {
+            channel.close()
+            server.close()
+            path.delete()
+        }
+        host.join(5_000)
+        assertFalse("the Unix host returned after the peer hung up", host.isAlive)
+        assertNull("no host failure: " + hostFailure.get(), hostFailure.get())
+    }
+
+    @Test
+    fun tcpDialWithEmptyHelloNameAlsoSendsAnEmptyNameHello() {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        server.soTimeout = 10_000
+        val hostFailure = AtomicReference<Throwable?>()
+        val host = Thread({
+            try {
+                connectAndServe(listOf(CounterTest()), "127.0.0.1:" + server.localPort, hostName = "")
+            } catch (t: Throwable) {
+                hostFailure.set(t)
+            }
+        }, "w08-tcp-empty-host")
+        host.isDaemon = true
+        host.start()
+        server.accept().use { socket ->
+            socket.soTimeout = 10_000
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+            val parsed = parseHello(readLine(reader))
+            assertEquals(4, (parsed.entries["v"] as dev.tear.host.json.JsonLong).value.toInt())
+            assertEquals("host", (parsed.entries["hello"] as JsonString).value)
+            assertEquals("", (parsed.entries["name"] as JsonString).value)
+            assertNull("no token is sent without one", parsed.entries["token"])
+        }
+        host.join(5_000)
+        assertFalse("the TCP host returned after the peer hung up", host.isAlive)
+        assertNull("no host failure: " + hostFailure.get(), hostFailure.get())
+        server.close()
     }
 
     // ---- real sockets ------------------------------------------------------------------------

@@ -13,7 +13,7 @@
     "./ts-transform": "./src/ts-transform.cjs"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "../../node_modules/.bin/tsc --noEmit",
     "test": "node scripts/verify.mjs"
   },
   "dependencies": {
@@ -33,7 +33,7 @@
   },
   "devDependencies": {
     "@jest/globals": "30.5.2",
-    "@types/node": "24.13.3",
+    "@types/node": "26.6.12",
     "jest": "30.5.2",
     "jest-environment-node": "30.5.2",
     "jest-runner": "30.5.2",

@@ -10,13 +10,13 @@
   },
   "scripts": {
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "../../node_modules/.bin/tsc --noEmit"
   },
   "dependencies": {
     "@tear/host": "workspace:*",
     "typescript": "5.9.3"
   },
   "devDependencies": {
-    "@types/bun": "1.4.2"
+    "@types/bun": "1.5.0"
   }
 }

@@ -11,10 +11,14 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.channels.SocketChannel
+import java.nio.charset.CodingErrorAction
 import java.net.StandardProtocolFamily
 import java.net.UnixDomainSocketAddress
 
@@ -37,44 +41,135 @@ public sealed class HostTarget {
 }
 
 /**
- * Parses a connection target, accepting a `tcp://` prefix, a bracketed IPv6 address and
- * `localhost`. Anything that isn't `host:port` is a Unix socket path.
+ * Parses a connection target, accepting a `tcp://` prefix, a bracketed or unbracketed IPv6
+ * loopback address and `localhost`. TCP targets are loopback-only, matching the Rust and
+ * TypeScript helpers: `127.0.0.0/8`, `[::1]` and `localhost` connect; any other host or a
+ * malformed port is refused with an [IllegalArgumentException] naming it. A value with a path
+ * separator (or starting with `.` or `~`) is a Unix socket path, so `/tmp/tear:1` and
+ * `~tear:9000` are files unless they have a `tcp://` prefix. One trailing slash is stripped
+ * before a TCP address is parsed, so `127.0.0.1:9000/` is TCP.
  */
 public fun parseTarget(raw: String): HostTarget {
     val text = raw.trim()
     require(text.isNotEmpty()) { "a target must not be empty" }
-    if (text.startsWith("unix://")) return HostTarget.Unix(text.substring("unix://".length))
+    if (text.startsWith("unix://")) {
+        val path = text.substring("unix://".length)
+        require(path.isNotEmpty()) { "a unix:// target needs a path: " + raw }
+        return HostTarget.Unix(path)
+    }
     var body = text
     var tcp = false
     if (body.startsWith("tcp://", ignoreCase = true)) {
         tcp = true
         body = body.substring("tcp://".length)
     }
-    val address = parseHostPort(body)
-    if (address != null) return address
-    if (tcp) throw IllegalArgumentException("not a TCP address: " + raw)
-    return HostTarget.Unix(body)
+    val rest = if (body.endsWith("/")) body.dropLast(1) else body
+    if (!tcp && (namesPath(rest) || !namesHostPort(rest))) {
+        return HostTarget.Unix(body)
+    }
+    return parseHostPort(raw, rest)
 }
 
-private fun parseHostPort(text: String): HostTarget.Tcp? {
-    if (text.startsWith("[")) {
-        val close = text.indexOf(']')
-        if (close < 0 || close + 1 >= text.length || text[close + 1] != ':') return null
-        val host = text.substring(1, close)
-        val port = text.substring(close + 2).toIntOrNull() ?: return null
-        if (host.isEmpty() || port !in 0..65535) return null
-        return HostTarget.Tcp(host, port)
-    }
+private fun namesPath(text: String): Boolean =
+    text.contains('/') ||
+        text.contains('\\') ||
+        text.startsWith('.') ||
+        text.startsWith('~') ||
+        isWindowsDrivePrefix(text)
+
+private fun isWindowsDrivePrefix(text: String): Boolean {
+    if (text.length < 2 || !text[0].isLetter() || text[1] != ':') return false
+    if (text.length == 2) return true
+    return text[2] == '\\' || text[2] == '/'
+}
+
+private fun namesHostPort(text: String): Boolean {
     val colon = text.lastIndexOf(':')
-    if (colon <= 0 || colon == text.length - 1) return null
-    val host = text.substring(0, colon)
-    if (host.isEmpty() || host.contains('/') || host.contains(':')) return null
-    val portText = text.substring(colon + 1)
-    if (!portText.all { it in '0'..'9' }) return null
-    val port = portText.toIntOrNull() ?: return null
-    if (port !in 0..65535) return null
-    val resolved = if (host.equals("localhost", ignoreCase = true)) "127.0.0.1" else host
-    return HostTarget.Tcp(resolved, port)
+    if (colon <= 0 || colon == text.length - 1) return false
+    val port = text.substring(colon + 1)
+    return port.isNotEmpty() && port.all { it in '0'..'9' }
+}
+
+private fun parseHostPort(raw: String, text: String): HostTarget.Tcp {
+    if (text.isEmpty()) throw IllegalArgumentException("not a TCP address: " + raw)
+    val host: String
+    val portText: String
+    if (text.startsWith('[')) {
+        val close = text.indexOf(']')
+        if (close < 0) throw IllegalArgumentException("not a TCP address: " + raw)
+        if (close + 1 >= text.length || text[close + 1] != ':') {
+            throw IllegalArgumentException("not a TCP address: " + raw + " (expected [IPV6]:PORT)")
+        }
+        host = text.substring(1, close)
+        if (host.isEmpty()) throw IllegalArgumentException("not a TCP address: " + raw)
+        portText = text.substring(close + 2)
+    } else {
+        val colon = text.lastIndexOf(':')
+        if (colon <= 0) throw IllegalArgumentException("not a TCP address: " + raw)
+        if (colon == text.length - 1) {
+            throw IllegalArgumentException("not a TCP address: " + raw + " (missing a TCP port)")
+        }
+        host = text.substring(0, colon)
+        portText = text.substring(colon + 1)
+    }
+    if (portText.isEmpty() || !portText.all { it in '0'..'9' }) {
+        throw IllegalArgumentException(
+            "not a TCP address: " + raw + ": \"" + portText + "\" is not a TCP port (0-65535)",
+        )
+    }
+    val port = portText.toIntOrNull()
+        ?: throw IllegalArgumentException(
+            "not a TCP address: " + raw + ": \"" + portText + "\" is not a TCP port (0-65535)",
+        )
+    if (port !in 0..65535) {
+        throw IllegalArgumentException(
+            "not a TCP address: " + raw + ": \"" + portText + "\" is not a TCP port (0-65535)",
+        )
+    }
+    return HostTarget.Tcp(resolveLoopbackHost(raw, host), port)
+}
+
+private fun resolveLoopbackHost(raw: String, host: String): String {
+    if (host.equals("localhost", ignoreCase = true)) return "127.0.0.1"
+    val loopback = if (host.contains(':')) isLoopbackIpv6(host) else isLoopbackIpv4(host)
+    if (!loopback) {
+        throw IllegalArgumentException(
+            "target \"" + raw + "\": a host dials a loopback address only " +
+                "(127.0.0.1:PORT, [::1]:PORT or localhost:PORT); reach another machine with adb reverse or a tunnel",
+        )
+    }
+    return host
+}
+
+private fun isLoopbackIpv4(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    val octets = IntArray(4)
+    for ((index, part) in parts.withIndex()) {
+        if (part.isEmpty() || !part.all { it in '0'..'9' }) return false
+        val value = part.toIntOrNull() ?: return false
+        if (value !in 0..255) return false
+        octets[index] = value
+    }
+    return octets[0] == 127
+}
+
+private val LOOPBACK_IPV6_BYTES: ByteArray = byteArrayOf(
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+)
+
+private fun isLoopbackIpv6(host: String): Boolean {
+    if (!host.contains(':') ||
+        !host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+    ) {
+        return false
+    }
+    return try {
+        val address = InetAddress.getByName(host)
+        address is Inet6Address && address.address.contentEquals(LOOPBACK_IPV6_BYTES)
+    } catch (_: Exception) {
+        false
+    }
 }
 
 /** Parses `TEAR_CHANNEL_FDS` ("3,4") into the read and write descriptor numbers. */
@@ -196,8 +291,12 @@ public class BoundedLineReader(
     }
 
     private fun finish(): String {
-        var text = String(line, 0, length, Charsets.UTF_8)
+        val bytes = ByteBuffer.wrap(line, 0, length)
         length = 0
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        var text = decoder.decode(bytes).toString()
         if (text.endsWith("\r")) text = text.substring(0, text.length - 1)
         return text
     }
@@ -346,7 +445,8 @@ public class TcpTransport(
         val output = socket.getOutputStream()
         if (helloName != null) {
             output.write(
-                encodeHello(Hello(name = helloName, token = helloToken)).toByteArray(Charsets.UTF_8),
+                encodeHello(Hello(name = helloName, token = helloToken?.takeIf { it.isNotEmpty() }))
+                    .toByteArray(Charsets.UTF_8),
             )
             output.flush()
         }
@@ -359,17 +459,17 @@ public class TcpTransport(
 /**
  * A Unix domain socket (JDK 16+), for `TEAR_SOCKET` or `tear test --listen <path>`.
  *
+ * A `helloName` of null sends no hello, while an empty `helloName` sends an empty-name hello,
+ * matching [TcpTransport]; an empty `helloToken` is omitted from the hello.
+ *
  * It lives in its own class so a runtime without Unix sockets (an older Android, say) can still
  * load the rest of the library; [Transports.dial] creates it by name and falls back cleanly.
  */
 public class UnixSocketTransport(
     private val path: String,
-    helloName: String,
-    helloToken: String? = null,
+    private val helloName: String?,
+    private val helloToken: String? = null,
 ) : HostTransport {
-    private val helloName: String? = helloName.ifEmpty { null }
-    private val helloToken: String? = helloToken?.ifEmpty { null }
-
     public override val description: String = "unix " + path
 
     public override fun open(): Duplex {
@@ -384,7 +484,8 @@ public class UnixSocketTransport(
         val output = Channels.newOutputStream(channel)
         if (helloName != null) {
             output.write(
-                encodeHello(Hello(name = helloName, token = helloToken)).toByteArray(Charsets.UTF_8),
+                encodeHello(Hello(name = helloName, token = helloToken?.takeIf { it.isNotEmpty() }))
+                    .toByteArray(Charsets.UTF_8),
             )
             output.flush()
         }
@@ -412,7 +513,9 @@ public class StdioTransport : HostTransport {
  *    channel only when it started the host with those descriptors, so a value that can't be
  *    used fails here instead of falling through: the next transports would end on stdio, where
  *    tear attached /dev/null, and the host would exit 0 without reporting its broken channel;
- * 2. `TEAR_CHANNEL_ADDR`: a connected TCP socket, with no hello;
+ * 2. `TEAR_CHANNEL_ADDR`: a loopback TCP address, with no hello; a set value that isn't a
+ *    usable loopback TCP address fails with an [IOException] naming it instead of falling
+ *    through, for the same reason as `TEAR_CHANNEL_FDS`;
  * 3. `TEAR_SOCKET`: tear is listening; connect, say hello as `TEAR_HOST` (default `main`)
  *    carrying `TEAR_SOCKET_TOKEN`;
  * 4. stdin and stdout.
@@ -434,14 +537,29 @@ public object Transports {
             }
         }
         env("TEAR_CHANNEL_ADDR")?.let { raw ->
-            val target = parseTarget(raw)
-            if (target is HostTarget.Tcp) {
+            val target = try {
+                parseTarget(raw)
+            } catch (e: IllegalArgumentException) {
+                throw IOException(
+                    "TEAR_CHANNEL_ADDR \"" + raw + "\" is not a loopback TCP address: " + e.message,
+                    e,
+                )
+            }
+            if (target !is HostTarget.Tcp) {
+                throw IOException("TEAR_CHANNEL_ADDR \"" + raw + "\" is not a loopback TCP address")
+            }
+            try {
                 return TcpTransport(
                     target.host,
                     target.port,
                     helloName = null,
                     connectTimeoutMs = connectTimeout(env),
                 ).open()
+            } catch (e: IOException) {
+                throw IOException(
+                    "TEAR_CHANNEL_ADDR \"" + raw + "\" could not connect: " + e.message,
+                    e,
+                )
             }
         }
         env("TEAR_SOCKET")?.let { raw ->
@@ -491,7 +609,7 @@ public object Transports {
         val transport = try {
             val type = Class.forName("dev.tear.host.UnixSocketTransport")
             type.getConstructor(String::class.java, String::class.java, String::class.java)
-                .newInstance(path, helloName ?: "", helloToken) as HostTransport
+                .newInstance(path, helloName, helloToken) as HostTransport
         } catch (e: Throwable) {
             throw IOException("Unix sockets are unavailable on this runtime: " + e, e)
         }
