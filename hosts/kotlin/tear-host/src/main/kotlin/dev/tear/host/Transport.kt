@@ -13,8 +13,10 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.channels.SocketChannel
+import java.nio.charset.CodingErrorAction
 import java.net.StandardProtocolFamily
 import java.net.UnixDomainSocketAddress
 
@@ -196,8 +198,12 @@ public class BoundedLineReader(
     }
 
     private fun finish(): String {
-        var text = String(line, 0, length, Charsets.UTF_8)
+        val bytes = ByteBuffer.wrap(line, 0, length)
         length = 0
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        var text = decoder.decode(bytes).toString()
         if (text.endsWith("\r")) text = text.substring(0, text.length - 1)
         return text
     }

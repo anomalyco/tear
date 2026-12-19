@@ -1,8 +1,11 @@
 package dev.tear.host
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.IOException
 
 /**
@@ -40,5 +43,25 @@ class TransportTest {
         } finally {
             side.close()
         }
+    }
+
+    @Test
+    fun invalidUtf8FrameIsRefusedInsteadOfReplaced() {
+        val input = "{\"ok\":true}\n{\"a\":\"".toByteArray(Charsets.UTF_8) +
+            byteArrayOf(0xFF.toByte(), 0x22, 0x7D, 0x0A) +
+            "{\"after\":true}\n".toByteArray(Charsets.UTF_8)
+        val reader = BoundedLineReader(ByteArrayInputStream(input))
+        assertEquals("{\"ok\":true}", reader.readLine())
+        assertThrows(IOException::class.java) { reader.readLine() }
+    }
+
+    @Test
+    fun validUtf8AndLineFramingArePreserved() {
+        val input = ("first\r\n\ncaf\u00e9 \uD83D\uDE00\nlast").toByteArray(Charsets.UTF_8)
+        val reader = BoundedLineReader(ByteArrayInputStream(input))
+        assertEquals("first", reader.readLine())
+        assertEquals("caf\u00e9 \uD83D\uDE00", reader.readLine())
+        assertEquals("last", reader.readLine())
+        assertNull(reader.readLine())
     }
 }

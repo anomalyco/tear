@@ -534,6 +534,23 @@ class WireConformanceTest {
     }
 
     @Test
+    fun scheduleLogLabelsUseUtf8ByteOrder() {
+        val bmp = "\uE000"
+        val astral = String(Character.toChars(0x1F600))
+        val decisions = StreamDecisions(
+            db = ScheduleLog(labels = linkedMapOf(astral to "astral", bmp to "bmp")),
+        )
+        val encoded = line(ReplyCodec.encode(3, ReplyPayload(decisions = decisions)))
+        val expectedLabels = "{\"decisions\":[],\"labels\":{" +
+            JsonWriter.escapeString(bmp) + ":\"bmp\"," +
+            JsonWriter.escapeString(astral) + ":\"astral\"},\"forced\":0}"
+        assertTrue(
+            "schedule labels sort by UTF-8 bytes, not UTF-16 units: " + encoded,
+            encoded.contains(expectedLabels),
+        )
+    }
+
+    @Test
     fun replyNumbersAreDecimalStrings() {
         val payload = ReplyPayload(
             nextTimerNs = ULong.MAX_VALUE,
