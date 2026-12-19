@@ -1958,9 +1958,13 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
     nowNs: () => clock.nowNs(),
     async advanceMs(ms: number) {
       const by = duration("clock.advanceMs", ms);
-      const target = clock.nowNs() + by;
-      if (target > MAX_U64_NS) throw new RangeError("clock.advanceMs: advancing by " + ms + "ms would exceed u64 nanosecond clock limit");
-      await runtime.serialize(nodes[0]!, () => moveTo(target));
+      // Resolve a relative move from the previous move's endpoint, even for
+      // two advances started in the same turn.
+      await runtime.serialize(nodes[0]!, async () => {
+        const target = clock.nowNs() + by;
+        if (target > MAX_U64_NS) throw new RangeError("clock.advanceMs: advancing by " + ms + "ms would exceed u64 nanosecond clock limit");
+        await moveTo(target);
+      });
     },
     async advanceToNextTimer() {
       return runtime.serialize(nodes[0]!, async () => {

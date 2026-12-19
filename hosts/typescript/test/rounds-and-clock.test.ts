@@ -98,6 +98,30 @@ describe('clock: "virtual"', () => {
     expect(got[4]!.nowNs).toBe(T0 + 300_000_000_000n);
   });
 
+  test("relative moves queued in one act start at the previous endpoint", async () => {
+    const fired: number[] = [];
+    const app = host<VirtualHostClock, string, null>({
+      clock: "virtual",
+      open: (ctx) => ctx.clock!,
+      async act(clock) {
+        setTimeout(() => fired.push(clock.nowMs() - MS0), 11);
+        await Promise.all([clock.advanceMs(5), clock.advanceMs(7)]);
+        return null;
+      },
+    });
+    const spec: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "queued-moves",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) { w.hosts.app.send(action); },
+    };
+    const got = await run([spec], [open(1), act(2, "go"), settle(3), close(4)]);
+    expect(got[1]!.ok).toBe(true);
+    expect(got[1]!.nowNs).toBe(T0 + 12_000_000n);
+    expect(fired).toEqual([11]);
+  });
+
   test("0 ms timers and setImmediate drain within a request", async () => {
     const seen: string[] = [];
     const t = virtual({
