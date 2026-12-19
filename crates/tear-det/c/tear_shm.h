@@ -10,6 +10,8 @@
 #define TEAR_DEFAULT_SEED        0x9e3779b97f4a7c15ULL
 #define TEAR_SHM_MAX_SLOTS       32
 #define TEAR_SHM_PID_MAP_LEN     32
+#define TEAR_SHM_GROUP_MAP_LEN   32
+#define TEAR_SHM_PID_HISTORY_LEN 128
 #define TEAR_SHM_TCP_MAP_LEN     64
 #define TEAR_SHM_ALLOW_PORTS_LEN 16
 
@@ -144,7 +146,11 @@ typedef struct {
      * drops it through /bin/sh and /usr/bin/env) fails at open instead of running on the real
      * clock. 0 = unclaimed; the Linux shim leaves it at 0. */
     uint32_t shim_pid;
-    uint8_t  reserved[4096 - 1740];                       /* 1740..4096: pad to one 4 KiB page */
+    uint32_t reserved0;                                    /* 1740: pad to 8-byte alignment */
+    tear_pid_map_entry_t group_map[TEAR_SHM_GROUP_MAP_LEN]; /* 1744: real pgid <-> virtual group id */
+    tear_pid_map_entry_t pid_history[TEAR_SHM_PID_HISTORY_LEN]; /* 2000: recent reaped real pid -> virtual pid for delayed siginfo */
+    uint32_t pid_history_idx;                              /* 3024: next history ring slot */
+    uint8_t  reserved[4096 - 3028];                        /* 3028..4096: pad to one 4 KiB page */
 } tear_shm_t;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -156,6 +162,11 @@ _Static_assert(offsetof(tear_shm_t, net_strict) == 1696, "net_strict offset must
 _Static_assert(offsetof(tear_shm_t, allow_loopback_ports_len) == 1700, "allow_loopback_ports_len offset must be 1700");
 _Static_assert(offsetof(tear_shm_t, allow_loopback_ports) == 1704, "allow_loopback_ports offset must be 1704");
 _Static_assert(offsetof(tear_shm_t, shim_pid) == 1736, "shim_pid offset must be 1736");
+_Static_assert(offsetof(tear_shm_t, reserved0) == 1740, "reserved0 offset must be 1740");
+_Static_assert(offsetof(tear_shm_t, group_map) == 1744, "group_map offset must be 1744");
+_Static_assert(offsetof(tear_shm_t, pid_history) == 2000, "pid_history offset must be 2000");
+_Static_assert(offsetof(tear_shm_t, pid_history_idx) == 3024, "pid_history_idx offset must be 3024");
+_Static_assert(offsetof(tear_shm_t, reserved) == 3028, "reserved offset must be 3028");
 _Static_assert(sizeof(tear_shm_t) == 4096, "tear_shm_t must be exactly one 4 KiB page");
 #endif
 

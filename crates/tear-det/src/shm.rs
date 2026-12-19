@@ -18,6 +18,10 @@ pub const TEAR_DEFAULT_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 pub const TEAR_SHM_MAX_SLOTS: usize = 32;
 /// Number of entries in the real->virtual PID map.
 pub const TEAR_SHM_PID_MAP_LEN: usize = 32;
+/// Number of entries in the real process-group <-> virtual group map.
+pub const TEAR_SHM_GROUP_MAP_LEN: usize = 32;
+/// Number of entries in the recent reaped PID history ring.
+pub const TEAR_SHM_PID_HISTORY_LEN: usize = 128;
 /// Number of entries in the redirected TCP destination table.
 pub const TEAR_SHM_TCP_MAP_LEN: usize = 64;
 /// Number of entries in the dynamic loopback port allowlist.
@@ -228,7 +232,11 @@ pub struct TearShmRaw {
     /// The pid of the process image the macOS shim was launched into (0 = none; the Linux
     /// shim leaves it at 0).
     pub shim_pid: AtomicU32,
-    pub reserved: [u8; 4096 - 1740],
+    pub reserved0: u32,
+    pub group_map: [TearPidMapEntry; TEAR_SHM_GROUP_MAP_LEN],
+    pub pid_history: [TearPidMapEntry; TEAR_SHM_PID_HISTORY_LEN],
+    pub pid_history_idx: AtomicU32,
+    pub reserved: [u8; 4096 - 3028],
 }
 
 const _: () = assert!(std::mem::size_of::<TearShmRaw>() == 4096);
@@ -593,10 +601,10 @@ impl TearShm {
     /// Resets `TEAR_SHM` for a new trial: sets `epoch_ns`, `realtime_ns`, `seed`,
     /// resets `rng_counter`, `priv_rng_counter`, `active_slot`, and `next_timer_ns`,
     /// resets the PID/TID allocators per trial (`vpid_alloc` to current `vpid` + 1,
-    /// `vtid_alloc` to 1, `pid_map` cleared except for a live root mapping, and
-    /// per-node slot RNG counters to 0 while preserving slot seeds), and wakes
-    /// waiters. The current `vpid` is preserved; callers that assign a new root
-    /// vpid after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc`
+    /// `vtid_alloc` to 1, `pid_map`, `group_map`, and the recent PID history ring cleared
+    /// except for a live root mapping, and per-node slot RNG counters to 0 while preserving
+    /// slot seeds), and wakes waiters. The current `vpid` is preserved; callers that assign
+    /// a new root vpid after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc`
     /// from that argument, so the ordering does not double-reset.
     ///
     /// Root ownership: if `root_real_pid` still names a live process, that
@@ -654,6 +662,13 @@ impl TearShm {
             };
             entry.packed.store(value, Ordering::SeqCst);
         }
+        for entry in &raw.group_map {
+            entry.packed.store(0, Ordering::SeqCst);
+        }
+        for entry in &raw.pid_history {
+            entry.packed.store(0, Ordering::SeqCst);
+        }
+        raw.pid_history_idx.store(0, Ordering::SeqCst);
         for slot in &raw.slots {
             slot.rng_counter.store(0, Ordering::SeqCst);
         }

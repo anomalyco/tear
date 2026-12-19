@@ -18,6 +18,8 @@ const PROBE_C: &str = r#"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <sched.h>
 #include <spawn.h>
 #include <signal.h>
 #include <stdio.h>
@@ -51,6 +53,33 @@ struct pgid_child_info {
     int kill_errno;
 };
 
+struct group_child_info {
+    pid_t vpid;
+    pid_t vppid;
+    pid_t real_pid;
+};
+
+struct group_root_child {
+    pid_t vpid;
+    int selfpg;
+    int join_r;
+    int join_errno;
+    int zero_r;
+    int zero_errno;
+    int pg_zero;
+    int back_r;
+    int back_errno;
+    int pg_back;
+};
+
+struct member_child_info {
+    pid_t vpid;
+    pid_t real_pid;
+    int set_r;
+    int set_errno;
+    int pgid0;
+};
+
 static volatile sig_atomic_t g_chld_calls = 0;
 static volatile sig_atomic_t g_chld_pid = 0;
 static volatile sig_atomic_t g_chld_code = 0;
@@ -71,6 +100,68 @@ static void chld_info_handler(int sig, siginfo_t *si, void *uctx) {
 static void chld_simple_handler(int sig) {
     (void)sig;
     g_simple_calls++;
+}
+
+static volatile sig_atomic_t g_conc_bad = 0;
+static volatile sig_atomic_t g_conc_stop = 0;
+static volatile sig_atomic_t g_conc_queries = 0;
+
+static void *conc_sigaction_writer(void *arg) {
+    (void)arg;
+    struct sigaction a, b;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    for (int i = 0; i < 100000; i++) {
+        const struct sigaction *sa = (i & 1) ? &a : &b;
+        if (sigaction(SIGCHLD, sa, NULL) != 0) {
+            __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(&g_conc_stop, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void *conc_sigaction_reader(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 40000; i++) {
+        struct sigaction q;
+        memset(&q, 0, sizeof(q));
+        if (sigaction(SIGCHLD, NULL, &q) != 0) {
+            __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+            continue;
+        }
+        __atomic_add_fetch(&g_conc_queries, 1, __ATOMIC_RELAXED);
+        if (q.sa_sigaction == chld_info_handler) {
+            if (!(q.sa_flags & SA_SIGINFO) || !(q.sa_flags & SA_RESTART) ||
+                sigismember(&q.sa_mask, SIGUSR1) != 1) {
+                __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+            }
+        } else if (q.sa_handler == chld_simple_handler) {
+            if ((q.sa_flags & SA_SIGINFO) || !(q.sa_flags & SA_RESTART) ||
+                sigismember(&q.sa_mask, SIGUSR1) == 1) {
+                __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+            }
+        } else if (q.sa_handler != SIG_DFL && q.sa_handler != SIG_IGN) {
+            __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+static void *conc_sigaction_sender(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2000; i++) {
+        pthread_kill(pthread_self(), SIGCHLD);
+        sched_yield();
+    }
+    return NULL;
 }
 
 static int write_all(int fd, const void *p, size_t n) {
@@ -314,6 +405,18 @@ static int mode_capacity(void) {
     char *sargv[] = { "/bin/true", NULL };
     errno = 0;
     int sp_rc = posix_spawn(&sp_pid, "/bin/true", NULL, NULL, sargv, environ);
+#ifdef SYS_clone
+    errno = 0;
+    long clone_rc = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+    int clone_errno = errno;
+#else
+    long clone_rc = -1;
+    int clone_errno = 0;
+#endif
+    char *spargv2[] = { "/bin/true", NULL };
+    pid_t sp_pid2 = 0;
+    errno = 0;
+    int spp_rc = posix_spawnp(&sp_pid2, "/bin/true", NULL, NULL, spargv2, environ);
     close(gate[1]);
     int reaped = 0, reap_bad = 0;
     for (int i = 0; i < ok; i++) {
@@ -350,8 +453,9 @@ static int mode_capacity(void) {
     errno = 0;
     pid_t any = waitpid(-1, &st2, 0);
     int any_errno = errno;
-    printf("capacity ok=%d eagain=%d other=%d alive=%d nohang_bad=%d posix_rc=%d posix_pid0=%d reaped=%d reap_bad=%d orphan_echild=%d orphan_raw=%d last_vpid=%d last_match=%d any_ret=%d any_match=%d any_errno=%d any_code=%d\n",
+    printf("capacity ok=%d eagain=%d other=%d alive=%d nohang_bad=%d posix_rc=%d posix_pid0=%d clone_rc=%ld clone_errno=%d spp_rc=%d spp_pid0=%d reaped=%d reap_bad=%d orphan_echild=%d orphan_raw=%d last_vpid=%d last_match=%d any_ret=%d any_match=%d any_errno=%d any_code=%d\n",
            ok, eagain, other, alive, nohang_bad, sp_rc, sp_pid == 0 ? 1 : 0,
+           clone_rc, clone_errno, spp_rc, sp_pid2 == 0 ? 1 : 0,
            reaped, reap_bad, orphan_echild, orphan_raw,
            (int)ci.vpid, last == ci.vpid ? 1 : 0, (int)any, any == ci.vpid ? 1 : 0,
            any_errno, status_code(st2));
@@ -1018,6 +1122,579 @@ static int mode_spawn(int argc, char **argv) {
     return 0;
 }
 
+static int mode_waitid_pgid0(void) {
+    struct child_info ci = {0, 0};
+    pid_t c = fork_report_child(37, &ci);
+    if (c < 0) return 2;
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    errno = 0;
+    int r = waitid(P_PGID, 0, &si, WEXITED);
+    int e = errno;
+    printf("waitidpgid0 cvpid=%d ret=%d errno=%d sipid=%d match=%d code=%d status=%d\n",
+           (int)ci.vpid, r, e, (int)si.si_pid, si.si_pid == ci.vpid ? 1 : 0,
+           (int)si.si_code, (int)si.si_status);
+    if (r != 0) {
+        int st = 0;
+        (void)waitpid(ci.vpid, &st, 0);
+    }
+    return 0;
+}
+
+static int mode_pgid_joined(void) {
+    int pa[2], ga[2], pb[2], gb[2];
+    if (pipe(pa) != 0 || pipe(ga) != 0 || pipe(pb) != 0 || pipe(gb) != 0) return 2;
+    pid_t a = fork();
+    if (a == 0) {
+        close(pa[0]);
+        close(ga[1]);
+        struct group_child_info mine = { getpid(), getppid(), (pid_t)syscall(SYS_gettid) };
+        (void)!write_all(pa[1], &mine, sizeof(mine));
+        close(pa[1]);
+        char ch;
+        (void)!read(ga[0], &ch, 1);
+        close(ga[0]);
+        _exit(31);
+    }
+    close(pa[1]);
+    close(ga[0]);
+    struct group_child_info ca;
+    memset(&ca, 0, sizeof(ca));
+    (void)read_all(pa[0], &ca, sizeof(ca));
+    close(pa[0]);
+    pid_t b = fork();
+    if (b == 0) {
+        close(pb[0]);
+        close(gb[1]);
+        struct group_child_info mine = { getpid(), getppid(), (pid_t)syscall(SYS_gettid) };
+        (void)!write_all(pb[1], &mine, sizeof(mine));
+        close(pb[1]);
+        char ch;
+        (void)!read(gb[0], &ch, 1);
+        close(gb[0]);
+        _exit(32);
+    }
+    close(pb[1]);
+    close(gb[0]);
+    struct group_child_info cb;
+    memset(&cb, 0, sizeof(cb));
+    (void)read_all(pb[0], &cb, sizeof(cb));
+    close(pb[0]);
+    errno = 0;
+    int as = setpgid(ca.vpid, ca.vpid);
+    int ae = errno;
+    errno = 0;
+    int bs = setpgid(cb.vpid, ca.vpid);
+    int be = errno;
+    errno = 0;
+    pid_t pga = getpgid(ca.vpid);
+    int pgae = errno;
+    errno = 0;
+    pid_t pgb = getpgid(cb.vpid);
+    int pgbe = errno;
+    errno = 0;
+    pid_t pgb_real = getpgid(cb.real_pid);
+    int pgbre = errno;
+    errno = 0;
+    pid_t pga_real = getpgid(ca.real_pid);
+    int pgare = errno;
+    errno = 0;
+    pid_t curpg = getpgid(cb.vpid);
+    int bself = setpgid(cb.vpid, curpg);
+    int bse = errno;
+    printf("pgid_joined a_vpid=%d b_vpid=%d a_set=%d a_errno=%d b_set=%d b_errno=%d pga=%d pgae=%d pgb=%d pgbe=%d pgb_real=%d pgbre=%d pga_real=%d pgare=%d b_self=%d b_self_errno=%d\n",
+           (int)ca.vpid, (int)cb.vpid, as, ae, bs, be, (int)pga, pgae, (int)pgb,
+           pgbe, (int)pgb_real, pgbre, (int)pga_real, pgare, bself, bse);
+    char go = 'x';
+    (void)!write(ga[1], &go, 1);
+    close(ga[1]);
+    (void)!write(gb[1], &go, 1);
+    close(gb[1]);
+    int st = 0;
+    (void)waitpid(ca.vpid, &st, 0);
+    (void)waitpid(cb.vpid, &st, 0);
+    return 0;
+}
+
+static int mode_pgid_reaped(void) {
+    int ga[2], gb[2], pb[2], gc[2], pc[2];
+    if (pipe(ga) != 0 || pipe(gb) != 0 || pipe(pb) != 0 || pipe(gc) != 0 || pipe(pc) != 0) {
+        return 2;
+    }
+    pid_t a = fork();
+    if (a == 0) {
+        close(ga[1]);
+        close(gb[0]);
+        close(gb[1]);
+        close(pb[0]);
+        close(pb[1]);
+        close(gc[0]);
+        close(gc[1]);
+        close(pc[0]);
+        close(pc[1]);
+        char ch;
+        (void)!read(ga[0], &ch, 1);
+        close(ga[0]);
+        _exit(30);
+    }
+    close(ga[0]);
+    pid_t b = fork();
+    if (b == 0) {
+        close(gb[1]);
+        close(ga[1]);
+        close(pb[0]);
+        struct group_child_info mine = { getpid(), getppid(), (pid_t)syscall(SYS_gettid) };
+        (void)!write_all(pb[1], &mine, sizeof(mine));
+        close(pb[1]);
+        close(gc[0]);
+        close(gc[1]);
+        close(pc[0]);
+        close(pc[1]);
+        char ch;
+        (void)!read(gb[0], &ch, 1);
+        close(gb[0]);
+        _exit(34);
+    }
+    close(gb[0]);
+    close(pb[1]);
+    struct group_child_info cb;
+    memset(&cb, 0, sizeof(cb));
+    (void)read_all(pb[0], &cb, sizeof(cb));
+    close(pb[0]);
+    errno = 0;
+    int as = setpgid(a, a);
+    int ae = errno;
+    errno = 0;
+    int bs = setpgid(cb.vpid, a);
+    int be = errno;
+    char go = 'x';
+    (void)!write(ga[1], &go, 1);
+    close(ga[1]);
+    int st = 0;
+    errno = 0;
+    pid_t aw = waitpid(a, &st, 0);
+    int awe = errno;
+    // Leader A is reaped; B still lives in group A.
+    pid_t c = fork();
+    if (c == 0) {
+        close(gc[1]);
+        close(gb[1]);
+        close(pc[0]);
+        struct group_child_info mine = { getpid(), getppid(), (pid_t)syscall(SYS_gettid) };
+        (void)!write_all(pc[1], &mine, sizeof(mine));
+        close(pc[1]);
+        char ch;
+        (void)!read(gc[0], &ch, 1);
+        close(gc[0]);
+        _exit(35);
+    }
+    close(gc[0]);
+    close(pc[1]);
+    struct group_child_info cc;
+    memset(&cc, 0, sizeof(cc));
+    (void)read_all(pc[0], &cc, sizeof(cc));
+    close(pc[0]);
+    errno = 0;
+    int cs = setpgid(cc.vpid, a);
+    int cse = errno;
+    errno = 0;
+    pid_t pgb = getpgid(cb.vpid);
+    int pgbe = errno;
+    errno = 0;
+    pid_t pgc = getpgid(cc.vpid);
+    int pgce = errno;
+    errno = 0;
+    int kn = kill(-a, 0);
+    int kne = errno;
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    errno = 0;
+    pid_t wn = waitpid(-a, &st, WNOHANG);
+    int wne = errno;
+    (void)!write(gb[1], &go, 1);
+    close(gb[1]);
+    memset(&si, 0, sizeof(si));
+    errno = 0;
+    int wir = waitid(P_PGID, (id_t)a, &si, WEXITED);
+    int wie = errno;
+    (void)!write(gc[1], &go, 1);
+    close(gc[1]);
+    int st4 = 0;
+    errno = 0;
+    long w4 = syscall(SYS_wait4, -a, &st4, 0, NULL);
+    int w4e = errno;
+    errno = 0;
+    int kd = kill(-a, 0);
+    int kde = errno;
+    printf("pgid_reaped a_vpid=%d b_vpid=%d c_vpid=%d a_set=%d a_errno=%d b_set=%d b_errno=%d a_wait=%d a_wait_errno=%d c_set=%d c_set_errno=%d pgid_b=%d pgid_b_errno=%d pgid_c=%d pgid_c_errno=%d kill_neg=%d kill_errno=%d nohang=%d nohang_errno=%d waitid_ret=%d waitid_errno=%d waitid_sipid=%d waitid_match=%d waitid_code=%d waitid_status=%d wait4_ret=%ld wait4_errno=%d wait4_match=%d wait4_status=%d kill_dead=%d kill_dead_errno=%d\n",
+           (int)a, (int)cb.vpid, (int)cc.vpid, as, ae, bs, be, (int)aw, awe, cs, cse,
+           (int)pgb, pgbe, (int)pgc, pgce, kn, kne, (int)wn, wne, wir, wie,
+           (int)si.si_pid, si.si_pid == cb.vpid ? 1 : 0, (int)si.si_code, (int)si.si_status,
+           w4, w4e, w4 == cc.vpid ? 1 : 0, status_code(st4), kd, kde);
+    return 0;
+}
+
+static int mode_vfork_fail_exec(void) {
+    pid_t c = vfork();
+    if (c == 0) {
+        char *cargv[] = { (char *)"/nonexistent_tear_vfork_fail_xyz", NULL };
+        execve(cargv[0], cargv, environ);
+        _exit(77);
+    }
+    pid_t pv = getpid();
+    int st = 0;
+    errno = 0;
+    pid_t w = waitpid(c, &st, 0);
+    int we = errno;
+    int p[2];
+    if (pipe(p) != 0) return 2;
+    pid_t next = fork();
+    if (next == 0) {
+        close(p[0]);
+        struct child_info mine = { getpid(), getppid() };
+        (void)!write_all(p[1], &mine, sizeof(mine));
+        close(p[1]);
+        _exit(0);
+    }
+    close(p[1]);
+    struct child_info ci = {0, 0};
+    (void)read_all(p[0], &ci, sizeof(ci));
+    close(p[0]);
+    int st2 = 0;
+    (void)waitpid(next, &st2, 0);
+    printf("vforkfailexec parent_vpid=%d ret_positive=%d ret_is_4243=%d wait_match=%d wait_errno=%d code=%d next_vpid=%d match_return=%d\n",
+           (int)pv, c > 0 ? 1 : 0, c == 4243 ? 1 : 0, w == c ? 1 : 0, we,
+           status_code(st), (int)ci.vpid, next == ci.vpid ? 1 : 0);
+    return 0;
+}
+
+static int mode_spawn_fail(void) {
+    pid_t c = -1;
+    char *cargv[] = { (char *)"/nonexistent_tear_spawn_fail_xyz", NULL };
+    int rc = posix_spawn(&c, "/nonexistent_tear_spawn_fail_xyz", NULL, NULL, cargv, environ);
+    pid_t c2 = -1;
+    char *cargv2[] = { (char *)"tear_no_such_binary_xyz", NULL };
+    int rc2 = posix_spawnp(&c2, "tear_no_such_binary_xyz", NULL, NULL, cargv2, environ);
+    int st = 0;
+    errno = 0;
+    pid_t any = waitpid(-1, &st, WNOHANG);
+    int anye = errno;
+    int lp[2];
+    if (pipe(lp) != 0) return 2;
+    pid_t last = fork();
+    if (last == 0) {
+        close(lp[0]);
+        struct child_info mine = { getpid(), getppid() };
+        (void)!write_all(lp[1], &mine, sizeof(mine));
+        close(lp[1]);
+        _exit(0);
+    }
+    close(lp[1]);
+    struct child_info ci = {0, 0};
+    (void)read_all(lp[0], &ci, sizeof(ci));
+    close(lp[0]);
+    int st2 = 0;
+    (void)waitpid(last, &st2, 0);
+    printf("spawnfail rc=%d pid0=%d rc2=%d pid20=%d any=%d any_errno=%d next_vpid=%d last_match=%d\n",
+           rc, c == -1 ? 1 : 0, rc2, c2 == -1 ? 1 : 0, (int)any, anye,
+           (int)ci.vpid, last == ci.vpid ? 1 : 0);
+    return 0;
+}
+
+static int mode_sigchld_delayed(void) {
+    sigset_t block, oldmask, waitmask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &block, &oldmask) != 0) return 2;
+    waitmask = oldmask;
+    sigdelset(&waitmask, SIGCHLD);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = chld_info_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, NULL) != 0) return 3;
+
+    struct child_info ci1 = {0, 0};
+    (void)fork_report_child(41, &ci1);
+    int st = 0;
+    (void)waitpid(ci1.vpid, &st, 0);
+    errno = 0;
+    pid_t pg1 = getpgid(ci1.vpid);
+    int pg1e = errno;
+    g_chld_calls = 0;
+    g_chld_pid = 0;
+    while (g_chld_calls == 0) {
+        errno = 0;
+        if (sigsuspend(&waitmask) != -1 || errno != EINTR) break;
+    }
+    int calls1 = (int)g_chld_calls;
+    int hpid1 = (int)g_chld_pid;
+    int match1 = (hpid1 == ci1.vpid) ? 1 : 0;
+
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    struct child_info ci2 = {0, 0};
+    (void)fork_report_child(42, &ci2);
+    (void)waitpid(ci2.vpid, &st, 0);
+    errno = 0;
+    pid_t pg2 = getpgid(ci2.vpid);
+    int pg2e = errno;
+    g_chld_calls = 0;
+    g_chld_pid = 0;
+    while (g_chld_calls == 0) {
+        errno = 0;
+        if (sigsuspend(&waitmask) != -1 || errno != EINTR) break;
+    }
+    int calls2 = (int)g_chld_calls;
+    int hpid2 = (int)g_chld_pid;
+    int match2 = (hpid2 == ci2.vpid) ? 1 : 0;
+
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    struct child_info ci3 = {0, 0};
+    (void)fork_report_child(43, &ci3);
+    (void)waitpid(ci3.vpid, &st, 0);
+    errno = 0;
+    pid_t pg3 = getpgid(ci3.vpid);
+    int pg3e = errno;
+    struct child_info ci4 = {0, 0};
+    (void)fork_report_child(44, &ci4);
+    (void)waitpid(ci4.vpid, &st, 0);
+    errno = 0;
+    pid_t pg4 = getpgid(ci4.vpid);
+    int pg4e = errno;
+    g_chld_calls = 0;
+    g_chld_pid = 0;
+    while (g_chld_calls == 0) {
+        errno = 0;
+        if (sigsuspend(&waitmask) != -1 || errno != EINTR) break;
+    }
+    int calls_reuse = (int)g_chld_calls;
+    int hpid_reuse = (int)g_chld_pid;
+    int reuse_virtual = (hpid_reuse == ci3.vpid || hpid_reuse == ci4.vpid) ? 1 : 0;
+    printf("sigchlddelayed c1_vpid=%d pg1=%d pg1_errno=%d calls1=%d hpid1=%d match1=%d c2_vpid=%d pg2=%d pg2_errno=%d calls2=%d hpid2=%d match2=%d c3_vpid=%d pg3=%d pg3_errno=%d c4_vpid=%d pg4=%d pg4_errno=%d reuse_calls=%d reuse_virtual=%d\n",
+           (int)ci1.vpid, (int)pg1, pg1e, calls1, hpid1, match1,
+           (int)ci2.vpid, (int)pg2, pg2e, calls2, hpid2, match2,
+           (int)ci3.vpid, (int)pg3, pg3e, (int)ci4.vpid, (int)pg4, pg4e,
+           calls_reuse, reuse_virtual);
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    return 0;
+}
+
+static int mode_sigchld_concurrent(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = chld_info_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGUSR1);
+    if (sigaction(SIGCHLD, &sa, NULL) != 0) return 2;
+    g_conc_bad = 0;
+    g_conc_queries = 0;
+    g_conc_stop = 0;
+    pthread_t w, r1, r2, s;
+    if (pthread_create(&w, NULL, conc_sigaction_writer, NULL) != 0) return 3;
+    if (pthread_create(&r1, NULL, conc_sigaction_reader, NULL) != 0) return 3;
+    if (pthread_create(&r2, NULL, conc_sigaction_reader, NULL) != 0) return 3;
+    if (pthread_create(&s, NULL, conc_sigaction_sender, NULL) != 0) return 3;
+    pthread_join(w, NULL);
+    pthread_join(r1, NULL);
+    pthread_join(r2, NULL);
+    pthread_join(s, NULL);
+    printf("sigchldconc bad=%d queries=%d\n", (int)g_conc_bad, (int)g_conc_queries);
+    return 0;
+}
+
+static int mode_pgid_root(void) {
+    int p[2], g[2];
+    if (pipe(p) != 0 || pipe(g) != 0) return 2;
+    pid_t c = fork();
+    if (c == 0) {
+        close(p[0]);
+        close(g[1]);
+        struct child_info mine = { getpid(), getppid() };
+        (void)!write_all(p[1], &mine, sizeof(mine));
+        close(p[1]);
+        char ch;
+        (void)!read(g[0], &ch, 1);
+        close(g[0]);
+        _exit(38);
+    }
+    close(p[1]);
+    close(g[0]);
+    struct child_info ci = {0, 0};
+    (void)read_all(p[0], &ci, sizeof(ci));
+    close(p[0]);
+    pid_t parent_pg = getpgid(0);
+    errno = 0;
+    int sp = setpgid(ci.vpid, parent_pg);
+    int spe = errno;
+    errno = 0;
+    pid_t pg_after_parent = getpgid(ci.vpid);
+    int pagpe = errno;
+    errno = 0;
+    int zr = setpgid(ci.vpid, 0);
+    int ze = errno;
+    errno = 0;
+    pid_t pg_after_zero = getpgid(ci.vpid);
+    int paze = errno;
+    errno = 0;
+    int nr = setpgid(ci.vpid, -1);
+    int ne = errno;
+    char go = 'x';
+    (void)!write(g[1], &go, 1);
+    close(g[1]);
+    int st = 0;
+    (void)waitpid(ci.vpid, &st, 0);
+
+    int p2[2], g2[2];
+    if (pipe(p2) != 0 || pipe(g2) != 0) return 2;
+    pid_t c2 = fork();
+    if (c2 == 0) {
+        close(p2[0]);
+        close(g2[1]);
+        struct group_root_child mine;
+        memset(&mine, 0, sizeof(mine));
+        mine.vpid = getpid();
+        mine.selfpg = (int)getpgid(0);
+        errno = 0;
+        mine.join_r = setpgid(0, mine.selfpg);
+        mine.join_errno = errno;
+        errno = 0;
+        mine.zero_r = setpgid(0, 0);
+        mine.zero_errno = errno;
+        mine.pg_zero = (int)getpgid(0);
+        errno = 0;
+        mine.back_r = setpgid(0, mine.selfpg);
+        mine.back_errno = errno;
+        mine.pg_back = (int)getpgid(0);
+        (void)!write_all(p2[1], &mine, sizeof(mine));
+        close(p2[1]);
+        char ch;
+        (void)!read(g2[0], &ch, 1);
+        close(g2[0]);
+        _exit(39);
+    }
+    close(p2[1]);
+    close(g2[0]);
+    struct group_root_child ci2;
+    memset(&ci2, 0, sizeof(ci2));
+    (void)read_all(p2[0], &ci2, sizeof(ci2));
+    close(p2[0]);
+    char go2 = 'y';
+    (void)!write(g2[1], &go2, 1);
+    close(g2[1]);
+    (void)waitpid(ci2.vpid, &st, 0);
+    printf("pgid_root parent_pgid=%d set_parent=%d set_parent_errno=%d pg_after_parent=%d pg_after_parent_errno=%d zero=%d zero_errno=%d pg_after_zero=%d pg_after_zero_errno=%d neg=%d neg_errno=%d\n",
+           (int)parent_pg, sp, spe, (int)pg_after_parent, pagpe, zr, ze,
+           (int)pg_after_zero, paze, nr, ne);
+    printf("pgid_root_child vpid=%d selfpg=%d join_current=%d join_errno=%d zero=%d zero_errno=%d pg_zero=%d back=%d back_errno=%d pg_back=%d\n",
+           (int)ci2.vpid, ci2.selfpg, ci2.join_r, ci2.join_errno, ci2.zero_r,
+           ci2.zero_errno, ci2.pg_zero, ci2.back_r, ci2.back_errno, ci2.pg_back);
+    return 0;
+}
+
+static int mode_pgid_member(void) {
+    int pa[2], pb[2], qb[2], ga[2], gb[2];
+    if (pipe(pa) != 0 || pipe(pb) != 0 || pipe(qb) != 0 || pipe(ga) != 0 || pipe(gb) != 0) {
+        return 2;
+    }
+    pid_t a = fork();
+    if (a == 0) {
+        close(pa[0]);
+        close(pb[0]);
+        close(pb[1]);
+        close(qb[0]);
+        close(qb[1]);
+        close(ga[1]);
+        close(gb[0]);
+        close(gb[1]);
+        struct member_child_info mine;
+        memset(&mine, 0, sizeof(mine));
+        mine.vpid = getpid();
+        mine.real_pid = (pid_t)syscall(SYS_gettid);
+        errno = 0;
+        mine.set_r = setpgid(0, 0);
+        mine.set_errno = errno;
+        mine.pgid0 = (int)getpgid(0);
+        (void)!write_all(pa[1], &mine, sizeof(mine));
+        close(pa[1]);
+        char ch;
+        (void)!read(ga[0], &ch, 1);
+        close(ga[0]);
+        _exit(40);
+    }
+    close(pa[1]);
+    close(ga[0]);
+    struct member_child_info ca;
+    memset(&ca, 0, sizeof(ca));
+    (void)read_all(pa[0], &ca, sizeof(ca));
+    close(pa[0]);
+
+    pid_t b = fork();
+    if (b == 0) {
+        close(pb[0]);
+        close(qb[1]);
+        close(ga[1]);
+        close(gb[1]);
+        close(pa[0]);
+        close(pa[1]);
+        char ch;
+        (void)!read(qb[0], &ch, 1);
+        close(qb[0]);
+        struct member_child_info mine;
+        memset(&mine, 0, sizeof(mine));
+        mine.vpid = getpid();
+        mine.real_pid = (pid_t)syscall(SYS_gettid);
+        mine.pgid0 = (int)getpgid(0);
+        (void)!write_all(pb[1], &mine, sizeof(mine));
+        close(pb[1]);
+        (void)!read(gb[0], &ch, 1);
+        close(gb[0]);
+        _exit(41);
+    }
+    close(pb[1]);
+    close(qb[0]);
+    close(gb[0]);
+
+    errno = 0;
+    int bset = setpgid(b, a);
+    int bse = errno;
+    char go = 'x';
+    (void)!write(qb[1], &go, 1);
+    close(qb[1]);
+    struct member_child_info cb;
+    memset(&cb, 0, sizeof(cb));
+    (void)read_all(pb[0], &cb, sizeof(cb));
+    close(pb[0]);
+    errno = 0;
+    pid_t pg_b = getpgid(b);
+    int pg_be = errno;
+    errno = 0;
+    pid_t pg_b_real = getpgid(cb.real_pid);
+    int pg_bre = errno;
+    errno = 0;
+    int kn = kill(-a, 0);
+    int kne = errno;
+    int st = 0;
+    errno = 0;
+    pid_t wn = waitpid(-a, &st, WNOHANG);
+    int wne = errno;
+    (void)!write(gb[1], &go, 1);
+    close(gb[1]);
+    errno = 0;
+    pid_t wneg = waitpid(-a, &st, 0);
+    int wnege = errno;
+    (void)!write(ga[1], &go, 1);
+    close(ga[1]);
+    int st2 = 0;
+    (void)waitpid(a, &st2, 0);
+    printf("pgid_member a_vpid=%d b_vpid=%d a_set=%d a_errno=%d a_pgid0=%d b_set=%d b_errno=%d b_pgid0=%d parent_getpgid_b=%d parent_getpgid_b_errno=%d parent_getpgid_b_real=%d parent_getpgid_b_real_errno=%d kill_neg=%d kill_errno=%d nohang=%d nohang_errno=%d wait_neg=%d wait_neg_errno=%d wait_neg_match=%d wait_neg_code=%d\n",
+           (int)ca.vpid, (int)cb.vpid, ca.set_r, ca.set_errno, ca.pgid0, bset, bse,
+           cb.pgid0, (int)pg_b, pg_be, (int)pg_b_real, pg_bre, kn, kne, (int)wn, wne,
+           (int)wneg, wnege, wneg == cb.vpid ? 1 : 0, status_code(st));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--child") == 0) {
         printf("child_vpid=%d child_vppid=%d\n", (int)getpid(), (int)getppid());
@@ -1038,6 +1715,15 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "capacity")) return mode_capacity();
     if (!strcmp(m, "sigchld")) return mode_sigchld();
     if (!strcmp(m, "pgid")) return mode_pgid();
+    if (!strcmp(m, "waitid-pgid0")) return mode_waitid_pgid0();
+    if (!strcmp(m, "pgid-joined")) return mode_pgid_joined();
+    if (!strcmp(m, "pgid-reaped")) return mode_pgid_reaped();
+    if (!strcmp(m, "vfork-fail-exec")) return mode_vfork_fail_exec();
+    if (!strcmp(m, "spawn-fail")) return mode_spawn_fail();
+    if (!strcmp(m, "sigchld-delayed")) return mode_sigchld_delayed();
+    if (!strcmp(m, "sigchld-concurrent")) return mode_sigchld_concurrent();
+    if (!strcmp(m, "pgid-root")) return mode_pgid_root();
+    if (!strcmp(m, "pgid-member")) return mode_pgid_member();
     printf("unknown mode\n");
     return 2;
 }
@@ -1049,6 +1735,7 @@ fn compile_probe(dir: &Path) -> PathBuf {
     std::fs::write(&c_path, PROBE_C).expect("write probe source");
     let st = Command::new("cc")
         .arg("-O1")
+        .arg("-pthread")
         .arg("-o")
         .arg(&bin_path)
         .arg(&c_path)
@@ -1058,12 +1745,10 @@ fn compile_probe(dir: &Path) -> PathBuf {
     bin_path
 }
 
-fn run_det(bin: &Path, mode: &str) -> String {
-    let shm = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
-        .expect("create shm");
+fn run_det_with_shm(bin: &Path, mode: &str, shm_path: &Path) -> String {
     let mut cfg = DetConfig::for_engine(EngineKind::Rust, 12345);
     cfg.enable_namespaces = false;
-    let det_env = DetEnv::build(&cfg, Some(shm.path()));
+    let det_env = DetEnv::build(&cfg, Some(shm_path));
     let out = det_env
         .build_command(bin, &[mode.to_owned()])
         .output()
@@ -1076,6 +1761,12 @@ fn run_det(bin: &Path, mode: &str) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn run_det(bin: &Path, mode: &str) -> String {
+    let shm = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    run_det_with_shm(bin, mode, shm.path())
 }
 
 fn field<'a>(line: &'a str, key: &str) -> &'a str {
@@ -1627,6 +2318,26 @@ fn det_pid_map_full_fails_spawns_with_eagain_without_losing_vpids() {
         "failed posix_spawn must not write a pid; line: {line}"
     );
     assert_eq!(
+        field(line, "clone_rc"),
+        "-1",
+        "over-limit raw clone must fail without creating a child; line: {line}"
+    );
+    assert_eq!(
+        field(line, "clone_errno"),
+        "11",
+        "over-limit raw clone must return EAGAIN; line: {line}"
+    );
+    assert_eq!(
+        field(line, "spp_rc"),
+        "11",
+        "over-limit posix_spawnp must return EAGAIN; line: {line}"
+    );
+    assert_eq!(
+        field(line, "spp_pid0"),
+        "1",
+        "failed posix_spawnp must not write a pid; line: {line}"
+    );
+    assert_eq!(
         field(line, "reaped"),
         "31",
         "every returned vpid waits and reaps; line: {line}"
@@ -1714,4 +2425,247 @@ fn det_setpgid_and_negative_process_group_waits_use_virtual_ids() {
             "pgid probe missing {needle:?}; full output:\n{first}"
         );
     }
+}
+
+#[test]
+fn det_waitid_pgid_zero_translates_si_pid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "waitid-pgid0");
+    let second = run_det(&bin, "waitid-pgid0");
+    assert_eq!(first, second, "waitid pgid0 probe must be deterministic");
+    let needle = "waitidpgid0 cvpid=4243 ret=0 errno=0 sipid=4243 match=1 code=1 status=37";
+    assert!(
+        first.contains(needle),
+        "waitid pgid0 probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_process_group_identity_survives_join() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let joined = run_det(&bin, "pgid-joined");
+    let joined2 = run_det(&bin, "pgid-joined");
+    assert_eq!(joined, joined2, "pgid joined probe must be deterministic");
+    let needle = "pgid_joined a_vpid=4243 b_vpid=4244 a_set=0 a_errno=0 b_set=0 b_errno=0 pga=4243 pgae=0 pgb=4243 pgbe=0 pgb_real=4243 pgbre=0 pga_real=4243 pgare=0 b_self=0 b_self_errno=0";
+    assert!(
+        joined.contains(needle),
+        "pgid joined probe missing {needle:?}; full output:\n{joined}"
+    );
+}
+
+#[test]
+fn det_process_group_identity_survives_leader_reap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let reaped = run_det(&bin, "pgid-reaped");
+    let reaped2 = run_det(&bin, "pgid-reaped");
+    assert_eq!(reaped, reaped2, "pgid reaped probe must be deterministic");
+    let needle = "pgid_reaped a_vpid=4243 b_vpid=4244 c_vpid=4245 a_set=0 a_errno=0 b_set=0 b_errno=0 a_wait=4243 a_wait_errno=0 c_set=0 c_set_errno=0 pgid_b=4243 pgid_b_errno=0 pgid_c=4243 pgid_c_errno=0 kill_neg=0 kill_errno=0 nohang=0 nohang_errno=0 waitid_ret=0 waitid_errno=0 waitid_sipid=4244 waitid_match=1 waitid_code=1 waitid_status=34 wait4_ret=4245 wait4_errno=0 wait4_match=1 wait4_status=35 kill_dead=-1 kill_dead_errno=3";
+    assert!(
+        reaped.contains(needle),
+        "pgid reaped probe missing {needle:?}; full output:\n{reaped}"
+    );
+}
+
+#[test]
+fn det_failed_vfork_exec_does_not_consume_vpid_or_leak_mapping() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "vfork-fail-exec");
+    let second = run_det(&bin, "vfork-fail-exec");
+    assert_eq!(
+        first, second,
+        "vfork failed exec probe must be deterministic"
+    );
+    let needle = "vforkfailexec parent_vpid=4242 ret_positive=1 ret_is_4243=0 wait_match=1 wait_errno=0 code=77 next_vpid=4243 match_return=1";
+    assert!(
+        first.contains(needle),
+        "vfork failed exec probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_failed_posix_spawn_does_not_consume_vpid_or_leak_mapping() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "spawn-fail");
+    let second = run_det(&bin, "spawn-fail");
+    assert_eq!(first, second, "spawn failed probe must be deterministic");
+    let needle =
+        "spawnfail rc=2 pid0=1 rc2=2 pid20=1 any=-1 any_errno=10 next_vpid=4243 last_match=1";
+    assert!(
+        first.contains(needle),
+        "spawn failed probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_si_pid_translates_after_map_cleared_and_reused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-delayed");
+    let second = run_det(&bin, "sigchld-delayed");
+    assert_eq!(first, second, "sigchld delayed probe must be deterministic");
+    let needle = "sigchlddelayed c1_vpid=4243 pg1=-1 pg1_errno=3 calls1=1 hpid1=4243 match1=1 c2_vpid=4244 pg2=-1 pg2_errno=3 calls2=1 hpid2=4244 match2=1 c3_vpid=4245 pg3=-1 pg3_errno=3 c4_vpid=4246 pg4=-1 pg4_errno=3 reuse_calls=1 reuse_virtual=1";
+    assert!(
+        first.contains(needle),
+        "sigchld delayed probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_sigaction_concurrent_safe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-concurrent");
+    let second = run_det(&bin, "sigchld-concurrent");
+    assert_eq!(
+        first, second,
+        "sigchld concurrent probe must be deterministic"
+    );
+    let needle = "sigchldconc bad=0 queries=80000";
+    assert!(
+        first.contains(needle),
+        "sigchld concurrent probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_process_group_member_getpgid_matches_group_leader() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "pgid-member");
+    let second = run_det(&bin, "pgid-member");
+    assert_eq!(first, second, "pgid member probe must be deterministic");
+    let needle = "pgid_member a_vpid=4243 b_vpid=4244 a_set=0 a_errno=0 a_pgid0=4243 b_set=0 b_errno=0 b_pgid0=4243 parent_getpgid_b=4243 parent_getpgid_b_errno=0 parent_getpgid_b_real=4243 parent_getpgid_b_real_errno=0 kill_neg=0 kill_errno=0 nohang=0 nohang_errno=0 wait_neg=4244 wait_neg_errno=0 wait_neg_match=1 wait_neg_code=41";
+    assert!(
+        first.contains(needle),
+        "pgid member probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_setpgid_to_reported_default_root_group_succeeds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "pgid-root");
+    let second = run_det(&bin, "pgid-root");
+    assert_eq!(first, second, "pgid root probe must be deterministic");
+    for needle in [
+        "pgid_root parent_pgid=4242 set_parent=0 set_parent_errno=0 pg_after_parent=4242 pg_after_parent_errno=0 zero=0 zero_errno=0 pg_after_zero=4243 pg_after_zero_errno=0 neg=-1 neg_errno=22",
+        "pgid_root_child vpid=4244 selfpg=4242 join_current=0 join_errno=0 zero=0 zero_errno=0 pg_zero=4244 back=0 back_errno=0 pg_back=4242",
+    ] {
+        assert!(
+            first.contains(needle),
+            "pgid root probe missing {needle:?}; full output:\n{first}"
+        );
+    }
+}
+
+#[test]
+fn det_pid_map_reclaims_dead_reservation() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::mem::offset_of;
+    use tear_det::shm::TearPidMapEntry;
+    use tear_det::TearShmRaw;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let shm = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    let mut victim = Command::new("/bin/true")
+        .spawn()
+        .expect("spawn dead pid source");
+    let dead_pid = victim.id();
+    let _ = victim.wait();
+    assert!(
+        dead_pid < 0x8000_0000,
+        "host pid fits reservation owner bits"
+    );
+    let live_root = std::process::id();
+    assert_ne!(live_root, dead_pid);
+    let packed = TearPidMapEntry::pack(0x8000_0000 | dead_pid, 0);
+    let offset = (offset_of!(TearShmRaw, pid_map) + std::mem::size_of::<TearPidMapEntry>()) as u64;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(shm.path())
+            .expect("open shm");
+        f.seek(SeekFrom::Start(offset)).expect("seek shm slot");
+        f.write_all(&packed.to_le_bytes())
+            .expect("write reserved slot");
+        f.flush().expect("flush reserved slot");
+    }
+    let out = run_det_with_shm(&bin, "capacity", shm.path());
+    let line = line_with(&out, "capacity ");
+    assert_eq!(
+        field(line, "ok"),
+        "31",
+        "dead reserved slot must be reclaimed so all 31 child slots are usable; line: {line}"
+    );
+    assert_eq!(
+        field(line, "eagain"),
+        "17",
+        "only the remaining spawns fail once the dead reservation is reclaimed; line: {line}"
+    );
+    assert_eq!(
+        field(line, "last_vpid"),
+        "4274",
+        "reclaimed reservation must not consume a vpid; line: {line}"
+    );
+    assert_eq!(field(line, "orphan_echild"), "1", "line: {line}");
+    assert_eq!(field(line, "orphan_raw"), "0", "line: {line}");
+}
+
+#[test]
+fn det_pid_map_keeps_live_reservation() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::mem::offset_of;
+    use tear_det::shm::TearPidMapEntry;
+    use tear_det::TearShmRaw;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let shm = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    let live_owner = std::process::id();
+    assert!(
+        live_owner < 0x8000_0000,
+        "live owner fits reservation owner bits"
+    );
+    let packed = TearPidMapEntry::pack(0x8000_0000 | live_owner, 0);
+    let offset = (offset_of!(TearShmRaw, pid_map) + std::mem::size_of::<TearPidMapEntry>()) as u64;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(shm.path())
+            .expect("open shm");
+        f.seek(SeekFrom::Start(offset)).expect("seek shm slot");
+        f.write_all(&packed.to_le_bytes())
+            .expect("write reserved slot");
+        f.flush().expect("flush reserved slot");
+    }
+    let out = run_det_with_shm(&bin, "capacity", shm.path());
+    let line = line_with(&out, "capacity ");
+    assert_eq!(
+        field(line, "ok"),
+        "30",
+        "a live reservation must keep its slot and capacity guarantee; line: {line}"
+    );
+    assert_eq!(
+        field(line, "eagain"),
+        "18",
+        "capacity stays one lower while the live reservation exists; line: {line}"
+    );
+    assert_eq!(
+        field(line, "last_vpid"),
+        "4273",
+        "live reservation remains unmapped and consumes no vpid; line: {line}"
+    );
+    assert_eq!(field(line, "orphan_echild"), "1", "line: {line}");
+    assert_eq!(field(line, "orphan_raw"), "0", "line: {line}");
 }
