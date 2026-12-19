@@ -107,6 +107,104 @@ static void chld_simple_handler(int sig) {
     g_simple_calls++;
 }
 
+struct raw_ksa {
+    void (*handler)(int);
+    unsigned long flags;
+    void (*restorer)(void);
+    uint64_t mask;
+};
+
+static int raw_query_sigchld(struct raw_ksa *out) {
+    memset(out, 0, sizeof(*out));
+    return (int)syscall(SYS_rt_sigaction, SIGCHLD, 0, out, 8);
+}
+
+static int action_is_a_or_b(const struct sigaction *q, int *which) {
+    if (q->sa_sigaction == chld_info_handler && (q->sa_flags & SA_SIGINFO) &&
+        (q->sa_flags & SA_RESTART) && sigismember(&q->sa_mask, SIGUSR1) == 1 &&
+        sigismember(&q->sa_mask, SIGUSR2) == 0) {
+        if (which) *which = 0;
+        return 1;
+    }
+    if (q->sa_handler == chld_simple_handler && !(q->sa_flags & SA_SIGINFO) &&
+        (q->sa_flags & SA_RESTART) && sigismember(&q->sa_mask, SIGUSR2) == 1 &&
+        sigismember(&q->sa_mask, SIGUSR1) == 0) {
+        if (which) *which = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int kernel_matches_user_action(const struct sigaction *q) {
+    struct raw_ksa k;
+    if (raw_query_sigchld(&k) != 0) return 0;
+    if (!(k.flags & SA_SIGINFO)) return 0;
+    if (k.handler == NULL || k.handler == (void (*)(int))SIG_DFL ||
+        k.handler == (void (*)(int))SIG_IGN) {
+        return 0;
+    }
+    if (q->sa_flags & SA_SIGINFO) {
+        if (k.handler == (void (*)(int))q->sa_sigaction) return 0;
+    } else if (k.handler == q->sa_handler) {
+        return 0;
+    }
+    unsigned long raw_flags = k.flags & ~0x04000000UL;
+    unsigned long expected_flags = (unsigned long)(q->sa_flags | SA_SIGINFO) & ~0x04000000UL;
+    if (raw_flags != expected_flags) return 0;
+    int q_usr1 = sigismember((sigset_t *)&q->sa_mask, SIGUSR1) == 1;
+    int q_usr2 = sigismember((sigset_t *)&q->sa_mask, SIGUSR2) == 1;
+    int k_usr1 = (k.mask & (1ULL << (SIGUSR1 - 1))) != 0;
+    int k_usr2 = (k.mask & (1ULL << (SIGUSR2 - 1))) != 0;
+    return q_usr1 == k_usr1 && q_usr2 == k_usr2;
+}
+
+typedef struct {
+    volatile unsigned int count;
+    volatile unsigned int gen;
+} spin_barrier_t;
+
+static void spin_barrier_wait(spin_barrier_t *bar, int nthreads) {
+    unsigned int gen = __atomic_load_n(&bar->gen, __ATOMIC_ACQUIRE);
+    if ((int)__atomic_add_fetch(&bar->count, 1, __ATOMIC_ACQ_REL) == nthreads) {
+        __atomic_store_n(&bar->count, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&bar->gen, 1, __ATOMIC_SEQ_CST);
+    } else {
+        while (__atomic_load_n(&bar->gen, __ATOMIC_ACQUIRE) == gen) {
+            sched_yield();
+        }
+    }
+}
+
+struct two_writer_arg {
+    const struct sigaction *act;
+    spin_barrier_t *bar;
+    int rounds;
+    volatile int *bad;
+};
+
+static void *two_writer_thread(void *p) {
+    struct two_writer_arg *a = (struct two_writer_arg *)p;
+    for (int i = 0; i < a->rounds; i++) {
+        spin_barrier_wait(a->bar, 2);
+        struct sigaction prev;
+        memset(&prev, 0, sizeof(prev));
+        if (sigaction(SIGCHLD, a->act, &prev) != 0) {
+            __atomic_add_fetch(a->bad, 1, __ATOMIC_RELAXED);
+        } else if (!action_is_a_or_b(&prev, NULL)) {
+            __atomic_add_fetch(a->bad, 1, __ATOMIC_RELAXED);
+        }
+        spin_barrier_wait(a->bar, 2);
+        struct sigaction q;
+        memset(&q, 0, sizeof(q));
+        if (sigaction(SIGCHLD, NULL, &q) != 0 || !action_is_a_or_b(&q, NULL) ||
+            !kernel_matches_user_action(&q)) {
+            __atomic_add_fetch(a->bad, 1, __ATOMIC_RELAXED);
+        }
+        spin_barrier_wait(a->bar, 2);
+    }
+    return NULL;
+}
+
 static volatile sig_atomic_t g_conc_bad = 0;
 static volatile sig_atomic_t g_conc_stop = 0;
 static volatile sig_atomic_t g_conc_queries = 0;
@@ -2216,6 +2314,361 @@ static int mode_reservation_token(void) {
     return 0;
 }
 
+static int mode_sigchld_two_writer(void) {
+    struct sigaction a, b;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    sigaddset(&b.sa_mask, SIGUSR2);
+    if (sigaction(SIGCHLD, &a, NULL) != 0) return 2;
+    spin_barrier_t bar = {0, 0};
+    volatile int bad = 0;
+    struct two_writer_arg arg_a = { &a, &bar, 500, &bad };
+    struct two_writer_arg arg_b = { &b, &bar, 500, &bad };
+    pthread_t t1, t2;
+    if (pthread_create(&t1, NULL, two_writer_thread, &arg_a) != 0) return 3;
+    if (pthread_create(&t2, NULL, two_writer_thread, &arg_b) != 0) return 3;
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    struct sigaction q;
+    memset(&q, 0, sizeof(q));
+    int final_match = 0;
+    if (sigaction(SIGCHLD, NULL, &q) == 0 && action_is_a_or_b(&q, NULL) &&
+        kernel_matches_user_action(&q)) {
+        final_match = 1;
+    }
+    printf("sigchldtwowriter rounds=500 bad=%d final_match=%d\n",
+           __atomic_load_n(&bad, __ATOMIC_RELAXED), final_match);
+    return 0;
+}
+
+static int mode_sigchld_moved_group(void) {
+    (void)getpid();
+    sigset_t block, oldmask, waitmask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &block, &oldmask) != 0) return 2;
+    waitmask = oldmask;
+    sigdelset(&waitmask, SIGCHLD);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = chld_info_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, NULL) != 0) return 3;
+    struct child_info first = {0, 0};
+    pid_t first_real = 0;
+    if (spawn_clone_report_child(0, &first, &first_real) < 0) return 4;
+    int st = 0;
+    if (waitpid(first_real, &st, 0) != first_real) return 5;
+    errno = 0;
+    (void)getpgid(first.vpid);
+    const char *shm_path = getenv("TEAR_SHM_PATH");
+    if (!shm_path || !shm_path[0]) return 6;
+    int sfd = open(shm_path, O_RDWR);
+    if (sfd < 0) return 7;
+    unsigned char *shm = (unsigned char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    close(sfd);
+    if (shm == MAP_FAILED) return 8;
+    pid_t helper = fork();
+    if (helper == 0) {
+        uint32_t *idx = (uint32_t *)(shm + 3024);
+        uint64_t *hist = (uint64_t *)(shm + 2000);
+        uint32_t cur = __atomic_load_n(idx, __ATOMIC_ACQUIRE);
+        uint64_t packed = ((uint64_t)4244u << 32) | (uint64_t)(uint32_t)first_real;
+        __atomic_store_n(&hist[cur % 128u], packed, __ATOMIC_RELEASE);
+        __atomic_store_n(idx, cur + 1, __ATOMIC_SEQ_CST);
+        _exit(0);
+    }
+    int hst = 0;
+    if (helper > 0) (void)waitpid(helper, &hst, 0);
+    (void)munmap(shm, 4096);
+    siginfo_t tmp;
+    struct timespec zero = {0, 0};
+    while (sigtimedwait(&block, &tmp, &zero) == SIGCHLD) {}
+    pid_t self_real = proc_thread_self_pid();
+    if (self_real <= 0 || first_real <= 0) return 9;
+    siginfo_t fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.si_signo = SIGCHLD;
+    fake.si_code = CLD_EXITED;
+    fake.si_pid = first_real;
+    fake.si_uid = getuid();
+    fake.si_status = 0;
+    if (syscall(SYS_rt_sigqueueinfo, self_real, SIGCHLD, &fake) != 0) return 10;
+    g_chld_calls = 0;
+    g_chld_pid = 0;
+    while (g_chld_calls == 0) {
+        errno = 0;
+        if (sigsuspend(&waitmask) != -1 || errno != EINTR) break;
+    }
+    printf("historynewer child_vpid=%d hpid=%d match_shared=%d match_local=%d\n",
+           (int)first.vpid, (int)g_chld_pid, g_chld_pid == 4244 ? 1 : 0,
+           g_chld_pid == 4243 ? 1 : 0);
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    return 0;
+}
+
+struct moved_leader_report {
+    int setsid_ok;
+    int setsid_errno;
+    pid_t vpid;
+    pid_t b_vpid;
+};
+
+struct moved_child_report {
+    pid_t vpid;
+    int setpgid_r;
+    int setpgid_errno;
+    int pgid0;
+    int sid0;
+};
+
+struct moved_child_after {
+    int pgid0;
+    int sid0;
+};
+
+static int mode_setsid_moved_group(void) {
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    int arep[2], binit[2], query[2], bafter[2], gate[2];
+    if (pipe(arep) || pipe(binit) || pipe(query) || pipe(bafter) || pipe(gate)) return 2;
+    pid_t a = fork();
+    if (a == 0) {
+        errno = 0;
+        long sr = syscall(SYS_setsid);
+        int se = errno;
+        struct moved_leader_report ar;
+        memset(&ar, 0, sizeof(ar));
+        ar.setsid_ok = (sr == (long)getpid()) ? 1 : 0;
+        ar.setsid_errno = se;
+        ar.vpid = getpid();
+        pid_t b = fork();
+        if (b == 0) {
+            struct moved_child_report bi;
+            memset(&bi, 0, sizeof(bi));
+            bi.vpid = getpid();
+            errno = 0;
+            bi.setpgid_r = setpgid(0, 0);
+            bi.setpgid_errno = errno;
+            bi.pgid0 = (int)getpgid(0);
+            bi.sid0 = (int)getsid(0);
+            (void)!write_all(binit[1], &bi, sizeof(bi));
+            char ch;
+            (void)!read(query[0], &ch, 1);
+            struct moved_child_after ba;
+            ba.pgid0 = (int)getpgid(0);
+            ba.sid0 = (int)getsid(0);
+            (void)!write_all(bafter[1], &ba, sizeof(ba));
+            (void)!read(gate[0], &ch, 1);
+            _exit(46);
+        }
+        ar.b_vpid = b;
+        (void)!write_all(arep[1], &ar, sizeof(ar));
+        _exit(0);
+    }
+    struct moved_leader_report ar;
+    memset(&ar, 0, sizeof(ar));
+    (void)read_all(arep[0], &ar, sizeof(ar));
+    int st = 0;
+    errno = 0;
+    pid_t aw = waitpid(a, &st, 0);
+    int awe = errno;
+    errno = 0;
+    pid_t pga = getpgid(ar.vpid);
+    int pgae = errno;
+    struct moved_child_report bi;
+    memset(&bi, 0, sizeof(bi));
+    (void)read_all(binit[0], &bi, sizeof(bi));
+    char ch = 'q';
+    (void)!write(query[1], &ch, 1);
+    struct moved_child_after ba;
+    memset(&ba, 0, sizeof(ba));
+    (void)read_all(bafter[0], &ba, sizeof(ba));
+    errno = 0;
+    pid_t sgb = getsid(ar.b_vpid);
+    int sgbe = errno;
+    errno = 0;
+    pid_t pgb = getpgid(ar.b_vpid);
+    int pgbe = errno;
+    errno = 0;
+    int kl = kill(-ar.vpid, 0);
+    int kle = errno;
+    errno = 0;
+    int kb = kill(-ar.b_vpid, 0);
+    int kbe = errno;
+    errno = 0;
+    pid_t wn = waitpid(-ar.b_vpid, &st, WNOHANG);
+    int wne = errno;
+    char go = 'g';
+    (void)!write(gate[1], &go, 1);
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    errno = 0;
+    int wir = waitid(P_PGID, (id_t)ar.b_vpid, &si, WEXITED);
+    int wie = errno;
+    printf("setsidmoved a_vpid=%d b_vpid=%d setsid_ok=%d setsid_errno=%d vpid_ok=%d a_wait=%d a_wait_errno=%d leader_getpgid=%d leader_getpgid_errno=%d b_setpgid=%d b_setpgid_errno=%d b_pgid0=%d b_sid0=%d after_parent_sid=%d after_parent_sid_errno=%d after_parent_pgid=%d after_parent_pgid_errno=%d child_after_sid=%d child_after_pgid=%d kill_leader=%d kill_leader_errno=%d kill_b=%d kill_b_errno=%d nohang_b=%d nohang_b_errno=%d waitid_ret=%d waitid_errno=%d waitid_sipid=%d waitid_match=%d waitid_status=%d\n",
+           (int)a, (int)ar.b_vpid, ar.setsid_ok, ar.setsid_errno,
+           ar.vpid == a ? 1 : 0, (int)aw, awe, (int)pga, pgae, bi.setpgid_r,
+           bi.setpgid_errno, bi.pgid0, bi.sid0, (int)sgb, sgbe, (int)pgb, pgbe,
+           ba.sid0, ba.pgid0, kl, kle, kb, kbe, (int)wn, wne, wir, wie,
+           (int)si.si_pid, si.si_pid == ar.b_vpid ? 1 : 0, (int)si.si_status);
+    return 0;
+}
+
+static int spawn_capture_vpid(const char *self, char *const envp[], pid_t *child_out,
+                              int *cv_out, int *cpp_out, int *st_out,
+                              pid_t *wait_out, int *wait_errno_out) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addclose(&fa, p[0]);
+    posix_spawn_file_actions_adddup2(&fa, p[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, p[1]);
+    char *cargv[] = { (char *)self, "--child", NULL };
+    pid_t c = 0;
+    errno = 0;
+    int rc = posix_spawn(&c, self, &fa, NULL, cargv, envp);
+    posix_spawn_file_actions_destroy(&fa);
+    close(p[1]);
+    char buf[128];
+    ssize_t n = read(p[0], buf, sizeof(buf) - 1);
+    close(p[0]);
+    if (n < 0) n = 0;
+    buf[n] = '\0';
+    int cv = -1, cpp = -1;
+    (void)sscanf(buf, "child_vpid=%d child_vppid=%d", &cv, &cpp);
+    int st = 0;
+    pid_t w = -1;
+    int we = 0;
+    if (c > 0) {
+        errno = 0;
+        w = waitpid(c, &st, 0);
+        we = errno;
+    }
+    *child_out = c;
+    *cv_out = cv;
+    *cpp_out = cpp;
+    *st_out = st;
+    *wait_out = w;
+    *wait_errno_out = we;
+    return rc;
+}
+
+static int mode_spawn_large_env(int argc, char **argv) {
+    (void)argc;
+    enum { ENV_N = 500, ENV_MAX = 520 };
+    static char envbuf[ENV_MAX][48];
+    static char *envp[ENV_MAX + 1];
+    for (int i = 0; i < ENV_MAX; i++) {
+        snprintf(envbuf[i], sizeof(envbuf[i]), "TEAR_TEST_ENV_%03d=value_%03d", i, i);
+        envp[i] = envbuf[i];
+    }
+    envp[500] = NULL;
+    pid_t c = 0;
+    int cv = -1, cpp = -1, st = 0;
+    pid_t w = -1;
+    int we = 0;
+    errno = 0;
+    int rc = spawn_capture_vpid(argv[0], envp, &c, &cv, &cpp, &st, &w, &we);
+    int e = errno;
+    struct child_info next = {0, 0};
+    pid_t nx = fork_report_child(0, &next);
+    int st2 = 0;
+    if (nx > 0) (void)waitpid(nx, &st2, 0);
+    printf("spawnlarge rc=%d errno=%d return=%d child_vpid=%d match=%d wait=%d wait_errno=%d wait_match=%d code=%d next_vpid=%d next_match=%d child_ppid_ok=%d\n",
+           rc, e, (int)c, cv, c == cv ? 1 : 0, (int)w, we, w == c ? 1 : 0,
+           status_code(st), (int)next.vpid, nx == next.vpid ? 1 : 0,
+           cpp == 4242 ? 1 : 0);
+    (void)ENV_N;
+
+    envp[500] = envbuf[500];
+    envp[ENV_MAX] = NULL;
+    pid_t c2 = 0;
+    int cv2 = -1, cpp2 = -1, st3 = 0;
+    pid_t w2 = -1;
+    int we2 = 0;
+    errno = 0;
+    int rc2 = spawn_capture_vpid(argv[0], envp, &c2, &cv2, &cpp2, &st3, &w2, &we2);
+    int e2 = errno;
+    struct child_info next2 = {0, 0};
+    pid_t nx2 = fork_report_child(0, &next2);
+    int st4 = 0;
+    if (nx2 > 0) (void)waitpid(nx2, &st4, 0);
+    printf("spawnlarge520 rc=%d errno=%d return=%d child_vpid=%d match=%d wait=%d wait_errno=%d wait_match=%d code=%d next_vpid=%d next_match=%d child_ppid_ok=%d\n",
+           rc2, e2, (int)c2, cv2, c2 == cv2 ? 1 : 0, (int)w2, we2,
+           w2 == c2 ? 1 : 0, status_code(st3), (int)next2.vpid,
+           nx2 == next2.vpid ? 1 : 0, cpp2 == 4242 ? 1 : 0);
+    return 0;
+}
+
+static int mode_reservation_owner(void) {
+    (void)getpid();
+    pid_t parent_real = proc_thread_self_pid();
+    const char *shm_path = getenv("TEAR_SHM_PATH");
+    if (!shm_path || !shm_path[0] || parent_real <= 0) return 2;
+    int fd = open(shm_path, O_RDWR);
+    if (fd < 0) return 3;
+    unsigned char *shm = (unsigned char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (shm == MAP_FAILED) return 4;
+    uint64_t *entries = (uint64_t *)(shm + 408);
+    int stop[2], done[2];
+    if (pipe(stop) || pipe(done)) return 5;
+    pid_t s = fork();
+    if (s == 0) {
+        close(stop[1]);
+        close(done[0]);
+        (void)fcntl(stop[0], F_SETFL, O_NONBLOCK);
+        unsigned long observed = 0, bad = 0;
+        for (;;) {
+            char ch;
+            errno = 0;
+            ssize_t rr = read(stop[0], &ch, 1);
+            if (rr >= 0) break;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+            for (int i = 0; i < 32; i++) {
+                uint64_t cur = __atomic_load_n(&entries[i], __ATOMIC_ACQUIRE);
+                uint32_t real = (uint32_t)cur;
+                uint32_t virt = (uint32_t)(cur >> 32);
+                if ((real & 0x80000000u) == 0 || virt == 0) continue;
+                observed++;
+                uint32_t owner = real & 0x7fffffffu;
+                if ((pid_t)owner != parent_real) bad++;
+            }
+        }
+        unsigned long out[2] = { observed, bad };
+        (void)!write_all(done[1], out, sizeof(out));
+        _exit(0);
+    }
+    close(stop[0]);
+    close(done[1]);
+    char *cargv[] = { (char *)"tear_missing_owner_probe", NULL };
+    int spawns = 0;
+    for (int i = 0; i < 500; i++) {
+        pid_t c = -1;
+        (void)posix_spawnp(&c, "tear_missing_owner_probe", NULL, NULL, cargv, environ);
+        spawns++;
+    }
+    char go = 'x';
+    (void)!write(stop[1], &go, 1);
+    close(stop[1]);
+    unsigned long out[2] = {0, 0};
+    (void)read_all(done[0], out, sizeof(out));
+    int st = 0;
+    (void)waitpid(s, &st, 0);
+    printf("reservationowner observed_nonzero=%d bad_zero=%d spawns_nonzero=%d\n",
+           out[0] > 0 ? 1 : 0, out[1] == 0 ? 1 : 0, spawns > 0 ? 1 : 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--child") == 0) {
         printf("child_vpid=%d child_vppid=%d\n", (int)getpid(), (int)getppid());
@@ -2251,6 +2704,11 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "fork-fail")) return mode_fork_fail();
     if (!strcmp(m, "setsid-group")) return mode_setsid_group();
     if (!strcmp(m, "reservation-token")) return mode_reservation_token();
+    if (!strcmp(m, "sigchld-two-writer")) return mode_sigchld_two_writer();
+    if (!strcmp(m, "history-recent-shared")) return mode_sigchld_moved_group();
+    if (!strcmp(m, "setsid-moved")) return mode_setsid_moved_group();
+    if (!strcmp(m, "spawn-large-env")) return mode_spawn_large_env(argc, argv);
+    if (!strcmp(m, "reservation-owner")) return mode_reservation_owner();
     printf("unknown mode\n");
     return 2;
 }
@@ -3173,6 +3631,123 @@ fn det_sigchld_handler_sigaction_reentrant_and_fork_safe() {
     assert!(
         first.contains(needle),
         "sigchld signal-safe probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_concurrent_installs_match_kernel_and_old_actions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-two-writer");
+    let second = run_det(&bin, "sigchld-two-writer");
+    assert_eq!(
+        first, second,
+        "sigchld two-writer probe must be deterministic"
+    );
+    let needle = "sigchldtwowriter rounds=500 bad=0 final_match=1";
+    assert!(
+        first.contains(needle),
+        "sigchld two-writer probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_history_prefers_newer_shared_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "history-recent-shared");
+    let second = run_det(&bin, "history-recent-shared");
+    assert_eq!(
+        first, second,
+        "history recent shared probe must be deterministic"
+    );
+    let needle = "historynewer child_vpid=4243 hpid=4244 match_shared=1 match_local=0";
+    assert!(
+        first.contains(needle),
+        "history recent shared probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_setsid_session_survives_member_moving_groups() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "setsid-moved");
+    let second = run_det(&bin, "setsid-moved");
+    assert_eq!(
+        first, second,
+        "setsid moved group probe must be deterministic"
+    );
+    let needle = "setsidmoved a_vpid=4243 b_vpid=4244 setsid_ok=1 setsid_errno=0 vpid_ok=1 a_wait=4243 a_wait_errno=0 leader_getpgid=-1 leader_getpgid_errno=3 b_setpgid=0 b_setpgid_errno=0 b_pgid0=4244 b_sid0=4243 after_parent_sid=4243 after_parent_sid_errno=0 after_parent_pgid=4244 after_parent_pgid_errno=0 child_after_sid=4243 child_after_pgid=4244 kill_leader=-1 kill_leader_errno=3 kill_b=0 kill_b_errno=0 nohang_b=0 nohang_b_errno=0 waitid_ret=0 waitid_errno=0 waitid_sipid=4244 waitid_match=1 waitid_status=46";
+    assert!(
+        first.contains(needle),
+        "setsid moved group probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_posix_spawn_large_env_keeps_single_identity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "spawn-large-env");
+    let second = run_det(&bin, "spawn-large-env");
+    assert_eq!(first, second, "spawn large env probe must be deterministic");
+    let line = line_with(&first, "spawnlarge ");
+    for (key, value) in [
+        ("rc", "0"),
+        ("return", "4243"),
+        ("child_vpid", "4243"),
+        ("match", "1"),
+        ("wait", "4243"),
+        ("wait_errno", "0"),
+        ("wait_match", "1"),
+        ("code", "6"),
+        ("next_vpid", "4244"),
+        ("next_match", "1"),
+        ("child_ppid_ok", "1"),
+    ] {
+        assert_eq!(
+            field(line, key),
+            value,
+            "spawn large env {key}; line: {line}"
+        );
+    }
+    let line2 = line_with(&first, "spawnlarge520 ");
+    for (key, value) in [
+        ("rc", "0"),
+        ("return", "4245"),
+        ("child_vpid", "4245"),
+        ("match", "1"),
+        ("wait", "4245"),
+        ("wait_errno", "0"),
+        ("wait_match", "1"),
+        ("code", "6"),
+        ("next_vpid", "4246"),
+        ("next_match", "1"),
+        ("child_ppid_ok", "1"),
+    ] {
+        assert_eq!(
+            field(line2, key),
+            value,
+            "spawn large env 520 {key}; line: {line2}"
+        );
+    }
+}
+
+#[test]
+fn det_failed_spawn_restored_reservation_owner_stays_parent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "reservation-owner");
+    let second = run_det(&bin, "reservation-owner");
+    assert_eq!(
+        first, second,
+        "reservation owner probe must be deterministic"
+    );
+    let needle = "reservationowner observed_nonzero=1 bad_zero=1 spawns_nonzero=1";
+    assert!(
+        first.contains(needle),
+        "reservation owner probe missing {needle:?}; full output:\n{first}"
     );
 }
 

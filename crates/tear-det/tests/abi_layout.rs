@@ -36,7 +36,9 @@ fn tear_shm_abi_offsets_match_c_header_all_platforms() {
     assert_eq!(offset_of!(TearShmRaw, group_map), 1744);
     assert_eq!(offset_of!(TearShmRaw, pid_history), 2000);
     assert_eq!(offset_of!(TearShmRaw, pid_history_idx), 3024);
-    assert_eq!(offset_of!(TearShmRaw, reserved), 3028);
+    assert_eq!(offset_of!(TearShmRaw, reserved1), 3028);
+    assert_eq!(offset_of!(TearShmRaw, session_map), 3032);
+    assert_eq!(offset_of!(TearShmRaw, reserved), 3288);
     assert_eq!(std::mem::size_of::<TearShmRaw>(), 4096);
 }
 
@@ -133,8 +135,15 @@ fn tear_shm_sync_trial_resets_pid_allocators_and_preserves_live_root() {
     write_u64_at(&path, pid_map_off + 16, TearPidMapEntry::pack(6666, 4244));
     let group_map_off = offset_of!(TearShmRaw, group_map) as u64;
     let history_off = offset_of!(TearShmRaw, pid_history) as u64;
+    let session_map_off = offset_of!(TearShmRaw, session_map) as u64;
     write_u64_at(&path, group_map_off, TearPidMapEntry::pack(5555, 4243));
     write_u64_at(&path, group_map_off + 8, TearPidMapEntry::pack(6666, 4244));
+    write_u64_at(&path, session_map_off, TearPidMapEntry::pack(5555, 4243));
+    write_u64_at(
+        &path,
+        session_map_off + 8,
+        TearPidMapEntry::pack(6666, 4244),
+    );
     write_u64_at(&path, history_off, TearPidMapEntry::pack(7777, 4245));
     write_u64_at(&path, history_off + 8, TearPidMapEntry::pack(8888, 4246));
     write_u32_at(&path, offset_of!(TearShmRaw, pid_history_idx) as u64, 17);
@@ -189,6 +198,13 @@ fn tear_shm_sync_trial_resets_pid_allocators_and_preserves_live_root() {
             read_u64_at(&path, group_map_off + i * 8),
             0,
             "group_map entry {i} must be cleared"
+        );
+    }
+    for i in 0..32u64 {
+        assert_eq!(
+            read_u64_at(&path, session_map_off + i * 8),
+            0,
+            "session_map entry {i} must be cleared"
         );
     }
     assert_eq!(

@@ -20,6 +20,8 @@ pub const TEAR_SHM_MAX_SLOTS: usize = 32;
 pub const TEAR_SHM_PID_MAP_LEN: usize = 32;
 /// Number of entries in the real process-group <-> virtual group map.
 pub const TEAR_SHM_GROUP_MAP_LEN: usize = 32;
+/// Number of entries in the real session id <-> virtual session id map.
+pub const TEAR_SHM_SESSION_MAP_LEN: usize = 32;
 /// Number of entries in the recent reaped PID history ring.
 pub const TEAR_SHM_PID_HISTORY_LEN: usize = 128;
 /// Number of entries in the redirected TCP destination table.
@@ -236,7 +238,9 @@ pub struct TearShmRaw {
     pub group_map: [TearPidMapEntry; TEAR_SHM_GROUP_MAP_LEN],
     pub pid_history: [TearPidMapEntry; TEAR_SHM_PID_HISTORY_LEN],
     pub pid_history_idx: AtomicU32,
-    pub reserved: [u8; 4096 - 3028],
+    pub reserved1: u32,
+    pub session_map: [TearPidMapEntry; TEAR_SHM_SESSION_MAP_LEN],
+    pub reserved: [u8; 4096 - 3288],
 }
 
 const _: () = assert!(std::mem::size_of::<TearShmRaw>() == 4096);
@@ -601,10 +605,10 @@ impl TearShm {
     /// Resets `TEAR_SHM` for a new trial: sets `epoch_ns`, `realtime_ns`, `seed`,
     /// resets `rng_counter`, `priv_rng_counter`, `active_slot`, and `next_timer_ns`,
     /// resets the PID/TID allocators per trial (`vpid_alloc` to current `vpid` + 1,
-    /// `vtid_alloc` to 1, `pid_map`, `group_map`, and the recent PID history ring cleared
-    /// except for a live root mapping, and per-node slot RNG counters to 0 while preserving
-    /// slot seeds), and wakes waiters. The current `vpid` is preserved; callers that assign
-    /// a new root vpid after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc`
+    /// `vtid_alloc` to 1, `pid_map`, `group_map`, `session_map`, and the recent PID history ring
+    /// cleared except for a live root mapping, and per-node slot RNG counters to 0 while
+    /// preserving slot seeds), and wakes waiters. The current `vpid` is preserved; callers that
+    /// assign a new root vpid after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc`
     /// from that argument, so the ordering does not double-reset.
     ///
     /// Root ownership: if `root_real_pid` still names a live process, that
@@ -663,6 +667,9 @@ impl TearShm {
             entry.packed.store(value, Ordering::SeqCst);
         }
         for entry in &raw.group_map {
+            entry.packed.store(0, Ordering::SeqCst);
+        }
+        for entry in &raw.session_map {
             entry.packed.store(0, Ordering::SeqCst);
         }
         for entry in &raw.pid_history {
