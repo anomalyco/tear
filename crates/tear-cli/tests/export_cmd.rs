@@ -239,7 +239,7 @@ fn recordings_and_pins_of_host_targets_are_rejected() {
     std::fs::create_dir_all(&rec).unwrap();
     std::fs::write(
         rec.join("manifest.json"),
-        r#"{"system":"--host 'counter --port 1'","testId":"counter-rust","replayToken":"tpbt1_AAAA"}"#,
+        r#"{"version":1,"system":"--host 'counter --port 1'","testId":"counter-rust","steps":[],"replayToken":"tpbt1_AAAA"}"#,
     )
     .unwrap();
 
@@ -1245,6 +1245,44 @@ fn export_errors_exit_3() {
     let unknown = project.tear(&["export", "counter.tear.ts", "--masks", "run"]);
     assert_eq!(unknown.status.code(), Some(3), "{}", said(&unknown));
     assert!(said(&unknown).contains("--masks"), "{}", said(&unknown));
+}
+
+#[test]
+fn from_record_and_pin_from_reject_invalid_manifests() {
+    let project = Project::new();
+    for (name, manifest, problem) in [
+        (
+            "version",
+            r#"{"version":999,"system":"counter.tear.ts","testId":"counter-ts","steps":[],"replayToken":"tpbt1_AAAA"}"#,
+            "version",
+        ),
+        ("empty", "{}", "version"),
+        ("non-object", "[]", "object"),
+    ] {
+        let rec = project.path().join(name);
+        std::fs::create_dir_all(&rec).unwrap();
+        let path = rec.join("manifest.json");
+        std::fs::write(&path, manifest).unwrap();
+        let rec_arg = rec.to_str().unwrap();
+        for args in [
+            vec!["export", "--from-record", rec_arg],
+            vec!["pin", "--from", rec_arg, "--pins", "tear.pins.json"],
+        ] {
+            let out = project.tear_human(&args);
+            assert_eq!(
+                out.status.code(),
+                Some(3),
+                "{name} {args:?}: {}",
+                said(&out)
+            );
+            let text = said(&out);
+            assert!(
+                text.contains(path.to_str().unwrap()),
+                "{name} {args:?}: {text}"
+            );
+            assert!(text.contains(problem), "{name} {args:?}: {text}");
+        }
+    }
 }
 
 #[test]

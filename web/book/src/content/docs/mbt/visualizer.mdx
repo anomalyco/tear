@@ -51,7 +51,7 @@ recording rec — two-host-chat fail (test), 1 steps
   replay token: tpbt1_VFBCVAEBqgarYNsGQZEBQAAEAAAAAAEGc3dpdGNoAQABAQIuc2VydmVyPmNsaWVudDpyZXNwb25zZSBQT1NUIC9zZXNzaW9uLyovbWVzc2FnZR5zZXJ2ZXI-Y2xpZW50OmNodW5rIEdFVCAvZXZlbnQ3Hkls
 ```
 
-`tear view <DIR> --info --json` prints the same summary as JSON, for agents and dashboards.
+`tear view <DIR> --info --json` prints the same summary as JSON, for agents and dashboards. In that JSON, `verdict` is the command's own result (`pass` with exit 0) and `recordingVerdict` holds the recording's verdict (`pass` or `fail`).
 
 ## The player
 
