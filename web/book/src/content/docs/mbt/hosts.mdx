@@ -364,7 +364,7 @@ A step is drawn as one action or up to `concurrency` actions from one `choices` 
 
 - **`settle(app, ctx)`** waits for what the helper can't see: a background thread, a child process, a database flush. It runs after each step and at boot, before `check`. It mustn't wait for a fake service's call, which only the test can answer.
 - **`observe(app, ctx)`** returns the app's bare snapshot for recordings and `tear view`. It runs read-only, in the same guard as `choices` and `check`. A database statement a read-only hook sends through the app's own gated pool is released at once in default order and is not a decision (see [Database races](/tear-docs/mbt/databases/#what-is-scheduled)).
-- **`w.emit(name, data?)`** records an event with the current step; the events are sent with the step's replies and recorded. `w.events` holds the current step's events.
+- **`w.emit(name, data?)`** records an event with the current step; the events are sent with the step's replies and recorded. The event's node is `test` in a process-host test and `app`, the host process node, in a local test. `w.events` holds the current step's events.
 - **`ctx.dataDir`** is a directory the app may keep files in. A process host of a multi-host test also gets `ctx.sharedDir`, a directory they all share.
 - **`ctx.recordDir`** is where a host may write recorder files; it is undefined when tear isn't recording.
 

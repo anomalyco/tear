@@ -144,7 +144,7 @@ The same object reaches `choices`, `act`, `reply` and `check`. `choices` and `ch
 | `seed` | The trial's seed, as a `bigint`. |
 | `bug` | The planted bug this trial runs, or undefined. |
 | `nowNs` | The trial's clock, in Unix-epoch nanoseconds. |
-| `snapshots` | Every node's snapshot at quiet, by node name (a local host's node is its host name). Typed from each host's `observe` or process host snapshot type; other node names read as `unknown`. |
+| `snapshots` | Every node's snapshot at quiet, by node name (in a local test, a host's snapshot is keyed by its registration key). Typed from each host's `observe` or process host snapshot type; other names read as `unknown`. |
 | `apps` | Every local host's live app, by host name. Empty when every host runs in its own process. |
 | `calls` | The calls the app has open at its stand-in services, as of this hook. |
 | `events` | The events emitted during the current step. |
@@ -152,7 +152,7 @@ The same object reaches `choices`, `act`, `reply` and `check`. `choices` and `ch
 | `hosts` | Each host's send handle: `w.hosts.client.send(action)`. |
 | `services` | Each declared service's reply handle: `w.services.llm.reply(call, part)`. |
 | `env` | The environment's commands: `hold`, `release`, `advance`, `cut`, `restart`, `evict`. |
-| `emit` | Records an event at the current step: `w.emit(name, data?)`. In a process-host test its node is `test`; in a local test it is the host's node. |
+| `emit` | Records an event at the current step: `w.emit(name, data?)`. Its node is `test` in a process-host test, and `app`, the host process node, in a local test. |
 
 An **open call** is what a stand-in service has received:
 
