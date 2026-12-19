@@ -21,10 +21,15 @@ const PROBE_C: &str = r#"
 #include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -164,6 +169,62 @@ static void *conc_sigaction_sender(void *arg) {
     return NULL;
 }
 
+static volatile sig_atomic_t g_reentrant_bad = 0;
+static volatile sig_atomic_t g_reentrant_calls = 0;
+static volatile sig_atomic_t g_reentrant_stop = 0;
+static pthread_t g_sig_target;
+
+static void usr1_reentrant_handler(int sig) {
+    (void)sig;
+    struct sigaction q;
+    memset(&q, 0, sizeof(q));
+    if (sigaction(SIGCHLD, NULL, &q) != 0) {
+        __atomic_add_fetch(&g_reentrant_bad, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_add_fetch(&g_reentrant_calls, 1, __ATOMIC_RELAXED);
+    if (q.sa_sigaction == chld_info_handler) {
+        if (!(q.sa_flags & SA_SIGINFO) || !(q.sa_flags & SA_RESTART) ||
+            sigismember(&q.sa_mask, SIGUSR1) != 1) {
+            __atomic_add_fetch(&g_reentrant_bad, 1, __ATOMIC_RELAXED);
+        }
+    } else if (q.sa_handler == chld_simple_handler) {
+        if ((q.sa_flags & SA_SIGINFO) || !(q.sa_flags & SA_RESTART) ||
+            sigismember(&q.sa_mask, SIGUSR1) == 1) {
+            __atomic_add_fetch(&g_reentrant_bad, 1, __ATOMIC_RELAXED);
+        }
+    } else if (q.sa_handler != SIG_DFL && q.sa_handler != SIG_IGN) {
+        __atomic_add_fetch(&g_reentrant_bad, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void *usr1_flood_thread(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_reentrant_stop, __ATOMIC_ACQUIRE)) {
+        pthread_kill(g_sig_target, SIGUSR1);
+    }
+    return NULL;
+}
+
+static void *fork_install_loop(void *arg) {
+    volatile sig_atomic_t *stop = (volatile sig_atomic_t *)arg;
+    struct sigaction a, b;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    for (int i = 0; !__atomic_load_n(stop, __ATOMIC_ACQUIRE); i++) {
+        const struct sigaction *sa = (i & 1) ? &a : &b;
+        (void)sigaction(SIGCHLD, sa, NULL);
+    }
+    return NULL;
+}
+
 static int write_all(int fd, const void *p, size_t n) {
     const char *b = (const char *)p;
     size_t off = 0;
@@ -206,28 +267,87 @@ static pid_t fork_report_child(int exit_code, struct child_info *ci) {
     return c;
 }
 
-static pid_t fork_report_real_child(int exit_code, struct real_child_info *ci) {
+static pid_t proc_thread_self_pid(void) {
+    FILE *f = fopen("/proc/thread-self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    pid_t pid = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Pid:", 4) == 0) {
+            (void)sscanf(line + 4, "%d", &pid);
+            break;
+        }
+    }
+    fclose(f);
+    return pid;
+}
+
+static pid_t proc_thread_self_ppid(void) {
+    FILE *f = fopen("/proc/thread-self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    pid_t ppid = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "PPid:", 5) == 0) {
+            (void)sscanf(line + 5, "%d", &ppid);
+            break;
+        }
+    }
+    fclose(f);
+    return ppid;
+}
+
+struct clone_report_arg {
+    int fd;
+    int exit_code;
+};
+
+static int clone_report_child_fn(void *p) {
+    struct clone_report_arg *a = (struct clone_report_arg *)p;
+    struct child_info mine = { getpid(), getppid() };
+    (void)!write_all(a->fd, &mine, sizeof(mine));
+    close(a->fd);
+    _exit(a->exit_code);
+    return 0;
+}
+
+static pid_t spawn_clone_report_child(int exit_code, struct child_info *ci_out, pid_t *real_out) {
     int p[2];
     if (pipe(p) != 0) return -1;
-    pid_t c = fork();
-    if (c == 0) {
-        close(p[0]);
-        struct real_child_info mine;
-        mine.vpid = getpid();
-        mine.real_pid = (pid_t)syscall(SYS_gettid);
-        (void)!write_all(p[1], &mine, sizeof(mine));
-        close(p[1]);
-        _exit(exit_code);
-    }
+    static char stacks[16][65536] __attribute__((aligned(16)));
+    static volatile unsigned int next_stack = 0;
+    unsigned int slot = __atomic_fetch_add(&next_stack, 1, __ATOMIC_RELAXED) & 15u;
+    struct clone_report_arg arg = { p[1], exit_code };
+    pid_t real = (pid_t)clone(clone_report_child_fn, stacks[slot] + sizeof(stacks[slot]), SIGCHLD, &arg);
     close(p[1]);
-    memset(ci, 0, sizeof(*ci));
-    if (read_all(p[0], ci, sizeof(*ci)) != 0) {
-        ci->vpid = -1;
-        ci->real_pid = -1;
+    if (real < 0) {
+        close(p[0]);
+        if (ci_out) {
+            ci_out->vpid = -1;
+            ci_out->vppid = -1;
+        }
+        if (real_out) *real_out = -1;
+        return -1;
+    }
+    struct child_info out = {0, 0};
+    if (read_all(p[0], &out, sizeof(out)) != 0 || out.vpid <= 0) {
+        out.vpid = -1;
+        out.vppid = -1;
     }
     close(p[0]);
-    ci->vpid = c;
-    return c;
+    if (ci_out) *ci_out = out;
+    if (real_out) *real_out = real;
+    return real;
+}
+
+static pid_t fork_report_real_child(int exit_code, struct real_child_info *ci) {
+    struct child_info out = {0, 0};
+    pid_t real = -1;
+    (void)spawn_clone_report_child(exit_code, &out, &real);
+    memset(ci, 0, sizeof(*ci));
+    ci->vpid = out.vpid;
+    ci->real_pid = real;
+    return real;
 }
 
 static int status_code(int status) {
@@ -1148,7 +1268,7 @@ static int mode_pgid_joined(void) {
     if (a == 0) {
         close(pa[0]);
         close(ga[1]);
-        struct group_child_info mine = { getpid(), getppid(), (pid_t)syscall(SYS_gettid) };
+        struct group_child_info mine = { getpid(), getppid(), proc_thread_self_pid() };
         (void)!write_all(pa[1], &mine, sizeof(mine));
         close(pa[1]);
         char ch;
@@ -1166,7 +1286,7 @@ static int mode_pgid_joined(void) {
     if (b == 0) {
         close(pb[0]);
         close(gb[1]);
-        struct group_child_info mine = { getpid(), getppid(), (pid_t)syscall(SYS_gettid) };
+        struct group_child_info mine = { getpid(), getppid(), proc_thread_self_pid() };
         (void)!write_all(pb[1], &mine, sizeof(mine));
         close(pb[1]);
         char ch;
@@ -1243,7 +1363,7 @@ static int mode_pgid_reaped(void) {
         close(gb[1]);
         close(ga[1]);
         close(pb[0]);
-        struct group_child_info mine = { getpid(), getppid(), (pid_t)syscall(SYS_gettid) };
+        struct group_child_info mine = { getpid(), getppid(), proc_thread_self_pid() };
         (void)!write_all(pb[1], &mine, sizeof(mine));
         close(pb[1]);
         close(gc[0]);
@@ -1280,7 +1400,7 @@ static int mode_pgid_reaped(void) {
         close(gc[1]);
         close(gb[1]);
         close(pc[0]);
-        struct group_child_info mine = { getpid(), getppid(), (pid_t)syscall(SYS_gettid) };
+        struct group_child_info mine = { getpid(), getppid(), proc_thread_self_pid() };
         (void)!write_all(pc[1], &mine, sizeof(mine));
         close(pc[1]);
         char ch;
@@ -1611,7 +1731,7 @@ static int mode_pgid_member(void) {
         struct member_child_info mine;
         memset(&mine, 0, sizeof(mine));
         mine.vpid = getpid();
-        mine.real_pid = (pid_t)syscall(SYS_gettid);
+        mine.real_pid = proc_thread_self_pid();
         errno = 0;
         mine.set_r = setpgid(0, 0);
         mine.set_errno = errno;
@@ -1644,7 +1764,7 @@ static int mode_pgid_member(void) {
         struct member_child_info mine;
         memset(&mine, 0, sizeof(mine));
         mine.vpid = getpid();
-        mine.real_pid = (pid_t)syscall(SYS_gettid);
+        mine.real_pid = proc_thread_self_pid();
         mine.pgid0 = (int)getpgid(0);
         (void)!write_all(pb[1], &mine, sizeof(mine));
         close(pb[1]);
@@ -1695,6 +1815,407 @@ static int mode_pgid_member(void) {
     return 0;
 }
 
+static volatile sig_atomic_t g_signal_safe_done = 0;
+
+static void *signal_safe_watchdog(void *arg) {
+    (void)arg;
+    for (unsigned long long i = 0; i < 6000000000ULL; i++) {
+        if (__atomic_load_n(&g_signal_safe_done, __ATOMIC_ACQUIRE)) return NULL;
+        if ((i & 0xffffULL) == 0) sched_yield();
+    }
+    if (!__atomic_load_n(&g_signal_safe_done, __ATOMIC_ACQUIRE)) {
+        (void)syscall(SYS_exit_group, 99);
+    }
+    return NULL;
+}
+
+static int mode_sigchld_signal_safe(void) {
+    g_signal_safe_done = 0;
+    pthread_t watchdog;
+    if (pthread_create(&watchdog, NULL, signal_safe_watchdog, NULL) != 0) return 2;
+    struct sigaction us;
+    memset(&us, 0, sizeof(us));
+    us.sa_handler = usr1_reentrant_handler;
+    us.sa_flags = SA_RESTART;
+    sigemptyset(&us.sa_mask);
+    if (sigaction(SIGUSR1, &us, NULL) != 0) return 2;
+
+    struct sigaction a, b;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    if (sigaction(SIGCHLD, &a, NULL) != 0) return 3;
+
+    g_reentrant_bad = 0;
+    g_reentrant_calls = 0;
+    g_reentrant_stop = 0;
+    g_sig_target = pthread_self();
+    pthread_kill(g_sig_target, SIGUSR1);
+    pthread_t flood;
+    if (pthread_create(&flood, NULL, usr1_flood_thread, NULL) != 0) return 4;
+    for (int i = 0; i < 30000; i++) {
+        const struct sigaction *sa = (i & 1) ? &a : &b;
+        if (sigaction(SIGCHLD, sa, NULL) != 0) {
+            __atomic_add_fetch(&g_reentrant_bad, 1, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(&g_reentrant_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(flood, NULL);
+    int reentrant_calls = (int)__atomic_load_n(&g_reentrant_calls, __ATOMIC_RELAXED);
+    int reentrant_bad = (int)__atomic_load_n(&g_reentrant_bad, __ATOMIC_RELAXED);
+
+    volatile sig_atomic_t fstop = 0;
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, fork_install_loop, (void *)&fstop) != 0) return 5;
+    int fork_ok = 0, fork_fail = 0;
+    for (int i = 0; i < 200; i++) {
+        pid_t c = fork();
+        if (c == 0) {
+            (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+            struct sigaction q, t;
+            memset(&q, 0, sizeof(q));
+            memset(&t, 0, sizeof(t));
+            t.sa_sigaction = chld_info_handler;
+            t.sa_flags = SA_SIGINFO | SA_RESTART;
+            sigemptyset(&t.sa_mask);
+            sigaddset(&t.sa_mask, SIGUSR1);
+            if (sigaction(SIGCHLD, NULL, &q) == 0 &&
+                sigaction(SIGCHLD, &t, NULL) == 0) {
+                _exit(0);
+            }
+            _exit(2);
+        }
+        if (c > 0) {
+            int st = 0;
+            if (waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                fork_ok++;
+            } else {
+                fork_fail++;
+            }
+        } else {
+            fork_fail++;
+        }
+    }
+    __atomic_store_n(&fstop, 1, __ATOMIC_RELEASE);
+    pthread_join(worker, NULL);
+    __atomic_store_n(&g_signal_safe_done, 1, __ATOMIC_RELEASE);
+    pthread_join(watchdog, NULL);
+    printf("sigchldsignalsafe reentrant_nonzero=%d reentrant_bad=%d fork_ok=%d fork_fail=%d\n",
+           reentrant_calls > 0 ? 1 : 0, reentrant_bad, fork_ok, fork_fail);
+    return 0;
+}
+
+static int mode_sigchld_many(void) {
+    (void)getpid();
+    sigset_t block, oldmask, waitmask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &block, &oldmask) != 0) return 2;
+    waitmask = oldmask;
+    sigdelset(&waitmask, SIGCHLD);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = chld_info_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, NULL) != 0) return 3;
+
+    pid_t first_real = 0, first_vpid = 0;
+    int completed = 0;
+    for (int i = 0; i < 140; i++) {
+        struct child_info ci = {0, 0};
+        pid_t real = 0;
+        if (spawn_clone_report_child(0, &ci, &real) < 0) return 4;
+        int st = 0;
+        if (waitpid(real, &st, 0) != real) return 5;
+        if (i == 0) {
+            first_real = real;
+            first_vpid = ci.vpid;
+        }
+        errno = 0;
+        (void)getpgid(ci.vpid);
+        completed++;
+    }
+    siginfo_t tmp;
+    struct timespec zero = {0, 0};
+    while (sigtimedwait(&block, &tmp, &zero) == SIGCHLD) {}
+    pid_t self_real = proc_thread_self_pid();
+    if (self_real <= 0 || first_real <= 0) return 6;
+    siginfo_t fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.si_signo = SIGCHLD;
+    fake.si_code = CLD_EXITED;
+    fake.si_pid = first_real;
+    fake.si_uid = getuid();
+    fake.si_status = 0;
+    if (syscall(SYS_rt_sigqueueinfo, self_real, SIGCHLD, &fake) != 0) return 7;
+    g_chld_calls = 0;
+    g_chld_pid = 0;
+    while (g_chld_calls == 0) {
+        errno = 0;
+        if (sigsuspend(&waitmask) != -1 || errno != EINTR) break;
+    }
+    printf("sigchldmany count=%d first_vpid=%d hpid=%d match=%d calls=%d\n",
+           completed, (int)first_vpid, (int)g_chld_pid,
+           g_chld_pid == first_vpid ? 1 : 0, (int)g_chld_calls);
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    return 0;
+}
+
+static int mode_sigchld_reuse_live(void) {
+    (void)getpid();
+    sigset_t block, oldmask, waitmask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &block, &oldmask) != 0) return 2;
+    waitmask = oldmask;
+    sigdelset(&waitmask, SIGCHLD);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = chld_info_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, NULL) != 0) return 3;
+    pid_t self_real = proc_thread_self_pid();
+    pid_t parent_real = proc_thread_self_ppid();
+    if (self_real <= 0 || parent_real <= 0) return 4;
+
+    siginfo_t fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.si_signo = SIGCHLD;
+    fake.si_code = CLD_EXITED;
+    fake.si_pid = parent_real;
+    fake.si_uid = getuid();
+    fake.si_status = 7;
+    if (syscall(SYS_rt_sigqueueinfo, self_real, SIGCHLD, &fake) != 0) return 5;
+    g_chld_calls = 0;
+    g_chld_pid = 0;
+    while (g_chld_calls == 0) {
+        errno = 0;
+        if (sigsuspend(&waitmask) != -1 || errno != EINTR) break;
+    }
+    int hpid_exit = (int)g_chld_pid;
+
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    memset(&fake, 0, sizeof(fake));
+    fake.si_signo = SIGCHLD;
+    fake.si_code = CLD_CONTINUED;
+    fake.si_pid = parent_real;
+    fake.si_uid = getuid();
+    fake.si_status = 0;
+    if (syscall(SYS_rt_sigqueueinfo, self_real, SIGCHLD, &fake) != 0) return 6;
+    g_chld_calls = 0;
+    g_chld_pid = 0;
+    while (g_chld_calls == 0) {
+        errno = 0;
+        if (sigsuspend(&waitmask) != -1 || errno != EINTR) break;
+    }
+    int hpid_cont = (int)g_chld_pid;
+    printf("sigchldreuselive parent_real_found=1 hpid_exit=%d match_old=%d hpid_cont=%d match_live=%d\n",
+           hpid_exit, hpid_exit == 4243 ? 1 : 0, hpid_cont, hpid_cont == 4244 ? 1 : 0);
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    return 0;
+}
+
+static int mode_fork_fail(void) {
+    (void)getpid();
+    struct rlimit old, lim;
+    if (getrlimit(RLIMIT_NPROC, &old) != 0) return 2;
+    lim = old;
+    lim.rlim_cur = 1;
+    if (lim.rlim_max != RLIM_INFINITY && lim.rlim_cur > lim.rlim_max) lim.rlim_cur = lim.rlim_max;
+    if (setrlimit(RLIMIT_NPROC, &lim) != 0) return 3;
+    errno = 0;
+    pid_t f = fork();
+    int fe = errno;
+    if (f > 0) {
+        int st = 0;
+        (void)waitpid(f, &st, 0);
+    }
+    errno = 0;
+    long cl = (long)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+    int ce = errno;
+    if (cl > 0) {
+        int st = 0;
+        (void)waitpid((pid_t)cl, &st, 0);
+    }
+    if (setrlimit(RLIMIT_NPROC, &old) != 0) return 4;
+    struct child_info ci = {0, 0};
+    pid_t nxt = fork_report_child(0, &ci);
+    int st = 0;
+    if (nxt > 0) (void)waitpid(nxt, &st, 0);
+    printf("forkfail fork_ret=%d fork_errno=%d clone_ret=%ld clone_errno=%d next_vpid=%d next_match=%d\n",
+           (int)f, fe, cl, ce, (int)ci.vpid, nxt == ci.vpid ? 1 : 0);
+    return 0;
+}
+
+struct setsid_report {
+    pid_t setsid_ret;
+    int setsid_errno;
+    pid_t vpid;
+    pid_t b_vpid;
+    int pgid0;
+    int sid0;
+};
+
+static int mode_setsid_group(void) {
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    int p[2], gate[2];
+    if (pipe(p) != 0 || pipe(gate) != 0) return 2;
+    pid_t a = fork();
+    if (a == 0) {
+        close(p[0]);
+        close(gate[1]);
+        struct setsid_report rep;
+        memset(&rep, 0, sizeof(rep));
+        errno = 0;
+        rep.setsid_ret = setsid();
+        rep.setsid_errno = errno;
+        rep.vpid = getpid();
+        rep.pgid0 = (int)getpgid(0);
+        rep.sid0 = (int)getsid(0);
+        pid_t b = fork();
+        if (b == 0) {
+            close(p[1]);
+            char ch;
+            (void)!read(gate[0], &ch, 1);
+            close(gate[0]);
+            _exit(45);
+        }
+        rep.b_vpid = b;
+        (void)!write_all(p[1], &rep, sizeof(rep));
+        close(p[1]);
+        close(gate[0]);
+        _exit(0);
+    }
+    close(p[1]);
+    close(gate[0]);
+    struct setsid_report rep;
+    memset(&rep, 0, sizeof(rep));
+    (void)read_all(p[0], &rep, sizeof(rep));
+    close(p[0]);
+    int st = 0;
+    errno = 0;
+    pid_t aw = waitpid(a, &st, 0);
+    int awe = errno;
+    errno = 0;
+    pid_t pgb = getpgid(rep.b_vpid);
+    int pgbe = errno;
+    errno = 0;
+    pid_t sgb = getsid(rep.b_vpid);
+    int sgbe = errno;
+    errno = 0;
+    int kn = kill(-a, 0);
+    int kne = errno;
+    int sts = 0;
+    errno = 0;
+    pid_t wn = waitpid(-a, &sts, WNOHANG);
+    int wne = errno;
+    char go = 'x';
+    (void)!write(gate[1], &go, 1);
+    close(gate[1]);
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    errno = 0;
+    int wir = waitid(P_PGID, (id_t)a, &si, WEXITED);
+    int wie = errno;
+    errno = 0;
+    int kd = kill(-a, 0);
+    int kde = errno;
+    printf("setsidgroup a_vpid=%d b_vpid=%d setsid_ret=%d setsid_errno=%d vpid=%d pgid0=%d sid0=%d a_wait=%d a_wait_errno=%d pgid_b=%d pgid_b_errno=%d sid_b=%d sid_b_errno=%d kill_neg=%d kill_errno=%d nohang=%d nohang_errno=%d waitid_ret=%d waitid_errno=%d waitid_sipid=%d waitid_match=%d waitid_status=%d kill_dead=%d kill_dead_errno=%d\n",
+           (int)a, (int)rep.b_vpid, (int)rep.setsid_ret, rep.setsid_errno, (int)rep.vpid,
+           rep.pgid0, rep.sid0, (int)aw, awe, (int)pgb, pgbe, (int)sgb, sgbe, kn, kne,
+           (int)wn, wne, wir, wie, (int)si.si_pid, si.si_pid == rep.b_vpid ? 1 : 0,
+           (int)si.si_status, kd, kde);
+    return 0;
+}
+
+static int mode_reservation_token(void) {
+    (void)getpid();
+    const char *shm_path = getenv("TEAR_SHM_PATH");
+    if (!shm_path || !shm_path[0]) return 2;
+    int fd = open(shm_path, O_RDWR);
+    if (fd < 0) return 3;
+    unsigned char *shm = (unsigned char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (shm == MAP_FAILED) return 4;
+    uint64_t *entries = (uint64_t *)(shm + 408);
+    uint64_t fake = ((uint64_t)9999u << 32) | (uint64_t)(0x80000000u | 1234567u);
+    int stop[2], done[2];
+    if (pipe(stop) != 0 || pipe(done) != 0) return 5;
+    pid_t s = fork();
+    if (s == 0) {
+        close(stop[1]);
+        close(done[0]);
+        (void)fcntl(stop[0], F_SETFL, O_NONBLOCK);
+        unsigned long overwrites = 0;
+        for (;;) {
+            char ch;
+            errno = 0;
+            ssize_t rr = read(stop[0], &ch, 1);
+            if (rr >= 0) break;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+            for (int i = 0; i < 32; i++) {
+                uint64_t cur = __atomic_load_n(&entries[i], __ATOMIC_ACQUIRE);
+                uint32_t real = (uint32_t)cur;
+                uint32_t virt = (uint32_t)(cur >> 32);
+                if ((real & 0x80000000u) == 0 || virt == 0 || cur == fake) continue;
+                if (__atomic_compare_exchange_n(&entries[i], &cur, fake, false,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    overwrites++;
+                }
+            }
+        }
+        (void)!write_all(done[1], &overwrites, sizeof(overwrites));
+        close(done[1]);
+        close(stop[0]);
+        _exit(0);
+    }
+    close(stop[0]);
+    close(done[1]);
+    struct rlimit old, lim;
+    if (getrlimit(RLIMIT_NPROC, &old) != 0) return 6;
+    lim = old;
+    lim.rlim_cur = 1;
+    if (lim.rlim_max != RLIM_INFINITY && lim.rlim_cur > lim.rlim_max) lim.rlim_cur = lim.rlim_max;
+    if (setrlimit(RLIMIT_NPROC, &lim) != 0) return 7;
+    int preserved = 0, attempts = 0;
+    for (int i = 0; i < 20000 && !preserved; i++) {
+        errno = 0;
+        pid_t f = fork();
+        attempts++;
+        if (f == 0) _exit(0);
+        if (f > 0) {
+            int st = 0;
+            (void)waitpid(f, &st, 0);
+        }
+        for (int j = 0; j < 32; j++) {
+            if (__atomic_load_n(&entries[j], __ATOMIC_ACQUIRE) == fake) {
+                preserved = 1;
+                break;
+            }
+        }
+    }
+    (void)setrlimit(RLIMIT_NPROC, &old);
+    char go = 'x';
+    (void)!write(stop[1], &go, 1);
+    close(stop[1]);
+    unsigned long overwrites = 0;
+    (void)read_all(done[0], &overwrites, sizeof(overwrites));
+    close(done[0]);
+    int st = 0;
+    (void)waitpid(s, &st, 0);
+    printf("reservationtoken preserved=%d overwrites_nonzero=%d attempts_nonzero=%d\n",
+           preserved, overwrites > 0 ? 1 : 0, attempts > 0 ? 1 : 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--child") == 0) {
         printf("child_vpid=%d child_vppid=%d\n", (int)getpid(), (int)getppid());
@@ -1724,6 +2245,12 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "sigchld-concurrent")) return mode_sigchld_concurrent();
     if (!strcmp(m, "pgid-root")) return mode_pgid_root();
     if (!strcmp(m, "pgid-member")) return mode_pgid_member();
+    if (!strcmp(m, "sigchld-signal-safe")) return mode_sigchld_signal_safe();
+    if (!strcmp(m, "sigchld-many")) return mode_sigchld_many();
+    if (!strcmp(m, "sigchld-reuse-live")) return mode_sigchld_reuse_live();
+    if (!strcmp(m, "fork-fail")) return mode_fork_fail();
+    if (!strcmp(m, "setsid-group")) return mode_setsid_group();
+    if (!strcmp(m, "reservation-token")) return mode_reservation_token();
     printf("unknown mode\n");
     return 2;
 }
@@ -1761,6 +2288,18 @@ fn run_det_with_shm(bin: &Path, mode: &str, shm_path: &Path) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn write_shm_u64(path: &Path, offset: u64, value: u64) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open shm");
+    f.seek(SeekFrom::Start(offset)).expect("seek shm");
+    f.write_all(&value.to_le_bytes()).expect("write shm");
+    f.flush().expect("flush shm");
 }
 
 fn run_det(bin: &Path, mode: &str) -> String {
@@ -2618,6 +3157,177 @@ fn det_pid_map_reclaims_dead_reservation() {
     );
     assert_eq!(field(line, "orphan_echild"), "1", "line: {line}");
     assert_eq!(field(line, "orphan_raw"), "0", "line: {line}");
+}
+
+#[test]
+fn det_sigchld_handler_sigaction_reentrant_and_fork_safe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-signal-safe");
+    let second = run_det(&bin, "sigchld-signal-safe");
+    assert_eq!(
+        first, second,
+        "sigchld signal-safe probe must be deterministic"
+    );
+    let needle = "sigchldsignalsafe reentrant_nonzero=1 reentrant_bad=0 fork_ok=200 fork_fail=0";
+    assert!(
+        first.contains(needle),
+        "sigchld signal-safe probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_history_exceeds_shared_ring() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-many");
+    let second = run_det(&bin, "sigchld-many");
+    assert_eq!(first, second, "sigchld many probe must be deterministic");
+    let needle = "sigchldmany count=140 first_vpid=4243 hpid=4243 match=1 calls=1";
+    assert!(
+        first.contains(needle),
+        "sigchld many probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_reuse_live_pid_prefers_old_exit_mapping() {
+    use std::mem::offset_of;
+    use tear_det::shm::TearPidMapEntry;
+    use tear_det::TearShmRaw;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let shm = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    let live_parent = std::process::id();
+    let map_slot =
+        (offset_of!(TearShmRaw, pid_map) + std::mem::size_of::<TearPidMapEntry>()) as u64;
+    write_shm_u64(
+        shm.path(),
+        map_slot,
+        TearPidMapEntry::pack(live_parent, 4244),
+    );
+    let history_off = offset_of!(TearShmRaw, pid_history) as u64;
+    write_shm_u64(
+        shm.path(),
+        history_off,
+        TearPidMapEntry::pack(live_parent, 4243),
+    );
+    let idx_off = offset_of!(TearShmRaw, pid_history_idx) as u64;
+    write_shm_u64(shm.path(), idx_off, 1);
+    let first = run_det_with_shm(&bin, "sigchld-reuse-live", shm.path());
+    let second = run_det_with_shm(&bin, "sigchld-reuse-live", shm.path());
+    assert_eq!(
+        first, second,
+        "sigchld reuse live probe must be deterministic"
+    );
+    let needle = "sigchldreuselive parent_real_found=1 hpid_exit=4243 match_old=1 hpid_cont=4244 match_live=1";
+    assert!(
+        first.contains(needle),
+        "sigchld reuse live probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_pid_map_reclaims_zombie_owner_reservation() {
+    use std::mem::offset_of;
+    use std::time::Duration;
+    use tear_det::shm::TearPidMapEntry;
+    use tear_det::TearShmRaw;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let shm = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    let mut victim = Command::new("/bin/true").spawn().expect("spawn zombie");
+    let zombie_pid = victim.id();
+    let mut state = None;
+    for _ in 0..400 {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{zombie_pid}/stat")) {
+            if let Some(close) = stat.rfind(')') {
+                if let Some(ch) = stat[close + 1..].trim_start().chars().next() {
+                    state = Some(ch);
+                    if ch == 'Z' {
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state, Some('Z'), "victim process must be a zombie owner");
+    let slot = (offset_of!(TearShmRaw, pid_map) + std::mem::size_of::<TearPidMapEntry>()) as u64;
+    write_shm_u64(
+        shm.path(),
+        slot,
+        TearPidMapEntry::pack(0x8000_0000 | zombie_pid, 0),
+    );
+    let out = run_det_with_shm(&bin, "capacity", shm.path());
+    let _ = victim.wait();
+    let line = line_with(&out, "capacity ");
+    assert_eq!(
+        field(line, "ok"),
+        "31",
+        "zombie reservation owner must be reclaimed; line: {line}"
+    );
+    assert_eq!(
+        field(line, "eagain"),
+        "17",
+        "zombie owner reclaim restores full capacity; line: {line}"
+    );
+    assert_eq!(
+        field(line, "last_vpid"),
+        "4274",
+        "zombie reservation reclaim consumes no vpid; line: {line}"
+    );
+    assert_eq!(field(line, "orphan_echild"), "1", "line: {line}");
+    assert_eq!(field(line, "orphan_raw"), "0", "line: {line}");
+}
+
+#[test]
+fn det_setsid_registers_process_group_and_translates_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "setsid-group");
+    let second = run_det(&bin, "setsid-group");
+    assert_eq!(first, second, "setsid group probe must be deterministic");
+    let needle = "setsidgroup a_vpid=4243 b_vpid=4244 setsid_ret=4243 setsid_errno=0 vpid=4243 pgid0=4243 sid0=4243 a_wait=4243 a_wait_errno=0 pgid_b=4243 pgid_b_errno=0 sid_b=4243 sid_b_errno=0 kill_neg=0 kill_errno=0 nohang=0 nohang_errno=0 waitid_ret=0 waitid_errno=0 waitid_sipid=4244 waitid_match=1 waitid_status=45 kill_dead=-1 kill_dead_errno=3";
+    assert!(
+        first.contains(needle),
+        "setsid group probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_failed_fork_and_clone_do_not_consume_vpid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "fork-fail");
+    let second = run_det(&bin, "fork-fail");
+    assert_eq!(first, second, "fork fail probe must be deterministic");
+    let needle = "forkfail fork_ret=-1 fork_errno=11 clone_ret=-1 clone_errno=11 next_vpid=4243 next_match=1";
+    assert!(
+        first.contains(needle),
+        "fork fail probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_reservation_release_keeps_newer_reservation_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "reservation-token");
+    let second = run_det(&bin, "reservation-token");
+    assert_eq!(
+        first, second,
+        "reservation token probe must be deterministic"
+    );
+    let needle = "reservationtoken preserved=1 overwrites_nonzero=1 attempts_nonzero=1";
+    assert!(
+        first.contains(needle),
+        "reservation token probe missing {needle:?}; full output:\n{first}"
+    );
 }
 
 #[test]
