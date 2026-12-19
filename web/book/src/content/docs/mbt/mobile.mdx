@@ -176,7 +176,7 @@ class CounterHostTest {
 }
 ```
 
-`startFromArguments` reads the instrumentation arguments: `tear.port` dials `127.0.0.1:<port>` on the device, `tear.addr` takes an explicit `host:port` (an emulator reaching a bridge at `10.0.2.2`), `tear_socket` takes a host-and-port or a socket path, and `tear.token` is the run's token. With no target it starts nothing, and `await()` then throws `IllegalStateException` immediately (naming `tear_socket`, `tear.addr` and `tear.port`) instead of hanging: pass the argument in the Gradle command (`-Pandroid.testInstrumentationRunnerArguments.tear.port=9000`) or call `start(target)` directly. `stop()` closes the connection and unblocks the thread, for a runner that must end early.
+`startFromArguments` reads the instrumentation arguments: `tear.port` dials `127.0.0.1:<port>` on the device, `tear.addr` takes an explicit loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT` or `localhost:PORT`), `tear_socket` takes a loopback host-and-port or a socket path, and `tear.token` is the run's token. A device or emulator reaches tear through `adb reverse`; non-loopback host targets are refused. With no target it starts nothing, and `await()` then throws `IllegalStateException` immediately (naming `tear_socket`, `tear.addr` and `tear.port`) instead of hanging: pass the argument in the Gradle command (`-Pandroid.testInstrumentationRunnerArguments.tear.port=9000`) or call `start(target)` directly. `stop()` closes the connection and unblocks the thread, for a runner that must end early.
 
 ### Loopback TCP and `adb reverse`
 
@@ -192,7 +192,7 @@ adb reverse tcp:9000 tcp:9000
   -Pandroid.testInstrumentationRunnerArguments.tear.port=9000
 ```
 
-Order matters. Start `tear test --listen` first: the listener is what the forward points at, and tear waits up to 30 seconds for the dial. Then `adb reverse` (it survives until the device is unplugged or `adb reverse --remove-all` runs), then the Gradle task. The runner reads `tear.port`, dials `127.0.0.1:9000` on the device, and the bytes arrive at tear. `tear.addr=host:port` takes an explicit address, and `tear_socket=<host:port|path>` names the target directly.
+Order matters. Start `tear test --listen` first: the listener is what the forward points at, and tear waits up to 30 seconds for the dial. Then `adb reverse` (it survives until the device is unplugged or `adb reverse --remove-all` runs), then the Gradle task. The runner reads `tear.port`, dials `127.0.0.1:9000` on the device, and the bytes arrive at tear. `tear.addr=host:port` takes an explicit loopback TCP address (`127.0.0.1:PORT`, `[::1]:PORT` or `localhost:PORT`), and `tear_socket=<host:port|path>` names the target directly. The helper refuses non-loopback TCP hosts, including an emulator's `10.0.2.2`; use `adb reverse` so the app dials its own loopback.
 
 A device process can't be handed the host's environment, so pass the token as an argument too; tear prints it with the address:
 

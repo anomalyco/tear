@@ -459,6 +459,9 @@ public class TcpTransport(
 /**
  * A Unix domain socket (JDK 16+), for `TEAR_SOCKET` or `tear test --listen <path>`.
  *
+ * A `helloName` of null sends no hello, while an empty `helloName` sends an empty-name hello,
+ * matching [TcpTransport]; an empty `helloToken` is omitted from the hello.
+ *
  * It lives in its own class so a runtime without Unix sockets (an older Android, say) can still
  * load the rest of the library; [Transports.dial] creates it by name and falls back cleanly.
  */

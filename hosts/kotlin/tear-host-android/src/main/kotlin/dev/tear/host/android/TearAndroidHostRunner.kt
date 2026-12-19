@@ -53,8 +53,11 @@ class TearAndroidHostRunner(
         get() = worker?.isAlive == true
 
     /**
-     * Starts dialing [target] on a daemon background thread and returns at once. The hello
-     * carries the run's token ([token], else `TEAR_SOCKET_TOKEN` from the environment).
+     * Starts dialing [target] on a daemon background thread and returns at once. [target] is a
+     * Unix socket path or a loopback TCP address only (`127.0.0.1:PORT`, `[::1]:PORT` or
+     * `localhost:PORT`); a device or emulator reaches tear's loopback listener through
+     * `adb reverse`, not a non-loopback host. The hello carries the run's token ([token], else
+     * `TEAR_SOCKET_TOKEN` from the environment).
      */
     fun start(target: String, token: String? = this.token): TearAndroidHostRunner {
         check(worker == null) { "this runner has already been started" }
@@ -144,9 +147,10 @@ class TearAndroidHostRunner(
         const val DEFAULT_HOST_NAME = "main"
 
         /**
-         * The target the instrumentation arguments name, or null: `tear_socket` (a host:port, or
-         * a socket path), `tear.addr` for an emulator reaching a bridge at 10.0.2.2, or a bare
-         * `tear.port` on loopback.
+         * The target the instrumentation arguments name, or null: `tear_socket` (a loopback
+         * host:port or a socket path), `tear.addr` (a loopback host:port only: `127.0.0.1:PORT`,
+         * `[::1]:PORT` or `localhost:PORT`), or a bare `tear.port` on `127.0.0.1`. A device or
+         * emulator reaches tear through `adb reverse`; non-loopback targets are refused.
          */
         fun targetFromArguments(args: Bundle): String? {
             args.getString(ARG_TEAR_SOCKET)?.takeIf { it.isNotBlank() }?.let { return it }
