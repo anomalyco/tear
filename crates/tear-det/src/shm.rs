@@ -688,6 +688,22 @@ impl TearShm {
         self.raw().seed.store(seed, Ordering::SeqCst);
     }
 
+    /// Reads the stored Ring-1 timer mode from the shared page.
+    pub fn timer_mode(&self) -> TimerMode {
+        match self.raw().timer_mode.load(Ordering::SeqCst) {
+            1 => TimerMode::External,
+            2 => TimerMode::Auto,
+            _ => TimerMode::Off,
+        }
+    }
+
+    /// Sets the stored Ring-1 timer mode in the shared page.
+    pub fn set_timer_mode(&self, timer_mode: TimerMode) {
+        self.raw()
+            .timer_mode
+            .store(timer_mode.as_u32(), Ordering::SeqCst);
+    }
+
     /// Reads the active direct RNG counter.
     pub fn rng_counter(&self) -> u64 {
         self.raw().rng_counter.load(Ordering::SeqCst)

@@ -3474,6 +3474,24 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
     CNT(cnt_execve);
     __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
     bool no_preload = g_passthrough_child || is_no_child_preload_target(filename, envp);
+    // An existing SHM page is the source of truth for seed and timer mode. Do not carry
+    // ambient TEAR_SEED or TEAR_TIMER_MODE into a descendant that keeps the parent's saved
+    // TEAR_SHM_PATH (absent from envp or equal to it). A child that explicitly selects a
+    // different TEAR_SHM_PATH starts a fresh page and keeps its own seed and timer mode.
+    bool has_child_shm = false;
+    const char *child_shm_path = NULL;
+    if (envp) {
+        for (int i = 0; envp[i]; i++) {
+            if (strncmp(envp[i], "TEAR_SHM_PATH=", 14) == 0) {
+                has_child_shm = true;
+                child_shm_path = envp[i] + 14;
+                break;
+            }
+        }
+    }
+    bool strip_shm_env = !no_preload && g_shm_path_saved[0] != '\0' &&
+        (!has_child_shm ||
+         (child_shm_path && child_shm_path[0] != '\0' && strcmp(child_shm_path, g_shm_path_saved) == 0));
     bool seccomp_active = (tear_raw_syscall6(SYS_prctl, PR_GET_SECCOMP, 0, 0, 0, 0, 0) == 2);
     // Ensure LD_AUDIT, LD_PRELOAD, TEAR_SHM_PATH, TZ, LC_ALL survive (and prepend to any existing LD_PRELOAD/LD_AUDIT),
     // unless the child explicitly opts out via TEAR_NO_CHILD_PRELOAD=1 or is Chromium.
@@ -3496,6 +3514,8 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
             if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) { if (!no_preload) existing_preload = envp[i] + 11; continue; }
             if (strncmp(envp[i], "TEAR_PENDING_VPID=", 18) == 0) { pending_vpid_val = envp[i] + 18; continue; }
             if (strncmp(envp[i], "TEAR_ASSIGNED_VPID=", 19) == 0) { assigned_vpid_val = envp[i] + 19; continue; }
+            if (strip_shm_env && strncmp(envp[i], "TEAR_SEED=", 10) == 0) continue;
+            if (strip_shm_env && strncmp(envp[i], "TEAR_TIMER_MODE=", 16) == 0) continue;
             if (no_preload && (strncmp(envp[i], "TEAR_SHM_PATH=", 14) == 0 || strncmp(envp[i], "TEAR_DET_LIB=", 13) == 0 || strncmp(envp[i], "TEAR_TIMER_MODE=", 16) == 0)) {
                 continue;
             }
@@ -3613,7 +3633,10 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
     new_env[k++] = "OPENSSL_ia32cap=0:0";
     new_env[k++] = "OPENSSL_armcap=0";
     new_env[k++] = "SWIFT_DETERMINISTIC_HASHING=1";
-    if (!no_preload && !has_tmode && g_timer_mode != TIMER_OFF) {
+    // Existing same-SHM descendants read the stored timer mode from the page, so do not
+    // re-inject TEAR_TIMER_MODE into their environment. Other children keep the previous
+    // propagation rule for their own fresh page or environment.
+    if (!no_preload && !strip_shm_env && !has_tmode && g_timer_mode != TIMER_OFF) {
         snprintf(timer_kv, sizeof(timer_kv), "TEAR_TIMER_MODE=%s", g_timer_mode == TIMER_IDLE ? "idle" : "external");
         new_env[k++] = timer_kv;
     }
@@ -7010,27 +7033,38 @@ static void tear_det_init(void) {
         return;
     }
 
+    bool existing_shm_page = false;
     const char *shm_path = getenv("TEAR_SHM_PATH");
     if (shm_path && shm_path[0]) {
         strncpy(g_shm_path_saved, shm_path, sizeof(g_shm_path_saved) - 1);
         int fd = (int)tear_raw_syscall6(SYS_openat, AT_FDCWD, (long)shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600, 0, 0);
         if (fd >= 0) {
             struct stat st;
-            if (tear_raw_syscall6(SYS_fstat, fd, (long)&st, 0, 0, 0, 0) == 0 && st.st_size < (off_t)sizeof(tear_shm_t)) {
-                if (tear_raw_syscall6(SYS_ftruncate, fd, sizeof(tear_shm_t), 0, 0, 0, 0) == 0) {
-                    tear_raw_syscall6(SYS_pwrite64, fd, (long)&default_shm, sizeof(tear_shm_t), 0, 0, 0);
+            bool file_initialized_shm = false;
+            if (tear_raw_syscall6(SYS_fstat, fd, (long)&st, 0, 0, 0, 0) == 0) {
+                if (st.st_size < (off_t)sizeof(tear_shm_t)) {
+                    if (tear_raw_syscall6(SYS_ftruncate, fd, sizeof(tear_shm_t), 0, 0, 0, 0) == 0) {
+                        tear_raw_syscall6(SYS_pwrite64, fd, (long)&default_shm, sizeof(tear_shm_t), 0, 0, 0);
+                    }
+                } else {
+                    uint64_t magic = 0;
+                    if (tear_raw_syscall6(SYS_pread64, fd, (long)&magic, (long)sizeof magic, 0, 0, 0) == (long)sizeof magic &&
+                        magic == TEAR_SHM_MAGIC) {
+                        file_initialized_shm = true;
+                    }
                 }
             }
             void *p = (void *)tear_raw_syscall6(SYS_mmap, 0, sizeof(tear_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             tear_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
             if ((long)p > 0 || (uintptr_t)p < (uintptr_t)-4096ULL) {
                 g_shm = (tear_shm_t *)p;
+                existing_shm_page = file_initialized_shm;
             }
         }
     }
 
     const char *seed_env = getenv("TEAR_SEED");
-    if (seed_env && g_shm->magic == TEAR_SHM_MAGIC && g_shm->rng_counter == 0) {
+    if (!existing_shm_page && seed_env && g_shm->magic == TEAR_SHM_MAGIC && g_shm->rng_counter == 0) {
         g_shm->seed = strtoull(seed_env, NULL, 0);
     }
 
@@ -7043,11 +7077,13 @@ static void tear_det_init(void) {
         memcpy(at_rand + 8, &r1, 8);
     }
 
-    const char *tm = getenv("TEAR_TIMER_MODE");
+    const char *tm = existing_shm_page ? NULL : getenv("TEAR_TIMER_MODE");
     if (tm) {
         if (!strcmp(tm, "idle") || !strcmp(tm, "auto")) g_timer_mode = TIMER_IDLE;
         else if (!strcmp(tm, "external")) g_timer_mode = TIMER_EXTERNAL;
         else g_timer_mode = TIMER_OFF;
+        g_shm->timer_mode = g_timer_mode == TIMER_IDLE ? TEAR_TIMER_AUTO :
+                            g_timer_mode == TIMER_EXTERNAL ? TEAR_TIMER_EXTERNAL : TEAR_TIMER_OFF;
     } else if (g_shm->timer_mode == TEAR_TIMER_AUTO) {
         g_timer_mode = TIMER_IDLE;
     } else if (g_shm->timer_mode == TEAR_TIMER_EXTERNAL) {

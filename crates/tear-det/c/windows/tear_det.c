@@ -6,14 +6,14 @@
  *
  * Env:
  *   TEAR_SHM_PATH          file backing tear_shm_t (created/initialised if short)
- *   TEAR_SEED              seed override
+ *   TEAR_SEED              initial seed for a new page (ignored for an existing page)
  *   TEAR_HOOKS_OFF         comma list of groups to skip: time,rand,id,pid,tid,sys,fs,net,proc,load,ossl,math,timer,heap
  *   TEAR_HOOKS_ON          comma list of default-off groups to enable (tid,ossl,timer,heap)
  *   TEAR_NCPU              report this many CPUs (GetSystemInfo, PEB, GetActiveProcessorCount, Affinity, LogicalProc)
  *   TEAR_SWITCH_PORT       redirect TCP/UDP/WS traffic to 127.77.0.0/16 -> 127.0.0.1:<port>
  *   TEAR_HOSTNAME / TEAR_USERNAME
  *   TEAR_PID_MODE          smart (default: unique vpid + OS IPC DLL passthrough) | unique | legacy
- *   TEAR_TIMER_MODE        off (default) | auto (idle-wait virtual time warp) | manual (slice waits for shm advance)
+ *   TEAR_TIMER_MODE        off (default) | auto (idle-wait virtual time warp) | manual (slice waits for shm advance); ignored for an existing page
  *   TEAR_TIMER_ALL_THREADS 1 = allow non-main threads to warp virtual clock
  *   TEAR_PIN_THREADS       1 = pin every newly created thread to CPU 0
  *   TEAR_OSSL_SHARED_STREAM 1 = share rng_counter between RAND_bytes* and RAND_priv_bytes*
@@ -2126,6 +2126,15 @@ static int wcs_icontains(const wchar_t *hay, const wchar_t *needle) {
     return 0;
 }
 static wchar_t g_shm_path_saved[4096];
+static int child_shm_path_matches_saved_w(const wchar_t *child) {
+    return child && child[0] && _wcsicmp(child, g_shm_path_saved) == 0;
+}
+static int child_shm_path_matches_saved_a(const char *child) {
+    if (!child || !child[0]) return 0;
+    wchar_t w[4096];
+    int n = MultiByteToWideChar(CP_ACP, 0, child, -1, w, 4096);
+    return n > 0 && _wcsicmp(w, g_shm_path_saved) == 0;
+}
 static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inherit_on_null) {
     *out_fl = fl;
     if (!g_shm_path_saved[0]) return NULL;
@@ -2143,24 +2152,30 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
     if (!env) {
         int has_shm = GetEnvironmentVariableW(L"TEAR_SHM_PATH", NULL, 0) > 0;
         int has_tzdir = GetEnvironmentVariableW(L"TZDIR", NULL, 0) > 0;
+        int has_seed = GetEnvironmentVariableW(L"TEAR_SEED", NULL, 0) > 0;
+        int has_tmode = GetEnvironmentVariableW(L"TEAR_TIMER_MODE", NULL, 0) > 0;
         int all_req = !has_tzdir;
         for (size_t i = 0; all_req && i < n_req; i++) {
             if (GetEnvironmentVariableW(req_w[i].name, NULL, 0) == 0) all_req = 0;
         }
-        if (inherit_on_null && has_shm && all_req) return NULL;
+        if (inherit_on_null && has_shm && all_req && !has_seed && !has_tmode) return NULL;
         LPWCH cur = GetEnvironmentStringsW();
         if (!cur) return NULL;
         size_t total = 0;
         int found_shm = 0;
+        const wchar_t *child_shm_val = NULL;
         int found_req[6] = {0, 0, 0, 0, 0, 0};
         for (const wchar_t *p = cur; *p; p += wcslen(p) + 1) {
-            if (_wcsnicmp(p, L"TZDIR=", 6) == 0) continue;
-            if (_wcsnicmp(p, pfx_w, pfx_w_len) == 0) found_shm = 1;
+            if (_wcsnicmp(p, pfx_w, pfx_w_len) == 0) {
+                found_shm = 1;
+                if (!child_shm_val) child_shm_val = p + pfx_w_len;
+            }
             for (size_t i = 0; i < n_req; i++) {
                 if (_wcsnicmp(p, req_w[i].pfx, req_w[i].pfx_len) == 0) found_req[i] = 1;
             }
             total += wcslen(p) + 1;
         }
+        int strip_shm_env = !found_shm || child_shm_path_matches_saved_w(child_shm_val);
         size_t val_len = wcslen(g_shm_path_saved);
         size_t add_len = found_shm ? 0 : (pfx_w_len + val_len + 1);
         for (size_t i = 0; i < n_req; i++) {
@@ -2174,6 +2189,7 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
         size_t pos = 0;
         for (const wchar_t *p = cur; *p; p += wcslen(p) + 1) {
             if (_wcsnicmp(p, L"TZDIR=", 6) == 0) continue;
+            if (strip_shm_env && (_wcsnicmp(p, L"TEAR_SEED=", 10) == 0 || _wcsnicmp(p, L"TEAR_TIMER_MODE=", 16) == 0)) continue;
             size_t len = wcslen(p) + 1;
             memcpy(buf + pos, p, len * sizeof(wchar_t));
             pos += len;
@@ -2198,27 +2214,38 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
     if (fl & CREATE_UNICODE_ENVIRONMENT) {
         size_t total = 0;
         int found_shm = 0;
+        const wchar_t *child_shm_val = NULL;
         int dropped_tzdir = 0;
+        int has_shm_env_entry = 0;
         int found_req[6] = {0, 0, 0, 0, 0, 0};
         for (const wchar_t *p = (const wchar_t *)env; *p; p += wcslen(p) + 1) {
             if (_wcsnicmp(p, L"TZDIR=", 6) == 0) { dropped_tzdir = 1; continue; }
-            if (_wcsnicmp(p, pfx_w, pfx_w_len) == 0) found_shm = 1;
+            if (_wcsnicmp(p, L"TEAR_SEED=", 10) == 0 || _wcsnicmp(p, L"TEAR_TIMER_MODE=", 16) == 0) {
+                has_shm_env_entry = 1;
+            }
+            if (_wcsnicmp(p, pfx_w, pfx_w_len) == 0) {
+                found_shm = 1;
+                if (!child_shm_val) child_shm_val = p + pfx_w_len;
+            }
             for (size_t i = 0; i < n_req; i++) {
                 if (_wcsnicmp(p, req_w[i].pfx, req_w[i].pfx_len) == 0) found_req[i] = 1;
             }
             total += wcslen(p) + 1;
         }
+        int strip_shm_env = !found_shm || child_shm_path_matches_saved_w(child_shm_val);
+        int dropped_shm_env = strip_shm_env && has_shm_env_entry;
         size_t val_len = wcslen(g_shm_path_saved);
         size_t add_len = found_shm ? 0 : (pfx_w_len + val_len + 1);
         for (size_t i = 0; i < n_req; i++) {
             if (!found_req[i]) add_len += req_w[i].kv_len + 1;
         }
-        if (add_len == 0 && !dropped_tzdir) return NULL;
+        if (add_len == 0 && !dropped_tzdir && !dropped_shm_env) return NULL;
         wchar_t *buf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (total + add_len + 1) * sizeof(wchar_t));
         if (!buf) return NULL;
         size_t pos = 0;
         for (const wchar_t *p = (const wchar_t *)env; *p; p += wcslen(p) + 1) {
             if (_wcsnicmp(p, L"TZDIR=", 6) == 0) continue;
+            if (strip_shm_env && (_wcsnicmp(p, L"TEAR_SEED=", 10) == 0 || _wcsnicmp(p, L"TEAR_TIMER_MODE=", 16) == 0)) continue;
             size_t len = wcslen(p) + 1;
             memcpy(buf + pos, p, len * sizeof(wchar_t));
             pos += len;
@@ -2250,16 +2277,26 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
     };
     size_t total = 0;
     int found_shm = 0;
+    const char *child_shm_val = NULL;
     int dropped_tzdir = 0;
+    int has_shm_env_entry = 0;
     int found_req[6] = {0, 0, 0, 0, 0, 0};
     for (const char *p = (const char *)env; *p; p += strlen(p) + 1) {
         if (_strnicmp(p, "TZDIR=", 6) == 0) { dropped_tzdir = 1; continue; }
-        if (_strnicmp(p, pfx_a, pfx_a_len) == 0) found_shm = 1;
+        if (_strnicmp(p, "TEAR_SEED=", 10) == 0 || _strnicmp(p, "TEAR_TIMER_MODE=", 16) == 0) {
+            has_shm_env_entry = 1;
+        }
+        if (_strnicmp(p, pfx_a, pfx_a_len) == 0) {
+            found_shm = 1;
+            if (!child_shm_val) child_shm_val = p + pfx_a_len;
+        }
         for (size_t i = 0; i < n_req; i++) {
             if (_strnicmp(p, req_a[i].pfx, req_a[i].pfx_len) == 0) found_req[i] = 1;
         }
         total += strlen(p) + 1;
     }
+    int strip_shm_env = !found_shm || child_shm_path_matches_saved_a(child_shm_val);
+    int dropped_shm_env = strip_shm_env && has_shm_env_entry;
     int need = 0;
     size_t add_len = 0;
     if (!found_shm) {
@@ -2270,12 +2307,13 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
     for (size_t i = 0; i < n_req; i++) {
         if (!found_req[i]) add_len += req_a[i].kv_len + 1;
     }
-    if (add_len == 0 && !dropped_tzdir) return NULL;
+    if (add_len == 0 && !dropped_tzdir && !dropped_shm_env) return NULL;
     char *buf = (char *)HeapAlloc(GetProcessHeap(), 0, total + add_len + 1);
     if (!buf) return NULL;
     size_t pos = 0;
     for (const char *p = (const char *)env; *p; p += strlen(p) + 1) {
         if (_strnicmp(p, "TZDIR=", 6) == 0) continue;
+        if (strip_shm_env && (_strnicmp(p, "TEAR_SEED=", 10) == 0 || _strnicmp(p, "TEAR_TIMER_MODE=", 16) == 0)) continue;
         size_t len = strlen(p) + 1;
         memcpy(buf + pos, p, len);
         pos += len;
@@ -3698,14 +3736,17 @@ static uint64_t env_u64(const wchar_t *var, uint64_t def) {
     if (!GetEnvironmentVariableW(var, w, 64)) return def;
     return _wcstoui64(w, NULL, 0);
 }
-static void map_shm(void) {
+static int map_shm(void) {
     wchar_t path[4096];
     DWORD n = GetEnvironmentVariableW(L"TEAR_SHM_PATH", path, 4096);
-    if (n == 0 || n >= 4096) return;
+    if (n == 0 || n >= 4096) return 0;
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
-    LARGE_INTEGER sz; GetFileSizeEx(f, &sz);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    int existing_shm_page = 0;
+    LARGE_INTEGER sz;
+    sz.QuadPart = 0;
+    GetFileSizeEx(f, &sz);
     if (sz.QuadPart < (LONGLONG)sizeof(tear_shm_t)) {
         tear_shm_t init_s = g_default_shm;
         if (sz.QuadPart >= 64) {
@@ -3716,16 +3757,25 @@ static void map_shm(void) {
         }
         DWORD w; SetFilePointer(f, 0, NULL, FILE_BEGIN);
         WriteFile(f, &init_s, sizeof init_s, &w, NULL);
+    } else {
+        uint64_t magic = 0;
+        DWORD rd = 0;
+        SetFilePointer(f, 0, NULL, FILE_BEGIN);
+        if (ReadFile(f, &magic, sizeof magic, &rd, NULL) && rd == sizeof magic && magic == TEAR_SHM_MAGIC) {
+            existing_shm_page = 1;
+        }
     }
     HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, sizeof(tear_shm_t), NULL);
     CloseHandle(f);
-    if (!m) return;
+    if (!m) return 0;
     void *v = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(tear_shm_t));
     CloseHandle(m);
     if (v) {
         g_shm = (volatile tear_shm_t *)v;
         memcpy(g_shm_path_saved, path, (n + 1) * sizeof(wchar_t));
+        return existing_shm_page;
     }
+    return 0;
 }
 static void set_peb_ncpu(DWORD n) {
 #if defined(_M_X64) || defined(_M_ARM64) || defined(__x86_64__) || defined(__aarch64__)
@@ -3792,11 +3842,11 @@ static void init(HMODULE self) {
     FILETIME ft; GetSystemTimeAsFileTime(&ft);
     memcpy(&g_real_start_ft, &ft, 8);
     GetModuleFileNameA(self, g_dll_path, MAX_PATH);
-    map_shm();
+    int existing_shm_page = map_shm();
     assign_vpid();
 
     uint64_t seed = env_u64(L"TEAR_SEED", 0);
-    if (seed) g_shm->seed = seed;
+    if (seed && !existing_shm_page) g_shm->seed = seed;
     g_ncpu = (DWORD)env_u64(L"TEAR_NCPU", 0);
     g_switch_port = (uint16_t)env_u64(L"TEAR_SWITCH_PORT", 0);
     g_udp_switch_port = (uint16_t)env_u64(L"TEAR_UDP_SWITCH_PORT", 0);
@@ -3858,9 +3908,10 @@ static void init(HMODULE self) {
     g_timer_all_threads = (int)env_u64(L"TEAR_TIMER_ALL_THREADS", 0);
 
     wchar_t tm[32];
-    if (GetEnvironmentVariableW(L"TEAR_TIMER_MODE", tm, 32)) {
-        if (_wcsicmp(tm, L"auto") == 0 || _wcsicmp(tm, L"idle") == 0) { g_timer_mode = TIMER_AUTO; g_group_on[G_TIMER] = 1; }
-        else if (_wcsicmp(tm, L"manual") == 0 || _wcsicmp(tm, L"external") == 0) { g_timer_mode = TIMER_MANUAL; g_group_on[G_TIMER] = 1; }
+    if (!existing_shm_page && GetEnvironmentVariableW(L"TEAR_TIMER_MODE", tm, 32)) {
+        if (_wcsicmp(tm, L"auto") == 0 || _wcsicmp(tm, L"idle") == 0) { g_timer_mode = TIMER_AUTO; g_group_on[G_TIMER] = 1; g_shm->timer_mode = TEAR_TIMER_AUTO; }
+        else if (_wcsicmp(tm, L"manual") == 0 || _wcsicmp(tm, L"external") == 0) { g_timer_mode = TIMER_MANUAL; g_group_on[G_TIMER] = 1; g_shm->timer_mode = TEAR_TIMER_EXTERNAL; }
+        else g_shm->timer_mode = TEAR_TIMER_OFF;
     } else if (g_shm->timer_mode == TEAR_TIMER_AUTO) {
         g_timer_mode = TIMER_AUTO; g_group_on[G_TIMER] = 1;
     } else if (g_shm->timer_mode == TEAR_TIMER_EXTERNAL) {
