@@ -89,8 +89,8 @@ describe("codec error values", () => {
     expect(rt.stack).toBe(original.stack);
     expect(rt.cause).toEqual(cause);
     expect(Object.prototype.propertyIsEnumerable.call(rt, "message")).toBe(false);
-    expect(Object.prototype.propertyIsEnumerable.call(rt, "stack")).toBe(false);
-    expect(Object.prototype.propertyIsEnumerable.call(rt, "cause")).toBe(false);
+    expect(Object.prototype.propertyIsEnumerable.call(rt, "stack")).toBe(true);
+    expect(Object.prototype.propertyIsEnumerable.call(rt, "cause")).toBe(true);
 
     const errors = [
       new Error("plain"),
@@ -107,6 +107,45 @@ describe("codec error values", () => {
       expect(decoded.message).toBe(err.message);
       expect(decoded.stack).toBe(err.stack);
     }
+  });
+
+  test("decoded error fields are enumerable in workerd order", () => {
+    const typeErr = new TypeError("bad", { cause: "why" });
+    (typeErr as unknown as Record<string, unknown>).code = "E";
+    const rtType = roundTrip(typeErr);
+    expect(Object.keys(rtType)).toEqual(["stack", "cause", "code"]);
+    expect(Object.getOwnPropertyNames(rtType)).toEqual(["stack", "message", "cause", "code"]);
+    expect(Object.keys({ ...rtType })).toEqual(["stack", "cause", "code"]);
+    expect(Object.keys(JSON.parse(JSON.stringify(rtType)))).toEqual(["stack", "cause", "code"]);
+    expect(Object.prototype.propertyIsEnumerable.call(rtType, "message")).toBe(false);
+    expect(Object.prototype.propertyIsEnumerable.call(rtType, "stack")).toBe(true);
+    expect(Object.prototype.propertyIsEnumerable.call(rtType, "cause")).toBe(true);
+    expect(Object.prototype.propertyIsEnumerable.call(rtType, "code")).toBe(true);
+
+    const named = new TypeError("bad", { cause: "why" });
+    named.name = "Custom";
+    (named as unknown as Record<string, unknown>).code = "E";
+    const rtNamed = roundTrip(named);
+    expect(Object.keys(rtNamed)).toEqual(["stack", "name", "cause", "code"]);
+    expect(Object.getOwnPropertyNames(rtNamed)).toEqual(["stack", "message", "name", "cause", "code"]);
+    expect(Object.keys({ ...rtNamed })).toEqual(["stack", "name", "cause", "code"]);
+    expect(Object.keys(JSON.parse(JSON.stringify(rtNamed)))).toEqual(["stack", "name", "cause", "code"]);
+    expect(Object.prototype.propertyIsEnumerable.call(rtNamed, "name")).toBe(true);
+    expect(Object.prototype.propertyIsEnumerable.call(rtNamed, "message")).toBe(false);
+
+    const agg = new AggregateError(["x"], "many", { cause: "why" });
+    const rtAgg = roundTrip(agg);
+    expect(Object.keys(rtAgg)).toEqual(["stack", "cause", "errors"]);
+    expect(Object.getOwnPropertyNames(rtAgg)).toEqual(["stack", "message", "cause", "errors"]);
+    expect(Object.keys({ ...rtAgg })).toEqual(["stack", "cause", "errors"]);
+    expect(Object.keys(JSON.parse(JSON.stringify(rtAgg)))).toEqual(["stack", "cause", "errors"]);
+    expect(Object.prototype.propertyIsEnumerable.call(rtAgg, "errors")).toBe(true);
+
+    const aggCode = new AggregateError(["x"], "many", { cause: "why" });
+    (aggCode as unknown as Record<string, unknown>).code = "E";
+    const rtAggCode = roundTrip(aggCode);
+    expect(Object.keys(rtAggCode)).toEqual(["stack", "cause", "errors", "code"]);
+    expect(Object.getOwnPropertyNames(rtAggCode)).toEqual(["stack", "message", "cause", "errors", "code"]);
   });
 
   test("subclasses, custom enumerable properties and AggregateError.errors round-trip", () => {

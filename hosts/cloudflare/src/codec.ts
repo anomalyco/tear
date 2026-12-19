@@ -8,12 +8,13 @@
  *
  * Errors decode to the matching standard constructor (`Error`, `EvalError`, `RangeError`,
  * `ReferenceError`, `SyntaxError`, `TypeError`, `URIError`, `AggregateError`). Subclass prototypes
- * are not recreated. Own `message` and `stack` presence and values survive encoding: present core
- * fields (`name` when it differs from the constructor default, `message`, `stack`, `cause`,
- * AggregateError `errors`) decode as non-enumerable own properties, while an absent own message
- * or stack stays absent instead of gaining an empty message or a fresh stack. Own enumerable
- * properties other than those standard fields are preserved. DOMException is not treated as an
- * Error and keeps the plain-object path.
+ * are not recreated. Present core fields match workerd's own property order: `stack` is an
+ * enumerable own property, `message` stays non-enumerable, then a custom `name`, `cause`,
+ * AggregateError `errors` and own enumerable custom properties are enumerable own properties in
+ * that order. Own `message` and `stack` presence and values survive encoding: an absent own
+ * message or stack stays absent instead of gaining an empty message or a fresh stack. Own
+ * enumerable properties other than those standard fields are preserved. DOMException is not
+ * treated as an Error and keeps the plain-object path.
  *
  * Views share decoded buffers by reference, and `SharedArrayBuffer` values and views over them
  * stay `SharedArrayBuffer`. A Node `Buffer` is treated as a possible pool slab only when its
@@ -431,22 +432,27 @@ export function decodeStructured(raw: unknown): unknown {
         const errorKindName = typeof rec["k"] === "string" ? rec["k"] : "Error";
         const err = makeError(errorKindName);
         if (typeof rec["id"] === "number") byId.set(rec["id"] as number, err);
-        const name = rec["n"];
-        if (typeof name === "string" && name !== err.name) setHiddenProp(err, "name", name);
+        // Drop constructor-created fields so own property insertion order matches workerd:
+        // stack, message (hidden), custom name, cause, AggregateError errors, custom properties.
+        for (const key of ["stack", "message", "originalLine", "originalColumn", "line", "column", "sourceURL"]) {
+          Reflect.deleteProperty(err, key);
+        }
+        if (errorKindName === "AggregateError") Reflect.deleteProperty(err, "errors");
+        const errRecord = err as unknown as Record<string, unknown>;
+        if (Object.hasOwn(rec, "s")) setOwnProp(errRecord, "stack", visit(rec["s"]));
         if (Object.hasOwn(rec, "m")) setHiddenProp(err, "message", visit(rec["m"]));
-        else Reflect.deleteProperty(err, "message");
-        if (Object.hasOwn(rec, "s")) setHiddenProp(err, "stack", visit(rec["s"]));
-        else Reflect.deleteProperty(err, "stack");
-        if (Object.hasOwn(rec, "c")) setHiddenProp(err, "cause", visit(rec["c"]));
+        const name = rec["n"];
+        if (typeof name === "string" && name !== err.name) setOwnProp(errRecord, "name", name);
+        if (Object.hasOwn(rec, "c")) setOwnProp(errRecord, "cause", visit(rec["c"]));
         if (errorKindName === "AggregateError" && Object.hasOwn(rec, "e")) {
-          setHiddenProp(err, "errors", visit(rec["e"]));
+          setOwnProp(errRecord, "errors", visit(rec["e"]));
         }
         if (Array.isArray(rec["p"])) {
           for (const entry of rec["p"] as unknown[]) {
             if (!Array.isArray(entry)) continue;
             const [key, val] = entry as [unknown, unknown];
             if (typeof key !== "string") continue;
-            setOwnProp(err as unknown as Record<string, unknown>, key, visit(val));
+            setOwnProp(errRecord, key, visit(val));
           }
         }
         return err;
