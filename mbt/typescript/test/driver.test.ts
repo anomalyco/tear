@@ -454,6 +454,43 @@ describe("the driver protocol", () => {
     expect("state" in (replies[1] as object)).toBe(false);
   });
 
+  test("test-emitted events have node test and host events keep their node", async () => {
+    const emits = declare<
+      { client: { kind: "send" } },
+      undefined,
+      { client: ProcessHost; server: ProcessHost }
+    >({
+      id: "emits",
+      hosts: { client: host, server: host },
+      choices: () => [choice({ client: { kind: "send" } })],
+      act(w, action) {
+        w.emit("test-note", { n: 1 });
+        w.hosts.client.send(action);
+      },
+      check(w) {
+        const emitted = w.events.find((e) => e.name === "test-note");
+        assert(emitted !== undefined, "emitted", "the test's own event is visible");
+        assert(emitted.node === "test", "event-node", `event node was ${emitted.node}`);
+        const hostEvent = w.events.find((e) => e.name === "host-note");
+        assert(hostEvent !== undefined, "host-event", "the host's event is visible");
+        assert(hostEvent.node === "server", "host-event-node", `host event node was ${hostEvent.node}`);
+      },
+    });
+    const replies = await run(emits, [
+      { op: "open", seed: 1n, bug: null },
+      { op: "act", world: world(1), actions: [{ client: { kind: "send" } }] },
+      {
+        op: "check",
+        world: {
+          ...world(1, { client: null, server: null }),
+          events: [{ node: "server", name: "host-note", tNs: 1_767_225_600_000_000_000n }],
+        },
+      },
+    ]);
+    expect(replies[1]).toMatchObject({ ok: true });
+    expect(replies[2]).toMatchObject({ ok: true });
+  });
+
   test("the world carries the step's deliveries to check", async () => {
     const delivered = declare({
       id: "delivered",
