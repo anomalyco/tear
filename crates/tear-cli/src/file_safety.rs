@@ -121,6 +121,150 @@ pub fn exclusive_lock(lock_path: &Path) -> CliResult<FileLock> {
     Ok(FileLock { file })
 }
 
+/// Checks that `path` can be written as a file without changing anything on disk.
+/// `atomic_write` follows destination symlinks, so this resolves the final target the
+/// same way. The destination must not be a directory or other non-regular file, every
+/// existing ancestor must be a directory, and the nearest existing directory must be
+/// writable and searchable. This catches unusable paths before a command runs; a race
+/// or an I/O error during the final write can still fail after the command has run.
+pub fn preflight_write(path: &Path) -> CliResult<()> {
+    if path.as_os_str().is_empty() {
+        return Err(CliError::new("failed writing --out path: path is empty"));
+    }
+    let trailing = path
+        .to_string_lossy()
+        .chars()
+        .last()
+        .is_some_and(|c| c == std::path::MAIN_SEPARATOR || (cfg!(windows) && c == '/'));
+    if trailing {
+        return Err(CliError::new(format!(
+            "failed writing {}: path names a directory",
+            path.display()
+        )));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| CliError::new(format!("failed reading current directory: {e}")))?;
+        cwd.join(path)
+    };
+    let target = match fs::symlink_metadata(&absolute) {
+        Ok(meta) if meta.file_type().is_symlink() => resolve_symlink_target(&absolute)?,
+        _ => absolute,
+    };
+    match fs::metadata(&target) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(CliError::new(format!(
+                    "failed writing {}: is a directory",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(CliError::new(format!(
+                    "failed writing {}: destination is not a regular file",
+                    path.display()
+                )));
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => {
+            return Err(CliError::new(format!(
+                "failed writing {}: {e}",
+                path.display()
+            )));
+        }
+    }
+    if target.file_name().is_none() {
+        return Err(CliError::new(format!(
+            "failed writing {}: path has no file name",
+            path.display()
+        )));
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    check_writable_parent(parent, path)
+}
+
+fn check_writable_parent(parent: &Path, out_path: &Path) -> CliResult<()> {
+    let mut cur = parent.to_path_buf();
+    loop {
+        match fs::metadata(&cur) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(CliError::new(format!(
+                        "failed creating {}: not a directory",
+                        cur.display()
+                    )));
+                }
+                if !directory_is_writable(&cur, &meta) {
+                    return Err(CliError::new(format!(
+                        "failed writing {}: parent directory {} is not writable",
+                        out_path.display(),
+                        cur.display()
+                    )));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(CliError::new(format!(
+                            "failed creating {}: dangling symlink",
+                            cur.display()
+                        )));
+                    }
+                }
+                match cur.parent() {
+                    Some(next) if !next.as_os_str().is_empty() => cur = next.to_path_buf(),
+                    _ => {
+                        return Err(CliError::new(format!(
+                            "failed creating {}: {e}",
+                            cur.display()
+                        )))
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                return Err(CliError::new(format!(
+                    "failed creating {}: not a directory",
+                    cur.display()
+                )))
+            }
+            Err(e) => {
+                return Err(CliError::new(format!(
+                    "failed creating {}: {e}",
+                    cur.display()
+                )))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn directory_is_writable(dir: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if meta.permissions().readonly() {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn directory_is_writable(_dir: &Path, meta: &fs::Metadata) -> bool {
+    !meta.permissions().readonly()
+}
+
 /// Replaces the destination with `bytes` by writing a temp file in the same
 /// directory, syncing it, and renaming it over the destination, so concurrent
 /// readers see either the old or the new complete contents, never a torn mix.
@@ -483,6 +627,89 @@ mod tests {
             leftovers.is_empty(),
             "temp files left after concurrent writes: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn preflight_write_accepts_missing_nested_paths_and_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("report.json");
+        fs::write(&existing, b"old").unwrap();
+        preflight_write(&existing).unwrap();
+
+        let nested = dir.path().join("reports/nested/report.json");
+        preflight_write(&nested).unwrap();
+        assert!(
+            !dir.path().join("reports").exists(),
+            "preflight created parent directories"
+        );
+    }
+
+    #[test]
+    fn preflight_write_rejects_directories_file_parents_and_trailing_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        fs::create_dir(&target_dir).unwrap();
+        let err = preflight_write(&target_dir).unwrap_err();
+        assert!(err.message.contains("is a directory"), "{}", err.message);
+
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, b"keep").unwrap();
+        let err = preflight_write(&blocker.join("report.json")).unwrap_err();
+        assert!(
+            err.message.to_lowercase().contains("not a directory"),
+            "{}",
+            err.message
+        );
+        let err = preflight_write(&blocker.join("nested/report.json")).unwrap_err();
+        assert!(
+            err.message.to_lowercase().contains("not a directory"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fs::read(&blocker).unwrap(), b"keep");
+
+        let trailing = dir.path().join("reports/");
+        let err = preflight_write(&trailing).unwrap_err();
+        assert!(
+            err.message.contains("path names a directory"),
+            "{}",
+            err.message
+        );
+
+        let err = preflight_write(Path::new("")).unwrap_err();
+        assert!(err.message.contains("path is empty"), "{}", err.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_write_rejects_an_unwritable_parent_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let readonly = dir.path().join("readonly");
+        fs::create_dir(&readonly).unwrap();
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = preflight_write(&readonly.join("report.json")).unwrap_err();
+        assert!(err.message.contains("not writable"), "{}", err.message);
+
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_write_follows_symlinks_like_atomic_write() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("real")).unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink("real/report.json", &link).unwrap();
+        preflight_write(&link).unwrap();
+
+        let target_dir = dir.path().join("real/target-dir");
+        fs::create_dir(&target_dir).unwrap();
+        let dir_link = dir.path().join("dir-link");
+        std::os::unix::fs::symlink("real/target-dir", &dir_link).unwrap();
+        let err = preflight_write(&dir_link).unwrap_err();
+        assert!(err.message.contains("is a directory"), "{}", err.message);
     }
 
     #[test]
