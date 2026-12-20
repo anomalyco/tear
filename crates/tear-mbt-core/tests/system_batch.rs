@@ -142,6 +142,11 @@ fn a_stop_callback_ends_the_batch_before_its_last_trial() {
     assert_eq!(report.runs_executed, 2);
     assert!(report.stopped_early, "{:?}", report.failure);
     assert!(report.failure.is_none());
+    let reference = drive_system(
+        explore_system(&chat::system(), &config(None, 2, 1, "default")),
+        &mut Chat::new(None, false),
+    );
+    assert_eq!(report.last_token, reference.last_token);
 }
 
 /// Non-PCT strategies carry no choice-point estimates, so every trial run ahead is taken; a

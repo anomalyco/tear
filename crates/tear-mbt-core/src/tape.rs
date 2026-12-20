@@ -4,6 +4,9 @@
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 
+#[cfg(test)]
+use std::cell::Cell;
+
 use crate::schedule::ReplayDecision;
 use tear_pbt_core::token::{
     decode_frame, encode_frame, read_atom, read_plain_tape, read_uleb128, write_atom,
@@ -589,52 +592,68 @@ impl DecodedToken {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ENCODES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many stateful tokens this thread has encoded, so tests can count them.
+#[cfg(test)]
+pub(crate) fn encode_count() -> usize {
+    ENCODES.get()
+}
+
 /// Encodes a seed and Tape into a canonical tpbt1_ token. Plain tapes encode exactly as
 /// `tear_pbt_core::encode_token` does; stateful tapes set flag 0x01.
 pub fn encode_token(seed: u64, tape: &Tape) -> String {
     match tape {
         Tape::Plain(pt) => tear_pbt_core::encode_token(seed, pt),
-        Tape::Stateful(st) => {
-            st.validate().expect("cannot encode invalid StatefulTape");
-            let mut flags = FLAG_STATEFUL;
-            if st.header.ending_mode == EndingMode::HealAndDrain {
-                flags |= FLAG_DRAINED;
+        Tape::Stateful(st) => encode_stateful(seed, st),
+    }
+}
+
+/// Encodes a stateful tape as [`encode_token`] does, from a borrowed tape.
+pub(crate) fn encode_stateful(seed: u64, st: &StatefulTape) -> String {
+    #[cfg(test)]
+    ENCODES.set(ENCODES.get() + 1);
+    st.validate().expect("cannot encode invalid StatefulTape");
+    let mut flags = FLAG_STATEFUL;
+    if st.header.ending_mode == EndingMode::HealAndDrain {
+        flags |= FLAG_DRAINED;
+    }
+    if st.header.fault_budget > 0 {
+        flags |= FLAG_HAS_FAULT_BUDGET;
+    }
+    if st.header.swarm_mask != u64::MAX {
+        flags |= FLAG_HAS_CUSTOM_SWARM;
+    }
+    let mut buf = Vec::with_capacity(64);
+    if st.header.fault_budget > 0 {
+        write_uleb128(&mut buf, u64::from(st.header.fault_budget));
+    }
+    if st.header.swarm_mask != u64::MAX {
+        buf.extend_from_slice(&st.header.swarm_mask.to_be_bytes());
+    }
+    write_uleb128(&mut buf, st.steps.len() as u64);
+    for step in &st.steps {
+        let streams = !step.streams.is_empty();
+        buf.push(step.phase as u8 | if streams { PHASE_HAS_STREAMS } else { 0 });
+        write_atom(&mut buf, &step.action_choice);
+        write_plain_tape(&mut buf, &step.args_tape);
+        write_uleb128(&mut buf, step.sched_tape.len() as u64);
+        for sa in &step.sched_tape {
+            write_atom(&mut buf, sa);
+        }
+        if streams {
+            write_uleb128(&mut buf, step.streams.len() as u64);
+            for s in &step.streams {
+                write_uleb128(&mut buf, s.stream.len() as u64);
+                buf.extend_from_slice(s.stream.as_bytes());
+                write_decisions(&mut buf, &s.decisions);
             }
-            if st.header.fault_budget > 0 {
-                flags |= FLAG_HAS_FAULT_BUDGET;
-            }
-            if st.header.swarm_mask != u64::MAX {
-                flags |= FLAG_HAS_CUSTOM_SWARM;
-            }
-            let mut buf = Vec::with_capacity(64);
-            if st.header.fault_budget > 0 {
-                write_uleb128(&mut buf, u64::from(st.header.fault_budget));
-            }
-            if st.header.swarm_mask != u64::MAX {
-                buf.extend_from_slice(&st.header.swarm_mask.to_be_bytes());
-            }
-            write_uleb128(&mut buf, st.steps.len() as u64);
-            for step in &st.steps {
-                let streams = !step.streams.is_empty();
-                buf.push(step.phase as u8 | if streams { PHASE_HAS_STREAMS } else { 0 });
-                write_atom(&mut buf, &step.action_choice);
-                write_plain_tape(&mut buf, &step.args_tape);
-                write_uleb128(&mut buf, step.sched_tape.len() as u64);
-                for sa in &step.sched_tape {
-                    write_atom(&mut buf, sa);
-                }
-                if streams {
-                    write_uleb128(&mut buf, step.streams.len() as u64);
-                    for s in &step.streams {
-                        write_uleb128(&mut buf, s.stream.len() as u64);
-                        buf.extend_from_slice(s.stream.as_bytes());
-                        write_decisions(&mut buf, &s.decisions);
-                    }
-                }
-            }
-            encode_frame(flags, seed, &buf)
         }
     }
+    encode_frame(flags, seed, &buf)
 }
 
 fn write_decisions(buf: &mut Vec<u8>, decisions: &[ReplayDecision]) {

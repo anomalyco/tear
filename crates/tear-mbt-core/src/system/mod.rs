@@ -50,7 +50,9 @@ use crate::labels::{
 use crate::schedule::{
     shrink_lists, ListResult, ScheduleKind, ScheduleSpec, StreamStrategy, PCT_POINTS_FLOOR,
 };
-use crate::tape::{decode_token, encode_token, stream_level, StatefulTape, StreamDecisions, Tape};
+use crate::tape::{
+    decode_token, encode_stateful, encode_token, stream_level, StatefulTape, StreamDecisions, Tape,
+};
 use crate::test::{assert_operators, error_origin, known_bug_origin, Name};
 use run::SysPort;
 use serde::Serialize;
@@ -591,8 +593,9 @@ pub fn shrink_system<'a>(
     let (seed, tape) = stateful(token)?;
     Ok(SystemRun::new(sys.routes(), async move |port| {
         let out = replay_trial(&port, sys, rc, seed, &tape, None, false).await;
-        let kind = out.failure.clone()?;
-        Some(shrunk(&port, sys, rc, seed, 0, out, kind).await)
+        out.failure.as_ref()?;
+        let unshrunk_token = encode_stateful(seed, &out.tape);
+        Some(shrunk(&port, sys, rc, seed, 0, out, unshrunk_token).await)
     }))
 }
 
@@ -718,7 +721,7 @@ impl BatchTrial {
     }
 
     pub fn token(&self) -> String {
-        encode_token(self.seed, &Tape::Stateful(self.out.tape.clone()))
+        encode_stateful(self.seed, &self.out.tape)
     }
 }
 
@@ -732,6 +735,10 @@ pub struct SystemBatch {
     points: BatchPoints,
     report: SystemReport,
     found: Vec<BatchTrial>,
+    /// A pending pass supplies the final token; after a failure, the latest occurrence supplies
+    /// it. Either way a batch ended by a stop mask, a failure or the stop callback still reports
+    /// the trial that ran.
+    last_pass: Option<(u64, StatefulTape)>,
     stopped: bool,
     test_id: String,
     should_stop: Option<StopCallback>,
@@ -779,6 +786,7 @@ impl SystemBatch {
                 actions_dropped_tags: BTreeSet::new(),
             },
             found: Vec::new(),
+            last_pass: None,
             stopped: false,
             test_id: rc.test_id.clone(),
             should_stop: rc.should_stop.clone(),
@@ -852,9 +860,6 @@ impl SystemBatch {
         }
         let r = &mut self.report;
         r.runs_executed += 1;
-        // The latest committed trial is the last token, so a batch ended by a stop
-        // mask, a failure or the stop callback still reports the trial that ran.
-        r.last_token = trial.token();
         r.total_steps += out.steps.len();
         r.total_turns += out.turns;
         for (bug, n) in &out.masked {
@@ -880,6 +885,7 @@ impl SystemBatch {
             self.stopped = true;
         }
         if let Some(kind) = &out.failure {
+            self.last_pass = None;
             let origin = kind.origin(&self.test_id);
             r.failed_runs += 1;
             r.occurrences.push(SystemOccurrence {
@@ -898,6 +904,8 @@ impl SystemBatch {
             if !seen {
                 self.found.push(trial);
             }
+        } else {
+            self.last_pass = Some((trial.seed, trial.out.tape));
         }
         if let Some(progress) = &self.progress {
             progress.report(BatchProgress {
@@ -984,6 +992,11 @@ async fn conclude(
 ) -> SystemReport {
     let mut report = batch.report.clone();
     report.stopped_early = batch.stopped_early();
+    if let Some((seed, tape)) = &batch.last_pass {
+        report.last_token = encode_stateful(*seed, tape);
+    } else if let Some(last) = report.occurrences.last() {
+        report.last_token.clone_from(&last.replay_token);
+    }
     let coverage = batch.coverage.finalize(&batch.labels);
     report.labels = batch.labels.summaries();
     report.labels_dropped = batch.labels.labels_dropped();
@@ -998,8 +1011,21 @@ async fn conclude(
     report.actions_dropped_tags = batch.actions.dropped_tags().clone();
     if !batch.found.is_empty() {
         for t in &batch.found {
-            let kind = t.out.failure.clone().expect("a failing trial");
-            let f = shrunk(port, _sys, rc, t.seed, t.run, t.out.clone(), kind).await;
+            let occurrence = report
+                .occurrences
+                .iter()
+                .find(|o| o.run_index == t.run)
+                .expect("a failing trial has an occurrence");
+            let f = shrunk(
+                port,
+                _sys,
+                rc,
+                t.seed,
+                t.run,
+                t.out.clone(),
+                occurrence.replay_token.clone(),
+            )
+            .await;
             report.failures.push(f);
         }
         report.failure = report.failures.first().cloned();
@@ -1024,10 +1050,10 @@ async fn shrunk(
     seed: u64,
     run_index: usize,
     found: TrialOut,
-    kind: SystemFailureKind,
+    unshrunk_token: String,
 ) -> SystemFailure {
+    let kind = found.failure.expect("a failing trial");
     let origin = kind.origin(&rc.test_id);
-    let unshrunk_token = encode_token(seed, &Tape::Stateful(found.tape.clone()));
     let unshrunk_steps = found.steps.len();
     if stale_failure(&kind) {
         // A stale token has no recorded failure to shrink: every candidate is non-failing by
@@ -1710,6 +1736,111 @@ mod tests {
             &mut hosts,
         );
         assert!(report.failure.is_none(), "{:?}", report.failure);
+    }
+
+    #[test]
+    fn passing_system_batch_encodes_only_its_last_trial() {
+        let sys = sys();
+        let rc = SystemRunConfig {
+            runs: 8,
+            bug: None,
+            ..rc()
+        };
+        let before = crate::tape::encode_count();
+        let report = drive_system(explore_system(&sys, &rc), &mut FakeSystem::default());
+        assert_eq!(report.runs_executed, 8);
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        assert_eq!(report.failed_runs, 0);
+        assert_eq!(crate::tape::encode_count() - before, 1);
+        let decoded = decode_token(&report.last_token).expect("a token");
+        assert_eq!(decoded.seed, crate::guided::run_seed(rc.seed, 7));
+        let final_trial = drive_system(
+            explore_system_trial(&sys, &rc, 7, BatchPoints::default()),
+            &mut FakeSystem::default(),
+        );
+        assert_eq!(final_trial.token(), report.last_token);
+    }
+
+    #[test]
+    fn system_reuses_each_unshrunk_occurrence_token() {
+        let sys = sys();
+        let rc = SystemRunConfig {
+            runs: 8,
+            keep_going: true,
+            shrink: ShrinkConfig {
+                max_trials: 0,
+                max_stalls: 10,
+            },
+            ..rc()
+        };
+        let before = crate::tape::encode_count();
+        let report = drive_system(explore_system(&sys, &rc), &mut FakeSystem::default());
+        assert_eq!(report.failed_runs, 8);
+        assert_eq!(report.occurrences.len(), 8);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(crate::tape::encode_count() - before, 9);
+        for (run, occ) in report.occurrences.iter().enumerate() {
+            let decoded = decode_token(&occ.replay_token).expect("a token");
+            assert_eq!(decoded.seed, crate::guided::run_seed(rc.seed, run));
+        }
+        let failure = report.failure.expect("the failure");
+        assert_eq!(failure.unshrunk_token, report.occurrences[0].replay_token);
+        assert_eq!(report.last_token, report.occurrences[7].replay_token);
+        assert_eq!(failure.replay_token, report.occurrences[0].replay_token);
+        assert_eq!(failure.shrink_trials, 0);
+    }
+
+    #[test]
+    fn system_last_token_tracks_the_last_commit_across_passes_and_failures() {
+        let sys = sys();
+        let rc = SystemRunConfig {
+            runs: 2,
+            keep_going: true,
+            masks: Masks::Skip,
+            ..rc()
+        };
+
+        for order in [[true, false], [false, true]] {
+            let mut batch = SystemBatch::new(&rc);
+            let mut final_token = String::new();
+
+            for (run, known_check) in order.into_iter().enumerate() {
+                let mut hosts = FakeSystem {
+                    known_check,
+                    ..FakeSystem::default()
+                };
+                let trial = drive_system(
+                    explore_system_trial(&sys, &rc, run, batch.points()),
+                    &mut hosts,
+                );
+
+                assert_eq!(trial.failed(), !known_check);
+                final_token = trial.token();
+                batch.commit(trial);
+            }
+
+            let report = drive_system(
+                finish_system_batch(&sys, &rc, &batch),
+                &mut FakeSystem::default(),
+            );
+
+            assert_eq!(report.runs_executed, 2);
+            assert_eq!(report.failed_runs, 1);
+            assert_eq!(report.occurrences.len(), 1);
+            assert_eq!(report.last_token, final_token);
+
+            if !order[1] {
+                assert_eq!(
+                    report.last_token,
+                    report.occurrences.last().unwrap().replay_token
+                );
+            } else {
+                assert_ne!(
+                    report.last_token,
+                    report.occurrences.last().unwrap().replay_token
+                );
+            }
+        }
     }
 
     /// Fails the check on two paths once the app saw "late".

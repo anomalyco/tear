@@ -16,7 +16,7 @@ use crate::labels::{cover_of, CoverageTracker, LabelAggregate};
 use crate::run::{drive, Port, Run};
 use crate::schedule::shrink_schedules;
 use crate::shrink::shrink_stateful_async;
-use crate::tape::{decode_token, encode_token, StatefulTape, Tape};
+use crate::tape::{decode_token, encode_stateful, encode_token, StatefulTape, Tape};
 use crate::test::TestInfo;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -237,7 +237,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
     let mut last_steps: Vec<GuidedStep> = Vec::new();
     let mut last_boot: (Option<Value>, Option<Value>, Vec<Label>) = (None, None, Vec::new());
     let mut failure_boot: (Option<Value>, Option<Value>, Vec<Label>) = (None, None, Vec::new());
-    let mut last_token: Option<String> = None;
+    let mut last_pass: Option<(u64, StatefulTape)> = None;
     let mut stop = false;
 
     for run_idx in 0.. {
@@ -277,9 +277,6 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
             *report.masked_bugs.entry(bug).or_insert(0) += count;
         }
         report.masked_issues.extend(outcome.masked_issues);
-        let initial_token =
-            encode_token(trial_seed, &Tape::Stateful(outcome.effective_tape.clone()));
-        last_token = Some(initial_token.clone());
         if outcome.stop_batch {
             stop = true;
         }
@@ -292,6 +289,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
                 &outcome.effective_tape.steps,
                 &outcome.check_points,
             );
+            last_pass = Some((trial_seed, outcome.effective_tape));
             last_steps = outcome.steps;
             runs_since_new += 1;
             report_progress(cfg, report.runs_executed, runs_target, report.failed_runs);
@@ -307,6 +305,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
             continue;
         };
 
+        let initial_token = encode_stateful(trial_seed, &outcome.effective_tape);
         report.failed_runs += 1;
         let origin = fail_kind.origin(&test_id);
         let unshrunk_steps = outcome.steps.len();
@@ -454,7 +453,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
         return report;
     }
 
-    report.last_replay_token = last_token;
+    report.last_replay_token = last_pass.map(|(seed, tape)| encode_stateful(seed, &tape));
     report.steps = last_steps;
     report.boot_state = last_boot.0;
     report.boot_snapshot = last_boot.1;
@@ -507,7 +506,7 @@ async fn replay_tape(
     // only what this host applied, so encoding it would drop the part that did not
     // fit and the returned token would pass on replay.
     let token = if outcome.failure.as_ref().is_some_and(stale_failure) {
-        encode_token(seed, &Tape::Stateful(tape.clone()))
+        encode_stateful(seed, tape)
     } else {
         encode_token(seed, &Tape::Stateful(outcome.effective_tape))
     };
@@ -1148,6 +1147,60 @@ mod tests {
         let replayed = again.failure.expect("the token replays the failure");
         assert_eq!(replayed.origin, failure.origin);
         assert_eq!(replayed.steps.len(), failure.steps.len());
+
+        let occurrence = report
+            .occurrences
+            .first()
+            .expect("the failing run has an occurrence");
+        let mut original = FakeHost::default();
+        let unshrunk = replay_guided(&mut original, &occurrence.replay_token, &cfg())
+            .expect("a token")
+            .failure
+            .expect("the unshrunk token replays the failure");
+        assert_eq!(unshrunk.steps.len(), failure.unshrunk_steps);
+        assert_eq!(
+            report.last_replay_token.as_deref(),
+            Some(failure.replay_token.as_str())
+        );
+        assert_ne!(occurrence.replay_token, failure.replay_token);
+    }
+
+    #[test]
+    fn passing_guided_batch_encodes_only_its_last_trial() {
+        let cfg = cfg().with_bug(None).with_runs(8);
+        let mut host = FakeHost::default();
+        let before = crate::tape::encode_count();
+        let report = run_guided(&mut host, &cfg);
+        assert_eq!(report.runs_executed, 8);
+        assert!(report.is_ok(), "{:?}", report.failure);
+        assert_eq!(crate::tape::encode_count() - before, 1);
+        let token = report.last_replay_token.expect("a last token");
+        let decoded = decode_token(&token).expect("a token");
+        assert_eq!(decoded.seed, run_seed(cfg.seed, 7));
+        let mut replay = FakeHost::default();
+        let again = replay_guided(&mut replay, &token, &cfg).expect("a token");
+        assert_eq!(again.steps, report.steps);
+    }
+
+    #[test]
+    fn guided_quiet_stop_keeps_the_last_executed_token() {
+        let cfg = cfg().with_bug(None).with_runs(8).with_quiet_runs(2);
+        let mut host = FakeHost::default();
+        let before = crate::tape::encode_count();
+        let report = run_guided(&mut host, &cfg);
+        assert_eq!(report.runs_executed, 2);
+        assert_eq!(crate::tape::encode_count() - before, 1);
+        let token = report.last_replay_token.expect("a last token");
+        let decoded = decode_token(&token).expect("a token");
+        assert_eq!(decoded.seed, run_seed(cfg.seed, 1));
+
+        let cfg = cfg.with_should_stop(StopCallback::new(|| true));
+        let mut host = FakeHost::default();
+        let before = crate::tape::encode_count();
+        let report = run_guided(&mut host, &cfg);
+        assert_eq!(report.runs_executed, 0);
+        assert_eq!(crate::tape::encode_count() - before, 0);
+        assert_eq!(report.last_replay_token, None);
     }
 
     #[test]
