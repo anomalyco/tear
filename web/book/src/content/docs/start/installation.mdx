@@ -250,11 +250,11 @@ Ring 1 is a desktop feature. A host inside an iOS or Android app gets no native 
 
 ### In containers
 
-Ring 0 isolates a host in new Linux user, network and UTS namespaces with `unshare()`. A container that runs under a seccomp profile denying it (Kubernetes and containerd's `RuntimeDefault`, a pod without `CAP_SYS_ADMIN`) or with user namespaces disabled makes `unshare()` return `EPERM`, and `tear test` stops before the first step with:
+Ring 0 isolates a host in new Linux user, network and UTS namespaces with `unshare()`. A container running under a seccomp profile that denies it (Kubernetes and containerd's `RuntimeDefault`, a pod without `CAP_SYS_ADMIN`), stock Ubuntu 23.10+ / 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (where `unshare()` succeeds but AppArmor denies `uid_map`/`gid_map`, `sethostname` and bringing `lo` up with `EPERM`), or a host with user namespaces disabled makes namespace setup return `EPERM`, and `tear test` stops before the first step with:
 
 ```text
 error: failed to spawn "bun": Operation not permitted (os error 1)
-  note: tear's deterministic sandbox called unshare() to isolate namespaces, and the kernel denied it (EPERM): ...
+  note: tear's deterministic sandbox called unshare() to isolate and configure namespaces, and the kernel denied it (EPERM): ...
   help: pass --no-namespaces (or set TEAR_NO_NAMESPACES=1) to keep Ring-1 determinism and skip only unshare(); set TEAR_DET=0 ...
 ```
 

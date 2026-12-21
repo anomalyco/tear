@@ -327,30 +327,88 @@ mod tests {
 
     #[test]
     fn namespace_sandbox_never_silently_leaves_loopback_down() {
+        const CHILD_ENV: &str = "TEAR_TEST_SANDBOX_CHILD_PROBE";
+        const EXPECTED_HOST: &str = "tear-node";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Probe this child's own network and UTS namespaces (not host sysfs):
+            // 1. ioctl(SIOCGIFFLAGS) on lo must report IFF_UP.
+            let flags = unsafe {
+                let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                assert!(
+                    s >= 0,
+                    "socket() failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut ifr: libc::ifreq = std::mem::zeroed();
+                ifr.ifr_name[0] = b'l' as libc::c_char;
+                ifr.ifr_name[1] = b'o' as libc::c_char;
+                let rc = libc::ioctl(s, libc::SIOCGIFFLAGS, &mut ifr);
+                let err = std::io::Error::last_os_error();
+                libc::close(s);
+                assert_eq!(rc, 0, "SIOCGIFFLAGS on lo failed: {err}");
+                ifr.ifr_ifru.ifru_flags as i32
+            };
+            assert_ne!(
+                flags & libc::IFF_UP,
+                0,
+                "sandbox succeeded but child's lo interface is DOWN (flags=0x{flags:x})"
+            );
+
+            // 2. A real 127.0.0.1 bind + connect must succeed inside the child's netns.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("bind 127.0.0.1:0 inside child netns");
+            let addr = listener.local_addr().expect("listener local_addr");
+            let _stream = std::net::TcpStream::connect(addr)
+                .expect("connect to 127.0.0.1 inside child netns");
+
+            // 3. UTS hostname must have been set to EXPECTED_HOST.
+            let hostname = unsafe {
+                let mut buf = [0u8; 256];
+                let rc = libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len());
+                assert_eq!(
+                    rc,
+                    0,
+                    "gethostname failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                String::from_utf8_lossy(&buf[..nul]).into_owned()
+            };
+            assert_eq!(
+                hostname, EXPECTED_HOST,
+                "sandbox succeeded without setting UTS hostname"
+            );
+            return;
+        }
+
         let cfg = SandboxConfig {
             isolate_network: true,
             bring_up_loopback: true,
             isolate_uts: true,
-            hostname: "tear-node".to_owned(),
+            hostname: EXPECTED_HOST.to_owned(),
             ..SandboxConfig::default()
         };
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "cat /sys/class/net/lo/flags"]);
+        let exe = std::env::current_exe().expect("current test binary path");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "sandbox::tests::namespace_sandbox_never_silently_leaves_loopback_down",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1");
         apply_to_command(&mut cmd, &cfg);
         match cmd.output() {
             Ok(out) => {
                 assert!(
                     out.status.success(),
-                    "child failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let raw = String::from_utf8_lossy(&out.stdout);
-                let flags = u32::from_str_radix(raw.trim().trim_start_matches("0x"), 16)
-                    .unwrap_or_else(|e| panic!("bad lo flags {raw:?}: {e}"));
-                assert_ne!(
-                    flags & (libc::IFF_UP as u32),
-                    0,
-                    "sandbox succeeded but lo interface is DOWN (flags={raw:?})"
+                    "child namespace probe failed:
+stdout:
+{}
+stderr:
+{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
                 );
             }
             Err(err) => {
