@@ -181,13 +181,15 @@ private func findByLabel(
     return nil
 }
 
+/// Clamp `pick` in `among` and resolve that name in live order, counting duplicates as in Rust.
 private func resolveLabel(_ d: ReplayDecision, names: [String]) -> Int {
-    guard let among = d.among, d.pick >= 0 && d.pick < among.count else {
-        return min(max(d.pick, 0), max(names.count - 1, 0))
+    guard let among = d.among, !among.isEmpty, d.pick >= 0 else {
+        return 0
     }
-    let target = among[d.pick]
+    let pick = min(d.pick, among.count - 1)
+    let target = among[pick]
     var occ = 0
-    for i in 0...d.pick where among[i] == target {
+    for i in 0...pick where among[i] == target {
         occ += 1
     }
     var seen = 0
@@ -197,7 +199,7 @@ private func resolveLabel(_ d: ReplayDecision, names: [String]) -> Int {
             return idx
         }
     }
-    return min(max(d.pick, 0), max(names.count - 1, 0))
+    return names.firstIndex(of: target) ?? 0
 }
 
 public struct StepScheduler: Sendable {

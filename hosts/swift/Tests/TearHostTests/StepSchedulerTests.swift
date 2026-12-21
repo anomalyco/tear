@@ -104,4 +104,41 @@ final class StepSchedulerTests: XCTestCase {
             "0,0,2,1a,2,2,2,2,2,2"
         )
     }
+
+    /// The same rule as `tear-protocol`'s `resolve_label`, `@tear/host` and Kotlin: clamp a
+    /// labelled `pick` inside `among`, then match the same occurrence of the name in live order.
+    /// An unlabelled `pick` clamps in the live order.
+    func testLabelledReplayPicksClampInTheRecordedOrder() {
+        let pair = [StepTask(id: "a"), StepTask(id: "b")]
+        let trio = pair + [StepTask(id: "c")]
+        let duplicateLabels = [
+            StepTask(id: "1", label: "w"),
+            StepTask(id: "2", label: "w"),
+            StepTask(id: "3", label: "x"),
+        ]
+        let maxPick = Int(UInt32.max)
+        let cases: [(tasks: [StepTask], among: [String]?, pick: Int, expected: String)] = [
+            (pair, ["b", "a"], 2, "a,a,a"),
+            (pair, ["b", "a"], maxPick, "a,a,a"),
+            (pair, ["a", "b"], 2, "b,b,b"),
+            (trio, ["c", "b", "a"], 3, "a,a,a"),
+            (trio, ["b", "c", "a"], 5, "a,a,a"),
+            (duplicateLabels, ["w", "x", "w"], 7, "2,2,2"),
+            (duplicateLabels, ["x", "w", "w"], maxPick, "2,2,2"),
+            (pair, nil, 7, "b,b,b"),
+            (pair, nil, maxPick, "b,b,b"),
+            (pair, ["b", "a"], 1, "a,a,a"),
+            (pair, ["b", "a"], 0, "b,b,b"),
+        ]
+        for vector in cases {
+            let decision = ReplayDecision(
+                at: 0, pick: vector.pick, among: vector.among, nth: vector.among == nil ? nil : 1
+            )
+            XCTAssertEqual(
+                draws(.replay(decisions: [decision], calls: nil), vector.tasks, 3),
+                vector.expected,
+                "tasks=\(vector.tasks.map(\.id)) among=\(vector.among ?? []) pick=\(vector.pick)"
+            )
+        }
+    }
 }
