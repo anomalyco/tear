@@ -58,6 +58,7 @@ export {
   type TomlTable,
   type TomlValue,
   type WranglerConfig,
+  type WranglerOptions,
   loadWrangler,
   parseToml,
   wranglerConfig,
