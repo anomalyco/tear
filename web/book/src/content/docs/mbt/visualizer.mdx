@@ -62,7 +62,7 @@ The stage shows the present step. Over it, a **pill** picks what to show:
 | Pill | Shows |
 | --- | --- |
 | **Frames** | Each host's recorded screens side by side, in step. |
-| **Frames + State** | The frames beside the Sequence (the traffic between hosts, turn by turn) and each host's Snapshot. |
+| **Frames + State** | The frames beside each host's Snapshot and the Sequence. The Sequence shows messages and timer firings, including those at boot. |
 | **Model** | The test's **optional state** before and after the action, with the failures the step reported underneath. |
 
 The **Model** view is there only when a step kept state (`state()` in the test); without it, the pill has no Model entry. It opens on **Before / After**, or switch to **Inline diff** to see one list with the changes marked in place, and choose **Changed** or **All** fields. A failing assertion shows its identity, message, expected and observed values under the state.

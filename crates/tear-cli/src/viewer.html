@@ -713,12 +713,15 @@ function build(data) {
     return mo;
   });
   const steps = (m.steps || []).map((s) => ({ ...s, start: big(s.tStartNs), end: big(s.tEndNs) }));
-  if (series.length) { assignSteps(moments, steps); acc = fillSteps(moments, steps, pacing); }
+  const epoch = big(m.epochNs || "0"), views = viewsOf(series.length > 0, m, steps);
+  if (series.length) { assignSteps(moments, steps); acc = fillSteps(moments, steps, pacing, views.bootSeq); }
   else {
-    // No frames: a moment a step, a clock jump held longer, and one for the boot when the
-    // recording kept the test's state there.
+    // A moment per step, plus boot for its traffic or the state before the first step.
     const per = pacing.stepMs || 900;
-    if (steps.length && m.boot && m.boot.state !== undefined) { moments.push({ t: steps[0].start, shown: [], jump: null, ms: per, series: -1, at: acc, step: -1 }); acc += per; }
+    if (views.bootSeq || (steps.length && m.boot && m.boot.state !== undefined)) {
+      moments.push({ t: steps.length ? steps[0].start : epoch, shown: [], jump: null, ms: per, series: -1, at: acc, step: -1 });
+      acc += per;
+    }
     steps.forEach((s, k) => {
       const jump = Number(s.clockJumpMs) >= pacing.clockJumpThresholdMs ? Math.round(Number(s.clockJumpMs)) : null;
       const ms = per + (jump === null ? 0 : pacing.clockJumpPauseMs);
@@ -727,9 +730,9 @@ function build(data) {
     });
   }
   const failed = failedStepOf(m), hosts = hostsOf(m, series, steps);
-  return { m, pacing, series, moments, steps, epoch: big(m.epochNs || "0"), total: Math.max(1, acc), failed, frameless: !series.length,
+  return { m, pacing, series, moments, steps, epoch, total: Math.max(1, acc), failed, frameless: !series.length,
     hosts, frames: moments.filter((mo) => !mo.held).length,
-    lanes: lanesOf(m, steps), flights: flightsOf(steps), views: viewsOf(series.length > 0, m, steps) };
+    lanes: lanesOf(m, steps), flights: flightsOf(m, steps), views };
 }
 
 // ---- the backend, as data ----
@@ -749,6 +752,7 @@ function lanesOf(m, steps) {
   for (const s of [m.boot || {}, ...steps]) {
     for (const x of [...(s.exchanges || []), ...(s.inFlight || [])]) { touched.add(String(x.from)); touched.add(String(x.to)); }
     for (const e of s.events || []) touched.add(String(e.node));
+    for (const node of Object.keys(s.timers || {})) touched.add(node);
   }
   // Hosts named by no node keep their lane only when nothing else stands for them.
   const nodes = [...touched].filter((n) => !services.has(n) && n !== "undefined");
@@ -760,10 +764,10 @@ function lanesOf(m, steps) {
 
 // Every exchange's arrow: the step it was sent on (a position in `steps`, -1 the boot) to the
 // one it settled on. A held message hangs from its sending to its release, or to the end.
-function flightsOf(steps) {
+function flightsOf(m, steps) {
   const at = new Map(steps.map((s, k) => [s.index, k]));
   const out = [], open = new Map();
-  steps.forEach((s, k) => (s.exchanges || []).forEach((x, i) => {
+  const visit = (s, k) => (s.exchanges || []).forEach((x, i) => {
     const seq = x.seq;
     const st = String(x.state || "delivered");
     const fl = { x, k, i, from: String(x.from), to: String(x.to), state: st, s0: k, s1: k, slot0: i, slot1: i };
@@ -776,7 +780,9 @@ function flightsOf(steps) {
     if ((st === "held" || st === "sent") && seq !== undefined) { fl.s1 = steps.length; fl.slot1 = -1; fl.end = null; open.set(seq, fl); }
     else fl.end = st;
     out.push(fl);
-  }));
+  });
+  if (m.boot) visit(m.boot, -1);
+  steps.forEach(visit);
   return out;
 }
 
@@ -804,13 +810,15 @@ function hostsOf(m, series, steps) {
 // model. It opens on the state, beside the frames. A recording with nothing in it has only the
 // empty stage.
 function viewsOf(hasFrames, m, steps) {
-  const seq = steps.some((s) => (s.exchanges || []).length || (s.restarts || []).length || (s.inFlight || []).length);
+  const traffic = (s) => (s.exchanges || []).length || Object.keys(s.timers || {}).length;
+  const bootSeq = !!(m.boot && traffic(m.boot));
+  const seq = bootSeq || steps.some((s) => traffic(s) || (s.restarts || []).length || (s.inFlight || []).length);
   const state = steps.some((s) => s.snapshot || s.reply !== undefined);
   const model = steps.some((s) => s.state !== undefined) || !!(m.boot && m.boot.state !== undefined);
-  const blank = !steps.length && !hasFrames;
+  const blank = !steps.length && !hasFrames && !seq;
   const list = blank ? ["frames"] : (hasFrames ? ["frames", "split"] : ["split"]).concat(model ? ["model"] : []);
   const initial = blank ? "frames" : hasFrames && !seq && !state ? "frames" : "split";
-  return { list, initial, seq, state, frames: hasFrames, model, blank };
+  return { list, initial, seq, bootSeq, state, frames: hasFrames, model, blank };
 }
 
 // The test's state after step k (-1: at boot) and before it; undefined where the recording
@@ -1072,7 +1080,7 @@ function failureView(f, m) {
 // A step that drew no frame still gets a moment of its own: the frames as they stood, held for
 // a frame's time. So every step has a place on the track, and its end is the last step's.
 // Returns how long the moments play in all.
-function fillSteps(moments, steps, pacing) {
+function fillSteps(moments, steps, pacing, bootSeq) {
   const has = new Set(moments.map((mo) => mo.step)), out = [];
   let i = 0;
   if (moments.length) for (let k = 0; k < steps.length; k++) {
@@ -1082,8 +1090,12 @@ function fillSteps(moments, steps, pacing) {
     out.push({ t: steps[k].end > prev.t && out.length ? steps[k].end : prev.t, shown: [...prev.shown], jump: null, ms: pacing.frameMs, series: -1, step: k, held: true });
   }
   while (i < moments.length) out.push(moments[i++]);
+  // Boot can have traffic even when the first frame belongs to a step.
+  if (bootSeq && !has.has(-1)) {
+    out.unshift({ t: steps[0].start, shown: [...moments[0].shown], jump: null, ms: pacing.frameMs, series: -1, step: -1, held: true });
+  }
   let acc = 0, frame = 0;
-  for (const mo of out) { mo.at = acc; acc += mo.ms; if (!mo.held) frame++; mo.frame = frame; }
+  for (const mo of out) { mo.at = acc; acc += mo.ms; if (!mo.held) frame++; mo.frame = bootSeq && !frame ? 1 : frame; }
   moments.length = 0;
   moments.push(...out);
   return acc;
@@ -1294,11 +1306,10 @@ function renderMoment(k) {
 const TAB_NAMES = { steps: "Steps", action: "Action", snaps: "Snapshots", trace: "Trace", run: "Run" };
 
 function tabsOf() {
-  const list = [], steps = V.steps;
-  if (steps.length) {
-    list.push("steps", "action", "snaps");
-    if (steps.some((s) => (s.exchanges || []).length || (s.events || []).length || (s.streams || []).length)) list.push("trace");
-  }
+  const steps = V.steps;
+  if (!steps.length) return V.flights.length ? ["run", "trace"] : ["run"];
+  const list = ["steps", "action", "snaps"];
+  if (V.flights.length || steps.some((s) => (s.events || []).length || (s.streams || []).length)) list.push("trace");
   list.push("run");
   return list;
 }
@@ -1385,7 +1396,7 @@ function traceTab(k) {
   let html = "";
   const xs = Array.isArray(s.exchanges) ? s.exchanges : [];
   if (xs.length) html += block("Messages", "<div class='msgs'>" + xs.map((x) => row(x, x.state)).join("") + "</div>", xs.length);
-  const flying = V.steps[k] ? inFlightAt(V, k) : [];
+  const flying = inFlightAt(V, k);
   if (flying.length) html += block("In flight", "<div class='msgs'>" + flying.map((x) => row(x, x.state || "held")).join("") + "</div>", flying.length);
   if (Array.isArray(s.events) && s.events.length) {
     html += block("Events", s.events.map((e) => "<div class='sub'>" + esc(String(e.node || "") + " · " + String(e.name || "")) + "</div><pre class='json'>" + jsonHtml(e.data) + "</pre>").join(""), s.events.length);
@@ -1673,7 +1684,7 @@ function renderActivity(k) {
   $("activity").innerHTML = actionHtml(s.label, barArgs(s.action));
 }
 
-// The swimlanes, drawn once for the stage's width: a row a step, an arrow a message.
+// A row per step, preceded by Boot when it has traffic. An arrow per message.
 function buildSeq() {
   const box = $("seqscroll");
   if (!V.views.seq || !box) return;
@@ -1685,9 +1696,10 @@ function buildSeq() {
   const gap = (W - G - 16) / n;
   const lx = new Map(lanes.map((l, i) => [l.name, G + gap * (i + 0.5)]));
   const thr = V.pacing.clockJumpThresholdMs;
-  const rows = [];
+  const rows = new Map();
   let y = 0;
-  V.steps.forEach((s, k) => {
+  for (let k = V.views.bootSeq ? -1 : 0; k < V.steps.length; k++) {
+    const s = k < 0 ? V.m.boot : V.steps[k];
     const jump = Number(s.clockJumpMs) >= thr;
     const restart = (s.restarts || []).length ? 1 : 0;
     const xs = (s.exchanges || []).length;
@@ -1695,20 +1707,24 @@ function buildSeq() {
     const slots = restart + Math.min(xs, MAXA) + extra;
     const top = y + (jump ? 18 : 0);
     const h = (jump ? 18 : 0) + Math.max(44, 18 + Math.max(1, slots) * SL + 8 + ((s.faults || []).length ? 8 : 0));
-    rows.push({ k, y, top, h, restart, xs, jump });
+    rows.set(k, { k, s, y, top, h, restart, xs, jump });
     y += h;
-  });
+  }
   const H = Math.max(y + 12, 60);
   const slotY = (r, i) => r.top + 20 + (r.restart + i) * SL;
-  const yAt = (k, slot) => k < 0 ? 4 : k >= rows.length ? H - 8 : slot < 0 ? rows[k].top + 8 : slotY(rows[k], Math.min(slot, MAXA - 1));
+  const yAt = (k, slot) => {
+    const r = rows.get(k);
+    if (!r) return k < 0 ? 4 : H - 8;
+    return slot < 0 ? r.top + 8 : slotY(r, Math.min(slot, MAXA - 1));
+  };
   let svg = "<svg class='seq' width='" + W + "' height='" + H + "' viewBox='0 0 " + W + " " + H + "'><defs>" +
     "<pattern id='hatch' width='6' height='6' patternUnits='userSpaceOnUse' patternTransform='rotate(45)'><path d='M0 0v6'/></pattern>" +
     ["ah", "ah-r", "ah-h"].map((id) => "<marker id='" + id + "' viewBox='0 0 8 8' refX='7.5' refY='4' markerWidth='7' markerHeight='7' orient='auto-start-reverse'><path d='M0 0.6 8 4 0 7.4z'/></marker>").join("") + "</defs>";
   // Rows: the band, the step's name, its faults, its clock jump, restarts.
-  for (const r of rows) {
-    const s = V.steps[r.k];
-    const failed = r.k === V.failed;
-    const label = String(s.label == null ? "" : s.label);
+  for (const r of rows.values()) {
+    const s = r.s;
+    const failed = r.k >= 0 && r.k === V.failed;
+    const label = r.k < 0 ? "Boot" : String(s.label == null ? "" : s.label);
     const slash = label.indexOf("/");
     const nm = slash > 0 ? "<tspan class='route'>" + esc(label.slice(0, slash + 1)) + "</tspan>" + esc(label.slice(slash + 1)) : esc(label);
     svg += "<g class='row" + (failed ? " failed" : "") + "' data-step='" + r.k + "'><rect class='band' x='0' y='" + r.y + "' width='" + W + "' height='" + r.h + "'/>" +
@@ -1717,7 +1733,7 @@ function buildSeq() {
     if (r.jump) {
       svg += "<g class='jump'><rect x='" + (G - 8) + "' y='" + (r.y + 3) + "' width='" + (W - G) + "' height='12' rx='2'/><text x='" + (G - 14) + "' y='" + (r.y + 13) + "' text-anchor='end'>" + esc(jumpText(Math.round(Number(s.clockJumpMs)))) + "</text></g>";
     }
-    svg += "<text class='n' x='28' y='" + (r.top + 24) + "' text-anchor='end'>" + esc(stepNumber(s)) + "</text>";
+    if (r.k >= 0) svg += "<text class='n' x='28' y='" + (r.top + 24) + "' text-anchor='end'>" + esc(stepNumber(s)) + "</text>";
     svg += "<text class='name' x='40' y='" + (r.top + 24) + "'>" + nm + "</text>";
     (s.faults || []).slice(0, 2).forEach((fl, i) => { svg += "<text class='fault' x='40' y='" + (r.top + 39 + i * 13) + "'>" + esc(short(faultText(fl), 24).replace(/^"|"$/g, "")) + "</text>"; });
     if (r.xs > MAXA) svg += "<text class='more' x='40' y='" + (r.top + r.h - 8) + "'>+" + (r.xs - MAXA) + " more</text>";
@@ -1732,8 +1748,8 @@ function buildSeq() {
   // Lanes over the bands, under the arrows.
   for (const l of lanes) svg += "<line class='lane' x1='" + lx.get(l.name).toFixed(1) + "' x2='" + lx.get(l.name).toFixed(1) + "' y1='0' y2='" + H + "'" + (l.service ? " stroke-dasharray='2 3'" : "") + "/>";
   // Events and timer firings.
-  for (const r of rows) {
-    const s = V.steps[r.k];
+  for (const r of rows.values()) {
+    const s = r.s;
     let slot = Math.min(r.xs, MAXA);
     if ((s.events || []).length) {
       const yy = slotY(r, slot++);
@@ -1804,7 +1820,7 @@ function markSeq(k) {
     if (g.classList.contains("row")) g.classList.toggle("on", st === k);
     g.classList.toggle("future", st > k);
   });
-  const r = seqGeo.rows[k];
+  const r = seqGeo.rows.get(k);
   const y = r ? r.y + r.h - 0.5 : 0.5;
   box.querySelectorAll(".ph, .phd").forEach((el) => { el.style.transform = "translateY(" + y + "px)"; el.classList.toggle("off", !r); });
   if (r && (r.y < box.scrollTop || r.y + r.h > box.scrollTop + box.clientHeight)) box.scrollTop = Math.max(0, r.y - box.clientHeight / 3);
