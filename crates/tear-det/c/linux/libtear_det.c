@@ -2207,7 +2207,16 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
             if (!g_dir_slots[i].active) { slot = &g_dir_slots[i]; break; }
         }
         if (!slot) {
+            bool is_virtual_task = false;
+            if (!is_passthrough()) {
+                virtual_fd_kind_t vk = VFD_NONE;
+                if (vfd_read(fd, &vk, NULL, NULL, NULL, 0) &&
+                    (vk == VFD_TASK_ROOT || vk == VFD_TASK_DIR)) {
+                    is_virtual_task = true;
+                }
+            }
             spin_unlock(&g_dir_lk);
+            if (is_virtual_task) return -ENOMEM;
             return tear_raw_syscall6(SYS_getdents64, fd, (long)dirp, (long)count, 0, 0, 0);
         }
         virtual_fd_kind_t vkind = VFD_NONE;
