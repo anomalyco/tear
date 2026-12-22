@@ -176,6 +176,7 @@ fn a_reply_through_the_wrong_service_fails_the_step() {
         step,
         phase,
         message,
+        ..
     } = &failure.kind
     else {
         panic!("unexpected failure kind {:?}", failure.kind);

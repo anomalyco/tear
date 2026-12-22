@@ -152,6 +152,8 @@ pub struct HostError {
     /// identity instead of becoming an `error:<phase>`.
     pub kind: Option<ErrorKind>,
     pub message: String,
+    /// Where the host threw: a few stack frames, one per line, when the host sent them.
+    pub stack: Option<String>,
     pub state: Option<Value>,
     pub events: Vec<Event>,
     pub log: Option<StreamLogs>,
@@ -208,6 +210,12 @@ impl HostError {
     #[must_use]
     pub fn with_phase(mut self, phase: Option<String>) -> Self {
         self.phase = phase;
+        self
+    }
+
+    #[must_use]
+    pub fn with_stack(mut self, stack: Option<String>) -> Self {
+        self.stack = stack;
         self
     }
 

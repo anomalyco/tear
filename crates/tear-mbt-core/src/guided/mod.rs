@@ -114,6 +114,7 @@ async fn describe(port: &mut Port, cfg: &GuidedConfig<'_>) -> Result<TestInfo, G
             step: None,
             phase: "describe".to_owned(),
             message: e.message(),
+            stack: None,
         }),
     }
 }
@@ -1285,5 +1286,18 @@ mod tests {
                 .map(|s| (s.origin.operator.clone(), step_kinds(&s.steps)))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_host_error_stack_is_preserved_in_guided_failure() {
+        let mut masking = crate::guided::trial::Masking::default();
+        let error = crate::run::HostError::other("boom")
+            .with_stack(Some("at boom (app/test.ts:4:7)".to_owned()));
+        let kind = masking
+            .classify("check", "check", Some(0), error)
+            .expect("a host error fails the trial");
+        let value = serde_json::to_value(&kind).expect("failure kind serializes");
+        assert_eq!(value["kind"], "error", "{value}");
+        assert_eq!(value["stack"], "at boom (app/test.ts:4:7)", "{value}");
     }
 }

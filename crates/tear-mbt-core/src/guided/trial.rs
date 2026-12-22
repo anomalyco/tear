@@ -117,6 +117,7 @@ impl Masking {
                     step,
                     phase: phase.to_owned(),
                     message,
+                    stack: error.stack,
                 },
             });
         };
@@ -172,6 +173,7 @@ impl Masking {
             step,
             phase: phase.to_owned(),
             message,
+            stack: None,
         }
     }
 }
@@ -193,6 +195,7 @@ pub(crate) fn select_test(
             Some(id) => format!("no test {id:?}"),
             None => "the host serves no tests".to_owned(),
         },
+        stack: None,
     })
 }
 
@@ -587,6 +590,7 @@ pub(crate) async fn run_single_trial(
                 step: None,
                 phase: "open".to_owned(),
                 message: "known bug".to_owned(),
+                stack: None,
             }));
             if masked_only {
                 run.failure = None;
@@ -727,6 +731,7 @@ pub(crate) async fn run_single_trial(
                                 step: Some(index),
                                 phase: "act".to_owned(),
                                 message: "known bug".to_owned(),
+                                stack: None,
                             },
                         ))
                     }
@@ -1082,6 +1087,7 @@ pub(crate) async fn perform_commands(
                     message: format!(
                         "a local host performs its own sends; it recorded a send to {host}"
                     ),
+                    stack: None,
                 });
             }
             Command::ServiceReply {
@@ -1094,6 +1100,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: format!("service {service} is not declared"),
+                        stack: None,
                     });
                 }
                 let part: ReplyPart =
@@ -1101,6 +1108,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: format!("invalid reply part for {call}: {e}"),
+                        stack: None,
                     })?;
                 port.service_reply(service, call, &part)
                     .await
@@ -1108,6 +1116,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message,
+                        stack: None,
                     })?;
             }
             Command::Env { action } => {
@@ -1116,6 +1125,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: format!("invalid environment command: {e}"),
+                        stack: None,
                     })?;
                 let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
                 if kind != "advance" {
@@ -1123,6 +1133,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: format!("a local host supports only env.advance, not env.{kind}"),
+                        stack: None,
                     });
                 }
                 let by_ns = crate::test::advance_delta_ns(&value).ok_or_else(|| {
@@ -1130,6 +1141,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: "env.advance needs a non-negative 'by' in ms or ns".to_owned(),
+                        stack: None,
                     }
                 })?;
                 let idle =
@@ -1139,6 +1151,7 @@ pub(crate) async fn perform_commands(
                             step,
                             phase: "act".to_owned(),
                             message,
+                            stack: None,
                         })?;
                 session.now_ns = session.now_ns.saturating_add(by_ns);
                 if let Some(now) = idle.now_ns {

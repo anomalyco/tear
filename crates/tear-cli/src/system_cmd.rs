@@ -2179,6 +2179,9 @@ fn failure_head(f: &Value) -> Vec<String> {
             if let Some(message) = k["message"].as_str().filter(|m| !m.is_empty()) {
                 lines.push(format!("    {message}"));
             }
+            if let Some(stack) = k["stack"].as_str() {
+                lines.extend(stack.lines().map(|l| format!("      {}", l.trim())));
+            }
         }
         Some("unhookedTraffic") => {
             lines.push(format!(
@@ -2928,6 +2931,43 @@ mod tests {
                 "    web",
                 "    the page used WebGPU (navigator.gpu), which webgpu: \"refuse\" refuses",
             ])
+        );
+    }
+
+    #[test]
+    fn an_error_failure_prints_its_stack_when_present() {
+        let with_stack = json!({
+            "origin": { "operator": "error:act", "verdict": "error" },
+            "kind": {
+                "kind": "error",
+                "step": 0,
+                "phase": "act",
+                "message": "boom",
+                "stack": "  at boom (app/main.ts:3:9)\n  at run (app/main.ts:10:5)",
+            },
+        });
+        assert_eq!(
+            failure_head(&with_stack),
+            s(&[
+                "  failed: error:act (error)",
+                "    boom",
+                "      at boom (app/main.ts:3:9)",
+                "      at run (app/main.ts:10:5)",
+            ])
+        );
+
+        let without_stack = json!({
+            "origin": { "operator": "error:act", "verdict": "error" },
+            "kind": {
+                "kind": "error",
+                "step": 0,
+                "phase": "act",
+                "message": "boom",
+            },
+        });
+        assert_eq!(
+            failure_head(&without_stack),
+            s(&["  failed: error:act (error)", "    boom"])
         );
     }
 

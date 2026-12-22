@@ -200,6 +200,7 @@ async fn run_stepper(mut port: Port, ctrl: CtrlExchange, cfg: &GuidedConfig<'_>,
             step: None,
             phase: "describe".to_owned(),
             message: e.message(),
+            stack: None,
         }),
     };
     let info: TestInfo = match described {
