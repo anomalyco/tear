@@ -173,7 +173,7 @@ static tear_shm_t default_shm = {
     .vpid = 4242,
     .vppid = 4241,
     .vpid_alloc = 4242,
-    .vtid_alloc = 1,
+    .vtid_alloc = TEAR_VTID_BASE,
 };
 static tear_shm_t *volatile g_shm = &default_shm;
 static volatile int g_init_state = 0;
@@ -452,7 +452,7 @@ static void tear_init_once(void) {
                     if (st.st_size >= 48) {
                         pread(fd, &init_buf, (size_t)st.st_size < sizeof(init_buf) ? (size_t)st.st_size : sizeof(init_buf), 0);
                         if (init_buf.vpid_alloc == 0) init_buf.vpid_alloc = 4243;
-                        if (init_buf.vtid_alloc == 0) init_buf.vtid_alloc = 1;
+                        if (init_buf.vtid_alloc == 0) init_buf.vtid_alloc = TEAR_VTID_BASE;
                     }
                     pwrite(fd, &init_buf, sizeof init_buf, 0);
                 } else {
@@ -2283,7 +2283,7 @@ DYLD_INTERPOSE(t_getpwuid_r, getpwuid_r)
 // Virtual thread ID mapping (first-seen order)
 #define MAX_VTIDS 256
 // Each cache entry is stamped with the trial_gen it was allocated in.
-// sync_trial resets vtid_alloc to 1 and bumps trial_gen, so an entry from a
+// sync_trial resets vtid_alloc to TEAR_VTID_BASE and bumps trial_gen, so an entry from a
 // previous trial is stale: a surviving warm thread must reallocate under
 // the new generation instead of keeping its old id while a new thread is
 // handed the same id by the reset allocator.

@@ -12,6 +12,8 @@
 #define TEAR_SHM_PID_MAP_LEN     32
 #define TEAR_SHM_TCP_MAP_LEN     64
 #define TEAR_SHM_ALLOW_PORTS_LEN 16
+#define TEAR_VTID_BASE           0x40000000ULL
+#define TEAR_VTID_MAX            0x7fffffffULL
 
 /* Execution mode (stored in tear_shm_t.mode) */
 #define TEAR_MODE_PASSTHROUGH    0u
@@ -79,7 +81,7 @@ typedef struct {
     uint64_t vpid;                    /* 80: root virtual PID (default 4242) */
     uint64_t vppid;                   /* 88: root virtual PPID (default 4241) */
     uint64_t vpid_alloc;              /* 96: monotonic child virtual PID allocator (starts at 4243) */
-    uint64_t vtid_alloc;              /* 104: monotonic virtual TID allocator (starts at 1) */
+    uint64_t vtid_alloc;              /* 104: monotonic virtual TID allocator (starts at TEAR_VTID_BASE) */
     uint64_t root_real_pid;           /* 112: real OS PID of root process */
 
     /* Watch-mode main-thread counters (strictly tls_is_main + CLOCK_REALTIME-only!) */

@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tear_det::{DetConfig, DetEnv, DetMode, EngineKind, TearShm, TimerMode, TEAR_DEFAULT_EPOCH_NS};
 
+const TEAR_VTID_BASE: u64 = 0x4000_0000;
+const TEAR_VTID_MAX: u64 = 0x7fff_ffff;
+const VTID_BASE: i64 = TEAR_VTID_BASE as i64;
+const VTID_MAX: i64 = TEAR_VTID_MAX as i64;
+
 const PROBE_C: &str = r#"
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -24,7 +29,9 @@ const PROBE_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -32,6 +39,9 @@ const PROBE_C: &str = r#"
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#define PROBE_VTID_BASE 0x40000000LL
+#define PROBE_VTID_MAX 0x7fffffffLL
 
 static void read_text(const char *path, char *buf, size_t cap) {
     int fd = open(path, O_RDONLY);
@@ -459,8 +469,9 @@ static int mode_taskdir(void) {
     int pid = (int)getpid();
     int tid = (int)w.tid;
     char path[256];
-    const char *kind = "?";
-    int fd = open("/proc/self/task/1", O_RDONLY | O_DIRECTORY);
+    char task_dir[64];
+    snprintf(task_dir, sizeof(task_dir), "/proc/self/task/%d", tid);
+    int fd = open(task_dir, O_RDONLY | O_DIRECTORY);
     char fdpath[64];
     char link[256];
     if (fd >= 0) {
@@ -471,22 +482,23 @@ static int mode_taskdir(void) {
     }
     printf("open_fd=%d fd_link=%s\n", fd >= 0 ? 1 : 0, link);
     struct stat st_path, st_fd, st_vpid;
-    int sp = stat("/proc/self/task/1", &st_path);
+    int sp = stat(task_dir, &st_path);
     int sf = fd >= 0 ? fstat(fd, &st_fd) : -1;
-    snprintf(path, sizeof(path), "/proc/%d/task/1", pid);
+    snprintf(path, sizeof(path), "/proc/%d/task/%d", pid, tid);
     int sv = stat(path, &st_vpid);
     printf("dir_inos path_fd=%d vpid_path=%d\n",
            (sp == 0 && sf == 0 && st_path.st_ino == st_fd.st_ino) ? 1 : 0,
            (sv == 0 && sp == 0 && st_vpid.st_ino == st_path.st_ino) ? 1 : 0);
     char list[1024];
-    list_dir_clean("/proc/self/task/1", list, sizeof(list));
+    list_dir_clean(task_dir, list, sizeof(list));
     printf("task_dir_list=%s\n", list);
     struct stat st_status, st_fstatat;
-    int ss = stat("/proc/self/task/1/status", &st_status);
+    snprintf(path, sizeof(path), "%s/status", task_dir);
+    int ss = stat(path, &st_status);
     int sfa = fd >= 0 ? fstatat(fd, "status", &st_fstatat, 0) : -1;
     unsigned long long dino = 0;
     int dtype = 0;
-    int dr = find_dirent_ino("/proc/self/task/1", "status", &dino, &dtype);
+    int dr = find_dirent_ino(task_dir, "status", &dino, &dtype);
     printf("status_inos path_fstatat=%d path_readdir=%d type=%d\n",
            (ss == 0 && sfa == 0 && st_status.st_ino == st_fstatat.st_ino) ? 1 : 0,
            (ss == 0 && dr == 0 && (unsigned long long)st_status.st_ino == dino) ? 1 : 0,
@@ -528,7 +540,7 @@ static int mode_taskdir(void) {
     } else {
         printf("openat_dotdot=-1 errno=2\n");
     }
-    snprintf(path, sizeof(path), "/proc/%d/task/1", pid);
+    snprintf(path, sizeof(path), "/proc/%d/task/%d", pid, tid);
     int fd2 = open(path, O_RDONLY | O_DIRECTORY);
     if (fd2 >= 0) {
         snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", fd2);
@@ -548,7 +560,6 @@ static int mode_taskdir(void) {
     } else {
         printf("vpid_task_dir link=ERR:%d status=\n", errno);
     }
-    (void)tid;
     w.stop = 1;
     pthread_join(th, NULL);
     return 0;
@@ -598,6 +609,13 @@ static int mode_dirfd(void) {
     pthread_t th;
     spawn_hold(&w, &th);
     int pid = (int)getpid();
+    int tid = (int)w.tid;
+    char tid_status[32];
+    snprintf(tid_status, sizeof(tid_status), "%d/status", tid);
+    char task_status_path[128];
+    snprintf(task_status_path, sizeof(task_status_path), "/proc/self/task/%d/status", tid);
+    char self_task_status[64];
+    snprintf(self_task_status, sizeof(self_task_status), "task/%d/status", tid);
     int pfd = open("/proc", O_RDONLY | O_DIRECTORY);
     g_dirfd_proc_fd = pfd;
     char link[256];
@@ -632,7 +650,7 @@ static int mode_dirfd(void) {
     int tfd = open("/proc/self/task", O_RDONLY | O_DIRECTORY);
     char buf[2048];
     if (tfd >= 0) {
-        int sfd = openat(tfd, "1/status", O_RDONLY);
+        int sfd = openat(tfd, tid_status, O_RDONLY);
         if (sfd >= 0) {
             ssize_t n = read(sfd, buf, sizeof(buf) - 1);
             if (n < 0) n = 0;
@@ -644,8 +662,8 @@ static int mode_dirfd(void) {
             printf("tfd_1_status err=%d\n", errno);
         }
         struct stat st_fst, st_stat;
-        int fa = fstatat(tfd, "1/status", &st_fst, 0);
-        int sa = stat("/proc/self/task/1/status", &st_stat);
+        int fa = fstatat(tfd, tid_status, &st_fst, 0);
+        int sa = stat(task_status_path, &st_stat);
         printf("tfd_1_status_ino_eq=%d\n",
                (fa == 0 && sa == 0 && st_fst.st_ino == st_stat.st_ino) ? 1 : 0);
         errno = 0;
@@ -672,7 +690,7 @@ static int mode_dirfd(void) {
                      status_field(buf, "Tgid:"), status_field(buf, "Pid:"));
         }
         printf("selfd link=%s status=%s\n", link, line);
-        int sfd2 = openat(selfd, "task/1/status", O_RDONLY);
+        int sfd2 = openat(selfd, self_task_status, O_RDONLY);
         char line2[128] = "";
         if (sfd2 >= 0) {
             ssize_t n = read(sfd2, buf, sizeof(buf) - 1);
@@ -693,7 +711,7 @@ static int mode_dirfd(void) {
     if (vpfd >= 0) {
         snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", vpfd);
         readlink_text(fdpath, link, sizeof(link));
-        int sfd = openat(vpfd, "task/1/status", O_RDONLY);
+        int sfd = openat(vpfd, self_task_status, O_RDONLY);
         char line[128] = "";
         if (sfd >= 0) {
             ssize_t n = read(sfd, buf, sizeof(buf) - 1);
@@ -936,28 +954,35 @@ static int mode_exit_threads(void) {
     list_dir_clean("/proc/self/task", list, sizeof(list));
     printf("after_b_join list=%s\n", list);
     char path[256];
+    char tpath[128];
     struct stat st;
+    int btid = (int)b.tid;
+    int atid = (int)a.tid;
     errno = 0;
-    int sr = stat("/proc/self/task/2", &st);
+    snprintf(path, sizeof(path), "/proc/self/task/%d", btid);
+    int sr = stat(path, &st);
     int se = errno;
     char buf[2048];
-    read_text("/proc/self/task/2/status", buf, sizeof(buf));
+    snprintf(path, sizeof(path), "/proc/self/task/%d/status", btid);
+    read_text(path, buf, sizeof(buf));
     printf("dead_b stat=%d/%d status=%s\n", sr, se, strncmp(buf, "ERR:", 4) == 0 ? buf : "LEAK");
     int pid = (int)getpid();
-    snprintf(path, sizeof(path), "/proc/%d/task/2/status", pid);
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/status", pid, btid);
     read_text(path, buf, sizeof(buf));
     printf("dead_b_vpid status=%s\n", strncmp(buf, "ERR:", 4) == 0 ? buf : "LEAK");
-    read_text("/proc/self/task/1/status", buf, sizeof(buf));
+    snprintf(tpath, sizeof(tpath), "/proc/self/task/%d/status", atid);
+    read_text(tpath, buf, sizeof(buf));
     printf("live_a tgid=%ld pid=%ld ppid=%ld\n",
            status_field(buf, "Tgid:"), status_field(buf, "Pid:"), status_field(buf, "PPid:"));
     a.stop = 1;
     pthread_join(th, NULL);
     list_dir_clean("/proc/self/task", list, sizeof(list));
     printf("after_a_join list=%s\n", list);
-    read_text("/proc/self/task/1/status", buf, sizeof(buf));
+    read_text(tpath, buf, sizeof(buf));
     printf("dead_a_status=%s\n", strncmp(buf, "ERR:", 4) == 0 ? buf : "LEAK");
     errno = 0;
-    sr = stat("/proc/self/task/1", &st);
+    snprintf(path, sizeof(path), "/proc/self/task/%d", atid);
+    sr = stat(path, &st);
     se = errno;
     printf("dead_a_stat=%d/%d\n", sr, se);
     for (int i = 0; i < 260; i++) {
@@ -1003,6 +1028,19 @@ static int mode_efault(void) {
     errno = 0;
     long r7 = syscall(SYS_newfstatat, AT_FDCWD, "/proc/self/status", (void *)1, 0);
     printf("bad_statbuf=%ld/%d\n", r7, errno);
+    errno = 0;
+    int ro = open((const char *)1, O_RDONLY);
+    printf("open=%d/%d\n", ro, errno);
+    errno = 0;
+    int ra = openat(AT_FDCWD, (const char *)1, O_RDONLY);
+    printf("openat=%d/%d\n", ra, errno);
+    char lbuf[64];
+    errno = 0;
+    ssize_t rr = readlink((const char *)1, lbuf, sizeof(lbuf));
+    printf("readlink=%zd/%d\n", rr, errno);
+    errno = 0;
+    ssize_t rra = readlinkat(AT_FDCWD, (const char *)1, lbuf, sizeof(lbuf));
+    printf("readlinkat=%zd/%d\n", rra, errno);
     return 0;
 }
 
@@ -1251,6 +1289,706 @@ static int mode_fork_stress(void) {
     return failed ? 76 : 0;
 }
 
+static int read_fd_link(int fd, char *out, size_t cap) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    readlink_text(path, out, cap);
+    return 0;
+}
+
+static void write_text_path(const char *path, const char *s) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return;
+    (void)!write(fd, s, strlen(s));
+    close(fd);
+}
+
+static void *race_thread(void *arg) {
+    struct ephemeral_res *r = (struct ephemeral_res *)arg;
+    r->tid = (int)gettid();
+    return NULL;
+}
+
+struct race_wait_arg {
+    pthread_barrier_t *bar;
+    int tid;
+};
+static void *race_wait_thread(void *arg) {
+    struct race_wait_arg *r = (struct race_wait_arg *)arg;
+    pthread_barrier_wait(r->bar);
+    r->tid = (int)gettid();
+    return NULL;
+}
+
+static int mode_race(void) {
+    enum { N = 8 };
+    pthread_barrier_t bar;
+    if (pthread_barrier_init(&bar, NULL, N) != 0) return 100;
+    struct race_wait_arg args[N];
+    pthread_t th[N];
+    memset(args, 0, sizeof(args));
+    for (int i = 0; i < N; i++) {
+        args[i].bar = &bar;
+        if (pthread_create(&th[i], NULL, race_wait_thread, &args[i]) != 0) return 101;
+    }
+    for (int i = 0; i < N; i++) pthread_join(th[i], NULL);
+    pthread_barrier_destroy(&bar);
+    printf("race=");
+    for (int i = 0; i < N; i++) printf("%s%d", i ? "," : "", args[i].tid);
+    printf("\n");
+    return 0;
+}
+
+static int mode_create_fail(void) {
+    pthread_attr_t attr;
+    pthread_t t;
+    if (pthread_attr_init(&attr) != 0) return 102;
+    size_t huge = 1ULL << 40;
+    if (pthread_attr_setstacksize(&attr, huge) != 0) return 103;
+    struct ephemeral_res r = {0};
+    int rc = pthread_create(&t, &attr, race_thread, &r);
+    pthread_attr_destroy(&attr);
+    if (rc == 0) { pthread_join(t, NULL); return 104; }
+    struct ephemeral_res r2 = {0};
+    pthread_t t2;
+    if (pthread_create(&t2, NULL, race_thread, &r2) != 0) return 105;
+    pthread_join(t2, NULL);
+    printf("create_fail failed=%d tid=%d\n", rc != 0 ? 1 : 0, r2.tid);
+    return 0;
+}
+
+struct many_arg {
+    int tid;
+    volatile int ready;
+};
+static volatile int g_many_stop = 0;
+static void *many_thread(void *arg) {
+    struct many_arg *a = (struct many_arg *)arg;
+    a->tid = (int)gettid();
+    __atomic_store_n(&a->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_many_stop, __ATOMIC_ACQUIRE)) sched_yield();
+    return NULL;
+}
+
+static int mode_many(void) {
+    enum { N = 300 };
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return 80;
+    if (pthread_attr_setstacksize(&attr, 128 * 1024) != 0) return 81;
+    pthread_t th[N];
+    struct many_arg args[N];
+    memset(args, 0, sizeof(args));
+    int created = 0;
+    for (int i = 0; i < N; i++) {
+        if (pthread_create(&th[i], &attr, many_thread, &args[i]) != 0) break;
+        created++;
+    }
+    pthread_attr_destroy(&attr);
+    if (created != N) {
+        printf("many created=%d\n", created);
+        return 82;
+    }
+    for (int spins = 0; spins < 20000000; spins++) {
+        int ready = 0;
+        for (int i = 0; i < N; i++) ready += __atomic_load_n(&args[i].ready, __ATOMIC_ACQUIRE) != 0;
+        if (ready == N) break;
+        sched_yield();
+    }
+    char list[8192];
+    list_dir_clean("/proc/self/task", list, sizeof(list));
+    int listed = 0;
+    for (const char *p = list; *p; ) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (strncmp(p, ".:", 2) != 0 && strncmp(p, "..:", 3) != 0) listed++;
+        while (*p && *p != ' ') p++;
+    }
+    int missing = 0, bad_stat = 0, bad_status = 0, range_ok = 1;
+    int pid = (int)getpid();
+    for (int i = 0; i < N; i++) {
+        char name[32], path[128], status[512];
+        snprintf(name, sizeof(name), "%d", args[i].tid);
+        int found = 0;
+        const char *p = list;
+        while (*p) {
+            if (strncmp(p, name, strlen(name)) == 0 && (p[strlen(name)] == ':' || p[strlen(name)] == ' ')) {
+                found = 1;
+                break;
+            }
+            p++;
+        }
+        if (!found) missing++;
+        snprintf(path, sizeof(path), "/proc/self/task/%d", args[i].tid);
+        struct stat st;
+        if (stat(path, &st) != 0) bad_stat++;
+        snprintf(path, sizeof(path), "/proc/self/task/%d/status", args[i].tid);
+        read_text(path, status, sizeof(status));
+        if (status_field(status, "Pid:") != args[i].tid) bad_status++;
+        if (args[i].tid < PROBE_VTID_BASE || args[i].tid > PROBE_VTID_MAX ||
+            args[i].tid == pid) range_ok = 0;
+    }
+    printf("many created=%d listed=%d expected=%d missing=%d bad_stat=%d bad_status=%d range_ok=%d\n",
+           created, listed, N + 1, missing, bad_stat, bad_status, range_ok);
+    __atomic_store_n(&g_many_stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < N; i++) pthread_join(th[i], NULL);
+    return 0;
+}
+
+static int range_child_worker(void) {
+    struct ephemeral_res r = {0};
+    pthread_t t;
+    if (pthread_create(&t, NULL, race_thread, &r) != 0) _exit(2);
+    pthread_join(t, NULL);
+    pid_t vp = getpid();
+    printf("range_child vpid=%d tid=%d distinct=%d high=%d\n", (int)vp, r.tid,
+           r.tid != (int)vp ? 1 : 0,
+           (r.tid >= PROBE_VTID_BASE && r.tid <= PROBE_VTID_MAX) ? 1 : 0);
+    fflush(stdout);
+    _exit(0);
+}
+
+static int mode_range(void) {
+    for (int i = 0; i < 2; i++) {
+        pid_t c = fork();
+        if (c < 0) return 83;
+        if (c == 0) return range_child_worker();
+        int st = 0;
+        if (waitpid(-1, &st, 0) < 0) return 84;
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 85;
+    }
+    return 0;
+}
+
+static volatile sig_atomic_t g_real_sig_count = 0;
+static volatile sig_atomic_t g_real_sig_done = 0;
+static void real_sig_handler(int sig) { (void)sig; g_real_sig_count++; g_real_sig_done = 1; }
+struct real_sig_arg { volatile int stop; volatile int ready; };
+static int real_sig_child_fn(void *p) {
+    struct real_sig_arg *a = (struct real_sig_arg *)p;
+    a->ready = 1;
+    while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) sched_yield();
+    return 0;
+}
+static int mode_real_tid_signal(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = real_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1, &sa, NULL) != 0) return 86;
+    struct real_sig_arg a = {0, 0};
+    size_t sz = 256 * 1024;
+    void *stack = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (stack == MAP_FAILED) return 87;
+    int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | SIGCHLD;
+    int real_tid = clone(real_sig_child_fn, (char *)stack + sz, flags, &a);
+    if (real_tid < 0) return 88;
+    for (int i = 0; i < 1000000 && !a.ready; i++) sched_yield();
+    errno = 0;
+    long r = syscall(SYS_tgkill, getpid(), real_tid, SIGUSR1);
+    int e = r < 0 ? errno : 0;
+    for (int i = 0; i < 2000000 && !g_real_sig_done; i++) sched_yield();
+    printf("real_tid_signal ret=%ld/%d count=%d\n", r, e, (int)g_real_sig_count);
+    __atomic_store_n(&a.stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 2000000 && !a.ready; i++) sched_yield();
+    return 0;
+}
+
+static __thread int tls_sig_role = 0;
+static volatile sig_atomic_t g_sig_main_libc = -1, g_sig_main_raw = -1;
+static volatile sig_atomic_t g_sig_worker_libc = -1, g_sig_worker_raw = -1;
+static volatile sig_atomic_t g_sig_main_done = 0, g_sig_worker_done = 0;
+static void tls_sig_handler(int sig) {
+    (void)sig;
+    int role = tls_sig_role;
+    int libc = (int)gettid();
+    int raw = (int)syscall(SYS_gettid);
+    if (role == 1) {
+        g_sig_main_libc = libc;
+        g_sig_main_raw = raw;
+        g_sig_main_done = 1;
+    } else if (role == 2) {
+        g_sig_worker_libc = libc;
+        g_sig_worker_raw = raw;
+        g_sig_worker_done = 1;
+    }
+}
+struct tls_worker_arg { volatile int ready; volatile int stop; };
+static void *tls_worker_fn(void *p) {
+    struct tls_worker_arg *a = (struct tls_worker_arg *)p;
+    tls_sig_role = 2;
+    __atomic_store_n(&a->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) sched_yield();
+    return NULL;
+}
+static int mode_signal_tls(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = tls_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1, &sa, NULL) != 0) return 89;
+    tls_sig_role = 1;
+    if (pthread_kill(pthread_self(), SIGUSR1) != 0) return 90;
+    for (int i = 0; i < 2000000 && !g_sig_main_done; i++) sched_yield();
+    struct tls_worker_arg a = {0, 0};
+    pthread_t th;
+    if (pthread_create(&th, NULL, tls_worker_fn, &a) != 0) return 91;
+    for (int i = 0; i < 2000000 && !a.ready; i++) sched_yield();
+    if (pthread_kill(th, SIGUSR1) != 0) return 92;
+    for (int i = 0; i < 2000000 && !g_sig_worker_done; i++) sched_yield();
+    __atomic_store_n(&a.stop, 1, __ATOMIC_RELEASE);
+    pthread_join(th, NULL);
+    int pid = (int)getpid();
+    printf("signal_tls main=%d/%d main_eq=%d worker=%d/%d worker_match=%d worker_eq=%d\n",
+           (int)g_sig_main_libc, (int)g_sig_main_raw,
+           (g_sig_main_libc == pid && g_sig_main_raw == pid) ? 1 : 0,
+           (int)g_sig_worker_libc, (int)g_sig_worker_raw,
+           (g_sig_worker_libc == g_sig_worker_raw) ? 1 : 0,
+           (g_sig_worker_libc == PROBE_VTID_BASE) ? 1 : 0);
+    return 0;
+}
+
+static void stat_identity_check(const char *scope, const char *label, const char *path,
+                                pid_t pid, pid_t ppid, pid_t pg, pid_t sid) {
+    char txt[2048];
+    read_text(path, txt, sizeof(txt));
+    stat_fields_t sf = parse_stat(txt);
+    int ok = (sf.pid == pid && sf.ppid == ppid && sf.pgrp == pg && sf.session == sid) ? 1 : 0;
+    printf("statid %s %s pid=%ld ppid=%ld pgrp=%ld sess=%ld ok=%d\n",
+           scope, label, sf.pid, sf.ppid, sf.pgrp, sf.session, ok);
+}
+static void stat_identity_scope(const char *scope) {
+    pid_t pid = getpid();
+    pid_t ppid = getppid();
+    pid_t pg = getpgid(0);
+    pid_t sid = getsid(0);
+    int sys_ok = (getpgid(pid) == pg && getsid(pid) == sid) ? 1 : 0;
+    printf("statid %s sys pid=%d ppid=%d pgrp=%d sess=%d ok=%d\n",
+           scope, (int)pid, (int)ppid, (int)pg, (int)sid, sys_ok);
+    char p[128];
+    stat_identity_check(scope, "self_stat", "/proc/self/stat", pid, ppid, pg, sid);
+    snprintf(p, sizeof(p), "/proc/%d/stat", (int)pid);
+    stat_identity_check(scope, "vpid_stat", p, pid, ppid, pg, sid);
+    stat_identity_check(scope, "thread_self_stat", "/proc/thread-self/stat", pid, ppid, pg, sid);
+    snprintf(p, sizeof(p), "/proc/self/task/%d/stat", (int)pid);
+    stat_identity_check(scope, "task_stat", p, pid, ppid, pg, sid);
+    snprintf(p, sizeof(p), "/proc/%d/task/%d/stat", (int)pid, (int)pid);
+    stat_identity_check(scope, "vpid_task_stat", p, pid, ppid, pg, sid);
+}
+static int mode_stat_identity(void) {
+    fflush(stdout);
+    stat_identity_scope("root");
+    fflush(stdout);
+    pid_t c = fork();
+    if (c < 0) return 93;
+    if (c == 0) {
+        stat_identity_scope("child");
+        fflush(stdout);
+        _exit(0);
+    }
+    int st = 0;
+    if (waitpid(-1, &st, 0) < 0) return 94;
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 95;
+    return 0;
+}
+
+static void alias_check(const char *label, const char *status_path, const char *stat_path,
+                        const char *env_path, const char *task_path) {
+    char status[2048], stat[2048], env[2048], list[2048];
+    read_text(status_path, status, sizeof(status));
+    read_text(stat_path, stat, sizeof(stat));
+    read_text(env_path, env, sizeof(env));
+    int env_leak = (strstr(env, "TEAR_SHM_PATH=") != NULL) ? 1 : 0;
+    list_dir_clean(task_path, list, sizeof(list));
+    stat_fields_t sf = parse_stat(stat);
+    printf("alias %s tgid=%ld pid=%ld ppid=%ld statpid=%ld statppid=%ld pgrp=%ld sess=%ld env=%d task=%s\n",
+           label, status_field(status, "Tgid:"), status_field(status, "Pid:"),
+           status_field(status, "PPid:"), sf.pid, sf.ppid, sf.pgrp, sf.session,
+           env_leak, list);
+}
+static int mode_symlink_alias(void) {
+    struct hold_worker w;
+    pthread_t th;
+    spawn_hold(&w, &th);
+    char pfx[96], sp[160], stp[160], ep[160], tp[160];
+    alias_check("root", "/proc/self/root/proc/self/status",
+                "/proc/self/root/proc/self/stat",
+                "/proc/self/root/proc/self/environ",
+                "/proc/self/root/proc/self/task");
+    int rfd = open("/", O_RDONLY | O_DIRECTORY);
+    if (rfd >= 0) {
+        snprintf(pfx, sizeof(pfx), "/proc/self/fd/%d/proc/self", rfd);
+        snprintf(sp, sizeof(sp), "%s/status", pfx);
+        snprintf(stp, sizeof(stp), "%s/stat", pfx);
+        snprintf(ep, sizeof(ep), "%s/environ", pfx);
+        snprintf(tp, sizeof(tp), "%s/task", pfx);
+        alias_check("fd", sp, stp, ep, tp);
+        close(rfd);
+    }
+    snprintf(pfx, sizeof(pfx), "/tmp/tear_proc_alias_%d", (int)getpid());
+    unlink(pfx);
+    if (symlink("/proc", pfx) == 0) {
+        snprintf(sp, sizeof(sp), "%s/self/status", pfx);
+        snprintf(stp, sizeof(stp), "%s/self/stat", pfx);
+        snprintf(ep, sizeof(ep), "%s/self/environ", pfx);
+        snprintf(tp, sizeof(tp), "%s/self/task", pfx);
+        alias_check("symlink", sp, stp, ep, tp);
+        unlink(pfx);
+    }
+    w.stop = 1;
+    pthread_join(th, NULL);
+    return 0;
+}
+
+static int list_fd_names(int fd, char *out, size_t cap) {
+    DIR *d = fdopendir(fd);
+    if (!d) return -1;
+    size_t len = 0;
+    out[0] = '\0';
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        int n = snprintf(out + len, cap - len, "%s%s:%d",
+                         len ? " " : "", e->d_name, (int)e->d_type);
+        if (n > 0 && (size_t)n < cap - len) len += (size_t)n;
+    }
+    closedir(d);
+    return 0;
+}
+static int mode_fd_ops(void) {
+    int pid = (int)getpid();
+    int leaf = open("/proc/self/status", O_RDONLY);
+    char link[128], link2[128], link3[128], link4[128], link5[128];
+    int d1 = dup(leaf);
+    read_fd_link(d1, link, sizeof(link));
+    int d2 = dup2(leaf, 100);
+    read_fd_link(d2, link2, sizeof(link2));
+    int d3 = dup3(leaf, 101, O_CLOEXEC);
+    read_fd_link(d3, link3, sizeof(link3));
+    int d4 = fcntl(leaf, F_DUPFD, 102);
+    read_fd_link(d4, link4, sizeof(link4));
+    int d5 = fcntl(leaf, F_DUPFD_CLOEXEC, 103);
+    read_fd_link(d5, link5, sizeof(link5));
+    int setfd = fcntl(d4, F_SETFD, FD_CLOEXEC);
+    char link4b[128];
+    read_fd_link(d4, link4b, sizeof(link4b));
+    int p[2];
+    if (pipe(p) != 0) return 96;
+    int saved = dup(leaf);
+    int rep = dup2(p[0], saved);
+    struct stat pst;
+    int pfs = fstat(saved, &pst);
+    int p_fifo = (pfs == 0 && S_ISFIFO(pst.st_mode)) ? 1 : 0;
+    close(p[0]); close(p[1]);
+    if (rep >= 0) close(saved);
+    char tdir_path[64];
+    snprintf(tdir_path, sizeof(tdir_path), "/proc/self/task/%d", pid);
+    int tdir = open(tdir_path, O_RDONLY | O_DIRECTORY);
+    int tdir2 = dup(tdir);
+    char tdlink[128], tdlink2[128];
+    read_fd_link(tdir, tdlink, sizeof(tdlink));
+    read_fd_link(tdir2, tdlink2, sizeof(tdlink2));
+    int sfd = openat(tdir2, "status", O_RDONLY);
+    char sbuf[512] = "";
+    if (sfd >= 0) {
+        ssize_t n = read(sfd, sbuf, sizeof(sbuf) - 1);
+        if (n < 0) n = 0;
+        sbuf[n] = '\0';
+        close(sfd);
+    }
+    int high = fcntl(tdir, F_DUPFD, 4203);
+    int high_fd = high;
+    char hlink[128] = "";
+    if (high >= 0) read_fd_link(high, hlink, sizeof(hlink));
+    char hstatus[512] = "";
+    int hsfd = high >= 0 ? openat(high, "status", O_RDONLY) : -1;
+    if (hsfd >= 0) {
+        ssize_t n = read(hsfd, hstatus, sizeof(hstatus) - 1);
+        if (n < 0) n = 0;
+        hstatus[n] = '\0';
+        close(hsfd);
+    }
+    char hlist[256] = "";
+    if (high >= 0) {
+        int lr = list_fd_names(high, hlist, sizeof(hlist));
+        if (lr != 0) { snprintf(hlist, sizeof(hlist), "ERR:%d", errno); close(high); }
+        high = -1;
+    }
+    int cr110 = fcntl(leaf, F_DUPFD, 110);
+    int cr111 = fcntl(leaf, F_DUPFD, 111);
+    int crr = close_range(110, 111, 0);
+    errno = 0; int bad110 = fcntl(110, F_GETFD); int e110 = errno;
+    errno = 0; int bad111 = fcntl(111, F_GETFD); int e111 = errno;
+    (void)cr110; (void)cr111;
+    int fdir = open("/proc/self/task", O_RDONLY | O_DIRECTORY);
+    char dbuf[64];
+    long first = fdir >= 0 ? syscall(SYS_getdents64, fdir, dbuf, 32) : -1;
+    char next_name[256] = "ERR";
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        char cbuf[128];
+        long nr = fdir >= 0 ? syscall(SYS_getdents64, fdir, cbuf, sizeof(cbuf)) : -1;
+        if (nr > 0) {
+            struct { unsigned long long ino; long off; unsigned short reclen; unsigned char type; char name[]; } *de =
+                (void *)cbuf;
+            snprintf(next_name, sizeof(next_name), "%s", de->name);
+        } else {
+            snprintf(next_name, sizeof(next_name), "ERR:%ld", nr);
+        }
+        printf("fork_dir_next=%s\n", next_name);
+        fflush(stdout);
+        _exit(0);
+    }
+    if (child > 0) {
+        int st = 0;
+        waitpid(-1, &st, 0);
+    }
+    printf("dup_link=%s dup2_link=%s dup3_link=%s fcntl_link=%s fcntl_cloexec_link=%s setfd=%d still=%s\n",
+           link, link2, link3, link4, link5, setfd, link4b);
+    printf("dup2_fifo=%d tdir_link=%s tdir2_link=%s tdir_pid=%ld\n",
+           p_fifo, tdlink, tdlink2, status_field(sbuf, "Pid:"));
+    printf("high_fd=%d link=%s pid=%ld list=%s\n", high_fd, hlink,
+           status_field(hstatus, "Pid:"), hlist);
+    printf("close_range ret=%d fd110=%d/%d fd111=%d/%d\n", crr, bad110, e110, bad111, e111);
+    (void)first; (void)d1; (void)d2; (void)d3;
+    (void)d4; (void)d5; (void)tdir2; (void)fdir;
+    close(leaf);
+    if (d1 >= 0) close(d1);
+    if (d2 >= 0) close(d2);
+    if (d3 >= 0) close(d3);
+    if (d4 >= 0) close(d4);
+    if (d5 >= 0) close(d5);
+    if (tdir >= 0) close(tdir);
+    if (fdir >= 0) close(fdir);
+    return 0;
+}
+
+static int mode_stale_getdents(void) {
+    struct hold_worker w;
+    pthread_t th;
+    spawn_hold(&w, &th);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/task/%d", (int)w.tid);
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    char buf[512];
+    long first = fd >= 0 ? syscall(SYS_getdents64, fd, buf, sizeof(buf)) : -1;
+    w.stop = 1;
+    pthread_join(th, NULL);
+    errno = 0;
+    long second = fd >= 0 ? syscall(SYS_getdents64, fd, buf, sizeof(buf)) : -1;
+    int e = errno;
+    printf("stale_getdents first_ok=%d second=%ld/%d\n", first > 0 ? 1 : 0, second, e);
+    if (fd >= 0) close(fd);
+    return 0;
+}
+
+struct reuse_arg {
+    volatile int ready;
+    volatile int stop;
+    volatile int ctid;
+    int tid;
+};
+static int raw_reuse_fn(void *p) {
+    struct reuse_arg *a = (struct reuse_arg *)p;
+    a->tid = (int)gettid();
+    __atomic_store_n(&a->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) sched_yield();
+    syscall(SYS_exit, 0);
+    return 0;
+}
+static int raw_reuse_clone(struct reuse_arg *a, size_t stack_sz) {
+    void *stack = mmap(NULL, stack_sz, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (stack == MAP_FAILED) return -1;
+    int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                CLONE_SYSVSEM | SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    return clone(raw_reuse_fn, (char *)stack + stack_sz, flags, a, NULL, NULL, (int *)&a->ctid);
+}
+static int mode_raw_reuse(void) {
+    uid_t u = getuid();
+    gid_t g = getgid();
+    if (unshare(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS) != 0) return 97;
+    write_text_path("/proc/self/setgroups", "deny");
+    char map[64];
+    snprintf(map, sizeof(map), "0 %d 1\n", (int)u);
+    write_text_path("/proc/self/uid_map", map);
+    snprintf(map, sizeof(map), "0 %d 1\n", (int)g);
+    write_text_path("/proc/self/gid_map", map);
+    pid_t c = fork();
+    if (c < 0) return 98;
+    if (c > 0) {
+        int st = 0;
+        if (waitpid(-1, &st, 0) < 0) return 99;
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 100;
+        return 0;
+    }
+    if (mount("proc", "/proc", "proc", 0, NULL) != 0) return 101;
+    struct reuse_arg a1 = {0, 1, 0, 0};
+    int r1 = raw_reuse_clone(&a1, 1 << 20);
+    if (r1 < 0) return 102;
+    for (int i = 0; i < 4000000 && !__atomic_load_n(&a1.ready, __ATOMIC_ACQUIRE); i++) sched_yield();
+    for (int i = 0; i < 4000000 && __atomic_load_n(&a1.ctid, __ATOMIC_ACQUIRE) != 0; i++) sched_yield();
+    char lp[32];
+    snprintf(lp, sizeof(lp), "%d", r1 - 1);
+    write_text_path("/proc/sys/kernel/ns_last_pid", lp);
+    struct reuse_arg a2 = {0, 0, 0, 0};
+    int r2 = raw_reuse_clone(&a2, 1 << 20);
+    if (r2 < 0) return 103;
+    for (int i = 0; i < 4000000 && !__atomic_load_n(&a2.ready, __ATOMIC_ACQUIRE); i++) sched_yield();
+    char oldpath[96], newpath[96], obuf[512], nbuf[512], list[512];
+    snprintf(oldpath, sizeof(oldpath), "/proc/self/task/%d/status", a1.tid);
+    snprintf(newpath, sizeof(newpath), "/proc/self/task/%d/status", a2.tid);
+    read_text(oldpath, obuf, sizeof(obuf));
+    read_text(newpath, nbuf, sizeof(nbuf));
+    list_dir_clean("/proc/self/task", list, sizeof(list));
+    printf("raw_reuse old=%d new=%d reused_real=%d stale=%s live_tgid=%ld live_pid=%ld list=%s\n",
+           a1.tid, a2.tid, r2 == r1 ? 1 : 0,
+           strncmp(obuf, "ERR:", 4) == 0 ? obuf : "LEAK",
+           status_field(nbuf, "Tgid:"), status_field(nbuf, "Pid:"), list);
+    __atomic_store_n(&a2.stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 4000000 && __atomic_load_n(&a2.ctid, __ATOMIC_ACQUIRE) != 0; i++) sched_yield();
+    fflush(stdout);
+    _exit(0);
+}
+
+static int mode_inode_match(void) {
+    int pid = (int)getpid();
+    char name[32];
+    snprintf(name, sizeof(name), "%d", pid);
+    unsigned long long dino = 0;
+    int dtype = 0;
+    int dr = find_dirent_ino("/proc", name, &dino, &dtype);
+    struct stat st_path, st_self, st_fd;
+    int sp = stat("/proc/self", &st_path);
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d", pid);
+    int sv = stat(p, &st_self);
+    int fd = open("/proc/self", O_RDONLY | O_DIRECTORY);
+    int sf = fd >= 0 ? fstat(fd, &st_fd) : -1;
+    printf("inode_match readdir_eq=%d stat_eq=%d fstat_eq=%d type=%d\n",
+           (dr == 0 && sp == 0 && dino == (unsigned long long)st_path.st_ino) ? 1 : 0,
+           (sp == 0 && sv == 0 && st_path.st_ino == st_self.st_ino) ? 1 : 0,
+           (sp == 0 && sf == 0 && st_path.st_ino == st_fd.st_ino) ? 1 : 0,
+           dtype);
+    if (fd >= 0) close(fd);
+    return 0;
+}
+
+static int mode_readlink_alias(void) {
+    int pfd = open("/proc", O_RDONLY | O_DIRECTORY);
+    int leaf = open("/proc/self/status", O_RDONLY);
+    char rel[64], obuf[128], lbuf[128], other[128];
+    snprintf(rel, sizeof(rel), "self/fd/%d", leaf);
+    ssize_t rn = readlinkat(pfd, rel, lbuf, sizeof(lbuf) - 1);
+    if (rn >= 0) lbuf[rn] = '\0'; else snprintf(lbuf, sizeof(lbuf), "ERR:%d", errno);
+    char opath[64];
+    snprintf(opath, sizeof(opath), "/proc/1/fd/%d", leaf);
+    errno = 0;
+    ssize_t on = readlink(opath, other, sizeof(other) - 1);
+    if (on >= 0) other[on] = '\0'; else snprintf(other, sizeof(other), "ERR:%d", errno);
+    printf("readlink_alias rel=%s other_virtual=%d other_memfd=%d\n",
+           lbuf,
+           strcmp(other, "/proc/self/status") == 0 ? 1 : 0,
+           strstr(other, "memfd") != NULL ? 1 : 0);
+    (void)obuf;
+    if (leaf >= 0) close(leaf);
+    if (pfd >= 0) close(pfd);
+    return 0;
+}
+
+static int mode_task_semantics(void) {
+    struct hold_worker w;
+    pthread_t th;
+    spawn_hold(&w, &th);
+    int tid = (int)w.tid;
+    errno = 0;
+    int k = kill(tid, 0);
+    int ke = errno;
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    struct timespec ts;
+    unsigned char attr[64];
+    memset(attr, 0, sizeof(attr));
+    struct { const char *name; int r; int e; } sc[6];
+    errno = 0; sc[0].r = sched_getscheduler(-1); sc[0].e = errno; sc[0].name = "getsched";
+    errno = 0; sc[1].r = sched_getparam(-1, &sp); sc[1].e = errno; sc[1].name = "getparam";
+    errno = 0; sc[2].r = sched_setparam(-1, &sp); sc[2].e = errno; sc[2].name = "setparam";
+    errno = 0; sc[3].r = sched_setscheduler(-1, SCHED_OTHER, &sp); sc[3].e = errno; sc[3].name = "setsched";
+    errno = 0; sc[4].r = sched_rr_get_interval(-1, &ts); sc[4].e = errno; sc[4].name = "rrget";
+    errno = 0; { long sr = syscall(SYS_sched_setattr, -1, attr, 0); sc[5].r = sr < 0 ? -1 : 0; sc[5].e = errno; sc[5].name = "setattr"; }
+    int pid = (int)getpid();
+    errno = 0; int p0 = getpriority(PRIO_PGRP, 0); int p0e = errno;
+    errno = 0; int pr = getpriority(PRIO_PGRP, pid); int pre = errno;
+    errno = 0; long io0 = syscall(SYS_ioprio_get, 2, 0); int io0e = errno;
+    errno = 0; long ior = syscall(SYS_ioprio_get, 2, pid); int iore = errno;
+    printf("task_semantics kill=%d/%d sched=%s:%d/%d,%s:%d/%d,%s:%d/%d,%s:%d/%d,%s:%d/%d,%s:%d/%d prio=%d/%d:%d/%d:%d ioprio=%ld/%d:%ld/%d:%d\n",
+           k, ke,
+           sc[0].name, sc[0].r, sc[0].e, sc[1].name, sc[1].r, sc[1].e,
+           sc[2].name, sc[2].r, sc[2].e, sc[3].name, sc[3].r, sc[3].e,
+           sc[4].name, sc[4].r, sc[4].e, sc[5].name, sc[5].r, sc[5].e,
+           p0, p0e, pr, pre, (p0 == pr && p0e == pre) ? 1 : 0,
+           io0, io0e, ior, iore, (io0 == ior && io0e == iore) ? 1 : 0);
+    w.stop = 1;
+    pthread_join(th, NULL);
+    return 0;
+}
+
+static int mode_trailing_slash(void) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/stat/", (int)getpid());
+    struct stat st;
+    errno = 0; int s1 = stat("/proc/self/status/", &st); int e1 = errno;
+    errno = 0; int o1 = open("/proc/self/status/", O_RDONLY); int oe1 = errno;
+    if (o1 >= 0) close(o1);
+    errno = 0; int s2 = stat("/proc/self/stat/", &st); int e2 = errno;
+    errno = 0; int s3 = stat("/proc/thread-self/status/", &st); int e3 = errno;
+    errno = 0; int s4 = stat(p, &st); int e4 = errno;
+    printf("trailing_slash status=%d/%d open=%d/%d stat=%d/%d tself=%d/%d vpid=%d/%d\n",
+           s1, e1, o1, oe1, s2, e2, s3, e3, s4, e4);
+    return 0;
+}
+
+struct stress_shared { volatile int stop; volatile int bad; volatile long reads; int vfds[4]; };
+struct stress_arg { struct stress_shared *s; int which; };
+static void *vfd_stress_writer2(void *arg) {
+    struct stress_arg *a = (struct stress_arg *)arg;
+    int i = 0;
+    while (!__atomic_load_n(&a->s->stop, __ATOMIC_ACQUIRE)) {
+        int vfd = a->s->vfds[a->which % 4];
+        (void)dup2(vfd, 50);
+        a->which++;
+        i++;
+    }
+    return NULL;
+}
+static int mode_vfd_stress(void) {
+    struct stress_shared s;
+    memset(&s, 0, sizeof(s));
+    const char *paths[4] = {"/proc/self/status", "/proc/self/stat", "/proc/self/comm", "/proc/self/statm"};
+    for (int i = 0; i < 4; i++) s.vfds[i] = open(paths[i], O_RDONLY);
+    if (s.vfds[0] < 0 || s.vfds[1] < 0 || s.vfds[2] < 0 || s.vfds[3] < 0) return 106;
+    (void)dup2(s.vfds[0], 50);
+    pthread_t th[4];
+    struct stress_arg args[4];
+    for (int i = 0; i < 4; i++) { args[i].s = &s; args[i].which = i; pthread_create(&th[i], NULL, vfd_stress_writer2, &args[i]); }
+    for (int i = 0; i < 1500; i++) {
+        char link[128];
+        ssize_t rn = readlink("/proc/self/fd/50", link, sizeof(link) - 1);
+        if (rn < 0) link[0] = '\0';
+        else link[rn] = '\0';
+        if (rn < 0 || strncmp(link, "/proc/self/", 11) != 0 || strstr(link, "memfd") != NULL) {
+            __atomic_add_fetch(&s.bad, 1, __ATOMIC_RELAXED);
+        }
+        __atomic_add_fetch(&s.reads, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&s.stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    int bad = __atomic_load_n(&s.bad, __ATOMIC_RELAXED);
+    printf("vfd_stress bad=%d reads=%ld\n", bad, (long)__atomic_load_n(&s.reads, __ATOMIC_RELAXED));
+    close(50);
+    for (int i = 0; i < 4; i++) close(s.vfds[i]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "";
     if (!strcmp(m, "ids")) return mode_ids();
@@ -1266,6 +2004,22 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "signal_fork")) return mode_signal_fork();
     if (!strcmp(m, "signal_worker")) return mode_signal_worker();
     if (!strcmp(m, "fork_stress")) return mode_fork_stress();
+    if (!strcmp(m, "race")) return mode_race();
+    if (!strcmp(m, "create_fail")) return mode_create_fail();
+    if (!strcmp(m, "many")) return mode_many();
+    if (!strcmp(m, "range")) return mode_range();
+    if (!strcmp(m, "real_tid_signal")) return mode_real_tid_signal();
+    if (!strcmp(m, "signal_tls")) return mode_signal_tls();
+    if (!strcmp(m, "stat_identity")) return mode_stat_identity();
+    if (!strcmp(m, "symlink_alias")) return mode_symlink_alias();
+    if (!strcmp(m, "fd_ops")) return mode_fd_ops();
+    if (!strcmp(m, "stale_getdents")) return mode_stale_getdents();
+    if (!strcmp(m, "raw_reuse")) return mode_raw_reuse();
+    if (!strcmp(m, "inode_match")) return mode_inode_match();
+    if (!strcmp(m, "readlink_alias")) return mode_readlink_alias();
+    if (!strcmp(m, "task_semantics")) return mode_task_semantics();
+    if (!strcmp(m, "trailing_slash")) return mode_trailing_slash();
+    if (!strcmp(m, "vfd_stress")) return mode_vfd_stress();
     printf("unknown mode\n");
     return 2;
 }
@@ -1307,6 +2061,28 @@ fn run_det(bin: &Path, mode: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+fn run_det_env(bin: &Path, mode: &str, envs: &[(&str, &str)]) -> String {
+    let shm = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    let mut cfg = DetConfig::for_engine(EngineKind::Rust, 12345);
+    cfg.enable_namespaces = false;
+    cfg.disable_aslr = false;
+    let det_env = DetEnv::build(&cfg, Some(shm.path()));
+    let mut cmd = det_env.build_command(bin, &[mode.to_owned()]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run det probe with env");
+    assert!(
+        out.status.success(),
+        "det probe {mode} env {envs:?} failed: status={:?} stdout={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 #[test]
 fn det_thread_ids_are_virtual_stable_and_reproducible() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1318,12 +2094,12 @@ fn det_thread_ids_are_virtual_stable_and_reproducible() {
         "thread ids must be identical across two fresh-SHM runs with the same seed/vpid (planted bug: host tids leaked before the fix)"
     );
     for needle in [
-        "main pid=4242 libc=4242 raw=4242 eq_pid=1",
-        "worker0 pid=4242 libc_a=1 libc_b=1 raw_a=1 raw_b=1 agree=1",
-        "worker1 pid=4242 libc_a=2 libc_b=2 raw_a=2 raw_b=2 agree=1",
+        "main pid=4242 libc=4242 raw=4242 eq_pid=1".to_owned(),
+        format!("worker0 pid=4242 libc_a={VTID_BASE} libc_b={VTID_BASE} raw_a={VTID_BASE} raw_b={VTID_BASE} agree=1"),
+        format!("worker1 pid=4242 libc_a={} libc_b={} raw_a={} raw_b={} agree=1", VTID_BASE + 1, VTID_BASE + 1, VTID_BASE + 1, VTID_BASE + 1),
     ] {
         assert!(
-            first.contains(needle),
+            first.contains(&needle),
             "ids probe missing {needle:?}; full output:\n{first}"
         );
     }
@@ -1339,31 +2115,34 @@ fn det_thread_proc_files_and_task_listings_are_virtual_and_reproducible() {
         first, second,
         "thread proc views must be identical across two fresh-SHM runs with the same seed/vpid"
     );
-    for needle in [
-        "main_pid=4242 main_tid=4242 main_raw=4242",
-        "self_link=4242",
-        "thread_self_link=4242/task/4242",
-        "thread_self tgid=4242 pid=4242 ppid=4241 threads=1 statpid=4242 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "task_main tgid=4242 pid=4242 ppid=4241 threads=1 statpid=4242 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "vpid_task_main tgid=4242 pid=4242 ppid=4241 threads=1 statpid=4242 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "initial_task_list=.:4 ..:4 4242:4",
-        "initial_vpid_task_list=.:4 ..:4 4242:4",
-        "worker0_tid=1",
-        "worker0_thread_self tgid=4242 pid=1 ppid=4241 threads=1 statpid=1 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "worker0_task tgid=4242 pid=1 ppid=4241 threads=1 statpid=1 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "worker0_vpid_task tgid=4242 pid=1 ppid=4241 threads=1 statpid=1 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "worker0_comm=tear-host vpid_comm=tear-host statm=16384 4096 1024 128 0 2048 0",
-        "worker1_tid=2",
-        "worker1_thread_self tgid=4242 pid=2 ppid=4241 threads=1 statpid=2 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "worker1_task tgid=4242 pid=2 ppid=4241 threads=1 statpid=2 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "worker1_vpid_task tgid=4242 pid=2 ppid=4241 threads=1 statpid=2 statppid=4241 pgrp=4242 sess=4242 start=100",
-        "final_task_list=.:4 ..:4 4242:4",
-        "final_vpid_task_list=.:4 ..:4 4242:4",
-        "task_one tgid=-9999 pid=-9999 ppid=-9999 threads=-9999 statpid=0 statppid=-1 pgrp=-1 sess=-1 start=-1",
-        "stats task1=err vpidstatus=err vpid=dir vpidtask=dir",
-    ] {
+    let w0 = VTID_BASE;
+    let w1 = VTID_BASE + 1;
+    let expected = [
+        "main_pid=4242 main_tid=4242 main_raw=4242".to_owned(),
+        "self_link=4242".to_owned(),
+        "thread_self_link=4242/task/4242".to_owned(),
+        "thread_self tgid=4242 pid=4242 ppid=4241 threads=1 statpid=4242 statppid=4241 pgrp=4242 sess=4242 start=100".to_owned(),
+        "task_main tgid=4242 pid=4242 ppid=4241 threads=1 statpid=4242 statppid=4241 pgrp=4242 sess=4242 start=100".to_owned(),
+        "vpid_task_main tgid=4242 pid=4242 ppid=4241 threads=1 statpid=4242 statppid=4241 pgrp=4242 sess=4242 start=100".to_owned(),
+        "initial_task_list=.:4 ..:4 4242:4".to_owned(),
+        "initial_vpid_task_list=.:4 ..:4 4242:4".to_owned(),
+        format!("worker0_tid={w0}"),
+        format!("worker0_thread_self tgid=4242 pid={w0} ppid=4241 threads=1 statpid={w0} statppid=4241 pgrp=4242 sess=4242 start=100"),
+        format!("worker0_task tgid=4242 pid={w0} ppid=4241 threads=1 statpid={w0} statppid=4241 pgrp=4242 sess=4242 start=100"),
+        format!("worker0_vpid_task tgid=4242 pid={w0} ppid=4241 threads=1 statpid={w0} statppid=4241 pgrp=4242 sess=4242 start=100"),
+        "worker0_comm=tear-host vpid_comm=tear-host statm=16384 4096 1024 128 0 2048 0".to_owned(),
+        format!("worker1_tid={w1}"),
+        format!("worker1_thread_self tgid=4242 pid={w1} ppid=4241 threads=1 statpid={w1} statppid=4241 pgrp=4242 sess=4242 start=100"),
+        format!("worker1_task tgid=4242 pid={w1} ppid=4241 threads=1 statpid={w1} statppid=4241 pgrp=4242 sess=4242 start=100"),
+        format!("worker1_vpid_task tgid=4242 pid={w1} ppid=4241 threads=1 statpid={w1} statppid=4241 pgrp=4242 sess=4242 start=100"),
+        "final_task_list=.:4 ..:4 4242:4".to_owned(),
+        "final_vpid_task_list=.:4 ..:4 4242:4".to_owned(),
+        "task_one tgid=-9999 pid=-9999 ppid=-9999 threads=-9999 statpid=0 statppid=-1 pgrp=-1 sess=-1 start=-1".to_owned(),
+        "stats task1=err vpidstatus=err vpid=dir vpidtask=dir".to_owned(),
+    ];
+    for needle in expected {
         assert!(
-            first.contains(needle),
+            first.contains(&needle),
             "proc probe missing {needle:?}; full output:\n{first}"
         );
     }
@@ -1405,7 +2184,11 @@ fn det_thread_ids_reset_and_reallocate_on_warm_trial() {
     }
     let _ = child.kill();
     let _ = child.wait();
-    let expected = "trial=0 pid=4242 main=4242 main_raw=4242 worker=1 worker_raw=1 worker_pid=4242 temp=2 temp_raw=2 temp_pid=4242 list=.:4 ..:4 1:4 4242:4";
+    let expected = format!(
+        "trial=0 pid=4242 main=4242 main_raw=4242 worker={VTID_BASE} worker_raw={VTID_BASE} worker_pid=4242 temp={} temp_raw={} temp_pid=4242 list=.:4 ..:4 {VTID_BASE}:4 4242:4",
+        VTID_BASE + 1,
+        VTID_BASE + 1
+    );
     for (trial, line) in lines.iter().enumerate() {
         let expected_trial = expected.replacen("trial=0", &format!("trial={trial}"), 1);
         assert_eq!(
@@ -1481,11 +2264,10 @@ print("pid=%d main_tid=%d worker_pid=%d tid1=%d tid2=%d tgid=%d wid=%d ppid=%d l
         first, second,
         "python thread ids and proc view must be reproducible"
     );
-    assert_eq!(
-        first,
-        "pid=4242 main_tid=4242 worker_pid=4242 tid1=1 tid2=1 tgid=4242 wid=1 ppid=4241 link=4242/task/1 list=1,4242 rp=/proc/4242/task/1/status rtgid=4242 rwid=1 rppid=4241",
-        "python thread ids/proc mismatch"
+    let expected = format!(
+        "pid=4242 main_tid=4242 worker_pid=4242 tid1={VTID_BASE} tid2={VTID_BASE} tgid=4242 wid={VTID_BASE} ppid=4241 link=4242/task/{VTID_BASE} list={VTID_BASE},4242 rp=/proc/4242/task/{VTID_BASE}/status rtgid=4242 rwid={VTID_BASE} rppid=4241"
     );
+    assert_eq!(first, expected, "python thread ids/proc mismatch");
 }
 
 fn run_det_shm(bin: &Path, mode: &str, shm: &TearShm) -> std::process::Output {
@@ -1533,19 +2315,20 @@ fn det_virtual_task_directory_fd_semantics_match_stat_and_children() {
     let first = run_det(&bin, "taskdir");
     let second = run_det(&bin, "taskdir");
     assert_eq!(first, second, "taskdir output must be reproducible");
-    for needle in [
-        "open_fd=1 fd_link=/proc/self/task/1",
-        "dir_inos path_fd=1 vpid_path=1",
-        "task_dir_list=.:4 ..:4 comm:8 environ:8 stat:8 statm:8 status:8",
-        "status_inos path_fstatat=1 path_readdir=1 type=8",
-        "openat_status tgid=4242 pid=1 ppid=4241",
-        "openat_comm=tear-host",
-        "openat_environ=0",
-        "openat_dotdot=-1 errno=2",
-        "vpid_task_dir link=/proc/self/task/1 status=tgid=4242 pid=1",
-    ] {
+    let expected = [
+        format!("open_fd=1 fd_link=/proc/self/task/{VTID_BASE}"),
+        "dir_inos path_fd=1 vpid_path=1".to_owned(),
+        "task_dir_list=.:4 ..:4 comm:8 environ:8 stat:8 statm:8 status:8".to_owned(),
+        "status_inos path_fstatat=1 path_readdir=1 type=8".to_owned(),
+        format!("openat_status tgid=4242 pid={VTID_BASE} ppid=4241"),
+        "openat_comm=tear-host".to_owned(),
+        "openat_environ=0".to_owned(),
+        "openat_dotdot=-1 errno=2".to_owned(),
+        format!("vpid_task_dir link=/proc/self/task/{VTID_BASE} status=tgid=4242 pid={VTID_BASE}"),
+    ];
+    for needle in expected {
         assert!(
-            first.contains(needle),
+            first.contains(&needle),
             "taskdir probe missing {needle:?}; full output:\n{first}"
         );
     }
@@ -1558,20 +2341,23 @@ fn det_dirfd_relative_and_thread_self_directory_are_virtual() {
     let first = run_det(&bin, "dirfd");
     let second = run_det(&bin, "dirfd");
     assert_eq!(first, second, "dirfd output must be reproducible");
-    for needle in [
-        "pfd_thread_self_link=4242/task/4242",
-        "main_tsfd link=/proc/self/task/4242 tgid=4242 pid=4242 ppid=4241",
-        "main_tsfd_environ=0",
-        "tfd_1_status tgid=4242 pid=1",
-        "tfd_1_status_ino_eq=1",
-        "tfd_dotdot=-1 errno=2",
-        "selfd link=/proc/self status=tgid=4242 pid=4242",
-        "selfd_task_status=tgid=4242 pid=1",
-        "vpfd link=/proc/self task_status=tgid=4242 pid=1",
-        "worker_tsfd ok=1 link=/proc/self/task/2 status=tgid=4242 pid=2 ppid=4241 readlinkat=4242/task/2",
-    ] {
+    let w0 = VTID_BASE;
+    let w1 = VTID_BASE + 1;
+    let expected = [
+        "pfd_thread_self_link=4242/task/4242".to_owned(),
+        "main_tsfd link=/proc/self/task/4242 tgid=4242 pid=4242 ppid=4241".to_owned(),
+        "main_tsfd_environ=0".to_owned(),
+        format!("tfd_1_status tgid=4242 pid={w0}"),
+        "tfd_1_status_ino_eq=1".to_owned(),
+        "tfd_dotdot=-1 errno=2".to_owned(),
+        "selfd link=/proc/self status=tgid=4242 pid=4242".to_owned(),
+        format!("selfd_task_status=tgid=4242 pid={w0}"),
+        format!("vpfd link=/proc/self task_status=tgid=4242 pid={w0}"),
+        format!("worker_tsfd ok=1 link=/proc/self/task/{w1} status=tgid=4242 pid={w1} ppid=4241 readlinkat=4242/task/{w1}"),
+    ];
+    for needle in expected {
         assert!(
-            first.contains(needle),
+            first.contains(&needle),
             "dirfd probe missing {needle:?}; full output:\n{first}"
         );
     }
@@ -1584,17 +2370,18 @@ fn det_thread_directed_syscalls_translate_virtual_tids() {
     let first = run_det(&bin, "thread_syscalls");
     let second = run_det(&bin, "thread_syscalls");
     assert_eq!(first, second, "thread syscall probe must be reproducible");
-    for needle in [
-        "worker_tid=1",
-        "tgkill=0/0 tkill=0/0 rt_tgsig=0/0 count=1 value=424",
-        "pthread_kill=0/0 raise=0/0 raise_count=1 main_to_worker=0/0 worker_to_main=0/0",
-        "affinity get=0/0 cpu0=1 set=0/0",
-        "sched getsched=0/0 getparam=0/0 getattr=0/0",
-        "prio get=20/0 set=0/0 after=10/0",
-        "pvm_read=4/abcd pidread=4 write=4/wxyz",
-    ] {
+    let expected = [
+        format!("worker_tid={VTID_BASE}"),
+        "tgkill=0/0 tkill=0/0 rt_tgsig=0/0 count=1 value=424".to_owned(),
+        "pthread_kill=0/0 raise=0/0 raise_count=1 main_to_worker=0/0 worker_to_main=0/0".to_owned(),
+        "affinity get=0/0 cpu0=1 set=0/0".to_owned(),
+        "sched getsched=0/0 getparam=0/0 getattr=0/0".to_owned(),
+        "prio get=20/0 set=0/0 after=10/0".to_owned(),
+        "pvm_read=4/abcd pidread=4 write=4/wxyz".to_owned(),
+    ];
+    for needle in expected {
         assert!(
-            first.contains(needle),
+            first.contains(&needle),
             "thread syscalls probe missing {needle:?}; full output:\n{first}"
         );
     }
@@ -1615,19 +2402,22 @@ fn det_exited_threads_are_pruned_and_slots_reused() {
     let first = run_det(&bin, "exit_threads");
     let second = run_det(&bin, "exit_threads");
     assert_eq!(first, second, "exit_threads output must be reproducible");
-    for needle in [
-        "after_b_join list=.:4 ..:4 1:4 4242:4",
-        "dead_b stat=-1/2 status=ERR:2",
-        "dead_b_vpid status=ERR:2",
-        "live_a tgid=4242 pid=1 ppid=4241",
-        "after_a_join list=.:4 ..:4 4242:4",
-        "dead_a_status=ERR:2",
-        "dead_a_stat=-1/2",
-        "after_260 list=.:4 ..:4 4242:4",
-        "after_260_live list=.:4 ..:4 263:4 4242:4 live_tid=263",
-    ] {
+    let a_tid = VTID_BASE;
+    let d_tid = VTID_BASE + 262;
+    let expected = [
+        format!("after_b_join list=.:4 ..:4 {a_tid}:4 4242:4"),
+        "dead_b stat=-1/2 status=ERR:2".to_owned(),
+        "dead_b_vpid status=ERR:2".to_owned(),
+        format!("live_a tgid=4242 pid={a_tid} ppid=4241"),
+        "after_a_join list=.:4 ..:4 4242:4".to_owned(),
+        "dead_a_status=ERR:2".to_owned(),
+        "dead_a_stat=-1/2".to_owned(),
+        "after_260 list=.:4 ..:4 4242:4".to_owned(),
+        format!("after_260_live list=.:4 ..:4 {d_tid}:4 4242:4 live_tid={d_tid}"),
+    ];
+    for needle in expected {
         assert!(
-            first.contains(needle),
+            first.contains(&needle),
             "exit_threads probe missing {needle:?}; full output:\n{first}"
         );
     }
@@ -1646,6 +2436,10 @@ fn det_stat_wrappers_return_efault_for_invalid_path_pointers() {
         "raw_newfstatat=-1/14",
         "raw_statx=-1/14",
         "bad_statbuf=-1/14",
+        "open=-1/14",
+        "openat=-1/14",
+        "readlink=-1/14",
+        "readlinkat=-1/14",
     ] {
         assert!(
             out.contains(needle),
@@ -1678,8 +2472,8 @@ fn det_vtid_allocator_wraps_without_duplicates_or_vpid_collision() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        stdout.contains("distinct=1 not_vpid=1"),
-        "overflow probe must return distinct ids and not vpid; output:\n{stdout}"
+        stdout.contains("tids=2147483646,2147483647,1073741824 distinct=1 not_vpid=1"),
+        "overflow probe must wrap inside the high range without duplicates or vpid; output:\n{stdout}"
     );
 }
 
@@ -1713,5 +2507,369 @@ fn det_fork_from_multithreaded_process_does_not_inherit_locks() {
     assert!(
         out.contains("fork_stress=ok"),
         "multithreaded fork child deadlocked or failed: full output:\n{out}"
+    );
+}
+
+fn write_vtid_alloc(shm: &TearShm, value: u64) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(shm.path())
+        .expect("open shm file");
+    f.seek(SeekFrom::Start(104)).expect("seek vtid_alloc");
+    f.write_all(&value.to_le_bytes()).expect("write vtid_alloc");
+}
+
+#[test]
+fn det_race_thread_ids_assigned_in_creation_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "race");
+    let expected = format!(
+        "race={},{},{},{},{},{},{},{}",
+        VTID_BASE,
+        VTID_BASE + 1,
+        VTID_BASE + 2,
+        VTID_BASE + 3,
+        VTID_BASE + 4,
+        VTID_BASE + 5,
+        VTID_BASE + 6,
+        VTID_BASE + 7
+    );
+    for run in 0..20 {
+        let out = if run == 0 {
+            first.clone()
+        } else {
+            run_det(&bin, "race")
+        };
+        assert_eq!(
+            out.trim(),
+            expected,
+            "race run {run} must map creation order deterministically"
+        );
+    }
+}
+
+#[test]
+fn det_pthread_create_failure_releases_vtid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "create_fail");
+    assert!(
+        out.contains(&format!("create_fail failed=1 tid={VTID_BASE}")),
+        "failed pthread_create must release its vtid: {out}"
+    );
+}
+
+#[test]
+fn det_many_live_threads_are_listed_and_readable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "many");
+    assert!(
+        out.contains(
+            "many created=300 listed=301 expected=301 missing=0 bad_stat=0 bad_status=0 range_ok=1"
+        ),
+        "300 live threads must all appear in /proc/self/task with readable stat/status: {out}"
+    );
+}
+
+#[test]
+fn det_vtid_allocator_high_range_disjoint_from_vpids() {
+    assert_eq!(VTID_BASE, 0x4000_0000);
+    assert_eq!(VTID_MAX, 0x7fff_ffff);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let shm = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    write_vtid_alloc(&shm, 4243);
+    let out = run_det_shm(&bin, "range", &shm);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "range probe failed: stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(&format!(
+            "range_child vpid=4243 tid={VTID_BASE} distinct=1 high=1"
+        )),
+        "first child worker must get a high vtid distinct from vpid: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "range_child vpid=4244 tid={} distinct=1 high=1",
+            VTID_BASE + 1
+        )),
+        "second child worker must get the next high vtid distinct from vpid: {stdout}"
+    );
+
+    let shm2 = TearShm::create_temp(12345, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    write_vtid_alloc(&shm2, 610_922);
+    let out2 = run_det_shm(&bin, "ids", &shm2);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "seeded ids probe failed: {stdout2}");
+    assert!(
+        stdout2.contains(&format!(
+            "worker0 pid=4242 libc_a={VTID_BASE} libc_b={VTID_BASE} raw_a={VTID_BASE} raw_b={VTID_BASE} agree=1"
+        )) && !stdout2.contains("libc_a=610922"),
+        "seeded 610922 must normalize into the high vtid range: {stdout2}"
+    );
+}
+
+#[test]
+fn det_real_tid_handle_signal_is_delivered() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "real_tid_signal");
+    assert!(
+        out.contains("real_tid_signal ret=0/0 count=1"),
+        "raw real tid handle must resolve before virtual lookup: {out}"
+    );
+}
+
+#[test]
+fn det_signal_handler_gettid_is_lock_free_before_prior_gettid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "signal_tls");
+    assert!(
+        out.contains(&format!(
+            "signal_tls main=4242/4242 main_eq=1 worker={VTID_BASE}/{VTID_BASE} worker_match=1 worker_eq=1"
+        )),
+        "main and worker signal handlers must see their TLS vtid before prior gettid: {out}"
+    );
+}
+
+#[test]
+fn det_child_stat_identity_matches_syscalls() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "stat_identity");
+    for needle in [
+        "statid root sys pid=4242 ppid=4241 pgrp=4242 sess=4242 ok=1",
+        "statid root self_stat pid=4242 ppid=4241 pgrp=4242 sess=4242 ok=1",
+        "statid root vpid_stat pid=4242 ppid=4241 pgrp=4242 sess=4242 ok=1",
+        "statid root thread_self_stat pid=4242 ppid=4241 pgrp=4242 sess=4242 ok=1",
+        "statid root task_stat pid=4242 ppid=4241 pgrp=4242 sess=4242 ok=1",
+        "statid root vpid_task_stat pid=4242 ppid=4241 pgrp=4242 sess=4242 ok=1",
+        "statid child sys pid=4243 ppid=4242 pgrp=4242 sess=4242 ok=1",
+        "statid child self_stat pid=4243 ppid=4242 pgrp=4242 sess=4242 ok=1",
+        "statid child vpid_stat pid=4243 ppid=4242 pgrp=4242 sess=4242 ok=1",
+        "statid child thread_self_stat pid=4243 ppid=4242 pgrp=4242 sess=4242 ok=1",
+        "statid child task_stat pid=4243 ppid=4242 pgrp=4242 sess=4242 ok=1",
+        "statid child vpid_task_stat pid=4243 ppid=4242 pgrp=4242 sess=4242 ok=1",
+    ] {
+        assert!(
+            out.contains(needle),
+            "stat identity probe missing {needle:?}; full output:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn det_raw_clone_real_tid_reuse_replaces_stale_slot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "raw_reuse");
+    let expected = format!(
+        "raw_reuse old={VTID_BASE} new={} reused_real=1 stale=ERR:2 live_tgid=4243 live_pid={} list=.:4 ..:4 {}:4 4243:4",
+        VTID_BASE + 1,
+        VTID_BASE + 1,
+        VTID_BASE + 1
+    );
+    assert!(
+        out.contains(&expected),
+        "raw clone real tid reuse must replace the old slot and hide the stale vtid; full output:\n{out}"
+    );
+}
+
+#[test]
+fn det_symlink_root_and_fd_aliases_do_not_leak_host_proc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "symlink_alias");
+    let expected = format!(
+        "alias %s tgid=4242 pid=4242 ppid=4241 statpid=4242 statppid=4241 pgrp=4242 sess=4242 env=0 task=.:4 ..:4 {VTID_BASE}:4 4242:4"
+    );
+    for label in ["root", "fd", "symlink"] {
+        let needle = expected.replace("%s", label);
+        assert!(
+            out.contains(&needle),
+            "alias {label} leaked or failed; expected {needle:?}, full output:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn det_virtual_fd_dup_high_fd_close_range_and_fork_offsets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "fd_ops");
+    for needle in [
+        "dup_link=/proc/self/status dup2_link=/proc/self/status dup3_link=/proc/self/status fcntl_link=/proc/self/status fcntl_cloexec_link=/proc/self/status setfd=0 still=/proc/self/status",
+        "dup2_fifo=1 tdir_link=/proc/self/task/4242 tdir2_link=/proc/self/task/4242 tdir_pid=4242",
+        "high_fd=4203 link=/proc/self/task/4242 pid=4242 list=.:4 ..:4 comm:8 environ:8 stat:8 statm:8 status:8",
+        "close_range ret=0 fd110=-1/9 fd111=-1/9",
+        "fork_dir_next=..",
+    ] {
+        assert!(
+            out.contains(needle),
+            "fd ops probe missing {needle:?}; full output:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn det_stale_task_directory_getdents_returns_enoent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "stale_getdents");
+    assert!(
+        out.contains("stale_getdents first_ok=1 second=-1/2"),
+        "stale task directory getdents must return ENOENT even after a cached first read: {out}"
+    );
+}
+
+#[test]
+fn det_proc_readdir_and_stat_inodes_match_for_current_vpid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "inode_match");
+    assert!(
+        out.contains("inode_match readdir_eq=1 stat_eq=1 fstat_eq=1 type=4"),
+        "readdir entry inode must match stat/fstat of /proc/self and /proc/<vpid>: {out}"
+    );
+}
+
+#[test]
+fn det_readlinkat_proc_dirfd_and_other_pid_fd_alias() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "readlink_alias");
+    assert!(
+        out.contains("readlink_alias rel=/proc/self/status other_virtual=0 other_memfd=0"),
+        "readlinkat from a /proc dirfd must use vfd canonical paths and reject other pid aliases: {out}"
+    );
+}
+
+#[test]
+fn det_task_semantics_kill_sched_priority_and_ioprio() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "task_semantics");
+    assert!(
+        out.contains("task_semantics kill=0/0 sched=getsched:-1/22,getparam:-1/22,setparam:-1/22,setsched:-1/22,rrget:-1/22,setattr:-1/22"),
+        "kill(vtid,0) and negative scheduler pids must match Linux semantics: {out}"
+    );
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("task_semantics "))
+        .expect("task_semantics line");
+    assert!(
+        line.contains("prio=") && line.ends_with(":1"),
+        "PRIO_PGRP virtual group must match group zero: {line}"
+    );
+    let ioprio_part = line.split("ioprio=").nth(1).expect("ioprio section");
+    assert!(
+        ioprio_part.ends_with(":1"),
+        "IOPRIO_WHO_PGRP virtual group must match group zero: {line}"
+    );
+}
+
+#[test]
+fn det_proc_leaf_trailing_slash_returns_enotdir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "trailing_slash");
+    assert!(
+        out.contains("trailing_slash status=-1/20 open=-1/20 stat=-1/20 tself=-1/20 vpid=-1/20"),
+        "virtual proc regular leaves with a trailing slash must return ENOTDIR: {out}"
+    );
+}
+
+#[test]
+fn det_vfd_concurrent_writers_do_not_tear_readlink() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "vfd_stress");
+    assert!(
+        out.contains("vfd_stress bad=0 reads=1500"),
+        "concurrent dup2 writers must not tear virtual fd readlink state: {out}"
+    );
+}
+
+#[test]
+fn det_efault_path_wrappers_without_tsc_or_seccomp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    for envs in [
+        vec![("TEAR_NO_TSC_TRAP", "1")],
+        vec![("TEAR_PASSTHROUGH_CHILD", "1")],
+        vec![("TEAR_NO_SECCOMP", "1"), ("TEAR_NO_TSC_TRAP", "1")],
+    ] {
+        let out = run_det_env(&bin, "efault", &envs);
+        for needle in [
+            "stat=-1/14",
+            "lstat=-1/14",
+            "statx=-1/14",
+            "fstatat=-1/14",
+            "open=-1/14",
+            "openat=-1/14",
+            "readlink=-1/14",
+            "readlinkat=-1/14",
+        ] {
+            assert!(
+                out.contains(needle),
+                "efault probe env {envs:?} missing {needle:?}; full output:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn det_glibc_244_sched_attr_wrappers_compile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let header = dir.path().join("glibc244_sched_attr.h");
+    std::fs::write(
+        &header,
+        r#"#define _GNU_SOURCE
+#include <sys/types.h>
+struct sched_attr {
+    unsigned int size;
+    unsigned int sched_policy;
+    unsigned long long sched_flags;
+    int sched_nice;
+    unsigned int sched_priority;
+    unsigned long long sched_runtime;
+    unsigned long long sched_deadline;
+    unsigned long long sched_period;
+    unsigned int sched_util_min;
+    unsigned int sched_util_max;
+};
+extern int sched_getattr(pid_t, struct sched_attr *, unsigned int, unsigned int);
+extern int sched_setattr(pid_t, struct sched_attr *, unsigned int);
+"#,
+    )
+    .expect("write fake glibc 2.44 header");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = manifest.join("c/linux/libtear_det.c");
+    let obj = dir.path().join("libtear_det_glibc244.o");
+    let output = Command::new("cc")
+        .args(["-O0", "-fPIC", "-include"])
+        .arg(&header)
+        .arg("-I")
+        .arg(manifest.join("c"))
+        .arg("-c")
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("invoke cc for glibc 2.44 signature check");
+    assert!(
+        output.status.success(),
+        "libtear_det.c must compile against glibc 2.44 sched_attr declarations:\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
