@@ -2667,12 +2667,17 @@ static __thread int      tls_is_pool0 = 0;
 static __thread int      tls_settled = 0;
 
 #define MAX_TRACKED_TIDS 256
-static volatile pid_t g_tracked_tids[MAX_TRACKED_TIDS];
-static volatile int   g_tracked_in_grace[MAX_TRACKED_TIDS];
-static volatile int   g_tracked_tid_hi = 0;
-static volatile int   g_main_in_grace = 0;
-static volatile int   g_libuv_seen = 0;
-static __thread int   tls_tracked_slot = -1;
+#define SIBLING_POLL_SLICE_NS 2000000ULL
+#define SIBLING_DRAIN_CAP_NS  4000000000ULL
+
+static volatile pid_t    g_tracked_tids[MAX_TRACKED_TIDS];
+static volatile int      g_tracked_in_grace[MAX_TRACKED_TIDS];
+static volatile int      g_tracked_tid_hi = 0;
+static volatile int      g_main_in_grace = 0;
+static volatile int      g_libuv_seen = 0;
+static volatile uint64_t g_sibling_wake_epoch = 0;
+static __thread int      tls_tracked_slot = -1;
+static __thread uint64_t tls_sibling_wake_seen = 0;
 
 typedef struct {
     int      hi;
@@ -2680,6 +2685,15 @@ typedef struct {
     uint64_t cpu[MAX_TRACKED_TIDS];
     uint64_t main_cpu;
 } sibling_cpu_snap_t;
+
+static __thread sibling_cpu_snap_t tls_sibling_snap;
+static __thread bool tls_sibling_snap_valid = false;
+
+static uint64_t real_mono_ns(void) {
+    struct timespec ts = { 0, 0 };
+    if (tear_raw_syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&ts, 0, 0, 0, 0) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 static void atomic_dec_clamped_wake(volatile int *p) {
     int cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
@@ -2723,6 +2737,7 @@ static void track_sibling_register(void) {
             int hi = __atomic_load_n(&g_tracked_tid_hi, __ATOMIC_ACQUIRE);
             while (i + 1 > hi && !__atomic_compare_exchange_n(&g_tracked_tid_hi, &hi, i + 1,
                                                               false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
+            __atomic_fetch_add(&g_sibling_wake_epoch, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
             break;
         }
@@ -2752,7 +2767,10 @@ static void tracked_tids_reset_after_fork(void) {
     __atomic_store_n(&g_tracked_tid_hi, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_main_in_grace, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_libuv_seen, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_sibling_wake_epoch, 0, __ATOMIC_SEQ_CST);
     tls_tracked_slot = -1;
+    tls_sibling_wake_seen = 0;
+    tls_sibling_snap_valid = false;
 }
 
 static void snapshot_sibling_cpu(pid_t self, sibling_cpu_snap_t *s) {
@@ -2910,22 +2928,45 @@ static long handle_epoll_unified(pid_t tid, int epfd, struct epoll_event *events
     uint64_t eff_delta = infinite_timeout ? min_vtfd : (min_vtfd < timeout_ns ? min_vtfd : timeout_ns);
 
     if (g_timer_mode == TIMER_IDLE) {
-        if (g_idle_grace_ns > 0 &&
-            (tid != g_main_tid ||
-             __atomic_load_n(&g_io_dirty, __ATOMIC_RELAXED) ||
-             __atomic_load_n(&g_unsettled_threads, __ATOMIC_SEQ_CST) > 0)) {
-            sibling_cpu_snap_t snap;
+        bool io_dirty = (tid == g_main_tid && __atomic_load_n(&g_io_dirty, __ATOMIC_RELAXED) != 0);
+        bool want_grace = (g_idle_grace_ns > 0 && io_dirty);
+        bool want_sibling_drain = false;
+        if (g_bun_pool_gate) {
+            bool unsettled = (__atomic_load_n(&g_unsettled_threads, __ATOMIC_SEQ_CST) > 0);
+            bool has_siblings = (tid != g_main_tid) || (__atomic_load_n(&g_tracked_tid_hi, __ATOMIC_ACQUIRE) > 0);
+            if (unsettled) {
+                want_sibling_drain = true;
+            } else if (has_siblings) {
+                uint64_t wake_epoch = __atomic_load_n(&g_sibling_wake_epoch, __ATOMIC_ACQUIRE);
+                if (wake_epoch != tls_sibling_wake_seen || (tid == g_main_tid && io_dirty)) {
+                    want_sibling_drain = true;
+                } else if (!tls_sibling_snap_valid) {
+                    snapshot_sibling_cpu(tid, &tls_sibling_snap);
+                    tls_sibling_snap_valid = true;
+                    want_sibling_drain = siblings_made_progress(tid, &tls_sibling_snap);
+                } else if (siblings_made_progress(tid, &tls_sibling_snap)) {
+                    want_sibling_drain = true;
+                }
+            }
+        }
+        if (want_grace || want_sibling_drain) {
+            uint64_t slice_ns = (g_idle_grace_ns > 0) ? g_idle_grace_ns : SIBLING_POLL_SLICE_NS;
+            uint64_t drain_start_ns = 0;
             if (g_bun_pool_gate) {
                 set_thread_in_grace(tid, 1);
-                snapshot_sibling_cpu(tid, &snap);
+                snapshot_sibling_cpu(tid, &tls_sibling_snap);
+                tls_sibling_snap_valid = true;
+                drain_start_ns = real_mono_ns();
             }
             for (;;) {
                 if (tid == g_main_tid) __atomic_store_n(&g_io_dirty, 0, __ATOMIC_RELAXED);
+                uint64_t iter_wake = __atomic_load_n(&g_sibling_wake_epoch, __ATOMIC_ACQUIRE);
+                tls_sibling_wake_seen = iter_wake;
 #ifdef SYS_epoll_pwait2
-                struct timespec gts = { (time_t)(g_idle_grace_ns / 1000000000ULL), (long)(g_idle_grace_ns % 1000000000ULL) };
+                struct timespec gts = { (time_t)(slice_ns / 1000000000ULL), (long)(slice_ns % 1000000000ULL) };
                 rc = tear_raw_syscall6(SYS_epoll_pwait2, epfd, (long)events, maxevents, (long)&gts, (long)sigmask, (long)sigsetsize);
 #else
-                int gms = (int)((g_idle_grace_ns + 999999ULL) / 1000000ULL);
+                int gms = (int)((slice_ns + 999999ULL) / 1000000ULL);
                 rc = tear_raw_syscall6(SYS_epoll_pwait, epfd, (long)events, maxevents, gms, (long)sigmask, (long)sigsetsize);
 #endif
                 if (rc > 0) __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
@@ -2935,10 +2976,13 @@ static long handle_epoll_unified(pid_t tid, int epfd, struct epoll_event *events
                 if (rc > 0) __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
                 if (rc != 0) { if (g_bun_pool_gate) set_thread_in_grace(tid, 0); return rc; }
                 if (!g_bun_pool_gate) break;
-                bool active = siblings_made_progress(tid, &snap) ||
+                uint64_t cur_wake = __atomic_load_n(&g_sibling_wake_epoch, __ATOMIC_ACQUIRE);
+                bool active = siblings_made_progress(tid, &tls_sibling_snap) ||
                               __atomic_load_n(&g_unsettled_threads, __ATOMIC_SEQ_CST) > 0 ||
+                              cur_wake != iter_wake ||
                               (tid == g_main_tid && __atomic_load_n(&g_io_dirty, __ATOMIC_RELAXED));
                 if (!active) break;
+                if (drain_start_ns != 0 && (real_mono_ns() - drain_start_ns) >= SIBLING_DRAIN_CAP_NS) break;
             }
             if (g_bun_pool_gate) set_thread_in_grace(tid, 0);
         }
@@ -3960,10 +4004,10 @@ static void segv_fault_guard_handler(int sig, siginfo_t *info, void *uctx) {
 }
 #endif
 
-static void ensure_futex_seccomp_tsync(void) {
+static bool ensure_futex_seccomp_tsync(void) {
     int expected = 0;
     if (!__atomic_compare_exchange_n(&g_futex_filter_installed, &expected, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-        return;
+        return __atomic_load_n(&g_futex_filter_installed, __ATOMIC_ACQUIRE) == 2;
     }
 #if defined(__x86_64__)
     uint32_t expected_arch = AUDIT_ARCH_X86_64;
@@ -4004,7 +4048,17 @@ static void ensure_futex_seccomp_tsync(void) {
         f[j_ldso] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)g_ldso_hi, 0, (uint8_t)(allow_idx - (j_ldso + 1)));
     }
     struct sock_fprog prog = { .len = (unsigned short)k, .filter = f };
-    tear_raw_syscall6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, (long)&prog, 0, 0, 0);
+    long r = -1;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        r = tear_raw_syscall6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, (long)&prog, 0, 0, 0);
+        if (r == 0 || r < 0) break;
+    }
+    if (r != 0) {
+        __atomic_store_n(&g_futex_filter_installed, 0, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    __atomic_store_n(&g_futex_filter_installed, 2, __ATOMIC_SEQ_CST);
+    return true;
 }
 
 // ---------------- Seccomp SIGSYS Raw-Syscall Handler ----------------
@@ -4600,8 +4654,9 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                         tear_raw_syscall6(SYS_futex, (long)&g_main_in_epoll, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0);
                     }
                 } else if (strcmp(name, "libuv-worker") == 0) {
-                    ensure_futex_seccomp_tsync();
-                    __atomic_store_n(&g_libuv_seen, 1, __ATOMIC_RELEASE);
+                    if (ensure_futex_seccomp_tsync()) {
+                        __atomic_store_n(&g_libuv_seen, 1, __ATOMIC_RELEASE);
+                    }
                     mark_thread_settled();
                 } else {
                     if (strstr(name, "Signal Sender") != NULL ||
@@ -4648,6 +4703,7 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                 }
                 if (__builtin_expect(__atomic_load_n(&g_libuv_seen, __ATOMIC_ACQUIRE) != 0, 0) &&
                     (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET || cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE)) {
+                    __atomic_fetch_add(&g_sibling_wake_epoch, 1, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
                 }
             }
@@ -5548,6 +5604,7 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
     }
     if (g_bun_pool_gate) {
         __atomic_add_fetch(&g_unsettled_threads, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&g_sibling_wake_epoch, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
     }
     thread_wrap_t *w = (thread_wrap_t *)malloc(sizeof(*w));
@@ -5828,7 +5885,7 @@ static void install_seccomp_trap(void) {
     ADD_SC(SYS_geteuid);
     ADD_SC(SYS_getgid);
     ADD_SC(SYS_getegid);
-    g_futex_filter_installed = 1;
+    g_futex_filter_installed = 2;
     ADD_SC(SYS_futex);
 #undef ADD_SC
 

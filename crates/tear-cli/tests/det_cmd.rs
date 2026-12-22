@@ -1356,18 +1356,25 @@ fn bun_bin() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn run_standalone_det_exec(program: &str, script: &str) -> String {
-    let out = Command::new(tear_bin())
-        .args([
-            "det",
-            "exec",
-            "--no-namespaces",
-            "--",
-            program,
-            "-e",
-            script,
-        ])
-        .output()
-        .expect("run standalone tear det exec");
+    run_standalone_det_exec_env(program, script, &[])
+}
+
+#[cfg(target_os = "linux")]
+fn run_standalone_det_exec_env(program: &str, script: &str, envs: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(tear_bin());
+    cmd.args([
+        "det",
+        "exec",
+        "--no-namespaces",
+        "--",
+        program,
+        "-e",
+        script,
+    ]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run standalone tear det exec");
     assert!(
         out.status.success(),
         "standalone tear det exec ({program}) failed (status={:?}): stdout={} stderr={}",
@@ -1516,6 +1523,40 @@ fn det_exec_auto_timers_http_pbkdf2_does_not_timeout() {
         assert_eq!(
             out, "ok:32",
             "HTTP request awaiting pbkdf2 must complete without spurious timeout (run {run})"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn det_exec_auto_timers_bounded_drain_terminates_spinning_worker() {
+    let Some(node) = node_bin() else {
+        eprintln!("skipping: node not found in PATH");
+        return;
+    };
+
+    let terminate_script = r#"const {Worker}=require("worker_threads");const w=new Worker("for(;;){}",{eval:true});setTimeout(()=>{console.log("timer");w.terminate()},1000);"#;
+    assert_eq!(run_standalone_det_exec(&node, terminate_script), "timer");
+
+    let exit_script = r#"const {Worker}=require("worker_threads");new Worker("for(;;){}",{eval:true});setTimeout(()=>{console.log("exited");process.exit(0)},1000);"#;
+    assert_eq!(run_standalone_det_exec(&node, exit_script), "exited");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn det_exec_auto_timers_zero_idle_grace_still_drains_pbkdf2() {
+    let Some(node) = node_bin() else {
+        eprintln!("skipping: node not found in PATH");
+        return;
+    };
+
+    let pbkdf2_script = r#"const crypto=require("crypto");let n=0;const iv=setInterval(()=>n++,1);crypto.pbkdf2("a","b",300000,16,"sha256",()=>{clearInterval(iv);console.log(n)})"#;
+    for run in 0..3 {
+        let count =
+            run_standalone_det_exec_env(&node, pbkdf2_script, &[("TEAR_IDLE_GRACE_US", "0")]);
+        assert_eq!(
+            count, "0",
+            "TEAR_IDLE_GRACE_US=0 must still wait for active libuv pbkdf2 (run {run})"
         );
     }
 }
