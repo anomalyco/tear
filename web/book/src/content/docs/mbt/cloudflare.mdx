@@ -132,6 +132,7 @@ Each replays from its token, identically with `--twice`, and the fixed app passe
 | `maxRounds` | Settle rounds before a turn fails as `no-quiet` (default 1,000). |
 | `coalesce` | Complete an object's issued storage operations together while nothing waits at its gate (default `true`). |
 | `outputGate` | Hold an object's messages until its writes are confirmed (default `true`; off only to see the built-in check fail). |
+| `checks` | The built-in adapter checks, on by default: `unansweredAtQuiet` fails `observe` as a `defect` (`http check unanswered-at-quiet`) when an inbound request is still unanswered at quiet and the node waits on nothing tear could deliver (no timer, outbound request, open stream or WebSocket, or storage/gate work). `false` or `{ unansweredAtQuiet: false }` turns it off, for long polls answered by another node's traffic. |
 | `fsync` | fsync every storage write (default `false`: a write still survives a host restart). |
 
 **`observe` never wakes anything.** `cf` reads files read-only: `cf.storageFile(node)` (`get`, `list`, and `sql`), `cf.kv(binding)`, `cf.d1(binding, sql, …params)`, `cf.nowMs()`, `cf.nowNs()` and `cf.asleep(node)` (no instance: never woken, or evicted).

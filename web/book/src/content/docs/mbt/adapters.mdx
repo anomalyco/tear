@@ -271,6 +271,7 @@ Adapters add checks every app on their platform gets, with nothing in the test. 
 | `js()` | `response-twice` | a response is sent twice on one connection (`writeHead` after the head went out, a write after the end, a handler that upgraded a request and also returned a `Response`) | `checks: { responseTwice: false }` |
 | `js()` | `stream-without-end` | the server closed a streamed response (SSE) without ending it | `checks: { streamWithoutEnd: false }` |
 | `js()` | `unanswered-at-quiet` | a request is still unanswered when the node is observed, while the server waits on nothing tear could deliver | `checks: { unansweredAtQuiet: false }` (for long polls answered by another node's traffic) |
+| `cloudflare()` | `unanswered-at-quiet` | an inbound request is still unanswered when the node is observed, while the Worker or Durable Object waits on nothing tear could deliver (a timer, outbound request, open stream or WebSocket, or queued gate work) | `checks: { unansweredAtQuiet: false }` or `checks: false` (for long polls answered by another node's traffic) |
 | `cloudflare()` | `output-gate violation` | a Durable Object's message left before its storage write was confirmed, and the write was then lost | `outputGate: false` (only to show the check failing) |
 | all | `settle-did-work`, `no-quiet`, `unhooked-traffic`, `unhooked-time` | as described above | – |
 
