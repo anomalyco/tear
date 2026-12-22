@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::tape::{EndingMode, StatefulHeader, StatefulTape, StepFrame, StepPhase};
 use tear_pbt_core::shrink::common::{
-    delete_candidate_matches, delete_elems_candidate, direct_collection_elems, halving_chunks,
-    minimize_single_atom, AtomSlot,
+    delete_candidate_matches, delete_elems_candidate, digest_atom, digest_atoms, digest_feed,
+    direct_collection_elems, halving_chunks, minimize_single_atom, AtomSlot, SigDigest,
+    DIGEST_INIT,
 };
 use tear_pbt_core::shrink::plain_pairs::{
     redistribute_pairs_on_tape, swap_collection_elems_on_tape, TapeSlot,
@@ -15,41 +16,6 @@ use tear_pbt_core::shrink::{
     CandidateOutcome, HarvestedBug, ShrinkConfig, ShrinkResult, MAX_SECONDARY_BUGS,
 };
 use tear_pbt_core::{ChoiceAtom, FailureOrigin, PlainTape, SpanKind};
-
-/// A candidate's identity digest: every step's choices and its schedule deviations, so steps
-/// that differ only in how their tasks were scheduled aren't taken for one already tried.
-///
-/// The digest is two independent 64-bit mixes streamed over the tape by
-/// reference. The previous form cloned every step's atoms, schedule tape
-/// and streams into a signature vector per candidate, so each duplicate
-/// proposal cost a second full copy of the tape on top of the candidate
-/// the pass had already built, and the seen set held a full copy per
-/// candidate run. Two mixes make an accidental collision negligible
-/// (128 bits of digest); lengths are fed at every level so atoms cannot
-/// shift between fields undetected. Spans are excluded, as they were from
-/// the signature this replaces.
-type SigDigest = (u64, u64);
-
-fn digest_feed(digest: &mut SigDigest, value: u64) {
-    digest.0 = (digest.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
-    let mut z = digest.1 ^ value.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    digest.1 = z ^ (z >> 31);
-}
-
-fn digest_atom(digest: &mut SigDigest, atom: &ChoiceAtom) {
-    digest_feed(digest, atom.value);
-    digest_feed(digest, atom.width);
-    digest_feed(digest, atom.shrink_toward);
-}
-
-fn digest_atoms(digest: &mut SigDigest, atoms: &[ChoiceAtom]) {
-    digest_feed(digest, atoms.len() as u64);
-    for atom in atoms {
-        digest_atom(digest, atom);
-    }
-}
 
 /// Step-deletion chunk sizes: the halving sizes, plus 2 where halving skips it (runs of 6-7,
 /// 12-15, 24-31, 48-63 steps, ...), so a pair of steps that only fail together, such as a
@@ -72,8 +38,12 @@ fn digest_bytes(digest: &mut SigDigest, bytes: &[u8]) {
     }
 }
 
+/// A candidate's identity digest: every step's choices and its schedule deviations, so steps
+/// that differ only in how their tasks were scheduled aren't taken for one already tried.
+/// Lengths are fed at every level so atoms cannot shift between fields undetected. Spans are
+/// excluded.
 fn sig_digest(t: &StatefulTape) -> SigDigest {
-    let mut digest: SigDigest = (0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4);
+    let mut digest = DIGEST_INIT;
     digest_feed(&mut digest, t.header.ending_mode as u64);
     digest_feed(&mut digest, u64::from(t.header.fault_budget));
     digest_feed(&mut digest, t.header.swarm_mask);

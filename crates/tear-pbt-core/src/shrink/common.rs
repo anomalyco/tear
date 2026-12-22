@@ -2,6 +2,37 @@
 
 use crate::tape::{ChoiceAtom, Span, SpanKind};
 
+/// A tape's identity digest, kept in the shrinkers' seen sets instead of the tape.
+///
+/// Two 64-bit mixes streamed over the tape by reference. Equally long word sequences that differ
+/// in one word never collide. Any other collision skips a candidate as a duplicate, so a shrink
+/// could end on a larger tape, but never on one that didn't fail.
+pub type SigDigest = (u64, u64);
+
+pub const DIGEST_INIT: SigDigest = (0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4);
+
+pub fn digest_feed(digest: &mut SigDigest, value: u64) {
+    digest.0 = (digest.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut z = digest.1 ^ value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    digest.1 = z ^ (z >> 31);
+}
+
+pub fn digest_atom(digest: &mut SigDigest, atom: &ChoiceAtom) {
+    digest_feed(digest, atom.value);
+    digest_feed(digest, atom.width);
+    digest_feed(digest, atom.shrink_toward);
+}
+
+/// Feeds the length first, so atoms cannot shift between adjacent slices undetected.
+pub fn digest_atoms(digest: &mut SigDigest, atoms: &[ChoiceAtom]) {
+    digest_feed(digest, atoms.len() as u64);
+    for atom in atoms {
+        digest_atom(digest, atom);
+    }
+}
+
 /// Finds every Collection span and its direct child Elem spans (§6.2 Pass 3).
 ///
 /// Of two collections with the same atom range, the later one in pre-order is the inner one.

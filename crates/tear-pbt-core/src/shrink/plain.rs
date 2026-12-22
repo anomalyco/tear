@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::failure_db::FailureOrigin;
 use crate::shrink::common::{
-    delete_candidate_matches, delete_elems_candidate, direct_collection_elems, halving_chunks,
-    minimize_single_atom, AtomSlot,
+    delete_candidate_matches, delete_elems_candidate, digest_atoms, direct_collection_elems,
+    halving_chunks, minimize_single_atom, AtomSlot, SigDigest, DIGEST_INIT,
 };
 use crate::shrink::{
     CandidateOutcome, HarvestedBug, RunCandidate, ShrinkConfig, ShrinkResult, MAX_SECONDARY_BUGS,
@@ -16,13 +16,19 @@ use crate::tape::{ChoiceAtom, PlainTape, SpanKind};
 #[cfg(test)]
 mod tests;
 
+fn atoms_digest(atoms: &[ChoiceAtom]) -> SigDigest {
+    let mut digest = DIGEST_INIT;
+    digest_atoms(&mut digest, atoms);
+    digest
+}
+
 pub(crate) struct PlainSession<'a, T, F> {
     pub best_tape: PlainTape,
     pub best_value: T,
     pub target_origin: &'a FailureOrigin,
     pub cfg: ShrinkConfig,
     pub run_candidate: F,
-    pub seen: HashSet<Vec<ChoiceAtom>>,
+    pub seen: HashSet<SigDigest>,
     pub trials: usize,
     pub duplicates: usize,
     pub stalls: usize,
@@ -42,17 +48,12 @@ impl<T, F: RunCandidate<T>> PlainSession<'_, T, F> {
         if !self.budget_ok() {
             return false;
         }
-        // Look the candidate up by slice, so a duplicate costs a hash of
-        // the atoms already built rather than a second full clone. A
-        // duplicate still charges the duplicate budget (§6.3): it charges
-        // neither trials nor stalls, but bounding it bounds the candidate
-        // constructions a pass can make before the budget checks in the
-        // pass loops stop it.
-        if self.seen.contains(cand_atoms.as_slice()) {
+        // Duplicates charge the duplicate budget (§6.3), not trials or stalls.
+        // This bounds the work of building and digesting candidates that never run.
+        if !self.seen.insert(atoms_digest(&cand_atoms)) {
             self.duplicates += 1;
             return false;
         }
-        self.seen.insert(cand_atoms.clone());
         self.trials += 1;
         match self
             .run_candidate
@@ -60,7 +61,7 @@ impl<T, F: RunCandidate<T>> PlainSession<'_, T, F> {
             .await
         {
             CandidateOutcome::NonFailing { effective_tape } => {
-                self.seen.insert(effective_tape.atoms);
+                self.seen.insert(atoms_digest(&effective_tape.atoms));
                 self.stalls += 1;
                 false
             }
@@ -69,7 +70,7 @@ impl<T, F: RunCandidate<T>> PlainSession<'_, T, F> {
                 effective_tape,
                 value,
             } => {
-                self.seen.insert(effective_tape.atoms.clone());
+                self.seen.insert(atoms_digest(&effective_tape.atoms));
                 if &origin != self.target_origin {
                     self.stalls += 1;
                     if self.secondary.len() < MAX_SECONDARY_BUGS
@@ -251,8 +252,7 @@ pub async fn shrink_plain_async<T, F>(
 where
     F: RunCandidate<T>,
 {
-    let mut seen = HashSet::new();
-    seen.insert(initial_tape.atoms.clone());
+    let seen = HashSet::from([atoms_digest(&initial_tape.atoms)]);
     let mut session = PlainSession {
         best_tape: initial_tape,
         best_value: initial_value,
