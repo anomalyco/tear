@@ -24,9 +24,11 @@ tear view rec
 
 `--record <DIR>` records the trial the run ends on: the shrunk failure of a failing run, the trial `--replay` ran, or an exploring run's last trial. tear replays that trial once more, with every host's `open` naming `rec/<host>` as its `recordDir` (`ctx.recordDir` in `js()`, `effectHost` and Cloudflare hosts, `tear.recordDir` in Effect layers; `undefined` when tear isn't recording), then writes:
 
-- `rec/manifest.json`: the steps (each with its action, snapshots, the test's state after it and clock span), every host's artifacts, and the pacing;
+- `rec/manifest.json`: the steps (each with its action, snapshots, the test's state after it and clock span, and in a system test its messages, timers, faults and restarts), every host's artifacts, and the pacing;
 - `rec/index.html`: a self-contained player that works offline;
 - `rec/<host>/`: each host's own files, such as a `frame-series` (`frames.jsonl` and PNG/WebP images tagged with tear's virtual clock).
+
+A system test's recording includes a preview of each message's JSON body, up to 160 characters, in both the manifest and the player. Check them for private data before you share one.
 
 A local-host test records too: its one host process gets `<DIR>/host`, which each host's `open` sees as `ctx.recordDir` (or `record_dir` in Rust and Swift), so a `*.tear.ts` test, a Rust crate and `--host` can write the same frame series. The recorded steps get their clock from those frames: the first frame is the epoch, and step `i` runs from frame `i` to frame `i + 1` (or the last frame). Without frames, the recording still plays every step and the test's state.
 

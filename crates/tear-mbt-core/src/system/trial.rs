@@ -1507,11 +1507,13 @@ impl<'a> Trial<'a> {
         seed: u64,
         capture: Capture,
     ) -> Self {
+        let mut fabric = Fabric::new(sys);
+        fabric.trace = capture.trace.then(Vec::new);
         Self {
             rc,
             port,
             seed,
-            fabric: Fabric::new(sys),
+            fabric,
             switch: StreamScheduler::default(),
             streams: BTreeMap::new(),
             recorded: None,

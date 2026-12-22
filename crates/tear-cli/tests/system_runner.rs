@@ -1707,6 +1707,47 @@ fn record_keeps_the_shrunk_failure_and_the_replayed_trial() {
     );
 }
 
+/// A recorded step lists what the switch did on it: its messages (held and released ones too),
+/// timer firings, faults and restarts. A message keeps a short preview of its body.
+#[test]
+fn record_lists_each_steps_exchanges_timers_faults_and_restarts() {
+    let p = project_with("systems-traffic");
+    let file = "chat/traffic.system.ts";
+    let args = ["test", file, "--runs", "1", "--twice", "--record", "rec"];
+    let (code, r) = tear(p.path(), &args);
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    assert_eq!(r["recording"]["twice"]["same"], true, "{}", r["recording"]);
+    let m = read_json(&p.path().join("rec/manifest.json"));
+    let steps = m["steps"].as_array().unwrap();
+    let each = |key: &str, field: &str| -> Vec<Vec<Value>> {
+        let of = |s: &Value| s[key].as_array().cloned().unwrap_or_default();
+        let field = |v: &Value| v[field].clone();
+        steps
+            .iter()
+            .map(|s| of(s).iter().map(field).collect())
+            .collect()
+    };
+    assert_eq!(
+        json!(each("exchanges", "state")),
+        json!([
+            [],
+            ["held"],
+            ["released", "delivered"],
+            [],
+            ["delivered", "delivered"],
+            []
+        ])
+    );
+    assert_eq!(
+        json!(each("faults", "kind")),
+        json!([["hold"], [], ["release"], ["advance"], [], ["restart"]])
+    );
+    assert_eq!(steps[3]["timers"], json!({ "client": 1 }));
+    assert_eq!(steps[5]["restarts"], json!(["server"]));
+    let preview = steps[4]["exchanges"][0]["preview"].as_str().unwrap();
+    assert_eq!(preview, format!("{{\"text\":\"{}…", "x".repeat(151)));
+}
+
 #[test]
 fn record_takes_one_system_and_a_directory() {
     let p = recording_project();
