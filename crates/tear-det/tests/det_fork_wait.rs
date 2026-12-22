@@ -20,6 +20,7 @@ const PROBE_C: &str = r#"
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -91,10 +92,28 @@ static volatile sig_atomic_t g_chld_code = 0;
 static volatile sig_atomic_t g_chld_status = 0;
 static volatile sig_atomic_t g_simple_calls = 0;
 
+static volatile sig_atomic_t g_delivery_check = 0;
+static volatile unsigned int g_delivery_good = 0;
+static volatile unsigned int g_delivery_bad = 0;
+
+static void delivery_check_mask(int which) {
+    uint64_t mask = 0;
+    (void)syscall(SYS_rt_sigprocmask, SIG_BLOCK, 0, &mask, 8);
+    int usr1 = (int)((mask >> (SIGUSR1 - 1)) & 1ULL);
+    int usr2 = (int)((mask >> (SIGUSR2 - 1)) & 1ULL);
+    if ((which == 0 && usr1 == 1 && usr2 == 0) ||
+        (which == 1 && usr1 == 0 && usr2 == 1)) {
+        __atomic_fetch_add(&g_delivery_good, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&g_delivery_bad, 1, __ATOMIC_RELAXED);
+    }
+}
+
 static void chld_info_handler(int sig, siginfo_t *si, void *uctx) {
     (void)sig;
     (void)uctx;
     g_chld_calls++;
+    if (__atomic_load_n(&g_delivery_check, __ATOMIC_RELAXED)) delivery_check_mask(0);
     if (si) {
         g_chld_pid = (int)si->si_pid;
         g_chld_code = (int)si->si_code;
@@ -105,6 +124,7 @@ static void chld_info_handler(int sig, siginfo_t *si, void *uctx) {
 static void chld_simple_handler(int sig) {
     (void)sig;
     g_simple_calls++;
+    if (__atomic_load_n(&g_delivery_check, __ATOMIC_RELAXED)) delivery_check_mask(1);
 }
 
 struct raw_ksa {
@@ -156,6 +176,20 @@ static int kernel_matches_user_action(const struct sigaction *q) {
     int k_usr1 = (k.mask & (1ULL << (SIGUSR1 - 1))) != 0;
     int k_usr2 = (k.mask & (1ULL << (SIGUSR2 - 1))) != 0;
     return q_usr1 == k_usr1 && q_usr2 == k_usr2;
+}
+
+static int chld_action_kind(const struct sigaction *q) {
+    int usr1 = sigismember((sigset_t *)&q->sa_mask, SIGUSR1) == 1;
+    int usr2 = sigismember((sigset_t *)&q->sa_mask, SIGUSR2) == 1;
+    if (q->sa_sigaction == chld_info_handler && (q->sa_flags & SA_SIGINFO) &&
+        (q->sa_flags & SA_RESTART) && usr1 && !usr2) {
+        return 0;
+    }
+    if (q->sa_handler == chld_simple_handler && !(q->sa_flags & SA_SIGINFO) && !usr1) {
+        if ((q->sa_flags & SA_RESTART) && usr2) return 1;
+        if (!(q->sa_flags & SA_RESTART) && !usr2) return 2;
+    }
+    return -1;
 }
 
 typedef struct {
@@ -2669,6 +2703,478 @@ static int mode_reservation_owner(void) {
     return 0;
 }
 
+
+static volatile sig_atomic_t g_delivery_stop = 0;
+
+static void *delivery_receiver_thread(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_delivery_stop, __ATOMIC_ACQUIRE)) {
+        pthread_kill(pthread_self(), SIGCHLD);
+    }
+    return NULL;
+}
+
+static int mode_sigchld_delivery(void) {
+    struct sigaction a, b;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    sigaddset(&b.sa_mask, SIGUSR2);
+    if (sigaction(SIGCHLD, &a, NULL) != 0) return 2;
+    g_delivery_good = 0;
+    g_delivery_bad = 0;
+    __atomic_store_n(&g_delivery_check, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_delivery_stop, 0, __ATOMIC_RELEASE);
+    pthread_t r1, r2;
+    if (pthread_create(&r1, NULL, delivery_receiver_thread, NULL) != 0) return 3;
+    if (pthread_create(&r2, NULL, delivery_receiver_thread, NULL) != 0) return 3;
+    volatile int install_fail = 0;
+    volatile int old_bad = 0;
+    for (int i = 0; i < 30000; i++) {
+        const struct sigaction *sa = (i & 1) ? &a : &b;
+        struct sigaction prev;
+        memset(&prev, 0, sizeof(prev));
+        if (sigaction(SIGCHLD, sa, &prev) != 0) install_fail++;
+        else if (chld_action_kind(&prev) < 0) old_bad++;
+        if ((i & 63) == 0) sched_yield();
+    }
+    __atomic_store_n(&g_delivery_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(r1, NULL);
+    pthread_join(r2, NULL);
+    __atomic_store_n(&g_delivery_check, 0, __ATOMIC_RELEASE);
+    struct sigaction q;
+    memset(&q, 0, sizeof(q));
+    int final_match = 0;
+    if (sigaction(SIGCHLD, NULL, &q) == 0 && chld_action_kind(&q) >= 0 &&
+        kernel_matches_user_action(&q)) {
+        final_match = 1;
+    }
+    unsigned int good = __atomic_load_n(&g_delivery_good, __ATOMIC_RELAXED);
+    unsigned int bad = __atomic_load_n(&g_delivery_bad, __ATOMIC_RELAXED);
+    printf("sigchlddelivery checked_nonzero=%d bad_zero=%d install_fail_zero=%d old_bad_zero=%d final_match=%d\n",
+           good > 0 ? 1 : 0, bad == 0 ? 1 : 0, install_fail == 0 ? 1 : 0,
+           old_bad == 0 ? 1 : 0, final_match);
+    return 0;
+}
+
+static volatile sig_atomic_t g_rec_stop = 0;
+static volatile sig_atomic_t g_rec_calls = 0;
+static volatile sig_atomic_t g_rec_install_fail = 0;
+static volatile sig_atomic_t g_rec_checking = 0;
+static pthread_t g_rec_target;
+static struct sigaction g_rec_c;
+
+static void rec_segv_handler(int sig) {
+    (void)sig;
+    if (__atomic_load_n(&g_rec_checking, __ATOMIC_ACQUIRE)) return;
+    __atomic_fetch_add(&g_rec_calls, 1, __ATOMIC_RELAXED);
+    if (sigaction(SIGCHLD, &g_rec_c, NULL) != 0) {
+        __atomic_fetch_add(&g_rec_install_fail, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void *rec_segv_sender(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_rec_stop, __ATOMIC_ACQUIRE)) {
+        pthread_kill(g_rec_target, SIGSEGV);
+        sched_yield();
+    }
+    return NULL;
+}
+
+static int mode_sigchld_recursive(void) {
+    struct sigaction a, b, c, segv;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    sigaddset(&b.sa_mask, SIGUSR2);
+    memset(&c, 0, sizeof(c));
+    c.sa_handler = chld_simple_handler;
+    c.sa_flags = 0;
+    sigemptyset(&c.sa_mask);
+    g_rec_c = c;
+    if (sigaction(SIGCHLD, &a, NULL) != 0) return 2;
+    memset(&segv, 0, sizeof(segv));
+    segv.sa_handler = rec_segv_handler;
+    segv.sa_flags = SA_RESTART;
+    sigemptyset(&segv.sa_mask);
+    if (sigaction(SIGSEGV, &segv, NULL) != 0) return 3;
+    g_rec_target = pthread_self();
+    __atomic_store_n(&g_rec_calls, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rec_install_fail, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rec_checking, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rec_stop, 0, __ATOMIC_RELEASE);
+    pthread_t sender;
+    if (pthread_create(&sender, NULL, rec_segv_sender, NULL) != 0) return 4;
+    volatile int install_fail = 0;
+    volatile int old_bad = 0;
+    volatile int mismatch = 0;
+    for (int i = 0; i < 20000; i++) {
+        const struct sigaction *sa = (i & 1) ? &a : &b;
+        struct sigaction prev;
+        memset(&prev, 0, sizeof(prev));
+        if (sigaction(SIGCHLD, sa, &prev) != 0) install_fail++;
+        else if (chld_action_kind(&prev) < 0) old_bad++;
+        __atomic_store_n(&g_rec_checking, 1, __ATOMIC_RELEASE);
+        struct sigaction q;
+        memset(&q, 0, sizeof(q));
+        int qrc = sigaction(SIGCHLD, NULL, &q);
+        int kk = chld_action_kind(&q);
+        int km = kernel_matches_user_action(&q);
+        __atomic_store_n(&g_rec_checking, 0, __ATOMIC_RELEASE);
+        if (qrc != 0 || kk < 0 || !km) mismatch++;
+        if ((i & 63) == 0) sched_yield();
+    }
+    __atomic_store_n(&g_rec_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(sender, NULL);
+    __atomic_store_n(&g_rec_checking, 1, __ATOMIC_RELEASE);
+    struct sigaction q;
+    memset(&q, 0, sizeof(q));
+    int final_match = 0;
+    if (sigaction(SIGCHLD, NULL, &q) == 0 && chld_action_kind(&q) >= 0 &&
+        kernel_matches_user_action(&q)) {
+        final_match = 1;
+    }
+    __atomic_store_n(&g_rec_checking, 0, __ATOMIC_RELEASE);
+    printf("sigchldrecursive calls_nonzero=%d install_fail_zero=%d old_bad_zero=%d mismatch_zero=%d final_match=%d\n",
+           __atomic_load_n(&g_rec_calls, __ATOMIC_RELAXED) > 0 ? 1 : 0,
+           install_fail == 0 ? 1 : 0, old_bad == 0 ? 1 : 0,
+           mismatch == 0 ? 1 : 0, final_match);
+    return 0;
+}
+
+static volatile int g_vfork_child_before = -1;
+static volatile int g_vfork_child_install = -1;
+static volatile int g_vfork_child_after = -1;
+static volatile int g_vfork_stress_query = -1;
+static volatile int g_vfork_stress_install = -1;
+static volatile int g_vfork_stress_after = -1;
+
+static int mode_sigchld_vfork(void) {
+    (void)getpid();
+    struct sigaction a, b;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    sigaddset(&b.sa_mask, SIGUSR2);
+    if (sigaction(SIGCHLD, &a, NULL) != 0) return 2;
+    pid_t c = vfork();
+    if (c == 0) {
+        struct sigaction q;
+        memset(&q, 0, sizeof(q));
+        if (sigaction(SIGCHLD, NULL, &q) == 0) g_vfork_child_before = chld_action_kind(&q);
+        g_vfork_child_install = sigaction(SIGCHLD, &b, NULL);
+        memset(&q, 0, sizeof(q));
+        if (sigaction(SIGCHLD, NULL, &q) == 0) g_vfork_child_after = chld_action_kind(&q);
+        _exit(0);
+    }
+    int st = 0;
+    if (c > 0) (void)waitpid(c, &st, 0);
+    struct sigaction q;
+    memset(&q, 0, sizeof(q));
+    int pk = -1;
+    if (sigaction(SIGCHLD, NULL, &q) == 0) pk = chld_action_kind(&q);
+    int match = (pk >= 0 && kernel_matches_user_action(&q)) ? 1 : 0;
+    printf("sigchldvfork child_before=%d child_install_zero=%d child_after=%d parent_kind=%d parent_match=%d\n",
+           g_vfork_child_before, g_vfork_child_install == 0 ? 1 : 0,
+           g_vfork_child_after, pk, match);
+    return 0;
+}
+
+static volatile sig_atomic_t g_vf_stress_stop = 0;
+static volatile unsigned int g_vf_writer_iters = 0;
+static volatile unsigned int g_vf_writer_bad = 0;
+
+static void *vfork_parent_writer(void *arg) {
+    (void)arg;
+    struct sigaction a, b;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    sigaddset(&b.sa_mask, SIGUSR2);
+    for (;;) {
+        if (__atomic_load_n(&g_vf_stress_stop, __ATOMIC_ACQUIRE)) break;
+        unsigned int i = __atomic_fetch_add(&g_vf_writer_iters, 1, __ATOMIC_RELAXED);
+        const struct sigaction *sa = (i & 1u) ? &a : &b;
+        struct sigaction prev;
+        memset(&prev, 0, sizeof(prev));
+        if (sigaction(SIGCHLD, sa, &prev) != 0 || chld_action_kind(&prev) < 0) {
+            __atomic_fetch_add(&g_vf_writer_bad, 1, __ATOMIC_RELAXED);
+        }
+        if ((i & 31u) == 0) sched_yield();
+    }
+    return NULL;
+}
+
+static int mode_sigchld_vfork_stress(void) {
+    (void)getpid();
+    struct sigaction a, b, c;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    sigaddset(&b.sa_mask, SIGUSR2);
+    memset(&c, 0, sizeof(c));
+    c.sa_handler = chld_simple_handler;
+    c.sa_flags = 0;
+    sigemptyset(&c.sa_mask);
+    if (sigaction(SIGCHLD, &a, NULL) != 0) return 2;
+    __atomic_store_n(&g_vf_stress_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vf_writer_iters, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vf_writer_bad, 0, __ATOMIC_RELEASE);
+    pthread_t writer;
+    if (pthread_create(&writer, NULL, vfork_parent_writer, NULL) != 0) return 3;
+    volatile int child_bad = 0;
+    for (int round = 0; round < 30; round++) {
+        g_vfork_stress_query = -1;
+        g_vfork_stress_install = -1;
+        g_vfork_stress_after = -1;
+        pid_t cpid = vfork();
+        if (cpid == 0) {
+            struct sigaction q;
+            memset(&q, 0, sizeof(q));
+            if (sigaction(SIGCHLD, NULL, &q) == 0) g_vfork_stress_query = chld_action_kind(&q);
+            g_vfork_stress_install = sigaction(SIGCHLD, &c, NULL);
+            memset(&q, 0, sizeof(q));
+            if (sigaction(SIGCHLD, NULL, &q) == 0) g_vfork_stress_after = chld_action_kind(&q);
+            _exit(0);
+        }
+        int st = 0;
+        if (cpid > 0) (void)waitpid(cpid, &st, 0);
+        if (g_vfork_stress_query < 0 || g_vfork_stress_query > 1 ||
+            g_vfork_stress_install != 0 || g_vfork_stress_after != 2) {
+            child_bad++;
+        }
+    }
+    __atomic_store_n(&g_vf_stress_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(writer, NULL);
+    struct sigaction q;
+    memset(&q, 0, sizeof(q));
+    int final_match = 0;
+    if (sigaction(SIGCHLD, NULL, &q) == 0 && chld_action_kind(&q) >= 0 &&
+        chld_action_kind(&q) <= 1 && kernel_matches_user_action(&q)) {
+        final_match = 1;
+    }
+    unsigned int iters = __atomic_load_n(&g_vf_writer_iters, __ATOMIC_RELAXED);
+    unsigned int wbad = __atomic_load_n(&g_vf_writer_bad, __ATOMIC_RELAXED);
+    printf("sigchldvforkstress rounds=30 child_bad=%d writer_bad_zero=%d writer_done_nonzero=%d final_match=%d\n",
+           child_bad, wbad == 0 ? 1 : 0, iters > 0 ? 1 : 0, final_match);
+    return 0;
+}
+
+static sigjmp_buf g_badptr_jmp;
+static volatile sig_atomic_t g_badptr_segv_calls = 0;
+static volatile int g_waiter_rc = -2;
+static volatile int g_waiter_errno = 0;
+
+static void badptr_segv_handler(int sig) {
+    (void)sig;
+    __atomic_fetch_add(&g_badptr_segv_calls, 1, __ATOMIC_RELAXED);
+    siglongjmp(g_badptr_jmp, 1);
+}
+
+static void *badptr_waiter_thread(void *arg) {
+    (void)arg;
+    errno = 0;
+    int rc = sigaction(SIGCHLD, NULL, NULL);
+    int e = errno;
+    g_waiter_rc = rc;
+    g_waiter_errno = e;
+    return NULL;
+}
+
+static int mode_sigchld_badptr(void) {
+    struct sigaction a, b, segv, q;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = chld_info_handler;
+    a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&a.sa_mask);
+    sigaddset(&a.sa_mask, SIGUSR1);
+    memset(&b, 0, sizeof(b));
+    b.sa_handler = chld_simple_handler;
+    b.sa_flags = SA_RESTART;
+    sigemptyset(&b.sa_mask);
+    sigaddset(&b.sa_mask, SIGUSR2);
+    memset(&segv, 0, sizeof(segv));
+    segv.sa_handler = badptr_segv_handler;
+    segv.sa_flags = SA_RESTART;
+    sigemptyset(&segv.sa_mask);
+    if (sigaction(SIGSEGV, &segv, NULL) != 0) return 2;
+    if (sigaction(SIGCHLD, &a, NULL) != 0) return 3;
+    __atomic_store_n(&g_badptr_segv_calls, 0, __ATOMIC_RELEASE);
+    errno = 0;
+    int jumped = 0;
+    int rc = -2;
+    int err = 0;
+    if (sigsetjmp(g_badptr_jmp, 1) == 0) {
+        errno = 0;
+        rc = sigaction(SIGCHLD, &b, (struct sigaction *)1);
+        err = errno;
+    } else {
+        jumped = 1;
+    }
+    g_waiter_rc = -2;
+    g_waiter_errno = 0;
+    pthread_t waiter;
+    if (pthread_create(&waiter, NULL, badptr_waiter_thread, NULL) != 0) return 4;
+    int done = 0;
+    for (unsigned long i = 0; i < 40000000UL; i++) {
+        if (__atomic_load_n(&g_waiter_rc, __ATOMIC_ACQUIRE) != -2) {
+            done = 1;
+            break;
+        }
+        if ((i & 0xffffUL) == 0) sched_yield();
+    }
+    if (!done) {
+        printf("sigchldbadptr jumped=%d rc=%d errno=%d eofault=%d waiter_done=0 waiter_hung=1 segv_calls_nonzero=%d\n",
+               jumped, rc, err, (rc == -1 && err == EFAULT) ? 1 : 0,
+               __atomic_load_n(&g_badptr_segv_calls, __ATOMIC_RELAXED) > 0 ? 1 : 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    if (!jumped) pthread_join(waiter, NULL);
+    int waiter_ok = (g_waiter_rc == 0 && g_waiter_errno == 0) ? 1 : 0;
+    memset(&q, 0, sizeof(q));
+    int qrc = jumped ? -1 : sigaction(SIGCHLD, NULL, &q);
+    int installed = (!jumped && qrc == 0 && chld_action_kind(&q) == 1 &&
+                     kernel_matches_user_action(&q)) ? 1 : 0;
+    int bad_act_ok = 0;
+    int bad_old_ok = 0;
+    int after_bad_ok = 0;
+    if (!jumped) {
+        struct sigaction prev;
+        memset(&prev, 0, sizeof(prev));
+        errno = 0;
+        int br = sigaction(SIGCHLD, (struct sigaction *)1, &prev);
+        int be = errno;
+        memset(&q, 0, sizeof(q));
+        int q2 = sigaction(SIGCHLD, NULL, &q);
+        bad_act_ok = (br == -1 && be == EFAULT && q2 == 0 && chld_action_kind(&q) == 1 &&
+                      kernel_matches_user_action(&q)) ? 1 : 0;
+        errno = 0;
+        int orc = sigaction(SIGCHLD, NULL, (struct sigaction *)1);
+        int oe = errno;
+        memset(&q, 0, sizeof(q));
+        int q3 = sigaction(SIGCHLD, NULL, &q);
+        bad_old_ok = (orc == -1 && oe == EFAULT && q3 == 0 && chld_action_kind(&q) == 1 &&
+                      kernel_matches_user_action(&q)) ? 1 : 0;
+        errno = 0;
+        long hr = syscall(SYS_rt_sigaction, SIGCHLD, 0, (struct raw_ksa *)1, 8);
+        int he = errno;
+        bad_old_ok = bad_old_ok && hr == -1 && he == EFAULT;
+        memset(&q, 0, sizeof(q));
+        int q4 = sigaction(SIGCHLD, NULL, &q);
+        after_bad_ok = (q4 == 0 && chld_action_kind(&q) == 1 &&
+                        kernel_matches_user_action(&q)) ? 1 : 0;
+    }
+    printf("sigchldbadptr jumped=%d rc=%d errno=%d eofault=%d waiter_done=1 waiter_ok=%d installed=%d bad_act_ok=%d bad_old_ok=%d after_bad_ok=%d segv_calls=%d\n",
+           jumped, rc, err, (rc == -1 && err == EFAULT) ? 1 : 0, waiter_ok,
+           installed, bad_act_ok, bad_old_ok, after_bad_ok,
+           (int)__atomic_load_n(&g_badptr_segv_calls, __ATOMIC_RELAXED));
+    return 0;
+}
+
+static int mode_history_recent_local(void) {
+    (void)getpid();
+    sigset_t block, oldmask, waitmask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &block, &oldmask) != 0) return 2;
+    waitmask = oldmask;
+    sigdelset(&waitmask, SIGCHLD);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = chld_info_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, NULL) != 0) return 3;
+    struct child_info dummy = {0, 0};
+    pid_t dummy_real = 0;
+    if (spawn_clone_report_child(0, &dummy, &dummy_real) < 0) return 4;
+    int st = 0;
+    if (waitpid(dummy_real, &st, 0) != dummy_real) return 5;
+    errno = 0;
+    (void)getpgid(dummy.vpid);
+    struct child_info target = {0, 0};
+    pid_t target_real = 0;
+    if (spawn_clone_report_child(0, &target, &target_real) < 0) return 6;
+    if (waitpid(target_real, &st, 0) != target_real) return 7;
+    errno = 0;
+    (void)getpgid(target.vpid);
+    const char *shm_path = getenv("TEAR_SHM_PATH");
+    if (!shm_path || !shm_path[0]) return 8;
+    int sfd = open(shm_path, O_RDWR);
+    if (sfd < 0) return 9;
+    unsigned char *shm = (unsigned char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    close(sfd);
+    if (shm == MAP_FAILED) return 10;
+    pid_t helper = fork();
+    if (helper == 0) {
+        uint32_t *idx = (uint32_t *)(shm + 3024);
+        uint64_t *hist = (uint64_t *)(shm + 2000);
+        uint64_t packed = ((uint64_t)4243u << 32) | (uint64_t)(uint32_t)target_real;
+        __atomic_store_n(&hist[0], packed, __ATOMIC_RELEASE);
+        __atomic_store_n(idx, 1, __ATOMIC_SEQ_CST);
+        _exit(0);
+    }
+    int hst = 0;
+    if (helper > 0) (void)waitpid(helper, &hst, 0);
+    (void)munmap(shm, 4096);
+    siginfo_t tmp;
+    struct timespec zero = {0, 0};
+    while (sigtimedwait(&block, &tmp, &zero) == SIGCHLD) {}
+    pid_t self_real = proc_thread_self_pid();
+    if (self_real <= 0 || target_real <= 0) return 11;
+    siginfo_t fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.si_signo = SIGCHLD;
+    fake.si_code = CLD_EXITED;
+    fake.si_pid = target_real;
+    fake.si_uid = getuid();
+    fake.si_status = 0;
+    if (syscall(SYS_rt_sigqueueinfo, self_real, SIGCHLD, &fake) != 0) return 12;
+    g_chld_calls = 0;
+    g_chld_pid = 0;
+    while (g_chld_calls == 0) {
+        errno = 0;
+        if (sigsuspend(&waitmask) != -1 || errno != EINTR) break;
+    }
+    printf("historylocal dummy_vpid=%d child_vpid=%d hpid=%d match_local=%d match_shared=%d\n",
+           (int)dummy.vpid, (int)target.vpid, (int)g_chld_pid,
+           g_chld_pid == target.vpid ? 1 : 0, g_chld_pid == 4243 ? 1 : 0);
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--child") == 0) {
         printf("child_vpid=%d child_vppid=%d\n", (int)getpid(), (int)getppid());
@@ -2709,6 +3215,12 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "setsid-moved")) return mode_setsid_moved_group();
     if (!strcmp(m, "spawn-large-env")) return mode_spawn_large_env(argc, argv);
     if (!strcmp(m, "reservation-owner")) return mode_reservation_owner();
+    if (!strcmp(m, "sigchld-delivery")) return mode_sigchld_delivery();
+    if (!strcmp(m, "sigchld-recursive")) return mode_sigchld_recursive();
+    if (!strcmp(m, "sigchld-vfork")) return mode_sigchld_vfork();
+    if (!strcmp(m, "sigchld-vfork-stress")) return mode_sigchld_vfork_stress();
+    if (!strcmp(m, "sigchld-badptr")) return mode_sigchld_badptr();
+    if (!strcmp(m, "history-recent-local")) return mode_history_recent_local();
     printf("unknown mode\n");
     return 2;
 }
@@ -3953,4 +4465,99 @@ fn det_pid_map_keeps_live_reservation() {
     );
     assert_eq!(field(line, "orphan_echild"), "1", "line: {line}");
     assert_eq!(field(line, "orphan_raw"), "0", "line: {line}");
+}
+
+#[test]
+fn det_sigchld_delivery_sees_kernel_mask_for_dispatched_action() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-delivery");
+    let second = run_det(&bin, "sigchld-delivery");
+    assert_eq!(
+        first, second,
+        "sigchld delivery probe must be deterministic"
+    );
+    let needle = "sigchlddelivery checked_nonzero=1 bad_zero=1 install_fail_zero=1 old_bad_zero=1 final_match=1";
+    assert!(
+        first.contains(needle),
+        "sigchld delivery probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_recursive_sigsegv_install_stays_consistent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-recursive");
+    let second = run_det(&bin, "sigchld-recursive");
+    assert_eq!(
+        first, second,
+        "sigchld recursive probe must be deterministic"
+    );
+    let needle = "sigchldrecursive calls_nonzero=1 install_fail_zero=1 old_bad_zero=1 mismatch_zero=1 final_match=1";
+    assert!(
+        first.contains(needle),
+        "sigchld recursive probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn det_sigchld_vfork_child_does_not_mutate_parent_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-vfork");
+    let second = run_det(&bin, "sigchld-vfork");
+    assert_eq!(first, second, "sigchld vfork probe must be deterministic");
+    let needle = "sigchldvfork child_before=0 child_install_zero=1 child_after=1 parent_kind=0 parent_match=1";
+    assert!(
+        first.contains(needle),
+        "sigchld vfork probe missing {needle:?}; full output:\n{first}"
+    );
+    let first = run_det(&bin, "sigchld-vfork-stress");
+    let second = run_det(&bin, "sigchld-vfork-stress");
+    assert_eq!(
+        first, second,
+        "sigchld vfork stress probe must be deterministic"
+    );
+    let needle = "sigchldvforkstress rounds=30 child_bad=0 writer_bad_zero=1 writer_done_nonzero=1 final_match=1";
+    assert!(
+        first.contains(needle),
+        "sigchld vfork stress probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_bad_pointer_and_siglongjmp_do_not_leak_writer_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "sigchld-badptr");
+    let second = run_det(&bin, "sigchld-badptr");
+    assert_eq!(
+        first, second,
+        "sigchld bad pointer probe must be deterministic"
+    );
+    let needle = "sigchldbadptr jumped=0 rc=-1 errno=14 eofault=1 waiter_done=1 waiter_ok=1 installed=1 bad_act_ok=1 bad_old_ok=1 after_bad_ok=1 segv_calls=0";
+    assert!(
+        first.contains(needle),
+        "sigchld bad pointer probe missing {needle:?}; full output:\n{first}"
+    );
+}
+
+#[test]
+fn det_sigchld_history_prefers_newer_local_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let first = run_det(&bin, "history-recent-local");
+    let second = run_det(&bin, "history-recent-local");
+    assert_eq!(
+        first, second,
+        "history recent local probe must be deterministic"
+    );
+    let needle =
+        "historylocal dummy_vpid=4243 child_vpid=4244 hpid=4244 match_local=1 match_shared=0";
+    assert!(
+        first.contains(needle),
+        "history recent local probe missing {needle:?}; full output:\n{first}"
+    );
 }

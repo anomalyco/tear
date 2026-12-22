@@ -3470,9 +3470,20 @@ static void local_pid_history_sync_gen(void) {
 static void pid_history_record(pid_t real_pid, pid_t virt_pid) {
     if (!g_shm || real_pid <= 0 || virt_pid <= 0) return;
     uint64_t packed = pack_pid_map_entry((uint32_t)real_pid, (uint32_t)virt_pid);
-    uint32_t shared_seq = __atomic_fetch_add(&g_shm->pid_history_idx, 1, __ATOMIC_SEQ_CST);
-    uint32_t slot = shared_seq % TEAR_SHM_PID_HISTORY_LEN;
-    __atomic_store_n((uint64_t *)&g_shm->pid_history[slot], packed, __ATOMIC_RELEASE);
+    // Publish the slot before advancing the index. Readers load the index
+    // first and never scan a slot whose publication has not completed. The
+    // CAS retry is lock-free and reentrant, so a signal handler recording
+    // history during another record cannot deadlock or publish stale data.
+    uint32_t shared_seq = 0;
+    for (;;) {
+        shared_seq = __atomic_load_n(&g_shm->pid_history_idx, __ATOMIC_ACQUIRE);
+        uint32_t slot = shared_seq % TEAR_SHM_PID_HISTORY_LEN;
+        __atomic_store_n((uint64_t *)&g_shm->pid_history[slot], packed, __ATOMIC_RELEASE);
+        if (__atomic_compare_exchange_n(&g_shm->pid_history_idx, &shared_seq, shared_seq + 1,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
     local_pid_history_sync_gen();
     uint64_t lidx = __atomic_fetch_add(&g_local_pid_history_idx, 1, __ATOMIC_SEQ_CST);
     tear_local_hist_slot_t *ls =
@@ -6293,31 +6304,390 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
 // ---------------- Signal & pthread Interceptors ----------------
 static int g_sigsys_installed = 0;
 
-// The app's SIGCHLD action is installed under this trampoline so an
+// The app's SIGCHLD action is installed under a per-slot trampoline so an
 // SA_SIGINFO handler sees the virtual pid for children in pid_map rather
-// than the host pid. sigaction() below keeps immutable snapshots of the
-// original action and publishes the active one with a release store; readers
-// take a lock-free seqlock snapshot of one slot. No locks are held across
-// writes, so a signal handler that calls sigaction, a nested signal, or a
-// fork child can never inherit a held lock.
-#define TEAR_SIGCHLD_SLOTS 64
+// than the host pid. Each slot has its own trampoline entry point, and the
+// trampoline pointer plus the matching kernel flags and mask are installed
+// in one sigaction call, so a delivered signal cannot pair one action's
+// handler with another action's kernel flags or mask. Repeated installs of
+// the same action reuse the existing slot without rewriting it. Writers
+// serialize through an owner-aware recursive lock; readers and signal
+// handlers never block on a lock. Shared-VM children bypass this state.
+#define TEAR_SIGCHLD_SLOTS 128
 typedef struct {
-    volatile uint32_t busy;
-    volatile uint32_t ver;
     struct sigaction act;
-    volatile sig_atomic_t wrapped;
+    volatile uint32_t refs;
+    volatile uint32_t ver;
 } tear_sigchld_slot_t;
 
 static tear_sigchld_slot_t g_sigchld_slots[TEAR_SIGCHLD_SLOTS];
-static volatile uint64_t g_sigchld_pub = 0;
+static uint8_t g_sigchld_slot_busy[TEAR_SIGCHLD_SLOTS];
+static int g_sigchld_kernel_slot = -1;
 static volatile uint32_t g_sigchld_ticket = 0;
-// Writer serialization for concurrent sigaction(SIGCHLD) calls so the
-// published app snapshot and kernel disposition always correspond and old
-// action returns are linearizable. The owner word packs (real pid, tid):
-// same-thread recursion succeeds, another process (fork child) resets the
-// inherited private copy, and another thread waits briefly. Signals stay
-// blocked on the acquiring thread except SIGSYS/SIGSEGV, so a signal does
-// not execute this path concurrently on the same thread.
+static volatile pid_t g_sigchld_owner_pid = 0;
+
+static void det_sigchld_dispatch_idx(int idx, int sig, siginfo_t *info, void *uctx);
+#define TEAR_SIGCHLD_TRAMP(n) \
+    static void det_sigchld_tramp_##n(int sig, siginfo_t *info, void *uctx) { \
+        det_sigchld_dispatch_idx((n), sig, info, uctx); \
+    }
+TEAR_SIGCHLD_TRAMP(0)
+TEAR_SIGCHLD_TRAMP(1)
+TEAR_SIGCHLD_TRAMP(2)
+TEAR_SIGCHLD_TRAMP(3)
+TEAR_SIGCHLD_TRAMP(4)
+TEAR_SIGCHLD_TRAMP(5)
+TEAR_SIGCHLD_TRAMP(6)
+TEAR_SIGCHLD_TRAMP(7)
+TEAR_SIGCHLD_TRAMP(8)
+TEAR_SIGCHLD_TRAMP(9)
+TEAR_SIGCHLD_TRAMP(10)
+TEAR_SIGCHLD_TRAMP(11)
+TEAR_SIGCHLD_TRAMP(12)
+TEAR_SIGCHLD_TRAMP(13)
+TEAR_SIGCHLD_TRAMP(14)
+TEAR_SIGCHLD_TRAMP(15)
+TEAR_SIGCHLD_TRAMP(16)
+TEAR_SIGCHLD_TRAMP(17)
+TEAR_SIGCHLD_TRAMP(18)
+TEAR_SIGCHLD_TRAMP(19)
+TEAR_SIGCHLD_TRAMP(20)
+TEAR_SIGCHLD_TRAMP(21)
+TEAR_SIGCHLD_TRAMP(22)
+TEAR_SIGCHLD_TRAMP(23)
+TEAR_SIGCHLD_TRAMP(24)
+TEAR_SIGCHLD_TRAMP(25)
+TEAR_SIGCHLD_TRAMP(26)
+TEAR_SIGCHLD_TRAMP(27)
+TEAR_SIGCHLD_TRAMP(28)
+TEAR_SIGCHLD_TRAMP(29)
+TEAR_SIGCHLD_TRAMP(30)
+TEAR_SIGCHLD_TRAMP(31)
+TEAR_SIGCHLD_TRAMP(32)
+TEAR_SIGCHLD_TRAMP(33)
+TEAR_SIGCHLD_TRAMP(34)
+TEAR_SIGCHLD_TRAMP(35)
+TEAR_SIGCHLD_TRAMP(36)
+TEAR_SIGCHLD_TRAMP(37)
+TEAR_SIGCHLD_TRAMP(38)
+TEAR_SIGCHLD_TRAMP(39)
+TEAR_SIGCHLD_TRAMP(40)
+TEAR_SIGCHLD_TRAMP(41)
+TEAR_SIGCHLD_TRAMP(42)
+TEAR_SIGCHLD_TRAMP(43)
+TEAR_SIGCHLD_TRAMP(44)
+TEAR_SIGCHLD_TRAMP(45)
+TEAR_SIGCHLD_TRAMP(46)
+TEAR_SIGCHLD_TRAMP(47)
+TEAR_SIGCHLD_TRAMP(48)
+TEAR_SIGCHLD_TRAMP(49)
+TEAR_SIGCHLD_TRAMP(50)
+TEAR_SIGCHLD_TRAMP(51)
+TEAR_SIGCHLD_TRAMP(52)
+TEAR_SIGCHLD_TRAMP(53)
+TEAR_SIGCHLD_TRAMP(54)
+TEAR_SIGCHLD_TRAMP(55)
+TEAR_SIGCHLD_TRAMP(56)
+TEAR_SIGCHLD_TRAMP(57)
+TEAR_SIGCHLD_TRAMP(58)
+TEAR_SIGCHLD_TRAMP(59)
+TEAR_SIGCHLD_TRAMP(60)
+TEAR_SIGCHLD_TRAMP(61)
+TEAR_SIGCHLD_TRAMP(62)
+TEAR_SIGCHLD_TRAMP(63)
+TEAR_SIGCHLD_TRAMP(64)
+TEAR_SIGCHLD_TRAMP(65)
+TEAR_SIGCHLD_TRAMP(66)
+TEAR_SIGCHLD_TRAMP(67)
+TEAR_SIGCHLD_TRAMP(68)
+TEAR_SIGCHLD_TRAMP(69)
+TEAR_SIGCHLD_TRAMP(70)
+TEAR_SIGCHLD_TRAMP(71)
+TEAR_SIGCHLD_TRAMP(72)
+TEAR_SIGCHLD_TRAMP(73)
+TEAR_SIGCHLD_TRAMP(74)
+TEAR_SIGCHLD_TRAMP(75)
+TEAR_SIGCHLD_TRAMP(76)
+TEAR_SIGCHLD_TRAMP(77)
+TEAR_SIGCHLD_TRAMP(78)
+TEAR_SIGCHLD_TRAMP(79)
+TEAR_SIGCHLD_TRAMP(80)
+TEAR_SIGCHLD_TRAMP(81)
+TEAR_SIGCHLD_TRAMP(82)
+TEAR_SIGCHLD_TRAMP(83)
+TEAR_SIGCHLD_TRAMP(84)
+TEAR_SIGCHLD_TRAMP(85)
+TEAR_SIGCHLD_TRAMP(86)
+TEAR_SIGCHLD_TRAMP(87)
+TEAR_SIGCHLD_TRAMP(88)
+TEAR_SIGCHLD_TRAMP(89)
+TEAR_SIGCHLD_TRAMP(90)
+TEAR_SIGCHLD_TRAMP(91)
+TEAR_SIGCHLD_TRAMP(92)
+TEAR_SIGCHLD_TRAMP(93)
+TEAR_SIGCHLD_TRAMP(94)
+TEAR_SIGCHLD_TRAMP(95)
+TEAR_SIGCHLD_TRAMP(96)
+TEAR_SIGCHLD_TRAMP(97)
+TEAR_SIGCHLD_TRAMP(98)
+TEAR_SIGCHLD_TRAMP(99)
+TEAR_SIGCHLD_TRAMP(100)
+TEAR_SIGCHLD_TRAMP(101)
+TEAR_SIGCHLD_TRAMP(102)
+TEAR_SIGCHLD_TRAMP(103)
+TEAR_SIGCHLD_TRAMP(104)
+TEAR_SIGCHLD_TRAMP(105)
+TEAR_SIGCHLD_TRAMP(106)
+TEAR_SIGCHLD_TRAMP(107)
+TEAR_SIGCHLD_TRAMP(108)
+TEAR_SIGCHLD_TRAMP(109)
+TEAR_SIGCHLD_TRAMP(110)
+TEAR_SIGCHLD_TRAMP(111)
+TEAR_SIGCHLD_TRAMP(112)
+TEAR_SIGCHLD_TRAMP(113)
+TEAR_SIGCHLD_TRAMP(114)
+TEAR_SIGCHLD_TRAMP(115)
+TEAR_SIGCHLD_TRAMP(116)
+TEAR_SIGCHLD_TRAMP(117)
+TEAR_SIGCHLD_TRAMP(118)
+TEAR_SIGCHLD_TRAMP(119)
+TEAR_SIGCHLD_TRAMP(120)
+TEAR_SIGCHLD_TRAMP(121)
+TEAR_SIGCHLD_TRAMP(122)
+TEAR_SIGCHLD_TRAMP(123)
+TEAR_SIGCHLD_TRAMP(124)
+TEAR_SIGCHLD_TRAMP(125)
+TEAR_SIGCHLD_TRAMP(126)
+TEAR_SIGCHLD_TRAMP(127)
+#undef TEAR_SIGCHLD_TRAMP
+
+static void (*const g_sigchld_tramps[TEAR_SIGCHLD_SLOTS])(int, siginfo_t *, void *) = {
+    det_sigchld_tramp_0,
+    det_sigchld_tramp_1,
+    det_sigchld_tramp_2,
+    det_sigchld_tramp_3,
+    det_sigchld_tramp_4,
+    det_sigchld_tramp_5,
+    det_sigchld_tramp_6,
+    det_sigchld_tramp_7,
+    det_sigchld_tramp_8,
+    det_sigchld_tramp_9,
+    det_sigchld_tramp_10,
+    det_sigchld_tramp_11,
+    det_sigchld_tramp_12,
+    det_sigchld_tramp_13,
+    det_sigchld_tramp_14,
+    det_sigchld_tramp_15,
+    det_sigchld_tramp_16,
+    det_sigchld_tramp_17,
+    det_sigchld_tramp_18,
+    det_sigchld_tramp_19,
+    det_sigchld_tramp_20,
+    det_sigchld_tramp_21,
+    det_sigchld_tramp_22,
+    det_sigchld_tramp_23,
+    det_sigchld_tramp_24,
+    det_sigchld_tramp_25,
+    det_sigchld_tramp_26,
+    det_sigchld_tramp_27,
+    det_sigchld_tramp_28,
+    det_sigchld_tramp_29,
+    det_sigchld_tramp_30,
+    det_sigchld_tramp_31,
+    det_sigchld_tramp_32,
+    det_sigchld_tramp_33,
+    det_sigchld_tramp_34,
+    det_sigchld_tramp_35,
+    det_sigchld_tramp_36,
+    det_sigchld_tramp_37,
+    det_sigchld_tramp_38,
+    det_sigchld_tramp_39,
+    det_sigchld_tramp_40,
+    det_sigchld_tramp_41,
+    det_sigchld_tramp_42,
+    det_sigchld_tramp_43,
+    det_sigchld_tramp_44,
+    det_sigchld_tramp_45,
+    det_sigchld_tramp_46,
+    det_sigchld_tramp_47,
+    det_sigchld_tramp_48,
+    det_sigchld_tramp_49,
+    det_sigchld_tramp_50,
+    det_sigchld_tramp_51,
+    det_sigchld_tramp_52,
+    det_sigchld_tramp_53,
+    det_sigchld_tramp_54,
+    det_sigchld_tramp_55,
+    det_sigchld_tramp_56,
+    det_sigchld_tramp_57,
+    det_sigchld_tramp_58,
+    det_sigchld_tramp_59,
+    det_sigchld_tramp_60,
+    det_sigchld_tramp_61,
+    det_sigchld_tramp_62,
+    det_sigchld_tramp_63,
+    det_sigchld_tramp_64,
+    det_sigchld_tramp_65,
+    det_sigchld_tramp_66,
+    det_sigchld_tramp_67,
+    det_sigchld_tramp_68,
+    det_sigchld_tramp_69,
+    det_sigchld_tramp_70,
+    det_sigchld_tramp_71,
+    det_sigchld_tramp_72,
+    det_sigchld_tramp_73,
+    det_sigchld_tramp_74,
+    det_sigchld_tramp_75,
+    det_sigchld_tramp_76,
+    det_sigchld_tramp_77,
+    det_sigchld_tramp_78,
+    det_sigchld_tramp_79,
+    det_sigchld_tramp_80,
+    det_sigchld_tramp_81,
+    det_sigchld_tramp_82,
+    det_sigchld_tramp_83,
+    det_sigchld_tramp_84,
+    det_sigchld_tramp_85,
+    det_sigchld_tramp_86,
+    det_sigchld_tramp_87,
+    det_sigchld_tramp_88,
+    det_sigchld_tramp_89,
+    det_sigchld_tramp_90,
+    det_sigchld_tramp_91,
+    det_sigchld_tramp_92,
+    det_sigchld_tramp_93,
+    det_sigchld_tramp_94,
+    det_sigchld_tramp_95,
+    det_sigchld_tramp_96,
+    det_sigchld_tramp_97,
+    det_sigchld_tramp_98,
+    det_sigchld_tramp_99,
+    det_sigchld_tramp_100,
+    det_sigchld_tramp_101,
+    det_sigchld_tramp_102,
+    det_sigchld_tramp_103,
+    det_sigchld_tramp_104,
+    det_sigchld_tramp_105,
+    det_sigchld_tramp_106,
+    det_sigchld_tramp_107,
+    det_sigchld_tramp_108,
+    det_sigchld_tramp_109,
+    det_sigchld_tramp_110,
+    det_sigchld_tramp_111,
+    det_sigchld_tramp_112,
+    det_sigchld_tramp_113,
+    det_sigchld_tramp_114,
+    det_sigchld_tramp_115,
+    det_sigchld_tramp_116,
+    det_sigchld_tramp_117,
+    det_sigchld_tramp_118,
+    det_sigchld_tramp_119,
+    det_sigchld_tramp_120,
+    det_sigchld_tramp_121,
+    det_sigchld_tramp_122,
+    det_sigchld_tramp_123,
+    det_sigchld_tramp_124,
+    det_sigchld_tramp_125,
+    det_sigchld_tramp_126,
+    det_sigchld_tramp_127,
+};
+
+static void det_sigchld_slot_read(int idx, struct sigaction *out, bool hold_ref) {
+    tear_sigchld_slot_t *s = &g_sigchld_slots[idx];
+    if (hold_ref) __atomic_fetch_add(&s->refs, 1, __ATOMIC_ACQ_REL);
+    for (;;) {
+        uint32_t v1 = __atomic_load_n(&s->ver, __ATOMIC_ACQUIRE);
+        if (v1 & 1u) {
+#if defined(__x86_64__)
+            __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+            continue;
+        }
+        memcpy(out, &s->act, sizeof(*out));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t v2 = __atomic_load_n(&s->ver, __ATOMIC_ACQUIRE);
+        if (v1 == v2 && !(v2 & 1u)) break;
+    }
+    if (hold_ref) __atomic_fetch_sub(&s->refs, 1, __ATOMIC_ACQ_REL);
+}
+
+static void det_sigchld_dispatch_idx(int idx, int sig, siginfo_t *info, void *uctx) {
+    struct sigaction user;
+    det_sigchld_slot_read(idx, &user, true);
+    siginfo_t translated;
+    const siginfo_t *si = info;
+    if (info) {
+        translated = *info;
+        det_translate_siginfo_pid(&translated);
+        si = &translated;
+    }
+    if (user.sa_flags & SA_SIGINFO) {
+        if (user.sa_sigaction) user.sa_sigaction(sig, (siginfo_t *)si, uctx);
+    } else if (user.sa_handler && user.sa_handler != SIG_DFL && user.sa_handler != SIG_IGN) {
+        user.sa_handler(sig);
+    }
+}
+
+static bool det_sigchld_copy_from_user(void *dst, const void *src, size_t n) {
+    if (!src) return false;
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return false;
+    }
+    memcpy(dst, src, n);
+    tls_fault_guard = prev_guard;
+    return true;
+}
+
+static bool det_sigchld_copy_to_user(void *dst, const void *src, size_t n) {
+    if (!dst) return true;
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return false;
+    }
+    memcpy(dst, src, n);
+    tls_fault_guard = prev_guard;
+    return true;
+}
+
+static int det_sigchld_slot_from_handler(void (*handler)(int, siginfo_t *, void *)) {
+    for (int i = 0; i < TEAR_SIGCHLD_SLOTS; i++) {
+        if (g_sigchld_tramps[i] == handler) return i;
+    }
+    return -1;
+}
+
+static bool det_sigchld_app_from_kernel(const struct sigaction *kern, struct sigaction *app) {
+    if (!(kern->sa_flags & SA_SIGINFO)) return false;
+    int idx = det_sigchld_slot_from_handler(kern->sa_sigaction);
+    if (idx < 0) return false;
+    det_sigchld_slot_read(idx, app, false);
+    return true;
+}
+
+static bool det_sigchld_shared_vm_child(pid_t my_real) {
+    pid_t cached = __atomic_load_n(&g_cached_real_pid, __ATOMIC_ACQUIRE);
+    if (cached > 0) return cached != my_real;
+    pid_t owner = __atomic_load_n(&g_sigchld_owner_pid, __ATOMIC_ACQUIRE);
+    return owner > 0 && owner != my_real;
+}
+
+// Writer serialization for concurrent sigaction(SIGCHLD) calls so slot
+// selection, kernel disposition updates, and old-action returns are
+// linearizable. The owner word packs (real pid, tid): same-thread recursion
+// increments depth, another thread waits with owner-liveness recovery, and a
+// fork child resets its inherited private lock copy. Shared-VM children
+// bypass this state entirely. All signals except SIGSYS stay blocked during
+// the critical section, which touches no user memory and no cancellation
+// point, so faults and asynchronous longjmps cannot leak the lock.
 static volatile uint64_t g_sigchld_wlock = 0;
 static volatile uint32_t g_sigchld_wdepth = 0;
 
@@ -6325,12 +6695,11 @@ static void det_sigchld_lock(void) {
     uint64_t me_pid = (uint64_t)(uint32_t)pid_map_current_real_pid();
     uint64_t me_tid = (uint64_t)(uint32_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
     uint64_t me = (me_pid << 32) | (me_tid & 0xffffffffULL);
+    uint32_t spins = 0;
     for (;;) {
         uint64_t cur = __atomic_load_n(&g_sigchld_wlock, __ATOMIC_ACQUIRE);
         if (cur != 0) {
             if ((cur >> 32) != me_pid) {
-                // Fork child inherited the parent lock word in a private copy;
-                // no other thread exists in the child, so reset it.
                 __atomic_store_n(&g_sigchld_wdepth, 0, __ATOMIC_RELAXED);
                 uint64_t expected = cur;
                 (void)__atomic_compare_exchange_n(&g_sigchld_wlock, &expected, 0,
@@ -6340,6 +6709,18 @@ static void det_sigchld_lock(void) {
             if ((cur & 0xffffffffULL) == (me_tid & 0xffffffffULL)) {
                 __atomic_fetch_add(&g_sigchld_wdepth, 1, __ATOMIC_RELAXED);
                 return;
+            }
+            if ((++spins & 0x3ffu) == 0) {
+                long alive = tear_raw_syscall6(SYS_tgkill, (long)(cur >> 32),
+                                               (long)(uint32_t)cur, 0, 0, 0, 0);
+                if (alive == -ESRCH) {
+                    uint64_t expected = cur;
+                    if (__atomic_compare_exchange_n(&g_sigchld_wlock, &expected, 0,
+                                                    false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                        __atomic_store_n(&g_sigchld_wdepth, 0, __ATOMIC_RELAXED);
+                        continue;
+                    }
+                }
             }
 #if defined(__x86_64__)
             __asm__ volatile("pause" ::: "memory");
@@ -6365,68 +6746,47 @@ static void det_sigchld_unlock(void) {
                                       false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 }
 
-static void det_sigchld_publish(const struct sigaction *act, sig_atomic_t wrapped) {
-    uint32_t start = __atomic_fetch_add(&g_sigchld_ticket, 1, __ATOMIC_RELAXED);
-    int chosen = -1;
-    for (;;) {
-        for (uint32_t n = 0; n < TEAR_SIGCHLD_SLOTS; n++) {
-            uint32_t cand = (start + n) & (TEAR_SIGCHLD_SLOTS - 1u);
-            uint32_t expected = 0;
-            if (__atomic_compare_exchange_n(&g_sigchld_slots[cand].busy, &expected, 1,
-                                            false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                chosen = (int)cand;
-                break;
-            }
-        }
-        if (chosen >= 0) break;
-#if defined(__x86_64__)
-        __asm__ volatile("pause" ::: "memory");
-#elif defined(__aarch64__)
-        __asm__ volatile("yield" ::: "memory");
-#endif
-    }
-    tear_sigchld_slot_t *s = &g_sigchld_slots[chosen];
-    __atomic_fetch_add(&s->ver, 1, __ATOMIC_SEQ_CST);
-    s->act = *act;
-    s->wrapped = wrapped;
-    __atomic_fetch_add(&s->ver, 1, __ATOMIC_SEQ_CST);
-    uint32_t ver = __atomic_load_n(&s->ver, __ATOMIC_RELAXED);
-    uint64_t pub = ((uint64_t)ver << 32) | (uint64_t)(uint32_t)chosen;
-    __atomic_store_n(&g_sigchld_pub, pub, __ATOMIC_RELEASE);
-    __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
+static bool det_sigaction_same(const struct sigaction *a, const struct sigaction *b) {
+    if (a->sa_handler != b->sa_handler) return false;
+    if (a->sa_flags != b->sa_flags) return false;
+    return memcmp(&a->sa_mask, &b->sa_mask, sizeof(sigset_t)) == 0;
 }
 
-static void det_sigchld_snapshot(struct sigaction *act, sig_atomic_t *wrapped) {
-    for (;;) {
-        uint64_t pub = __atomic_load_n(&g_sigchld_pub, __ATOMIC_ACQUIRE);
-        uint32_t idx = (uint32_t)(pub & (TEAR_SIGCHLD_SLOTS - 1u));
-        tear_sigchld_slot_t *s = &g_sigchld_slots[idx];
-        uint32_t seq1 = __atomic_load_n(&s->ver, __ATOMIC_ACQUIRE);
-        if (seq1 & 1u) {
-#if defined(__x86_64__)
-            __asm__ volatile("pause" ::: "memory");
-#elif defined(__aarch64__)
-            __asm__ volatile("yield" ::: "memory");
-#endif
+static int det_sigchld_choose_slot(const struct sigaction *act, bool *rewrite) {
+    *rewrite = false;
+    // Reuse an identical slot without rewriting it, so alternating common
+    // actions never overwrite a slot a signal handler might be reading.
+    for (int i = 0; i < TEAR_SIGCHLD_SLOTS; i++) {
+        int idx = (g_sigchld_kernel_slot >= 0)
+            ? (g_sigchld_kernel_slot + 1 + i) % TEAR_SIGCHLD_SLOTS
+            : i;
+        if (g_sigchld_slot_busy[idx]) continue;
+        if (__atomic_load_n(&g_sigchld_slots[idx].refs, __ATOMIC_ACQUIRE) != 0) continue;
+        if (det_sigaction_same(act, &g_sigchld_slots[idx].act)) {
+            g_sigchld_slot_busy[idx] = 1;
+            return idx;
+        }
+    }
+    uint32_t start = __atomic_fetch_add(&g_sigchld_ticket, 1, __ATOMIC_RELAXED);
+    for (uint32_t n = 0; n < TEAR_SIGCHLD_SLOTS; n++) {
+        int idx = (int)((start + n) & (TEAR_SIGCHLD_SLOTS - 1u));
+        if (idx == g_sigchld_kernel_slot || g_sigchld_slot_busy[idx]) continue;
+        if (__atomic_load_n(&g_sigchld_slots[idx].refs, __ATOMIC_ACQUIRE) != 0) continue;
+        g_sigchld_slot_busy[idx] = 1;
+        if (__atomic_load_n(&g_sigchld_slots[idx].refs, __ATOMIC_ACQUIRE) != 0) {
+            g_sigchld_slot_busy[idx] = 0;
             continue;
         }
-        struct sigaction copy;
-        memcpy(&copy, &s->act, sizeof(copy));
-        sig_atomic_t w = s->wrapped;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        uint32_t seq2 = __atomic_load_n(&s->ver, __ATOMIC_ACQUIRE);
-        if (seq1 != seq2 || (seq2 & 1u)) continue;
-        if (act) *act = copy;
-        if (wrapped) *wrapped = w;
-        return;
+        *rewrite = true;
+        return idx;
     }
+    return -1;
 }
 
 static void det_block_all_signals(sigset_t *oldmask) {
     sigset_t full;
     sigfillset(&full);
     sigdelset(&full, SIGSYS);
-    if (segv_owned()) sigdelset(&full, SIGSEGV);
     (void)tear_raw_syscall6(SYS_rt_sigprocmask, SIG_BLOCK, (long)&full, (long)oldmask, 8, 0, 0);
 }
 
@@ -6434,89 +6794,114 @@ static void det_restore_signals(const sigset_t *oldmask) {
     (void)tear_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK, (long)oldmask, 0, 8, 0, 0);
 }
 
-static void det_sigchld_trampoline(int sig, siginfo_t *info, void *uctx) {
-    struct sigaction user;
-    det_sigchld_snapshot(&user, NULL);
-    siginfo_t translated;
-    const siginfo_t *si = info;
-    if (info) {
-        translated = *info;
-        det_translate_siginfo_pid(&translated);
-        si = &translated;
+static int det_sigchld_shared_child_call(int (*real_sa)(int, const struct sigaction *, struct sigaction *),
+                                         int sig, const struct sigaction *act,
+                                         struct sigaction *old) {
+    struct sigaction prev;
+    memset(&prev, 0, sizeof(prev));
+    int rc = real_sa(sig, act, &prev);
+    int saved_errno = errno;
+    if (rc != 0) {
+        errno = saved_errno;
+        return rc;
     }
-    if (user.sa_flags & SA_SIGINFO) {
-        if (user.sa_sigaction) user.sa_sigaction(sig, (siginfo_t *)si, uctx);
-    } else if (user.sa_handler && user.sa_handler != SIG_DFL && user.sa_handler != SIG_IGN) {
-        user.sa_handler(sig);
+    if (old) {
+        struct sigaction old_local;
+        if (!det_sigchld_app_from_kernel(&prev, &old_local)) old_local = prev;
+        if (!det_sigchld_copy_to_user(old, &old_local, sizeof(old_local))) {
+            errno = EFAULT;
+            return -1;
+        }
     }
+    return 0;
 }
 
 int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
     static int (*real_sa)(int, const struct sigaction *, struct sigaction *);
     if (!real_sa) real_sa = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
     if (sig == SIGCHLD) {
+        struct sigaction act_local;
+        const struct sigaction *actp = NULL;
+        if (act) {
+            if (!det_sigchld_copy_from_user(&act_local, act, sizeof(act_local))) {
+                errno = EFAULT;
+                return -1;
+            }
+            actp = &act_local;
+        }
+        pid_t my_real = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        if (det_sigchld_shared_vm_child(my_real)) {
+            return det_sigchld_shared_child_call(real_sa, sig, actp, old);
+        }
+        __atomic_store_n(&g_sigchld_owner_pid, my_real, __ATOMIC_RELEASE);
         sigset_t oldmask;
         det_block_all_signals(&oldmask);
         det_sigchld_lock();
         int rc = 0;
-        if (!act) {
+        int saved_errno = 0;
+        struct sigaction old_local;
+        memset(&old_local, 0, sizeof(old_local));
+        bool have_old = false;
+        if (!actp) {
             struct sigaction cur;
             memset(&cur, 0, sizeof(cur));
             rc = real_sa(sig, NULL, &cur);
-            if (rc == 0 && old) {
-                struct sigaction user;
-                sig_atomic_t wrapped = 0;
-                det_sigchld_snapshot(&user, &wrapped);
-                if (wrapped && (cur.sa_flags & SA_SIGINFO) &&
-                    cur.sa_sigaction == det_sigchld_trampoline) {
-                    *old = user;
-                } else {
-                    *old = cur;
-                }
+            saved_errno = errno;
+            if (rc == 0) {
+                if (!det_sigchld_app_from_kernel(&cur, &old_local)) old_local = cur;
+                have_old = true;
             }
-        } else if (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN) {
+        } else if (actp->sa_handler == SIG_DFL || actp->sa_handler == SIG_IGN) {
             struct sigaction prev;
             memset(&prev, 0, sizeof(prev));
-            rc = real_sa(sig, act, &prev);
+            rc = real_sa(sig, actp, &prev);
+            saved_errno = errno;
             if (rc == 0) {
-                struct sigaction user;
-                sig_atomic_t wrapped = 0;
-                det_sigchld_snapshot(&user, &wrapped);
-                if (old) {
-                    if (wrapped && (prev.sa_flags & SA_SIGINFO) &&
-                        prev.sa_sigaction == det_sigchld_trampoline) {
-                        *old = user;
-                    } else {
-                        *old = prev;
-                    }
-                }
-                det_sigchld_publish(act, 0);
+                if (!det_sigchld_app_from_kernel(&prev, &old_local)) old_local = prev;
+                have_old = true;
+                g_sigchld_kernel_slot = -1;
             }
         } else {
-            struct sigaction prior_user;
-            sig_atomic_t prior_wrapped = 0;
-            det_sigchld_snapshot(&prior_user, &prior_wrapped);
-            struct sigaction wrapper = *act;
-            wrapper.sa_sigaction = det_sigchld_trampoline;
-            wrapper.sa_flags = act->sa_flags | SA_SIGINFO;
-            det_sigchld_publish(act, 1);
-            struct sigaction prev;
-            memset(&prev, 0, sizeof(prev));
-            rc = real_sa(sig, &wrapper, &prev);
-            if (rc != 0) {
-                det_sigchld_publish(&prior_user, prior_wrapped);
-            } else if (old) {
-                if ((prev.sa_flags & SA_SIGINFO) &&
-                    prev.sa_sigaction == det_sigchld_trampoline) {
-                    *old = prior_user;
-                } else {
-                    *old = prev;
+            bool rewrite = false;
+            int slot = det_sigchld_choose_slot(actp, &rewrite);
+            if (slot < 0) {
+                rc = -1;
+                saved_errno = EAGAIN;
+            } else {
+                tear_sigchld_slot_t *s = &g_sigchld_slots[slot];
+                if (rewrite) {
+                    __atomic_fetch_add(&s->ver, 1, __ATOMIC_SEQ_CST);
+                    s->act = *actp;
+                    __atomic_fetch_add(&s->ver, 1, __ATOMIC_SEQ_CST);
                 }
+                struct sigaction wrapper = *actp;
+                wrapper.sa_sigaction = g_sigchld_tramps[slot];
+                wrapper.sa_flags = actp->sa_flags | SA_SIGINFO;
+                struct sigaction prev;
+                memset(&prev, 0, sizeof(prev));
+                rc = real_sa(sig, &wrapper, &prev);
+                saved_errno = errno;
+                if (rc == 0) {
+                    if (!det_sigchld_app_from_kernel(&prev, &old_local)) old_local = prev;
+                    have_old = true;
+                    g_sigchld_kernel_slot = slot;
+                }
+                g_sigchld_slot_busy[slot] = 0;
             }
         }
         det_sigchld_unlock();
         det_restore_signals(&oldmask);
-        return rc;
+        if (rc != 0) {
+            errno = saved_errno;
+            return rc;
+        }
+        if (old && have_old) {
+            if (!det_sigchld_copy_to_user(old, &old_local, sizeof(old_local))) {
+                errno = EFAULT;
+                return -1;
+            }
+        }
+        return 0;
     }
     if (sig == SIGSYS && act && g_sigsys_installed) {
         if (old) memset(old, 0, sizeof(*old));
@@ -8400,6 +8785,9 @@ static int tear_sql_is_main_thread(void) { return tls_is_main ? 1 : 0; }
 __attribute__((constructor(101)))
 static void tear_det_init(void) {
     g_main_tid = (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    __atomic_store_n(&g_sigchld_owner_pid,
+                     (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                     __ATOMIC_RELEASE);
     g_real_uid = (uid_t)tear_raw_syscall6(SYS_getuid, 0, 0, 0, 0, 0, 0);
     g_real_gid = (gid_t)tear_raw_syscall6(SYS_getgid, 0, 0, 0, 0, 0, 0);
     tls_is_main = true;
