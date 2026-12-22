@@ -125,6 +125,7 @@ export {
   TEAR_SHM_MAGIC,
   TEAR_SHM_OFFSETS,
   TEAR_SHM_PAGE_SIZE,
+  TEAR_VTID_BASE,
   type TearMode,
   type TearNetStrict,
   TearShm,

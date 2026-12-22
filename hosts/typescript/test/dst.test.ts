@@ -15,6 +15,7 @@ import {
   TEAR_SHM_MAGIC,
   TEAR_SHM_OFFSETS,
   TEAR_SHM_PAGE_SIZE,
+  TEAR_VTID_BASE,
   initTearShmFile,
   openTearShm,
   resetTearShmCache,
@@ -84,6 +85,8 @@ describe("TearShm dynamic network fields & initTearShmFile", () => {
       expect(shm!.readMode()).toBe(TEAR_MODE.PATCH);
       expect(shm!.readNetStrict()).toBe(TEAR_NET_STRICT.EXTERNAL);
       expect(shm!.readVpid()).toBe(23456n);
+      expect(TEAR_VTID_BASE).toBe(0x40000000n);
+      expect(fs.readFileSync(shmPath).readBigUInt64LE(104)).toBe(TEAR_VTID_BASE);
       expect(shm!.readAllowLoopbackPorts()).toEqual([]);
       expect(shm!.readTrialGen()).toBe(0);
 

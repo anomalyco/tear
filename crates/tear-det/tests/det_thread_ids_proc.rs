@@ -25,6 +25,7 @@ const PROBE_C: &str = r#"
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1362,22 +1363,26 @@ struct many_arg {
     volatile int ready;
 };
 static volatile int g_many_stop = 0;
+static volatile int g_many_ready = 0;
 static void *many_thread(void *arg) {
     struct many_arg *a = (struct many_arg *)arg;
     a->tid = (int)gettid();
     __atomic_store_n(&a->ready, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_many_ready, 1, __ATOMIC_ACQ_REL);
     while (!__atomic_load_n(&g_many_stop, __ATOMIC_ACQUIRE)) sched_yield();
     return NULL;
 }
 
-static int mode_many(void) {
-    enum { N = 300 };
+static int run_many(int N) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return 80;
     if (pthread_attr_setstacksize(&attr, 128 * 1024) != 0) return 81;
-    pthread_t th[N];
-    struct many_arg args[N];
-    memset(args, 0, sizeof(args));
+    pthread_t *th = (pthread_t *)calloc((size_t)N, sizeof(*th));
+    struct many_arg *args = (struct many_arg *)calloc((size_t)N, sizeof(*args));
+    char *list = (char *)malloc(65536);
+    if (!th || !args || !list) return 82;
+    __atomic_store_n(&g_many_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_many_ready, 0, __ATOMIC_RELEASE);
     int created = 0;
     for (int i = 0; i < N; i++) {
         if (pthread_create(&th[i], &attr, many_thread, &args[i]) != 0) break;
@@ -1386,16 +1391,13 @@ static int mode_many(void) {
     pthread_attr_destroy(&attr);
     if (created != N) {
         printf("many created=%d\n", created);
-        return 82;
+        return 83;
     }
     for (int spins = 0; spins < 20000000; spins++) {
-        int ready = 0;
-        for (int i = 0; i < N; i++) ready += __atomic_load_n(&args[i].ready, __ATOMIC_ACQUIRE) != 0;
-        if (ready == N) break;
+        if (__atomic_load_n(&g_many_ready, __ATOMIC_ACQUIRE) == N) break;
         sched_yield();
     }
-    char list[8192];
-    list_dir_clean("/proc/self/task", list, sizeof(list));
+    list_dir_clean("/proc/self/task", list, 65536);
     int listed = 0;
     for (const char *p = list; *p; ) {
         while (*p == ' ') p++;
@@ -1431,8 +1433,13 @@ static int mode_many(void) {
            created, listed, N + 1, missing, bad_stat, bad_status, range_ok);
     __atomic_store_n(&g_many_stop, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < N; i++) pthread_join(th[i], NULL);
+    free(list);
+    free(args);
+    free(th);
     return 0;
 }
+static int mode_many(void) { return run_many(300); }
+static int mode_many_over(void) { return run_many(1100); }
 
 static int range_child_worker(void) {
     struct ephemeral_res r = {0};
@@ -1655,6 +1662,13 @@ static int list_fd_names(int fd, char *out, size_t cap) {
 }
 static int mode_fd_ops(void) {
     int pid = (int)getpid();
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        (void)setrlimit(RLIMIT_NOFILE, &rl);
+        (void)getrlimit(RLIMIT_NOFILE, &rl);
+    }
+    bool high_ok = (rl.rlim_cur > 4203);
     int leaf = open("/proc/self/status", O_RDONLY);
     char link[128], link2[128], link3[128], link4[128], link5[128];
     int d1 = dup(leaf);
@@ -1694,7 +1708,7 @@ static int mode_fd_ops(void) {
         sbuf[n] = '\0';
         close(sfd);
     }
-    int high = fcntl(tdir, F_DUPFD, 4203);
+    int high = high_ok ? fcntl(tdir, F_DUPFD, 4203) : -1;
     int high_fd = high;
     char hlink[128] = "";
     if (high >= 0) read_fd_link(high, hlink, sizeof(hlink));
@@ -1718,6 +1732,11 @@ static int mode_fd_ops(void) {
     errno = 0; int bad110 = fcntl(110, F_GETFD); int e110 = errno;
     errno = 0; int bad111 = fcntl(111, F_GETFD); int e111 = errno;
     (void)cr110; (void)cr111;
+    errno = 0; int bad_same = dup2(999, 999); int bad_same_e = errno;
+    int good_same = dup2(leaf, leaf);
+    char same_link[128] = "";
+    if (good_same == leaf) read_fd_link(leaf, same_link, sizeof(same_link));
+    errno = 0; int same3 = dup3(leaf, leaf, 0); int same3_e = errno;
     int fdir = open("/proc/self/task", O_RDONLY | O_DIRECTORY);
     char dbuf[64];
     long first = fdir >= 0 ? syscall(SYS_getdents64, fdir, dbuf, 32) : -1;
@@ -1746,9 +1765,15 @@ static int mode_fd_ops(void) {
            link, link2, link3, link4, link5, setfd, link4b);
     printf("dup2_fifo=%d tdir_link=%s tdir2_link=%s tdir_pid=%ld\n",
            p_fifo, tdlink, tdlink2, status_field(sbuf, "Pid:"));
-    printf("high_fd=%d link=%s pid=%ld list=%s\n", high_fd, hlink,
-           status_field(hstatus, "Pid:"), hlist);
+    if (high_ok) {
+        printf("high_fd=%d link=%s pid=%ld list=%s\n", high_fd, hlink,
+               status_field(hstatus, "Pid:"), hlist);
+    } else {
+        printf("high_fd=SKIP\n");
+    }
     printf("close_range ret=%d fd110=%d/%d fd111=%d/%d\n", crr, bad110, e110, bad111, e111);
+    printf("dup_validate bad_same=%d/%d good_same=%d link=%s dup3_same=%d/%d\n",
+           bad_same, bad_same_e, good_same == leaf ? 1 : 0, same_link, same3, same3_e);
     (void)first; (void)d1; (void)d2; (void)d3;
     (void)d4; (void)d5; (void)tdir2; (void)fdir;
     close(leaf);
@@ -1989,6 +2014,189 @@ static int mode_vfd_stress(void) {
     return 0;
 }
 
+struct clone_stable_arg {
+    volatile int ready;
+    volatile int ctid;
+    int t1, t2, r1, r2;
+};
+static int raw_clone_stable_fn(void *p) {
+    struct clone_stable_arg *a = (struct clone_stable_arg *)p;
+    a->t1 = (int)gettid();
+    a->t2 = (int)gettid();
+    a->r1 = (int)syscall(SYS_gettid);
+    a->r2 = (int)syscall(SYS_gettid);
+    __atomic_store_n(&a->ready, 1, __ATOMIC_RELEASE);
+    syscall(SYS_exit, 0);
+    return 0;
+}
+static int mode_raw_clone_stable(void) {
+    struct clone_stable_arg a;
+    memset(&a, 0, sizeof(a));
+    size_t stack_sz = 1 << 20;
+    void *stack = mmap(NULL, stack_sz, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (stack == MAP_FAILED) return 107;
+    int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                CLONE_SYSVSEM | SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    int rt = clone(raw_clone_stable_fn, (char *)stack + stack_sz, flags, &a, NULL, NULL, (int *)&a.ctid);
+    if (rt < 0) return 108;
+    for (int i = 0; i < 4000000 && !__atomic_load_n(&a.ready, __ATOMIC_ACQUIRE); i++) sched_yield();
+    for (int i = 0; i < 4000000 && __atomic_load_n(&a.ctid, __ATOMIC_ACQUIRE) != 0; i++) sched_yield();
+    printf("raw_clone_stable t1=%d t2=%d r1=%d r2=%d eq=%d high=%d\n",
+           a.t1, a.t2, a.r1, a.r2,
+           (a.t1 == a.t2 && a.t1 == a.r1 && a.t1 == a.r2) ? 1 : 0,
+           (a.t1 >= PROBE_VTID_BASE && a.t1 <= PROBE_VTID_MAX) ? 1 : 0);
+    return 0;
+}
+
+static int mode_dir_slots_full(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        (void)setrlimit(RLIMIT_NOFILE, &rl);
+    }
+    struct hold_worker w;
+    pthread_t th;
+    spawn_hold(&w, &th);
+    int tid = (int)w.tid;
+    enum { SLOT_FILL = 256 };
+    static int fds[SLOT_FILL];
+    char big[4096];
+    int filled = 0;
+    for (int i = 0; i < SLOT_FILL; i++) {
+        int fd = open("/proc", O_RDONLY | O_DIRECTORY);
+        if (fd < 0) break;
+        if (syscall(SYS_getdents64, fd, big, sizeof(big)) < 0) {
+            close(fd);
+            break;
+        }
+        fds[i] = fd;
+        filled++;
+    }
+    int tfd = open("/proc/self/task", O_RDONLY | O_DIRECTORY);
+    int calls = 0, entries = 0, saw_main = 0, saw_worker = 0;
+    int err = 0;
+    char small[64];
+    if (tfd < 0) {
+        err = errno;
+    } else {
+        for (int iter = 0; iter < 32; iter++) {
+            errno = 0;
+            long n = syscall(SYS_getdents64, tfd, small, sizeof(small));
+            if (n < 0) {
+                err = errno;
+                break;
+            }
+            if (n == 0) break;
+            calls++;
+            long off = 0;
+            while (off < n) {
+                struct {
+                    unsigned long long ino;
+                    long off;
+                    unsigned short reclen;
+                    unsigned char type;
+                    char name[];
+                } *d = (void *)(small + off);
+                if (d->reclen == 0) break;
+                entries++;
+                if (strcmp(d->name, "4242") == 0) saw_main = 1;
+                char wname[32];
+                snprintf(wname, sizeof(wname), "%d", tid);
+                if (strcmp(d->name, wname) == 0) saw_worker = 1;
+                off += d->reclen;
+            }
+        }
+    }
+    printf("dir_slots_full filled=%d ok=%d calls=%d entries=%d main=%d worker=%d err=%d\n",
+           filled, (filled == SLOT_FILL && tfd >= 0 && err == 0 && calls > 0 && entries == 4 &&
+                    saw_main && saw_worker) ? 1 : 0,
+           calls, entries, saw_main, saw_worker, err);
+    if (tfd >= 0) close(tfd);
+    for (int i = 0; i < filled; i++) close(fds[i]);
+    w.stop = 1;
+    pthread_join(th, NULL);
+    return 0;
+}
+
+struct growth_shared {
+    volatile int ready;
+    volatile int stop;
+    volatile int bad;
+    volatile long reads;
+    int leaf;
+};
+static void *growth_reader(void *arg) {
+    struct growth_shared *s = (struct growth_shared *)arg;
+    __atomic_add_fetch(&s->ready, 1, __ATOMIC_ACQ_REL);
+    while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+        int fd = open("/proc/self/status", O_RDONLY);
+        if (fd < 0) {
+            __atomic_add_fetch(&s->bad, 1, __ATOMIC_RELAXED);
+            continue;
+        }
+        char p[64], link[128];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(p, link, sizeof(link) - 1);
+        if (n != (ssize_t)strlen("/proc/self/status") ||
+            memcmp(link, "/proc/self/status", (size_t)n) != 0) {
+            __atomic_add_fetch(&s->bad, 1, __ATOMIC_RELAXED);
+        } else {
+            __atomic_add_fetch(&s->reads, 1, __ATOMIC_RELAXED);
+        }
+        close(fd);
+    }
+    return NULL;
+}
+static int mode_vfd_growth_stress(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        (void)setrlimit(RLIMIT_NOFILE, &rl);
+        (void)getrlimit(RLIMIT_NOFILE, &rl);
+    }
+    int leaf = open("/proc/self/status", O_RDONLY);
+    if (leaf < 0) return 109;
+    const unsigned int targets[] = {5000u, 9000u, 17000u, 33000u, 66000u};
+    unsigned int max_fd = rl.rlim_cur > 1 ? (unsigned int)(rl.rlim_cur - 1) : 0;
+    if (max_fd < 5000u) {
+        printf("vfd_growth ok=1 bad=0 reads=0 grew=0 err=0 skipped=1\n");
+        close(leaf);
+        return 0;
+    }
+    struct growth_shared s;
+    memset(&s, 0, sizeof(s));
+    s.leaf = leaf;
+    enum { READERS = 6 };
+    pthread_t th[READERS];
+    for (int i = 0; i < READERS; i++) {
+        if (pthread_create(&th[i], NULL, growth_reader, &s) != 0) return 110;
+    }
+    for (int i = 0; i < 2000000 && __atomic_load_n(&s.ready, __ATOMIC_ACQUIRE) < READERS; i++) sched_yield();
+    int grew = 0, grow_err = 0;
+    for (int cycle = 0; cycle < 12; cycle++) {
+        for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+            if (targets[i] > max_fd) continue;
+            int h = fcntl(leaf, F_DUPFD, (int)targets[i]);
+            if (h >= 0) {
+                grew++;
+                close(h);
+            } else {
+                grow_err++;
+            }
+        }
+    }
+    __atomic_store_n(&s.stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < READERS; i++) pthread_join(th[i], NULL);
+    int bad = __atomic_load_n(&s.bad, __ATOMIC_RELAXED);
+    long reads = __atomic_load_n(&s.reads, __ATOMIC_RELAXED);
+    printf("vfd_growth ok=%d bad=%d reads=%ld grew=%d err=%d\n",
+           (bad == 0 && reads > 0 && grew > 0 && grow_err == 0) ? 1 : 0,
+           bad, reads, grew, grow_err);
+    close(leaf);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "";
     if (!strcmp(m, "ids")) return mode_ids();
@@ -2007,7 +2215,11 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "race")) return mode_race();
     if (!strcmp(m, "create_fail")) return mode_create_fail();
     if (!strcmp(m, "many")) return mode_many();
+    if (!strcmp(m, "many_over")) return mode_many_over();
     if (!strcmp(m, "range")) return mode_range();
+    if (!strcmp(m, "raw_clone_stable")) return mode_raw_clone_stable();
+    if (!strcmp(m, "dir_slots_full")) return mode_dir_slots_full();
+    if (!strcmp(m, "vfd_growth")) return mode_vfd_growth_stress();
     if (!strcmp(m, "real_tid_signal")) return mode_real_tid_signal();
     if (!strcmp(m, "signal_tls")) return mode_signal_tls();
     if (!strcmp(m, "stat_identity")) return mode_stat_identity();
@@ -2575,6 +2787,47 @@ fn det_many_live_threads_are_listed_and_readable() {
 }
 
 #[test]
+fn det_many_over_1024_live_threads_are_listed_and_readable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "many_over");
+    assert!(
+        out.contains(
+            "many created=1100 listed=1101 expected=1101 missing=0 bad_stat=0 bad_status=0 range_ok=1"
+        ),
+        "1100 live threads must all appear in /proc/self/task with readable stat/status: {out}"
+    );
+}
+
+#[test]
+fn det_raw_clone_thread_without_set_tls_keeps_stable_vtid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "raw_clone_stable");
+    assert!(
+        out.contains(&format!(
+            "raw_clone_stable t1={VTID_BASE} t2={VTID_BASE} r1={VTID_BASE} r2={VTID_BASE} eq=1 high=1"
+        )),
+        "raw clone thread sharing parent TLS must reuse one vtid for every gettid call: {out}"
+    );
+}
+
+#[test]
+fn det_virtual_task_dir_getdents_works_when_dir_slots_are_full() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    let out = run_det(&bin, "dir_slots_full");
+    assert!(
+        out.contains("dir_slots_full filled=256 ok=1 calls="),
+        "virtual task dir getdents must synthesize a listing when all 256 dir slots are full: {out}"
+    );
+    assert!(
+        out.contains(" entries=4 main=1 worker=1 err=0"),
+        "virtual task dir fallback must preserve entries and offsets across repeated reads: {out}"
+    );
+}
+
+#[test]
 fn det_vtid_allocator_high_range_disjoint_from_vpids() {
     assert_eq!(VTID_BASE, 0x4000_0000);
     assert_eq!(VTID_MAX, 0x7fff_ffff);
@@ -2710,13 +2963,34 @@ fn det_virtual_fd_dup_high_fd_close_range_and_fork_offsets() {
     for needle in [
         "dup_link=/proc/self/status dup2_link=/proc/self/status dup3_link=/proc/self/status fcntl_link=/proc/self/status fcntl_cloexec_link=/proc/self/status setfd=0 still=/proc/self/status",
         "dup2_fifo=1 tdir_link=/proc/self/task/4242 tdir2_link=/proc/self/task/4242 tdir_pid=4242",
-        "high_fd=4203 link=/proc/self/task/4242 pid=4242 list=.:4 ..:4 comm:8 environ:8 stat:8 statm:8 status:8",
         "close_range ret=0 fd110=-1/9 fd111=-1/9",
+        "dup_validate bad_same=-1/9 good_same=1 link=/proc/self/status dup3_same=-1/22",
         "fork_dir_next=..",
     ] {
         assert!(
             out.contains(needle),
             "fd ops probe missing {needle:?}; full output:\n{out}"
+        );
+    }
+    if out.contains("high_fd=SKIP") {
+        eprintln!("skipping high-fd assertion: hard RLIMIT_NOFILE is below 4204");
+    } else {
+        assert!(
+            out.contains("high_fd=4203 link=/proc/self/task/4242 pid=4242 list=.:4 ..:4 comm:8 environ:8 stat:8 statm:8 status:8"),
+            "fd ops probe missing high-fd assertions; full output:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn det_vfd_growth_stress_preserves_concurrent_virtual_fd_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_probe(dir.path());
+    for run in 0..3 {
+        let out = run_det(&bin, "vfd_growth");
+        assert!(
+            out.contains("vfd_growth ok=1 bad=0"),
+            "vfd growth run {run} lost or tore a virtual fd write: {out}"
         );
     }
 }

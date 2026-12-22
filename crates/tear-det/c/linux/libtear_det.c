@@ -173,7 +173,7 @@ static __thread pid_t tls_pending_fork_vpid = 0;
 static __thread pid_t tls_vtid = 0;
 static __thread pid_t tls_vtid_real_tid = 0;
 static __thread uint32_t tls_vtid_gen = 0;
-#define MAX_TRACKED_VTIDS 1024
+#define MAX_TRACKED_VTIDS 2048
 /* Per-slot seqlock: seq 0 = empty, odd = writer owns, even > 0 = published.
  * Pure atomics: no spinlock, so a signal handler calling gettid cannot
  * deadlock on a lock held by the interrupted context and a fork child
@@ -198,13 +198,18 @@ typedef struct {
     volatile uint32_t kind;
     volatile uint32_t tid;
     volatile uint32_t gen;
+    volatile uint32_t dir_pos;
     char path[64];
 } virtual_fd_entry_t;
-typedef struct {
-    size_t cap;
-    virtual_fd_entry_t entries[];
-} vfd_table_t;
-static vfd_table_t *volatile g_vfd_table = NULL;
+/* Fixed-size chunks are allocated on demand and never moved or copied, so
+ * concurrent opens and reads never observe a stale table snapshot. Memory is
+ * bounded by the highest fd chunk touched, and losing a chunk-creation race
+ * unmaps its unpublished allocation immediately. */
+#define VFD_CHUNK_BITS 12
+#define VFD_CHUNK_SIZE (1u << VFD_CHUNK_BITS)
+#define VFD_CHUNK_MASK (VFD_CHUNK_SIZE - 1u)
+#define MAX_VFD_CHUNKS 65536
+static virtual_fd_entry_t *volatile g_vfd_chunks[MAX_VFD_CHUNKS];
 
 typedef enum {
     VLEAF_NONE = 0,
@@ -263,64 +268,50 @@ static void vfd_path_write(virtual_fd_entry_t *e, const char *path) {
     }
 }
 
-static vfd_table_t *vfd_table_get(int fd, bool grow) {
+static virtual_fd_entry_t *vfd_entry_get(int fd, bool create) {
     if (fd < 0) return NULL;
-    vfd_table_t *t = __atomic_load_n(&g_vfd_table, __ATOMIC_ACQUIRE);
-    if (t && (size_t)fd < t->cap) return t;
-    if (!grow) return NULL;
-    size_t cap = (t && t->cap) ? t->cap : 4096;
-    size_t need = (size_t)fd + 1;
-    while (cap < need) {
-        if (cap > ((size_t)1 << 28)) return NULL;
-        cap *= 2;
-    }
-    size_t bytes = offsetof(vfd_table_t, entries) + cap * sizeof(virtual_fd_entry_t);
-    size_t pages = (bytes + 4095u) & ~(size_t)4095u;
-    void *p = (void *)tear_raw_syscall6(SYS_mmap, 0, (long)pages,
-                                        PROT_READ | PROT_WRITE,
-                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if ((long)p < 0 && (long)p >= -4095) return NULL;
-    vfd_table_t *nt = (vfd_table_t *)p;
-    nt->cap = cap;
-    if (t) {
-        for (size_t i = 0; i < t->cap; i++) {
-            const virtual_fd_entry_t *se = &t->entries[i];
-            virtual_fd_entry_t *de = &nt->entries[i];
-            uint32_t s0 = 0, k = 0, tid = 0, gen = 0;
-            char tmp[64];
-            bool ok = false;
-            for (int tries = 0; tries < 10000; tries++) {
-                s0 = __atomic_load_n(&se->seq, __ATOMIC_ACQUIRE);
-                if (s0 & 1u) continue;
-                k = __atomic_load_n(&se->kind, __ATOMIC_RELAXED);
-                tid = __atomic_load_n(&se->tid, __ATOMIC_RELAXED);
-                gen = __atomic_load_n(&se->gen, __ATOMIC_RELAXED);
-                vfd_path_read(se, tmp, sizeof(tmp));
-                uint32_t s1 = __atomic_load_n(&se->seq, __ATOMIC_ACQUIRE);
-                if (s0 == s1) { ok = true; break; }
-            }
-            if (!ok || s0 == 0) continue;
-            de->kind = k;
-            de->tid = tid;
-            de->gen = gen;
-            memcpy(de->path, tmp, sizeof(de->path));
-            de->seq = s0;
+    unsigned int ufd = (unsigned int)fd;
+    size_t ci = (size_t)(ufd >> VFD_CHUNK_BITS);
+    if (ci >= MAX_VFD_CHUNKS) return NULL;
+    virtual_fd_entry_t *chunk = __atomic_load_n(&g_vfd_chunks[ci], __ATOMIC_ACQUIRE);
+    if (!chunk) {
+        if (!create) return NULL;
+        size_t bytes = (size_t)VFD_CHUNK_SIZE * sizeof(virtual_fd_entry_t);
+        void *p = (void *)tear_raw_syscall6(SYS_mmap, 0, (long)bytes,
+                                            PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if ((long)p < 0 && (long)p >= -4095) return NULL;
+        chunk = (virtual_fd_entry_t *)p;
+        virtual_fd_entry_t *expected = NULL;
+        if (!__atomic_compare_exchange_n(&g_vfd_chunks[ci], &expected, chunk,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tear_raw_syscall6(SYS_munmap, (long)chunk, (long)bytes, 0, 0, 0, 0);
+            chunk = expected;
         }
     }
-    vfd_table_t *expected = t;
-    if (!__atomic_compare_exchange_n(&g_vfd_table, &expected, nt, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        tear_raw_syscall6(SYS_munmap, (long)nt, (long)pages, 0, 0, 0, 0);
-        return vfd_table_get(fd, true);
-    }
-    return nt;
+    return &chunk[ufd & VFD_CHUNK_MASK];
+}
+
+static uint32_t vfd_dir_get_pos(int fd) {
+    virtual_fd_entry_t *e = vfd_entry_get(fd, false);
+    if (!e) return 0;
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s == 0 || (s & 1u)) return 0;
+    return __atomic_load_n(&e->dir_pos, __ATOMIC_RELAXED);
+}
+
+static void vfd_dir_set_pos(int fd, uint32_t pos) {
+    virtual_fd_entry_t *e = vfd_entry_get(fd, false);
+    if (!e) return;
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s == 0 || (s & 1u)) return;
+    __atomic_store_n(&e->dir_pos, pos, __ATOMIC_RELAXED);
 }
 
 static bool vfd_read(int fd, virtual_fd_kind_t *kind, pid_t *tid, uint32_t *gen,
                      char *path, size_t path_cap) {
-    vfd_table_t *t = vfd_table_get(fd, false);
-    if (!t) return false;
-    virtual_fd_entry_t *e = &t->entries[fd];
+    virtual_fd_entry_t *e = vfd_entry_get(fd, false);
+    if (!e) return false;
     for (int attempt = 0; attempt < 1000000; attempt++) {
         uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         if (s1 == 0) return false;
@@ -355,9 +346,8 @@ static bool vfd_read(int fd, virtual_fd_kind_t *kind, pid_t *tid, uint32_t *gen,
 
 static bool vfd_write(int fd, virtual_fd_kind_t kind, pid_t tid, uint32_t gen, const char *path) {
     if (!path) return false;
-    vfd_table_t *t = vfd_table_get(fd, true);
-    if (!t) return false;
-    virtual_fd_entry_t *e = &t->entries[fd];
+    virtual_fd_entry_t *e = vfd_entry_get(fd, true);
+    if (!e) return false;
     uint32_t s0 = 0;
     for (;;) {
         s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
@@ -368,15 +358,13 @@ static bool vfd_write(int fd, virtual_fd_kind_t kind, pid_t tid, uint32_t gen, c
     __atomic_store_n(&e->kind, (uint32_t)kind, __ATOMIC_RELAXED);
     __atomic_store_n(&e->tid, (uint32_t)tid, __ATOMIC_RELAXED);
     __atomic_store_n(&e->gen, gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->dir_pos, 0, __ATOMIC_RELAXED);
     vfd_path_write(e, path);
     __atomic_store_n(&e->seq, s0 + 2u, __ATOMIC_RELEASE);
     return true;
 }
 
-static void vfd_clear(int fd) {
-    vfd_table_t *t = vfd_table_get(fd, false);
-    if (!t) return;
-    virtual_fd_entry_t *e = &t->entries[fd];
+static void vfd_clear_entry(virtual_fd_entry_t *e) {
     uint32_t s0 = 0;
     for (;;) {
         s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
@@ -388,8 +376,15 @@ static void vfd_clear(int fd) {
     __atomic_store_n(&e->kind, VFD_NONE, __ATOMIC_RELAXED);
     __atomic_store_n(&e->tid, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&e->gen, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->dir_pos, 0, __ATOMIC_RELAXED);
     vfd_path_write(e, "");
     __atomic_store_n(&e->seq, s0 + 2u, __ATOMIC_RELEASE);
+}
+
+static void vfd_clear(int fd) {
+    virtual_fd_entry_t *e = vfd_entry_get(fd, false);
+    if (!e) return;
+    vfd_clear_entry(e);
 }
 
 static void vfd_copy_fd(int oldfd, int newfd) {
@@ -399,31 +394,44 @@ static void vfd_copy_fd(int oldfd, int newfd) {
     uint32_t gen = 0;
     char path[64];
     if (vfd_read(oldfd, &kind, &tid, &gen, path, sizeof(path))) {
-        (void)vfd_write(newfd, kind, tid, gen, path);
+        uint32_t pos = vfd_dir_get_pos(oldfd);
+        if (vfd_write(newfd, kind, tid, gen, path)) vfd_dir_set_pos(newfd, pos);
     } else {
         vfd_clear(newfd);
     }
 }
 
 static void vfd_clear_range(unsigned int first, unsigned int last) {
-    vfd_table_t *t = __atomic_load_n(&g_vfd_table, __ATOMIC_ACQUIRE);
-    if (!t || first > last) return;
-    for (size_t i = (size_t)first; i < t->cap && i <= (size_t)last; i++) {
-        vfd_clear((int)i);
+    if (first > last) return;
+    size_t c0 = (size_t)(first >> VFD_CHUNK_BITS);
+    size_t c1 = (size_t)(last >> VFD_CHUNK_BITS);
+    if (c0 >= MAX_VFD_CHUNKS) return;
+    if (c1 >= MAX_VFD_CHUNKS) c1 = MAX_VFD_CHUNKS - 1;
+    for (size_t ci = c0; ci <= c1; ci++) {
+        virtual_fd_entry_t *chunk = __atomic_load_n(&g_vfd_chunks[ci], __ATOMIC_ACQUIRE);
+        if (!chunk) continue;
+        unsigned int lo = (ci == c0) ? (first & VFD_CHUNK_MASK) : 0u;
+        unsigned int hi = (ci == c1) ? (last & VFD_CHUNK_MASK) : (VFD_CHUNK_SIZE - 1u);
+        for (unsigned int ei = lo; ei <= hi; ei++) {
+            vfd_clear_entry(&chunk[ei]);
+        }
     }
 }
 
 static void vfd_fork_reset_odd(void) {
-    vfd_table_t *t = __atomic_load_n(&g_vfd_table, __ATOMIC_ACQUIRE);
-    if (!t) return;
-    for (size_t i = 0; i < t->cap; i++) {
-        virtual_fd_entry_t *e = &t->entries[i];
-        if ((__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) & 1u) == 0) continue;
-        __atomic_store_n(&e->kind, VFD_NONE, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->tid, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->gen, 0, __ATOMIC_RELAXED);
-        vfd_path_write(e, "");
-        __atomic_store_n(&e->seq, 0, __ATOMIC_RELEASE);
+    for (size_t ci = 0; ci < MAX_VFD_CHUNKS; ci++) {
+        virtual_fd_entry_t *chunk = __atomic_load_n(&g_vfd_chunks[ci], __ATOMIC_ACQUIRE);
+        if (!chunk) continue;
+        for (size_t ei = 0; ei < VFD_CHUNK_SIZE; ei++) {
+            virtual_fd_entry_t *e = &chunk[ei];
+            if ((__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) & 1u) == 0) continue;
+            __atomic_store_n(&e->kind, VFD_NONE, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->tid, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->gen, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->dir_pos, 0, __ATOMIC_RELAXED);
+            vfd_path_write(e, "");
+            __atomic_store_n(&e->seq, 0, __ATOMIC_RELEASE);
+        }
     }
 }
 static volatile uint32_t g_main_child_rng_seq = 0;
@@ -2124,6 +2132,7 @@ typedef struct {
     size_t   pos;
     bool     active;
     bool     task_dir_check;
+    bool     virtual_listing;
     pid_t    task_tid;
     uint32_t task_gen;
 } dir_sort_slot_t;
@@ -2143,6 +2152,7 @@ static void release_dir_slot_locked(dir_sort_slot_t *slot) {
     slot->total_len = 0;
     slot->pos = 0;
     slot->task_dir_check = false;
+    slot->virtual_listing = false;
     slot->task_tid = 0;
     slot->task_gen = 0;
 }
@@ -2189,6 +2199,8 @@ static struct tear_dirent64 *append_synth_dirent(uint8_t *buf, size_t cap, size_
 
 static long handle_getdents64(int fd, void *dirp, size_t count) {
     if (!dirp || count == 0) return -EINVAL;
+    dir_sort_slot_t fallback_slot;
+    bool use_fallback_slot = false;
     spin_lock(&g_dir_lk);
     dir_sort_slot_t *slot = NULL;
     for (int i = 0; i < MAX_DIR_SLOTS; i++) {
@@ -2215,9 +2227,13 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
                     is_virtual_task = true;
                 }
             }
-            spin_unlock(&g_dir_lk);
-            if (is_virtual_task) return -ENOMEM;
-            return tear_raw_syscall6(SYS_getdents64, fd, (long)dirp, (long)count, 0, 0, 0);
+            if (!is_virtual_task) {
+                spin_unlock(&g_dir_lk);
+                return tear_raw_syscall6(SYS_getdents64, fd, (long)dirp, (long)count, 0, 0, 0);
+            }
+            memset(&fallback_slot, 0, sizeof(fallback_slot));
+            slot = &fallback_slot;
+            use_fallback_slot = true;
         }
         virtual_fd_kind_t vkind = VFD_NONE;
         pid_t vtid = 0;
@@ -2322,20 +2338,16 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
                 pid_t main_vp = current_vpid();
                 uint32_t vtids[MAX_TRACKED_VTIDS];
                 size_t nvt = vtid_table_live_for_process(vtids, MAX_TRACKED_VTIDS);
-                size_t outn = 0;
-                uint32_t vals[MAX_TRACKED_VTIDS + 1];
-                if (main_vp > 0) vals[outn++] = (uint32_t)main_vp;
+                if (main_vp > 0) {
+                    char nbuf[24];
+                    fmt_u64_dec((uint64_t)main_vp, nbuf);
+                    append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                        MAX_TRACKED_VTIDS + 16, nbuf, DT_DIR);
+                }
                 for (size_t k = 0; k < nvt; k++) {
                     if (vtids[k] == 0 || (main_vp > 0 && vtids[k] == (uint32_t)main_vp)) continue;
-                    bool dup = false;
-                    for (size_t j = 0; j < outn; j++) {
-                        if (vals[j] == vtids[k]) { dup = true; break; }
-                    }
-                    if (!dup) vals[outn++] = vtids[k];
-                }
-                for (size_t k = 0; k < outn; k++) {
                     char nbuf[24];
-                    fmt_u64_dec((uint64_t)vals[k], nbuf);
+                    fmt_u64_dec((uint64_t)vtids[k], nbuf);
                     append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
                                         MAX_TRACKED_VTIDS + 16, nbuf, DT_DIR);
                 }
@@ -2501,11 +2513,17 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
         slot->task_dir_check = task_dir;
         slot->task_tid = task_dir ? vtid : 0;
         slot->task_gen = task_dir ? vgen : 0;
+        slot->virtual_listing = task_root || task_dir;
+        if (slot->virtual_listing) {
+            uint32_t saved_pos = vfd_dir_get_pos(fd);
+            if (saved_pos <= out_pos) slot->pos = saved_pos;
+        }
         slot->active = true;
         CNT(cnt_readdir_sorted);
     }
 
     if (slot->pos >= slot->total_len) {
+        if (use_fallback_slot) release_dir_slot_locked(slot);
         spin_unlock(&g_dir_lk);
         return 0; // EOF
     }
@@ -2513,13 +2531,19 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
     while (slot->pos < slot->total_len) {
         struct tear_dirent64 *d = (struct tear_dirent64 *)(slot->buf + slot->pos);
         if (copied + d->d_reclen > count) {
-            if (copied == 0) { spin_unlock(&g_dir_lk); return -EINVAL; }
+            if (copied == 0) {
+                if (use_fallback_slot) release_dir_slot_locked(slot);
+                spin_unlock(&g_dir_lk);
+                return -EINVAL;
+            }
             break;
         }
         memcpy((uint8_t *)dirp + copied, d, d->d_reclen);
         copied += d->d_reclen;
         slot->pos += d->d_reclen;
     }
+    if (slot->virtual_listing) vfd_dir_set_pos(fd, (uint32_t)slot->pos);
+    if (use_fallback_slot) release_dir_slot_locked(slot);
     spin_unlock(&g_dir_lk);
     return (long)copied;
 }
@@ -5269,6 +5293,25 @@ static pid_t allocate_virtual_tid(pid_t vp, uint32_t gen) {
     return 0;
 }
 
+static pid_t vtid_find_existing_for_thread(pid_t real_tgid, pid_t real_tid, uint32_t gen) {
+    if (real_tgid <= 0 || real_tid <= 0) return 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq = 0;
+            vtid_snap_t s;
+            if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+            if (s.real_tgid != (uint32_t)real_tgid || s.real_tid != (uint32_t)real_tid ||
+                s.gen != gen) continue;
+            if (real_thread_is_live((pid_t)s.real_tgid, (pid_t)s.real_tid)) {
+                return (pid_t)s.virt_tid;
+            }
+            (void)vtid_slot_clear_if_seq(i, seq);
+            return 0;
+        }
+    }
+    return 0;
+}
+
 static pid_t current_vtid(void) {
     if (__builtin_expect(is_passthrough(), 0)) {
         return (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
@@ -5300,9 +5343,18 @@ static pid_t current_vtid(void) {
         return vp;
     }
     pid_t vp = current_vpid();
+    bool inherited_tls = (tls_vtid_real_tid != 0 && tls_vtid_real_tid != real_tid);
+    pid_t existing = vtid_find_existing_for_thread(real_pid, real_tid, gen);
+    if (existing > 0) {
+        if (!inherited_tls) {
+            tls_vtid = existing;
+            tls_vtid_real_tid = real_tid;
+            tls_vtid_gen = gen;
+        }
+        return existing;
+    }
     pid_t v = allocate_virtual_tid(vp, gen);
     if (v <= 0) return 0;
-    bool inherited_tls = (tls_vtid_real_tid != 0 && tls_vtid_real_tid != real_tid);
     if (!inherited_tls) {
         tls_vtid = v;
         tls_vtid_real_tid = real_tid;
@@ -8697,7 +8749,11 @@ int dup(int oldfd) {
 }
 
 int dup2(int oldfd, int newfd) {
-    if (oldfd == newfd) return newfd;
+    if (oldfd == newfd) {
+        long vr = tear_raw_syscall6(SYS_fcntl, oldfd, F_GETFD, 0, 0, 0, 0);
+        if (vr < 0) { errno = (int)(-vr); return -1; }
+        return newfd;
+    }
 #ifdef SYS_dup3
     long r = tear_raw_syscall6(SYS_dup3, oldfd, newfd, 0, 0, 0, 0);
 #else
