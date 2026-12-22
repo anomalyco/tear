@@ -211,9 +211,10 @@ export interface CloudflareOptions {
    */
   readonly outputGate?: boolean;
   /**
-   * Built-in adapter checks, each on by default: `unansweredAtQuiet` fails observe when an
-   * inbound request is still unanswered at quiet and the node waits on nothing tear could deliver
-   * (turn it off for long polls answered by another node's traffic). `false` turns them all off.
+   * The HTTP adapter check, on by default: `unansweredAtQuiet` fails observe when an inbound
+   * request or Worker fetch action is still unanswered at quiet and the node waits on nothing tear
+   * could deliver (turn it off for long polls answered by another node's traffic). `false` turns
+   * this check off; the separate output-gate check stays controlled by `outputGate`.
    */
   readonly checks?: false | { readonly unansweredAtQuiet?: boolean };
   /**
@@ -844,9 +845,10 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   /**
-   * At observe (after quiet): a node with an inbound request still unanswered while it waits on
-   * nothing tear could deliver will never answer it. An open response stream or check-disabled
-   * run isn't flagged; a Worker fetch action is tracked as `worker/act-N`.
+   * At observe (after quiet): a node with an inbound request or Worker fetch action still
+   * unanswered while it waits on nothing tear could deliver will never answer it. An open
+   * response stream or check-disabled run isn't flagged; a Worker fetch action is tracked as
+   * `worker/act-N`.
    */
   private checkUnanswered(t: Trial, node: string, d: DoNode | null): void {
     const wire = d === null ? t.worker : d.wire;
@@ -864,14 +866,18 @@ export class CloudflarePlatform implements PlatformAdapter {
     );
   }
 
-  /** Whether the node still waits on something tear could deliver (a timer, peer, stream or gate). */
+  /**
+   * Whether the node still waits on something tear could deliver (a timer, peer, stream or gate).
+   * Queued Durable Object events behind a closed gate are not such a wait: the gate opens only
+   * once its active work finishes, which the timer, peer, stream and storage checks cover.
+   */
   private waitingOnDeliverable(t: Trial, node: string, d: DoNode | null): boolean {
     const wire = d === null ? t.worker : d.wire;
     if (wire.busy || wire.waiting > 0 || wire.streaming > 0 || wire.hasPausedPumps || wire.openSockets > 0) return true;
     if (t.runtime.quiet(node).nextTimerNs !== null) return true;
     if (this.nextTimerNs(node) !== null) return true;
     if (d === null) return t.workerIo.length > 0 || t.wsLinks.size > 0;
-    return d.ops.length > 0 || d.io.length > 0 || d.pendingCalls.size > 0 || d.inbox.length > 0 || d.sockets.size > 0;
+    return d.ops.length > 0 || d.io.length > 0 || d.pendingCalls.size > 0 || d.sockets.size > 0;
   }
 
   nextTimerNs(node: string): bigint | null {
