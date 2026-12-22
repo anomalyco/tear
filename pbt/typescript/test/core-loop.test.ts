@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
 import {
   ChoiceAtom,
+  FailureFile,
   Gen,
   type SpanKind,
   HealthCheckError,
@@ -13,6 +15,7 @@ import {
   encodeToken,
   gen,
   property,
+  regenerate,
   registerProfile,
   target,
 } from "../src/index.ts";
@@ -213,5 +216,90 @@ describe("shrinking", () => {
     ) as PropertyFailureError;
     expect(err).toBeInstanceOf(PropertyFailureError);
     expect(err.minimalArgs).toEqual([51]);
+  });
+});
+
+describe("a generator that throws", () => {
+  class Id {
+    readonly n: number;
+    constructor(n: number) {
+      if (n === 0) throw new Error("id must not be 0");
+      this.n = n;
+    }
+  }
+
+  test("on a shrink candidate doesn't hide the failure being shrunk", async () => {
+    const id = gen.int(0, 1000).edges(false).map((n) => new Id(n));
+    const body = (i: Id): void => {
+      if (i.n > 500) throw new Error("real bug");
+    };
+    const errors = [
+      caught(() => property(id, body).check({ seed: 7, env: ENV })),
+      await property(id, async (i) => body(i)).run({ seed: 7, env: ENV }).catch((err: unknown) => err),
+    ] as PropertyFailureError[];
+    for (const err of errors) {
+      expect(err).toBeInstanceOf(PropertyFailureError);
+      expect(err.message).toContain("real bug");
+      expect(err.minimalArgs).toEqual([new Id(501)]);
+      expect(regenerate(id, err.token!)).toEqual(new Id(501));
+    }
+  });
+
+  test("while shrinking still reports the value a property was given, not what it changed it to", () => {
+    const ids = gen.array(gen.int(0, 1000).edges(false).map((n) => new Id(n)), { minLength: 1 });
+    const err = caught(() =>
+      property(ids, (xs) => {
+        while (xs.length > 0) if (xs.pop()!.n > 500) throw new Error("real bug");
+      }).check({ seed: 7, env: ENV }),
+    ) as PropertyFailureError;
+    expect(err).toBeInstanceOf(PropertyFailureError);
+    expect(err.minimalArgs).toEqual([[new Id(501)]]);
+    expect(regenerate(ids, err.token!)).toEqual([new Id(501)]);
+  });
+
+  test("while exploring or targeting fails with the seed and the original error", () => {
+    const bad = new TypeError("bad draw");
+    for (const goodDraws of [0, 2]) {
+      let draws = 0;
+      const g = gen.int(0, 1000).map((n) => {
+        if (++draws > goodDraws) throw bad;
+        return n;
+      });
+      const err = caught(() => property(g, (n) => target(n)).check({ seed: 7, maxRuns: 2, env: ENV })) as Error;
+      expect(err.message).toContain("bad draw");
+      expect(err.message).toContain("PBT_SEED=7 ");
+      expect(err.cause).toBe(bad);
+    }
+  });
+
+  test("on a confirmation, explicit or saved replay is not swallowed", () => {
+    const bad = new Error("bad draw");
+    let draws = 0;
+    const second = gen.int(0, 1000).map((n) => {
+      if (++draws === 2) throw bad;
+      return n;
+    });
+    const fails = (): void => {
+      throw new Error("real bug");
+    };
+    expect(caught(() => property(second, fails).check({ seed: 7, env: ENV }))).toBe(bad);
+
+    const broken = gen.int(0, 1000).map((): number => {
+      throw bad;
+    });
+    const token = encodeToken(3n, new PlainTape([new ChoiceAtom(501n, 1001n, 0n)]));
+    expect(caught(() => property(broken, fails).check({ env: { ...ENV, PBT_REPLAY: token } }))).toBe(bad);
+
+    const failureDir = mkdtempSync("/tmp/opencode/tear-pbt-generator-throws-");
+    try {
+      const origin = { property: "default", operator: "assertion", verdict: "assertionFailed" } as const;
+      const recordedAt = "2026-01-01T00:00:00.000Z";
+      new FailureFile("saved", failureDir).save([{ v: 1, testId: "saved", origin, token, flaky: false, recordedAt }]);
+      // Failing pinned examples must not count as the failure being shrunk.
+      const p = property(broken, fails).xfailExample([1]).xfailExample([2]);
+      expect(caught(() => p.check({ testId: "saved", failureDir, env: {} }))).toBe(bad);
+    } finally {
+      rmSync(failureDir, { recursive: true, force: true });
+    }
   });
 });
