@@ -718,6 +718,7 @@ test("blocks forever", () => {
 
   step("E2E: tear export --runner bun on process-host *.system.ts", () => {
     const sysFile = path.join(repoRoot, "examples", "two-host-race", "chat.system.ts");
+    // PCT is needed to find this task-order race (the default schedule misses it).
     const findRes = runCmd(
       TEAR_BIN,
       ["test", sysFile, "--plant-bug", "--schedule", "pct", "--runs", "40", "--json"],
