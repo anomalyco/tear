@@ -1339,3 +1339,183 @@ fn det_exec_existing_shm_timer_mode_is_page_backed() {
         "without --timer-mode an existing SHM must use its stored timer mode"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn bun_bin() -> Option<String> {
+    if let Ok(explicit) = std::env::var("TEAR_BUN") {
+        if !explicit.is_empty() {
+            return Some(explicit);
+        }
+    }
+    let out = Command::new("which").arg("bun").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn run_standalone_det_exec(program: &str, script: &str) -> String {
+    let out = Command::new(tear_bin())
+        .args([
+            "det",
+            "exec",
+            "--no-namespaces",
+            "--",
+            program,
+            "-e",
+            script,
+        ])
+        .output()
+        .expect("run standalone tear det exec");
+    assert!(
+        out.status.success(),
+        "standalone tear det exec ({program}) failed (status={:?}): stdout={} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("utf8 stdout")
+        .trim()
+        .to_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn det_exec_auto_timers_wait_for_node_libuv_pool_and_bun_pool() {
+    let Some(node) = node_bin() else {
+        eprintln!("skipping: node not found in PATH");
+        return;
+    };
+
+    let pbkdf2_script = r#"let n=0;const iv=setInterval(()=>n++,1000);require("crypto").pbkdf2("a","b",300000,16,"sha256",()=>{clearInterval(iv);console.log(n)})"#;
+    for run in 0..5 {
+        let count = run_standalone_det_exec(&node, pbkdf2_script);
+        assert_eq!(
+            count, "0",
+            "Node pbkdf2 must not advance virtual timers while libuv-worker is busy (run {run})"
+        );
+    }
+
+    // Verify a libuv-worker wake after an earlier timer tick (when g_io_dirty has been cleared)
+    // still drains the worker pool before advancing virtual time.
+    let after_timer_script = r#"const crypto=require("crypto");crypto.pbkdf2("a","b",1000,16,"sha256",()=>{setTimeout(()=>{let n=0;const iv=setInterval(()=>n++,1000);crypto.pbkdf2("a","b",300000,16,"sha256",()=>{clearInterval(iv);console.log(n)});},100);});"#;
+    for run in 0..3 {
+        let count = run_standalone_det_exec(&node, after_timer_script);
+        assert_eq!(
+            count, "0",
+            "Node pbkdf2 after a timer tick must not advance virtual timers (run {run})"
+        );
+    }
+
+    if let Some(bun) = bun_bin() {
+        for run in 0..3 {
+            let count = run_standalone_det_exec(&bun, pbkdf2_script);
+            assert_eq!(
+                count, "0",
+                "Bun pbkdf2 behavior must remain unchanged (run {run})"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn det_exec_auto_timers_wait_for_node_worker_threads() {
+    let Some(node) = node_bin() else {
+        eprintln!("skipping: node not found in PATH");
+        return;
+    };
+
+    let cpu_worker_script = r#"const {Worker}=require("worker_threads");let n=0;const iv=setInterval(()=>n++,1000);const w=new Worker('const {parentPort}=require("worker_threads");let s=0;for(let i=0;i<1e8;i++)s+=i;parentPort.postMessage(s)',{eval:true});w.on("message",()=>{clearInterval(iv);console.log(n);w.terminate()})"#;
+    for run in 0..5 {
+        let count = run_standalone_det_exec(&node, cpu_worker_script);
+        assert_eq!(
+            count, "0",
+            "Node CPU-bound WorkerThread must not advance virtual timers while busy (run {run})"
+        );
+    }
+
+    let msg_worker_script = r#"const {Worker}=require("worker_threads");const w=new Worker('const {parentPort}=require("worker_threads");parentPort.on("message",()=>{let s=0;for(let i=0;i<1e8;i++)s+=i;parentPort.postMessage(s)});',{eval:true});w.on("online",()=>{let n=0;const iv=setInterval(()=>n++,1000);w.postMessage("go");w.on("message",()=>{clearInterval(iv);console.log(n);w.terminate()})});"#;
+    for run in 0..3 {
+        let count = run_standalone_det_exec(&node, msg_worker_script);
+        assert_eq!(
+            count, "0",
+            "Node message-triggered WorkerThread must not advance virtual timers while busy (run {run})"
+        );
+    }
+
+    let named_worker_script = r#"const {Worker}=require("worker_threads");const t0=Date.now();setTimeout(()=>{},1000);const w=new Worker('let s=0;for(let i=0;i<1e8;i++)s+=i;require("worker_threads").parentPort.postMessage(Date.now())',{eval:true,name:"job"});w.on("message",now=>{console.log(now-t0);w.terminate()})"#;
+    for run in 0..3 {
+        let dt = run_standalone_det_exec(&node, named_worker_script);
+        assert_eq!(
+            dt, "0",
+            "Named Worker must not advance virtual timers while busy (run {run})"
+        );
+    }
+
+    let worker_pbkdf2_script = r#"new(require("worker_threads").Worker)(`let n=0;const iv=setInterval(()=>n++,1000);require("crypto").pbkdf2("a","b",300000,16,"sha256",()=>{clearInterval(iv);console.log(n)})`,{eval:true})"#;
+    for run in 0..3 {
+        let count = run_standalone_det_exec(&node, worker_pbkdf2_script);
+        assert_eq!(
+            count, "0",
+            "Worker-local timer must not advance during libuv pbkdf2 (run {run})"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn det_exec_auto_timers_advance_with_idle_node_worker_thread() {
+    let Some(node) = node_bin() else {
+        eprintln!("skipping: node not found in PATH");
+        return;
+    };
+
+    // Idle WorkerThread waiting for messages in epoll_pwait must count as idle so timers still advance.
+    let immediate_timer_script = r#"const {Worker}=require("worker_threads");const t0=Date.now();const w=new Worker('const {parentPort}=require("worker_threads");parentPort.on("message",()=>{});',{eval:true});setTimeout(()=>{console.log(Date.now()-t0);w.terminate()},1000);"#;
+    assert_eq!(
+        run_standalone_det_exec(&node, immediate_timer_script),
+        "1000"
+    );
+
+    let after_ready_script = r#"const {Worker}=require("worker_threads");const w=new Worker('const {parentPort}=require("worker_threads");parentPort.postMessage("ready");parentPort.on("message",()=>{});',{eval:true});w.on("message",()=>{const t0=Date.now();setTimeout(()=>{console.log(Date.now()-t0);w.terminate()},1000)});"#;
+    assert_eq!(run_standalone_det_exec(&node, after_ready_script), "1000");
+
+    // Worker blocked in Atomics.wait() must not deadlock parent timers that wake or terminate it.
+    let atomics_wait_script = r#"const {Worker}=require("worker_threads");const sab=new SharedArrayBuffer(4);const a=new Int32Array(sab);const w=new Worker('const {workerData,parentPort}=require("worker_threads");const a=new Int32Array(workerData);parentPort.postMessage("waiting");Atomics.wait(a,0,0);parentPort.postMessage("woke")',{eval:true,workerData:sab});w.on("message",m=>{if(m==="woke"){console.log("woke");w.terminate()}});setTimeout(()=>{Atomics.store(a,0,1);Atomics.notify(a,0)},100);"#;
+    assert_eq!(run_standalone_det_exec(&node, atomics_wait_script), "woke");
+
+    // libuv-worker blocked in a non-futex syscall (FIFO open/read) must not deadlock parent timers.
+    let fifo_dir = tempfile::tempdir().expect("tempdir for fifo");
+    let fifo_path = fifo_dir.path().join("pipe");
+    let mkfifo = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo");
+    assert!(mkfifo.success());
+    let fifo_script = format!(
+        r#"const fs=require("fs"),p={:?};fs.readFile(p,"utf8",(e,d)=>console.log(e?e.code:d));setTimeout(()=>fs.writeFileSync(p,"hi"),100);"#,
+        fifo_path.to_string_lossy()
+    );
+    assert_eq!(run_standalone_det_exec(&node, &fifo_script), "hi");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn det_exec_auto_timers_http_pbkdf2_does_not_timeout() {
+    let Some(node) = node_bin() else {
+        eprintln!("skipping: node not found in PATH");
+        return;
+    };
+
+    let http_script = r#"const http=require("http"),crypto=require("crypto");const srv=http.createServer((req,res)=>{crypto.pbkdf2("a","b",50000,16,"sha256",(err,dk)=>{res.end(dk.toString("hex"))})});srv.listen(0,"127.0.0.1",()=>{const req=http.get({host:"127.0.0.1",port:srv.address().port,timeout:5000},res=>{let d="";res.on("data",c=>d+=c);res.on("end",()=>{console.log("ok:"+d.length);srv.close()})});req.on("timeout",()=>{console.log("TIMEOUT");req.destroy();srv.close()});req.on("error",e=>{console.log("ERR:"+e.code);srv.close()})});"#;
+    for run in 0..3 {
+        let out = run_standalone_det_exec(&node, http_script);
+        assert_eq!(
+            out, "ok:32",
+            "HTTP request awaiting pbkdf2 must complete without spurious timeout (run {run})"
+        );
+    }
+}

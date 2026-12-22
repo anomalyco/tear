@@ -2666,11 +2666,147 @@ static volatile int      g_unsettled_threads = 0;
 static __thread int      tls_is_pool0 = 0;
 static __thread int      tls_settled = 0;
 
+#define MAX_TRACKED_TIDS 256
+static volatile pid_t g_tracked_tids[MAX_TRACKED_TIDS];
+static volatile int   g_tracked_in_grace[MAX_TRACKED_TIDS];
+static volatile int   g_tracked_tid_hi = 0;
+static volatile int   g_main_in_grace = 0;
+static volatile int   g_libuv_seen = 0;
+static __thread int   tls_tracked_slot = -1;
+
+typedef struct {
+    int      hi;
+    pid_t    tids[MAX_TRACKED_TIDS];
+    uint64_t cpu[MAX_TRACKED_TIDS];
+    uint64_t main_cpu;
+} sibling_cpu_snap_t;
+
+static void atomic_dec_clamped_wake(volatile int *p) {
+    int cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    while (cur > 0 && !__atomic_compare_exchange_n(p, &cur, cur - 1,
+                                                   false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
+    if (cur == 1) {
+        tear_raw_syscall6(SYS_futex, (long)p, FUTEX_WAKE_PRIVATE, INT32_MAX, 0, 0, 0);
+    }
+}
+
+static uint64_t thread_cpu_ns(pid_t tid) {
+    // Linux per-thread CPU clockid: (~(tid) << 3) | 6 (CPUCLOCK_PERTHREAD_MASK | CPUCLOCK_SCHED)
+    clockid_t clk = (clockid_t)((~(uint32_t)tid << 3) | 6u);
+    struct timespec ts;
+    if (tear_raw_syscall6(SYS_clock_gettime, (long)clk, (long)&ts, 0, 0, 0, 0) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static bool thread_is_runnable(pid_t tid) {
+    char path[64], buf[128];
+    int n = snprintf(path, sizeof(path), "/proc/self/task/%d/stat", (int)tid);
+    if (n <= 0 || n >= (int)sizeof(path)) return false;
+    int fd = (int)tear_raw_syscall6(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) return false;
+    long r = tear_raw_syscall6(SYS_read, fd, (long)buf, (long)(sizeof(buf) - 1), 0, 0, 0);
+    tear_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (r <= 0) return false;
+    buf[r] = '\0';
+    char *rp = strrchr(buf, ')');
+    return rp && rp[1] == ' ' && rp[2] == 'R';
+}
+
+static void track_sibling_register(void) {
+    if (tls_is_main || tls_tracked_slot >= 0) return;
+    pid_t tid = (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    for (int i = 0; i < MAX_TRACKED_TIDS; i++) {
+        pid_t exp = 0;
+        if (__atomic_compare_exchange_n(&g_tracked_tids[i], &exp, tid,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            tls_tracked_slot = i;
+            int hi = __atomic_load_n(&g_tracked_tid_hi, __ATOMIC_ACQUIRE);
+            while (i + 1 > hi && !__atomic_compare_exchange_n(&g_tracked_tid_hi, &hi, i + 1,
+                                                              false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
+            __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+}
+
+static void track_sibling_unregister(void) {
+    int slot = tls_tracked_slot;
+    if (slot >= 0) {
+        __atomic_store_n(&g_tracked_in_grace[slot], 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_tracked_tids[slot], 0, __ATOMIC_SEQ_CST);
+        tls_tracked_slot = -1;
+    }
+}
+
+static void set_thread_in_grace(pid_t tid, int v) {
+    if (tid == g_main_tid) {
+        __atomic_store_n(&g_main_in_grace, v, __ATOMIC_SEQ_CST);
+    } else if (tls_tracked_slot >= 0) {
+        __atomic_store_n(&g_tracked_in_grace[tls_tracked_slot], v, __ATOMIC_SEQ_CST);
+    }
+}
+
+static void tracked_tids_reset_after_fork(void) {
+    memset((void *)g_tracked_tids, 0, sizeof(g_tracked_tids));
+    memset((void *)g_tracked_in_grace, 0, sizeof(g_tracked_in_grace));
+    __atomic_store_n(&g_tracked_tid_hi, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_main_in_grace, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_libuv_seen, 0, __ATOMIC_SEQ_CST);
+    tls_tracked_slot = -1;
+}
+
+static void snapshot_sibling_cpu(pid_t self, sibling_cpu_snap_t *s) {
+    s->main_cpu = (self != g_main_tid) ? thread_cpu_ns(g_main_tid) : 0;
+    int hi = __atomic_load_n(&g_tracked_tid_hi, __ATOMIC_ACQUIRE);
+    if (hi > MAX_TRACKED_TIDS) hi = MAX_TRACKED_TIDS;
+    s->hi = hi;
+    for (int i = 0; i < hi; i++) {
+        pid_t t = __atomic_load_n(&g_tracked_tids[i], __ATOMIC_ACQUIRE);
+        if (t > 0 && t != self) {
+            s->tids[i] = t;
+            s->cpu[i] = thread_cpu_ns(t);
+        } else {
+            s->tids[i] = 0;
+            s->cpu[i] = 0;
+        }
+    }
+}
+
+static bool siblings_made_progress(pid_t self, sibling_cpu_snap_t *s) {
+    bool active = false;
+    if (self != g_main_tid && !__atomic_load_n(&g_main_in_grace, __ATOMIC_ACQUIRE)) {
+        uint64_t mc = thread_cpu_ns(g_main_tid);
+        if (mc > s->main_cpu) { s->main_cpu = mc; active = true; }
+    }
+    int hi = __atomic_load_n(&g_tracked_tid_hi, __ATOMIC_ACQUIRE);
+    if (hi > MAX_TRACKED_TIDS) hi = MAX_TRACKED_TIDS;
+    for (int i = 0; i < hi; i++) {
+        pid_t t = __atomic_load_n(&g_tracked_tids[i], __ATOMIC_ACQUIRE);
+        if (t <= 0 || t == self || __atomic_load_n(&g_tracked_in_grace[i], __ATOMIC_ACQUIRE)) {
+            if (i < s->hi) { s->tids[i] = 0; s->cpu[i] = 0; }
+            continue;
+        }
+        uint64_t c = thread_cpu_ns(t);
+        if (i >= s->hi || t != s->tids[i] || c > s->cpu[i]) active = true;
+        s->tids[i] = t;
+        s->cpu[i] = c;
+    }
+    s->hi = hi;
+    if (active) return true;
+    // Fallback under host CPU contention: a thread may be runnable ('R') in the OS runqueue with 0ns delta.
+    if (self != g_main_tid && !__atomic_load_n(&g_main_in_grace, __ATOMIC_ACQUIRE) &&
+        thread_is_runnable(g_main_tid)) return true;
+    for (int i = 0; i < hi; i++) {
+        if (s->tids[i] > 0 && !__atomic_load_n(&g_tracked_in_grace[i], __ATOMIC_ACQUIRE) &&
+            thread_is_runnable(s->tids[i])) return true;
+    }
+    return false;
+}
+
 static void mark_thread_settled(void) {
-    if (!tls_settled) {
+    if (!tls_settled && !tls_is_main) {
         tls_settled = 1;
-        __atomic_sub_fetch(&g_unsettled_threads, 1, __ATOMIC_SEQ_CST);
-        tear_raw_syscall6(SYS_futex, (long)&g_unsettled_threads, FUTEX_WAKE_PRIVATE, INT32_MAX, 0, 0, 0);
+        atomic_dec_clamped_wake(&g_unsettled_threads);
     }
 }
 
@@ -2774,21 +2910,37 @@ static long handle_epoll_unified(pid_t tid, int epfd, struct epoll_event *events
     uint64_t eff_delta = infinite_timeout ? min_vtfd : (min_vtfd < timeout_ns ? min_vtfd : timeout_ns);
 
     if (g_timer_mode == TIMER_IDLE) {
-        if (g_idle_grace_ns > 0 && __atomic_load_n(&g_io_dirty, __ATOMIC_RELAXED)) {
+        if (g_idle_grace_ns > 0 &&
+            (tid != g_main_tid ||
+             __atomic_load_n(&g_io_dirty, __ATOMIC_RELAXED) ||
+             __atomic_load_n(&g_unsettled_threads, __ATOMIC_SEQ_CST) > 0)) {
+            sibling_cpu_snap_t snap;
+            if (g_bun_pool_gate) {
+                set_thread_in_grace(tid, 1);
+                snapshot_sibling_cpu(tid, &snap);
+            }
+            for (;;) {
+                if (tid == g_main_tid) __atomic_store_n(&g_io_dirty, 0, __ATOMIC_RELAXED);
 #ifdef SYS_epoll_pwait2
-            struct timespec gts = { (time_t)(g_idle_grace_ns / 1000000000ULL), (long)(g_idle_grace_ns % 1000000000ULL) };
-            rc = tear_raw_syscall6(SYS_epoll_pwait2, epfd, (long)events, maxevents, (long)&gts, (long)sigmask, (long)sigsetsize);
+                struct timespec gts = { (time_t)(g_idle_grace_ns / 1000000000ULL), (long)(g_idle_grace_ns % 1000000000ULL) };
+                rc = tear_raw_syscall6(SYS_epoll_pwait2, epfd, (long)events, maxevents, (long)&gts, (long)sigmask, (long)sigsetsize);
 #else
-            int gms = (int)((g_idle_grace_ns + 999999ULL) / 1000000ULL);
-            rc = tear_raw_syscall6(SYS_epoll_pwait, epfd, (long)events, maxevents, gms, (long)sigmask, (long)sigsetsize);
+                int gms = (int)((g_idle_grace_ns + 999999ULL) / 1000000ULL);
+                rc = tear_raw_syscall6(SYS_epoll_pwait, epfd, (long)events, maxevents, gms, (long)sigmask, (long)sigsetsize);
 #endif
-            if (rc > 0) __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
-            if (rc != 0) return rc;
-            drain_bun_pool_at_epoll(tid);
-            rc = tear_raw_syscall6(SYS_epoll_pwait, epfd, (long)events, maxevents, 0, (long)sigmask, (long)sigsetsize);
-            if (rc > 0) __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
-            if (rc != 0) return rc;
-            __atomic_store_n(&g_io_dirty, 0, __ATOMIC_RELAXED);
+                if (rc > 0) __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
+                if (rc != 0) { if (g_bun_pool_gate) set_thread_in_grace(tid, 0); return rc; }
+                drain_bun_pool_at_epoll(tid);
+                rc = tear_raw_syscall6(SYS_epoll_pwait, epfd, (long)events, maxevents, 0, (long)sigmask, (long)sigsetsize);
+                if (rc > 0) __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
+                if (rc != 0) { if (g_bun_pool_gate) set_thread_in_grace(tid, 0); return rc; }
+                if (!g_bun_pool_gate) break;
+                bool active = siblings_made_progress(tid, &snap) ||
+                              __atomic_load_n(&g_unsettled_threads, __ATOMIC_SEQ_CST) > 0 ||
+                              (tid == g_main_tid && __atomic_load_n(&g_io_dirty, __ATOMIC_RELAXED));
+                if (!active) break;
+            }
+            if (g_bun_pool_gate) set_thread_in_grace(tid, 0);
         }
         tear_det_advance_ns(eff_delta);
         check_and_fire_vtimerfds();
@@ -4423,9 +4575,10 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
 
         case SYS_prctl: {
             ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
-            if (g_bun_pool_gate && a1 == PR_SET_NAME && a2) {
+            if (g_bun_pool_gate && !tls_is_main && a1 == PR_SET_NAME && a2) {
                 const char *name = (const char *)a2;
                 if (strncmp(name, "Bun Pool", 8) == 0) {
+                    track_sibling_unregister();
                     int idx = __atomic_fetch_add(&g_bun_pool_seen, 1, __ATOMIC_SEQ_CST);
                     if (idx > 0) {
                         mark_thread_settled();
@@ -4446,6 +4599,10 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                     while (!__atomic_load_n(&g_main_in_epoll, __ATOMIC_SEQ_CST)) {
                         tear_raw_syscall6(SYS_futex, (long)&g_main_in_epoll, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0);
                     }
+                } else if (strcmp(name, "libuv-worker") == 0) {
+                    ensure_futex_seccomp_tsync();
+                    __atomic_store_n(&g_libuv_seen, 1, __ATOMIC_RELEASE);
+                    mark_thread_settled();
                 } else {
                     if (strstr(name, "Signal Sender") != NULL ||
                         strstr(name, "ollector") != NULL ||
@@ -4488,6 +4645,10 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                         tear_raw_syscall6(SYS_futex, (long)&g_main_in_epoll, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0);
                     }
                     break;
+                }
+                if (__builtin_expect(__atomic_load_n(&g_libuv_seen, __ATOMIC_ACQUIRE) != 0, 0) &&
+                    (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET || cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE)) {
+                    __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
                 }
             }
             // Timed futex wait on main thread (e.g. Atomics.wait(sab, 0, 0, 50)!)
@@ -5195,6 +5356,9 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                 g_is_root_proc = false;
                 g_my_vpid = assigned_vpid;
                 g_my_vppid = parent_vpid;
+                if (nr != SYS_clone || !(a1 & CLONE_VM)) {
+                    tracked_tids_reset_after_fork();
+                }
                 register_pid_map(my_rp, assigned_vpid);
                 __atomic_store_n(&g_cached_real_pid, my_rp, __ATOMIC_RELEASE);
             }
@@ -5350,6 +5514,12 @@ static uint64_t alloc_main_child_rng_tag(void *(*start_routine)(void *)) {
     return tag ? tag : 1ULL;
 }
 
+static void tear_thread_cleanup(void *unused) {
+    (void)unused;
+    track_sibling_unregister();
+    mark_thread_settled();
+}
+
 static void *tear_thread_entry(void *p) {
     thread_wrap_t *w = (thread_wrap_t *)p;
     void *(*fn)(void *) = w->fn;
@@ -5362,8 +5532,11 @@ static void *tear_thread_entry(void *p) {
 #if defined(__x86_64__)
     if (g_tsc_trap) tear_raw_syscall6(SYS_prctl, PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0, 0);
 #endif
-    void *res = fn(arg);
-    mark_thread_settled();
+    if (g_bun_pool_gate) track_sibling_register();
+    void *res = NULL;
+    pthread_cleanup_push(tear_thread_cleanup, NULL);
+    res = fn(arg);
+    pthread_cleanup_pop(1);
     return res;
 }
 
@@ -5373,10 +5546,13 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
     if (g_passthrough_child) {
         return real_pc(thread, attr, start_routine, arg);
     }
-    if (g_bun_pool_gate) __atomic_add_fetch(&g_unsettled_threads, 1, __ATOMIC_SEQ_CST);
+    if (g_bun_pool_gate) {
+        __atomic_add_fetch(&g_unsettled_threads, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);
+    }
     thread_wrap_t *w = (thread_wrap_t *)malloc(sizeof(*w));
     if (!w) {
-        if (g_bun_pool_gate) __atomic_sub_fetch(&g_unsettled_threads, 1, __ATOMIC_SEQ_CST);
+        if (g_bun_pool_gate) atomic_dec_clamped_wake(&g_unsettled_threads);
         return EAGAIN;
     }
     w->fn = start_routine;
@@ -5387,7 +5563,7 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
     int rc = real_pc(thread, attr, tear_thread_entry, w);
     if (rc != 0) {
         free(w);
-        if (g_bun_pool_gate) __atomic_sub_fetch(&g_unsettled_threads, 1, __ATOMIC_SEQ_CST);
+        if (g_bun_pool_gate) atomic_dec_clamped_wake(&g_unsettled_threads);
     }
     return rc;
 }
