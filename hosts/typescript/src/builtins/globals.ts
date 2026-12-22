@@ -20,6 +20,7 @@ import {
   uninstallHooks,
   wrapBuiltins,
 } from "../system/hooks.ts";
+import type { Timer } from "./runtime.ts";
 
 export type { TimerKind };
 
@@ -30,18 +31,18 @@ export type ActiveNode = TimeHandler;
 export class TearTimer implements TearTimerHandle {
   readonly tearTimer = true as const;
   readonly id: number;
-  private readonly owner: { refresh(id: number): void; clearId(id: number): void; setRef(id: number, ref: boolean): void; hasRef(id: number): boolean };
+  /** Kept here once the timer fired and its node dropped it, so `refresh()` can start it again. */
+  private readonly timer: Timer;
+  private readonly owner: { refresh(t: Timer): void; close(t: Timer): void; hasRef(id: number): boolean };
 
-  constructor(
-    id: number,
-    owner: { refresh(id: number): void; clearId(id: number): void; setRef(id: number, ref: boolean): void; hasRef(id: number): boolean },
-  ) {
-    this.id = id;
+  constructor(timer: Timer, owner: { refresh(t: Timer): void; close(t: Timer): void; hasRef(id: number): boolean }) {
+    this.id = timer.id;
+    this.timer = timer;
     this.owner = owner;
   }
   /** Counts toward the node's `nextTimerNs` again. */
   ref(): this {
-    this.owner.setRef(this.id, true);
+    this.timer.refd = true;
     return this;
   }
   /**
@@ -49,18 +50,19 @@ export class TearTimer implements TearTimerHandle {
    * but still fires whenever the clock passes its due time for another reason.
    */
   unref(): this {
-    this.owner.setRef(this.id, false);
+    this.timer.refd = false;
     return this;
   }
   hasRef(): boolean {
     return this.owner.hasRef(this.id);
   }
+  /** Starts the timer over, one that already fired included; a cleared one stays cleared. */
   refresh(): this {
-    this.owner.refresh(this.id);
+    this.owner.refresh(this.timer);
     return this;
   }
   close(): this {
-    this.owner.clearId(this.id);
+    this.owner.close(this.timer);
     return this;
   }
   [Symbol.toPrimitive](): number {

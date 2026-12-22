@@ -43,7 +43,7 @@ export interface BuiltinsOptions {
   ambientPump?: boolean;
 }
 
-interface Timer {
+export interface Timer {
   readonly id: number;
   /** Registration order: ties at one due time fire in it. */
   seq: number;
@@ -55,6 +55,8 @@ interface Timer {
   readonly fn: () => void;
   /** Counts toward `nextTimerNs` (`unref()` clears it). */
   refd: boolean;
+  /** Cleared: `refresh()` never starts it again. */
+  cleared: boolean;
 }
 
 class NodeRuntime implements ActiveNode {
@@ -68,8 +70,6 @@ class NodeRuntime implements ActiveNode {
   failures: unknown[] = [];
   /** While catching up: the due time of the timer firing, which is what the node reads as now. */
   cursorNs: bigint | null = null;
-  /** Currently executing timer, so `this.refresh()` inside a one-shot callback re-arms it. */
-  private firingTimer: Timer | null = null;
   /**
    * Clock moves in progress or queued (`clock: "virtual"`'s `advanceMs`): the drain waits for
    * them, firing nothing.
@@ -256,11 +256,6 @@ class NodeRuntime implements ActiveNode {
     }
   }
 
-  setRef(id: number, ref: boolean): void {
-    const t = this.timers.get(id);
-    if (t !== undefined) t.refd = ref;
-  }
-
   hasRef(id: number): boolean {
     return this.timers.get(id)?.refd ?? false;
   }
@@ -287,13 +282,14 @@ class NodeRuntime implements ActiveNode {
     const period = repeat && delayNs === 0n ? MS : delayNs;
     const now = this.nowNs();
     const dueNs = clampU64Ns(now + (repeat ? period : delayNs));
-    this.timers.set(id, { id, seq: id, dueNs, delayNs: period, repeat, kind, label: opLabel(`timer:${kind}`), fn, refd: true });
+    const t: Timer = { id, seq: id, dueNs, delayNs: period, repeat, kind, label: opLabel(`timer:${kind}`), fn, refd: true, cleared: false };
+    this.timers.set(id, t);
     this.runtime.owner.set(id, this);
     if (dueNs <= now) {
       this.notifyDue();
       if (kind === "immediate" || kind === "macrotask") this.scheduleAmbientPump();
     }
-    return new TearTimer(id, this);
+    return new TearTimer(t, this);
   }
 
   clear(handle: unknown): boolean {
@@ -306,18 +302,25 @@ class NodeRuntime implements ActiveNode {
   }
 
   clearId(id: number): void {
+    const t = this.timers.get(id);
+    if (t !== undefined) this.close(t);
+  }
+
+  close(t: Timer): void {
+    t.cleared = true;
+    this.drop(t.id);
+  }
+
+  private drop(id: number): void {
     this.timers.delete(id);
     this.runtime.owner.delete(id);
   }
 
-  refresh(id: number): void {
-    let t = this.timers.get(id);
-    if (t === undefined && this.firingTimer !== null && this.firingTimer.id === id) {
-      t = this.firingTimer;
-      this.timers.set(id, t);
-      this.runtime.owner.set(id, this);
-    }
-    if (t === undefined) return;
+  /** Starts `t` over, one that fired included, as Node and Bun do. */
+  refresh(t: Timer): void {
+    if (t.cleared) return;
+    this.timers.set(t.id, t);
+    this.runtime.owner.set(t.id, this);
     const now = this.nowNs();
     t.dueNs = clampU64Ns(now + t.delayNs);
     t.seq = this.runtime.nextTimerId();
@@ -383,16 +386,12 @@ class NodeRuntime implements ActiveNode {
       t.dueNs = clampU64Ns(t.dueNs + t.delayNs);
       t.seq = this.runtime.nextTimerId();
     } else {
-      this.clearId(t.id);
+      this.drop(t.id);
     }
-    const prevFiring = this.firingTimer;
-    this.firingTimer = t;
     try {
       t.fn();
     } catch (err) {
       this.failures.push(err);
-    } finally {
-      this.firingTimer = prevFiring;
     }
   }
 }

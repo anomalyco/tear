@@ -71,6 +71,8 @@ interface NodeState extends EffectRuntimeNode {
   readonly handler: GlobalsHandler;
   /** Unref'd patched timers (mixed mode), by registration order. */
   readonly dormant: DormantTimer[];
+  /** Timers that fired and were not cleared since: `refresh()` starts them again. A purge forgets them. */
+  spent: WeakSet<VirtualTimerHandle>;
   /** Patched timers by numeric id, so `clearTimeout(+handle)` works. */
   readonly timers: Map<number, VirtualTimer>;
   /** While a dormant timer fires: its due time, which is what the node reads as now. */
@@ -438,6 +440,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
     for (const t of n.timers.values()) t.fiber = null;
     n.timers.clear();
     n.dormant.length = 0;
+    n.spent = new WeakSet();
     n.local.clear();
     n.escapes.length = 0;
     n.errors.length = 0;
@@ -586,6 +589,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
       errors,
       handler,
       dormant: [],
+      spent: new WeakSet(),
       timers: new Map(),
       cursorNs: null,
       local,
@@ -621,6 +625,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
       if (!repeat) {
         handle.fiber = null;
         n.timers.delete(id);
+        n.spent.add(handle);
       }
       try {
         callback();
@@ -649,6 +654,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
           if (!repeat) {
             dormant = null;
             n.timers.delete(id);
+            n.spent.add(handle);
           }
           callback();
         },
@@ -666,6 +672,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
         handle.fiber = null;
         drop();
         n.timers.delete(id);
+        n.spent.delete(handle);
         return handle;
       },
       ref: () => {
@@ -691,7 +698,9 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
       hasRef: () => refd,
       /** Starts the timer over: due `delay` from now, ref'd or not as it was. */
       refresh: () => {
-        if (!n.timers.has(id)) return handle;
+        if (!n.timers.has(id) && !n.spent.has(handle)) return handle;
+        n.spent.delete(handle);
+        n.timers.set(id, handle);
         handle.fiber?.interruptUnsafe();
         handle.fiber = null;
         drop();
