@@ -562,6 +562,34 @@ describe("the driver protocol", () => {
     expect(closed).toMatchObject({ ok: false, error: { kind: "not-open" } });
   });
 
+  test("the frame Bun sometimes adds to a thrown error's stack doesn't change the reply", async () => {
+    let frames: string[] = [];
+    const exploding = declare({
+      id: "exploding",
+      hosts: { a: host },
+      choices: () => {
+        const err = new Error("boom");
+        err.stack = ["Error: boom", ...frames].join("\n    ");
+        throw err;
+      },
+    });
+    const replyWith = async (stack: string[]) => {
+      frames = stack;
+      const [, r] = await run(exploding, [{ op: "open", seed: 1n, bug: null }, { op: "choices", world: world(0) }]);
+      return r;
+    };
+    const app = "at choices (/app/counter.system.ts:22:32)";
+    const driver = "at handle (/tear/mbt/typescript/src/driver.ts:383:30)";
+    // An error the driver makes itself has no app frame.
+    for (const stack of [[app, driver], [driver]]) {
+      const plain = await replyWith(stack);
+      expect(plain).toMatchObject({ ok: false, error: { kind: "defect", message: "boom" } });
+      // Checked apart: Bun 1.4's toMatchObject writes a matcher into the object it checks, here plain.
+      expect((plain as { error?: { stack?: string } }).error?.stack).toContain(stack[0]!);
+      expect(await replyWith([...stack, "at processTicksAndRejections (native:7:39)"])).toEqual(plain);
+    }
+  });
+
   test("a thrown error's cause chain is part of the defect's message", async () => {
     const caused = declare({
       id: "caused",

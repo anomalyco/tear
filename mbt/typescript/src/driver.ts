@@ -28,6 +28,7 @@ import {
   type SystemError,
   type SystemEvent,
   thrownMessage,
+  thrownStack,
   withCauses,
 } from "@tear/host/system";
 import { testInfo, type CheckWorld, type Sent, type Test, type World } from "./test.ts";
@@ -54,11 +55,6 @@ function message(err: unknown): string {
   return thrownMessage(err);
 }
 
-function stackOf(err: unknown): string | undefined {
-  if (!(err instanceof Error) || typeof err.stack !== "string") return undefined;
-  return err.stack.split("\n").slice(0, 8).join("\n");
-}
-
 function failureOf(err: unknown): FailureWire | undefined {
   const failure = (err as { failure?: unknown } | null)?.failure;
   if (typeof failure !== "object" || failure === null) return undefined;
@@ -69,7 +65,7 @@ function failureOf(err: unknown): FailureWire | undefined {
 /** How a driver op failed: an assertion with its failure, or the thrown error. */
 function errorOf(err: unknown): SystemError {
   const failure = failureOf(err);
-  const stack = stackOf(err);
+  const stack = thrownStack(err);
   const phase = phaseOf(err);
   if (failure !== undefined) {
     return {
