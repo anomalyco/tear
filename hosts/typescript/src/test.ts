@@ -597,6 +597,16 @@ function readOnlyWrite(err: unknown): boolean {
 // ---------------------------------------------------------------------------------------------
 // JSON state
 
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) return true;
+  if (Object.getPrototypeOf(proto) !== null) return false;
+  const ctor = Object.prototype.hasOwnProperty.call(proto, "constructor")
+    ? (proto as { constructor?: unknown }).constructor
+    : undefined;
+  return typeof ctor === "function" && ctor.name === "Object" && ctor.prototype === proto;
+}
+
 function valueKind(value: object): string {
   const proto = Object.getPrototypeOf(value);
   if (proto === null) return "an object with no prototype";
@@ -639,8 +649,7 @@ function jsonState(value: unknown, path: string, seen: Set<object>): unknown {
     seen.delete(object);
     return out;
   }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
+  if (!isPlainObject(object)) {
     throw new Failed("defect", path + " is a " + valueKind(object));
   }
   seen.add(object);

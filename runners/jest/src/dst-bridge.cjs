@@ -70,6 +70,11 @@ exports.openSystem = async function openSystem(systemFile, opts) {
   return requireBridge().openSystem(systemFile, opts);
 };
 
+exports.currentDstController = function currentDstController() {
+  const bridge = globalThis.__tearDstBridge;
+  return bridge ? bridge.currentDstController() : null;
+};
+
 exports.openComponent = async function openComponent(componentFile, opts) {
   return requireBridge().openComponent(componentFile, opts);
 };
