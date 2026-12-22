@@ -399,34 +399,26 @@ static pid_t fork_report_child(int exit_code, struct child_info *ci) {
     return c;
 }
 
-static pid_t proc_thread_self_pid(void) {
-    FILE *f = fopen("/proc/thread-self/status", "r");
-    if (!f) return 0;
-    char line[256];
-    pid_t pid = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "Pid:", 4) == 0) {
-            (void)sscanf(line + 4, "%d", &pid);
-            break;
-        }
-    }
-    fclose(f);
-    return pid;
+// Real host pid of this probe process. Every probe that calls this is
+// single-threaded, so SYS_set_tid_address returns its real kernel TID which
+// equals its real host PID. The syscall is neither a proc view nor one of
+// the virtualized pid/tid syscalls, so it stays a real handle after PR #272.
+static pid_t real_host_self_pid(void) {
+    long r = syscall(SYS_set_tid_address, 0);
+    return r > 0 ? (pid_t)r : 0;
 }
 
-static pid_t proc_thread_self_ppid(void) {
-    FILE *f = fopen("/proc/thread-self/status", "r");
-    if (!f) return 0;
-    char line[256];
-    pid_t ppid = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "PPid:", 5) == 0) {
-            (void)sscanf(line + 5, "%d", &ppid);
-            break;
-        }
-    }
-    fclose(f);
-    return ppid;
+// Real host pid of the Rust test process that launched this probe. The test
+// passes std::process::id() in DET_FORK_WAIT_REAL_PARENT_PID (a non-TEAR name
+// that survives DetEnv and shim exec pruning).
+static pid_t real_host_parent_pid(void) {
+    const char *v = getenv("DET_FORK_WAIT_REAL_PARENT_PID");
+    if (!v || !*v) return 0;
+    char *end = NULL;
+    errno = 0;
+    long p = strtol(v, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || p <= 0) return 0;
+    return (pid_t)p;
 }
 
 struct clone_report_arg {
@@ -1400,7 +1392,7 @@ static int mode_pgid_joined(void) {
     if (a == 0) {
         close(pa[0]);
         close(ga[1]);
-        struct group_child_info mine = { getpid(), getppid(), proc_thread_self_pid() };
+        struct group_child_info mine = { getpid(), getppid(), real_host_self_pid() };
         (void)!write_all(pa[1], &mine, sizeof(mine));
         close(pa[1]);
         char ch;
@@ -1418,7 +1410,7 @@ static int mode_pgid_joined(void) {
     if (b == 0) {
         close(pb[0]);
         close(gb[1]);
-        struct group_child_info mine = { getpid(), getppid(), proc_thread_self_pid() };
+        struct group_child_info mine = { getpid(), getppid(), real_host_self_pid() };
         (void)!write_all(pb[1], &mine, sizeof(mine));
         close(pb[1]);
         char ch;
@@ -1495,7 +1487,7 @@ static int mode_pgid_reaped(void) {
         close(gb[1]);
         close(ga[1]);
         close(pb[0]);
-        struct group_child_info mine = { getpid(), getppid(), proc_thread_self_pid() };
+        struct group_child_info mine = { getpid(), getppid(), real_host_self_pid() };
         (void)!write_all(pb[1], &mine, sizeof(mine));
         close(pb[1]);
         close(gc[0]);
@@ -1532,7 +1524,7 @@ static int mode_pgid_reaped(void) {
         close(gc[1]);
         close(gb[1]);
         close(pc[0]);
-        struct group_child_info mine = { getpid(), getppid(), proc_thread_self_pid() };
+        struct group_child_info mine = { getpid(), getppid(), real_host_self_pid() };
         (void)!write_all(pc[1], &mine, sizeof(mine));
         close(pc[1]);
         char ch;
@@ -1863,7 +1855,7 @@ static int mode_pgid_member(void) {
         struct member_child_info mine;
         memset(&mine, 0, sizeof(mine));
         mine.vpid = getpid();
-        mine.real_pid = proc_thread_self_pid();
+        mine.real_pid = real_host_self_pid();
         errno = 0;
         mine.set_r = setpgid(0, 0);
         mine.set_errno = errno;
@@ -1896,7 +1888,7 @@ static int mode_pgid_member(void) {
         struct member_child_info mine;
         memset(&mine, 0, sizeof(mine));
         mine.vpid = getpid();
-        mine.real_pid = proc_thread_self_pid();
+        mine.real_pid = real_host_self_pid();
         mine.pgid0 = (int)getpgid(0);
         (void)!write_all(pb[1], &mine, sizeof(mine));
         close(pb[1]);
@@ -2077,7 +2069,7 @@ static int mode_sigchld_many(void) {
     siginfo_t tmp;
     struct timespec zero = {0, 0};
     while (sigtimedwait(&block, &tmp, &zero) == SIGCHLD) {}
-    pid_t self_real = proc_thread_self_pid();
+    pid_t self_real = real_host_self_pid();
     if (self_real <= 0 || first_real <= 0) return 6;
     siginfo_t fake;
     memset(&fake, 0, sizeof(fake));
@@ -2114,8 +2106,8 @@ static int mode_sigchld_reuse_live(void) {
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGCHLD, &sa, NULL) != 0) return 3;
-    pid_t self_real = proc_thread_self_pid();
-    pid_t parent_real = proc_thread_self_ppid();
+    pid_t self_real = real_host_self_pid();
+    pid_t parent_real = real_host_parent_pid();
     if (self_real <= 0 || parent_real <= 0) return 4;
 
     siginfo_t fake;
@@ -2426,7 +2418,7 @@ static int mode_sigchld_moved_group(void) {
     siginfo_t tmp;
     struct timespec zero = {0, 0};
     while (sigtimedwait(&block, &tmp, &zero) == SIGCHLD) {}
-    pid_t self_real = proc_thread_self_pid();
+    pid_t self_real = real_host_self_pid();
     if (self_real <= 0 || first_real <= 0) return 9;
     siginfo_t fake;
     memset(&fake, 0, sizeof(fake));
@@ -2645,7 +2637,7 @@ static int mode_spawn_large_env(int argc, char **argv) {
 
 static int mode_reservation_owner(void) {
     (void)getpid();
-    pid_t parent_real = proc_thread_self_pid();
+    pid_t parent_real = real_host_self_pid();
     const char *shm_path = getenv("TEAR_SHM_PATH");
     if (!shm_path || !shm_path[0] || parent_real <= 0) return 2;
     int fd = open(shm_path, O_RDWR);
@@ -3152,7 +3144,7 @@ static int mode_history_recent_local(void) {
     siginfo_t tmp;
     struct timespec zero = {0, 0};
     while (sigtimedwait(&block, &tmp, &zero) == SIGCHLD) {}
-    pid_t self_real = proc_thread_self_pid();
+    pid_t self_real = real_host_self_pid();
     if (self_real <= 0 || target_real <= 0) return 11;
     siginfo_t fake;
     memset(&fake, 0, sizeof(fake));
@@ -3246,10 +3238,12 @@ fn run_det_with_shm(bin: &Path, mode: &str, shm_path: &Path) -> String {
     let mut cfg = DetConfig::for_engine(EngineKind::Rust, 12345);
     cfg.enable_namespaces = false;
     let det_env = DetEnv::build(&cfg, Some(shm_path));
-    let out = det_env
-        .build_command(bin, &[mode.to_owned()])
-        .output()
-        .expect("run det probe");
+    let mut cmd = det_env.build_command(bin, &[mode.to_owned()]);
+    cmd.env(
+        "DET_FORK_WAIT_REAL_PARENT_PID",
+        std::process::id().to_string(),
+    );
+    let out = cmd.output().expect("run det probe");
     assert!(
         out.status.success(),
         "det probe {mode} failed: status={:?} stdout={} stderr={}",
