@@ -11,7 +11,7 @@ import { SystemFailure, headerMapOf, headerOf, raw, webHeaders } from "@tear/hos
 import type { Body, Message, WireMessage } from "@tear/host/system";
 import { PlatformResponse, type TearWebSocket } from "./websocket.ts";
 
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
 
 function concat(parts: readonly Uint8Array[]): Uint8Array {

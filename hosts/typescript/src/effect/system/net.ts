@@ -20,7 +20,7 @@ import type { Body, HeaderMap, Message, WireMessage } from "../../system/protoco
 /** A web handler: what `HttpEffect.toWebHandlerWith` returns for the app. */
 export type WebHandler = (request: Request) => Promise<Response>;
 
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** A message body: text when the bytes are UTF-8, else base64. */
 export function bodyOf(bytes: Uint8Array): Body {

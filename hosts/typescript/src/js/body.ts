@@ -1,6 +1,6 @@
 import type { Body } from "../system/protocol.ts";
 
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
 
 /** A message body from bytes: UTF-8 text when it decodes, else base64 `bytes`. */
