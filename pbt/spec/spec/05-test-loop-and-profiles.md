@@ -9,6 +9,7 @@ Every property execution MUST run its phases in the exact order below (unless `P
    - If an example is marked `xfail` (`expectedFailure = true`):
      - If it fails, that failure is expected and execution proceeds to the next example.
      - If it passes, the property MUST fail immediately with `UnexpectedPass` (the regression guard is stale or the bug was fixed).
+     - If `assume` rejects it, the property MUST fail immediately with a message saying that `assume` rejected the example.
    - If a normal example fails, execution stops immediately and reports the failure (no shrinking is performed on user-pinned literal values).
 2. **Phase 2 — Failure Database Replay (`.tear-failures/<test-id>.jsonl`):**
    - Loads persisted `tpbt2_` tokens for `<test-id>` in file order (§8.1).
