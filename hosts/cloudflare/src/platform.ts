@@ -334,7 +334,7 @@ interface Trial {
   /** Invocations of the Worker in flight (requests, actions, queue batches). */
   inflight: number;
   /** Worker fetch actions whose handler hasn't returned a Response yet. */
-  readonly pendingFetches: Set<{ label: string | null }>;
+  readonly pendingFetches: Set<{ readonly label: string }>;
   readonly waitUntil: Set<Promise<unknown>>;
   /** The platform already chose whether to cut the Worker's background work since its last invocation. */
   cutAsked: boolean;
@@ -691,7 +691,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     t.worker.markInbound(request);
     let finished: { value: unknown } | null = null;
     await this.isolate(t, "worker");
-    const pending: { label: string | null } = { label: null };
+    const pendingId = t.acts + 1;
+    const pending: { readonly label: string } = { label: `${node}/act-${pendingId}` };
     t.pendingFetches.add(pending);
     this.begin(t);
     let ran: Ran<Response>;
@@ -730,15 +731,21 @@ export class CloudflarePlatform implements PlatformAdapter {
       (value) => (finished = { value }),
       () => {},
     );
-    await this.settleNode(t, this.workerNode);
-    t.worker.flush();
-    this.raiseFailures(t);
+    try {
+      await this.settleNode(t, this.workerNode);
+      t.worker.flush();
+      this.raiseFailures(t);
+    } catch (err) {
+      // The action failed after its handler started: if it is still pending, keep its id reserved
+      // so a later observe can name it and a later pending action cannot reuse the label.
+      if (t.pendingFetches.has(pending) && t.acts < pendingId) t.acts = pendingId;
+      throw err;
+    }
     if (finished !== null) {
       t.pendingFetches.delete(pending);
       return { kind: "done", result: (finished as { value: unknown }).value };
     }
-    t.acts += 1;
-    pending.label = `${node}/act-${t.acts}`;
+    if (t.acts < pendingId) t.acts = pendingId;
     return { kind: "pending", id: pending.label, settled };
   }
 
@@ -854,7 +861,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const wire = d === null ? t.worker : d.wire;
     const waiting = wire.unanswered;
     if (d === null) {
-      for (const fetch of t.pendingFetches) if (fetch.label !== null) waiting.push(fetch.label);
+      for (const fetch of t.pendingFetches) waiting.push(fetch.label);
     }
     if (waiting.length === 0) return;
     const checks = this.opts.checks;
@@ -873,8 +880,10 @@ export class CloudflarePlatform implements PlatformAdapter {
    */
   private waitingOnDeliverable(t: Trial, node: string, d: DoNode | null): boolean {
     const wire = d === null ? t.worker : d.wire;
-    if (wire.busy || wire.waiting > 0 || wire.streaming > 0 || wire.hasPausedPumps || wire.openSockets > 0) return true;
+    if (wire.busy || wire.waiting > 0 || wire.streaming > 0 || wire.openSockets > 0) return true;
     if (t.runtime.quiet(node).nextTimerNs !== null) return true;
+    // Platform timers include DO alarms, delayed queues, KV expiries, and the due-now timer a
+    // paused response stream pump reports.
     if (this.nextTimerNs(node) !== null) return true;
     if (d === null) return t.workerIo.length > 0 || t.wsLinks.size > 0;
     return d.ops.length > 0 || d.io.length > 0 || d.pendingCalls.size > 0 || d.sockets.size > 0;
@@ -906,8 +915,10 @@ export class CloudflarePlatform implements PlatformAdapter {
   evict(node: string): void {
     const t = this.live();
     if (node === this.workerNode) {
+      const closed = this.dropWorkerLinks(t, "evicted");
       t.worker.close(true);
       t.worker = this.newWire(t, node);
+      for (const conn of closed) t.worker.markClosed(conn);
       t.workerEnv = this.makeEnv(t, node, () => t.worker);
       t.pendingFetches.clear();
       return;
@@ -936,8 +947,10 @@ export class CloudflarePlatform implements PlatformAdapter {
     } else {
       // The Worker's live work goes with its isolate: open connections are reset, fibers and
       // timers purged, waitUntil work dropped. The next invocation loads a fresh copy of the module.
+      const closed = this.dropWorkerLinks(t, "isolate reset");
       t.worker.close(true, "isolate reset");
       t.worker = this.newWire(t, this.workerNode);
+      for (const conn of closed) t.worker.markClosed(conn);
       t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
       t.workerIo = [];
       t.pendingFetches.clear();
@@ -947,6 +960,20 @@ export class CloudflarePlatform implements PlatformAdapter {
       t.runtime.purge?.(this.workerNode);
     }
     t.events.push({ node: this.workerNode, name: "isolate.reset", tNs: t.clock.nowNs(), data: isolate });
+  }
+
+  /**
+   * Drops the Worker's proxied WebSocket links on eviction or isolate reset: resets every link
+   * on both sides and returns the connection names to mark closed on the replacement wire.
+   */
+  private dropWorkerLinks(t: Trial, reason: string): string[] {
+    const closed: string[] = [];
+    for (const [conn, link] of t.wsLinks) {
+      closed.push(conn, link.conn);
+      t.out.push({ conn: link.conn, from: this.workerNode, to: link.peer, kind: "reset", reason });
+    }
+    t.wsLinks.clear();
+    return closed;
   }
 
   /**

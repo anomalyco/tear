@@ -48,6 +48,13 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
       throw new Error("worker boom");
     case "/hang":
       return await new Promise<Response>(() => {});
+    case "/hang-after-unhooked":
+      try {
+        await fetch("http://evil.test/leak");
+      } catch {
+        // The adapter reports the failed request after the handler starts.
+      }
+      return await new Promise<Response>(() => {});
     case "/wait/timer":
       await new Promise<void>((resolve) => setTimeout(resolve, 60_000));
       return new Response("timer");
@@ -56,6 +63,12 @@ async function route(url: URL, req: Request, env: Env, ctx: Ctx): Promise<Respon
       return new Response("fetch");
     case "/wait/then-hang":
       await fetch(`${env.PAYMENTS_URL}/wait`, { method: "POST" });
+      return await new Promise<Response>(() => {});
+    case "/kv/put-ttl":
+      await env.KV.put(q.get("key")!, q.get("value")!, { expirationTtl: 60 });
+      return new Response("ok");
+    case "/ws/outbound-hang":
+      await fetch(`${env.PAYMENTS_URL}/ws`, { headers: { Upgrade: "websocket" } });
       return await new Promise<Response>(() => {});
     case "/data-fetch": {
       try {
@@ -444,6 +457,9 @@ export class Probe {
         return new Response("ok");
       case "/hang":
         return await new Promise<Response>(() => {});
+      case "/hang-bcw":
+        await this.state.blockConcurrencyWhile(() => new Promise<void>(() => {}));
+        return new Response("never");
       case "/timer":
         await new Promise<void>((resolve) => setTimeout(resolve, 60_000));
         return new Response("timer");

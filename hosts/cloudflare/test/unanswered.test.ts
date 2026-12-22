@@ -5,7 +5,8 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Message, type SystemReply, raw } from "@tear/host/system";
-import { MS, Rig, fixtureHost } from "./helpers.ts";
+import { log } from "./fixtures/log.ts";
+import { MS, Rig, T0, T0_MS, fixtureHost } from "./helpers.ts";
 
 let rig: Rig | null = null;
 afterEach(async () => {
@@ -128,6 +129,113 @@ describe("unanswered-at-quiet defects", () => {
     expect(rig.platform.inspect(node)!.connections.inbound).toEqual([]);
     expect(rig.response(client)!.status).toBe(500);
   });
+
+  test("a Worker fetch action that fails after starting still tracks its hung handler", async () => {
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    const act = await within("the act", rig.act("worker", { path: "/hang-after-unhooked", method: "GET" }));
+    expect(act.ok).toBe(false);
+    if (!act.ok) {
+      expect(act.error.kind).toBe("unhooked-traffic");
+      expect(act.error.message).toContain("http://evil.test/leak");
+    }
+    const settled = await within("settle", rig.settle("worker"));
+    expect(failure(settled)).toEqual({
+      kind: "defect",
+      message: "http check unanswered-at-quiet on worker: worker/act-1 still unanswered at quiet, and the server waits on nothing tear could deliver",
+    });
+    expect((await within("evict after the failed act", rig.evict("worker"))).ok).toBe(true);
+    expect((await within("settle after evict", rig.settle("worker"))).ok).toBe(true);
+  });
+
+  test("a Durable Object hung inside blockConcurrencyWhile stays a defect when another request queues behind its closed gate", async () => {
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    const client = rig.send("/probe/p/hang-bcw", "GET");
+    const workerTurn = await within("the Worker turn", rig.next());
+    expect(workerTurn.ok).toBe(true);
+    const outbound = workerTurn.out.find((m) => m.kind === "request" && m.to === "do:Probe/p");
+    expect(outbound).toBeDefined();
+    expect((await within("the object turn", rig.next())).ok).toBe(true);
+
+    rig.send("/probe/p/enter?tag=B", "GET");
+    expect((await within("the queued Worker turn", rig.next())).ok).toBe(true);
+    expect((await within("the queued object turn", rig.next())).ok).toBe(true);
+    const node = "do:Probe/p";
+    expect(rig.platform.inspect(node)!.queued).toHaveLength(1);
+    expect(rig.platform.quiet(node)).toBe(true);
+    expect(rig.response(client)).toBeNull();
+
+    const settled = await within("settle on the object", rig.settle(node));
+    expect(failure(settled)).toEqual({
+      kind: "defect",
+      message: `http check unanswered-at-quiet on ${node}: ${outbound!.conn} still unanswered at quiet, and the server waits on nothing tear could deliver`,
+    });
+  });
+
+  test("evicting or resetting the Worker drops a pending hung fetch action", async () => {
+    for (const mode of ["evict", "reset-isolate"] as const) {
+      rig = new Rig(fixtureHost());
+      await rig.open();
+      const act = await within("the act", rig.act("worker", { path: "/hang", method: "GET" }));
+      expect(act.ok && "pending" in act).toBe(true);
+      expect((await within("settle before cleanup", rig.settle("worker"))).ok).toBe(false);
+      const cleared =
+        mode === "evict"
+          ? await within("evict", rig.evict("worker"))
+          : await within("reset-isolate", rig.act("worker", { kind: "reset-isolate", isolate: "worker" }));
+      expect(cleared.ok).toBe(true);
+      expect((await within("settle after cleanup", rig.settle("worker"))).ok).toBe(true);
+      await within("close", rig.close());
+      rig = null;
+    }
+  });
+
+  test("closing drops a pending hung fetch action and the next trial is clean", async () => {
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    const act = await within("the act", rig.act("worker", { path: "/hang", method: "GET" }));
+    expect(act.ok && "pending" in act).toBe(true);
+    expect((await within("settle before close", rig.settle("worker"))).ok).toBe(false);
+    await within("close", rig.close());
+    expect((await within("reopen", rig.open())).ok).toBe(true);
+    expect((await within("settle after reopen", rig.settle("worker"))).ok).toBe(true);
+  });
+
+  for (const mode of ["evict", "reset-isolate"] as const) {
+    test(`Worker ${mode} resets a proxied WebSocket on both sides and drops its link`, async () => {
+      rig = new Rig(fixtureHost());
+      await rig.open();
+      log.length = 0;
+      const ws = rig.wsOpen("/ws/counter?name=w&tag=room");
+      expect((await within("the websocket turns", rig.run())).every((r) => r.ok)).toBe(true);
+      expect(rig.frames(ws)).toEqual(["ws-accept"]);
+      expect(rig.platform.inspect("do:Probe/w")!.sockets).toHaveLength(1);
+
+      const cleared =
+        mode === "evict"
+          ? await within("evict", rig.evict("worker"))
+          : await within("reset-isolate", rig.act("worker", { kind: "reset-isolate", isolate: "worker" }));
+      expect(cleared.ok).toBe(true);
+      expect(cleared.out).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ conn: ws, from: "worker", to: "client", kind: "reset" }),
+          expect.objectContaining({ from: "worker", to: "do:Probe/w", kind: "reset" }),
+        ]),
+      );
+      expect((await within("the reset delivery turns", rig.run())).every((r) => r.ok)).toBe(true);
+      expect(rig.frames(ws)).toEqual(["ws-accept", "reset"]);
+      expect(rig.platform.inspect("do:Probe/w")!.sockets).toEqual([]);
+      expect(log).toContain("ws-close:1006::false");
+
+      const conn = rig.send("/hang", "GET");
+      expect((await within("the hanging request turn", rig.next())).ok).toBe(true);
+      expect(failure(await within("settle after the Worker reset", rig.settle("worker")))).toEqual({
+        kind: "defect",
+        message: `http check unanswered-at-quiet on worker: ${conn} still unanswered at quiet, and the server waits on nothing tear could deliver`,
+      });
+    });
+  }
 
   test("closing after a failed settle cleans up and a new trial opens normally", async () => {
     rig = new Rig(fixtureHost());
@@ -299,6 +407,58 @@ describe("legitimate waits stay quiet", () => {
     expect(replies.flatMap((r) => r.done)).toContainEqual({ id: fetchAct.id, result: { status: 200, body: "fetch" } });
   });
 
+  test("a Worker request waiting while its outbound accepted WebSocket is open", async () => {
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    const conn = rig.send("/ws/outbound-hang", "GET");
+    const turn = await within("the outbound WebSocket turn", rig.next());
+    expect(turn.ok).toBe(true);
+    expect(rig.payments).toHaveLength(1);
+    const peer = rig.payments[0]!;
+    expect(peer.kind).toBe("ws-open");
+    rig.sendFrom({ conn: peer.conn, from: "payments", to: "worker", kind: "ws-accept", protocol: null });
+    expect((await within("the ws-accept turn", rig.next())).ok).toBe(true);
+    expect(rig.platform.quiet("worker")).toBe(true);
+    expect((await within("settle with an outbound WebSocket", rig.settle("worker"))).ok).toBe(true);
+    expect(rig.response(conn)).toBeNull();
+
+    rig.sendFrom({ conn: peer.conn, from: "payments", to: "worker", kind: "ws-close", code: 1000, reason: "bye" });
+    expect((await within("the peer close turn", rig.next())).ok).toBe(true);
+    const settled = await within("settle after the peer close", rig.settle("worker"));
+    expect(failure(settled)).toEqual({
+      kind: "defect",
+      message: `http check unanswered-at-quiet on worker: ${conn} still unanswered at quiet, and the server waits on nothing tear could deliver`,
+    });
+  });
+
+  test("a Worker hanging request waits safely on a platform-only KV expiry timer", async () => {
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    rig.send("/kv/put-ttl?key=k&value=v", "GET");
+    expect((await within("the kv put turns", rig.run())).every((r) => r.ok)).toBe(true);
+    const conn = rig.send("/hang", "GET");
+    expect((await within("the hanging request turn", rig.next())).ok).toBe(true);
+    expect(rig.host.runtime.quiet("worker").nextTimerNs).toBeNull();
+    expect(rig.platform.nextTimerNs("worker")).toBe(T0 + 60_000n * MS);
+    expect((await within("settle with a KV expiry timer", rig.settle("worker"))).ok).toBe(true);
+    expect(rig.response(conn)).toBeNull();
+  });
+
+  test("a Durable Object hanging request waits safely on a platform-only alarm timer", async () => {
+    rig = new Rig(fixtureHost());
+    await rig.open();
+    rig.send(`/probe/p/alarm-set?at=${T0_MS + 1000}`, "GET");
+    expect((await within("the alarm set turns", rig.run())).every((r) => r.ok)).toBe(true);
+    const conn = rig.send("/probe/p/hang", "GET");
+    expect((await within("the hanging turns", rig.run())).every((r) => r.ok)).toBe(true);
+    const node = "do:Probe/p";
+    expect(rig.platform.quiet(node)).toBe(true);
+    expect(rig.host.runtime.quiet(node).nextTimerNs).toBeNull();
+    expect(rig.platform.nextTimerNs(node)).toBe(T0 + 1000n * MS);
+    expect((await within("settle with a pending alarm", rig.settle(node))).ok).toBe(true);
+    expect(rig.response(conn)).toBeNull();
+  });
+
   test("a Worker request waiting while a WebSocket is open", async () => {
     rig = new Rig(fixtureHost());
     await rig.open();
@@ -342,6 +502,9 @@ describe("legitimate waits stay quiet", () => {
     const opened = await within("the paused stream turn", rig.next());
     expect(opened.ok).toBe(true);
     expect(opened.nextTimerNs).toBe(rig.T);
+    // The paused pump is a platform timer due now, not a runtime timer.
+    expect(rig.host.runtime.quiet("worker").nextTimerNs).toBeNull();
+    expect(rig.platform.nextTimerNs("worker")).toBe(rig.T);
     expect((await within("settle with a paused pump", rig.settle("worker"))).ok).toBe(true);
 
     // A second unanswered request while the pause is deliverable work is not a hang.
