@@ -626,3 +626,88 @@ describe("R5-11: dedicated Web Worker fetch() PerformanceResourceTiming", () => 
   });
 });
 
+describe("Atomics.wait in workers (#74)", () => {
+  // Wasm shared memory is available even without crossOriginIsolated.
+  const cell = "const cell = new Int32Array(new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer);";
+  const files = {
+    "index.html": "<!doctype html><body></body>",
+    "wait.js": `${cell} Atomics.wait(cell, 0, 0);`,
+    "caught.js": `${cell} try { Atomics.wait(cell, 0, 0, 10); } catch { self.close(); }`,
+    "wait.mjs": `${cell} export default Atomics.wait(cell, 0, 0);`,
+    "on-message.js": "onmessage = (e) => { Atomics.wait(e.data, 0, 0n); };",
+    "outer.js": "new Worker('/wait.js').onerror = (e) => e.preventDefault();",
+    "spawns.html": "<!doctype html><script>new Worker('/wait.js').onerror = (e) => e.preventDefault();</script>",
+  };
+  const origin = "http://web.tear.localhost";
+  const cases = [
+    ["classic worker at boot", "new Worker('/wait.js')", `${origin}/wait.js`],
+    ["caught in the worker", "new Worker('/caught.js')", `${origin}/caught.js`],
+    ["module worker at boot", "new Worker('/wait.mjs', { type: 'module' })", `${origin}/wait.mjs`],
+    ["BigInt64Array in a message handler", "new Worker('/on-message.js').postMessage(new BigInt64Array(new SharedArrayBuffer(8)))", `${origin}/on-message.js`, true],
+    ["shared worker with a prevented error event", "new SharedWorker('/wait.js').onerror = (e) => e.preventDefault()", `${origin}/wait.js`],
+    ["nested worker", "new Worker('/outer.js')", `${origin}/wait.js`],
+    ["blob worker with importScripts", `new Worker(URL.createObjectURL(new Blob(["importScripts('/wait.js')"])))`, `blob:${origin}/`],
+    ["worker spawned by a subframe", "document.body.appendChild(document.createElement('iframe')).src = '/spawns.html'", `${origin}/wait.js`],
+    ["worker spawned by a popup", "window.open('/spawns.html')", `${origin}/wait.js`],
+  ] as const;
+
+  for (const [name, code, script, crossOriginIsolated = false] of cases) {
+    test(`${name}: a blocking wait fails as unhooked-time and names the worker script`, async () => {
+      const host = browser<void, string, null>({
+        files,
+        crossOriginIsolated,
+        act: (page, source) => page.evaluate((c) => void (0, eval)(c), source),
+      });
+      const h = harness(host);
+      try {
+        await h.open();
+        const r = await h.act(code);
+        expect(r.ok ? "ok" : r.error.kind).toBe("unhooked-time");
+        if (!r.ok) expect(r.error.message).toContain(`Atomics.wait (worker script ${script}`);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  test("waits that return at once and invalid arguments behave as in a real worker", async () => {
+    const probe = `${cell}
+      const attempt = (...args) => { try { return Atomics.wait(...args); } catch (e) { return e.name; } };
+      let timeoutCoercions = 0;
+      postMessage([
+        attempt(cell, 0, 1), attempt(cell, 0, 1, 10), attempt(cell, 0, 0, 0), attempt(cell, 0, 0, -1), attempt(cell, 0, 0, null),
+        attempt(new Int32Array(1), 0, 0), attempt(new Float32Array(cell.buffer), 0, 0), attempt(cell, 1e9, 0), attempt(cell, 0, 1, 0n),
+        attempt(cell, 0, 0, { valueOf() { timeoutCoercions++; Atomics.store(cell, 0, 1); return 0; } }), timeoutCoercions,
+      ]);`;
+    const h = harness(evalHost({ ...files, "probe.js": probe }));
+    await h.open();
+    try {
+      ok(await h.act("new Worker('/probe.js').onmessage = (e) => { window.__obs = e.data; }; 'ok'"));
+      expect(await h.observe()).toEqual([
+        "not-equal", "not-equal", "timed-out", "timed-out", "timed-out",
+        "TypeError", "TypeError", "RangeError", "TypeError",
+        "not-equal", 1,
+      ]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("Atomics.wait in the page and a subframe still throws Chromium's TypeError", async () => {
+    const h = harness(evalHost(files));
+    await h.open();
+    try {
+      const r = ok(await h.act(`(() => {
+        ${cell}
+        const frame = document.body.appendChild(document.createElement('iframe')).contentWindow;
+        return [window, frame].map((w) => {
+          try { return w.Atomics.wait(cell, 0, 0); }
+          catch (e) { return e instanceof w.TypeError && e.message.includes('Atomics.wait cannot be called'); }
+        });
+      })()`));
+      expect(r.result).toEqual([true, true]);
+    } finally {
+      await h.close();
+    }
+  });
+});

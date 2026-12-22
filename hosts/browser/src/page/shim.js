@@ -2826,6 +2826,20 @@
   if ("WebTransport" in W) W.WebTransport = blockCtor("WebTransport", (a) => String(a[0] || "webtransport"));
   if ("AudioContext" in W) W.AudioContext = blockTimeCtor("AudioContext", () => "live Web Audio clock");
   if ("webkitAudioContext" in W) W.webkitAudioContext = blockTimeCtor("webkitAudioContext", () => "live Web Audio clock");
+  // Real workers can block and these can't. No browser lets a window block, so windows keep the native error.
+  if (isDetWorker) {
+    const waitAsync = W.Atomics.waitAsync;
+    const refuseWait = blockTimeCtor("Atomics.wait", () => "worker script " + W.__tearWorkerBaseUrl);
+    define(W.Atomics, "wait", function wait(typedArray, index, value, timeout) {
+      let timeoutMs;
+      // Let V8 validate the arguments and coerce the timeout before reading the cell.
+      // A zero timeout makes waitAsync answer synchronously without queuing a waiter.
+      const { value: result } = waitAsync(typedArray, index, value, {
+        valueOf() { timeoutMs = +timeout; return 0; },
+      });
+      return result === "not-equal" || timeoutMs <= 0 ? result : refuseWait();
+    });
+  }
   if (W.navigator && "sendBeacon" in W.navigator) define(W.navigator, "sendBeacon", (u) => { escape("navigator.sendBeacon", String(u || "")); return false; });
   // WebGPU: real GPU work completes on real time outside the virtual clock, so it cannot run
   // here. But merely probing for it is read-only feature detection: by default the page sees a
