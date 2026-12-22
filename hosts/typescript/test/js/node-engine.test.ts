@@ -132,6 +132,23 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(await h.stderr).toBe("");
   });
 
+  test("--schedule holds fs.openAsBlob and its blobs' reads, and picks their order", async () => {
+    const h = probes();
+    const orders = new Set<string>();
+    for (let seed = 1n; seed <= 12n; seed++) {
+      okay(await h.open());
+      const r = okay(await h.send({ op: "act", node: "solo", nowNs: T, action: { probe: "blob reads" }, schedules: { runtime: { strategy: "random", seed } } }));
+      expect([...(r.result as string[])].sort()).toEqual(["file: kept", "made: kept!", "slice: ept"]);
+      orders.add(String(r.result));
+      const labels = Object.values(r.decisions["runtime"]!.labels ?? {});
+      for (const op of ["fs.openAsBlob", "fs.openAsBlob.text"]) expect(labels.filter((l) => l.startsWith(`${op}:note.txt@probe-app.ts:`)).length).toBeGreaterThan(1);
+      okay(await h.close());
+    }
+    expect(orders.size).toBeGreaterThan(1);
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   test("fetch with a ReadableStream body (duplex: \"half\") goes out through the switch", async () => {
     const h = probes();
     okay(await h.open());
