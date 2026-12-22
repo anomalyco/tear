@@ -54,8 +54,9 @@ const MS_NS = 1_000_000n;
 const DEFAULT_TURN_LIMIT = 10_000;
 const STDERR_TAIL_LIMIT = 4096;
 
-/** `ms` in ns, rounded like the engine: whole ms exactly, a fraction to the nearest ns. */
-const msToNs = (ms: number): bigint => (Number.isInteger(ms) ? BigInt(ms) * MS_NS : BigInt(Math.round(ms * 1e6)));
+/** `ms` in ns, rounded like the engine: whole ms exactly, a fraction to the nearest ns. `null` if it isn't a duration. */
+const msToNs = (ms: number): bigint | null =>
+  Number.isFinite(ms) && ms >= 0 ? (Number.isInteger(ms) ? BigInt(ms) * MS_NS : BigInt(Math.round(ms * 1e6))) : null;
 
 export interface OpenSystemOptions {
   /** 64-bit trial seed (matches `tpbt1_` token seed). */

@@ -921,6 +921,15 @@ describe("openSystem() env.advance", () => {
       await sys.close();
     }
   });
+
+  test.each([-0.4, -1e-7, Number.NaN, Number.POSITIVE_INFINITY])("refuses %p ms", async (ms) => {
+    const sys = await openSystem(sseSystem, { seed: 1n });
+    try {
+      await expect(sys.advance({ ms })).rejects.toThrow("advance: needs a non-negative duration");
+    } finally {
+      await sys.close();
+    }
+  });
 });
 
 describe("openSystem() integration on examples/two-host-race/chat.system.ts (non-browser)", () => {
