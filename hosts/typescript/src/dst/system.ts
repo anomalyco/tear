@@ -54,6 +54,9 @@ const MS_NS = 1_000_000n;
 const DEFAULT_TURN_LIMIT = 10_000;
 const STDERR_TAIL_LIMIT = 4096;
 
+/** `ms` in ns, rounded like the engine: whole ms exactly, a fraction to the nearest ns. */
+const msToNs = (ms: number): bigint => (Number.isInteger(ms) ? BigInt(ms) * MS_NS : BigInt(Math.round(ms * 1e6)));
+
 export interface OpenSystemOptions {
   /** 64-bit trial seed (matches `tpbt1_` token seed). */
   readonly seed?: bigint | number;
@@ -1318,7 +1321,7 @@ class SystemSessionImpl implements DstSystemSession {
         if (typeof by !== "object" || by === null) throw new Error("env.advance needs a duration");
         const byObj = by as { ms?: unknown; ns?: unknown };
         const deltaNs =
-          typeof byObj.ns === "bigint" ? byObj.ns : typeof byObj.ns === "number" ? BigInt(Math.round(byObj.ns)) : typeof byObj.ms === "number" ? BigInt(Math.round(byObj.ms)) * MS_NS : null;
+          typeof byObj.ns === "bigint" ? byObj.ns : typeof byObj.ns === "number" ? BigInt(Math.round(byObj.ns)) : typeof byObj.ms === "number" ? msToNs(byObj.ms) : null;
         if (deltaNs === null || deltaNs < 0n) throw new RangeError("advance: needs a non-negative duration");
         const target = this.sw.nowNs + deltaNs;
         const deltaMs = Number(deltaNs / MS_NS);
