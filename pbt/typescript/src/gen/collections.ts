@@ -22,6 +22,18 @@ export function resolveBounds(opts: LengthOptions | undefined, defaultMax: numbe
   return [minLen, maxLen];
 }
 
+/** Ids for values compared by reference. They only tell values apart and never reach a tape or report. */
+const refIds = new WeakMap<object, number>();
+/** Apart from the rest, because Node before 18.20 has no symbols as weak keys. */
+const symbolIds = new Map<symbol, number>();
+let nextRefId = 0;
+
+/** A literal, `Object.create(null)` or a `node:vm` realm's literal, but not a class instance. */
+function isPlainObject(val: object): boolean {
+  const proto: unknown = Object.getPrototypeOf(val);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
 export function canonicalValueKey(val: unknown): string {
   if (val === null) return "null";
   if (val === undefined) return "undefined";
@@ -65,12 +77,22 @@ export function canonicalValueKey(val: unknown): string {
     const name = (val as unknown as { constructor: { name: string } }).constructor.name;
     return "ta:" + name + ":[" + Array.from(val as unknown as ArrayLike<unknown>, canonicalValueKey).join(",") + "]";
   }
-  if (t === "object") {
+  // By tag, because in Jest a buffer can come from another realm.
+  if (Object.prototype.toString.call(val) === "[object ArrayBuffer]") {
+    return "ab:" + canonicalValueKey(new Uint8Array(val as ArrayBuffer));
+  }
+  if (t === "object" && isPlainObject(val as object)) {
     const rec = val as Record<string, unknown>;
     const keys = Object.keys(rec).sort();
     return "obj:{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalValueKey(rec[k])).join(",") + "}";
   }
-  return "other:" + String(val);
+  const ids = (t === "symbol" ? symbolIds : refIds) as Map<unknown, number>;
+  let id = ids.get(val);
+  if (id === undefined) {
+    id = nextRefId++;
+    ids.set(val, id);
+  }
+  return "ref:" + String(id);
 }
 
 export function drawCollectionElements<T>(
