@@ -122,8 +122,9 @@ Each replays from its token, identically with `--twice`, and the fixed app passe
 
 | Option | Meaning |
 |---|---|
-| `wrangler` | `wrangler.toml`: the Worker's `main`, its Durable Object, KV, D1 and Queue bindings, and its `vars`. Relative paths resolve from the working directory; prefer `new URL(…, import.meta.url)`. |
-| `main`, `bindings` | The Worker's module (supplies or overrides `wrangler`'s `main`, so a `wrangler.toml` without one works), and extra Durable Object bindings (`{ name, className }`); binding names must be unique across the file and `bindings`. |
+| `wrangler` | `wrangler.toml`: the Worker's `main` (relative to the file), its Durable Object, KV, D1 and Queue bindings, and its `vars`. A string path resolves from the working directory; prefer `new URL(…, import.meta.url)`. |
+| `main` | The Worker's module, supplying or overriding `wrangler`'s `main` (so a `wrangler.toml` without one works). A string path resolves from the working directory; a `wrangler.toml`'s `main` resolves relative to the toml file's directory. |
+| `bindings` | Durable Object bindings (`{ name, className }`) added to `wrangler`'s; binding names must be unique across the file and `bindings`. |
 | `runtime` | The runtime adapter: `effect({ patchBuiltins: true })` for most Workers, `effect()` when every class is wired as Effect. Default `builtins()`, for a Worker of plain code with no class wired as Effect. |
 | `durableObjects` | Classes run as Effect, by class name: `layer(tear, state, env)` builds the object's layer from its `state` and `env` as the production class does, composed with `tear.runtime` and `tear.httpClient`; `fetch`, `alarm`, `webSocketMessage` and `webSocketClose` are the effects its handlers run. Other classes are instantiated from the Worker's module and called as they are. |
 | `env(ctx)` | More `env` entries for the Worker and every object (fake services' URLs, the planted bug). |

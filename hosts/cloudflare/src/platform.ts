@@ -182,11 +182,11 @@ export type WorkerAction =
   | { readonly kind: "scheduled"; readonly cron?: string; readonly scheduledTime?: number };
 
 export interface CloudflareOptions {
-  /** `wrangler.toml`: `main`, bindings and `vars`. A string path resolves from the working directory. */
+  /** `wrangler.toml`: `main` (relative to the file), bindings and `vars`; a string path resolves from the working directory. */
   readonly wrangler?: string | URL;
-  /** The Worker's module, instead of (or overriding) `wrangler`'s `main`. A string path resolves from the working directory. */
+  /** The Worker's module, instead of (or overriding) `wrangler`'s `main`. A string path resolves from the working directory; must be non-empty. */
   readonly main?: string | URL;
-  /** Durable Object bindings, instead of (or added to) `wrangler`'s; names must be unique across the merged bindings. */
+  /** Durable Object bindings added to `wrangler`'s; names must be unique across the merged bindings. */
   readonly bindings?: readonly { readonly name: string; readonly className: string }[];
   /** The runtime adapter (default `builtins()`). */
   readonly runtime?: RuntimeAdapter;
@@ -472,9 +472,26 @@ export class CloudflarePlatform implements PlatformAdapter {
     }
   }
 
+  private mainOption(): string | undefined {
+    const main = this.opts.main;
+    if (main === undefined) return undefined;
+    if (typeof main === "string") {
+      if (main.trim() === "") throw new SystemFailure("defect", "cloudflare() needs main (a non-empty string or file URL)");
+      return resolve(main);
+    }
+    if (main instanceof URL) {
+      try {
+        return fileURLToPath(main);
+      } catch {
+        // Fall through to the clear defect below.
+      }
+    }
+    throw new SystemFailure("defect", "cloudflare() needs main (a non-empty string or file URL)");
+  }
+
   private loadConfig(): WranglerConfig {
     const path = (p: string | URL) => (p instanceof URL ? fileURLToPath(p) : resolve(p));
-    const main = this.opts.main !== undefined ? path(this.opts.main) : undefined;
+    const main = this.mainOption();
     const fromFile = this.opts.wrangler === undefined ? null : loadWrangler(path(this.opts.wrangler), main === undefined ? undefined : { main });
     const resolvedMain = main ?? fromFile?.main;
     if (resolvedMain === undefined) throw new SystemFailure("defect", "cloudflare() needs wrangler (a wrangler.toml) or main");

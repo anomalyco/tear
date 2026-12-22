@@ -279,9 +279,13 @@ function num(t: TomlTable, key: string, fallback: number): number {
 export interface WranglerOptions {
   /**
    * The Worker's entry module, instead of (or overriding) the file's `main`. Relative paths
-   * resolve against the file's directory, like `main` in the file.
+   * resolve against the file's directory, like `main` in the file. Must be a non-empty string.
    */
   readonly main?: string;
+}
+
+function mainEntry(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
 }
 
 /** The first binding name that appears more than once, if any. */
@@ -296,8 +300,7 @@ export function duplicateBindingName(names: readonly string[]): string | null {
 
 /** Reads a parsed wrangler file; relative paths resolve against `dir`, and `options.main` supplies or overrides its `main`. */
 export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOptions = {}): WranglerConfig {
-  const declaredMain = toml["main"];
-  const main = options.main ?? (typeof declaredMain === "string" ? declaredMain : null);
+  const main = options.main === undefined ? mainEntry(toml["main"]) : mainEntry(options.main);
   if (main === null) throw new TomlError("needs main = \"<entry module>\"", 1);
   const dos = toml["durable_objects"];
   const raw = typeof dos === "object" && !Array.isArray(dos) ? (dos["bindings"] ?? []) : [];
