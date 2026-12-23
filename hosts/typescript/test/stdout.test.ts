@@ -86,4 +86,80 @@ describe("serve on tear's channel", () => {
       expect(stdoutText).toContain(chatter);
     }
   });
+
+  test("stdin/stdout channel delivers a reply larger than the pipe buffer to a slow reader after process.stdout is touched", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tear-stdio-eagain-"));
+    const hostFile = join(dir, "big-host.ts");
+    const indexPath = join(import.meta.dir, "..", "src", "index.ts");
+    const payloadLen = 2_000_000;
+    writeFileSync(
+      hostFile,
+      [
+        `import { host, serveTests, type Test } from ${JSON.stringify(indexPath)};`,
+        `const app = host<Record<string, never>, string, string>({`,
+        `  open: () => { process.stdout.write("app log\\n"); return {}; },`,
+        `  act: (_app, text) => text.repeat(${payloadLen}),`,
+        `});`,
+        `const big: Test<string, undefined, { app: typeof app }> = {`,
+        `  kind: "tear-test", id: "big", hosts: { app },`,
+        `  choices: () => [],`,
+        `  act(w, action) { w.hosts.app.send(action); },`,
+        `};`,
+        `await serveTests([big]);`,
+        ``,
+      ].join("\n"),
+    );
+
+    const requests = [
+      JSON.stringify({
+        v: 4,
+        id: 1,
+        op: "open",
+        seed: "1",
+        nowNs: "1767225600000000000",
+        nodes: ["app"],
+        urls: {},
+        dataDir: "",
+        bug: null,
+        restart: false,
+      }),
+      JSON.stringify({
+        v: 4,
+        id: 2,
+        op: "act",
+        node: "app",
+        nowNs: "1767225600000000000",
+        action: "x",
+        schedules: {},
+      }),
+      JSON.stringify({ v: 4, id: 3, op: "close" }),
+    ].join("\n") + "\n";
+
+    const env = { ...process.env };
+    delete env["TEAR_CHANNEL_FDS"];
+    delete env["TEAR_CHANNEL_ADDR"];
+    delete env["TEAR_SOCKET"];
+    const proc = Bun.spawn(["bun", hostFile], {
+      env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    proc.stdin.write(requests);
+    proc.stdin.end();
+
+    // Give the host time to fill the pipe buffer before draining stdout.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const [out, err, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+
+    expect(err).toBe("");
+    expect(exitCode).toBe(0);
+    expect(out).toContain("app log\n");
+    expect(out.length).toBeGreaterThan(payloadLen);
+    expect(out).toContain("x".repeat(1024));
+  });
 });
