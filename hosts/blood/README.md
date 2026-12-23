@@ -20,17 +20,19 @@ Package {
     src: "."
     entry: "counter.main"
     ffi: Ffi { symbols: ["unsetenv"] }
-    deps: [Dep { name: "tear", source: .Git { url: "https://github.com/anomalyco/tear", branch: "dev", path: "hosts/blood" }, allow_ffi: true }]
+    deps: [Dep { name: "tear", source: .Git { url: "https://github.com/anomalyco/tear", branch: "dev", path: "hosts/blood" }, allow_ffi: true, caps: [.Env, .Stdio, .Net] }]
 }
 ```
 
-The `ffi` line and `allow_ffi` are for the one C function the helper calls, `unsetenv`, which keeps the app's child processes from seeing tear's channel variables.
+Then run `blood pkg lock`, which a build needs after a git dependency is added.
+
+Blood gives an external package no access by default. `caps` is what the helper needs to reach tear; add `.Scheduler` if your test uses `tear.parallel_round`. The `ffi` line and `allow_ffi` are for the one C function the helper calls, `unsetenv`, which keeps the app's child processes from seeing tear's channel variables.
 
 Inside this repository, the root `workspace.blood` lists the package and its users, which depend on it by path.
 
 ## Minimal example
 
-Put this in `counter.blood`, beside that `package.blood`:
+Put this in `counter.blood`, beside that `package.blood` (and run `blood pkg lock`):
 
 ```blood
 namespace counter;
