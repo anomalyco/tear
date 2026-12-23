@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EPOCH_NS } from "@anomaly/tear/mbt";
 import chat from "../chat.system.ts";
+import { CHROMIUM_MARKER_ENV, chromiumWithMarker, makeMarkerValue } from "./processes.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const scratch = mkdtempSync(join(tmpdir(), "tear-browser-chat-"));
@@ -96,8 +97,16 @@ interface Report {
   recording?: { dir: string };
 }
 
+const runMarkerValue = makeMarkerValue();
+const runMarker = `${CHROMIUM_MARKER_ENV}=${runMarkerValue}`;
+
 function tear(args: string[], file = "chat.system.ts"): Report {
-  const r = Bun.spawnSync([TEAR!, "test", file, ...args, "--json"], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+  const r = Bun.spawnSync([TEAR!, "test", file, ...args, "--json"], {
+    cwd: ROOT,
+    env: { ...process.env, [CHROMIUM_MARKER_ENV]: runMarkerValue },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const text = r.stdout.toString();
   try {
     return JSON.parse(text) as Report;
@@ -106,27 +115,14 @@ function tear(args: string[], file = "chat.system.ts"): Report {
   }
 }
 
-/** Chromium headless-shell processes running on the machine right now. */
-function chromium(): Set<number> {
-  const out = Bun.spawnSync(["ps", "-eo", "pid=,args="], { stdout: "pipe" }).stdout.toString();
-  const pids = new Set<number>();
-  for (const line of out.split("\n")) {
-    const m = /^\s*(\d+)\s+(.*)$/.exec(line);
-    if (m !== null && /chrome-headless-shell|headless_shell/.test(m[2]!)) pids.add(Number(m[1]));
-  }
-  return pids;
-}
-
-const before = chromium();
-
-/** Chromium processes started since this file loaded that are still running (others' browsers aren't counted). */
+/** Chromium processes started by this test's `tear` runs that are still running (others' browsers aren't counted). */
 async function leftovers(): Promise<number[]> {
   for (let i = 0; i < 100; i++) {
-    const left = [...chromium()].filter((p) => !before.has(p));
+    const left = chromiumWithMarker(runMarker);
     if (left.length === 0) return [];
     await Bun.sleep(50);
   }
-  return [...chromium()].filter((p) => !before.has(p));
+  return chromiumWithMarker(runMarker);
 }
 
 describe.skipIf(TEAR === null)("the browser chat under the real tear test", () => {
