@@ -1,4 +1,4 @@
 // The Blood host (hosts/blood) and the examples that use it.
 Workspace {
-    members: ["hosts/blood"]
+    members: ["hosts/blood", "examples/ledger/hosts/blood"]
 }

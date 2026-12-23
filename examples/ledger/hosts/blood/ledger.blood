@@ -1,0 +1,93 @@
+namespace ledger;
+
+/// The app: a balance and an audit log. `bug` plants one of its mistakes.
+pub struct Ledger {
+    pub bug: str
+    pub balance: i64
+    pub audit: Vec<i64>
+    pub events: Vec<Emitted>
+}
+
+pub struct Emitted {
+    pub name: str
+    pub data: str
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub struct Amount {
+    pub n: u32
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub enum Action {
+    Deposit { n: u32 },
+    Withdraw { n: u32 },
+}
+
+@derive(std.Json, Copy)
+pub enum Answer {
+    Ok { balance: i64 },
+    Insufficient { balance: i64 },
+}
+
+@derive(std.Json, Copy)
+pub struct Snapshot {
+    pub balance: i64
+    pub auditTotal: i64
+}
+
+pub fn Ledger.new(bug: str) -> Ledger {
+    Ledger { bug: bug.clone(), balance: 0, audit: [], events: [] }
+}
+
+pub fn Ledger.snapshot(l: Ledger) -> Snapshot {
+    let total: i64 = 0
+    for d in l.audit { total += d }
+    Snapshot { balance: l.balance, auditTotal: total }
+}
+
+fn Ledger.emit(mut l: Ledger, name: str, data: str) {
+    l.events.push(Emitted { name: name.clone(), data: data.clone() })
+}
+
+/// Applies one action. A round applies two at once, so the lock is held for each read and write,
+/// never for the whole action.
+pub fn apply(app: std.sync.Mutex<Ledger>, action: Action) -> Answer needs { std.sys.Clock } {
+    match action {
+        .Deposit { n } => {
+            if app.with({ mut l => l.bug == "race" }) {
+                // The bug: the balance read here is stale by the time it is written back.
+                let read = app.with({ mut l => l.balance })
+                std.sys.Clock.sleep(std.time.millis(10))
+                app.with({ mut l => l.deposit(n, read) })
+            } else {
+                app.with({ mut l => {
+                    let read = l.balance
+                    l.deposit(n, read)
+                } })
+            }
+        },
+        .Withdraw { n } => app.with({ mut l => l.withdraw(n) }),
+    }
+}
+
+/// Adds `n` to the balance `read` earlier.
+fn Ledger.deposit(mut l: Ledger, n: u32, read: i64) -> Answer {
+    l.balance = read + n.to_i64()
+    l.audit.push(n.to_i64())
+    l.emit("deposited", std.json.encode(Amount { n: n }))
+    Answer.Ok { balance: l.balance }
+}
+
+fn Ledger.withdraw(mut l: Ledger, n: u32) -> Answer {
+    let delta = n.to_i64()
+    let allowed = if l.bug == "withdraw" { delta < l.balance } else { delta <= l.balance }
+    if !allowed { return Answer.Insufficient { balance: l.balance } }
+    l.balance -= delta
+    if !(l.bug == "audit" && n > 40) { l.audit.push(-delta) }
+    l.emit("withdrew", std.json.encode(Amount { n: n }))
+    if l.bug == "event" && l.balance == 0 { l.emit("overdrawn", "{}") }
+    Answer.Ok { balance: l.balance }
+}
