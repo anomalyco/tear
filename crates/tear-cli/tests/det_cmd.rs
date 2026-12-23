@@ -1435,7 +1435,7 @@ fn det_exec_auto_timers_wait_for_node_worker_threads() {
         return;
     };
 
-    let cpu_worker_script = r#"const {Worker}=require("worker_threads");let n=0;const iv=setInterval(()=>n++,1000);const w=new Worker('const {parentPort}=require("worker_threads");let s=0;for(let i=0;i<1e8;i++)s+=i;parentPort.postMessage(s)',{eval:true});w.on("message",()=>{clearInterval(iv);console.log(n);w.terminate()})"#;
+    let cpu_worker_script = r#"const {Worker}=require("worker_threads");let n=0;const iv=setInterval(()=>n++,1000);const w=new Worker('const {parentPort}=require("worker_threads");let s=0;for(let i=0;i<5e7;i++)s+=i;parentPort.postMessage(s)',{eval:true});w.on("message",()=>{clearInterval(iv);console.log(n);w.terminate()})"#;
     for run in 0..5 {
         let count = run_standalone_det_exec(&node, cpu_worker_script);
         assert_eq!(
@@ -1444,7 +1444,7 @@ fn det_exec_auto_timers_wait_for_node_worker_threads() {
         );
     }
 
-    let msg_worker_script = r#"const {Worker}=require("worker_threads");const w=new Worker('const {parentPort}=require("worker_threads");parentPort.on("message",()=>{let s=0;for(let i=0;i<1e8;i++)s+=i;parentPort.postMessage(s)});',{eval:true});w.on("online",()=>{let n=0;const iv=setInterval(()=>n++,1000);w.postMessage("go");w.on("message",()=>{clearInterval(iv);console.log(n);w.terminate()})});"#;
+    let msg_worker_script = r#"const {Worker}=require("worker_threads");const w=new Worker('const {parentPort}=require("worker_threads");parentPort.on("message",()=>{let s=0;for(let i=0;i<5e7;i++)s+=i;parentPort.postMessage(s)});',{eval:true});w.on("online",()=>{let n=0;const iv=setInterval(()=>n++,1000);w.postMessage("go");w.on("message",()=>{clearInterval(iv);console.log(n);w.terminate()})});"#;
     for run in 0..3 {
         let count = run_standalone_det_exec(&node, msg_worker_script);
         assert_eq!(
@@ -1453,7 +1453,7 @@ fn det_exec_auto_timers_wait_for_node_worker_threads() {
         );
     }
 
-    let named_worker_script = r#"const {Worker}=require("worker_threads");const t0=Date.now();setTimeout(()=>{},1000);const w=new Worker('let s=0;for(let i=0;i<1e8;i++)s+=i;require("worker_threads").parentPort.postMessage(Date.now())',{eval:true,name:"job"});w.on("message",now=>{console.log(now-t0);w.terminate()})"#;
+    let named_worker_script = r#"const {Worker}=require("worker_threads");const t0=Date.now();setTimeout(()=>{},1000);const w=new Worker('let s=0;for(let i=0;i<5e7;i++)s+=i;require("worker_threads").parentPort.postMessage(Date.now())',{eval:true,name:"job"});w.on("message",now=>{console.log(now-t0);w.terminate()})"#;
     for run in 0..3 {
         let dt = run_standalone_det_exec(&node, named_worker_script);
         assert_eq!(
@@ -1563,13 +1563,32 @@ fn det_exec_auto_timers_bounded_drain_terminates_spinning_worker() {
         t2.elapsed()
     );
 
-    // Once a capped worker stops/blocks and later restarts, subsequent finite work is drained again.
-    let restart_script = r#"const {Worker}=require("worker_threads");const sab=new SharedArrayBuffer(8);const flag=new Int32Array(sab);const w=new Worker("const {workerData,parentPort}=require('worker_threads');const f=new Int32Array(workerData);while(Atomics.load(f,0)===0){}parentPort.postMessage('idle');Atomics.wait(f,1,0);let s=0;for(let i=0;i<5e7;i++)s+=i;parentPort.postMessage('done:'+s);",{eval:true,workerData:sab});setTimeout(()=>{Atomics.store(flag,0,1)},1000);w.on("message",m=>{if(m==="idle"){setTimeout(()=>{let n=0;const iv=setInterval(()=>n++,1000);w.once("message",()=>{clearInterval(iv);console.log(n);w.terminate()});Atomics.store(flag,1,1);Atomics.notify(flag,1,1)},100)}});"#;
-    assert_eq!(
-        run_standalone_det_exec(&node, restart_script),
-        "0",
-        "worker that hit the cap, blocked, and restarted must be drained again"
-    );
+    // Once a capped worker stops/blocks and later restarts, subsequent finite work is drained again
+    // (including when an interval is already armed on main during the spin).
+    let restart_script = r#"const {Worker}=require("worker_threads");const sab=new SharedArrayBuffer(8);const flag=new Int32Array(sab);const w=new Worker("const {workerData,parentPort}=require('worker_threads');const f=new Int32Array(workerData);while(Atomics.load(f,0)===0){}parentPort.postMessage('idle');Atomics.wait(f,1,0);let s=0;for(let i=0;i<5e7;i++)s+=i;parentPort.postMessage('done');",{eval:true,workerData:sab});let phase=0,n=0;const iv=setInterval(()=>{if(phase===1)n++},1000);setTimeout(()=>{Atomics.store(flag,0,1)},1000);w.on("message",m=>{if(m==="idle"){setTimeout(()=>{phase=1;Atomics.store(flag,1,1);Atomics.notify(flag,1,1)},100)}else if(m==="done"){clearInterval(iv);console.log(n);w.terminate()}});"#;
+    for run in 0..3 {
+        assert_eq!(
+            run_standalone_det_exec(&node, restart_script),
+            "0",
+            "worker that hit the cap, blocked, and restarted must be drained again (run {run})"
+        );
+    }
+
+    // A worker with its own recurring timer must not advance shared virtual time while main drains.
+    let worker_interval_script = r#"const {Worker}=require("worker_threads");const w=new Worker("setInterval(()=>{},1000)",{eval:true});const t0=Date.now();setTimeout(()=>{console.log(Date.now()-t0);w.terminate()},1000);"#;
+    for run in 0..3 {
+        let t = std::time::Instant::now();
+        assert_eq!(
+            run_standalone_det_exec(&node, worker_interval_script),
+            "1000",
+            "worker recurring timer must not jump main virtual clock (run {run})"
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "worker recurring timer took too long: {:?}",
+            t.elapsed()
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
