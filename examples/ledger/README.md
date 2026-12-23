@@ -1,6 +1,6 @@
 # Ledger Example
 
-One small ledger app, implemented four times — Rust, TypeScript, Swift and Kotlin — with one tear
+One small ledger app, implemented five times — Rust, TypeScript, Swift, Kotlin and Blood — with one tear
 test per implementation. Each test opens the real app, lists the deposits and withdrawals its balance
 allows, sends the chosen one, checks the reply it receives, and checks the app at quiet.
 
@@ -32,7 +32,7 @@ allows, sends the chosen one, checks the reply it receives, and checks the app a
 
 ## The Tests
 
-The four tests are the same test in four languages:
+The five tests are the same test in five languages:
 
 - **Choices read the app.** A deposit is always offered; once `balance > 0`, withdrawing the whole
   balance (capped at 50) and a generated withdrawal are offered too.
@@ -46,7 +46,8 @@ The four tests are the same test in four languages:
   race bug), the audit total must equal the balance (the audit bug), and no `overdrawn` event may
   be in the step's events (the event bug).
 - **`concurrency: 2`.** A step may be two actions started together. Rust uses `parallel_round`,
-  Swift starts both actions on global queues, TypeScript's default round starts both acts in one
+  Swift starts both actions on global queues, Blood
+  forks a task per action on a thread pool, TypeScript's default round starts both acts in one
   tick, and Kotlin starts one thread per action behind a `CountDownLatch`. The balance invariant
   covers the race.
 
@@ -80,6 +81,12 @@ tear test --host examples/ledger/hosts/kotlin/build/install/ledger-kotlin/bin/le
 tear test --host examples/ledger/hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin --bug-name withdraw --runs 100
 tear test --host examples/ledger/hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin --runs 100
 
+# Blood: build it, then run it as the host (needs Blood; see hosts/blood/README.md)
+(cd examples/ledger/hosts/blood && blood build ledger.main -o build/ledger-blood)
+tear test --host examples/ledger/hosts/blood/build/ledger-blood --plant-bug --runs 100
+tear test --host examples/ledger/hosts/blood/build/ledger-blood --bug-name withdraw --runs 100
+tear test --host examples/ledger/hosts/blood/build/ledger-blood --runs 100
+
 # A chatty host proves the channel is isolated from stdout: the log lands on tear's stderr,
 # behind [host ledger-kotlin], and no protocol frame is ever printed.
 LEDGER_CHATTY=1 tear test --host examples/ledger/hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin --host-stderr --runs 20
@@ -89,6 +96,10 @@ The Kotlin host is skipped on machines without a JVM: the example's Rust suite
 (`examples/ledger/tests/kotlin_host.rs`) runs `TEAR_SKIP_KOTLIN_HOST=1` as a skip, and treats a
 missing `java` the same way. It builds the launcher at most once per test binary and only when a
 source file is newer than it.
+
+The Blood host is skipped the same way (`examples/ledger/tests/blood_host.rs`): when
+`TEAR_SKIP_BLOOD_HOST=1` or `blood` isn't installed. A build that fails with `blood` installed
+fails the tests.
 
 A failing run prints the shrunk steps and a replay command; rerunning it reproduces the same
 failure (exit 1). For example:
@@ -113,7 +124,7 @@ The Kotlin suite (`LedgerHostTest`) drives `LedgerTest` through `serveTestsOn`, 
 Swift suite serves raw v4 frames, covering the clean app and all four bugs. The example's Rust
 suite (`tests/kotlin_host.rs`) then runs the installed launcher through the real `tear`: the clean
 app at `--runs 50`, each bug at `--runs 100` with its failure identity, its shrink and its replay,
-and the chatty-stdout run.
+and the chatty-stdout run. `tests/blood_host.rs` does the same with the Blood host.
 
 The Rust unit tests drive the host and test objects directly, the Swift suite serves the test
 over the host protocol, and the TypeScript suite drives the test's world in process. When
@@ -143,3 +154,6 @@ TEAR_BIN=/path/to/tear bun test examples/ledger/hosts/typescript
 | `hosts/kotlin/src/test/kotlin/dev/tear/examples/ledger/LedgerHostTest.kt` | the Kotlin example's own JUnit 4 tests |
 | `hosts/kotlin/build/install/ledger-kotlin/bin/ledger-kotlin` | the launcher `tear test --host` runs (`./gradlew installDist`) |
 | `tests/kotlin_host.rs` | the Rust suite that drives the Kotlin host through the real `tear` |
+| `hosts/blood/ledger.blood` | the Blood app |
+| `hosts/blood/main.blood` | the Blood test (a `tear.Test` layer) and its host |
+| `tests/blood_host.rs` | the Rust suite that drives the Blood host through the real `tear` |
