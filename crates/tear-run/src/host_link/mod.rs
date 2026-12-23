@@ -203,8 +203,9 @@ pub trait HostLink: Send {
     fn service_calls(&mut self) -> Result<Vec<OpenCall>, String> {
         Ok(Vec::new())
     }
-    /// Answers (or ends) the open stand-in call call with part.
-    fn service_step(&mut self, call: &str, _part: &ReplyPart) -> Result<(), String> {
+    /// Answers (or ends) the open stand-in call call with part, and returns whether the app had
+    /// sent the service an earlier request that hasn't been answered.
+    fn service_step(&mut self, call: &str, _part: &ReplyPart) -> Result<bool, String> {
         Err(format!("no stand-in made the call {call:?}"))
     }
     /// Registers extra loopback ports (e.g. from LinkHost::with_services) that Ring-1
@@ -270,7 +271,7 @@ impl Standins {
         }
     }
 
-    pub(crate) fn deliver(&mut self, call: &str, part: &ReplyPart) -> Result<(), String> {
+    pub(crate) fn deliver(&mut self, call: &str, part: &ReplyPart) -> Result<bool, String> {
         match self.0.as_mut() {
             Some(svc) => svc
                 .deliver(call, part)
@@ -417,9 +418,11 @@ pub struct ServiceStepRecord {
     pub method: String,
     pub path: String,
     pub part: ReplyPart,
-    /// The service's calls that were listed as open before this one and that no step has reached
-    /// yet, in the order they were first listed.
-    pub earlier: Vec<String>,
+    /// Whether an earlier request to the service was unanswered, even if since cancelled.
+    pub overtook: bool,
+    /// How many open calls had this one's method and path, and how many of those were earlier.
+    pub open: usize,
+    pub occurrence: usize,
 }
 
 /// A HostAdapter speaking host protocol v4 over a HostLink to a single-node host, which
@@ -448,9 +451,6 @@ pub struct LinkHost<L> {
     started: Instant,
     /// The service steps this trial has executed, in order.
     service_steps: Vec<ServiceStepRecord>,
-    /// The calls this trial has listed as open, by service, in the order they were first listed, and
-    /// how many of them the service steps have reached.
-    listed_calls: BTreeMap<String, (Vec<String>, usize)>,
 }
 
 impl<L: HostLink> LinkHost<L> {
@@ -472,7 +472,6 @@ impl<L: HostLink> LinkHost<L> {
             first_open: true,
             started: Instant::now(),
             service_steps: Vec::new(),
-            listed_calls: BTreeMap::new(),
         }
     }
 
@@ -553,32 +552,6 @@ impl<L: HostLink> LinkHost<L> {
     /// The stand-in service steps this trial executed, in order.
     pub fn service_steps(&self) -> &[ServiceStepRecord] {
         &self.service_steps
-    }
-
-    /// The calls the app holds open, noting the ones listed for the first time.
-    fn service_calls(&mut self) -> Result<Vec<OpenCall>, String> {
-        let calls = self.link.service_calls()?;
-        for call in &calls {
-            let (listed, _) = self.listed_calls.entry(call.service.clone()).or_default();
-            if !listed.contains(&call.id) {
-                listed.push(call.id.clone());
-            }
-        }
-        Ok(calls)
-    }
-
-    /// The calls of `service` listed between the last one a step reached and `call`, none when an
-    /// earlier step already reached `call`.
-    fn skipped_calls(&mut self, service: &str, call: &str) -> Vec<String> {
-        let Some((listed, reached)) = self.listed_calls.get_mut(service) else {
-            return Vec::new();
-        };
-        let ahead = &listed[*reached..];
-        let Some(skipped) = ahead.iter().position(|id| id == call) else {
-            return Vec::new();
-        };
-        *reached += skipped + 1;
-        ahead[..skipped].to_vec()
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -780,7 +753,6 @@ impl<L: HostLink> LinkHost<L> {
         self.now_ns = EPOCH_NS;
         self.bug = bug.map(str::to_owned);
         self.service_steps.clear();
-        self.listed_calls.clear();
         self.prepare_record_dir()?;
         let urls = self
             .link
@@ -1071,6 +1043,7 @@ impl<L: HostLink> LinkHost<L> {
             return Err(self.host_error("turn", id, &reply, e));
         }
         let calls = self
+            .link
             .service_calls()
             .map_err(|problem| self.error("turn", id, &problem))?;
         Ok(Idle {
@@ -1105,6 +1078,7 @@ impl<L: HostLink> LinkHost<L> {
             ReplyOutcome::Plain | ReplyOutcome::Pending => None,
         };
         let calls = self
+            .link
             .service_calls()
             .map_err(|problem| self.error("settle", id, &problem))?;
         Ok(Idle {
@@ -1132,6 +1106,7 @@ impl<L: HostLink> LinkHost<L> {
         match &reply.outcome {
             ReplyOutcome::Plain => {
                 let calls = self
+                    .link
                     .service_calls()
                     .map_err(|problem| self.error("reply", id, &problem))?;
                 Ok(Idle {
@@ -1239,26 +1214,37 @@ impl<L: HostLink> HostAdapter for LinkHost<L> {
                 call,
                 part,
             } => {
-                let earlier = self.skipped_calls(&service, &call);
                 self.service_steps.push(ServiceStepRecord {
                     call: call.clone(),
                     service: service.clone(),
                     method: String::new(),
                     path: String::new(),
                     part: part.clone(),
-                    earlier,
+                    overtook: false,
+                    open: 1,
+                    occurrence: 0,
                 });
                 if let Some(last) = self.service_steps.last_mut() {
                     if let Ok(calls) = self.link.service_calls() {
                         if let Some(request) = calls.iter().find(|c| c.id == call) {
                             last.method.clone_from(&request.method);
                             last.path.clone_from(&request.path);
+                            let like = calls.iter().filter(|c| {
+                                (&c.service, &c.method, &c.path)
+                                    == (&request.service, &request.method, &request.path)
+                            });
+                            last.open = like.clone().count();
+                            last.occurrence = like.take_while(|c| c.id != call).count();
                         }
                     }
                 }
+                let delivered = self.link.service_step(&call, &part);
+                if let (Some(last), Ok(overtook)) = (self.service_steps.last_mut(), &delivered) {
+                    last.overtook = *overtook;
+                }
                 Reply::ServiceReplied(
-                    self.link
-                        .service_step(&call, &part)
+                    delivered
+                        .map(|_| ())
                         .map_err(|problem| format!("service reply {service}/{call}: {problem}")),
                 )
             }

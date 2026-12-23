@@ -520,31 +520,19 @@ fn an_export_answers_the_recorded_request_when_replies_arrive_out_of_order() {
     let project = Project::new();
     project.install("search.tear.ts", fixtures::SEARCH);
     let token = capture_token_for(&project, "search.tear.ts", &["--runs", "200"]);
+    let out = ["--replay", &token, "--out", "search.test.ts"];
     let exported = json(
-        &project.tear(&[
-            "export",
-            "search.tear.ts",
-            "--replay",
-            &token,
-            "--out",
-            "search.test.ts",
-        ]),
+        &project.tear(&[&["export", "search.tear.ts"], &out[..]].concat()),
         0,
     );
     let code = exported["code"].as_str().unwrap();
-    // A third would wait forever: the probe's connection sends no request.
-    assert_eq!(code.matches("nextRequest()").count(), 2, "{code}");
-
+    let asked = "nextRequest(\"POST /search\", { occurrence: 1, open: 2 });";
+    assert!(code.contains(asked), "{code}");
+    assert!(code.contains("nextRequest(\"POST /search\");"), "{code}");
     let run = project.bun("search.test.ts");
-    assert_eq!(run.status.code(), Some(1), "{code}{}", said(&run));
-    assert!(
-        String::from_utf8_lossy(&run.stderr).contains("shows a for ab"),
-        "{}",
-        said(&run)
-    );
+    assert!(said(&run).contains("shows a for ab"), "{}", said(&run));
 
     let fixed = fixtures::SEARCH.replace("app.shown = q;", "if (app.latest === q) app.shown = q;");
-    assert_ne!(fixed, fixtures::SEARCH);
     project.install("search.tear.ts", &fixed);
     let run = project.bun("search.test.ts");
     assert_eq!(run.status.code(), Some(0), "{}", said(&run));

@@ -1703,6 +1703,8 @@ struct ServiceSpec {
 struct ServicePlan {
     services: Vec<ServiceSpec>,
     idents: HashMap<String, String>,
+    /// Services with a reply that overtook an earlier request: their requests are asked for by name.
+    by_name: HashSet<String>,
 }
 
 impl ServicePlan {
@@ -1756,7 +1758,12 @@ fn build_service_plan(
         }
     }
 
-    ServicePlan { services, idents }
+    let overtaken = records.iter().filter(|record| record.overtook);
+    ServicePlan {
+        services,
+        idents,
+        by_name: overtaken.map(|record| record.service.clone()).collect(),
+    }
 }
 
 fn unique_ts_ident(raw: &str, used: &mut HashSet<String>) -> String {
@@ -1794,8 +1801,7 @@ fn unique_ts_ident(raw: &str, used: &mut HashSet<String>) -> String {
     }
 }
 
-fn call_var_ident(call_key: &str, requests: &HashMap<String, String>) -> String {
-    let used = |name: &String| requests.values().any(|var| var == name);
+fn call_var_ident(call_key: &str, used: &mut HashSet<String>) -> String {
     let mut slug = String::new();
     for ch in call_key.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -1808,13 +1814,15 @@ fn call_var_ident(call_key: &str, requests: &HashMap<String, String>) -> String 
         slug.push_str("call");
     }
     let base = format!("req_{slug}");
-    if !used(&base) {
+    if !used.contains(&base) {
+        used.insert(base.clone());
         return base;
     }
     let mut n = 2usize;
     loop {
         let cand = format!("{base}_{n}");
-        if !used(&cand) {
+        if !used.contains(&cand) {
+            used.insert(cand.clone());
             return cand;
         }
         n += 1;
@@ -1966,11 +1974,10 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     }
 
     out.push_str("  try {\n");
-    let mut requests: HashMap<String, String> = HashMap::new();
+    let mut used_call_vars: HashSet<String> = HashSet::new();
     let mut cursor = 0usize;
     for (idx, step) in input.steps.iter().enumerate() {
         let decisions = step_decisions(step);
-        let step_start = out.len();
         let indent = if decisions.is_empty() {
             "    "
         } else {
@@ -1990,8 +1997,7 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
             step,
             input,
             &plan,
-            step_start,
-            &mut requests,
+            &mut used_call_vars,
             &mut cursor,
         )?;
 
@@ -2018,8 +2024,7 @@ fn render_step(
     step: &GuidedStep,
     input: &SingleHostRenderInput<'_>,
     plan: &ServicePlan,
-    step_start: usize,
-    requests: &mut HashMap<String, String>,
+    used_call_vars: &mut HashSet<String>,
     cursor: &mut usize,
 ) -> CliResult<()> {
     match &step.step {
@@ -2058,15 +2063,16 @@ fn render_step(
                             record.call
                         )));
                     }
-                    // Outside the step's schedule callback, so that later steps see the variables.
-                    let earlier = take_earlier_requests(
+                    render_service_step(
+                        out,
+                        indent,
+                        idx,
+                        action,
+                        route,
                         record,
-                        input.service_steps,
-                        plan.ident_for(route),
-                        requests,
-                    );
-                    out.insert_str(step_start, &earlier);
-                    render_service_step(out, indent, idx, action, route, record, plan, requests)?;
+                        plan,
+                        used_call_vars,
+                    )?;
                     return Ok(());
                 }
             }
@@ -2079,30 +2085,6 @@ fn render_step(
     Ok(())
 }
 
-/// Takes the requests still queued at the stand-in ahead of the recorded call, each into a
-/// variable for the step that answers it.
-fn take_earlier_requests(
-    record: &ServiceStepRecord,
-    records: &[ServiceStepRecord],
-    ident: &str,
-    requests: &mut HashMap<String, String>,
-) -> String {
-    let mut out = String::new();
-    for call in &record.earlier {
-        let var = call_var_ident(call, requests);
-        if records.iter().any(|r| r.call == *call) {
-            out.push_str(&format!("    const {var} = await {ident}.nextRequest();\n"));
-        } else {
-            out.push_str(&format!(
-                "    await {ident}.nextRequest(); // {} is never answered\n",
-                sanitize_line_comment(call)
-            ));
-        }
-        requests.insert(call.clone(), var);
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_service_step(
     out: &mut String,
@@ -2112,7 +2094,7 @@ fn render_service_step(
     route: &str,
     record: &ServiceStepRecord,
     plan: &ServicePlan,
-    requests: &mut HashMap<String, String>,
+    used_call_vars: &mut HashSet<String>,
 ) -> CliResult<()> {
     let call = action
         .get(route)
@@ -2120,12 +2102,7 @@ fn render_service_step(
         .and_then(Value::as_str)
         .unwrap_or(record.call.as_str());
     let ident = plan.ident_for(route);
-    let taken = requests.contains_key(call);
-    if !taken {
-        let var = call_var_ident(call, requests);
-        requests.insert(call.to_owned(), var);
-    }
-    let var = &requests[call];
+    let var = call_var_ident(call, used_call_vars);
     out.push_str(&format!(
         "{indent}// step {idx}: {} {} -> {}\n",
         sanitize_line_comment(&record.method),
@@ -2137,11 +2114,17 @@ fn render_service_step(
             ReplyPart::Cut => "cut",
         }
     ));
-    if !taken {
-        out.push_str(&format!(
-            "{indent}const {var} = await {ident}.nextRequest();\n"
-        ));
+    let mut asked = String::new();
+    if plan.by_name.contains(route) {
+        asked = format_ts_value(&json!(format!("{} {}", record.method, record.path)));
+        if record.open > 1 {
+            let (occurrence, open) = (record.occurrence, record.open);
+            asked += &format!(", {{ occurrence: {occurrence}, open: {open} }}");
+        }
     }
+    out.push_str(&format!(
+        "{indent}const {var} = await {ident}.nextRequest({asked});\n"
+    ));
     match &record.part {
         ReplyPart::Respond { bytes } => {
             let parsed = parse_http_response(bytes).unwrap_or(ParsedHttpReply {
@@ -2260,7 +2243,9 @@ mod tests {
             method: method.to_owned(),
             path: path.to_owned(),
             part,
-            earlier: Vec::new(),
+            overtook: false,
+            open: 1,
+            occurrence: 0,
         }
     }
 
@@ -2357,21 +2342,17 @@ mod tests {
     fn renders_a_single_host_replay_through_open_host() {
         let mut s0 = step(0, TraceStep::Action(json!({ "op": "Begin" })));
         s0.reply = Some(json!({ "ok": true }));
-        let mut s1 = step(
+        let s1 = step(
             1,
-            TraceStep::Action(json!({ "llm": { "call": "llm#3", "part": { "kind": "cut" } } })),
-        );
-        let s2 = step(
-            2,
             TraceStep::Action(
                 json!({ "llm": { "call": "llm#1", "part": { "kind": "respond", "bytes": [1] } } }),
             ),
         );
-        let mut s3 = step(
-            3,
+        let mut s2 = step(
+            2,
             TraceStep::round(vec![json!({ "op": "Inc" }), json!({ "op": "Inc" })]),
         );
-        s3.schedules.insert(
+        s2.schedules.insert(
             tear_mbt_core::tape::HOST_STREAM.to_owned(),
             ScheduleLog {
                 decisions: vec![ScheduleDecision {
@@ -2382,11 +2363,8 @@ mod tests {
                 forced: 0,
             },
         );
-        s1.schedules = s3.schedules.clone();
-        let mut cut = record("llm", "llm#3", "POST", "/v1/chat", ReplyPart::Cut);
-        cut.earlier = vec!["llm#1".to_owned(), "llm#2".to_owned()];
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"charged\":true}";
-        let respond = record(
+        let records = vec![record(
             "llm",
             "llm#1",
             "POST",
@@ -2394,8 +2372,8 @@ mod tests {
             ReplyPart::Respond {
                 bytes: raw.to_vec(),
             },
-        );
-        let code = render(&[s0, s1, s2, s3], &[cut, respond]);
+        )];
+        let code = render(&[s0, s1, s2], &records);
 
         assert!(code.contains("import { test } from \"vitest\";"), "{code}");
         assert!(
@@ -2433,14 +2411,10 @@ mod tests {
             code.contains("await h.act({ op: \"Begin\" }); // step 0"),
             "{code}"
         );
-        // Taken outside the step's schedule callback, so the next step can answer llm#1.
         assert!(
-            code.contains(
-                "    const req_llm_1 = await llm.nextRequest();\n    await llm.nextRequest(); // llm#2 is never answered\n    await dst.withSchedule("
-            ),
+            code.contains("const req_llm_1 = await llm.nextRequest();"),
             "{code}"
         );
-        assert_eq!(code.matches("llm.nextRequest()").count(), 3, "{code}");
         assert!(
             code.contains("req_llm_1.reply({ status: 200, json: { charged: true } });"),
             "{code}"
@@ -2486,7 +2460,7 @@ mod tests {
             &plan_reserved,
         );
         let mut out = String::new();
-        let mut requests = HashMap::new();
+        let mut vars = HashSet::new();
         let action =
             json!({ "llm": { "call": "llm#1", "part": { "kind": "send", "bytes": [1] } } });
         let err = render_service_step(
@@ -2497,7 +2471,7 @@ mod tests {
             "llm",
             &records[0],
             &plan,
-            &mut requests,
+            &mut vars,
         )
         .unwrap_err();
         assert!(

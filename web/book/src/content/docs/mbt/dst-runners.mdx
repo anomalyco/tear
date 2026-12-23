@@ -108,7 +108,7 @@ Exploration with `tear test` finds and shrinks bugs across hundreds of random se
 
    The generated file writes no explicit `any`: it narrows the exported test from `unknown` with a small type guard, so strict lint rules such as `no-explicit-any` pass unchanged.
 
-   There is no `expect` in the generated test: `openTest` runs the test's own `act`, `reply` and `check`, so its assertions fail on the bug and pass when it's fixed. A local-host service step becomes a `dst.standin` exchange (`nextRequest()`, then `reply()` or `abort()`); a streamed delivery (`send` or `end`) can't be compiled, and `tear export` says which step. A process-host test or component is emitted as `sys.act(...)`, `env` calls and `sys.service(name)` steps.
+   There is no `expect` in the generated test: `openTest` runs the test's own `act`, `reply` and `check`, so its assertions fail on the bug and pass when it's fixed. A local-host service step becomes a `dst.standin` exchange (`nextRequest()`, then `reply()` or `abort()`); a streamed delivery (`send` or `end`) can't be compiled, and `tear export` says which step. If the run answered a request to a service before an older one, the export asks for each of that service's requests by method and path. If no request matches the recorded method, path and occurrence, the test waits until its timeout, and the stand-in names what it is waiting for on stderr. A process-host test or component is emitted as `sys.act(...)`, `env` calls and `sys.service(name)` steps.
 
 3. **Run the exported test in Vitest, Jest, or Bun.**
 
@@ -272,7 +272,7 @@ test("virtual timers and bun:sqlite are deterministic", async () => {
 `dst.standin(name, spec?)` starts a real `node:http` server on `127.0.0.1` with three modes:
 
 1. **Scripted replay (`StandinExchange[]`):** serves recorded responses (`{ method?, path?, status?, headers?, body?, json? }`) in FIFO order; call `standin.assertExhausted()` to verify every exchange was consumed.
-2. **Hold-and-release (`spec` omitted):** holds every request until your test calls `const req = await standin.nextRequest()` and settles it with `req.reply({ status, headers, body, json })` or `req.abort()`.
+2. **Hold-and-release (`spec` omitted):** holds every request until your test calls `const req = await standin.nextRequest()`, which returns them in arrival order, and settles it with `req.reply({ status, headers, body, json })` or `req.abort()`. It waits briefly for a body that's still arriving (10,000 event-loop turns, about 20 ms), then goes on to the requests behind it.
 3. **Programmable handler (`(req, res) => void | Promise<void>`).**
 
 ```ts
