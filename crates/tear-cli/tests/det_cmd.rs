@@ -1536,10 +1536,40 @@ fn det_exec_auto_timers_bounded_drain_terminates_spinning_worker() {
     };
 
     let terminate_script = r#"const {Worker}=require("worker_threads");const w=new Worker("for(;;){}",{eval:true});setTimeout(()=>{console.log("timer");w.terminate()},1000);"#;
+    let t0 = std::time::Instant::now();
     assert_eq!(run_standalone_det_exec(&node, terminate_script), "timer");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "spinning worker terminate took too long: {:?}",
+        t0.elapsed()
+    );
 
     let exit_script = r#"const {Worker}=require("worker_threads");new Worker("for(;;){}",{eval:true});setTimeout(()=>{console.log("exited");process.exit(0)},1000);"#;
+    let t1 = std::time::Instant::now();
     assert_eq!(run_standalone_det_exec(&node, exit_script), "exited");
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(5),
+        "spinning worker exit took too long: {:?}",
+        t1.elapsed()
+    );
+
+    // The drain cap must apply once per runaway sibling, not reset on every sequential timer.
+    let seq_timers_script = r#"const {Worker}=require("worker_threads");const w=new Worker("for(;;){}",{eval:true});setTimeout(()=>setTimeout(()=>setTimeout(()=>{console.log("seq3");w.terminate()},1000),1000),1000);"#;
+    let t2 = std::time::Instant::now();
+    assert_eq!(run_standalone_det_exec(&node, seq_timers_script), "seq3");
+    assert!(
+        t2.elapsed() < std::time::Duration::from_secs(5),
+        "3 sequential timers with spinning worker must hit the cap only once, took {:?}",
+        t2.elapsed()
+    );
+
+    // Once a capped worker stops/blocks and later restarts, subsequent finite work is drained again.
+    let restart_script = r#"const {Worker}=require("worker_threads");const sab=new SharedArrayBuffer(8);const flag=new Int32Array(sab);const w=new Worker("const {workerData,parentPort}=require('worker_threads');const f=new Int32Array(workerData);while(Atomics.load(f,0)===0){}parentPort.postMessage('idle');Atomics.wait(f,1,0);let s=0;for(let i=0;i<5e7;i++)s+=i;parentPort.postMessage('done:'+s);",{eval:true,workerData:sab});setTimeout(()=>{Atomics.store(flag,0,1)},1000);w.on("message",m=>{if(m==="idle"){setTimeout(()=>{let n=0;const iv=setInterval(()=>n++,1000);w.once("message",()=>{clearInterval(iv);console.log(n);w.terminate()});Atomics.store(flag,1,1);Atomics.notify(flag,1,1)},100)}});"#;
+    assert_eq!(
+        run_standalone_det_exec(&node, restart_script),
+        "0",
+        "worker that hit the cap, blocked, and restarted must be drained again"
+    );
 }
 
 #[cfg(target_os = "linux")]
