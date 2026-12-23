@@ -798,19 +798,22 @@ export class DstController {
     };
   }
 
-  /** @internal Runs a `clock: "virtual"` host callback through `BuiltinsRuntime.run()`, draining 0ms timers, setImmediate, and localIo. */
-  async _runVirtual<A>(invoke: () => A | Promise<A>): Promise<A> {
+  /** @internal Runs a `clock: "virtual"` host callback through `BuiltinsRuntime.run()` on the host's own random stream, draining 0ms timers, setImmediate, and localIo. */
+  async _runVirtual<A>(host: string, invoke: () => A | Promise<A>): Promise<A> {
     const active = this.requireActiveTest();
+    active.runtime.drawAs(TEST_NODE, host);
     const ran = await active.runtime.run(TEST_NODE, invoke, active.trial.clock.nowNs());
     if (ran.done) return ran.value;
     const val = await ran.result;
+    active.runtime.drawAs(TEST_NODE, host);
     const tail = await active.runtime.run(TEST_NODE, () => val, active.trial.clock.nowNs());
     return tail.done ? tail.value : await tail.result;
   }
 
-  /** @internal Runs a `clock: "virtual"` host `observe()` through `BuiltinsRuntime.observe()` without firing already-due future timers. */
-  async _observeVirtual<A>(invoke: () => A | Promise<A>): Promise<A> {
+  /** @internal Runs a `clock: "virtual"` host `observe()` through `BuiltinsRuntime.observe()` on the host's own random stream, without firing already-due future timers. */
+  async _observeVirtual<A>(host: string, invoke: () => A | Promise<A>): Promise<A> {
     const active = this.requireActiveTest();
+    active.runtime.drawAs(TEST_NODE, host);
     const ran = await active.runtime.observe(TEST_NODE, invoke, active.trial.clock.nowNs());
     return ran.done ? ran.value : await ran.result;
   }

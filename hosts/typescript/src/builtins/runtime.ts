@@ -13,7 +13,7 @@ import { isRing1Active, tearShm } from "../system/tear-shm.ts";
 import { type Escape, clearStateForHandler, clearStateForOwner, opLabel } from "../system/hooks.ts";
 import { AsyncBoundaryScheduler, type SavedScheduleState } from "./async-boundary.ts";
 import { type ActiveNode, TearTimer, type TimerKind, active, enter, installGlobals, uninstallGlobals } from "./globals.ts";
-import { SplitMix64, newV7State, nodeRandom, uuidV4, uuidV7Bytes } from "./random.ts";
+import { SplitMix64, type V7State, newV7State, nodeRandom, uuidV4, uuidV7Bytes } from "./random.ts";
 
 const MS = 1_000_000n;
 const MAX_U64_NS = (1n << 64n) - 1n;
@@ -57,6 +57,12 @@ interface Timer {
   refd: boolean;
 }
 
+/** One name's random draws in a trial, with the UUIDv7 sequence drawn from them. */
+interface RandomStream {
+  readonly rng: SplitMix64;
+  readonly v7: V7State;
+}
+
 class NodeRuntime implements ActiveNode {
   readonly mode = "patch" as const;
   readonly timers = new Map<number, Timer>();
@@ -91,11 +97,13 @@ class NodeRuntime implements ActiveNode {
   readonly rejections = new Map<Promise<unknown>, unknown>();
   private advanceWaiters: (() => void)[] = [];
   private dueWaiters: (() => void)[] = [];
-  private rng: SplitMix64;
-  private readonly v7 = newV7State();
+  /** The random stream the node draws from now, and each one it has drawn from, by name. */
+  private stream: RandomStream;
+  private readonly streams = new Map<string, RandomStream>();
 
   readonly runtime: BuiltinsRuntime;
   readonly name: string;
+  private readonly seed: bigint;
 
   constructor(
     runtime: BuiltinsRuntime,
@@ -105,10 +113,22 @@ class NodeRuntime implements ActiveNode {
   ) {
     this.runtime = runtime;
     this.name = name;
+    this.seed = seed;
     // A node rebuilt after a purge draws a stream of its own, so its UUIDs never repeat the
     // purged one's; the generation count resets with the trial, so a trial still replays.
     const base = nodeRandom(seed, name);
-    this.rng = generation === 0 ? base : new SplitMix64(new SplitMix64(base.next() ^ BigInt(generation)).next());
+    const rng = generation === 0 ? base : new SplitMix64(new SplitMix64(base.next() ^ BigInt(generation)).next());
+    this.stream = { rng, v7: newV7State() };
+    this.streams.set(name, this.stream);
+  }
+
+  drawAs(name: string): void {
+    let stream = this.streams.get(name);
+    if (stream === undefined) {
+      stream = { rng: nodeRandom(this.seed, name), v7: newV7State() };
+      this.streams.set(name, stream);
+    }
+    this.stream = stream;
   }
 
   /** Resolves once no clock move is in progress or queued. */
@@ -325,19 +345,19 @@ class NodeRuntime implements ActiveNode {
   }
 
   random(): number {
-    return this.rng.float();
+    return this.stream.rng.float();
   }
 
   fill(bytes: Uint8Array): void {
-    this.rng.fill(bytes);
+    this.stream.rng.fill(bytes);
   }
 
   uuid() {
-    return uuidV4(this.rng);
+    return uuidV4(this.stream.rng);
   }
 
   uuidV7(unixMs: number): Uint8Array {
-    return uuidV7Bytes(this.rng, unixMs, this.v7);
+    return uuidV7Bytes(this.stream.rng, unixMs, this.stream.v7);
   }
 
   /**
@@ -503,6 +523,14 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     if (!this.installed) throw new Error("builtins(): the runtime isn't installed");
     this.current = this.node(node);
     enter(this.current);
+  }
+
+  /**
+   * Makes `node` draw from the random stream a node called `name` would have, from where that
+   * stream was left: for several hosts sharing one node.
+   */
+  drawAs(node: string, name: string): void {
+    this.node(node).drawAs(name);
   }
 
   begin(node: string, schedule: Schedule | undefined): void {

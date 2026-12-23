@@ -54,8 +54,8 @@ export interface HostControllerBridge {
   _openCalls(): readonly OpenCall[];
   _registerCleanup(fn: () => Promise<void> | void): () => void;
   _pushHostSchedule(schedule: Schedule): () => void;
-  _runVirtual<A>(invoke: () => A | Promise<A>): Promise<A>;
-  _observeVirtual<A>(invoke: () => A | Promise<A>): Promise<A>;
+  _runVirtual<A>(host: string, invoke: () => A | Promise<A>): Promise<A>;
+  _observeVirtual<A>(host: string, invoke: () => A | Promise<A>): Promise<A>;
   _drainAsyncGate(): Promise<void>;
 }
 
@@ -111,9 +111,9 @@ class DstLocalExecutor implements LocalExecutor {
     return host.clock === "virtual" && this.clock !== undefined ? { ...base, clock: this.clock } : { ...base };
   }
 
-  async run<A>(_name: string, invoke: () => A | Promise<A>, observe: boolean): Promise<A> {
+  async run<A>(name: string, invoke: () => A | Promise<A>, observe: boolean): Promise<A> {
     if (!this.virtual) return await invoke();
-    return observe ? await this.controller._observeVirtual(invoke) : await this.controller._runVirtual(invoke);
+    return observe ? await this.controller._observeVirtual(name, invoke) : await this.controller._runVirtual(name, invoke);
   }
 
   async advance(ms: number): Promise<void> {

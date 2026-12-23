@@ -484,6 +484,38 @@ fn a_service_step_exports_as_act_and_runs() {
 }
 
 #[test]
+fn an_export_draws_the_same_random_values_for_a_host_not_named_app() {
+    let project = Project::new();
+    project.install("jitter.tear.ts", fixtures::JITTER);
+    let found = json(
+        &project.tear(&["test", "jitter.tear.ts", "--runs", "200"]),
+        1,
+    );
+    let token = found["failure"]["replayToken"].as_str().unwrap();
+    let message = found["failure"]["kind"]["message"].as_str().unwrap();
+    assert!(message.contains("delay 0."), "{found}");
+
+    json(
+        &project.tear(&[
+            "export",
+            "jitter.tear.ts",
+            "--replay",
+            token,
+            "--out",
+            "jitter.test.ts",
+        ]),
+        0,
+    );
+    let run = project.bun("jitter.test.ts");
+    assert_eq!(run.status.code(), Some(1), "{}", said(&run));
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains(message),
+        "expected {message}: {}",
+        said(&run)
+    );
+}
+
+#[test]
 fn export_refuses_a_boundary_choices_failure_and_writes_no_file() {
     let project = Project::new();
     let token = choices_boundary_token(&project);
