@@ -1,0 +1,105 @@
+namespace tear;
+
+/// A failed assertion. Tear identifies it as `assert:{name}`.
+pub struct Failure {
+    pub name: str
+    pub message: str
+    /// Raw JSON, when the test compared two values.
+    pub expected: Option<str>
+    pub observed: Option<str>
+    pub known_bug: bool
+    pub issue: Option<str>
+}
+
+pub fn Failure.assert(name: str, message: str) -> Failure {
+    Failure { name: name.clone(), message: message.clone(), expected: .None, observed: .None, known_bug: false, issue: .None }
+}
+
+/// `observed` isn't `expected`.
+pub fn Failure.mismatch<T: std.Json>(name: str, expected: T, observed: T) -> Failure {
+    let e = std.json.encode(expected)
+    let o = std.json.encode(observed)
+    let message = "$o != $e"
+    Failure { name: name.clone(), message: message, expected: .Some(e), observed: .Some(o), known_bug: false, issue: .None }
+}
+
+/// A known bug: the trial is masked unless Tear runs with `--masks run`.
+pub fn Failure.known_bug(name: str) -> Failure {
+    let message = "known bug: $name"
+    Failure { name: name.clone(), message: message, expected: .None, observed: .None, known_bug: true, issue: .None }
+}
+
+/// Fails unless `observed` and `expected` are the same JSON value, whatever order keys are in.
+/// A `null` on either side fails too: NaN and infinity are written as `null`, so two of them, or
+/// one and a missing value, would look equal. Compare `is_none()` instead.
+pub fn expect_eq<T: std.Json>(name: str, observed: T, expected: T) fails { Failure } {
+    let o = std.json.encode(observed)
+    let e = std.json.encode(expected)
+    if holds_null(o) || holds_null(e) {
+        fail Failure.assert(name, "a compared value holds null, which also stands for NaN and infinity: $o, $e")
+    }
+    if !same_json(o, e) { fail Failure.mismatch(name, expected, observed) }
+}
+
+/// Whether JSON text has a `null` outside its strings: no other token there holds an `n`.
+fn holds_null(raw: str) -> bool {
+    let b = std.bytes.of_str(raw)
+    loop (i: u64 = 0, inside: bool = false) {
+        if i >= b.len() { break false }
+        let c = b.view_of()[i]
+        if inside && c == '\\' { continue(i + 2, inside) }
+        if c == '"' { continue(i + 1, !inside) }
+        if !inside && c == 'n' { break true }
+        continue(i + 1, inside)
+    }
+}
+
+pub fn Failure.describe(f: Failure) -> str {
+    let name = f.name.clone()
+    let message = f.message.clone()
+    "$name: $message"
+}
+
+fn same_json(a: str, b: str) -> bool {
+    a == b || try { canonical(a)? == canonical(b)? } catch { Bad { .. } => false }
+}
+
+/// One spelling for each JSON value: keys sorted, strings escaped one way. Numbers keep theirs.
+fn canonical(raw: str) -> str fails { Bad } {
+    let b = std.bytes.of_str(raw)
+    validate(b.view_of())?
+    let first = raw.trim()
+    if first.starts_with("{") {
+        let fields = members(b.view_of())?
+        let done: Vec<bool> = []
+        for f in fields { done.push(false) }
+        let out = "{"
+        for n in 0..fields.len() {
+            let least = loop (i: u64 = 0, best: u64 = fields.len()) {
+                if i == fields.len() { break best }
+                if !done[i] && (best == fields.len() || fields[i].key < fields[best].key) { continue(i + 1, i) }
+                continue(i + 1, best)
+            }
+            done[least] = true
+            if n > 0 { out.push(",") }
+            out.push(quote(fields[least].key))
+            out.push(":")
+            out.push(canonical(fields[least].raw)?)
+        }
+        out.push("}")
+        return out
+    }
+    if first.starts_with("[") {
+        let out = "["
+        for item in elements(b.view_of())? {
+            out.push(canonical(item)?)
+            out.push(",")
+        }
+        out.push("]")
+        return out
+    }
+    if first.starts_with("\"") {
+        return try { quote(std.json.decode<str>(raw)?) } catch { std.json.Bad { .. } => fail Bad { message: "expected a string" } }
+    }
+    "$first"
+}

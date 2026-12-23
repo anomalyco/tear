@@ -1,0 +1,28 @@
+namespace tear;
+
+/// Counts the action as finished, after a wait that is longer the earlier it is in the round.
+fn finish_one(done: std.sync.Mutex<u64>, action: str) -> str needs { std.sys.Clock } fails { Failure } {
+    std.sys.Clock.sleep(std.time.millis(if action.ends_with("1") { 20 } else { 1 }))
+    done.with({ mut n => { n += 1 } })
+    if action.starts_with("bad") { fail Failure.assert(action, "failed") }
+    "did $action"
+}
+
+fn run(actions: Vec<str>, done: std.sync.Mutex<u64>) -> str needs { std.tasks.Tasks, std.sys.Clock } {
+    try {
+        std.text.join(parallel_round(actions, { a => try { finish_one(done, a)? } })?, ",")
+    } catch { Failure { name, .. } => "failed: $name" }
+}
+
+fn count_from() -> u64 { 0 }
+
+test "a round's replies are in the order of its actions, and the first failure in that order is raised" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let done = std.sync.Mutex.new<u64>(count_from())
+        assert run(["a1", "b2"], done) == "did a1,did b2"
+        assert run(["bad1", "bad2"], done) == "failed: bad1"
+        // The failing action doesn't stop the slower one.
+        assert run(["bad2", "c1"], done) == "failed: bad2"
+        assert std.sync.Mutex.into_inner(move done) == 6
+    }
+}

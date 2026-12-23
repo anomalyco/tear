@@ -1,0 +1,418 @@
+namespace tear;
+
+/// A request this host will answer. `refuse` names what Tear asked for that this host lacks.
+pub enum Request {
+    Describe,
+    Open { seed: u64, now_ns: u64, node: str, data_dir: str, test_id: Option<str>, bug: Option<str> },
+    /// `calls` is the size of the round this act announces; 1 when it announces none.
+    Act { node: str, now_ns: u64, action: str, calls: u64 },
+    Settle { node: str, now_ns: u64 },
+    /// `turn` with `timers: true`: run until quiet. This host has no timers, so there is nothing to do.
+    Turn { node: str, now_ns: u64 },
+    Choices { now_ns: u64 },
+    Check { now_ns: u64 },
+    Reply { node: str, now_ns: u64 },
+    Close,
+    Refused { message: str },
+}
+
+pub struct Frame {
+    pub id: u64
+    pub request: Request
+}
+
+/// A request that can't be read. `id` is set when a reply can still name it.
+pub struct Malformed {
+    pub id: Option<u64>
+    pub message: str
+}
+
+fn find(fields: Vec<Member>, name: str) -> Option<str> {
+    for f in fields {
+        if f.key == name { return .Some(f.raw.clone()) }
+    }
+    .None
+}
+
+fn digits(text: str) -> u64 fails { Bad } {
+    let b = std.bytes.of_str(text)
+    if b.len() == 0 || (b.len() > 1 && b.view_of()[0] == '0') { fail Bad { message: "'$text' is not a canonical unsigned integer" } }
+    for c in b.view_of() {
+        if c < '0' || c > '9' { fail Bad { message: "'$text' is not a canonical unsigned integer" } }
+    }
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Bad { message: "'$text' does not fit 64 bits" }
+    }
+}
+
+fn text_of(raw: str) -> str fails { Bad } {
+    try { std.json.decode<str>(raw)? } catch { std.json.Bad { .. } => fail Bad { message: "expected a string, got $raw" } }
+}
+
+fn need(fields: Vec<Member>, op: str, name: str) -> str fails { Bad } {
+    match find(fields, name) {
+        .Some(raw) => raw,
+        .None => fail Bad { message: "$op request: missing field '$name'" },
+    }
+}
+
+/// A `u64` sent as a decimal string.
+fn need_dec(fields: Vec<Member>, op: str, name: str) -> u64 fails { Bad } {
+    digits(text_of(need(fields, op, name)?)?)?
+}
+
+fn need_node(fields: Vec<Member>, op: str) -> str fails { Bad } {
+    let node = text_of(need(fields, op, "node")?)?
+    if node.len() == 0 { fail Bad { message: "$op request: 'node' must not be empty" } }
+    node
+}
+
+fn listed(names: Vec<str>, name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+fn only(fields: Vec<Member>, op: str, allowed: Vec<str>) fails { Bad } {
+    for f in fields {
+        let key = f.key.clone()
+        if key == "v" || key == "id" || key == "op" { continue }
+        if !listed(allowed, key) {
+            let hint = if key == "world" { " (drivers are not supported)" } else { "" }
+            fail Bad { message: "$op request: unknown field '$key'$hint" }
+        }
+    }
+}
+
+fn array_len(raw: str) -> u64 fails { Bad } {
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    try {
+        loop (n: u64 = 0) {
+            match c.next_elem()? {
+                .Some(_) => continue(n + 1),
+                .None => break n,
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Bad { message: "expected an array, got $raw" }
+    }
+}
+
+/// Stand-in services aren't supported, so a request may only carry an empty list of calls.
+fn calls_refusal(fields: Vec<Member>, op: str) -> Option<str> fails { Bad } {
+    let n = array_len(need(fields, op, "calls")?)?
+    if n == 0 { .None } else { .Some("stand-in service calls are not supported by the Blood host") }
+}
+
+fn object(raw: str) -> Vec<Member> fails { Bad } {
+    let b = std.bytes.of_str(raw)
+    members(b.view_of())?
+}
+
+/// A schedule's `u32`, at least `min`.
+fn count(raw: str, name: str, min: u64, max: u64) -> u64 fails { Bad } {
+    let n = digits(raw)?
+    if n < min || n > max { fail Bad { message: "schedules: '$name' must be from $min to $max" } }
+    n
+}
+
+fn replay_decision(raw: str) fails { Bad } {
+    let fields = object(raw)?
+    only(fields, "replay", ["at", "pick", "among", "nth"])?
+    let _ = count(need(fields, "replay", "at")?, "replay.at", 0, 4294967295)?
+    let _ = count(need(fields, "replay", "pick")?, "replay.pick", 0, 4294967295)?
+    if find(fields, "nth") is .Some(n) {
+        if n != "null" { let _ = count(n, "replay.nth", 1, 4294967295)? }
+    }
+    if find(fields, "among") is .Some(a) {
+        if a != "null" {
+            try { let _ = std.json.decode<Vec<str>>(a)? } catch { std.json.Bad { .. } => fail Bad { message: "schedules: 'among' must be an array of strings" } }
+        }
+    }
+}
+
+/// One stream's schedule; returns the round size it announces.
+fn schedule(raw: str) -> u64 fails { Bad } {
+    let fields = object(raw)?
+    let replay = find(fields, "replay")
+    match replay {
+        .Some(list) => {
+            only(fields, "schedule", ["replay", "calls"])?
+            let b = std.bytes.of_str(list)
+            for item in elements(b.view_of())? { replay_decision(item)? }
+        },
+        .None => {
+            only(fields, "schedule", ["strategy", "seed", "depth", "points", "calls"])?
+            let strategy = text_of(need(fields, "schedule", "strategy")?)?
+            if strategy != "random" && strategy != "pct" { fail Bad { message: "schedules: unknown strategy '$strategy'" } }
+            let _ = digits(text_of(need(fields, "schedule", "seed")?)?)?
+            if find(fields, "depth") is .Some(n) { let _ = count(n, "depth", 1, 1024)? }
+            if find(fields, "points") is .Some(n) { let _ = count(n, "points", 1, 4294967295)? }
+        },
+    }
+    match find(fields, "calls") {
+        .Some(n) => count(n, "calls", 1, 4294967295)?,
+        .None => 1,
+    }
+}
+
+/// Schedules are checked, then ignored, as a host without a scheduler may, except the size of a
+/// round, which is read from the `runtime` stream as `tear_host` does.
+fn round_size(fields: Vec<Member>, op: str) -> u64 fails { Bad } {
+    let size: u64 = 1
+    for stream in object(need(fields, op, "schedules")?)? {
+        let name = stream.key.clone()
+        if name != "platform" && name != "runtime" && name != "db" { fail Bad { message: "$op request: unknown schedule stream '$name'" } }
+        if stream.raw != "null" {
+            let calls = schedule(stream.raw)?
+            if name == "runtime" { size = calls }
+        }
+    }
+    size
+}
+
+fn request(op: str, fields: Vec<Member>) -> Request fails { Bad } {
+    if op == "describe" {
+        only(fields, op, [])?
+        return Request.Describe {}
+    }
+    if op == "close" {
+        only(fields, op, [])?
+        return Request.Close {}
+    }
+    if op == "open" {
+        only(fields, op, ["seed", "nowNs", "nodes", "urls", "dataDir", "sharedDir", "recordDir", "test", "bug", "restart"])?
+        let seed = need_dec(fields, op, "seed")?
+        let now_ns = need_dec(fields, op, "nowNs")?
+        let data_dir = text_of(need(fields, op, "dataDir")?)?
+        let restart = need(fields, op, "restart")?
+        if restart != "true" && restart != "false" { fail Bad { message: "open request: 'restart' must be a boolean" } }
+        let bug_raw = need(fields, op, "bug")?
+        let bug: Option<str> = if bug_raw == "null" { .None } else { .Some(text_of(bug_raw)?) }
+        if bug is .Some(b) {
+            if b.len() == 0 { fail Bad { message: "open request: 'bug' must not be empty" } }
+        }
+        for name in ["sharedDir", "recordDir"] {
+            if find(fields, name) is .Some(raw) { let _ = text_of(raw)? }
+        }
+        let test_id: Option<str> = match find(fields, "test") {
+            .Some(raw) => {
+                let name = text_of(raw)?
+                if name.len() == 0 { fail Bad { message: "open request: 'test' must not be empty" } }
+                .Some(name)
+            },
+            .None => .None,
+        }
+        let nodes_raw = need(fields, op, "nodes")?
+        let nodes = try { std.json.decode<Vec<str>>(nodes_raw)? } catch { std.json.Bad { .. } => fail Bad { message: "open request: 'nodes' must be an array of strings" } }
+        for i in 0..nodes.len() {
+            for j in 0..i {
+                if nodes[i] == nodes[j] { fail Bad { message: "open request: 'nodes' has duplicates" } }
+            }
+        }
+        let urls = object(need(fields, op, "urls")?)?
+        for url in urls { let _ = text_of(url.raw)? }
+        if urls.len() != 0 {
+            return Request.Refused { message: "stand-in services (urls) are not supported by the Blood host" }
+        }
+        if nodes.len() != 1 {
+            return Request.Refused { message: "a test with several hosts or nodes is not supported by the Blood host" }
+        }
+        return Request.Open { seed: seed, now_ns: now_ns, node: nodes[0].clone(), data_dir: data_dir, test_id: test_id, bug: bug }
+    }
+    if op == "act" {
+        only(fields, op, ["node", "nowNs", "action", "schedules"])?
+        let node = need_node(fields, op)?
+        let now_ns = need_dec(fields, op, "nowNs")?
+        let action = need(fields, op, "action")?
+        return Request.Act { node: node, now_ns: now_ns, action: action, calls: round_size(fields, op)? }
+    }
+    if op == "settle" {
+        only(fields, op, ["node", "nowNs"])?
+        return Request.Settle { node: need_node(fields, op)?, now_ns: need_dec(fields, op, "nowNs")? }
+    }
+    if op == "choices" || op == "check" {
+        only(fields, op, ["nowNs", "calls"])?
+        let now_ns = need_dec(fields, op, "nowNs")?
+        return match calls_refusal(fields, op)? {
+            .Some(message) => Request.Refused { message: message },
+            .None => if op == "choices" { Request.Choices { now_ns: now_ns } } else { Request.Check { now_ns: now_ns } },
+        }
+    }
+    if op == "reply" {
+        only(fields, op, ["node", "nowNs", "calls"])?
+        let node = need_node(fields, op)?
+        let now_ns = need_dec(fields, op, "nowNs")?
+        return match calls_refusal(fields, op)? {
+            .Some(message) => Request.Refused { message: message },
+            .None => Request.Reply { node: node, now_ns: now_ns },
+        }
+    }
+    if op == "turn" {
+        only(fields, op, ["node", "nowNs", "deliver", "timers", "schedules"])?
+        let node = need_node(fields, op)?
+        let now_ns = need_dec(fields, op, "nowNs")?
+        let delivers = find(fields, "deliver").is_some()
+        if delivers == find(fields, "timers").is_some() { fail Bad { message: "turn request: a turn has exactly one of 'deliver' or 'timers'" } }
+        if delivers {
+            return Request.Refused { message: "delivering a message to the app (turn with 'deliver') is not supported by the Blood host" }
+        }
+        if need(fields, op, "timers")? != "true" { fail Bad { message: "turn request: 'timers' must be true" } }
+        // Only acts come in rounds, so a turn's `calls` means nothing.
+        let _ = round_size(fields, op)?
+        return Request.Turn { node: node, now_ns: now_ns }
+    }
+    if op == "evict" {
+        return Request.Refused { message: "eviction (op 'evict') is not supported by the Blood host" }
+    }
+    fail Bad { message: "unknown op: $op" }
+}
+
+/// The largest id a JavaScript host reads exactly: 2^53 - 1.
+fn max_id() -> u64 { 9007199254740991 }
+
+@derive(std.Json, Copy)
+struct IdOnly {
+    id: u64
+}
+
+/// The id of a line that isn't protocol JSON, when it is still plain to see.
+fn readable_id(line: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_slice(line) ?? ""
+    try {
+        let found = std.json.decode<IdOnly>(text)?
+        if found.id <= max_id() { .Some(found.id) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Reads one request line strictly.
+pub fn decode_request(line: [u8]) -> Frame fails { Malformed } {
+    let fields = try {
+        validate(line)?
+        members(line)?
+    } catch {
+        Bad { message } => fail Malformed { id: readable_id(line), message: message }
+    }
+    let id = try { digits(need(fields, "a", "id")?)? } catch {
+        Bad { message } => fail Malformed { id: .None, message: message }
+    }
+    if id > max_id() { fail Malformed { id: .None, message: "id $id is past 2^53 - 1" } }
+    let decoded = try {
+        let v = need(fields, "a", "v")?
+        if v != "4" { fail Bad { message: "unsupported protocol version: $v (expected 4)" } }
+        let op = text_of(need(fields, "a", "op")?)?
+        request(op, fields)?
+    } catch {
+        Bad { message } => fail Malformed { id: .Some(id), message: message }
+    }
+    Frame { id: id, request: decoded }
+}
+
+/// What the reply says happened.
+pub enum Outcome {
+    Plain,
+    Result { raw: str },
+    Failed { kind: str, message: str, failure: Option<Failure> },
+}
+
+/// An event as it goes on the wire; `data` is raw JSON.
+pub struct Event {
+    pub name: str
+    pub data: Option<str>
+}
+
+pub struct Reply {
+    pub id: u64
+    pub outcome: Outcome
+    /// The open trial's node, if there is one: its events and timers carry it.
+    pub node: Option<str>
+    pub now_ns: u64
+    pub events: Vec<Event>
+    pub state: Option<str>
+}
+
+pub fn Reply.quiet(id: u64) -> Reply {
+    Reply { id: id, outcome: Outcome.Plain {}, node: .None, now_ns: 0, events: [], state: .None }
+}
+
+fn optional(mut out: str, key: str, value: Option<str>) {
+    match value {
+        .Some(v) => {
+            out.push(key)
+            out.push(v)
+        },
+        .None => {},
+    }
+}
+
+fn failure_json(f: Failure) -> str {
+    let out = "{\"name\":"
+    out.push(quote(f.name))
+    out.push(",\"message\":")
+    out.push(quote(f.message))
+    optional(mut out, ",\"expected\":", f.expected.clone())
+    optional(mut out, ",\"observed\":", f.observed.clone())
+    if f.known_bug { out.push(",\"knownBug\":true") }
+    match f.issue {
+        .Some(issue) => {
+            out.push(",\"issue\":")
+            out.push(quote(issue))
+        },
+        .None => {},
+    }
+    out.push("}")
+    out
+}
+
+/// One reply line, fields in the order Tear's codec writes them.
+pub fn encode(r: Reply) -> str {
+    let id = r.id
+    let out = "{\"v\":4,\"id\":$id".clone()
+    match r.outcome {
+        .Plain => { out.push(",\"ok\":true") },
+        .Result { raw } => {
+            out.push(",\"ok\":true,\"result\":")
+            out.push(raw)
+        },
+        .Failed { kind, message, failure } => {
+            out.push(",\"ok\":false,\"error\":{\"kind\":")
+            out.push(quote(kind))
+            out.push(",\"message\":")
+            out.push(quote(message))
+            match failure {
+                .Some(f) => {
+                    out.push(",\"failure\":")
+                    out.push(failure_json(f))
+                },
+                .None => {},
+            }
+            out.push("}")
+        },
+    }
+    out.push(",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{")
+    match r.node {
+        .Some(node) => {
+            out.push(quote(node))
+            out.push(":null")
+        },
+        .None => {},
+    }
+    out.push("},\"events\":[")
+    let now = r.now_ns
+    for i in 0..r.events.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"node\":")
+        out.push(quote(r.node.clone() ?? ""))
+        out.push(",\"name\":")
+        out.push(quote(r.events[i].name))
+        out.push(",\"tNs\":\"$now\"")
+        optional(mut out, ",\"data\":", r.events[i].data.clone())
+        out.push("}")
+    }
+    out.push("],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[],\"forced\":0},\"runtime\":{\"decisions\":[],\"forced\":0}},\"nodes\":[]")
+    optional(mut out, ",\"state\":", r.state.clone())
+    out.push("}\n")
+    out
+}

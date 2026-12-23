@@ -1,0 +1,27 @@
+namespace tear;
+
+/// Runs a round's actions together, each as its own task, and returns their replies in the order
+/// of `actions`. Every action finishes, even when another fails; the first failure in that order
+/// is then raised. Provide `std.tasks.PoolTasks`, so that the tasks run on real threads.
+///
+/// `f` runs on other threads, so it can't touch `World`: emit the round's events afterwards. It
+/// reads the trial through a `std.sync.Mutex`; hold the lock only for each read or write, not for
+/// the whole action, or the actions can't overlap.
+pub fn parallel_round(actions: Vec<str>, f: |str| -> std.Result<str, Failure> from {}) -> Vec<str> needs { std.tasks.Tasks } fails { Failure } {
+    let done: Vec<std.Result<str, Failure>> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<std.Result<str, Failure>, std.tasks.NoError>>()
+        for i in 0..actions.len() {
+            tasks.push_linear(fork { f(actions[i]) })
+        }
+        std.Vec.drain_with(move tasks) { move t => done.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let replies: Vec<str> = []
+    for r in done {
+        match r {
+            .Ok(reply) => { replies.push(reply.clone()) },
+            .Err(f) => { fail Failure { name: f.name.clone(), message: f.message.clone(), expected: f.expected.clone(), observed: f.observed.clone(), known_bug: f.known_bug, issue: f.issue.clone() } },
+        }
+    }
+    replies
+}

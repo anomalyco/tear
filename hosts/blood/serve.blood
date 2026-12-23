@@ -1,0 +1,436 @@
+namespace tear;
+
+/// An action whose reply the test hasn't judged yet.
+struct Pending {
+    step: u64
+    acts: u64
+    action: str
+    reply: str
+}
+
+/// An `act` of a round that is still being collected.
+struct Queued {
+    id: u64
+    action: str
+}
+
+struct Session {
+    node: str
+    host: str
+    step: u64
+    step_open: bool
+    now_ns: u64
+    world: World
+    pending: Vec<Pending>
+    /// The acts of the round so far, and how many the round has.
+    round: Vec<Queued>
+    round_size: u64
+}
+
+fn refused(id: u64, kind: str, message: str) -> Reply {
+    let r = Reply.quiet(id)
+    r.outcome = Outcome.Failed { kind: kind.clone(), message: message.clone(), failure: .None }
+    r
+}
+
+fn asserted(id: u64, move failure: Failure) -> Reply {
+    let r = Reply.quiet(id)
+    let message = failure.describe()
+    r.outcome = Outcome.Failed { kind: "assert", message: message, failure: .Some(failure) }
+    r
+}
+
+fn result(id: u64, raw: str) -> Reply {
+    let r = Reply.quiet(id)
+    r.outcome = Outcome.Result { raw: raw.clone() }
+    r
+}
+
+/// A hook's JSON as a result; text that isn't protocol JSON is the host's defect.
+fn json_result(id: u64, what: str, raw: str) -> Reply {
+    try {
+        let ok = checked(raw)?
+        result(id, ok)
+    } catch {
+        Bad { message } => refused(id, "defect", "$what returned invalid JSON: $message")
+    }
+}
+
+/// Begins a step unless `choices` already began it.
+fn Session.begin_step(mut s: Session) {
+    if !s.step_open {
+        s.step += 1
+        s.world.events = []
+        s.world.reported = 0
+        s.world.acts = 0
+    }
+    s.world.step = s.step
+    s.step_open = false
+}
+
+fn Session.advance(mut s: Session, now_ns: u64) {
+    if now_ns > s.now_ns { s.now_ns = now_ns }
+    s.world.now_ns = s.now_ns
+}
+
+/// Puts the test's state on a reply. Invalid state is a defect, but never replaces a failure
+/// the reply already reports.
+fn with_state(move r: Reply, state: Option<str>) -> Reply {
+    match state {
+        .Some(raw) => {
+            try {
+                r.state = .Some(checked(raw)?)
+            } catch {
+                Bad { message } => {
+                    match r.outcome {
+                        .Failed { .. } => {},
+                        _ => { r.outcome = Outcome.Failed { kind: "defect", message: "state returned invalid JSON: $message", failure: .None } },
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    r
+}
+
+/// Adds the step's new events, the test's state and the node to a reply.
+fn finish(mut s: Session, move r: Reply) -> Reply needs { Test } {
+    r.node = .Some(s.node.clone())
+    r.now_ns = s.now_ns
+    for i in s.world.reported..s.world.events.len() {
+        r.events.push(Event { name: s.world.events[i].name.clone(), data: s.world.events[i].data.clone() })
+    }
+    s.world.reported = s.world.events.len()
+    with_state(move r, Test.state())
+}
+
+fn perform(mut s: Session, id: u64, action: str) -> Reply needs { Test } {
+    s.begin_step()
+    s.world.acts = 1
+    try {
+        let reply = Test.act(mut s.world, action)?
+        let r = json_result(id, "act", reply)
+        s.pending.push(Pending { step: s.step, acts: 1, action: action.clone(), reply: reply })
+        r
+    } catch {
+        Failure { name, message, expected, observed, known_bug, issue } => asserted(id, Failure { name: name, message: message, expected: expected, observed: observed, known_bug: known_bug, issue: issue })
+    }
+}
+
+/// Why this test won't take an `act` announcing a round of `calls`, if it won't.
+fn round_refusal(info: Info, calls: u64) -> Option<str> {
+    if calls <= 1 { return .None }
+    let declared = info.concurrency ?? 0
+    if declared < 2 { return .Some("host doesn't support concurrent rounds") }
+    if calls <= declared { return .None }
+    let id = info.id.clone()
+    .Some("a round of $calls acts exceeds test \"$id\"'s concurrency: $declared")
+}
+
+/// Drops a round that never got all its acts, and says so.
+fn incomplete_round(mut s: Session, op: str) -> Option<str> {
+    if s.round.is_empty() { return .None }
+    let got = s.round.len()
+    let size = s.round_size
+    s.round.clear()
+    .Some("a round of $size acts got only $got before $op")
+}
+
+/// The op of a request that may not arrive in the middle of a round.
+fn interrupting(request: Request) -> Option<str> {
+    match request {
+        .Open { .. } => .Some("open"),
+        .Settle { .. } => .Some("settle"),
+        .Turn { .. } => .Some("turn"),
+        .Choices { .. } => .Some("choices"),
+        .Check { .. } => .Some("check"),
+        .Reply { .. } => .Some("reply"),
+        .Close => .Some("close"),
+        _ => .None,
+    }
+}
+
+/// Performs a complete round as one step: one reply for each of its acts, in their order. A
+/// failure of the round is every act's.
+fn perform_round(mut s: Session) -> Vec<Reply> needs { Test } {
+    let ids: Vec<u64> = []
+    let actions: Vec<str> = []
+    for q in s.round {
+        ids.push(q.id)
+        actions.push(q.action.clone())
+    }
+    s.round.clear()
+    s.begin_step()
+    let acts = ids.len()
+    s.world.acts = acts
+    let out: Vec<Reply> = []
+    try {
+        let replies = Test.round(mut s.world, actions.clone())?
+        let got = replies.len()
+        for i in 0..acts {
+            if got != acts {
+                out.push(refused(ids[i], "defect", "the round returned $got replies for $acts actions"))
+            } else {
+                out.push(json_result(ids[i], "round", replies[i]))
+                s.pending.push(Pending { step: s.step, acts: acts, action: actions[i].clone(), reply: replies[i].clone() })
+            }
+        }
+    } catch {
+        Failure { name, message, expected, observed, known_bug, issue } => {
+            for id in ids {
+                out.push(asserted(id, Failure { name: name.clone(), message: message.clone(), expected: expected.clone(), observed: observed.clone(), known_bug: known_bug, issue: issue.clone() }))
+            }
+        }
+    }
+    out
+}
+
+fn judge(mut s: Session, id: u64) -> Reply needs { Test } {
+    let pending = s.pending.clone()
+    s.pending.clear()
+    for p in pending {
+        s.world.acts = p.acts
+        let failed: Option<Failure> = try {
+            Test.reply(mut s.world, p.action, p.reply)?
+            .None
+        } catch {
+            Failure { name, message, expected, observed, known_bug, issue } => .Some(Failure { name: name, message: message, expected: expected, observed: observed, known_bug: known_bug, issue: issue })
+        }
+        match failed {
+            .Some(failure) => {
+                let host = s.host.clone()
+                let tag = tag_of(p.action) ?? s.host.clone()
+                let step = p.step
+                let why = failure.message.clone()
+                failure.message = "reply to $host/$tag (sent in step $step): $why"
+                return asserted(id, move failure)
+            },
+            .None => {},
+        }
+    }
+    Reply.quiet(id)
+}
+
+fn inspect(s: Session, id: u64) -> Reply needs { Test } {
+    try {
+        Test.check(s.world)?
+        Reply.quiet(id)
+    } catch {
+        Failure { name, message, expected, observed, known_bug, issue } => asserted(id, Failure { name: name, message: message, expected: expected, observed: observed, known_bug: known_bug, issue: issue })
+    }
+}
+
+fn observe(id: u64) -> Reply needs { Test } {
+    try {
+        let raw = Test.snapshot()?
+        json_result(id, "snapshot", raw)
+    } catch {
+        Failure { name, message, expected, observed, known_bug, issue } => asserted(id, Failure { name: name, message: message, expected: expected, observed: observed, known_bug: known_bug, issue: issue })
+    }
+}
+
+/// Opens a trial and checks it; the reply says whether that worked.
+fn begin(id: u64, ctx: Ctx, s: Session) -> Reply needs { Test } {
+    try {
+        Test.open(ctx)?
+        inspect(s, id)
+    } catch {
+        Failure { name, message, expected, observed, known_bug, issue } => asserted(id, Failure { name: name, message: message, expected: expected, observed: observed, known_bug: known_bug, issue: issue })
+    }
+}
+
+fn wrong_node(s: Session, id: u64, node: str) -> Option<Reply> {
+    if node == s.node { return .None }
+    let held = s.node.clone()
+    .Some(refused(id, "unknown-node", "no node '$node' on this host (it holds '$held')"))
+}
+
+/// One trial, from a successful `open` until `close` (its reply, sent once the trial has ended)
+/// or the channel closing (`None`).
+fn trial(mut conn: Conn, mut s: Session) -> Option<Reply> needs { Test, std.os.Libc } fails { Bad, std.os.Errno, Malformed } {
+    loop {
+        let line = match conn.frame()? {
+            .Some(line) => line,
+            .None => break .None,
+        }
+        let bytes = std.bytes.of_str(line)
+        let frame = decode_request(bytes.view_of())?
+        let id = frame.id
+        if interrupting(frame.request) is .Some(op) {
+            if incomplete_round(mut s, op) is .Some(why) {
+                // A `close` still ends the trial, and is answered once it has ended.
+                if op == "close" { break .Some(refused(id, "protocol", why)) }
+                conn.reply(refused(id, "protocol", why))?
+                continue
+            }
+        }
+        match frame.request {
+            .Describe => { conn.reply(result(id, describe_json(Test.info())))? },
+            .Open { .. } => { conn.reply(refused(id, "protocol", "the trial is already open"))? },
+            .Refused { message } => { conn.reply(refused(id, "protocol", message))? },
+            .Close => {
+                break .Some(finish(mut s, Reply.quiet(id)))
+            },
+            .Act { node, now_ns, action, calls } => {
+                match wrong_node(s, id, node) {
+                    .Some(r) => { conn.reply(r)? },
+                    .None => {
+                        if round_refusal(Test.info(), calls) is .Some(why) {
+                            conn.reply(refused(id, "protocol", why))?
+                            continue
+                        }
+                        s.advance(now_ns)
+                        // Only a round's first act announces its size.
+                        if s.round.is_empty() && calls <= 1 {
+                            let r = perform(mut s, id, action)
+                            conn.reply(finish(mut s, move r))?
+                            continue
+                        }
+                        if s.round.is_empty() { s.round_size = calls }
+                        s.round.push(Queued { id: id, action: action.clone() })
+                        if s.round.len() < s.round_size { continue }
+                        for r in perform_round(mut s) { conn.reply(finish(mut s, r.clone()))? }
+                    },
+                }
+            },
+            .Turn { node, now_ns } => {
+                match wrong_node(s, id, node) {
+                    .Some(r) => { conn.reply(r)? },
+                    .None => {
+                        s.advance(now_ns)
+                        conn.reply(finish(mut s, Reply.quiet(id)))?
+                    },
+                }
+            },
+            .Settle { node, now_ns } => {
+                match wrong_node(s, id, node) {
+                    .Some(r) => { conn.reply(r)? },
+                    .None => {
+                        s.advance(now_ns)
+                        let r = observe(id)
+                        conn.reply(finish(mut s, move r))?
+                    },
+                }
+            },
+            .Reply { node, now_ns } => {
+                match wrong_node(s, id, node) {
+                    .Some(r) => { conn.reply(r)? },
+                    .None => {
+                        s.advance(now_ns)
+                        let r = judge(mut s, id)
+                        conn.reply(finish(mut s, move r))?
+                    },
+                }
+            },
+            .Choices { now_ns } => {
+                s.advance(now_ns)
+                if !s.step_open {
+                    s.begin_step()
+                    s.step_open = true
+                }
+                let r = try {
+                    let raw = choices_json(Test.choices()?)?
+                    result(id, raw)
+                } catch {
+                    Failure { name, message, expected, observed, known_bug, issue } => asserted(id, Failure { name: name, message: message, expected: expected, observed: observed, known_bug: known_bug, issue: issue })
+                }
+                conn.reply(finish(mut s, move r))?
+            },
+            .Check { now_ns } => {
+                s.advance(now_ns)
+                let r = inspect(s, id)
+                conn.reply(finish(mut s, move r))?
+            },
+        }
+    }
+}
+
+fn serve_on(mut conn: Conn) needs { Test, std.os.Libc } fails { Bad, std.os.Errno, Malformed } {
+    loop {
+        let line = match conn.frame()? {
+            .Some(line) => line,
+            .None => break,
+        }
+        let bytes = std.bytes.of_str(line)
+        let frame = decode_request(bytes.view_of())?
+        let id = frame.id
+        match frame.request {
+            .Describe => { conn.reply(result(id, describe_json(Test.info())))? },
+            .Refused { message } => { conn.reply(refused(id, "protocol", message))? },
+            .Open { seed, now_ns, node, data_dir, test_id, bug } => {
+                let info = Test.info()
+                let served = info.id.clone()
+                match test_id {
+                    .Some(name) => {
+                        if name != served {
+                            conn.reply(refused(id, "protocol", "no test named '$name' (this host serves: $served)"))?
+                            continue
+                        }
+                    },
+                    .None => {},
+                }
+                let world = World { seed: seed, bug: bug.clone(), step: 0, now_ns: now_ns, acts: 0, events: [], reported: 0 }
+                let s = Session { node: node, host: info.host.clone(), step: 0, step_open: false, now_ns: now_ns, world: world, pending: [], round: [], round_size: 0 }
+                let opened = begin(id, Ctx { seed: seed, bug: bug, data_dir: data_dir }, s)
+                match opened.outcome {
+                    .Plain => {},
+                    _ => {
+                        Test.close()
+                        conn.reply(opened)?
+                        continue
+                    },
+                }
+                let closing = {
+                    // The defer also ends the trial when the channel closes or breaks.
+                    defer Test.close()
+                    conn.reply(finish(mut s, move opened))?
+                    trial(mut conn, mut s)?
+                }
+                match closing {
+                    .Some(r) => { conn.reply(r)? },
+                    .None => {},
+                }
+            },
+            .Act { .. } => { conn.reply(refused(id, "not-open", "a trial starts with 'open' (got act id $id)"))? },
+            .Turn { .. } => { conn.reply(refused(id, "not-open", "a trial starts with 'open' (got turn id $id)"))? },
+            .Settle { .. } => { conn.reply(refused(id, "not-open", "a trial starts with 'open' (got settle id $id)"))? },
+            .Choices { .. } => { conn.reply(refused(id, "not-open", "a trial starts with 'open' (got choices id $id)"))? },
+            .Check { .. } => { conn.reply(refused(id, "not-open", "a trial starts with 'open' (got check id $id)"))? },
+            .Reply { .. } => { conn.reply(refused(id, "not-open", "a trial starts with 'open' (got reply id $id)"))? },
+            .Close => { conn.reply(refused(id, "not-open", "a trial starts with 'open' (got close id $id)"))? },
+        }
+    }
+}
+
+/// Serves the test to Tear until it hangs up. Returns the process's exit code.
+pub fn serve() -> u8 needs { Test, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.os.Libc, Sys } {
+    let info = Test.info()
+    if (info.concurrency ?? 2) < 2 {
+        let id = info.id.clone()
+        std.sys.Stdio.eprintln("tear host: test \"$id\": concurrency must be at least 2 when set")
+        return 1
+    }
+    let why = try {
+        let conn = connect()?
+        try {
+            serve_on(mut conn)?
+            ""
+        } catch {
+            Malformed { id, message } => {
+                match id {
+                    .Some(n) => { conn.reply(refused(n, "protocol", message))? },
+                    .None => {},
+                }
+                message
+            },
+            _ => ?,
+        }
+    } catch {
+        Bad { message } => message,
+        std.os.Errno { .. } => "the channel to Tear failed",
+    }
+    if why.len() == 0 { return 0 }
+    std.sys.Stdio.eprintln("tear host: $why")
+    1
+}

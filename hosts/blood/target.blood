@@ -1,0 +1,117 @@
+namespace tear;
+
+/// Where the host talks to Tear.
+pub enum Target {
+    Fds { input: i32, output: i32 },
+    Tcp { six: bool, port: u64, hello: bool },
+    Unix { path: str },
+    Stdio,
+}
+
+fn number(text: str, max: u64) -> Option<u64> {
+    let b = std.bytes.of_str(text)
+    if b.len() == 0 || b.len() > 10 { return .None }
+    for c in b.view_of() {
+        if c < '0' || c > '9' { return .None }
+    }
+    try {
+        let n = std.num.parse_u64(text)?
+        let out: Option<u64> = if n <= max { .Some(n) } else { .None }
+        out
+    } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+fn last_colon(b: [u8]) -> Option<u64> {
+    loop (at: u64 = b.len()) {
+        if at == 0 { break .None }
+        if b[at - 1] == ':' { break .Some(at - 1) }
+        continue(at - 1)
+    }
+}
+
+fn part(text: str, from: u64, to: u64) -> str {
+    let b = std.bytes.of_str(text)
+    std.text.from_utf8_slice(b.view_of()[from..to]) ?? ""
+}
+
+/// A loopback `HOST:PORT`.
+fn loopback(name: str, text: str, hello: bool) -> Target fails { Bad } {
+    let refuse = "$name $text: only 127.0.0.1:PORT, [::1]:PORT or localhost:PORT can be dialled"
+    let b = std.bytes.of_str(text)
+    let colon = match last_colon(b.view_of()) {
+        .Some(at) => at,
+        .None => fail Bad { message: refuse },
+    }
+    let host = part(text, 0, colon)
+    let port = match number(part(text, colon + 1, b.len()), 65535) {
+        .Some(n) => n,
+        .None => fail Bad { message: refuse },
+    }
+    let six = host == "[::1]"
+    if !six && host != "127.0.0.1" && host != "localhost" { fail Bad { message: refuse } }
+    Target.Tcp { six: six, port: port, hello: hello }
+}
+
+/// Whether a `TEAR_SOCKET` value without `tcp://` is `HOST:PORT` rather than a path.
+fn names_an_address(text: str) -> bool {
+    if text.contains("/") || text.starts_with("~") || text.starts_with(".") { return false }
+    let b = std.bytes.of_str(text)
+    match last_colon(b.view_of()) {
+        .Some(at) => at > 0 && number(part(text, at + 1, b.len()), 4294967295).is_some(),
+        .None => false,
+    }
+}
+
+/// The documented order: descriptors, address, socket, stdio. A set but unusable value is an error.
+pub fn choose(fds: Option<str>, addr: Option<str>, socket: Option<str>) -> Target fails { Bad } {
+    match fds {
+        .Some(value) => {
+            let b = std.bytes.of_str(value)
+            let refuse = "TEAR_CHANNEL_FDS $value: expected two descriptors like 3,4"
+            let comma = loop (at: u64 = 0) {
+                if at == b.len() { fail Bad { message: refuse } }
+                if b.view_of()[at] == ',' { break at }
+                continue(at + 1)
+            }
+            let input = match number(part(value, 0, comma), 65535) {
+                .Some(n) => n,
+                .None => fail Bad { message: refuse },
+            }
+            let output = match number(part(value, comma + 1, b.len()), 65535) {
+                .Some(n) => n,
+                .None => fail Bad { message: refuse },
+            }
+            return Target.Fds { input: input.to_i32(), output: output.to_i32() }
+        },
+        .None => {},
+    }
+    match addr {
+        .Some(value) => return loopback("TEAR_CHANNEL_ADDR", value, false)?,
+        .None => {},
+    }
+    match socket {
+        .Some(value) => {
+            let prefixed = value.starts_with("tcp://")
+            let len = std.bytes.of_str(value).len()
+            let rest = if prefixed { part(value, 6, len) } else { value.clone() }
+            if prefixed || names_an_address(rest) { return loopback("TEAR_SOCKET", rest, true)? }
+            return Target.Unix { path: rest }
+        },
+        .None => Target.Stdio {},
+    }
+}
+
+/// The line a host that dialled in says first.
+pub fn hello(name: str, token: Option<str>) -> str {
+    let name = quote(name)
+    let out = "{\"v\":4,\"hello\":\"host\",\"name\":$name".clone()
+    match token {
+        .Some(t) => {
+            out.push(",\"token\":")
+            out.push(quote(t))
+        },
+        .None => {},
+    }
+    out.push("}\n")
+    out
+}

@@ -1,0 +1,29 @@
+namespace tear;
+
+/// SplitMix64, the same stream as `tear_host::HostRng`, for an app's own seeded randomness.
+@derive(Copy)
+pub struct Rng {
+    pub seed_state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { seed_state: seed }
+}
+
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.seed_state = r.seed_state.wrapping_add(0x9e3779b97f4a7c15)
+    let a = r.seed_state
+    let b = (a ^ (a >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let c = (b ^ (b >> 27)).wrapping_mul(0x94d049bb133111eb)
+    c ^ (c >> 31)
+}
+
+/// Uniform in `0..upper`; 0 when `upper` is 0 or 1.
+pub fn Rng.next_range(mut r: Rng, upper: u64) -> u64 {
+    if upper <= 1 { return 0 }
+    let threshold = 0u64.wrapping_sub(upper) % upper
+    loop {
+        let x = r.next_u64()
+        if x >= threshold { break x % upper }
+    }
+}
