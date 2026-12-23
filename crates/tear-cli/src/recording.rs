@@ -1518,6 +1518,7 @@ mod tests {
             method: "POST".to_owned(),
             path: "/v1/chat".to_owned(),
             part: ReplyPart::End,
+            earlier: Vec::new(),
         }];
         let run = TestRun {
             test_id: "retry",
@@ -1615,6 +1616,7 @@ mod tests {
                 part: ReplyPart::Send {
                     bytes: b"Hel".to_vec(),
                 },
+                earlier: Vec::new(),
             },
             ServiceStepRecord {
                 call: "llm#1".to_owned(),
@@ -1622,6 +1624,7 @@ mod tests {
                 method: "POST".to_owned(),
                 path: "/v1/chat".to_owned(),
                 part: ReplyPart::End,
+                earlier: Vec::new(),
             },
         ];
         let run = TestRun {
