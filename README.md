@@ -132,7 +132,7 @@ tear test --listen 127.0.0.1:9000              # then start the host with TEAR_S
 
 ### Blood
 
-[`hosts/blood`](hosts/blood) is a small helper for tests in [Blood](https://github.com/anomalyco/blood): one test over one app, with concurrent rounds. It is used from this repository (`tear init` doesn't know it), and its README has the install line, an example and what it doesn't do.
+[`hosts/blood`](hosts/blood) is a small helper for tests in [Blood](https://github.com/anomalyco/blood): one test over one app, with concurrent rounds. It isn't published and `tear init` doesn't know it: you depend on it through git, and its README has the install line, an example and what it doesn't do.
 
 ### iOS and Android
 

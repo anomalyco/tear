@@ -403,12 +403,25 @@ fn serve_on(mut conn: Conn) needs { Test, std.os.Libc } fails { Bad, std.os.Errn
     }
 }
 
+/// Why `info` can't be served, if it can't.
+fn info_refusal(info: Info) -> Option<str> {
+    if info.id.len() == 0 { return .Some("the test has an empty id") }
+    if info.max_steps == 0 { return .Some("max_steps must be at least 1") }
+    if info.host.len() == 0 { return .Some("host must not be empty") }
+    match info.bug {
+        .Some(bug) => { if bug.len() == 0 { return .Some("bug must not be empty") } },
+        .None => {},
+    }
+    if (info.concurrency ?? 2) < 2 { return .Some("concurrency must be at least 2 when set") }
+    .None
+}
+
 /// Serves the test to Tear until it hangs up. Returns the process's exit code.
 pub fn serve() -> u8 needs { Test, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.os.Libc, Sys } {
     let info = Test.info()
-    if (info.concurrency ?? 2) < 2 {
+    if info_refusal(info) is .Some(why) {
         let id = info.id.clone()
-        std.sys.Stdio.eprintln("tear host: test \"$id\": concurrency must be at least 2 when set")
+        std.sys.Stdio.eprintln("tear host: test \"$id\": $why")
         return 1
     }
     let why = try {

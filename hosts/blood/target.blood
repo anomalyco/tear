@@ -34,6 +34,20 @@ fn part(text: str, from: u64, to: u64) -> str {
     std.text.from_utf8_slice(b.view_of()[from..to]) ?? ""
 }
 
+/// `localhost` in any case.
+fn spells_localhost(host: str) -> bool {
+    let b = std.bytes.of_str(host)
+    let want = std.bytes.of_str("localhost")
+    if b.len() != want.len() { return false }
+    loop (i: u64 = 0) {
+        if i == b.len() { break true }
+        let c = b.view_of()[i]
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != want.view_of()[i] { break false }
+        continue(i + 1)
+    }
+}
+
 /// A loopback `HOST:PORT`.
 fn loopback(name: str, text: str, hello: bool) -> Target fails { Bad } {
     let refuse = "$name $text: only 127.0.0.1:PORT, [::1]:PORT or localhost:PORT can be dialled"
@@ -48,7 +62,7 @@ fn loopback(name: str, text: str, hello: bool) -> Target fails { Bad } {
         .None => fail Bad { message: refuse },
     }
     let six = host == "[::1]"
-    if !six && host != "127.0.0.1" && host != "localhost" { fail Bad { message: refuse } }
+    if !six && host != "127.0.0.1" && !spells_localhost(host) { fail Bad { message: refuse } }
     Target.Tcp { six: six, port: port, hello: hello }
 }
 
@@ -91,11 +105,15 @@ pub fn choose(fds: Option<str>, addr: Option<str>, socket: Option<str>) -> Targe
     }
     match socket {
         .Some(value) => {
-            let prefixed = value.starts_with("tcp://")
-            let len = std.bytes.of_str(value).len()
-            let rest = if prefixed { part(value, 6, len) } else { value.clone() }
+            // Trimmed, without one trailing slash, as `tear_host` reads it.
+            let text = "${value.trim()}"
+            let prefixed = text.starts_with("tcp://")
+            let from: u64 = if prefixed { 6 } else { 0 }
+            let len = std.bytes.of_str(text).len()
+            let to = if text.ends_with("/") && len > from { len - 1 } else { len }
+            let rest = part(text, from, to)
             if prefixed || names_an_address(rest) { return loopback("TEAR_SOCKET", rest, true)? }
-            return Target.Unix { path: rest }
+            return Target.Unix { path: value.clone() }
         },
         .None => Target.Stdio {},
     }

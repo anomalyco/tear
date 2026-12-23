@@ -24,7 +24,7 @@ Follow this page once per machine. Install the CLI first: everything in the [Qui
 | **Model-based tests in Kotlin** (`tear-host`) | JDK 17 or later and Gradle; the test is a host on the JVM that calls `serveTests` | Linux, macOS, Windows (JVM); Android 7.0+ (API 24) for the Android module |
 | **Model-based tests in Blood** (`hosts/blood`) | Blood 0.0.19; the test is a host binary you build and pass to `tear test --host` | Linux (not tried elsewhere) |
 | **Mobile apps** (iOS Simulator, Android emulator or device) | For iOS: macOS with Xcode and an iOS simulator. For Android: an Android SDK with `platform-tools` (`adb`) and an emulator or a USB device. | `tear test` runs on the machine; the app runs on the simulator or device |
-| **Hosts** in TypeScript, Rust, Swift or Kotlin | Bun (`@anomaly/tear/host`), Cargo (`tear-host`), Swift 6.0+ (`TearHost`), JDK 17+ and Gradle (`tear-host`) | Linux, macOS, Windows (Swift: Linux, macOS, iOS; Kotlin: JVM and Android) |
+| **Hosts** in TypeScript, Rust, Swift, Kotlin or Blood | Bun (`@anomaly/tear/host`), Cargo (`tear-host`), Swift 6.0+ (`TearHost`), JDK 17+ and Gradle (`tear-host`), Blood 0.0.19 (`hosts/blood`) | Linux, macOS, Windows (Swift: Linux, macOS, iOS; Kotlin: JVM and Android; Blood: tried on Linux only) |
 | **Browser components** (`*.tear.tsx`) | `@anomaly/tear-browser` (Playwright/Chromium) | Linux, macOS, Windows |
 | **Cloudflare apps** (Workers, Durable Objects, D1, KV) | `@anomaly/tear-cloudflare` (`workerd`) | Linux, macOS, Windows |
 | **Property tests in TypeScript** (`@anomaly/tear/pbt`) | Bun or Node.js. Adapters also exist for Node.js's `node:test`, Vitest and Jest. | Linux, macOS, Windows |

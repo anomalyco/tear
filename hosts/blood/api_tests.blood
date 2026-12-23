@@ -45,9 +45,26 @@ test "the channel is chosen in the documented order" {
     assert channel(none, none, .Some("tcp://[::1]:81")) == "tcp true 81 true"
     assert channel(none, none, .Some("localhost:81")) == "tcp false 81 true"
     assert channel(none, none, .Some("/tmp/s")) == "unix /tmp/s"
+    assert channel(none, none, .Some(" tcp://127.0.0.1:81/ ")) == "tcp false 81 true"
+    assert channel(none, none, .Some("LocalHost:81/")) == "tcp false 81 true"
     assert channel(none, none, none) == "stdio"
     assert channel(.Some("3"), none, none) == "error"
     assert channel(none, .Some("10.0.0.1:81"), none) == "error"
+}
+
+test "the hello is written as tear_protocol::wire::Hello" {
+    assert hello("main", .None) == "{\"v\":4,\"hello\":\"host\",\"name\":\"main\"}\n"
+    assert hello("api", .Some("t")) == "{\"v\":4,\"hello\":\"host\",\"name\":\"api\",\"token\":\"t\"}\n"
+}
+
+test "a test that describes itself badly is refused" {
+    let good = Info { id: "a", description: "", max_steps: 1, bug: .None, host: "h" }
+    assert info_refusal(good).is_none()
+    assert info_refusal(Info { id: "", description: "", max_steps: 1, bug: .None, host: "h" }).is_some()
+    assert info_refusal(Info { id: "a", description: "", max_steps: 0, bug: .None, host: "h" }).is_some()
+    assert info_refusal(Info { id: "a", description: "", max_steps: 1, bug: .Some(""), host: "h" }).is_some()
+    assert info_refusal(Info { id: "a", description: "", max_steps: 1, bug: .None, host: "" }).is_some()
+    assert info_refusal(Info { id: "a", description: "", max_steps: 1, bug: .None, host: "h", concurrency: .Some(1) }).is_some()
 }
 
 test "expect_eq compares values, not the order of keys" {

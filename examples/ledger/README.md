@@ -98,7 +98,7 @@ missing `java` the same way. It builds the launcher at most once per test binary
 source file is newer than it.
 
 The Blood host is skipped the same way (`examples/ledger/tests/blood_host.rs`): when
-`TEAR_SKIP_BLOOD_HOST=1` or `blood` isn't installed. A build that fails with `blood` installed
+`TEAR_SKIP_BLOOD_HOST=1`, or `blood` isn't installed, or there is no `tear` binary. A build that fails with `blood` installed
 fails the tests.
 
 A failing run prints the shrunk steps and a replay command; rerunning it reproduces the same

@@ -4,7 +4,7 @@
 //!
 //! The Blood host is a process host: `blood build` compiles it once per test binary, and
 //! `tear test --host` starts it exactly as a user would. Set `TEAR_SKIP_BLOOD_HOST=1` to skip the
-//! whole file; a missing `blood` also skips with the reason. A build that fails with `blood`
+//! whole file; a missing `blood` or `tear` binary also skips with the reason. A build that fails with `blood`
 //! installed fails the tests.
 
 use serde_json::Value;
