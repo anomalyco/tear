@@ -17,6 +17,7 @@ pub mod fixtures {
     pub const CONCURRENCY: &str = include_str!("../fixtures/tests/concurrency.tear.ts");
     pub const LIST: &str = include_str!("../fixtures/tests/list.tear.ts");
     pub const RECORDING: &str = include_str!("../fixtures/tests/recording.tear.ts");
+    pub const DB_ORDER: &str = include_str!("../fixtures/tests/db-order.tear.ts");
     pub const DRIFT: &str = include_str!("../fixtures/tests/drift.tear.ts");
     pub const EXPLORE: &str = include_str!("../fixtures/tests/explore.tear.ts");
     pub const COMPONENT: &str = include_str!("../fixtures/component/counter.tear.tsx");

@@ -1844,6 +1844,19 @@ fn step_decisions(step: &GuidedStep) -> Vec<ReplayDecision> {
         .unwrap_or_default()
 }
 
+/// `openTest` takes one schedule per step, the host's own. Without the database order the exported
+/// test can pass with the bug still there, so a step that needs one is refused.
+fn refuse_database_order(idx: usize, step: &GuidedStep) -> CliResult<()> {
+    let stream = tear_mbt_core::tape::DB_STREAM;
+    let recorded = step.schedules.get(stream).map(decisions_from_log);
+    if recorded.is_none_or(|decisions| decisions.is_empty()) {
+        return Ok(());
+    }
+    Err(CliError::new(format!(
+        "step {idx} depends on a recorded database order ({stream}), which an exported test cannot replay yet, so it could pass with the bug still there; replay the token with tear test --replay instead"
+    )))
+}
+
 fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     let mut reserved: HashSet<&str> = HashSet::from([
         "dst",
@@ -1970,6 +1983,7 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     let mut used_call_vars: HashSet<String> = HashSet::new();
     let mut cursor = 0usize;
     for (idx, step) in input.steps.iter().enumerate() {
+        refuse_database_order(idx, step)?;
         let decisions = step_decisions(step);
         let indent = if decisions.is_empty() {
             "    "
@@ -2232,6 +2246,10 @@ mod tests {
     }
 
     fn render(steps: &[GuidedStep], records: &[ServiceStepRecord]) -> String {
+        try_render(steps, records).expect("render")
+    }
+
+    fn try_render(steps: &[GuidedStep], records: &[ServiceStepRecord]) -> CliResult<String> {
         render_test(&SingleHostRenderInput {
             runner: Runner::Vitest,
             rel_import: "../app.tear.ts",
@@ -2246,7 +2264,6 @@ mod tests {
             steps,
             service_steps: records,
         })
-        .expect("render")
     }
 
     #[test]
@@ -2460,6 +2477,38 @@ mod tests {
             err.message.contains("cannot be compiled"),
             "{}",
             err.message
+        );
+    }
+
+    #[test]
+    fn rejects_a_recorded_database_order_but_not_the_default_one() {
+        let with_pick = |pick| {
+            let mut s = step(1, TraceStep::Action(json!({ "op": "Withdraw" })));
+            s.schedules.insert(
+                tear_mbt_core::tape::DB_STREAM.to_owned(),
+                ScheduleLog {
+                    decisions: vec![ScheduleDecision {
+                        pick,
+                        runnable: vec!["w1".to_owned(), "w2".to_owned()],
+                    }],
+                    labels: Default::default(),
+                    forced: 0,
+                },
+            );
+            [step(0, TraceStep::Action(json!({ "op": "Open" }))), s]
+        };
+
+        let err = try_render(&with_pick(1), &[]).unwrap_err();
+        assert!(
+            err.message
+                .contains("step 1 depends on a recorded database order (db:app)"),
+            "{}",
+            err.message
+        );
+        let code = try_render(&with_pick(0), &[]).expect("the default order exports");
+        assert!(
+            code.contains("await h.act({ op: \"Withdraw\" }); // step 1"),
+            "{code}"
         );
     }
 

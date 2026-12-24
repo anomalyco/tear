@@ -611,6 +611,52 @@ fn pin_refuses_a_boundary_choices_failure_and_leaves_the_pins_file_unchanged() {
 }
 
 #[test]
+fn export_and_pin_refuse_a_recorded_database_order_and_write_nothing() {
+    let project = Project::new();
+    project.install("db-order.tear.ts", fixtures::DB_ORDER);
+    let token = capture_token_for(
+        &project,
+        "db-order.tear.ts",
+        &["--schedule", "random", "--runs", "200", "--seed", "1"],
+    );
+    let refusal = "step 0 depends on a recorded database order (db:app)";
+
+    let out_file = project.path().join("db-order.dst.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "db-order.tear.ts",
+        "--replay",
+        &token,
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains(refusal), "{}", said(&out));
+    assert!(
+        !out_file.exists(),
+        "export wrote {} on the refusal path",
+        out_file.display()
+    );
+
+    let pins = "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n";
+    let pins_path = project.write("tear.pins.json", pins);
+    let out = project.tear_human(&[
+        "pin",
+        "db-order.tear.ts",
+        &token,
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains(refusal), "{}", said(&out));
+    assert_eq!(
+        std::fs::read_to_string(&pins_path).unwrap(),
+        pins,
+        "the pins file changed on the refusal path"
+    );
+}
+
+#[test]
 fn pin_rejects_an_existing_directory_out_path_before_writing_the_manifest() {
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
