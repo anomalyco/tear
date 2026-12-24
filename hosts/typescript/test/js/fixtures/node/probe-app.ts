@@ -71,6 +71,15 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       );
       return null;
     },
+    "stream transfer": () => {
+      try {
+        const stream = new ReadableStream();
+        new MessageChannel().port1.postMessage(stream, [stream as unknown as ArrayBuffer]);
+        return "transferred";
+      } catch (err) {
+        return `caught ${(err as Error).name}`;
+      }
+    },
     ws: () => {
       const required = require("ws") as typeof WebSocketDefault & { WebSocketServer: unknown };
       const socket = new WsWebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/live`);

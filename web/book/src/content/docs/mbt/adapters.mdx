@@ -180,7 +180,7 @@ Ambient OS physics (clocks, entropy, filesystem metadata, canonical environment)
 | `Date` (constructor and `now`), `performance.now`, `performance.timeOrigin`, `process.hrtime`, `Bun.nanoseconds` | tear's clock `T` |
 | `setTimeout`, `setInterval`, `setImmediate` and their clears, `AbortSignal.timeout`, `Bun.sleep` | the node's virtual timer queue; zero-delay timers drain within the turn, the rest count toward the node's next timer |
 | `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, `node:crypto` `randomBytes`/`randomUUID`/`randomInt`/`randomFill`, `Bun.randomUUIDv7` | a stream seeded per node from the trial seed |
-| `MessageChannel` / `postMessage` tasks | drained within the turn |
+| `MessageChannel` / `postMessage` tasks | drained within the turn; a message nobody listens for waits in the port. Transferring a `MessagePort` (or a stream, on Node) isn't hooked, and fails the node |
 
 - **Quiet** means no microtask, zero-delay timer or `MessageChannel` task left to run (it drains macrotask rounds until nothing changes, `quietRounds`, default 2) and no local I/O in flight. A node that never goes quiet fails after `maxRounds` (default 10,000): the request fails as a `defect`, so the step fails as `node:<node>` (`nodeFailed`) with a `didn't go quiet after … rounds` message.
 - **`.unref()`** on a timer stops it counting toward the node's next timer, as it stops one keeping Node alive: a background interval doesn't make time move. It still fires when `T` passes it.

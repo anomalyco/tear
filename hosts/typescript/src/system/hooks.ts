@@ -28,6 +28,7 @@
  * a built-in's ESM namespace at its first import, so they're wrapped once per process before the
  * app loads ({@link wrapBuiltins}) and pass through while no handler is set.
  */
+import { getEventListeners } from "node:events";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
 import { SystemFailure } from "./contract.ts";
@@ -2119,15 +2120,44 @@ function guardClass<C extends new (...args: unknown[]) => object>(
   return proxy;
 }
 
-/** A `MessageChannel` whose messages are zero-delay virtual tasks under a patching handler. */
+/** `postMessage`'s transfer list: its second argument is the list itself, or `{ transfer }`. */
+function transferOf(options: unknown): Bun.Transferable[] | undefined {
+  if (options === undefined || options === null || typeof options === "function") return undefined;
+  const list = typeof options !== "object" || Symbol.iterator in options ? options : (options as { transfer?: unknown }).transfer;
+  if (typeof list === "object" && list !== null && Symbol.iterator in list) return [...(list as Iterable<Bun.Transferable>)];
+  // Anything else goes to structuredClone as it is, which throws as postMessage would.
+  return list as Bun.Transferable[] | undefined;
+}
+
+/**
+ * What a transferred `value` is when it would go on talking through a native port, whose messages
+ * arrive in an order of their own. (Bun can't transfer a stream: structuredClone refuses it.)
+ */
+function nativeTransfer(value: unknown): string | null {
+  for (const name of isBunRuntime ? ["MessagePort"] : ["MessagePort", "ReadableStream", "WritableStream", "TransformStream"]) {
+    // Looked up by name: a test environment may lack some of them.
+    const Class = (globalThis as Record<string, unknown>)[name];
+    if (typeof Class === "function" && value instanceof Class) return name;
+  }
+  return null;
+}
+
+/**
+ * A `MessageChannel` whose messages are zero-delay virtual tasks under a patching handler. As in
+ * Node and Bun, a port delivers while it has a `message` listener and queues while it has none.
+ * A message's task is made when it's posted. If nobody listens when it fires, the message waits
+ * without a task, so it never keeps the node busy, and gets a new one with the next listener.
+ */
 function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel {
   const RawChannel = raw.MessageChannel;
   class TearMessagePort extends EventTarget {
-    onmessage: ((ev: MessageEvent) => unknown) | null = null;
     onmessageerror: ((ev: MessageEvent) => unknown) | null = null;
     other: TearMessagePort | null = null;
     closed = false;
+    private messageHandler: ((ev: MessageEvent) => unknown) | null = null;
     private refd = true;
+    /** Messages not delivered yet, oldest first; each of `pendingTimers` delivers the first one then. */
+    private readonly queue: unknown[] = [];
     private readonly pendingTimers = new Set<TearTimerHandle>();
     private readonly handler: TimeHandler;
 
@@ -2135,30 +2165,59 @@ function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel 
       super();
       this.handler = handler;
     }
-    postMessage(data: unknown): void {
+    get onmessage(): ((ev: MessageEvent) => unknown) | null {
+      return this.messageHandler;
+    }
+    set onmessage(fn: ((ev: MessageEvent) => unknown) | null) {
+      this.messageHandler = typeof fn === "function" ? fn : null;
+      this.pump();
+    }
+    override addEventListener(...args: Parameters<EventTarget["addEventListener"]>): void {
+      super.addEventListener(...args);
+      this.pump();
+    }
+    postMessage(data: unknown, options?: unknown): void {
+      const transfer = transferOf(options);
+      for (const item of Array.isArray(transfer) ? (transfer as unknown[]) : []) {
+        const what = item instanceof TearMessagePort ? "MessagePort" : nativeTransfer(item);
+        if (what !== null) blocked("MessagePort.postMessage()", `a transferred ${what} (not hooked)`, "always");
+      }
+      // Cloned first: a closed port still detaches what it's given, and still refuses what can't be cloned.
+      const copy = structuredClone(data, { transfer });
       const target = this.other;
-      if (this.closed || target === null) return;
-      const copy = structuredClone(data);
-      if (target.closed) return;
-      let handle!: TearTimerHandle;
-      handle = this.handler.timer(
+      if (this.closed || target === null || target.closed) return;
+      target.queue.push(copy);
+      target.schedule();
+    }
+    private get listening(): boolean {
+      return this.messageHandler !== null || getEventListeners(this, "message").length > 0;
+    }
+    /** Once someone listens, schedules the messages whose task fired while nobody did. */
+    private pump(): void {
+      if (this.closed || !this.listening) return;
+      while (this.pendingTimers.size < this.queue.length) this.schedule();
+    }
+    private schedule(): void {
+      const handle = this.handler.timer(
         "macrotask",
         () => {
-          target.pendingTimers.delete(handle);
-          if (target.closed) return;
-          const ev = new MessageEvent("message", { data: copy });
-          target.onmessage?.(ev);
-          target.dispatchEvent(ev);
+          this.pendingTimers.delete(handle);
+          if (this.closed || !this.listening) return;
+          const ev = new MessageEvent("message", { data: this.queue.shift() });
+          this.messageHandler?.(ev);
+          this.dispatchEvent(ev);
         },
         0,
         false,
       );
-      target.pendingTimers.add(handle);
-      if (!target.refd) handle.unref?.();
+      this.pendingTimers.add(handle);
+      if (!this.refd) handle.unref?.();
     }
+    /** Nothing to do: a listener starts the port. (After `start()` with none, Node drops messages; Bun keeps them, as here.) */
     start(): void {}
     close(): void {
       this.closed = true;
+      this.queue.length = 0;
       for (const handle of this.pendingTimers) handle.close();
       this.pendingTimers.clear();
     }

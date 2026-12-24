@@ -97,6 +97,15 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(await h.stderr).toBe("");
   });
 
+  test("transferring a stream through a MessagePort fails the node: its chunks would arrive in no fixed order", async () => {
+    const h = probes();
+    okay(await h.open());
+    const r = await h.act({ probe: "stream transfer" });
+    expect(r.ok ? r : [r.error.kind, r.error.message]).toEqual(["unhooked-traffic", expect.stringContaining("MessagePort.postMessage() to a transferred ReadableStream")]);
+    await h.close();
+    await h.exit();
+  });
+
   test("node:fs and node:fs/promises are local I/O, util.promisify(fs.read) included", async () => {
     const h = probes();
     okay(await h.open());
