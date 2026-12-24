@@ -1883,6 +1883,15 @@ function install(s: HookState): Saved[] {
     });
   }
 
+  // --- Blobs made from a file's blob.
+  for (const name of ["Blob", "File"] as const) {
+    const Raw = g[name] as BlobClass | undefined;
+    if (Raw === undefined) continue;
+    const Wrapped = blobClass(Raw);
+    set(Raw.prototype, "constructor", Wrapped);
+    set(globalThis, name, Wrapped);
+  }
+
   // --- The network: clients.
   const rawFetch = raw.fetch;
   const tearFetch = function fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
@@ -3065,8 +3074,12 @@ function trackFileHandle(handle: unknown, byApp: boolean, pathArg?: unknown): un
   return handle;
 }
 
-/** A file's `Blob` (`fs.openAsBlob`), or a slice of one: its reads count as local I/O, however its stream is consumed. */
-function trackBlob(blob: Blob): Blob {
+/** The blobs that read a file: `fs.openAsBlob`'s, and those made from one. */
+const fileBlobs = new WeakSet<object>();
+
+/** A blob that reads a file: its reads count as local I/O, however its stream is consumed. */
+function trackBlob<T extends Blob>(blob: T): T {
+  fileBlobs.add(blob);
   const own = (name: string, value: unknown) => Object.defineProperty(blob, name, { value, configurable: true, writable: true });
   for (const name of ["arrayBuffer", "bytes", "text"] as const) {
     const read = blob[name] as AnyFn | undefined;
@@ -3088,6 +3101,27 @@ function trackBlob(blob: Blob): Blob {
     });
   });
   return blob;
+}
+
+type BlobClass = new (parts?: Iterable<unknown>, ...rest: unknown[]) => Blob;
+const blobClasses = new WeakMap<BlobClass, BlobClass>();
+
+/** `Blob` or `File`, whose instances made from a file's blob read that file too. One wrapper per class. */
+function blobClass(Raw: BlobClass): BlobClass {
+  const known = blobClasses.get(Raw);
+  if (known !== undefined) return known;
+  const Wrapped: BlobClass = new Proxy(Raw, {
+    construct(target, args: unknown[], newTarget) {
+      const [parts, ...rest] = args;
+      // Read once: the parts may be a generator.
+      const list = typeof parts === "object" && parts !== null && Symbol.iterator in parts ? [...(parts as Iterable<unknown>)] : null;
+      const blob = Reflect.construct(target, list === null ? args : [list, ...rest], newTarget === Wrapped ? target : newTarget) as Blob;
+      return list?.some((part) => fileBlobs.has(part as object)) ? trackBlob(blob) : blob;
+    },
+  });
+  blobClasses.set(Raw, Wrapped);
+  blobClasses.set(Wrapped, Wrapped);
+  return Wrapped;
 }
 
 /**
@@ -4317,6 +4351,9 @@ export function wrapBuiltins(): void {
       };
       Object.defineProperty(WrappedSlowBuffer, "prototype", { value: RawSlowBuffer.prototype, writable: false });
       setModuleProp(bufMod, "SlowBuffer", WrappedSlowBuffer);
+    }
+    for (const name of ["Blob", "File"]) {
+      if (typeof bufMod[name] === "function") setModuleProp(bufMod, name, blobClass(bufMod[name] as BlobClass));
     }
   } catch {
     // node:buffer unavailable.
