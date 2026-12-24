@@ -272,9 +272,11 @@ function hookExit(s: Shared): void {
     ["SIGINT", 130],
     ["SIGTERM", 143],
   ] as const) {
-    process.once(signal, () => {
+    const listener = () => {
       void closeSharedBrowser().finally(() => process.exit(code));
-    });
+    };
+    (listener as unknown as Record<symbol, true>)[Symbol.for("@tear/host/listener")] = true;
+    process.once(signal, listener);
   }
   // On a plain `process.exit`, Playwright's own exit hook kills the browser it launched, synchronously.
 }

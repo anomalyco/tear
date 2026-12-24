@@ -230,6 +230,7 @@ export function createFrameSeriesRecorder(recordDir: string | undefined, options
   const onExit = (): void => {
     flush();
   };
+  (onExit as unknown as Record<symbol, true>)[Symbol.for("@tear/host/listener")] = true;
   let listening = false;
   const unlisten = (): void => {
     if (listening) {

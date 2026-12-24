@@ -15,8 +15,9 @@ const scratch = mkdtempSync(join(tmpdir(), "tear-keep-modules-"));
 // The data directory `drive` opens with by default: the app writes to it.
 mkdirSync("/tmp/opencode/tear-bun-trial", { recursive: true });
 afterAll(() => {
-  // Leave no kept module behind for the files after this one.
+  // Leave no kept module or counter behind for the files after this one.
   delete moduleCache[APP];
+  delete counter.__tearKeepModulesLoads;
   rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -26,9 +27,13 @@ afterEach(async () => {
   open = [];
 });
 
-const loads = () => (globalThis as unknown as { __tearKeepModulesLoads?: number }).__tearKeepModulesLoads ?? 0;
+// The counter object lives before the first open, so the trial-state snapshot keeps it (an object
+// the app creates itself would be deleted at close).
+const counter = globalThis as unknown as { __tearKeepModulesLoads?: { count: number } };
+const loads = () => counter.__tearKeepModulesLoads?.count ?? 0;
 
 function host(keepModules: boolean | undefined) {
+  counter.__tearKeepModulesLoads ??= { count: 0 };
   const h = drive(app(keepModules), "server");
   open.push(h);
   return h;
@@ -124,6 +129,7 @@ describe("js({ keepModules })", () => {
   test("twice: the same trials make the same exchanges, warm or fresh, kept or not", async () => {
     // Like `tear test --twice`: the same requests, numbered the same, on a fresh connection to the host.
     const script = async (bunHost: ReturnType<typeof app>) => {
+      counter.__tearKeepModulesLoads ??= { count: 0 };
       const h = drive(bunHost, "server");
       open.push(h);
       const replies: unknown[] = [];
