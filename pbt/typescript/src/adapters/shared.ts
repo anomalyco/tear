@@ -8,9 +8,9 @@ export type RunnablePropertyInput = RunnableProperty | (() => RunnableProperty);
 
 /**
  * What an adapter knows about the run when it builds a replay command. The test file is only
- * known when the runner exposes it (Vitest's test state, node:test's `filePath` or its single-file
- * entry-script fallback); without it the command names the runner alone, which can collect a
- * different suite than the one that failed (and skip every test in it).
+ * known when the runner exposes it (Vitest's or Jest's test state, `Bun.main`, node:test's
+ * `filePath` or its single-file entry-script fallback); without it the command names the runner
+ * alone, which can collect a different suite than the one that failed (and skip every test in it).
  */
 export interface ReplayContext {
   /** Absolute path of the test file that registered the property, when the runner tells. */
@@ -39,6 +39,17 @@ export function replayCommandPath(file: string): string {
   const inside = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
   const shown = inside ? (rel.startsWith("-") ? "./" + rel : rel) : file;
   return shellQuote(shown);
+}
+
+/** The file Vitest or Jest is running, from its `expect` state, set only inside a running test. */
+export function expectTestFile(expect: unknown): string | undefined {
+  const expectLike = expect as { getState?: () => { testPath?: unknown } } | null | undefined;
+  try {
+    const testPath = expectLike?.getState?.().testPath;
+    return typeof testPath === "string" && testPath !== "" ? testPath : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Escapes a literal string for use inside a regular expression. */
@@ -153,8 +164,8 @@ export function createPropTest(
     propInput: RunnablePropertyInput,
   ): (() => Promise<void>) => {
     return async () => {
-      // Resolved inside the test, where the runner knows its test file (Vitest's expect state and
-      // node:test's TestContext only exist there).
+      // Resolved inside the test, where the runner knows its test file (Vitest's and Jest's
+      // expect state and node:test's TestContext only exist there).
       const testFile = resolveTestFile?.();
       const command =
         typeof defaultTestCommand === "function"

@@ -152,3 +152,40 @@ describe("printed replay commands run the failing property", () => {
     expect(replay.output).not.toContain("Usage:");
   }, 30_000);
 });
+
+describe("a token is refused by a property with the same name in another file", () => {
+  const runners = [
+    { runner: "bun", command: process.execPath, args: ["test"], env: {} },
+    {
+      runner: "jest",
+      command: "npx",
+      args: ["jest", "--testMatch=**/jest-same-name-*.ts", "--runTestsByPath"],
+      env: { NODE_OPTIONS: "--experimental-vm-modules" },
+    },
+  ];
+  for (const { runner, command, args, env } of runners) {
+    test(runner, () => {
+      const first = "./" + runner + "-same-name-first.ts";
+      const second = "./" + runner + "-same-name-second.ts";
+      const failure = runner + " first file fixture failure";
+      const initial = run(command, [...args, first, second], env);
+      expect(initial.status).toBe(1);
+      expect(initial.output).toContain(failure);
+      const token = /PBT_REPLAY='?(tpbt2_[\w-]+)/.exec(printedReplay(initial.output))![1]!;
+
+      const own = run(command, [...args, first], { ...env, PBT_REPLAY: token });
+      expect(own.status).toBe(1);
+      expect(own.output).toContain(failure);
+
+      const other = run(command, [...args, second], { ...env, PBT_REPLAY: token });
+      expect(other.status).toBe(1);
+      expect(other.output).toContain(
+        "this token belongs to 'same name' in " +
+          runner +
+          "-same-name-first.ts, not 'same name' in " +
+          runner +
+          "-same-name-second.ts",
+      );
+    }, 30_000);
+  }
+});

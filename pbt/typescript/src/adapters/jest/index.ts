@@ -7,17 +7,20 @@ import {
   type RunnableProperty,
   type RunnablePropertyInput,
   createPropTest,
+  expectTestFile,
   shellQuote,
   testNameFilteredCommand,
 } from "../shared.ts";
 
 let importedJestTest: HostTestFn | null = null;
+let importedJestExpect: unknown = null;
 try {
   const jestModuleName: string = "@jest/globals";
-  const mod = (await import(jestModuleName)) as { test?: unknown };
+  const mod = (await import(jestModuleName)) as { test?: unknown; expect?: unknown };
   if (typeof mod?.test === "function") {
     importedJestTest = mod.test as HostTestFn;
   }
+  importedJestExpect = mod?.expect ?? null;
 } catch {
   // @jest/globals not active; falls back to Jest's injected global test/it or createJestPropTest
 }
@@ -59,7 +62,14 @@ function shellEnvAssignment(name: string, value: string): string {
   );
 }
 
-export function createJestPropTest(customTest?: HostTestFn): PropTestFn {
+function jestTestFile(): string | undefined {
+  return expectTestFile(importedJestExpect ?? (globalThis as Record<string, unknown>).expect);
+}
+
+export function createJestPropTest(
+  customTest?: HostTestFn,
+  resolveTestFile: () => string | undefined = jestTestFile,
+): PropTestFn {
   return createPropTest(
     () => customTest ?? resolveDefaultJestTest(),
     (name) => {
@@ -69,6 +79,7 @@ export function createJestPropTest(customTest?: HostTestFn): PropTestFn {
         ? command
         : shellEnvAssignment("NODE_OPTIONS", nodeOptions) + " " + command;
     },
+    resolveTestFile,
   );
 }
 
