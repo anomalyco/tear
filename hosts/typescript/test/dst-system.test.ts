@@ -1176,6 +1176,58 @@ describe("openSystem() replays a streamed fake-service step as tear test deliver
   });
 });
 
+describe("openSystem()'s world has the seed and collect, as in tear test", () => {
+  const collectSystem = path.join(import.meta.dir, "fixtures/collect.system.ts");
+  type Label = readonly [tag: string, category?: string];
+
+  /** Runs one step whose `at` hook collects `labels`, and gives its failure's message. */
+  async function step(at: "act" | "reply" | "check", labels: readonly Label[], seed: bigint | number = 7n): Promise<string | null> {
+    const sys = await openSystem(collectSystem, { seed });
+    try {
+      await sys.act("app", { at, labels, seed: String(seed) });
+      return null;
+    } catch (err) {
+      return (err as Error).message;
+    } finally {
+      await sys.close();
+    }
+  }
+
+  test("check collects labels, and a repeated one counts once towards the limit of 64", async () => {
+    expect(await step("check", [["ran"], ["ran", "phase"]])).toBeNull();
+    const tags = Array.from({ length: 64 }, (_, i): Label => [`t${i}`]);
+    expect(await step("check", [...tags, ...tags, ["t0", "events"]])).toBeNull();
+    expect(await step("check", [...tags, ["t0", "phase"]])).toBe("collect: more than 64 labels in one check");
+  });
+
+  test("each check starts with no labels", async () => {
+    const sys = await openSystem(collectSystem, { seed: 7n });
+    try {
+      for (const run of ["a", "b"]) {
+        const labels = Array.from({ length: 64 }, (_, i): Label => [run + i]);
+        await sys.act("app", { at: "check", labels, seed: "7" });
+      }
+    } finally {
+      await sys.close();
+    }
+  });
+
+  test("a label tear test refuses fails the step with the same message", async () => {
+    expect(await step("check", [[""]])).toBe("collect: tag must be a non-empty string up to 1024 bytes");
+    expect(await step("check", [["ran", ""]])).toBe("collect: category must be a non-empty string up to 256 bytes");
+  });
+
+  test("collect outside check fails the step", async () => {
+    expect(await step("act", [["ran"]])).toBe("collect is only available in check");
+    expect(await step("reply", [["ran"]])).toBe("collect is only available in check");
+  });
+
+  test("act, reply and check read the run's seed as a bigint", async () => {
+    expect(await step("check", [], 12905205531164239171n)).toBeNull();
+    expect(await step("check", [], 6)).toBeNull();
+  });
+});
+
 describe("openSystem() host environment", () => {
   const envSystem = path.join(import.meta.dir, "fixtures/env.system.ts");
   const preload = path.join(import.meta.dir, "fixtures/env-preload.ts");

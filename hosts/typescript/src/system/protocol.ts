@@ -635,6 +635,15 @@ export function collectLabel(tag: unknown, category: unknown, fail: (message: st
   return cat === "events" ? { tag } : { tag, category: cat };
 }
 
+/** `w.collect(tag, category)`: adds the label once to its check's `labels`, which are null outside check. */
+export function collectInto(labels: CollectLabel[] | null, tag: unknown, category: unknown, fail: (message: string) => never): void {
+  if (labels === null) fail("collect is only available in check");
+  const label = collectLabel(tag, category, fail);
+  if (labels.some((l) => l.tag === label.tag && l.category === label.category)) return;
+  if (labels.length >= MAX_COLLECT_LABELS) fail("collect: more than 64 labels in one check");
+  labels.push(label);
+}
+
 /** Validates a cover requirement array, in declaration order. */
 export function validateCover(cover: unknown, fail: (message: string) => never, field = "cover"): CoverRequirement[] {
   if (!Array.isArray(cover)) fail(`'${field}' must be an array`);

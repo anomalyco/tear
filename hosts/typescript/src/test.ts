@@ -17,7 +17,6 @@ import {
   type CollectLabel,
   type Command,
   type EnvAction,
-  MAX_COLLECT_LABELS,
   type SystemEvent,
   type SystemError,
   type SystemErrorKind,
@@ -26,7 +25,7 @@ import {
   FrameReassembler,
   type OpenCall,
   ProtocolError,
-  collectLabel,
+  collectInto,
   coverRequirementsFromRecord,
   decodeSystemRequest,
   emptyLog,
@@ -792,7 +791,6 @@ export class LocalTrial {
   private schedulerNextTimerNs: bigint | null = null;
   private recording: Recorded[] | null = null;
   private checkLabels: CollectLabel[] = [];
-  private collectSeen = new Set<string>();
   private inCheck = false;
   private pendingReplies: { sent: Sent; reply: unknown }[] = [];
   private readonly sendCounts = new Map<string, number>();
@@ -1182,7 +1180,6 @@ export class LocalTrial {
   takeCheckLabels(): readonly CollectLabel[] {
     const labels = this.checkLabels;
     this.checkLabels = [];
-    this.collectSeen = new Set();
     return labels;
   }
 
@@ -1443,7 +1440,6 @@ export class LocalTrial {
 
   private async checkOn(): Promise<void> {
     this.checkLabels = [];
-    this.collectSeen = new Set();
     if (this.test.check === undefined) return;
     this.inCheck = true;
     try {
@@ -1692,17 +1688,9 @@ export class LocalTrial {
         trial.events.push(data === undefined ? event : { ...event, data });
       },
       collect(tag: string, category?: string): void {
-        if (!trial.inCheck) throw new Failed("defect", "collect is only available in check");
-        const label = collectLabel(tag, category, (message) => {
+        collectInto(trial.inCheck ? trial.checkLabels : null, tag, category, (message) => {
           throw new Failed("defect", message);
         });
-        const key = JSON.stringify([label.category ?? "events", label.tag]);
-        if (trial.collectSeen.has(key)) return;
-        if (trial.checkLabels.length >= MAX_COLLECT_LABELS) {
-          throw new Failed("defect", "collect: more than 64 labels in one check");
-        }
-        trial.collectSeen.add(key);
-        trial.checkLabels.push(label);
       },
     };
     return world;

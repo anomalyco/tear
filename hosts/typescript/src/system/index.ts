@@ -90,6 +90,7 @@ export {
   TEAR_EPOCH_NS,
   type TestInfo,
   type WireMessage,
+  collectInto,
   collectLabel,
   coverRequirementsFromRecord,
   validateCover,
