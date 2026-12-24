@@ -441,6 +441,10 @@ fn a_service_step_exports_as_act_and_runs() {
     let code = bug["code"].as_str().unwrap();
     assert_valid_ts(code);
     assert!(code.contains("await h.act({ llm: {"), "{code}");
+    assert!(
+        code.contains("{ deliver: () => req_llm_1.reply({ status: 200, json: { ok: true } }) });"),
+        "{code}"
+    );
     assert!(!code.contains("await h.after("), "{code}");
 
     let run = project.bun("service.bug.test.ts");

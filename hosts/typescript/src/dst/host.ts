@@ -22,10 +22,19 @@ export interface OpenTestOptions {
   readonly trial?: number;
 }
 
+export interface ActOptions {
+  /**
+   * Answers the app's requests for this step, `() => req.reply({ json })`. It runs after the test's
+   * act, as `tear test` delivers a service's reply: act still sees the requests in `w.calls`, and
+   * the hooks after it don't.
+   */
+  readonly deliver?: () => void | Promise<void>;
+}
+
 /** An open test session: drive the steps, then close it (or let the DST worker close it). */
 export interface DstTestSession<A = unknown, S = undefined> {
   /** Runs one action: its act, the hosts it sends to, their replies, settle and check. */
-  act(action: A): Promise<unknown>;
+  act(action: A, opts?: ActOptions): Promise<unknown>;
   /** Runs a concurrent step's actions in one tick, settles and checks; replies in action order. */
   round(actions: readonly A[]): Promise<unknown[]>;
   /** Settles, observes and runs the test's check. */
@@ -215,9 +224,10 @@ export async function openTest<A = unknown, S = undefined, H extends HostMap = H
   unregisterCleanup = controller._registerCleanup(() => close());
 
   return {
-    async act(action: A): Promise<unknown> {
+    async act(action: A, { deliver }: ActOptions = {}): Promise<unknown> {
       ensureOpen();
       const out = await local.act([action], { nowNs: controller.nowNs(), schedule: scheduleFor(1), calls: controller._openCalls() });
+      if (deliver !== undefined) await deliver();
       await local.settleAndObserve(controller.nowNs(), controller._openCalls());
       await local.reply(controller._openCalls(), controller.nowNs());
       await local.check(controller._openCalls(), controller.nowNs());

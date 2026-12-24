@@ -2124,21 +2124,16 @@ fn render_service_step(
     out.push_str(&format!(
         "{indent}const {var} = await {ident}.nextRequest();\n"
     ));
-    match &record.part {
+    let answer = match &record.part {
         ReplyPart::Respond { bytes } => {
             let parsed = parse_http_response(bytes).unwrap_or(ParsedHttpReply {
                 status: 200,
                 headers: Vec::new(),
                 body: ParsedHttpBody::Empty,
             });
-            out.push_str(&format!(
-                "{indent}{var}.reply({});\n",
-                format_standin_reply_fields(&parsed)
-            ));
+            format!("reply({})", format_standin_reply_fields(&parsed))
         }
-        ReplyPart::Cut => {
-            out.push_str(&format!("{indent}{var}.abort();\n"));
-        }
+        ReplyPart::Cut => "abort()".to_owned(),
         ReplyPart::Send { .. } | ReplyPart::End => {
             return Err(CliError::new(format!(
                 "step {idx} uses streamed service delivery ({}) on service {route:?}, which cannot be compiled into a static standin exchange",
@@ -2148,9 +2143,10 @@ fn render_service_step(
                 }
             )));
         }
-    }
+    };
+    // As in `tear test`, the act runs first, with the request still open.
     out.push_str(&format!(
-        "{indent}await h.act({});\n",
+        "{indent}await h.act({}, {{ deliver: () => {var}.{answer} }});\n",
         format_ts_value(action)
     ));
     Ok(())
@@ -2415,11 +2411,7 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("req_llm_1.reply({ status: 200, json: { charged: true } });"),
-            "{code}"
-        );
-        assert!(
-            code.contains("await h.act({ llm: { call: \"llm#1\", part: { kind: \"respond\", bytes: [1] } } });"),
+            code.contains("await h.act({ llm: { call: \"llm#1\", part: { kind: \"respond\", bytes: [1] } } }, { deliver: () => req_llm_1.reply({ status: 200, json: { charged: true } }) });"),
             "{code}"
         );
         assert!(

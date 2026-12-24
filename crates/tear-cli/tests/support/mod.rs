@@ -286,7 +286,7 @@ const TS_SHIMS: &str = r#"declare module "@anomaly/tear/dst" {
     readonly hosts: Record<string, TestHost>;
   }
   export interface DstSession {
-    act(action: unknown): Promise<unknown>;
+    act(action: unknown, opts?: { deliver?: () => void | Promise<void> }): Promise<unknown>;
     round(actions: readonly unknown[]): Promise<unknown[]>;
     check(): Promise<void>;
     observe(): Promise<unknown>;

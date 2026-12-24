@@ -35,7 +35,7 @@ import { raw } from "../system/raw.ts";
 import { type Host, type Test, TestFailure } from "../test.ts";
 import type { OpenCall } from "../system/protocol.ts";
 import { type VirtualTrialClock, virtualTrialClock } from "../virtual-clock.ts";
-import { type DstTestSession, type OpenTestOptions, openTest as openTestWithController } from "./host.ts";
+import { type ActOptions, type DstTestSession, type OpenTestOptions, openTest as openTestWithController } from "./host.ts";
 import { decodeOpenCallBody } from "./body.ts";
 import { fnv1a64 } from "./launcher.ts";
 import {
@@ -47,6 +47,7 @@ import {
   type StandinReply,
   type StandinSpec,
   createStandin,
+  isOpenRequest,
 } from "./standin.ts";
 import type {
   ServiceReplySpec,
@@ -64,7 +65,7 @@ import {
 
 export { attachRealm, type HookOptions, type TimerKind };
 export type { Schedule };
-export { type DstTestSession, type OpenTestOptions, TestFailure };
+export { type ActOptions, type DstTestSession, type OpenTestOptions, TestFailure };
 export type {
   DstStandin,
   DstSystemSession,
@@ -836,6 +837,7 @@ export class DstController {
     const out: OpenCall[] = [];
     for (const standin of this.standins) {
       standin.requests.forEach((request, i) => {
+        if (!isOpenRequest(request)) return;
         const headers: Record<string, string | string[]> = {};
         for (const [name, value] of Object.entries(request.headers)) {
           if (value !== undefined) headers[name] = value;
