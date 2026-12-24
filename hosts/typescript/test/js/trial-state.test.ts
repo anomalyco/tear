@@ -3,7 +3,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MS, T, URLS, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
+import { js } from "../../src/js/index.ts";
+import { MS, T, URLS, drive, failed, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
 
 const HOST = join(import.meta.dir, "fixtures", "trial-state", "host.ts");
 
@@ -23,7 +24,7 @@ for (const [engine, spawn] of [["Bun", spawnHost], ["Node", spawnNodeHost]] as c
       };
       return { ...h, trial };
     };
-    const first = { rows: 1, term: 1, mode: "host", hostGlobal: "host", hostListeners: 1, fetch: "function", dbNow: "object" };
+    const first = { rows: 1, term: 1, mode: "host", hostGlobal: "host", hostListeners: 1, onceListeners: 1, tearListeners: 1, reusedListeners: 1, fetch: "function", dbNow: "object" };
 
     test("what the app adds, changes or removes doesn't reach the next trial", async () => {
       const h = start("restore");
@@ -47,3 +48,48 @@ for (const [engine, spawn] of [["Bun", spawnHost], ["Node", spawnNodeHost]] as c
     });
   });
 }
+
+/** A host in this process whose `start` sets `globalThis[key]`, and then throws if `error` is given. */
+function inProcess(key: string, error?: string) {
+  const start = () => {
+    Object.assign(globalThis, { [key]: true });
+    if (error !== undefined) throw new Error(error);
+  };
+  return drive(js({ start, observe: () => null }), key);
+}
+
+test("a trial that fails to open leaves nothing behind", async () => {
+  const h = inProcess("failedOpen", "boom");
+  expect(failed(await h.open()).error.message).toContain("boom");
+  expect("failedOpen" in globalThis).toBe(false);
+});
+
+test("hosts with trials open at once are restored when the last one closes", async () => {
+  const listeners = process.listeners("unhandledRejection");
+  const [a, b] = [inProcess("hostA"), inProcess("hostB")];
+  ok(await a.open());
+  ok(await b.open());
+  ok(await a.close());
+  expect("hostB" in globalThis).toBe(true);
+  ok(await b.close());
+  expect(["hostA" in globalThis, "hostB" in globalThis]).toEqual([false, false]);
+  // tear removed its own listener for host A before host B's close.
+  expect(process.listeners("unhandledRejection")).toEqual(listeners);
+});
+
+test("a once listener the app removed, or that fired, comes back as once", async () => {
+  let calls = 0;
+  const count = () => void calls++;
+  process.once("fired-event", count);
+  process.once("removed-event", count);
+  const start = () => {
+    process.emit("fired-event" as never);
+    process.removeAllListeners("removed-event");
+  };
+  const h = drive(js({ start, observe: () => null }), "solo");
+  ok(await h.open());
+  ok(await h.close());
+  calls = 0;
+  for (const event of ["fired-event", "removed-event"]) for (let i = 0; i < 2; i++) process.emit(event as never);
+  expect(calls).toBe(2);
+});

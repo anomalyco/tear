@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { FONT_HEX } from "./font.ts";
 import { type FrameSeriesOptions, type FrameSeriesSummary, type Nanos, type PendingImage, checkName, claimSeries, defaultNode, nanos, sizeOf, writeSeries, written } from "./frames.ts";
 import { encodePng, pngSize } from "./png.ts";
+import { addTearListener, removeTearListener } from "../system/tear-listener.ts";
 
 /** A color: red, green, blue and an optional alpha, each 0..255. */
 export type TerminalColor = readonly [number, number, number, number?];
@@ -339,10 +340,9 @@ export function createTerminalSpanRecorder(recordDir: string | undefined, option
       // Left saved for the next finish.
     }
   };
-  (onExit as unknown as Record<symbol, true>)[Symbol.for("@tear/host/listener")] = true;
   const listen = (): void => {
     if (!listening) {
-      process.once("exit", onExit);
+      addTearListener("exit", onExit, { once: true });
       listening = true;
     }
   };
@@ -351,7 +351,7 @@ export function createTerminalSpanRecorder(recordDir: string | undefined, option
       captures = [];
       last = "";
       if (listening) {
-        process.removeListener("exit", onExit);
+        removeTearListener("exit", onExit);
         listening = false;
       }
     });
@@ -380,7 +380,7 @@ export function createTerminalSpanRecorder(recordDir: string | undefined, option
     // Drawn before they're let go, so a render that throws loses nothing.
     captures = [];
     if (listening) {
-      process.removeListener("exit", onExit);
+      removeTearListener("exit", onExit);
       listening = false;
     }
     // The index is written last, so a series cut short is drawn again, not counted twice.

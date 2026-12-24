@@ -8,6 +8,8 @@
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { trackLocalIo } from "./hooks.ts";
+// Before the host file: on Bun it notes the `once` listeners added from here on.
+import "./process-state.ts";
 import { raw, type RawPrimitives } from "./raw.ts";
 import {
   deterministicRuntimeActive,

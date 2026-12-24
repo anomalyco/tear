@@ -10,6 +10,8 @@ const seen = {
   mode: process.env.APP_MODE,
   hostGlobal: g.hostGlobal,
   hostListeners: process.listenerCount("host-event"),
+  onceListeners: process.listenerCount("host-once"),
+  tearListeners: process.listenerCount("tear-event"),
   hook: process.env.HOOK_SAW,
   fetch: typeof g.fetch,
 };
@@ -18,4 +20,4 @@ export const snapshot = () => ({ ...seen, dbNow: typeof g.db });
 process.env.APP_MODE = "app";
 g.hostGlobal = "app";
 delete g.fetch;
-process.removeAllListeners("host-event");
+for (const event of ["host-event", "host-once", "tear-event"]) process.removeAllListeners(event);
