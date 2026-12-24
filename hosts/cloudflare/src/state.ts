@@ -9,12 +9,12 @@
  * gate while it's in flight; `blockConcurrencyWhile` and `transaction` keep it closed until their
  * callback settles, even across an outbound `fetch`.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { SQLQueryBindings } from "bun:sqlite";
+import { tearStorage } from "@tear/host/builtins";
 import type { DoStore, ListOptions } from "./storage.ts";
 import type { WebSocketRequestResponsePair } from "./websocket.ts";
 
-const activeTxn = new AsyncLocalStorage<GatedStorage>();
+const activeTxn = tearStorage<GatedStorage>();
 
 const MAX_BATCH_KEYS = 128;
 

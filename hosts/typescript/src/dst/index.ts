@@ -5,12 +5,11 @@
  * Pure Node built-ins + shared `hooks.ts` / `BuiltinsRuntime` / `virtualTrialClock` — runs
  * natively under both Node 26 TypeScript stripping and Bun.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { BuiltinsRuntime } from "../builtins/runtime.ts";
-import { type SavedScheduleState, withoutGate } from "../builtins/async-boundary.ts";
+import { type SavedScheduleState, tearStorage, withoutGate } from "../builtins/async-boundary.ts";
 import { StepScheduler } from "../schedule.ts";
 import type { Schedule } from "../system/contract.ts";
 import {
@@ -113,7 +112,7 @@ const MAX_U64_NS = (1n << 64n) - 1n;
 const MAX_EPOCH_MS = 18_446_744_073_709;
 const TEST_NODE = "app";
 const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
-const scheduleScopeStorage = new AsyncLocalStorage<symbol>();
+const scheduleScopeStorage = tearStorage<symbol>();
 
 export interface InitDstWorkerOptions {
   readonly suiteSeed?: bigint;

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { js } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
+import { DbGates } from "../../src/db/gates.ts";
 import { raw } from "../../src/system/index.ts";
 import { MS, T, drive, ok } from "./helpers.ts";
 
@@ -226,6 +227,44 @@ describe("builtins(): the virtual clock", () => {
       });
     });
   }
+
+  test("a timer set inside gates.task() keeps the app's stores but not the task, so saved decisions still replay", async () => {
+    const store = new AsyncLocalStorage<string>();
+    const gates = new DbGates({ pollMs: 1, ioDeadlineMs: 1_000, deadlockGraceMs: 30 });
+    // Labels as recorded from a timer: naming the task in them would miss this deviation.
+    gates.begin({ replay: [{ at: 0, pick: 1, among: ["c1: BEGIN", "c2: BEGIN", "gate:ready"], nth: 1 }] });
+    const probe = { snapshot: async () => ({ waiting: new Set<string>(), edges: [] }), interrupt: async () => {}, close: () => {} };
+    const conns = ["1", "2"].map((id) => gates.connection({ serverId: () => id, probe }));
+    const seen: unknown[] = [];
+    const h = (current = drive(
+      js<null, string>({
+        runtime: builtins(),
+        start: () => null,
+        act: () =>
+          store.run("app", () =>
+            gates.task("txn", () => {
+              setTimeout(() => {
+                seen.push(store.getStore());
+                for (const conn of conns) {
+                  const handle = conn.submit({ sql: "BEGIN", gated: true, send: () => queueMicrotask(() => handle.done()), fail: () => {} });
+                }
+                void gates.reached("ready");
+              }, 5);
+            }),
+          ),
+      }),
+      "app",
+    ));
+    ok(await h.open());
+    ok(await h.act("arm"));
+    ok(await h.timers(T + 5n * MS));
+    await gates.settle();
+    const events = gates.takeEvents();
+    gates.teardown();
+    expect(seen).toEqual(["app"]);
+    expect(events.filter((e) => e.name === "db.release").map((e) => e.data.label)).toEqual(["c2: BEGIN", "gate:ready", "c1: BEGIN"]);
+    expect(events.find((e) => e.name === "db.gate")?.data.conn).toBe("gate:ready");
+  });
 
   test("a timer callback that throws fails the request as a defect", async () => {
     const h = start();

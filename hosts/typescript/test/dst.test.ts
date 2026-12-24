@@ -305,6 +305,17 @@ describe("DstController lifecycle & DstHandle", () => {
     });
     expect(timerOrder).toEqual(["inner1", "inner2", "outer2", "outer1"]);
 
+    // A timer set before withSchedule() and fired inside it belongs to that scope, so it can nest another.
+    let nested: Promise<string> | undefined;
+    setTimeout(() => {
+      nested = dst.withSchedule({ replay: [] }, () => "nested");
+      nested.catch(() => {});
+    }, 50);
+    await dst.withSchedule({ replay: [] }, async () => {
+      await dst.advanceMs(50);
+      expect(await nested).toBe("nested");
+    });
+
     // Timerless advanceMs() racing with gated fsp.readFile() must not deadlock (endMove re-kicks ambient pump),
     // and chained ops arriving mid-step serialize cleanly without overlapping stepNext().
     const raceResult = await dst.withSchedule({ replay: [] }, async () => {
