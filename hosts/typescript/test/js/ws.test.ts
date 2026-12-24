@@ -441,17 +441,16 @@ describe("the ws package, shimmed", () => {
       expect(seen).toEqual([]);
     });
 
-    test("so does one for an upgrade listener that makes its WebSocketServer later", async () => {
-      const h = serving(() => {
-        const server = http.createServer();
-        server.on("upgrade", () => new WsServer({ noServer: true }).handleUpgrade());
-        server.listen(8080);
+    for (const [what, listener] of [
+      ["and no WebSocketServer", () => {}],
+      ["that would make its WebSocketServer later", () => new WsServer({ noServer: true }).handleUpgrade()],
+    ] as const) {
+      test(`a plain server with an upgrade listener ${what} isn't refused: the connection is reset, as nothing accepts it`, async () => {
+        const h = serving(() => http.createServer().on("upgrade", listener).listen(8080));
+        ok(await h.open());
+        expect(json(ok(await connect(h)).out)).toEqual([{ conn: "c/0", from: "server", to: "c", kind: "reset", reason: "server serves no WebSockets" }]);
       });
-      ok(await h.open());
-      const { error } = failed(await connect(h));
-      expect(error.kind).toBe("unhooked-traffic");
-      expect(error.message).toStartWith(refused("upgrade listener"));
-    });
+    }
 
     for (const [when, add] of [
       ["before", (server: http.Server, check: () => void) => [server.on("upgrade", check), new WsServer({ server })]],

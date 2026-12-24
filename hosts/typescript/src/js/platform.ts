@@ -1329,10 +1329,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const abort = new AbortController();
     const req = new Request(httpUrl, { method: "GET", headers, signal: abort.signal });
     const shim = this.wsShimServers.find((w) => w.accepts(new URL(httpUrl)));
-    const listens = () => this.handler?.kind === "node" && this.handler.server.listenerCount("upgrade") > 0;
-    const check = shim !== undefined ? shim.ownCheck() : listens() ? "upgrade listener" : null;
-    if (check !== null) throw this.refuseCheck(check);
     if (shim !== undefined) {
+      const check = shim.ownCheck();
+      if (check !== null) throw this.refuseCheck(check);
       await this.run(() => {
         const { handlers, bind } = wsServerHandlers();
         const ws = new TearServerWebSocket(this.wsPort, m.conn, m.from, undefined, handlers, this.topics, shim.pick(m.protocols, req));
