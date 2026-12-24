@@ -1919,6 +1919,7 @@ function install(s: HookState): Saved[] {
       return noted(req, body === null ? streamBodied.has(input as Request) : typeof body === "object" && Symbol.asyncIterator in body);
     },
   });
+  set(RawRequest.prototype, "constructor", TearRequest);
   set(globalThis, "Request", TearRequest);
   const rawFetch = raw.fetch;
   const tearFetch = function fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {

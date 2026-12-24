@@ -15,7 +15,7 @@ export interface Answer {
 
 const text = (s: string) => new TextEncoder().encode(s);
 const encode: Record<string, (b: Uint8Array<ArrayBuffer>) => Uint8Array> = {
-  gzip: zlib.gzipSync, deflate: zlib.deflateSync, identity: (b) => b, br: zlib.brotliCompressSync, zstd: zlib.zstdCompressSync, unknown: (b) => b,
+  "": (b) => b, gzip: zlib.gzipSync, deflate: zlib.deflateSync, identity: (b) => b, br: zlib.brotliCompressSync, zstd: zlib.zstdCompressSync, unknown: (b) => b,
 };
 
 /** The first 20 bytes of "hello", 100 times, gzipped: fixed, as Bun and Node compress it differently. */
@@ -34,7 +34,7 @@ export function answerTo(method: string, href: string, headers: Record<string, u
     const names = arg!.split(",");
     let body = text("hello");
     for (const name of names) body = new Uint8Array(encode[name]!(body));
-    return { status: 200, headers: { "content-encoding": names.join(", ") }, body };
+    return { status: 200, headers: { "content-encoding": names.join(", ").trim() }, body };
   }
   if (kind === "raw") return { status: 200, headers: { "content-encoding": "deflate" }, body: new Uint8Array(zlib.deflateRawSync("hello")) };
   if (kind === "bad") return { status: 200, headers: { "content-encoding": "gzip" }, body: text("not gzip") };
@@ -82,7 +82,7 @@ export const cases: Record<string, Case> = {
   "21 redirects": ["/n/21"],
   "126 redirects": ["/n/126"],
   "127 redirects": ["/n/127"],
-  ...Object.fromEntries(["gzip", "deflate", "br", "zstd", "gzip,br", "identity", "gzip,identity", "identity,gzip", "gzip,identity,br", "unknown", "unknown,gzip", "gzip,unknown"].map((e): [string, Case] => [e, [`/enc/${e}`]])),
+  ...Object.fromEntries(["gzip", "deflate", "br", "zstd", "gzip,br", "identity", "gzip,identity", "identity,gzip", "gzip,identity,br", "unknown", "unknown,gzip", "gzip,unknown", "gzip,", ",gzip", ","].map((e): [string, Case] => [e, [`/enc/${e}`]])),
   "raw deflate": ["/raw"],
   "decompress: false": ["/enc/gzip", () => ({ decompress: false }) as RequestInit],
   "HEAD gzip": ["/enc/gzip", () => ({ method: "HEAD" })],

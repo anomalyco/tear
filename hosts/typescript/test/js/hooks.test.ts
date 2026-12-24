@@ -32,6 +32,8 @@ const SLOTS: [object, string][] = [
   [globalThis, "Blob"],
   [globalThis, "File"],
   [Blob.prototype, "constructor"],
+  [globalThis, "Request"],
+  [Request.prototype, "constructor"],
   [Math, "random"],
   [globalThis.crypto, "randomUUID"],
   [globalThis.crypto, "getRandomValues"],
@@ -146,6 +148,18 @@ describe("holders share the table and the last one restores it", () => {
         expect([blob, file, sub].map((v) => [v instanceof c.Blob, v instanceof c.File, v instanceof Sub])).toEqual([[true, false, false], [true, true, false], [true, true, true]]);
         expect(new (blob.constructor as typeof Blob)(["y"]).size).toBe(1);
       }
+    };
+    ok(await h.open());
+    check();
+    ok(await h.close());
+    check();
+  });
+
+  test("a Request's constructor is the global Request", async () => {
+    const h = track(drive(plainHost(builtins()), "client"));
+    const check = () => {
+      const req = new Request("http://server.tear.test/x");
+      expect([req.constructor === Request, req.clone().constructor === Request]).toEqual([true, true]);
     };
     ok(await h.open());
     check();
