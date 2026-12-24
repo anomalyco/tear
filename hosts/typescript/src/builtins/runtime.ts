@@ -10,6 +10,7 @@ import type { Ran, RuntimeAdapter, RuntimeQuiet, Schedule, ScheduleLog, VirtualC
 import { emptyLog } from "../system/protocol.ts";
 import { raw, rawMacrotask } from "../system/raw.ts";
 import { isRing1Active, tearShm } from "../system/tear-shm.ts";
+import { markTearListener } from "../system/process-state.ts";
 import { type Escape, clearStateForHandler, clearStateForOwner, opLabel } from "../system/hooks.ts";
 import { AsyncBoundaryScheduler, type SavedScheduleState } from "./async-boundary.ts";
 import { type ActiveNode, TearTimer, type TimerKind, active, enter, installGlobals, uninstallGlobals } from "./globals.ts";
@@ -458,6 +459,8 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     this.quietRounds = Math.max(1, opts.quietRounds ?? 2);
     this.maxRounds = opts.maxRounds ?? 10_000;
     this.ambientPump = opts.ambientPump ?? false;
+    markTearListener(this.onUnhandled);
+    markTearListener(this.onHandled);
   }
 
   install(seed: bigint, clock: VirtualClock): void {

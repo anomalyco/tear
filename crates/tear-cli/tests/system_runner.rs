@@ -2699,6 +2699,43 @@ fn node_app_modules_load_afresh_every_trial_unless_kept() {
     );
 }
 
+/// A warm js() host restores process state between trials: the issue #309 leaking app passes
+/// across runs, and a failure caused by a global the app set itself replays as a failure.
+#[test]
+fn js_trials_restore_process_state_and_replay_a_failure() {
+    let p = project_with("systems-trial-state");
+    let (code, r) = tear(p.path(), &["test", "chat/leak.system.ts", "--runs", "5"]);
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    let (code, r) = tear(
+        p.path(),
+        &[
+            "test",
+            "chat/self-global.system.ts",
+            "--seed",
+            "7",
+            "--runs",
+            "2",
+        ],
+    );
+    assert_ne!(code, 0, "{r}");
+    assert_eq!(r["status"], "fail", "{r}");
+    assert_eq!(r["failure"]["runIndex"], 1, "{r}");
+    assert_eq!(r["failure"]["origin"]["operator"], "assert:armed", "{r}");
+    let token = r["failure"]["replayToken"]
+        .as_str()
+        .expect("a replay token");
+    let origin = r["failure"]["origin"].clone();
+    let (code, replay) = tear(
+        p.path(),
+        &["test", "chat/self-global.system.ts", "--replay", token],
+    );
+    assert_ne!(code, 0, "replay passed: {replay}");
+    assert_eq!(replay["status"], "fail", "{replay}");
+    assert_eq!(replay["reproducedFailure"], true, "{replay}");
+    assert_eq!(replay["failure"]["replayToken"], token, "{replay}");
+    assert_eq!(replay["failure"]["origin"], origin, "{replay}");
+}
+
 /// Effect v4 on Node (js({ engine: "node", runtime: effect({ patchBuiltins: true }) })): its
 /// fibers, plain timers, clock and randomness the same in both runs of --twice.
 #[test]

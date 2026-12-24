@@ -339,6 +339,7 @@ export function createTerminalSpanRecorder(recordDir: string | undefined, option
       // Left saved for the next finish.
     }
   };
+  (onExit as unknown as Record<symbol, true>)[Symbol.for("@tear/host/listener")] = true;
   const listen = (): void => {
     if (!listening) {
       process.once("exit", onExit);

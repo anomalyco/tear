@@ -2,10 +2,11 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const counter = globalThis as unknown as { __tearKeepModulesLoads?: number };
-counter.__tearKeepModulesLoads = (counter.__tearKeepModulesLoads ?? 0) + 1;
+const counter = globalThis as unknown as { __tearKeepModulesLoads?: { count: number } };
+counter.__tearKeepModulesLoads ??= { count: 0 };
+counter.__tearKeepModulesLoads.count += 1;
 /** How many times this module's top level ran in this process. */
-export const evaluations = counter.__tearKeepModulesLoads;
+export const evaluations = counter.__tearKeepModulesLoads.count;
 
 /** Module-level state: with `keepModules` it lives as long as the process. */
 export const loaded = { trials: 0 };

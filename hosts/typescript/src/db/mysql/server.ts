@@ -780,6 +780,8 @@ export class MysqlServer {
         }
       })();
     };
+    (exit as unknown as Record<symbol, true>)[Symbol.for("@tear/host/listener")] = true;
+    (signal as unknown as Record<symbol, true>)[Symbol.for("@tear/host/listener")] = true;
     process.once("exit", exit);
     process.once("SIGINT", signal);
     process.once("SIGTERM", signal);
