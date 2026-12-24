@@ -1,4 +1,5 @@
 import { SpanKind } from "../engine/atom.ts";
+import { drawShared } from "../engine/copy.ts";
 import { ChoiceSource } from "../engine/source.ts";
 import { array, bytes, char, dictionary, map, set, string, stringOf, uniqueArray } from "./collections.ts";
 import { date, url } from "./domain.ts";
@@ -78,7 +79,7 @@ export function oneOf(...args: any[]): Gen<any> {
 
 /**
  * Picks one of a fixed list of values, shrinking toward the first (§4.7): the same choices as
- * `oneOf(values.map(constant))`. Literal types are kept, so `constantFrom("a", "b")` is `Gen<"a" | "b">`.
+ * `oneOf(values.map(constant))`, copying the value as `constant` does. Literal types are kept, so `constantFrom("a", "b")` is `Gen<"a" | "b">`.
  */
 export function constantFrom<const T extends readonly [unknown, ...unknown[]]>(...values: T): Gen<T[number]>;
 /** Spreading an array (`constantFrom(...names)`) gives its element type; the array must not be empty. */
@@ -92,7 +93,7 @@ export function constantFrom(...values: readonly unknown[]): Gen<unknown> {
   return new Gen<unknown>((src) => {
     const sp = src.beginSpan(SpanKind.Alt);
     try {
-      return items[Number(src.drawAtom(nBig, 0n))];
+      return drawShared(items[Number(src.drawAtom(nBig, 0n))], src.snapshots);
     } finally {
       src.endSpan(sp);
     }
@@ -160,7 +161,8 @@ export interface OptionOptions<N> {
 
 /**
  * Draws the empty value once in five and `g`'s value the other four times, shrinking to the
- * empty value (§4.7 analogue). The empty value is `null`, or `opts.nil` when given.
+ * empty value (§4.7 analogue). The empty value is `null`, or `opts.nil` when given, copied as
+ * `constant` does.
  */
 export function option<T>(g: Gen<T>): Gen<T | null>;
 export function option<T, const N>(g: Gen<T>, opts: OptionOptions<N>): Gen<T | N>;
