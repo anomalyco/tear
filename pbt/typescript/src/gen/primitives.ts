@@ -1,5 +1,5 @@
 import { MASK64 } from "../core/prng.ts";
-import { copyShared } from "../engine/copy.ts";
+import { drawShared } from "../engine/copy.ts";
 import { ChoiceSource } from "../engine/source.ts";
 import { Gen } from "./gen-core.ts";
 
@@ -105,7 +105,7 @@ export function drawBool(src: ChoiceSource, p = 0.5): boolean {
  * `Gen<"small">` and can discriminate a union inside `gen.record`.
  */
 export function constant<const T>(value: T): Gen<T> {
-  return new Gen<T>(() => copyShared(value));
+  return new Gen<T>((src) => drawShared(value, src.snapshots));
 }
 
 export interface BoolOptions {

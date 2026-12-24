@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { copyShared } from "../src/engine/copy.ts";
+import { copyShared, drawShared } from "../src/engine/copy.ts";
 import { PropertyFailureError, gen, property, regenerate } from "../src/index.ts";
 
 const options = { failureDir: "none", seed: 7 } as const;
@@ -71,6 +71,31 @@ describe("a property that changes its argument", () => {
     expect(seen[2]).toBe(seen[0]);
   });
 
+  test("draws a constant as it is when each run starts", () => {
+    const nested = Symbol("nested");
+    const fixture: Record<PropertyKey, unknown> = { a: 1 };
+    const list: number[] & { note?: string } = [1];
+    let got: Record<PropertyKey, unknown> = {};
+    let gotList: typeof list = [];
+    const p = property(gen.constant(fixture), gen.constantFrom(list), (f, l) => {
+      got = f;
+      gotList = l;
+    });
+    p.check(options);
+    expect(got).toEqual({ a: 1 });
+
+    Object.defineProperty(fixture, "hidden", { value: 2, enumerable: false });
+    Object.defineProperty(fixture, "getter", { get: () => 3, enumerable: true });
+    fixture[nested] = { deep: true };
+    list.note = "kept";
+    p.check(options);
+    expect(got["hidden"]).toBe(2);
+    expect(Object.getOwnPropertyDescriptor(got, "getter")!.get).toBeFunction();
+    expect(got[nested]).toEqual({ deep: true });
+    expect(got[nested]).not.toBe(fixture[nested]);
+    expect(gotList.note).toBe("kept");
+  });
+
   test("keeps the failing arguments when the generator draws other choices the second time", () => {
     let draws = 0;
     const g = gen.int(0, 9).flatMap(() => (draws++ === 0 ? gen.constant("failed") : gen.int(0, 9).map(String)));
@@ -129,6 +154,8 @@ describe("copyShared", () => {
     expect(copy.words.buffer).toBe(copy.buffer);
     expect([copy.bytes.byteOffset, copy.bytes.length, copy.view.byteOffset, copy.view.byteLength]).toEqual([2, 4, 1, 3]);
     expect(new Uint8Array(buffer)).toEqual(new Uint8Array(8));
+    const named = Object.assign(new DataView(buffer), { length: 1 });
+    expect(copyShared(named).byteLength).toBe(8);
   });
 
   test("shares detached buffers, shared memory and objects with another type's prototype", () => {
@@ -145,21 +172,24 @@ describe("copyShared", () => {
     expect(copy[4]).toBe(resizable);
   });
 
-  test("copies the same way on later draws, which take the fast path", () => {
+  test("copies the same way on every draw of a run", () => {
     const holes = [1, , { a: 1 }];
     const match = /b/.exec("abc")!;
     const proto = JSON.parse('{"__proto__":{"a":1}}') as object;
     const getter = { n: 1, get next() { return this.n + 1; } };
     const sealed = Object.seal({ a: [1] });
-    const value = { rows: [{ id: 1, tags: ["x"] }], holes, match, proto, getter, sealed };
+    const arrayLike = Object.create(Array.prototype) as object;
+    const value = { rows: [{ id: 1, tags: ["x"] }], holes, match, proto, getter, sealed, arrayLike };
+    const snapshots = new WeakMap<object, unknown>();
     for (let i = 0; i < 3; i++) {
-      const copy = copyShared(value);
+      const copy = drawShared(value, snapshots);
       expect(copy).toStrictEqual(value);
       expect(copy.rows[0]!.tags).not.toBe(value.rows[0]!.tags);
       expect(1 in copy.holes).toBe(false);
       expect(copy.match.index).toBe(1);
       expect(Object.getPrototypeOf(copy.proto)).toBe(Object.prototype);
       expect(Object.keys(copy.proto)).toEqual(["__proto__"]);
+      expect(Object.getPrototypeOf(copy.arrayLike)).toBe(Array.prototype);
       copy.getter.n = 5;
       expect(copy.getter.next).toBe(6);
       expect(Object.isSealed(copy.sealed)).toBe(true);
@@ -169,6 +199,8 @@ describe("copyShared", () => {
     }
     expect(value.rows).toEqual([{ id: 1, tags: ["x"] }]);
     expect(sealed.a).toEqual([1]);
-    expect(Object.isExtensible(copyShared(Object.preventExtensions({ a: 1 })))).toBe(false);
+    for (const fixed of [{ a: 1 }, [1], new Uint8Array(2), new Map([[1, 2]])]) {
+      expect(Object.isExtensible(copyShared(Object.preventExtensions(fixed)))).toBe(false);
+    }
   });
 });
