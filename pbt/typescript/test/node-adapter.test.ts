@@ -151,7 +151,7 @@ describe("@tear/pbt/node adapter and the public createPropTest", () => {
     expect(error).toBeInstanceOf(PropertyFailureError);
     const failure = error as PropertyFailureError;
     expect(failure.minimalArgs).toEqual([25]);
-    expect(failure.message).toContain("node --test --test-name-pattern 'shrunk-node-failure$'");
+    expect(failure.message).toContain("node --test --test-name-pattern='shrunk-node-failure$'");
     expect(failure.message).toContain("PBT_REPLAY=tpbt2_");
   });
 });
@@ -195,7 +195,7 @@ describe("node replay commands name the file and its loader flags", () => {
     });
     expect(command).toBe(
       "node --import 'tsx' --experimental-transform-types --test " +
-        "--test-name-pattern 'named$' 'checks/rates.node.ts'",
+        "--test-name-pattern='named$' 'checks/rates.node.ts'",
     );
   });
 
@@ -205,7 +205,7 @@ describe("node replay commands name the file and its loader flags", () => {
       execArgv: () => [],
     });
     expect(command).toBe(
-      "node --test --test-name-pattern 'named$' '/work/app/checks/rates.node.ts'",
+      "node --test --test-name-pattern='named$' '/work/app/checks/rates.node.ts'",
     );
   });
 
@@ -214,6 +214,6 @@ describe("node replay commands name the file and its loader flags", () => {
       testFile: () => undefined,
       execArgv: () => [],
     });
-    expect(command).toBe("node --test --test-name-pattern 'named$'");
+    expect(command).toBe("node --test --test-name-pattern='named$'");
   });
 });

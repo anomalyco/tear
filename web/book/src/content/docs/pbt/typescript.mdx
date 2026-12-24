@@ -140,7 +140,7 @@ propTest(
       empty     :  14.3% (1/7 runs, 1 hits)
 
   Saved to: /home/you/rle/.tear-failures/decode_encode_s_returns_s.jsonl
-  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEA3ottejnV0n4VAQIAAAIAAQIA… bun test -t 'decode\(encode\(s\)\) returns s$'
+  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEA3ottejnV0n4VAQIAAAIAAQIA… bun test -t='decode\(encode\(s\)\) returns s$'
 ```
 
 Ten `a`s is the smallest input with a two-digit run. Copy the `PBT_REPLAY=…` line to rerun exactly this case; its `-t` filter runs only this property, so other tests in the suite don't try to replay the token. Run `bun test` again without it and the saved failure is tried first. [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) explains each line.
@@ -328,7 +328,7 @@ Run your `.ts` test files with `node --test` (Node.js 22.18 or later strips the 
 
 All four support `propTest.skip`, `propTest.only` and `propTest.todo`. A failure throws an error whose message is the full report, so your runner shows it like any failed assertion.
 
-The replay line names the failing test and, where the runner reports it, the file the test lives in: `npx vitest run 'test/duration.tear.ts' -t '…$'`, and for `node:test` the file plus the loader and TypeScript flags its process ran with (`node --import tsx --test --test-name-pattern '…$' 'checks/rates.node.ts'`). A file-scoped replay can only run that file, so it cannot collect another suite, skip every test in it and exit 0. A Vitest project that runs its properties under its own `--config` should pass `testCommand` with that config: Vitest does not hand the config file to the test process, so the printed line would otherwise use the project's default config, which rejects the file with "No test files found".
+The replay line names the failing test and, where the runner reports it, the file the test lives in: `npx vitest run 'test/duration.tear.ts' -t='…$'`, and for `node:test` the file plus the loader and TypeScript flags its process ran with (`node --import tsx --test --test-name-pattern='…$' 'checks/rates.node.ts'`). A Jest replay repeats the `NODE_OPTIONS` the failing run used (`NODE_OPTIONS=--experimental-vm-modules npx jest -t='…$'`). A file-scoped replay can only run that file, so it cannot collect another suite, skip every test in it and exit 0. A Vitest project that runs its properties under its own `--config` should pass `testCommand` with that config: Vitest does not hand the config file to the test process, so the printed line would otherwise use the project's default config, which rejects the file with "No test files found".
 
 For Mocha, AVA, Deno or a runner without an adapter module, bind its test function with `createPropTest` from `@anomaly/tear/pbt`, passing the command to print in the replay line: a string, or a `(testName, ctx) => string` builder that scopes the command to the failing test and, when the runner reports it, to `ctx.testFile` (as the built-in adapters do). Its third argument, `resolveTestFile`, supplies the file when your runner does not.
 

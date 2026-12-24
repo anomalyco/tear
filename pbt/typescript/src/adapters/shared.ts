@@ -65,15 +65,16 @@ export function escapeRegExp(value: string): string {
  * Scopes a runner command to one test with its name filter (the runner's `-t`, or `flag` when it
  * spells it differently, as `node --test` does). The pattern is escaped and anchored at the end,
  * so a test whose name has another's as a prefix doesn't match, while a test inside a `describe`
- * block (whose runner name is "suite name") still does. It is shell-quoted so spaces and regex
- * punctuation in the name survive the shell.
+ * block (whose runner name is "suite name") still does. The pattern is joined to its flag with
+ * `=`, so a name that starts with `-` is still read as the filter value, and shell-quoted so
+ * spaces, regex punctuation and leading dashes in the name survive the shell.
  */
 export function testNameFilteredCommand(
   baseCommand: string,
   testName: string,
   flag = "-t",
 ): string {
-  return baseCommand + " " + flag + " " + shellQuote(escapeRegExp(testName) + "$");
+  return baseCommand + " " + flag + "=" + shellQuote(escapeRegExp(testName) + "$");
 }
 
 export interface AdapterTestOptions extends PropertyOptions {

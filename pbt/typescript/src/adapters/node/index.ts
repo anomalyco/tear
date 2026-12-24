@@ -34,12 +34,12 @@ export interface NodeTestFn {
 }
 
 /**
- * How the replay command finds the test again. Node hands a `--test` child the file it runs
- * (`process.argv[1]`) and the options it inherited (`process.execArgv`), so the command can name
- * both; without them it names the runner alone, which may find no test at all (and pass).
+ * How the replay command finds the test again. The current process's entry script
+ * (`process.argv[1]`) is the test file under direct runs, `node --test` children and
+ * `--test-isolation=none`, and its options decide what the file needs to load.
  */
 export interface NodeReplayInfo {
-  /** The test file, defaulting to the entry script of a `node --test` child process. */
+  /** The test file, defaulting to the entry script of the current Node process. */
   readonly testFile?: () => string | undefined;
   /** The node options to repeat, defaulting to the child's `process.execArgv`. */
   readonly execArgv?: () => readonly string[];
@@ -97,14 +97,16 @@ export function nodeReplayCommand(
 ): string {
   const parts = ["node"];
   for (const flag of nodeLoadingFlags(info.execArgv ?? [])) parts.push(flag);
-  parts.push("--test", "--test-name-pattern", shellQuote(escapeRegExp(testName) + "$"));
+  parts.push(
+    "--test",
+    "--test-name-pattern=" + shellQuote(escapeRegExp(testName) + "$"),
+  );
   if (info.testFile !== undefined) parts.push(replayCommandPath(info.testFile));
   return parts.join(" ");
 }
 
-/** The file a `node --test` child process is running, when this is one. */
+/** The file the current Node process is running, whether under `node --test` or directly. */
 function nodeTestFile(): string | undefined {
-  if (process.env.NODE_TEST_CONTEXT === undefined) return undefined;
   const entry = process.argv[1];
   return entry === undefined || entry === "" ? undefined : entry;
 }

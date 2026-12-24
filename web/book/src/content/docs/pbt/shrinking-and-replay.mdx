@@ -73,10 +73,10 @@ Before shrinking, tear replays the failing case once on its own. If it passes th
 The report ends with the command that replays it:
 
 ```text
-  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEAGhbri-IHmpIEAQIAAAIAAQIAAAIAAgAABAEABLP73EM bun test -t 'decode\(encode\(s\)\) returns s$'
+  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEAGhbri-IHmpIEAQIAAAIAAQIAAAIAAgAABAEABLP73EM bun test -t='decode\(encode\(s\)\) returns s$'
 ```
 
-With `PBT_REPLAY` set, the property executes **only** that tape, once: no random cases, no shrinking, no saved failures. A token belongs to the property that produced it. The printed command scopes the run to the failing test with the runner's name filter (`-t '…$'`, or `--test-name-pattern '…$'` for `node --test`), escaped and anchored at the end so it also matches a property inside a `describe` block. If you copy only the `PBT_REPLAY=…` part, tear still refuses to run it against another property:
+With `PBT_REPLAY` set, the property executes **only** that tape, once: no random cases, no shrinking, no saved failures. A token belongs to the property that produced it. The printed command scopes the run to the failing test with the runner's name filter (`-t='…$'`, or `--test-name-pattern='…$'` for `node --test`), joined to the flag with `=` so names starting with `-` work, escaped and anchored at the end so it also matches a property inside a `describe` block. If you copy only the `PBT_REPLAY=…` part, tear still refuses to run it against another property:
 
 - Every token carries the property's **identity**: its name, its file's relative path, and a hash of both. A token from `first int property` in `props.test.ts` is refused by `second int property` with `this token belongs to 'first int property' in props.test.ts, not …`.
 - tear also checks the **shape** of the tape: each choice must ask for the same width and shrink target, and no choice may be left over or missing. A generator change that makes the recorded choices incompatible is a `ReplayMismatch` ("this token doesn't match this property"), never a silent pass on a foreign tape.
@@ -104,7 +104,7 @@ The token records your generators' **choices**. Replayed against the same test c
 When there's no single failing run to replay, as with `InsufficientCoverage` or `FilterTooMuch`, the report gives the seed instead:
 
 ```text
-  Replay seed:      PBT_SEED=1879948880498891410 bun test -t 'decode\(encode\(s\)\) returns s$'
+  Replay seed:      PBT_SEED=1879948880498891410 bun test -t='decode\(encode\(s\)\) returns s$'
 ```
 
 For an ordinary run, including a failure that replays from a saved `.tear-failures/` token in phase 2, the `seed` in the verdict is the campaign's **master seed**, the same value the property report's `seed` field carries. Under `PBT_REPLAY` it is the token's own seed, the failing trial's seed, derived from the master seed. Either way, `PBT_SEED=<the campaign's master seed>` reruns the whole campaign from the start and reaches the same failure (`PBT_SEED` doesn't choose what phase 2 replays: only an explicit `PBT_REPLAY` token does that).
