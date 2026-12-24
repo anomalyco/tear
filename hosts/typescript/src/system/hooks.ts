@@ -2120,13 +2120,16 @@ function guardClass<C extends new (...args: unknown[]) => object>(
   return proxy;
 }
 
+/** One item in `structuredClone`'s transfer list, derived from the active runtime's own types. */
+type Transferable = NonNullable<NonNullable<Parameters<typeof structuredClone>[1]>["transfer"]>[number];
+
 /** `postMessage`'s transfer list: its second argument is the list itself, or `{ transfer }`. */
-function transferOf(options: unknown): Bun.Transferable[] | undefined {
+function transferOf(options: unknown): Transferable[] | undefined {
   if (options === undefined || options === null || typeof options === "function") return undefined;
   const list = typeof options !== "object" || Symbol.iterator in options ? options : (options as { transfer?: unknown }).transfer;
-  if (typeof list === "object" && list !== null && Symbol.iterator in list) return [...(list as Iterable<Bun.Transferable>)];
+  if (typeof list === "object" && list !== null && Symbol.iterator in list) return [...(list as Iterable<Transferable>)];
   // Anything else goes to structuredClone as it is, which throws as postMessage would.
-  return list as Bun.Transferable[] | undefined;
+  return list as Transferable[] | undefined;
 }
 
 /**
