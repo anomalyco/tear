@@ -840,7 +840,8 @@ function guardBunDrbg(c: TimeHandler | null, api: string): SystemFailure | null 
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
 
-function isUndiciInternalTimer(): boolean {
+/** Whether Node's `fetch` and `Request` code made this call, not the app. */
+function calledFromUndici(): boolean {
   const stack = new Error().stack;
   if (!stack) return false;
   const frames = stack.split("\n");
@@ -1200,7 +1201,7 @@ function install(s: HookState): Saved[] {
     function (fn: unknown, delay?: unknown, ...args: unknown[]): unknown {
       const c = h();
       if (c === null) return rawFn(fn, delay, ...args);
-      if (c.mode === "patch" && isUndiciInternalTimer()) {
+      if (c.mode === "patch" && calledFromUndici()) {
         return createInertTimerHandle();
       }
       watched(c, "unhooked-time", `${name}()`);
@@ -1521,12 +1522,13 @@ function install(s: HookState): Saved[] {
   // --- Bucket-2: WeakRef & WeakRef.prototype.deref (Gate-3 wall #1, T56).
   // Do NOT setPrototypeOf(TearWeakRef, RawWeakRef) and replace RawWeakRef.prototype.constructor
   // so Object.getPrototypeOf(WeakRef) and WeakRef.prototype.constructor cannot bypass pinning.
+  // Node's own `Request` holds its signal's controller in one, so the watch lets that through, pinned.
   const RawWeakRef = g["WeakRef"] as (new <T extends object>(target: T) => WeakRef<T>) | undefined;
   if (RawWeakRef !== undefined) {
     const rawDeref = RawWeakRef.prototype.deref;
     set(RawWeakRef.prototype, "deref", function deref<T extends object>(this: WeakRef<T>): T | undefined {
       const c = h();
-      if (c !== null && c.mode === "watch") throw escapeOn(c, "unhooked-time", "WeakRef.prototype.deref()");
+      if (c !== null && c.mode === "watch" && !calledFromUndici()) throw escapeOn(c, "unhooked-time", "WeakRef.prototype.deref()");
       const pinned = pinnedWeakRefs.get(this as object);
       if (pinned !== undefined) return pinned.target as T;
       return rawDeref.call(this) as T | undefined;
@@ -1534,7 +1536,7 @@ function install(s: HookState): Saved[] {
     const TearWeakRef = function WeakRef<T extends object>(this: unknown, target: T): WeakRef<T> {
       if (new.target === undefined) throw new TypeError("Constructor WeakRef requires 'new'");
       const c = h();
-      if (c !== null && c.mode === "watch") throw escapeOn(c, "unhooked-time", "new WeakRef()");
+      if (c !== null && c.mode === "watch" && !calledFromUndici()) throw escapeOn(c, "unhooked-time", "new WeakRef()");
       const targetCtor = (new.target as unknown) === (TearWeakRef as unknown) ? RawWeakRef : new.target;
       const inst = Reflect.construct(RawWeakRef, [target], targetCtor) as WeakRef<T>;
       if (c !== null && target !== null && (typeof target === "object" || typeof target === "function")) {
