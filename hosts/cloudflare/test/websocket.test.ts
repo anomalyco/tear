@@ -114,3 +114,20 @@ test("ctx.abort disconnects the object's sockets with 1006", async () => {
   expect(rig.frames(ws).at(-1)).toBe("close:1006:Connection ended");
   expect((await sockets()).all).toBe(0);
 });
+
+test("a peer ping gets pong while the socket is up, without waking a hibernated object", async () => {
+  const ws = rig.wsOpen("/ws/counter?name=w&tag=room");
+  await rig.run();
+  expect(rig.frames(ws)).toEqual(["ws-accept"]);
+  rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-ping" });
+  rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-pong" });
+  await rig.run();
+  expect(rig.frames(ws)).toEqual(["ws-accept", "ws-pong"]);
+
+  await rig.evict(NODE);
+  expect(rig.platform.inspect(NODE)).toMatchObject({ instantiated: false });
+  rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-ping" });
+  await rig.run();
+  expect(rig.frames(ws)).toEqual(["ws-accept", "ws-pong", "ws-pong"]);
+  expect(rig.platform.inspect(NODE)).toMatchObject({ instantiated: false });
+});

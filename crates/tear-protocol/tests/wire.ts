@@ -44,6 +44,8 @@ const every: Message[] = [
   { conn: "tui/3", from: "tui", to: "server", kind: "ws-open", url: "ws://server.tear.test/ws", protocols: ["chat"] },
   { conn: "tui/3", from: "server", to: "tui", kind: "ws-accept", protocol: null },
   { conn: "tui/3", from: "tui", to: "server", kind: "ws-message", body: { text: "ping ☃" } },
+  { conn: "tui/3", from: "tui", to: "server", kind: "ws-ping" },
+  { conn: "tui/3", from: "server", to: "tui", kind: "ws-pong" },
   { conn: "tui/3", from: "server", to: "tui", kind: "ws-close", code: 1006, reason: "" },
   { conn: "worker/1", from: "worker", to: "do:Inventory/a", kind: "call", target: "Inventory", method: "hold", args: [1, { seat: "A1" }] },
   { conn: "worker/1", from: "do:Inventory/a", to: "worker", kind: "call-return", result: null },

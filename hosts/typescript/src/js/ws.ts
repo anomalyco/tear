@@ -3,8 +3,9 @@
  * the server side of `Bun.serve`'s `websocket` handlers (a stand-in `ServerWebSocket`) and of the
  * `ws` package's `WebSocketServer`. Every frame is one message through tear's switch:
  * `ws-open` opens the connection, `ws-accept` answers it, `ws-message` carries one whole frame
- * (text as `text`, binary as base64 `bytes`), `ws-close` closes it, and a `reset` (a `cut`, an
- * abort) is an abnormal close the app sees as code 1006. `bufferedAmount` is always 0.
+ * (text as `text`, binary as base64 `bytes`), `ws-ping`/`ws-pong` carry control pings, `ws-close`
+ * closes it, and a `reset` (a `cut`, an abort) is an abnormal close the app sees as code 1006.
+ * `bufferedAmount` is always 0.
  */
 import { EventEmitter } from "node:events";
 import { SystemFailure } from "../system/contract.ts";
@@ -121,6 +122,18 @@ export class TearClientWebSocket extends EventTarget {
     this.port.send({ conn: this.conn, from: node, to: this.to, kind: "ws-close", code: code ?? 1005, reason: reason ?? "" });
   }
 
+  ping(): void {
+    if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+    if (this.readyState !== OPEN) return;
+    this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "ws-ping" });
+  }
+
+  pong(): void {
+    if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+    if (this.readyState !== OPEN) return;
+    this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "ws-pong" });
+  }
+
   /** Whether a delivery on this connection still matters (crossing messages are dropped). */
   get closed(): boolean {
     return this.readyState === CLOSED;
@@ -142,6 +155,15 @@ export class TearClientWebSocket extends EventTarget {
         this.fire(new MessageEvent("message", { data }));
         return;
       }
+      case "ws-ping":
+        if (this.readyState !== OPEN) return;
+        this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "ws-pong" });
+        this.fire(new Event("ping"));
+        return;
+      case "ws-pong":
+        if (this.readyState !== OPEN) return;
+        this.fire(new Event("pong"));
+        return;
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
         this.readyState = CLOSED;
@@ -218,6 +240,8 @@ export class Topics {
 export interface BunWebSocketHandlers {
   open?(ws: TearServerWebSocket): unknown;
   message?(ws: TearServerWebSocket, message: string | Buffer): unknown;
+  ping?(ws: TearServerWebSocket, data: Buffer): unknown;
+  pong?(ws: TearServerWebSocket, data: Buffer): unknown;
   close?(ws: TearServerWebSocket, code: number, reason: string): unknown;
   drain?(ws: TearServerWebSocket): unknown;
 }
@@ -322,10 +346,14 @@ export class TearServerWebSocket<Data = unknown> {
   }
 
   ping(): number {
+    if (this.readyState !== OPEN) return 0;
+    this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "ws-ping" });
     return 0;
   }
 
   pong(): number {
+    if (this.readyState !== OPEN) return 0;
+    this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "ws-pong" });
     return 0;
   }
 
@@ -345,6 +373,13 @@ export class TearServerWebSocket<Data = unknown> {
       case "ws-message":
         if (this.readyState !== OPEN) return undefined;
         return this.handlers.message?.(this, "text" in m.body ? m.body.text : Buffer.from(m.body.bytes, "base64"));
+      case "ws-ping":
+        if (this.readyState !== OPEN) return undefined;
+        this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "ws-pong" });
+        return this.handlers.ping?.(this, Buffer.alloc(0));
+      case "ws-pong":
+        if (this.readyState !== OPEN) return undefined;
+        return this.handlers.pong?.(this, Buffer.alloc(0));
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
         this.readyState = CLOSED;
@@ -385,7 +420,7 @@ export class WsSocket extends EventEmitter {
   readonly CLOSED = CLOSED;
   readonly bufferedAmount = 0;
   binaryType = "nodebuffer";
-  private readonly inner: { readyState: number; send(d: Frame): unknown; close(code?: number, reason?: string): void; terminate?(): void };
+  private readonly inner: { readyState: number; send(d: Frame): unknown; close(code?: number, reason?: string): void; terminate?(): void; ping?(): unknown; pong?(): unknown };
 
   constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[]) {
     super();
@@ -414,6 +449,8 @@ export class WsSocket extends EventEmitter {
       const e = ev as unknown as { code: number; reason: string };
       this.emit("close", e.code, Buffer.from(e.reason));
     });
+    client.addEventListener("ping", () => this.emit("ping", Buffer.alloc(0)));
+    client.addEventListener("pong", () => this.emit("pong", Buffer.alloc(0)));
   }
 
   get readyState(): number {
@@ -445,8 +482,17 @@ export class WsSocket extends EventEmitter {
     else this.inner.close();
   }
 
-  ping(): void {}
-  pong(): void {}
+  ping(): void {
+    if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+    if (this.readyState !== OPEN) return;
+    this.inner.ping?.();
+  }
+
+  pong(): void {
+    if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+    if (this.readyState !== OPEN) return;
+    this.inner.pong?.();
+  }
 }
 
 /** What a `ws` `WebSocketServer` needs from the platform. */
@@ -536,6 +582,12 @@ export function wsServerHandlers(): { handlers: BunWebSocketHandlers; bind(ws: T
       message: (ws, message) => {
         const s = sockets.get(ws);
         s?.emit("message", typeof message === "string" ? Buffer.from(message) : message, typeof message !== "string");
+      },
+      ping: (ws, data) => {
+        sockets.get(ws)?.emit("ping", data);
+      },
+      pong: (ws, data) => {
+        sockets.get(ws)?.emit("pong", data);
       },
       close: (ws, code, reason) => {
         sockets.get(ws)?.emit("close", code, Buffer.from(reason));

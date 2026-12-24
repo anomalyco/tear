@@ -54,6 +54,8 @@ const messages: Message[] = [
   { ...base, kind: "ws-accept", protocol: null },
   { ...base, kind: "ws-message", body: { text: "hello" } },
   { ...base, kind: "ws-message", body: { bytes: "3q2+7w==" } },
+  { ...base, kind: "ws-ping" },
+  { ...base, kind: "ws-pong" },
   { ...base, kind: "ws-close", code: 1006, reason: "cut" },
   { ...base, kind: "call", target: "do:Inventory/concert-42", method: "hold", args: [1, { seat: "A1" }] },
   { ...base, kind: "call-return", result: { held: true } },

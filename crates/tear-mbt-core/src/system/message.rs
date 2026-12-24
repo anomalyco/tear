@@ -224,6 +224,8 @@ pub enum MessageKind {
     WsMessage {
         body: Body,
     },
+    WsPing,
+    WsPong,
     WsClose {
         #[serde(default)]
         code: u16,
@@ -266,6 +268,8 @@ impl MessageKind {
             Self::WsOpen { .. } => "ws-open",
             Self::WsAccept { .. } => "ws-accept",
             Self::WsMessage { .. } => "ws-message",
+            Self::WsPing => "ws-ping",
+            Self::WsPong => "ws-pong",
             Self::WsClose { .. } => "ws-close",
             Self::Call { .. } => "call",
             Self::CallReturn { .. } => "call-return",

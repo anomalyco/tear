@@ -22,7 +22,7 @@
  * - Every reply may carry `state` (after an `act` or a passing `check`): the test's optional user
  *   state, as it stood after the request.
  * - Bodies are `{ text }` or `{ bytes }` (base64), for HTTP and WebSocket frames alike: a
- *   `ws-message` carries its frame as `body`.
+ *   `ws-message` carries its frame as `body`. `ws-ping` and `ws-pong` carry control pings.
  * - An HTTP `status` is an integer in 100..599; a `ws-close` `code` an integer in 0..65535.
  */
 import { MAX_PCT_DEPTH, ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "../protocol.ts";
@@ -63,6 +63,8 @@ export type MessagePayload =
   | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly cf?: true }
   | { readonly kind: "ws-accept"; readonly protocol: string | null }
   | { readonly kind: "ws-message"; readonly body: Body }
+  | { readonly kind: "ws-ping" }
+  | { readonly kind: "ws-pong" }
   | { readonly kind: "ws-close"; readonly code: number; readonly reason: string }
   | { readonly kind: "call"; readonly target: string; readonly method: string; readonly args: readonly unknown[] }
   | { readonly kind: "call-return"; readonly result: unknown }
@@ -80,6 +82,8 @@ export const MESSAGE_KINDS: readonly MessageKind[] = [
   "ws-open",
   "ws-accept",
   "ws-message",
+  "ws-ping",
+  "ws-pong",
   "ws-close",
   "call",
   "call-return",
@@ -917,6 +921,8 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
       out["body"] = m.body;
       break;
     case "end":
+    case "ws-ping":
+    case "ws-pong":
       break;
     case "reset":
       out["reason"] = m.reason;
@@ -1218,6 +1224,8 @@ const MESSAGE_FIELDS: Record<MessageKind, readonly string[]> = {
   "ws-open": ["url", "protocols", "cf"],
   "ws-accept": ["protocol"],
   "ws-message": ["body"],
+  "ws-ping": [],
+  "ws-pong": [],
   "ws-close": ["code", "reason"],
   call: ["target", "method", "args"],
   "call-return": ["result", "error"],
@@ -1253,6 +1261,8 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
     case "ws-message":
       return { kind, body: r.body(r.has(o, "body"), "body") };
     case "end":
+    case "ws-ping":
+    case "ws-pong":
       return { kind };
     case "reset":
       return { kind, reason: r.str(o, "reason") };

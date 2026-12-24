@@ -1075,6 +1075,56 @@ describe("openSystem() integration on examples/two-host-race/chat.system.ts (non
   });
 });
 
+describe("openSystem() WebSocket ping/pong", () => {
+  const wsPingSystem = path.join(TEST_DIR, "fixtures/ws-ping.system.ts");
+  type ServerSnap = { connected: boolean; pings: number; pongs: number };
+  type ClientSnap = { opened: boolean; readyState: number };
+
+  test("answers while the link is up, waits while held, and stops after a cut", async () => {
+    const sys = await openSystem(wsPingSystem, { seed: 1n });
+    try {
+      await sys.act("client", "connect");
+      expect(await sys.observe<ClientSnap>("client")).toMatchObject({ opened: true, readyState: 1 });
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({
+        connected: true,
+        pings: 0,
+        pongs: 0,
+      });
+
+      await sys.act("server", "ping");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 1, pings: 0 });
+
+      await sys.hold("server", "client");
+      await sys.act("server", "ping");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 1, pings: 0 });
+      await sys.release("server", "client");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 2, pings: 0 });
+
+      await sys.cut("server", "client");
+      await sys.act("server", "ping");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 2, pings: 0 });
+      expect(await sys.observe<ClientSnap>("client")).toMatchObject({ readyState: 3 });
+    } finally {
+      await sys.close();
+    }
+  });
+
+  test("a ping queued while held is dropped when the link is cut", async () => {
+    const sys = await openSystem(wsPingSystem, { seed: 1n });
+    try {
+      await sys.act("client", "connect");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ connected: true, pongs: 0 });
+      await sys.hold("server", "client");
+      await sys.act("server", "ping");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 0 });
+      await sys.cut("server", "client");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 0 });
+    } finally {
+      await sys.close();
+    }
+  });
+});
+
 describe("openSystem() on Node engine (examples/node-http-race/orders.system.ts)", () => {
   const nodeOrdersSystem = path.join(REPO_ROOT, "examples/node-http-race/orders.system.ts");
 

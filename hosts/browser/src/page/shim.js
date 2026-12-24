@@ -2189,6 +2189,10 @@
       else if (m.kind === "ws-message" && this.readyState === 1) {
         const d = "text" in m.body ? m.body.text : (this.binaryType === "arraybuffer" ? bytesOf(m.body).buffer : new RealBlob([bytesOf(m.body)]));
         fire(this, new MessageEvent("message", { data: d, origin: new RealURL(this.url).origin }));
+      } else if (m.kind === "ws-ping") {
+        if (this.readyState === 1) out(this._conn, this._to, { kind: "ws-pong" });
+      } else if (m.kind === "ws-pong") {
+        // Pongs only answer pings; the browser API exposes no event for them.
       } else if (m.kind === "ws-close") {
         const init = this.readyState === 2; this.readyState = 3; this._q = []; conns.delete(this._conn);
         if (!init) out(this._conn, this._to, { kind: "ws-close", code: m.code, reason: m.reason });
