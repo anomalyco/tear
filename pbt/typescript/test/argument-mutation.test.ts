@@ -57,6 +57,29 @@ describe("a property that changes its argument", () => {
     for (let i = 0; i < 2; i++) expect(failureOf(() => p.check(options)).minimalArgs).toEqual([[50]]);
   });
 
+  test("keeps the references between the arguments of an example", () => {
+    const key = { id: 1 };
+    let seen: unknown[] = [];
+    property(gen.constant(key), gen.constant(new Map([[key, 42]])), gen.constant(key), (k, m, again) => {
+      seen = [k, m.get(k), again];
+    })
+      .example([key, new Map([[key, 42]]), key])
+      .check({ ...options, maxRuns: 0 });
+    expect(seen[0]).toEqual(key);
+    expect(seen[0]).not.toBe(key);
+    expect(seen[1]).toBe(42);
+    expect(seen[2]).toBe(seen[0]);
+  });
+
+  test("keeps the failing arguments when the generator draws other choices the second time", () => {
+    let draws = 0;
+    const g = gen.int(0, 9).flatMap(() => (draws++ === 0 ? gen.constant("failed") : gen.int(0, 9).map(String)));
+    const p = property(g, (v) => {
+      if (v === "failed") throw new Error("boom");
+    });
+    expect(() => p.check(options)).toThrow('Minimal counterexample:\n    "failed"');
+  });
+
   test("keeps an xfailExample failing at every check", () => {
     const p = property(gen.array(gen.int(0, 1)), body).xfailExample([[50]]);
     for (let i = 0; i < 2; i++) expect(p.check(options)).toMatchObject({ status: "passed" });
@@ -95,5 +118,57 @@ describe("copyShared", () => {
     expect(copy).not.toBe(shared);
     for (const key of ["account", "url", "fn", "frozen"] as const) expect(copy[key]).toBe(shared[key]);
     expect(copy.account.balance).toBe(1);
+  });
+
+  test("copies buffers once, with every view over them", () => {
+    const buffer = new ArrayBuffer(8);
+    const value = { buffer, bytes: new Uint8Array(buffer, 2, 4), view: new DataView(buffer, 1, 3), words: new Uint16Array(buffer) };
+    const copy = copyShared(value);
+    copy.bytes[0] = 7;
+    expect(copy.view.getUint8(1)).toBe(7);
+    expect(copy.words.buffer).toBe(copy.buffer);
+    expect([copy.bytes.byteOffset, copy.bytes.length, copy.view.byteOffset, copy.view.byteLength]).toEqual([2, 4, 1, 3]);
+    expect(new Uint8Array(buffer)).toEqual(new Uint8Array(8));
+  });
+
+  test("shares detached buffers, shared memory and objects with another type's prototype", () => {
+    const detached = new Uint8Array(4);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    const memory = new Uint8Array(new SharedArrayBuffer(4));
+    const fake = Object.create(Map.prototype) as object;
+    const resizable = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }));
+    const copy = copyShared([detached, detached.buffer, memory, fake, resizable]);
+    expect(copy[0]).toBe(detached);
+    expect(copy[1]).toBe(detached.buffer);
+    expect(copy[2]).toBe(memory);
+    expect(copy[3]).toBe(fake);
+    expect(copy[4]).toBe(resizable);
+  });
+
+  test("copies the same way on later draws, which take the fast path", () => {
+    const holes = [1, , { a: 1 }];
+    const match = /b/.exec("abc")!;
+    const proto = JSON.parse('{"__proto__":{"a":1}}') as object;
+    const getter = { n: 1, get next() { return this.n + 1; } };
+    const sealed = Object.seal({ a: [1] });
+    const value = { rows: [{ id: 1, tags: ["x"] }], holes, match, proto, getter, sealed };
+    for (let i = 0; i < 3; i++) {
+      const copy = copyShared(value);
+      expect(copy).toStrictEqual(value);
+      expect(copy.rows[0]!.tags).not.toBe(value.rows[0]!.tags);
+      expect(1 in copy.holes).toBe(false);
+      expect(copy.match.index).toBe(1);
+      expect(Object.getPrototypeOf(copy.proto)).toBe(Object.prototype);
+      expect(Object.keys(copy.proto)).toEqual(["__proto__"]);
+      copy.getter.n = 5;
+      expect(copy.getter.next).toBe(6);
+      expect(Object.isSealed(copy.sealed)).toBe(true);
+      copy.sealed.a.push(2);
+      copy.rows[0]!.tags.push("y");
+      copy.rows.pop();
+    }
+    expect(value.rows).toEqual([{ id: 1, tags: ["x"] }]);
+    expect(sealed.a).toEqual([1]);
+    expect(Object.isExtensible(copyShared(Object.preventExtensions({ a: 1 })))).toBe(false);
   });
 });

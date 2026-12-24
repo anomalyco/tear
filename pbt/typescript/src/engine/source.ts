@@ -222,3 +222,8 @@ function checkAtom(value: bigint, width: bigint, shrinkToward: bigint): void {
     );
   }
 }
+
+/** Whether two tapes, as word triples, hold the same choices. */
+export function sameChoices(a: BigUint64Array, b: BigUint64Array): boolean {
+  return a.length === b.length && a.every((w, i) => w === b[i]);
+}

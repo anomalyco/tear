@@ -100,7 +100,8 @@ export function drawBool(src: ChoiceSource, p = 0.5): boolean {
 }
 
 /**
- * Always `value` (a copy each time, where `copyShared` can make one), drawing nothing (§4.7). Literal types are kept, so `constant("small")` is
+ * Always `value`, drawing nothing (§4.7). Plain objects, arrays, `Map`, `Set`, `Date` and binary
+ * data are copied for each draw, unless frozen, so a property can change its argument. Literal types are kept, so `constant("small")` is
  * `Gen<"small">` and can discriminate a union inside `gen.record`.
  */
 export function constant<const T>(value: T): Gen<T> {

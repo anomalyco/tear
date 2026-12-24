@@ -1,7 +1,7 @@
 import { TAG_RUN_INDEX, assertU64, deriveSubseed } from "./core/prng.ts";
 import { decodeToken, encodeToken } from "./core/token.ts";
 import { SpanKind } from "./engine/atom.ts";
-import { ChoiceSource, FilterRejectedError, OverrunAbortError } from "./engine/source.ts";
+import { ChoiceSource, FilterRejectedError, OverrunAbortError, sameChoices } from "./engine/source.ts";
 import { type Gen } from "./gen/gen-core.ts";
 
 /** One drawn value, the replay token that regenerates it, and the labels drawn with it (§5.5). */
@@ -95,10 +95,7 @@ export function regenerate<T>(g: Gen<T>, token: string): T {
     throw err;
   }
   src.endSpan(sp);
-  const want = dec.tape.words();
-  const got = src.words();
-  const same = want.length === got.length && want.every((w, i) => w === got[i]);
-  if (!same) {
+  if (!sameChoices(dec.tape.words(), src.words())) {
     throw new SampleError("token does not match this generator (it reads different choices)");
   }
   return value;

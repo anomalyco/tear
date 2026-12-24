@@ -18,7 +18,7 @@ import {
 } from "./profile.ts";
 import { type HealthCheckCode, HealthCheckError, PropertyFailureError } from "./report.ts";
 import { type PropertyReport, failureSummary } from "./run-report.ts";
-import { ChoiceSource, FilterRejectedError, OverrunAbortError } from "./source.ts";
+import { ChoiceSource, FilterRejectedError, OverrunAbortError, sameChoices } from "./source.ts";
 import { claimReplayToken } from "./replay-scope.ts";
 import { ChoiceRng } from "../core/prng.ts";
 import { TokenDecodeError } from "../core/token.ts";
@@ -195,7 +195,8 @@ class PropertyDriver<Args extends unknown[]> {
       }
     }
     const cx = new TrialContextImpl();
-    const res = callProperty(this.spec.fn, src === null ? (args.map((a) => copyShared(a)) as Args) : args, cx);
+    const seen = new Map<object, unknown>();
+    const res = callProperty(this.spec.fn, src === null ? (args.map((a) => copyShared(a, seen)) as Args) : args, cx);
     if (res instanceof Promise) return res.then((r) => this.called(r, args, src, cx, startedMs));
     this.called(res, args, src, cx, startedMs);
   }
@@ -261,14 +262,17 @@ class PropertyDriver<Args extends unknown[]> {
 
   /**
    * The arguments a failing trial's body was given, drawn again from its choices as `regenerate`
-   * does: the body may have changed the ones it ran with.
+   * does: the body may have changed the ones it ran with. Generators that don't repeat their
+   * choices can't rebuild the value, so those keep the arguments they have.
    */
   private givenArgs({ args, src }: { readonly args: Args; readonly src: ChoiceSource | null }): Args {
     if (src === null) return args;
     try {
-      return drawAllArgs<Args>(this.spec.gens, ChoiceSource.forReplay(src.words()));
+      const again = ChoiceSource.forReplay(src.words());
+      const given = drawAllArgs<Args>(this.spec.gens, again);
+      return sameChoices(src.words(), again.words()) ? given : args;
     } catch {
-      return args; // The generators aren't repeatable, so the token doesn't replay either.
+      return args;
     }
   }
 
