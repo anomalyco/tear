@@ -101,7 +101,7 @@ describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/je
       },
       { skip: () => {}, only: () => {}, todo: () => {} },
     );
-    const pTest = createBunPropTest(hostFn);
+    const pTest = createBunPropTest(hostFn, () => undefined);
     pTest(
       "base-file",
       { seed: 1n, maxRuns: 1, failureDir: "none", env: {} },

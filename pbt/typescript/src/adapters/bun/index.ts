@@ -10,8 +10,16 @@ import {
   testNameFilteredCommand,
 } from "../shared.ts";
 
-export function createBunPropTest(customTest: HostTestFn = bunTest as unknown as HostTestFn): PropTestFn {
-  return createPropTest(() => customTest, (name) => testNameFilteredCommand("bun test", name));
+export function createBunPropTest(
+  customTest: HostTestFn = bunTest as unknown as HostTestFn,
+  // `bun test` sets `Bun.main` to each test file as it runs it.
+  resolveTestFile: () => string | undefined = () => Bun.main,
+): PropTestFn {
+  return createPropTest(
+    () => customTest,
+    (name) => testNameFilteredCommand("bun test", name),
+    resolveTestFile,
+  );
 }
 
 export const propTest: PropTestFn = createBunPropTest();
