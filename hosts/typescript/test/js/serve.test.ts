@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { js, rawNet } from "../../src/js/index.ts";
 import { raw } from "../../src/system/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
-import { drive, json, msg, ok } from "./helpers.ts";
+import { drive, failed, json, msg, ok } from "./helpers.ts";
 
 interface App {
   server: { port: number; url: URL; stop(): unknown };
@@ -152,4 +152,59 @@ describe("js(): Bun.serve is captured as the node's inbound side", () => {
     // Writes after the cancel go nowhere.
     expect(ok(await h.act({ kind: "publish", text: "late" })).out).toEqual([]);
   });
+});
+
+describe("js(): Bun.serve routes aren't matched, so they're refused", () => {
+  const fallback = () => new Response("fallback", { status: 404 });
+  const routes = { "/health": new Response("OK") };
+  type Options = Parameters<typeof Bun.serve>[0];
+
+  /** A server started with `options`; each action reloads it, and swallows what `reload` throws. */
+  const serving = (options: object) =>
+    drive(
+      js<{ reload(o: Options): unknown }, object>({
+        runtime: builtins(),
+        start: () => Bun.serve(options as Options),
+        act: (server, next) => {
+          try {
+            server.reload(next as Options);
+          } catch {}
+          return "ok";
+        },
+      }),
+      "server",
+    );
+
+  let h: ReturnType<typeof serving> | null = null;
+  afterEach(async () => {
+    await h?.close();
+    h = null;
+  });
+
+  test("routes next to a fetch handler fail as unhooked-traffic, naming the node and the way out", async () => {
+    h = serving({ routes, fetch: fallback });
+    const { error } = failed(await h.open());
+    expect(error.kind).toBe("unhooked-traffic");
+    expect(error.message).toStartWith("server: Bun.serve routes to server's routes (not hooked: handle these paths in fetch instead)");
+  });
+
+  for (const [name, next] of Object.entries({ "with a fetch handler": { routes, fetch: fallback }, "on their own": { routes } })) {
+    test(`reload() with routes ${name} fails the same way, though the app caught the error`, async () => {
+      h = serving({ fetch: fallback });
+      ok(await h.open());
+      const { error } = failed(await h.act(next));
+      expect(error.kind).toBe("unhooked-traffic");
+      expect(error.message).toStartWith("server: Bun.serve routes to server's routes ");
+    });
+  }
+
+  for (const [name, none] of Object.entries({ undefined: undefined, "{}": {} })) {
+    test(`routes: ${name} has nothing to match: fetch gets every request, as in Bun`, async () => {
+      h = serving({ routes: none, fetch: fallback });
+      ok(await h.open());
+      ok(await h.act({ routes: none, fetch: fallback }));
+      const r = ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/health")));
+      expect(json(r.out)).toMatchObject([{ kind: "response", status: 404, body: { text: "fallback" } }]);
+    });
+  }
 });

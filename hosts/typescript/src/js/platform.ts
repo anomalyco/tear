@@ -951,10 +951,17 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     });
   }
 
+  /** Bun matches `routes` before `fetch` and nothing here does, so they're refused, not skipped. */
+  private refuseRoutes(options: ServeOptions): void {
+    if (Object.keys(options.routes ?? {}).length === 0) return;
+    throw this.escape("Bun.serve routes", `${this.nodeName()}'s routes (not hooked: handle these paths in fetch instead)`);
+  }
+
   captureServe(options: unknown): unknown {
     const node = this.nodeName();
     const o = (options ?? {}) as ServeOptions;
     if (typeof o.fetch !== "function") throw this.escape("Bun.serve routes", `${node}'s routes without a fetch handler (not hooked)`);
+    this.refuseRoutes(o);
     if (this.handler !== null) throw new Error(`js(): node ${node} called Bun.serve twice`);
     const base = new URL(this.opened?.urls[node] ?? `http://${node}.tear.test`);
     const self = this;
@@ -973,6 +980,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         return Promise.resolve();
       },
       reload(next: ServeOptions) {
+        self.refuseRoutes(next);
         if (self.handler?.server === server && typeof next.fetch === "function") {
           self.handler = { kind: "bun", options: { ...(self.handler as { options: ServeOptions }).options, ...next }, server };
         }

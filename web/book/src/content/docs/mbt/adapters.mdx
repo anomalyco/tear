@@ -95,7 +95,7 @@ While a node runs, its traffic goes to tear:
 | `XMLHttpRequest` | the same |
 | `AbortSignal` on a request, a cancelled body | a `reset` message |
 | the `WebSocket` global, and Bun's `ws` module's named `WebSocket` export | `ws-open`, `ws-message`, `ws-close`; frames arrive whole and `bufferedAmount` is 0 |
-| `Bun.serve` (its `fetch` handler, and its `websocket` handlers with a stand-in `ServerWebSocket`: `send`, `close`, `data`, `subscribe`/`publish`, `server.upgrade()`) | the node's inbound side: delivered messages reach the handler; **no port is bound** |
+| `Bun.serve` (its `fetch` handler, and its `websocket` handlers with a stand-in `ServerWebSocket`: `send`, `close`, `data`, `subscribe`/`publish`, `server.upgrade()`) | the node's inbound side: delivered messages reach the handler; **no port is bound**. `routes` aren't matched: setting any fails the step as `unhooked-traffic` |
 | `http.createServer(handler).listen(…)` | the node's inbound side too: each delivered request reaches its `request` listeners as a synthetic `IncomingMessage` and `ServerResponse`, buffered or streamed |
 | the `ws` module's `WebSocketServer` | fires `connection` for each `ws-open` delivered to the node |
 | `Bun.spawn`, `node:child_process` `spawn`, `exec` and `execFile`, with [`spawn`](#subprocesses-spawn) set | a `request` to the spawn service, whose answer is the process's output and exit |
