@@ -1,4 +1,5 @@
 import { MASK64 } from "../core/prng.ts";
+import { copyShared } from "../engine/copy.ts";
 import { ChoiceSource } from "../engine/source.ts";
 import { Gen } from "./gen-core.ts";
 
@@ -99,11 +100,11 @@ export function drawBool(src: ChoiceSource, p = 0.5): boolean {
 }
 
 /**
- * Always `value`, drawing nothing (§4.7). Literal types are kept, so `constant("small")` is
+ * Always `value` (a copy each time, where `copyShared` can make one), drawing nothing (§4.7). Literal types are kept, so `constant("small")` is
  * `Gen<"small">` and can discriminate a union inside `gen.record`.
  */
 export function constant<const T>(value: T): Gen<T> {
-  return new Gen<T>(() => value);
+  return new Gen<T>(() => copyShared(value));
 }
 
 export interface BoolOptions {

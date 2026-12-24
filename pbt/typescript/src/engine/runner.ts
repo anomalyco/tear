@@ -7,6 +7,7 @@ import {
   errorMessageOf,
   extractFailureOrigin,
 } from "./context.ts";
+import { copyShared } from "./copy.ts";
 import { type CoverageResult, validateCoverage } from "./coverage.ts";
 import { FailureFile, resolveFailureDir } from "./failure-db.ts";
 import {
@@ -87,8 +88,8 @@ const NO_WORDS = new BigUint64Array(0);
 class PropertyDriver<Args extends unknown[]> {
   private readonly run: CoreRun;
   private readonly file: FailureFile;
-  /** Failing trials' arguments and errors; the core refers to them by index. */
-  private readonly kept: { readonly args: Args; readonly error: unknown }[] = [];
+  /** Failing trials' arguments, choices (none for an example) and errors; the core refers to them by index. */
+  private readonly kept: { readonly args: Args; readonly src: ChoiceSource | null; readonly error: unknown }[] = [];
   private usageError: unknown = undefined;
   private readonly t0 = performance.now();
   private readonly spec: PlainPropertySpec<Args>;
@@ -194,7 +195,7 @@ class PropertyDriver<Args extends unknown[]> {
       }
     }
     const cx = new TrialContextImpl();
-    const res = callProperty(this.spec.fn, args, cx);
+    const res = callProperty(this.spec.fn, src === null ? (args.map((a) => copyShared(a)) as Args) : args, cx);
     if (res instanceof Promise) return res.then((r) => this.called(r, args, src, cx, startedMs));
     this.called(res, args, src, cx, startedMs);
   }
@@ -209,7 +210,7 @@ class PropertyDriver<Args extends unknown[]> {
       this.usageError = res.error;
       outcome = { kind: "usage", message: res.error.message };
     } else {
-      const value = this.kept.push({ args, error: res.error }) - 1;
+      const value = this.kept.push({ args, src, error: res.error }) - 1;
       outcome = {
         kind: "failed",
         origin: extractFailureOrigin(res.error, this.cfg.propertyId),
@@ -258,6 +259,19 @@ class PropertyDriver<Args extends unknown[]> {
     throw err;
   }
 
+  /**
+   * The arguments a failing trial's body was given, drawn again from its choices as `regenerate`
+   * does: the body may have changed the ones it ran with.
+   */
+  private givenArgs({ args, src }: { readonly args: Args; readonly src: ChoiceSource | null }): Args {
+    if (src === null) return args;
+    try {
+      return drawAllArgs<Args>(this.spec.gens, ChoiceSource.forReplay(src.words()));
+    } catch {
+      return args; // The generators aren't repeatable, so the token doesn't replay either.
+    }
+  }
+
   private failureError(f: CoreFailure): unknown {
     if (f.kind === "usage") {
       if (f.label === "InvalidReplayToken") return new TokenDecodeError(f.message);
@@ -272,7 +286,7 @@ class PropertyDriver<Args extends unknown[]> {
       propertyTitle: cfg.propertyTitle,
       verdictLabel: f.label,
       seed: f.seed,
-      minimalArgs: kept?.args ?? example?.args,
+      minimalArgs: kept === undefined ? example?.args : this.givenArgs(kept),
       savedPath: f.savedTo,
       token: f.token,
       testCommand: cfg.testCommand,
@@ -303,7 +317,7 @@ class PropertyDriver<Args extends unknown[]> {
           f.example !== null ? "Explicit example #" + String(f.example + 1) + " failed: " + f.message : f.message,
         secondaryFailures: f.secondary.map((s) => ({
           origin: s.origin,
-          minimalArgs: this.kept[s.value]!.args,
+          minimalArgs: this.givenArgs(this.kept[s.value]!),
           token: s.token,
           errorMessage: s.message,
         })),

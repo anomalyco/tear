@@ -1,4 +1,5 @@
 import { SpanKind } from "../engine/atom.ts";
+import { copyShared } from "../engine/copy.ts";
 import { ChoiceSource } from "../engine/source.ts";
 import { array, bytes, char, dictionary, map, set, string, stringOf, uniqueArray } from "./collections.ts";
 import { date, url } from "./domain.ts";
@@ -92,7 +93,7 @@ export function constantFrom(...values: readonly unknown[]): Gen<unknown> {
   return new Gen<unknown>((src) => {
     const sp = src.beginSpan(SpanKind.Alt);
     try {
-      return items[Number(src.drawAtom(nBig, 0n))];
+      return copyShared(items[Number(src.drawAtom(nBig, 0n))]);
     } finally {
       src.endSpan(sp);
     }
