@@ -1,6 +1,6 @@
 ---
 name: tear
-description: Add tear tests to a project and read their failures. Property-based tests (@anomaly/tear/pbt in bun test/Vitest/Jest/node:test, tear-pbt in Rust, TearPBT in Swift) check a rule for every generated input. Model tests (tear test) drive a real app, a system of processes or a browser component through seeded sequences of actions, including concurrent rounds, to find state, concurrency and protocol bugs. Failures shrink to a minimal case and replay exactly from a tpbt1_ token. Use when asked to write a property or model test, when testing parsers, data structures or stateful/concurrent code, hunting races or flaky failures, or reproducing a tear replay token.
+description: Add tear tests to a project and read their failures. Property-based tests (@anomaly/tear/pbt in bun test/Vitest/Jest/node:test, tear-pbt in Rust, TearPBT in Swift) check a rule for every generated input. Model tests (tear test) drive a real app, a system of processes or a browser component through seeded sequences of actions, including concurrent rounds, to find state, concurrency and protocol bugs. Failures shrink to a minimal case and replay exactly from a tpbt1_ token. Use when asked to write a property or model test, when testing parsers, data structures or stateful/concurrent code, hunting races or flaky failures, running a multi-pass bug hunt, or reproducing a tear replay token.
 ---
 
 # tear
@@ -16,6 +16,26 @@ Don't write an exhaustive test first. Start small, see it work, and go deeper on
 - **Pass 1, a simple test.** One target, one host, two to four actions, one or two invariants, `maxSteps` around 10. For a property: one generator and one rule. Run it, plant a bug to prove it fails, replay the token, revert.
 - **Stop and report.** Tell the user what the test covers, that it passed (N runs), the planted bug it caught, and the replay command. Then ask whether to go deeper and what to add. If the user only asked you to write a test or a model, stop here: don't keep growing it on your own.
 - **Later passes, when asked** (or when the user asked you to hunt for bugs and pass 1 found nothing): add actions (edge operations, errors, cancellation, the next feature), add invariants, raise `maxSteps` and `--runs`, turn on `concurrency` and `--schedule random|pct`, stand in for an external service, or split the app into a system of hosts. One addition per pass, each run and reported.
+
+## Multi-pass campaigns
+
+When the user asks for a bug hunt, several passes, or a timeboxed effort rather than one test, settle these fields before Pass 1 and state the active choices in one short block:
+
+| Field | Choices | Default |
+|---|---|---|
+| Scope | Named modules or files, or a risk class (races, parsers, auth, API, UI, DB) | The 1 to 3 highest-risk stateful or concurrent targets found while reading the project |
+| Stop rule | A pass count, a wall-clock deadline, or a finite target list | 1 pass for a single test, 3 for an open-ended hunt; a finite list ends when every target is proven |
+| Layers | `auto`, or a subset of **Pick the layer** | The lightest layer that reaches each target's risk |
+| Intensity | `--runs`, `--max-steps`, `--seeds` | Pass 1 starts at `--runs 100` and `maxSteps` around 12; raise one step per pass |
+| Concurrency and schedule | `concurrency`, `--schedule` | `concurrency: 2` on async or shared-state code; `--schedule pct` when the host schedules its own tasks |
+| Finding handling | Report only, pin and export, or fix and verify | Report only unless the user asked for a fix or a regression pin |
+| Retention | Keep or discard campaign tests | Keep and wire the tests beside the project's existing test commands |
+
+- **Pass count:** run exactly the agreed passes, then stop. From pass 2, add `--keep-going` so every new failure identity is shrunk and collected (add `--quiet-runs <N>` on a single-host test to end a stalled batch). Change one dimension per pass: add edge actions or invariants, raise `maxSteps` or `--runs` or `--seeds`, widen `--concurrency` or `--schedule`, add fake-service failures (errors, timeouts, cut connections, partial streams), or split the app into a system, browser component, or database host. After each pass, report what changed, what ran, and what passed.
+- **Timebox:** run `date +%s` before every pass and stop when the deadline has passed or the time left cannot fit one pass. Bound each `tear test` with `--time <slice>` so one batch cannot run past the deadline. Do not end a timebox early because Pass 1 was green.
+- **Finite target list:** stop as soon as every listed target has a proven test. Do not invent extra targets to fill the remaining time.
+- **State for longer or parallel hunts:** keep `progress.md` (locked fields, deadline, pass history, confirmed findings with replay commands, next angles) and `cheatsheet.md` (build and run commands, environment flags) outside the repository, for example in `~/.tear-campaigns/<slug>/`. Do not commit them. Give parallel workers disjoint targets and the same locked fields.
+- **Coverage check:** after a green pass, read the report's `labels` and `coverage` fields; list labels that were never hit or fell short as gaps for the next pass.
 
 ## The loop (each pass)
 
@@ -185,6 +205,17 @@ This is the real output of the example above against a queue whose `claimNext` a
 - **Quickest:** temporarily break one line of the code under test (flip a `<` to `<=`, skip a check, drop a re-read), run, see the shrunk failure and token, replay it, then revert and see it pass. Never leave a planted bug in the code.
 - **Kept in the test:** declare `bug: "name"` in `test({...})` and have the host build the buggy variant when `ctx.bug === "name"`; `tear test FILE --plant-bug` runs it with the bug, `--fixed` without. Property tests use the first approach.
 - Keep generator ranges small (integers 0..10, a handful of keys, short lists) so boundaries and collisions come up often, and check the code's whole contract rather than one symptom.
+
+## Confirm and report findings
+
+A failure is a lead until it replays. Before you report a bug as confirmed, pin it, or call it fixed, verify the replay and read the exit code.
+
+- **Exit codes:** `0` pass, `1` failure found, `2` inconclusive or bounded, `3` usage, build, or infrastructure error. Never count `2` as a pass and never report `3` as an app bug.
+- **Model tests:** rerun the printed command with `--test <id> --replay <token> --twice`. Replay must report the same failure and exit 1; `--twice` must find identical exchanges on both runs. If it reports `diverged across replays`, something outside tear's control (wall clock, randomness, an unscheduled thread or socket) still affects the app: inject that dependency or omit it from `observe` and replies, and leave the finding unconfirmed until a replay is stable. If the run reports `stale token` because the test changed, run `tear test` again to mint a fresh token instead of trusting the old one.
+- **Property tests:** run the printed `PBT_REPLAY=tpbt2_…` command, which selects only that property. If it reports `FlakyFailure` or a different verdict, do not record a confirmed deterministic bug: move the uncontrolled work into a host or model test, or list it as unconfirmed. When the failure has no token (for example `FilterTooMuch` or `InsufficientCoverage`), use the printed replay seed line and treat the health check as the finding. To keep a minimal counterexample as a regression, pin it on the property with `.example(...)` (TypeScript) or the language's form from **Reading a property failure**.
+- **Before moving on:** in report-only mode leave app code unchanged and give the failure, shrunk steps or minimal counterexample, and exact replay command. With pin and export, use `tear pin` and `tear export --pins --runner <runner>` for a model failure. With fix and verify, fix the root cause, rerun the exact replay command and confirm it passes, rerun the wider batch, and keep the regression.
+- **Known bugs:** once a bug has an issue or a recorded token, mask its test path with `knownBug("name", { issue: "TICKET-1" })` so later passes explore past it (`--masks skip` is the default; `--masks run` makes it fail while you work on it). A mask never replaces a replayable report.
+- **Evidence and cleanup:** record a multi-host or UI failure with `--record DIR`, then inspect it with `tear view DIR --info --json`, `tear view DIR`, or `tear view DIR --video OUT.mp4`. Revert planted bugs, delete scratch files, and name any remaining temporary paths in the report.
 
 ## Rules that matter
 
