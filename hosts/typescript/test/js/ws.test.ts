@@ -1,10 +1,12 @@
 /** WebSockets in-band (plan §7.4, §14.2): the client `WebSocket`, `Bun.serve`'s handlers, and the `ws` shim. */
 import { afterEach, describe, expect, test } from "bun:test";
+import http from "node:http";
 import { js } from "../../src/js/index.ts";
 import { WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import type { Message } from "../../src/system/index.ts";
-import { drive, failed, json, ok } from "./helpers.ts";
+import { wrapWs } from "../../src/system/hooks.ts";
+import { drive, failed, json, msg, ok } from "./helpers.ts";
 
 let open: ReturnType<typeof drive>[] = [];
 afterEach(async () => {
@@ -378,6 +380,147 @@ describe("the ws package, shimmed", () => {
     await h.close();
     open = [];
     expect(mod.WebSocketServer.name).not.toBe("WsServer");
+  });
+
+  describe("the app's own connection checks don't run here, so they're refused, not skipped", () => {
+    const refused = (what: string) => `server: ws WebSocketServer to server's ${what} `;
+    /** A server whose `start` runs `setup`; an act runs what `setup` returned and swallows what it throws. */
+    const serving = (setup: () => unknown) =>
+      track(
+        drive(
+          js<unknown, unknown>({
+            runtime: builtins(),
+            start: setup,
+            act: (app) => {
+              try {
+                (app as () => void)();
+              } catch {}
+              return "ok";
+            },
+          }),
+          "server",
+        ),
+      );
+    const connect = (h: ReturnType<typeof drive>) => h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/"));
+
+    test("verifyClient fails the node as soon as it's set, though the app caught the error", async () => {
+      const h = serving(() => {
+        try {
+          new WsServer({ port: 8080, verifyClient: () => false });
+        } catch {}
+      });
+      const { error } = failed(await h.open());
+      expect(error.kind).toBe("unhooked-traffic");
+      expect(error.message).toStartWith(refused("verifyClient"));
+    });
+
+    for (const none of [undefined, null]) {
+      test(`verifyClient: ${none} checks nothing: the connection is accepted`, async () => {
+        const h = serving(() => new WsServer({ server: http.createServer().listen(8080), verifyClient: none }));
+        ok(await h.open());
+        expect(json(ok(await connect(h)).out)).toMatchObject([{ kind: "ws-accept" }]);
+      });
+    }
+
+    test("a connection for a noServer server fails the node, which still serves plain requests", async () => {
+      const seen: string[] = [];
+      const h = serving(() => {
+        const wss = new WsServer({ noServer: true });
+        wss.on("connection", () => seen.push("connection"));
+        const server = http.createServer((_req, res) => void res.end("plain"));
+        server.on("upgrade", () => seen.push("upgrade"));
+        server.listen(8080);
+      });
+      ok(await h.open());
+      const plain = ok(await h.deliver(msg.request("c/1", "c", "server", "GET", "http://server.tear.test/")));
+      expect(json(plain.out)).toMatchObject([{ kind: "response", status: 200, body: { text: "plain" } }]);
+      const { error, out } = failed(await connect(h));
+      expect(error.kind).toBe("unhooked-traffic");
+      expect(error.message).toStartWith(refused("upgrade listener"));
+      expect(json(out)).toEqual([]);
+      expect(seen).toEqual([]);
+    });
+
+    test("so does one for an upgrade listener that makes its WebSocketServer later", async () => {
+      const h = serving(() => {
+        const server = http.createServer();
+        server.on("upgrade", () => new WsServer({ noServer: true }).handleUpgrade());
+        server.listen(8080);
+      });
+      ok(await h.open());
+      const { error } = failed(await connect(h));
+      expect(error.kind).toBe("unhooked-traffic");
+      expect(error.message).toStartWith(refused("upgrade listener"));
+    });
+
+    for (const [when, add] of [
+      ["before", (server: http.Server, check: () => void) => [server.on("upgrade", check), new WsServer({ server })]],
+      ["after", (server: http.Server, check: () => void) => [new WsServer({ server }), server.on("upgrade", check)]],
+    ] as const) {
+      test(`an upgrade listener added ${when} a WebSocketServer on the same server fails the node, until it's removed`, async () => {
+        const server = () => http.createServer().listen(8080);
+        const h = serving(() => void add(server(), () => {}));
+        ok(await h.open());
+        const { error, out } = failed(await connect(h));
+        expect(error.kind).toBe("unhooked-traffic");
+        expect(error.message).toStartWith(refused("upgrade listener"));
+        expect(json(out)).toEqual([]);
+
+        const removed = serving(() => {
+          const s = server();
+          const check = () => {};
+          add(s, check);
+          s.off("upgrade", check);
+        });
+        ok(await removed.open());
+        expect(json(ok(await connect(removed)).out)).toMatchObject([{ kind: "ws-accept" }]);
+      });
+    }
+
+    test("an upgrade listener on another server doesn't count", async () => {
+      const h = serving(() => {
+        http.createServer().on("upgrade", () => {});
+        return new WsServer({ server: http.createServer().listen(8080) });
+      });
+      ok(await h.open());
+      expect(json(ok(await connect(h)).out)).toMatchObject([{ kind: "ws-accept" }]);
+    });
+
+    for (const name of ["shouldHandle", "handleUpgrade"]) {
+      test(`the app's own ${name}() fails the node when a client connects`, async () => {
+        const h = serving(() => Object.assign(new WsServer({ port: 8080 }), { [name]: () => false }));
+        ok(await h.open());
+        const { error } = failed(await connect(h));
+        expect(error.kind).toBe("unhooked-traffic");
+        expect(error.message).toStartWith(refused(`own ${name}()`));
+      });
+
+      test(`so does a subclass's ${name}(), as soon as it's made`, async () => {
+        const mod: Record<string, unknown> = { WebSocketServer: class extends WsServer {} };
+        wrapWs(mod);
+        const Base = mod["WebSocketServer"] as typeof WsServer;
+        class Plain extends Base {}
+        class Checked extends Base {}
+        Object.defineProperty(Checked.prototype, name, { value: () => false });
+        const plain = serving(() => new Plain({ port: 8080 }));
+        ok(await plain.open());
+        expect(json(ok(await connect(plain)).out)).toMatchObject([{ kind: "ws-accept" }]);
+        const { error } = failed(await serving(() => new Checked({ port: 8080 })).open());
+        expect(error.kind).toBe("unhooked-traffic");
+        expect(error.message).toContain(`a subclass's ${name}() `);
+      });
+    }
+
+    test("calling handleUpgrade() fails the node, though the app caught the error", async () => {
+      const h = serving(() => {
+        const wss = new WsServer({ noServer: true });
+        return () => wss.handleUpgrade();
+      });
+      ok(await h.open());
+      const { error } = failed(await h.act({}));
+      expect(error.kind).toBe("unhooked-traffic");
+      expect(error.message).toStartWith(refused("handleUpgrade()"));
+    });
   });
 
   test("wsModule() has ws's export shape", () => {

@@ -1050,11 +1050,16 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   captureWsServer(server: WsServer): void {
+    if (server.options.verifyClient) throw this.refuseCheck("verifyClient");
     this.wsShimServers.push(server);
   }
 
   releaseWsServer(server: WsServer): void {
     this.wsShimServers = this.wsShimServers.filter((s) => s !== server);
+  }
+
+  refuseCheck(check: string): SystemFailure {
+    return this.escape("ws WebSocketServer", `${this.nodeName()}'s ${check} (not hooked: it would never check a client)`);
   }
 
   // -------------------------------------------------------------------------------------------
@@ -1324,6 +1329,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const abort = new AbortController();
     const req = new Request(httpUrl, { method: "GET", headers, signal: abort.signal });
     const shim = this.wsShimServers.find((w) => w.accepts(new URL(httpUrl)));
+    const listens = () => this.handler?.kind === "node" && this.handler.server.listenerCount("upgrade") > 0;
+    const check = shim !== undefined ? shim.ownCheck() : listens() ? "upgrade listener" : null;
+    if (check !== null) throw this.refuseCheck(check);
     if (shim !== undefined) {
       await this.run(() => {
         const { handlers, bind } = wsServerHandlers();

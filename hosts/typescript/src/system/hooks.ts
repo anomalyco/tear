@@ -3856,7 +3856,7 @@ const WRAPPED_WS = new WeakSet<object>();
 export function wrapWs(m: Mod): void {
   if (WRAPPED_WS.has(m)) return;
   WRAPPED_WS.add(m);
-  const wrap = (key: string, make: (t: NetTarget) => ((args: unknown[]) => object) | undefined, api: string) => {
+  const wrap = (key: string, make: (t: NetTarget) => ((args: unknown[]) => object) | undefined, api: string, checks: readonly string[] = []) => {
     const Raw = m[key] as (new (...args: unknown[]) => object) | undefined;
     if (typeof Raw !== "function") return;
     const Wrapped = function (this: unknown, ...args: unknown[]) {
@@ -3866,6 +3866,9 @@ export function wrapWs(m: Mod): void {
       if (t !== null) {
         const f = make(t);
         if (f === undefined) throw t.escape(api, String(args[0] ?? "a server"));
+        // The stand-in isn't an instance of the app's subclass, so it would skip a check made there.
+        const own = checks.find((name) => new.target !== undefined && (new.target.prototype as Mod)[name] !== (Raw.prototype as Mod)[name]);
+        if (own !== undefined) throw t.escape(api, `a subclass's ${own}() (not hooked: it would never check a client)`);
         return f(args);
       }
       refuseOffTurn(c, api, String(args[0] ?? "a server"));
@@ -3895,8 +3898,8 @@ export function wrapWs(m: Mod): void {
       Object.setPrototypeOf(m, GuardedBase);
     }
   }
-  wrap("WebSocketServer", (t) => t.wsServer?.bind(t), "ws WebSocketServer");
-  wrap("Server", (t) => t.wsServer?.bind(t), "ws WebSocketServer");
+  wrap("WebSocketServer", (t) => t.wsServer?.bind(t), "ws WebSocketServer", ["shouldHandle", "handleUpgrade"]);
+  wrap("Server", (t) => t.wsServer?.bind(t), "ws WebSocketServer", ["shouldHandle", "handleUpgrade"]);
   wrap("WebSocket", (t) => t.wsClient?.bind(t), "ws WebSocket");
   const wsCtor = m["WebSocket"] as Mod | undefined;
   if (typeof wsCtor === "function") {

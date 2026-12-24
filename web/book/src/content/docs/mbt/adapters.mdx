@@ -97,7 +97,7 @@ While a node runs, its traffic goes to tear:
 | the `WebSocket` global, and Bun's `ws` module's named `WebSocket` export | `ws-open`, `ws-message`, `ws-close`; frames arrive whole and `bufferedAmount` is 0 |
 | `Bun.serve` (its `fetch` handler, and its `websocket` handlers with a stand-in `ServerWebSocket`: `send`, `close`, `data`, `subscribe`/`publish`, `server.upgrade()`) | the node's inbound side: delivered messages reach the handler; **no port is bound**. `routes` aren't matched: setting any fails the step as `unhooked-traffic` |
 | `http.createServer(handler).listen(…)` | the node's inbound side too: each delivered request reaches its `request` listeners as a synthetic `IncomingMessage` and `ServerResponse`, buffered or streamed |
-| the `ws` module's `WebSocketServer` | fires `connection` for each `ws-open` delivered to the node |
+| the `ws` module's `WebSocketServer` | fires `connection` for each `ws-open` delivered to the node. The app's own connection checks don't run, so the step fails as `unhooked-traffic` when a server sets `verifyClient`, and when a client connects to one with an `upgrade` listener (`noServer` included) or its own `shouldHandle` or `handleUpgrade` |
 | `Bun.spawn`, `node:child_process` `spawn`, `exec` and `execFile`, with [`spawn`](#subprocesses-spawn) set | a `request` to the spawn service, whose answer is the process's output and exit |
 | anything else that leaves the process: `node:net`, `node:tls`, `node:dgram`, `Bun.connect`, `Bun.listen`, `node:child_process` (all of it without `spawn`), `Bun.spawn` (without `spawn`), `Bun.spawnSync`, `Bun.$`, `node:worker_threads` | fails the step as `unhooked-traffic`, naming the API and destination |
 

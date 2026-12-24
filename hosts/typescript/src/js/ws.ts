@@ -453,6 +453,8 @@ export class WsSocket extends EventEmitter {
 export interface WsServerHost {
   captureWsServer(server: WsServer): void;
   releaseWsServer(server: WsServer): void;
+  /** The failure of a node whose app decides who connects in `check`, which never runs here. */
+  refuseCheck(check: string): Error;
 }
 
 /** The `ws` package's `WebSocketServer`, in-band: `connection` fires for each accepted `ws-open`. */
@@ -461,10 +463,10 @@ export class WsServer extends EventEmitter {
   readonly path: string | undefined;
   private readonly host: WsServerHost | null;
 
-  readonly options: { port?: number; server?: unknown; noServer?: boolean; path?: string; handleProtocols?: (protocols: Set<string>, req: unknown) => string | false };
+  readonly options: { port?: number; server?: unknown; noServer?: boolean; verifyClient?: unknown; path?: string; handleProtocols?: (protocols: Set<string>, req: unknown) => string | false };
 
   constructor(
-    options: { port?: number; server?: unknown; noServer?: boolean; path?: string; handleProtocols?: (protocols: Set<string>, req: unknown) => string | false } = {},
+    options: { port?: number; server?: unknown; noServer?: boolean; verifyClient?: unknown; path?: string; handleProtocols?: (protocols: Set<string>, req: unknown) => string | false } = {},
     callback?: () => void,
   ) {
     super();
@@ -481,6 +483,14 @@ export class WsServer extends EventEmitter {
   /** Whether this server takes a connection to `url`. */
   accepts(url: URL): boolean {
     return this.path === undefined || url.pathname === this.path;
+  }
+
+  /** The app's own say in who connects, if it has one. The server would accept without asking it. */
+  ownCheck(): string | null {
+    if (this.options.verifyClient) return "verifyClient";
+    for (const name of ["shouldHandle", "handleUpgrade"]) if (Object.hasOwn(this, name)) return `own ${name}()`;
+    const server = this.options.server;
+    return this.options.noServer || (server instanceof EventEmitter && server.listenerCount("upgrade") > 0) ? "upgrade listener" : null;
   }
 
   /** The protocol the server picks from the client's offer. */
@@ -513,7 +523,7 @@ export class WsServer extends EventEmitter {
   }
 
   handleUpgrade(): void {
-    throw new Error("tear's ws shim: handleUpgrade isn't needed in-band (connections arrive as ws-open)");
+    throw this.host!.refuseCheck("handleUpgrade()");
   }
 }
 
