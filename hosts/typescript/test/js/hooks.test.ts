@@ -1,5 +1,6 @@
 /** The shared global hook table: builtins(), effect() and js() compose (review-sys-s2 SF4, S2 B2). */
 import { afterEach, describe, expect, test } from "bun:test";
+import { createRequire } from "node:module";
 import { Effect, Layer } from "effect";
 import { js } from "../../src/js/index.ts";
 import { effect, effectHost } from "../../src/effect/index.ts";
@@ -28,6 +29,9 @@ const SLOTS: [object, string][] = [
   [globalThis, "WebSocket"],
   [globalThis, "XMLHttpRequest"],
   [globalThis, "Worker"],
+  [globalThis, "Blob"],
+  [globalThis, "File"],
+  [Blob.prototype, "constructor"],
   [Math, "random"],
   [globalThis.crypto, "randomUUID"],
   [globalThis.crypto, "getRandomValues"],
@@ -130,6 +134,23 @@ describe("holders share the table and the last one restores it", () => {
     expect(Date).toBe(raw.Date);
     expect("XMLHttpRequest" in globalThis).toBe(false);
     expect(Math.abs(Date.now() - raw.dateNow())).toBeLessThan(1000);
+  });
+
+  test("Blob and File stay apart, though Bun gives them one prototype", async () => {
+    const h = track(drive(plainHost(builtins()), "client"));
+    const nodeBuffer = createRequire(import.meta.url)("node:buffer") as { Blob: typeof Blob; File: typeof File };
+    const check = () => {
+      for (const c of [{ Blob, File }, nodeBuffer]) {
+        class Sub extends c.File {}
+        const [blob, file, sub] = [new c.Blob(["x"]), new c.File(["x"], "f"), new Sub(["x"], "s")];
+        expect([blob, file, sub].map((v) => [v instanceof c.Blob, v instanceof c.File, v instanceof Sub])).toEqual([[true, false, false], [true, true, false], [true, true, true]]);
+        expect(new (blob.constructor as typeof Blob)(["y"]).size).toBe(1);
+      }
+    };
+    ok(await h.open());
+    check();
+    ok(await h.close());
+    check();
   });
 
   test("process.kill is hooked while a trial is open and the original comes back after", async () => {

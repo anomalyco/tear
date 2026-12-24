@@ -1891,6 +1891,16 @@ function install(s: HookState): Saved[] {
     });
   }
 
+  // --- Blobs made from a file's blob.
+  for (const name of ["Blob", "File"] as const) {
+    const Raw = g[name] as BlobClass | undefined;
+    if (Raw === undefined) continue;
+    const Wrapped = blobClass(Raw);
+    // Bun's `File` shares `Blob`'s prototype, whose constructor is `Blob`.
+    if (Raw.prototype.constructor === Raw) set(Raw.prototype, "constructor", Wrapped);
+    set(globalThis, name, Wrapped);
+  }
+
   // --- The network: clients.
   const RawRequest = g["Request"] as typeof Request;
   const rawClone = RawRequest.prototype.clone;
@@ -3091,6 +3101,61 @@ function trackFileHandle(handle: unknown, byApp: boolean, pathArg?: unknown): un
   return handle;
 }
 
+/** The blobs that read a file: `fs.openAsBlob`'s, and those made from one. */
+const fileBlobs = new WeakSet<object>();
+
+/** A blob that reads a file: its reads count as local I/O, however its stream is consumed. */
+function trackBlob<T extends Blob>(blob: T): T {
+  fileBlobs.add(blob);
+  const own = (name: string, value: unknown) => Object.defineProperty(blob, name, { value, configurable: true, writable: true });
+  for (const name of ["arrayBuffer", "bytes", "text"] as const) {
+    const read = blob[name] as AnyFn | undefined;
+    if (typeof read === "function") own(name, () => trackLocalIo(read.call(blob) as Promise<unknown>));
+  }
+  const { slice, stream } = blob;
+  own("slice", (...args: Parameters<Blob["slice"]>) => trackBlob(slice.apply(blob, args)));
+  own("stream", () => {
+    const reader = stream.call(blob).getReader();
+    return new ReadableStream({
+      type: "bytes",
+      async pull(controller) {
+        const { done, value } = await trackLocalIo(reader.read());
+        if (!done) return controller.enqueue(value);
+        controller.close();
+        controller.byobRequest?.respond(0);
+      },
+      cancel: (reason) => reader.cancel(reason),
+    });
+  });
+  return blob;
+}
+
+type BlobClass = new (parts?: Iterable<unknown>, ...rest: unknown[]) => Blob;
+const blobClasses = new WeakMap<BlobClass, BlobClass>();
+
+/** `Blob` or `File`, whose instances made from a file's blob read that file too. One wrapper per class. */
+function blobClass(Raw: BlobClass): BlobClass {
+  const known = blobClasses.get(Raw);
+  if (known !== undefined) return known;
+  const Wrapped: BlobClass = new Proxy(Raw, {
+    construct(target, args: unknown[], newTarget) {
+      const [parts, ...rest] = args;
+      // Read once: the parts may be a generator.
+      const list = typeof parts === "object" && parts !== null && Symbol.iterator in parts ? [...(parts as Iterable<unknown>)] : null;
+      const blob = Reflect.construct(target, list === null ? args : [list, ...rest], newTarget === Wrapped ? target : newTarget) as Blob;
+      return list?.some((part) => fileBlobs.has(part as object)) ? trackBlob(blob) : blob;
+    },
+    get(target, prop, receiver) {
+      // On Bun only the class itself can tell a `File` from a `Blob`: they share a prototype.
+      if (prop === Symbol.hasInstance && receiver === Wrapped) return (value: unknown) => value instanceof target;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  blobClasses.set(Raw, Wrapped);
+  blobClasses.set(Wrapped, Wrapped);
+  return Wrapped;
+}
+
 /**
  * Callback-style `node:fs`: each call counts as local I/O on the node running until its callback
  * runs. A call on a descriptor counts only when the app opened it (`fs.open`, `fs.openSync`)
@@ -3099,6 +3164,12 @@ function trackFileHandle(handle: unknown, byApp: boolean, pathArg?: unknown): un
  * `read` and `close` (callback or promise) count too.
  */
 function wrapFs(fs: Mod): void {
+  const openAsBlob = fs["openAsBlob"];
+  if (typeof openAsBlob === "function") {
+    fs["openAsBlob"] = keepProps(function (this: unknown, ...args: unknown[]) {
+      return ((openAsBlob as AnyFn).apply(this, args) as Promise<Blob>).then(trackBlob);
+    }, openAsBlob as AnyFn);
+  }
   const s = state();
   for (const name of FS_CALLBACKS) {
     const original = fs[name];
@@ -4312,6 +4383,9 @@ export function wrapBuiltins(): void {
       };
       Object.defineProperty(WrappedSlowBuffer, "prototype", { value: RawSlowBuffer.prototype, writable: false });
       setModuleProp(bufMod, "SlowBuffer", WrappedSlowBuffer);
+    }
+    for (const name of ["Blob", "File"]) {
+      if (typeof bufMod[name] === "function") setModuleProp(bufMod, name, blobClass(bufMod[name] as BlobClass));
     }
   } catch {
     // node:buffer unavailable.

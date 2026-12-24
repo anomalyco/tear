@@ -638,12 +638,22 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
     writeFileSync(
       join(dir, "host.ts"),
       [
+        'import { Blob as NodeBlob } from "node:buffer";',
+        'import { openAsBlob, writeFileSync } from "node:fs";',
         'import { Effect, Layer } from "effect";',
         'import { HttpRouter, HttpServerResponse } from "effect/http";',
         `import { effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
         "const log: string[] = [];",
+        'writeFileSync("big.txt", "x".repeat(1_000_000));',
+        "const blob = (use: (b: Blob) => BodyInit) => Effect.promise(async () => HttpServerResponse.raw(new Response(use(await openAsBlob(\"big.txt\")))));",
         "const Routes = Layer.mergeAll(",
         '  HttpRouter.add("GET", "/plain", HttpServerResponse.text("hi")),',
+        '  HttpRouter.add("GET", "/blob", blob((b) => b)),',
+        '  HttpRouter.add("GET", "/slice", blob((b) => b.slice(0, 500_000))),',
+        '  HttpRouter.add("GET", "/tee", blob((b) => b.stream().tee()[0])),',
+        '  HttpRouter.add("GET", "/new-blob", blob((b) => new Blob(new Set([b, "end"])))),',
+        '  HttpRouter.add("GET", "/node-blob", blob((b) => new NodeBlob([b]) as Blob)),',
+        '  HttpRouter.add("GET", "/new-file", blob((b) => new Blob([new File([b], "big.txt")]))),',
         '  HttpRouter.add("GET", "/hang", Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void log.push("interrupted"))))),',
         '  HttpRouter.add("GET", "/weak", Effect.sync(() => HttpServerResponse.text(typeof new WeakRef({}).deref()))),',
         ");",
@@ -667,6 +677,18 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
     const h = httpEffectHost();
     okay(await h.open());
     expect(okay(await h.deliver(get("c1", "/plain"))).out).toMatchObject([{ kind: "response", status: 200, body: { text: "hi" } }]);
+    okay(await h.close());
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
+
+  test("answers a file's Blob whole: its reads are local I/O", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    const whole = { "/blob": 1_000_000, "/slice": 500_000, "/tee": 1_000_000, "/new-blob": 1_000_003, "/node-blob": 1_000_000, "/new-file": 1_000_000 };
+    for (const [path, size] of Object.entries(whole)) {
+      const { out } = okay(await h.deliver(get(`c${path}`, path)));
+      expect(out.map((m) => [m.kind, (m as { body?: { text: string } }).body?.text.length]), path).toEqual([["response", size]]);
+    }
     okay(await h.close());
     expect(await h.exit()).toBe(0);
   }, 30_000);
