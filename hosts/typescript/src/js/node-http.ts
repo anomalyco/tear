@@ -25,6 +25,8 @@ export interface HttpPort {
   unlisten(server: TearHttpServer): void;
   /** An adapter check failed (a response sent twice, …): the request fails with it. */
   check(id: string, detail: string): void;
+  /** Fails the node's current request with what a `request` listener threw, instead of an uncaught exception. */
+  fail(err: unknown): void;
 }
 
 type HeaderInput = string | readonly string[] | number;
@@ -563,10 +565,11 @@ export class TearHttpServer extends EventEmitter {
 
   /**
    * One delivered request, as a web handler: the `request` listeners get a synthetic
-   * `IncomingMessage` and `ServerResponse`; the promise settles when the response head is sent.
+   * `IncomingMessage` and `ServerResponse`; the promise resolves when the response head is sent.
+   * What a listener throws is the node's uncaught exception, not an answer.
    */
   handle(conn: string, req: Request): Promise<Response> {
-    return new Promise<Response>((resolve, reject) => {
+    return new Promise<Response>((resolve) => {
       const u = new URL(req.url);
       const msg = incoming({ method: req.method, url: u.pathname + u.search, headers: req.headers });
       (msg.socket as { encrypted: boolean }).encrypted = this.module === "node:https";
@@ -590,7 +593,7 @@ export class TearHttpServer extends EventEmitter {
         }
         this.emit("request", msg, res);
       } catch (err) {
-        reject(err);
+        this.port.fail(err);
       }
     });
   }

@@ -335,6 +335,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         if (this.handler?.kind === "node" && this.handler.server === server) this.handler = null;
       },
       check: (id, detail) => this.checkFailed(id as HttpCheck, detail),
+      fail: (err) => this.lateFailures.push(err),
     };
     const service = options.spawn;
     if (service !== undefined) this.spawn = (api, args, destination) => this.spawnVia(service, api, args, destination);
@@ -1276,11 +1277,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const ran = await this.run(async () => {
       let res: unknown;
       if (handler.kind === "node") {
-        try {
-          res = await handler.server.handle(m.conn, req);
-        } catch (err) {
-          res = new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 });
-        }
+        res = await handler.server.handle(m.conn, req);
       } else {
         const { options, server } = handler;
         try {

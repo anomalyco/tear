@@ -253,7 +253,7 @@ describe("XMLHttpRequest through the switch", () => {
   });
 });
 
-type Mode = "buffered" | "sse" | "twice" | "destroy" | "hang";
+type Mode = "buffered" | "sse" | "twice" | "destroy" | "throw" | "end-throw" | "hang";
 
 /** A plain node:http server: buffered JSON, an SSE stream, and the planted adapter-check bugs. */
 function nodeServer(opts: { checks?: false } = {}) {
@@ -290,6 +290,11 @@ function nodeServer(opts: { checks?: false } = {}) {
           res.write("data: x\n\n");
           setTimeout(() => res.destroy(), 0);
           return;
+        }
+        if (mode === "throw") throw new TypeError("handler bug");
+        if (mode === "end-throw") {
+          res.end("answered");
+          throw new TypeError("late handler bug");
         }
         // "hang": never answers, waiting on nothing.
       });
@@ -338,6 +343,22 @@ describe("node:http servers, captured", () => {
     ]);
     expect(json(ok(await h.act({ kind: "push" })).out)).toEqual([{ conn: "client/0", from: "server", to: "client", kind: "chunk", body: { text: "data: more\n\n" } }]);
     expect(json(ok(await h.act({ kind: "end" })).out)).toEqual([{ conn: "client/0", from: "server", to: "client", kind: "end" }]);
+  });
+
+  test("a handler that throws fails the node, as its uncaught exception would: no 500 goes out, unlike Bun.serve", async () => {
+    const h = nodeServer();
+    ok(await h.open());
+    const r = failed(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/throw")));
+    expect(r.error).toEqual({ kind: "defect", message: "TypeError: handler bug", stack: expect.stringContaining("node-http.test.ts:") });
+    expect(json(r.out)).toEqual([]);
+  });
+
+  test("a handler that throws after it answered fails the node too", async () => {
+    const h = nodeServer();
+    ok(await h.open());
+    const r = failed(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/end-throw")));
+    expect(r.error.message).toBe("TypeError: late handler bug");
+    expect(json(r.out)).toMatchObject([{ kind: "response", status: 200, body: { text: "answered" } }]);
   });
 });
 

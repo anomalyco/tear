@@ -118,6 +118,26 @@ describe("js(): Bun.serve is captured as the node's inbound side", () => {
     expect(json(r.out)).toMatchObject([{ kind: "response", status: 500 }]);
   });
 
+  test("a handler that throws synchronously answers 500 too, unlike node:http", async () => {
+    const h = (current = drive(
+      js<null>({
+        runtime: builtins(),
+        start: () => {
+          Bun.serve({
+            fetch: () => {
+              throw new Error("handler bug");
+            },
+          });
+          return null;
+        },
+      }),
+      "server",
+    ));
+    ok(await h.open());
+    const r = ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/")));
+    expect(json(r.out)).toMatchObject([{ kind: "response", status: 500 }]);
+  });
+
   test("an SSE stream: response stream:true, then every write of a turn merged into one chunk; an idle stream stays quiet", async () => {
     const h = (current = server());
     ok(await h.open());
