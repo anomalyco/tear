@@ -12,7 +12,9 @@ const realGlobal = globalThis;
 const realProcess = process;
 
 interface Snapshot {
-  readonly globals: ReadonlyMap<PropertyKey, PropertyDescriptor | undefined>;
+  readonly keys: readonly PropertyKey[];
+  /** `keys`' descriptors, by index. */
+  readonly descriptors: readonly PropertyDescriptor[];
   readonly env: NodeJS.ProcessEnv;
   readonly envDescriptor: PropertyDescriptor;
   readonly envCopy: Map<string, string>;
@@ -36,7 +38,7 @@ export function markTearListener(fn: Function): void {
   (fn as unknown as Record<symbol, true>)[TEAR_LISTENER] = true;
 }
 
-export function isTearKey(key: PropertyKey): boolean {
+function isTearKey(key: PropertyKey): boolean {
   return typeof key === "symbol" && (Symbol.keyFor(key)?.startsWith("@tear/") ?? false);
 }
 
@@ -55,57 +57,47 @@ function isOnceWrapper(fn: Function): boolean {
   return "listener" in fn;
 }
 
-export function sameDescriptor(a: PropertyDescriptor, b: PropertyDescriptor): boolean {
-  if (a.configurable !== b.configurable || a.enumerable !== b.enumerable) return false;
-  const aData = "value" in a || "writable" in a;
-  const bData = "value" in b || "writable" in b;
-  if (aData !== bData) return false;
-  if (aData) return a.writable === b.writable && Object.is(a.value, b.value);
-  return Object.is(a.get, b.get) && Object.is(a.set, b.set);
+/** A data descriptor has no `get` or `set`, and an accessor no `value` or `writable`: each reads as undefined. */
+function sameDescriptor(a: PropertyDescriptor, b: PropertyDescriptor): boolean {
+  return (
+    Object.is(a.value, b.value) &&
+    a.get === b.get &&
+    a.set === b.set &&
+    a.writable === b.writable &&
+    a.enumerable === b.enumerable &&
+    a.configurable === b.configurable
+  );
 }
 
 function takeSnapshot(): Snapshot {
-  const globals = new Map<PropertyKey, PropertyDescriptor | undefined>();
-  for (const key of Reflect.ownKeys(realGlobal)) {
-    if (!isTearKey(key)) globals.set(key, Object.getOwnPropertyDescriptor(realGlobal, key));
-  }
+  const keys = Reflect.ownKeys(realGlobal);
+  const descriptors = keys.map((key) => Object.getOwnPropertyDescriptor(realGlobal, key)!);
   const env = realProcess.env;
   const envCopy = new Map<string, string>();
-  for (const [key, value] of Object.entries(env)) if (value !== undefined) envCopy.set(key, value);
+  // Read by key: `Object.entries` takes twice as long on Node's `process.env`.
+  for (const key of Object.keys(env)) envCopy.set(key, env[key]!);
   const listeners = new Map<EventName, readonly Function[]>();
-  for (const event of realProcess.eventNames()) listeners.set(event, [...(realProcess.rawListeners(event) as Function[])]);
+  for (const event of realProcess.eventNames()) listeners.set(event, realProcess.rawListeners(event) as Function[]);
   const envDescriptor = Object.getOwnPropertyDescriptor(realProcess, "env")!;
   const emitDescriptor = Object.getOwnPropertyDescriptor(realProcess, "emit");
-  return { globals, env, envDescriptor, envCopy, listeners, emitDescriptor };
+  return { keys, descriptors, env, envDescriptor, envCopy, listeners, emitDescriptor };
 }
 
-function restoreGlobals(snapshot: Snapshot): void {
-  for (const key of Reflect.ownKeys(realGlobal)) {
-    if (isTearKey(key) || snapshot.globals.has(key)) continue;
-    try {
-      Reflect.deleteProperty(realGlobal, key);
-    } catch {
-      // A non-configurable property the app added stays.
-    }
+function restoreGlobals({ keys, descriptors }: Snapshot): void {
+  const now = Reflect.ownKeys(realGlobal);
+  if (now.length !== keys.length || now.some((key, i) => key !== keys[i])) {
+    const known = new Set(keys);
+    // A non-configurable property the app added stays: `deleteProperty` returns false for it.
+    for (const key of now) if (!known.has(key) && !isTearKey(key)) Reflect.deleteProperty(realGlobal, key);
   }
-  for (const [key, wanted] of snapshot.globals) {
-    if (wanted === undefined) continue;
-    const current = Object.getOwnPropertyDescriptor(realGlobal, key);
-    if (current !== undefined && sameDescriptor(current, wanted)) continue;
-    try {
-      Object.defineProperty(realGlobal, key, wanted);
-    } catch {
-      // A non-configurable property that can't be redefined stays as the app left it.
-    }
+  for (let i = 0; i < keys.length; i++) {
+    const current = Object.getOwnPropertyDescriptor(realGlobal, keys[i]!);
+    if (current !== undefined && sameDescriptor(current, descriptors[i]!)) continue;
+    // Likewise for one the app made non-configurable: `defineProperty` returns false.
+    Reflect.defineProperty(realGlobal, keys[i]!, descriptors[i]!);
   }
-  // Node's `process` global is an accessor whose descriptor doesn't change when replaced.
-  if (realGlobal.process !== realProcess) {
-    try {
-      (realGlobal as unknown as { process: unknown }).process = realProcess;
-    } catch {
-      // A non-writable process binding stays as the app left it.
-    }
-  }
+  // Node's `process` global is an accessor whose descriptor doesn't change when it's replaced.
+  if (realGlobal.process !== realProcess) Reflect.set(realGlobal, "process", realProcess);
 }
 
 function restoreEnv(snapshot: Snapshot): void {

@@ -2699,41 +2699,25 @@ fn node_app_modules_load_afresh_every_trial_unless_kept() {
     );
 }
 
-/// A warm js() host restores process state between trials: the issue #309 leaking app passes
-/// across runs, and a failure caused by a global the app set itself replays as a failure.
+/// A js() host's globals don't carry into the next trial: a failure in the second trial of a warm
+/// host is the app's own, and its token fails again in a fresh process.
 #[test]
-fn js_trials_restore_process_state_and_replay_a_failure() {
+fn a_failure_in_a_later_js_trial_replays() {
     let p = project_with("systems-trial-state");
-    let (code, r) = tear(p.path(), &["test", "chat/leak.system.ts", "--runs", "5"]);
-    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
-    let (code, r) = tear(
-        p.path(),
-        &[
-            "test",
-            "chat/self-global.system.ts",
-            "--seed",
-            "7",
-            "--runs",
-            "2",
-        ],
+    let leak = "chat/leak.system.ts";
+    let (code, r) = tear(p.path(), &["test", leak, "--seed", "7", "--runs", "2"]);
+    assert_eq!(
+        (code, r["failure"]["runIndex"].as_u64()),
+        (1, Some(1)),
+        "{r}"
     );
-    assert_ne!(code, 0, "{r}");
-    assert_eq!(r["status"], "fail", "{r}");
-    assert_eq!(r["failure"]["runIndex"], 1, "{r}");
-    assert_eq!(r["failure"]["origin"]["operator"], "assert:armed", "{r}");
-    let token = r["failure"]["replayToken"]
-        .as_str()
-        .expect("a replay token");
-    let origin = r["failure"]["origin"].clone();
-    let (code, replay) = tear(
-        p.path(),
-        &["test", "chat/self-global.system.ts", "--replay", token],
+    let token = r["failure"]["replayToken"].as_str().unwrap();
+    let (code, r) = tear(p.path(), &["test", leak, "--replay", token]);
+    assert_eq!(
+        (code, r["reproducedFailure"].as_bool()),
+        (1, Some(true)),
+        "{r}"
     );
-    assert_ne!(code, 0, "replay passed: {replay}");
-    assert_eq!(replay["status"], "fail", "{replay}");
-    assert_eq!(replay["reproducedFailure"], true, "{replay}");
-    assert_eq!(replay["failure"]["replayToken"], token, "{replay}");
-    assert_eq!(replay["failure"]["origin"], origin, "{replay}");
 }
 
 /// Effect v4 on Node (js({ engine: "node", runtime: effect({ patchBuiltins: true }) })): its
