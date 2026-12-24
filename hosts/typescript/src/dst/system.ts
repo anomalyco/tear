@@ -1287,7 +1287,8 @@ class SystemSessionImpl implements DstSystemSession {
         const goneNodes = new Set<string>([...host.decl.nodes, ...created]);
         for (const n of host.decl.nodes) this.sw.cut(n, undefined, true);
         this.interruptPending((n) => goneNodes.has(n), 'host "' + hostName + '" was restarted');
-        const hostSeed = deriveHostSeed(this.seed, hostName, this.stepIndex);
+        // `beginStep` has already counted this step; the engine derives the seed from its 0-based index.
+        const hostSeed = deriveHostSeed(this.seed, hostName, this.stepIndex - 1);
         host.restarts += 1;
         const vpid = 10_000n + ((host.baseVpid - 10_000n + BigInt(host.restarts)) % 50_000n);
         if (host.respawn) {

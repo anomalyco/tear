@@ -932,6 +932,30 @@ describe("openSystem() env.advance", () => {
   });
 });
 
+describe("openSystem() restart", () => {
+  const randomSystem = path.join(import.meta.dir, "fixtures/random.system.ts");
+
+  test("a restarted host draws the random values it drew in tear test", async () => {
+    // The snapshots `tear test random.system.ts --runs 1 --seed 7 --record` writes for these steps.
+    const a1 = { random: 0.5989308411511899, uuid: "1057f272-f826-48e4-aaae-d2bf1f39d7c4" };
+    const a2 = { random: 0.23437049984603042, uuid: "214b103a-ca21-4e24-b2fa-eccec4cd768c" };
+    const b0 = { random: 0.30038828955822516, uuid: "cbedea55-2a68-45f3-839b-eaa1ed8d605f" };
+    const b1 = { random: 0.8015691305719365, uuid: "d780ff77-6666-43e2-8463-9c674f0ddb41" };
+    const sys = await openSystem(randomSystem, { seed: 7n });
+    try {
+      await sys.restart("a");
+      expect(await sys.observe()).toEqual({ a: a1, b: b0 });
+      await sys.advance({ ms: 5 });
+      await sys.restart("b");
+      expect(await sys.observe()).toEqual({ a: a1, b: b1 });
+      await sys.restart("a");
+      expect(await sys.observe()).toEqual({ a: a2, b: b1 });
+    } finally {
+      await sys.close();
+    }
+  });
+});
+
 describe("openSystem() integration on examples/two-host-race/chat.system.ts (non-browser)", () => {
   const twoHostSystem = path.join(REPO_ROOT, "examples/two-host-race/chat.system.ts");
 
