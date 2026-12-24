@@ -91,8 +91,8 @@ While a node runs, its traffic goes to tear:
 | The app uses | Becomes |
 |---|---|
 | `fetch` to a peer or fake service | a `request` message; the response (whole or streamed, SSE included) arrives as `response`, `chunk` and `end` messages. Each redirect it follows is a `request` of its own, and `content-encoding` is decoded, as on the engine |
-| `node:http` and `node:https` `request`/`get` | the same, as a `ClientRequest` whose `IncomingMessage` streams the response |
-| `XMLHttpRequest` | the same |
+| `node:http` and `node:https` `request`/`get` | the same messages, as a `ClientRequest` whose `IncomingMessage` streams the response. Redirects and compressed bodies stay as they were sent; only a `HEAD` response's body is dropped |
+| `XMLHttpRequest` | the same as `fetch` |
 | `AbortSignal` on a request, a cancelled body | a `reset` message |
 | the `WebSocket` global, and Bun's `ws` module's named `WebSocket` export | `ws-open`, `ws-message`, `ws-close`, and `ws-ping`/`ws-pong` control pings (optional payload up to 125 bytes, echoed); a peer answers a ping while its link is up, but not while held or cut. Frames arrive whole and `bufferedAmount` is 0 |
 | `Bun.serve` (its `fetch` handler, and its `websocket` handlers with a stand-in `ServerWebSocket`: `send`, `close`, `data`, `subscribe`/`publish`, `server.upgrade()`) | the node's inbound side: delivered messages reach the handler; **no port is bound**. `routes` aren't matched: setting any fails the step as `unhooked-traffic` |

@@ -15,7 +15,7 @@ export interface Answer {
 
 const text = (s: string) => new TextEncoder().encode(s);
 const encode: Record<string, (b: Uint8Array<ArrayBuffer>) => Uint8Array> = {
-  gzip: zlib.gzipSync, deflate: zlib.deflateSync, br: zlib.brotliCompressSync, zstd: zlib.zstdCompressSync, unknown: (b) => b,
+  gzip: zlib.gzipSync, deflate: zlib.deflateSync, identity: (b) => b, br: zlib.brotliCompressSync, zstd: zlib.zstdCompressSync, unknown: (b) => b,
 };
 
 /** The first 20 bytes of "hello", 100 times, gzipped: fixed, as Bun and Node compress it differently. */
@@ -36,6 +36,7 @@ export function answerTo(method: string, href: string, headers: Record<string, u
     for (const name of names) body = new Uint8Array(encode[name]!(body));
     return { status: 200, headers: { "content-encoding": names.join(", ") }, body };
   }
+  if (kind === "raw") return { status: 200, headers: { "content-encoding": "deflate" }, body: new Uint8Array(zlib.deflateRawSync("hello")) };
   if (kind === "bad") return { status: 200, headers: { "content-encoding": "gzip" }, body: text("not gzip") };
   if (kind === "empty") return { status: 200, headers: { "content-encoding": "gzip" }, body: text("") };
   if (kind === "cut") return { status: 200, headers: { "content-encoding": "gzip" }, body: cutGzip };
@@ -47,7 +48,10 @@ const login = { method: "POST", body: "hi", headers: { authorization: "Bearer t"
 /** Not `Blob.stream()`: Bun can send that one again. */
 const stream = () => new ReadableStream({ start: (c) => (c.enqueue(text("hi")), c.close()) });
 
-type Case = [path: string, init?: () => RequestInit, asRequest?: boolean];
+const streamed = () => ({ method: "POST", body: stream(), duplex: "half" }) as RequestInit;
+
+/** `via` makes the `Request` to fetch; without it, `fetch` gets the URL and the options. */
+type Case = [path: string, init?: () => RequestInit, via?: (req: Request) => Request];
 export const cases: Record<string, Case> = {
   ...Object.fromEntries([301, 302, 303, 307, 308].map((s): [string, Case] => [`POST ${s}`, [`/${s}?to=/final`, () => login]])),
   "PUT 302": ["/302?to=/final", () => ({ ...login, method: "PUT" })],
@@ -55,21 +59,32 @@ export const cases: Record<string, Case> = {
   "HEAD 303": ["/303?to=/final", () => ({ method: "HEAD" })],
   "to another origin": ["/307?to=OTHER/final", () => login],
   "a relative location": ["/302?to=final%3Fq%3D1"],
-  "a streamed body, resent": ["/307?to=/final", () => ({ method: "POST", body: stream(), duplex: "half" }) as RequestInit],
-  "a streamed body, dropped": ["/303?to=/final", () => ({ method: "POST", body: stream(), duplex: "half" }) as RequestInit],
-  "a Request": ["/307?to=/final", () => login, true],
+  "a streamed body, resent": ["/307?to=/final", streamed],
+  "a streamed body, dropped": ["/303?to=/final", streamed],
+  "a Request": ["/307?to=/final", () => login, (r) => r],
+  "a Request's clone": ["/307?to=/final", () => login, (r) => r.clone()],
+  "a streamed Request": ["/307?to=/final", streamed, (r) => r],
+  "a streamed Request, dropped": ["/303?to=/final", streamed, (r) => r],
+  "a streamed Request's clone": ["/307?to=/final", streamed, (r) => r.clone()],
+  "a streamed Request's copy": ["/307?to=/final", streamed, (r) => new Request(r)],
+  "a streamed Request, another body": ["/307?to=/final", streamed, (r) => new Request(r, { body: "hi" })],
   "300 isn't followed": ["/300?to=/final"],
   "no location": ["/302"],
   "redirect: manual": ["/302?to=/final", () => ({ redirect: "manual" })],
-  "redirect: manual on a Request": ["/302?to=/final", () => ({ redirect: "manual" }), true],
+  "redirect: manual on a Request": ["/302?to=/final", () => ({ redirect: "manual" }), (r) => r],
   "redirect: error": ["/302?to=/final", () => ({ redirect: "error" })],
+  "redirect: error, no location": ["/302", () => ({ redirect: "error" })],
+  "an empty location": ["/302?to="],
+  "GET 303": ["/303?to=/final", () => ({ headers: login.headers })],
   "not HTTP": ["/302?to=ftp://server/"],
   "an invalid location": ["/302?to=http://%5B"],
   "20 redirects": ["/n/20"],
   "21 redirects": ["/n/21"],
   "126 redirects": ["/n/126"],
   "127 redirects": ["/n/127"],
-  ...Object.fromEntries(["gzip", "deflate", "br", "zstd", "gzip,br", "unknown", "unknown,gzip", "gzip,unknown"].map((e): [string, Case] => [e, [`/enc/${e}`]])),
+  ...Object.fromEntries(["gzip", "deflate", "br", "zstd", "gzip,br", "identity", "gzip,identity", "identity,gzip", "gzip,identity,br", "unknown", "unknown,gzip", "gzip,unknown"].map((e): [string, Case] => [e, [`/enc/${e}`]])),
+  "raw deflate": ["/raw"],
+  "decompress: false": ["/enc/gzip", () => ({ decompress: false }) as RequestInit],
   "HEAD gzip": ["/enc/gzip", () => ({ method: "HEAD" })],
   "a broken gzip body": ["/bad"],
   "an empty gzip body": ["/empty"],
@@ -79,11 +94,11 @@ export const cases: Record<string, Case> = {
 };
 
 async function run(name: string, base: string, other: string): Promise<unknown> {
-  const [path, init, asRequest] = cases[name]!;
+  const [path, init, via] = cases[name]!;
   const url = base + path.replace("OTHER", encodeURIComponent(other));
   const plain = (s: string | null) => s?.replace(base, "").replace(other, "OTHER");
   try {
-    const res = await (asRequest === true ? fetch(new Request(url, init?.())) : fetch(url, init?.()));
+    const res = await (via === undefined ? fetch(url, init?.()) : fetch(via(new Request(url, init?.()))));
     const copy = res.clone();
     const read = (r: Response) => r.text().catch((err: Error) => ({ failed: err.name }));
     return {

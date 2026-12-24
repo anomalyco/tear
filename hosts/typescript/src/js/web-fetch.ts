@@ -5,37 +5,44 @@
  */
 import type { Transform } from "node:stream";
 import zlib from "node:zlib";
-import { trackLocalIo } from "../system/hooks.ts";
+import { hasStreamBody, trackLocalIo } from "../system/hooks.ts";
 
 /** Sends one request; `onBody` gets the body it went out with. */
 export type Exchange = (req: Request, onBody: (body: Uint8Array | null) => void) => Promise<Response>;
 
 const onBun = process.versions["bun"] !== undefined;
+/** Before 1.5, Bun kept the fragment in a response's `url`, and refused a compressed body cut short. */
+const onOldBun = onBun && Bun.semver.satisfies(Bun.version, "<1.5.0");
 /** How many redirects each engine's `fetch` follows. */
 const MAX_REDIRECTS = onBun ? 126 : 20;
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
 
-/** `replayable`: a redirect that keeps the body can send it again (a stream was read once). */
-export async function webFetch(first: Request, replayable: boolean, exchange: Exchange): Promise<Response> {
+/** `decompress` is Bun's own option. */
+export async function webFetch(first: Request, decompress: boolean, exchange: Exchange): Promise<Response> {
   let req = first;
   let body: Uint8Array | null = null;
   for (let redirects = 0; ; redirects++) {
     const res = await exchange(req, (sent) => (body = sent));
-    const location = REDIRECT.has(res.status) ? res.headers.get("location") : null;
-    if (!location || first.redirect === "manual") return answer(res, req, redirects > 0);
+    if (!REDIRECT.has(res.status)) return answer(res, req, redirects > 0, decompress);
+    if (first.redirect === "error") {
+      void res.body?.cancel();
+      throw new TypeError(`fetch failed: unexpected redirect (${res.status})`);
+    }
+    const location = res.headers.get("location");
+    // Bun answers with a redirect to nowhere; Node follows it, to the same URL.
+    if (location === null || (onBun && location === "") || first.redirect === "manual") return answer(res, req, redirects > 0, decompress);
     void res.body?.cancel();
-    if (first.redirect === "error") throw new TypeError(`fetch failed: unexpected redirect to ${location}`);
     if (redirects === MAX_REDIRECTS) throw new TypeError("fetch failed: redirect count exceeded");
     const url = URL.parse(location, req.url);
     if (url === null) throw new TypeError(`fetch failed: invalid redirect to ${location}`);
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new TypeError(`fetch failed: redirect to ${url.href}, not HTTP(S)`);
     const headers = new Headers(req.headers);
     let method = req.method;
-    if (res.status === 303 ? method !== "HEAD" : res.status < 303 && method === "POST") {
+    if (res.status === 303 ? method !== "GET" && method !== "HEAD" : res.status < 303 && method === "POST") {
       method = "GET";
       body = null;
       for (const name of ["content-encoding", "content-language", "content-length", "content-location", "content-type"]) headers.delete(name);
-    } else if (body !== null && !replayable) {
+    } else if (body !== null && hasStreamBody(first)) {
       throw new TypeError("fetch failed: a streamed body can't be sent again to a redirect");
     }
     if (url.origin !== new URL(req.url).origin) {
@@ -46,9 +53,9 @@ export async function webFetch(first: Request, replayable: boolean, exchange: Ex
 }
 
 /** The app's response: decoded, and with the `url` and `redirected` its constructor can't set. */
-function answer(res: Response, req: Request, redirected: boolean): Response {
-  const url = onBun ? req.url : req.url.replace(/#.*/s, "");
-  const decoders = res.body === null ? [] : decodersOf(res.headers.get("content-encoding"));
+function answer(res: Response, req: Request, redirected: boolean, decompress: boolean): Response {
+  const url = onOldBun ? req.url : req.url.replace(/#.*/s, "");
+  const decoders = res.body === null || !decompress ? [] : decodersOf(res.headers.get("content-encoding"));
   if (decoders.length === 0) return located(res, url, redirected);
   const body = decoders.reduce(decoded, res.body!);
   return located(new Response(body, { status: res.status, headers: res.headers }), url, redirected);
@@ -63,26 +70,31 @@ function located(res: Response, url: string, redirected: boolean): Response {
   });
 }
 
+/** Makes the stream that undoes one encoding, given the body's first bytes. */
+type Decoder = (first: Uint8Array) => Transform;
+
 /** What undoes `content-encoding`, last applied first; nothing if any of it is unknown, as on the engines. */
-function decodersOf(encoding: string | null): (() => Transform)[] {
-  const names = (encoding ?? "").toLowerCase().split(",").map((name) => name.trim()).reverse();
-  // Bun undoes a single encoding only.
+function decodersOf(encoding: string | null): Decoder[] {
+  const listed = (encoding ?? "").toLowerCase().split(",").map((name) => name.trim()).reverse();
+  // Bun undoes a single encoding only, besides `identity`, which Node doesn't know.
+  const names = onBun ? listed.filter((name) => name !== "identity") : listed;
   if (onBun && names.length > 1) return [];
   const decoders = names.map(decoderOf);
-  return decoders.includes(undefined) ? [] : (decoders as (() => Transform)[]);
+  return decoders.includes(undefined) ? [] : (decoders as Decoder[]);
 }
 
-function decoderOf(name: string): (() => Transform) | undefined {
-  // Node takes a body cut short as it is; on Bun it's an error.
-  const flush = onBun ? {} : { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
+function decoderOf(name: string): Decoder | undefined {
+  // A body cut short is taken as it is.
+  const flush = onOldBun ? {} : { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
   switch (name) {
     case "gzip":
     case "x-gzip":
       return () => zlib.createGunzip(flush);
     case "deflate":
-      return () => zlib.createInflate(flush);
+      // Raw or with zlib's header, which has 8 in its first byte's low half.
+      return (first) => ((first[0]! & 0x0f) === 8 ? zlib.createInflate(flush) : zlib.createInflateRaw(flush));
     case "br":
-      return () => zlib.createBrotliDecompress(onBun ? {} : { finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH });
+      return () => zlib.createBrotliDecompress(onOldBun ? {} : { finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH });
     case "zstd":
       return typeof zlib.createZstdDecompress === "function" ? () => zlib.createZstdDecompress() : undefined;
     default:
@@ -91,15 +103,15 @@ function decoderOf(name: string): (() => Transform) | undefined {
 }
 
 /** `body` through one decoder, each part as it arrives. */
-function decoded(body: ReadableStream<Uint8Array>, create: () => Transform): ReadableStream<Uint8Array> {
+function decoded(body: ReadableStream<Uint8Array>, create: Decoder): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let decoder: Transform | null = null;
   return new ReadableStream<Uint8Array>({
     start(controller) {
       // Ends the write in progress: a decoder that fails doesn't call its callback.
       let settle = (): void => {};
-      const open = (): Transform => {
-        const d = create();
+      const open = (first: Uint8Array): Transform => {
+        const d = create(first);
         d.on("data", (part: Uint8Array) => controller.enqueue(new Uint8Array(part)));
         d.on("error", (cause) => {
           controller.error(new TypeError(`fetch failed: ${cause.message}`, { cause }));
@@ -119,7 +131,8 @@ function decoded(body: ReadableStream<Uint8Array>, create: () => Transform): Rea
           const { done, value } = await reader.read();
           if (decoder?.destroyed) return;
           if (done) break;
-          decoder ??= open();
+          if (value.length === 0) continue;
+          decoder ??= open(value);
           await step((d) => d.write(value, () => settle()), decoder);
         }
         // An empty body has nothing to decode.

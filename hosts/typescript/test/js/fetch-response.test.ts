@@ -109,6 +109,16 @@ describe("js(): fetch's redirects and streams", () => {
     expect(ok(await h.settle()).result).toEqual(["end"]);
   });
 
+  test("empty chunks alone are an empty compressed body", async () => {
+    const h = client("/a");
+    ok(await h.open());
+    ok(await h.act("go"));
+    ok(await h.deliver(msg.streamHead("client/0", "server", "client", { "content-encoding": "gzip" })));
+    ok(await h.deliver(msg.chunk("client/0", "server", "client", "")));
+    ok(await h.deliver(msg.end("client/0", "server", "client")));
+    expect(ok(await h.settle()).result).toEqual([200, "end"]);
+  });
+
   test("node:http still gets a redirect and a compressed body as they were sent", async () => {
     const seen: unknown[] = [];
     const h = (current = drive(

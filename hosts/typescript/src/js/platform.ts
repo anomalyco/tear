@@ -837,11 +837,10 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       return trackLocalIo(raw.fetch(req));
     }
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    const body = init?.body;
-    const blob = body instanceof Blob ? body : null;
+    const blob = init?.body instanceof Blob ? init.body : null;
     if (!web) return this.exchange(req, signal, blob);
-    const streamed = typeof body === "object" && body !== null && Symbol.asyncIterator in body;
-    return webFetch(req, !streamed, (hop, onBody) => this.exchange(hop, signal, hop === req ? blob : null, onBody));
+    const decompress = (init as { decompress?: boolean } | undefined)?.decompress !== false || process.versions["bun"] === undefined;
+    return webFetch(req, decompress, (hop, onBody) => this.exchange(hop, signal, hop === req ? blob : null, onBody));
   }
 
   /** One request and its response. `blob` is the request's body, if it was given one. */
