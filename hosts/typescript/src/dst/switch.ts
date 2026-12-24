@@ -26,6 +26,7 @@ import {
   type WireMessage,
   emptyLog,
 } from "../system/protocol.ts";
+import { STATUS_REASONS } from "../test.ts";
 import { decodeOpenCallBody } from "./body.ts";
 import { fnv1a64 } from "./launcher.ts";
 
@@ -481,6 +482,19 @@ function isChunked(headers: Readonly<Record<string, HeaderValue>>): boolean {
   return values.some((v) => v.toLowerCase().includes("chunked"));
 }
 
+/**
+ * A stream head's bytes, as `reply.sseHead()` and `reply.ndjsonHead()` write them.
+ */
+function headText(status: number, headers: Readonly<Record<string, HeaderValue>>): string {
+  const { "content-type": type, "transfer-encoding": encoding, connection, ...rest } = headers;
+  let out = `HTTP/1.1 ${status} ${STATUS_REASONS[status] ?? "Status"}\r\n`;
+  const ordered = [["content-type", type], ...Object.entries(rest), ["Transfer-Encoding", encoding], ["Connection", connection]] as const;
+  for (const [name, value] of ordered) {
+    for (const one of value === undefined ? [] : typeof value === "string" ? [value] : value) out += `${name}: ${one}\r\n`;
+  }
+  return `${out}\r\n`;
+}
+
 /** Body bytes as the fabric sends them: text when they are UTF-8, bytes otherwise. */
 function bodyOf(bytes: Buffer): string | Uint8Array {
   try {
@@ -556,8 +570,8 @@ export class ReplaySwitch {
   private nextServiceConnId = 1;
   private readonly openServiceReqs: OpenServiceRequest[] = [];
   private readonly serviceCallCounts = new Map<string, number>();
-  /** Per streamed call, once its head is sent: whether it is chunked, and bytes not yet a whole chunk. */
-  private readonly framing = new Map<string, { readonly chunked: boolean; buf: Buffer }>();
+  /** Per streamed call: the bytes of its head until that is whole, then whether its body is chunked and the bytes not yet a whole chunk. */
+  private readonly framing = new Map<string, { readonly in: "head"; readonly buf: Buffer } | { readonly in: "body"; readonly chunked: boolean; buf: Buffer }>();
 
   private readonly scheduler = new StepScheduler();
   /** What the switch delivered this step, in delivery order. */
@@ -1327,7 +1341,7 @@ export class ReplaySwitch {
     for (const frame of frames) {
       if (frame.kind === "head") {
         req.streaming = true;
-        this.framing.set(req.id, { chunked: isChunked(normalizeHeaders(frame.headers)), buf: Buffer.alloc(0) });
+        this.framing.set(req.id, { in: "body", chunked: isChunked(normalizeHeaders(frame.headers)), buf: Buffer.alloc(0) });
         this.enqueue(
           {
             conn: c.name,
@@ -1365,15 +1379,17 @@ export class ReplaySwitch {
   private replySend(req: OpenServiceRequest, raw: Buffer): void {
     let framing = this.framing.get(req.id);
     let body = raw;
-    if (framing === undefined) {
-      const parsed = parseHttpResponse(raw);
-      if (parsed === null) {
-        // No head yet and none in this part: forwarded as it is.
-        this.enqueueFramesFor(req, [{ kind: "chunk", body: bodyOf(raw) }]);
+    if (framing?.in !== "body") {
+      const bytes = framing === undefined ? raw : Buffer.concat([framing.buf, raw]);
+      if (!bytes.includes("\r\n\r\n")) {
+        this.framing.set(req.id, { in: "head", buf: bytes });
         return;
       }
+      const parsed = parseHttpResponse(bytes);
+      if (parsed === null) throw new Error(`service call ${req.id}: bad status line ${JSON.stringify(bytes.toString("utf8").split("\r\n")[0])}`);
       this.enqueueFramesFor(req, [{ kind: "head", status: parsed.status, headers: parsed.headers }]);
-      framing = this.framing.get(req.id)!;
+      framing = this.framing.get(req.id);
+      if (framing?.in !== "body") return;
       body = parsed.body;
     }
     if (!framing.chunked) {
@@ -1393,6 +1409,35 @@ export class ReplaySwitch {
     ]);
   }
 
+  /**
+   * The `send` part whose HTTP/1.1 bytes carry these frames of the open call `call`. `null` if no
+   * part does: a body without its head, a cut, or the end of a body that isn't chunked.
+   */
+  sendPart(call: string, frames: readonly ServiceWireFrame[]): { kind: "send"; text: string } | { kind: "send"; bytes: number[] } | null {
+    const framing = this.framing.get(call);
+    if (framing?.in !== "body" && frames[0]?.kind !== "head") return null;
+    let chunked = framing?.in === "body" && framing.chunked;
+    const out: Buffer[] = [];
+    for (const frame of frames) {
+      if (frame.kind === "head") {
+        const headers = normalizeHeaders(frame.headers);
+        chunked = isChunked(headers);
+        out.push(Buffer.from(headText(frame.status ?? 200, headers)));
+      } else if (frame.kind === "chunk") {
+        const body = Buffer.from(frame.body as Uint8Array);
+        if (!chunked) out.push(body);
+        else if (body.length > 0) out.push(Buffer.from(`${body.length.toString(16)}\r\n`), body, Buffer.from("\r\n"));
+      } else if (frame.kind === "end" && chunked) {
+        out.push(Buffer.from("0\r\n\r\n"));
+      } else {
+        return null;
+      }
+    }
+    const raw = Buffer.concat(out);
+    const text = bodyOf(raw);
+    return typeof text === "string" ? { kind: "send", text } : { kind: "send", bytes: [...raw] };
+  }
+
   /** Answers the open service call `call` with one reply part, through the service that owns it. */
   replyService(service: string, call: string, part: unknown): void {
     const req = this.requestById(call);
@@ -1405,7 +1450,15 @@ export class ReplaySwitch {
     }
     const p = part as Record<string, unknown>;
     const kind = p["kind"];
-    const raw = typeof p["text"] === "string" ? Buffer.from(p["text"], "utf8") : typeof p["bytes"] === "string" ? Buffer.from(p["bytes"], "base64") : undefined;
+    const bytes = p["bytes"];
+    const raw =
+      typeof p["text"] === "string"
+        ? Buffer.from(p["text"], "utf8")
+        : typeof bytes === "string"
+          ? Buffer.from(bytes, "base64")
+          : Array.isArray(bytes)
+            ? Buffer.from(bytes as number[])
+            : undefined;
     if (kind === "respond") {
       if (
         typeof p["json"] !== "undefined" ||

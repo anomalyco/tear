@@ -3,7 +3,7 @@
 
 mod support;
 
-use support::{fixtures, json, said, Project};
+use support::{assert_valid_ts, fixtures, json, said, Project};
 
 #[test]
 fn export_answers_the_right_request_when_the_second_call_is_answered_first() {
@@ -47,6 +47,55 @@ fn export_answers_the_right_request_when_the_second_call_is_answered_first() {
         "{}",
         said(&result)
     );
+}
+
+#[test]
+fn an_exported_act_gets_each_reply_part_as_it_was_recorded() {
+    let project = Project::new();
+    project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
+    project.install(
+        "replies.system.ts",
+        include_str!("fixtures/export-requests/replies.system.ts"),
+    );
+    // The test's act fails on a part other than the one its choices offered.
+    let run = json(
+        &project.tear(&[
+            "test",
+            "replies.system.ts",
+            "--runs",
+            "1",
+            "--record",
+            "rec",
+        ]),
+        0,
+    );
+    assert!(run["recording"].is_object(), "{run}");
+    let export = json(
+        &project.tear(&[
+            "export",
+            "replies.system.ts",
+            "--from-record",
+            "rec",
+            "--out",
+            "replies.test.ts",
+        ]),
+        0,
+    );
+    assert_eq!(export["steps"], 7, "{export}");
+    let code = export["code"].as_str().unwrap();
+    assert_valid_ts(code);
+    for part in [
+        "reply.sseHead()",
+        r#"{ kind: "send", text: "3\r\na" }"#,
+        r#"reply.sseJson({ z: 1, a: "é" })"#,
+        "reply.json(404, { z: [1, 2.5], a: null })",
+        r#"{ status: 418, json: { a: 1 }, headers: { "X-B": "1" } }"#,
+    ] {
+        let line = format!(r#"await sys.service("api").reply("GET", "/item", {part}"#);
+        assert!(code.contains(&line), "{line}\n{code}");
+    }
+    let result = project.bun("replies.test.ts");
+    assert!(result.status.success(), "{code}\n{}", said(&result));
 }
 
 fn capture_token(project: &Project) -> String {

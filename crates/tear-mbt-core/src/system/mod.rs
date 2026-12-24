@@ -451,20 +451,7 @@ pub struct SystemReport {
     pub actions_dropped_tags: BTreeSet<String>,
 }
 
-/// One de-framed wire part produced by a fake-service delivery step, for static test export.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportServiceFrame {
-    pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<u16>,
-    #[serde(default, skip_serializing_if = "Headers::is_empty")]
-    pub headers: Headers,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub body: Option<Body>,
-}
-
-/// Fake-service delivery details captured for a single step during export replay.
+/// The open call a step answered, captured during export replay.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportServiceStep {
@@ -475,8 +462,6 @@ pub struct ExportServiceStep {
     pub occurrence: usize,
     pub method: String,
     pub path: String,
-    pub part: crate::test::ReplyPart,
-    pub frames: Vec<ExportServiceFrame>,
 }
 
 /// Export-ready metadata for one step of a replayed system trial.

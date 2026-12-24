@@ -330,7 +330,7 @@ test("an abort after a commit keeps it", async () => {
 - `sys.act(node, action, opts?)` / `sys.actPending(node, action, opts?)` drive a node action (with optional recorded `{ switch, platform, runtime }` schedule overrides).
 - `sys.advance({ ms } | { ns } | "next", opts?)` moves virtual time across the system.
 - `sys.hold(from, to)`, `sys.release(from, to)`, `sys.cut(a, b)`, `sys.evict(node)`, `sys.restart(host)` replay network partitions, cuts and host restarts while preserving `dataDir`/`sharedDir`.
-- `sys.service(name)` delivers scripted replies to a declared fake service via `respond()`, `head()`, `send()`, `end()`, `cut()`, `deliver()`, and `assertNoOpenRequests()`.
+- `sys.service(name)` answers an open call to a declared fake service, found by its method and path (and `{ occurrence }` when several match). `reply(method, path, part)` gives the test's `act` the part as it is, like `w.services.<name>.reply(call, part)`; `tear export` writes it with the recorded part, as a `reply.*` call when one gives the same bytes. `respond()`, `head()`, `send()`, `end()`, `cut()` and `deliver()` build the part for you, and `assertNoOpenRequests()` checks that none is left.
 - `sys.checkPending()` fails if a send still awaits a reply and the test did not set `allowPending: true`. Generated tests call it after the last step, before cleanup.
 - `sys.observe(node?)` reads the snapshot (all nodes, or one, such as `"ui"`); `sys.close()` tears everything down.
 

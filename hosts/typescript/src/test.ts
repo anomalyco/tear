@@ -482,7 +482,8 @@ export function service(name: string, call: string, part: unknown): TestAction {
   return { [name]: { call, part } };
 }
 
-const STATUS_REASONS: Record<number, string> = {
+/** The reason phrases reply.* and a plain response write. */
+export const STATUS_REASONS: Readonly<Record<number, string>> = {
   200: "OK",
   201: "Created",
   204: "No Content",
@@ -505,7 +506,7 @@ function headerLines(headers: Record<string, unknown>): string {
 }
 
 /** A service reply part: a reply.* part, or a plain { status, json | text, headers } response. */
-function servicePart(part: unknown): unknown {
+export function servicePart(part: unknown): unknown {
   if (typeof part !== "object" || part === null || Array.isArray(part)) {
     throw new Failed("defect", "a service reply is a reply part or a { status, json | text } response");
   }
@@ -533,6 +534,8 @@ function servicePart(part: unknown): unknown {
   } else if (typeof p["text"] === "string") {
     body = p["text"];
   }
+  // A plain response always writes these two itself, whatever the case the test gave them in.
+  for (const name of Object.keys(headers)) if (/^(content-length|connection)$/i.test(name)) delete headers[name];
   headers["content-length"] = String(Buffer.byteLength(body, "utf8"));
   headers["connection"] = "close";
   const reason = STATUS_REASONS[status] ?? "Status";

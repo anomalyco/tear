@@ -16,9 +16,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 use tear_mbt_core::guided::Masks;
 use tear_mbt_core::schedule::ReplayDecision;
-use tear_mbt_core::system::{
-    Body, ExportServiceFrame, ExportServiceStep, Headers, SystemExportStep, SystemFailureKind,
-};
+use tear_mbt_core::services::codec;
+use tear_mbt_core::system::{ExportServiceStep, SystemExportStep, SystemFailureKind};
 
 const TICK: char = '\u{60}';
 
@@ -290,6 +289,10 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
         "openSystem"
     };
     let _ = writeln!(out, "import {{ {open_fn} }} from \"@anomaly/tear/dst\";");
+    let builds_replies = |step| service_answer(step).is_some_and(|(_, p)| reply_call(p).is_some());
+    if input.export_steps.iter().any(builds_replies) {
+        let _ = writeln!(out, "import {{ reply }} from \"@anomaly/tear/mbt\";");
+    }
     out.push('\n');
 
     let title_lit = quote_ts(input.title);
@@ -321,8 +324,8 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
         let schedule = step_schedule_fields(step);
         if step.route == "env" {
             emit_env_step(&mut out, &step.inner, &schedule)?;
-        } else if let Some(ref svc) = step.service_step {
-            emit_service_step(&mut out, svc, &schedule)?;
+        } else if let Some((svc, part)) = service_answer(step) {
+            emit_service_step(&mut out, svc, part, &schedule);
         } else {
             let action_ts = format_ts_value(&step.inner);
             let route_ts = quote_ts(&step.route);
@@ -446,14 +449,23 @@ fn extract_link_pair(inner: &Value) -> Option<(String, String)> {
     Some((f.to_owned(), t.to_owned()))
 }
 
+/// The step's answer to an open call, when its action is exactly that call and a reply part. Such a
+/// step finds the call by its request; any other action goes to the test's act as it was recorded.
+fn service_answer(step: &SystemExportStep) -> Option<(&ExportServiceStep, &Value)> {
+    let answered = step.service_step.as_ref()?;
+    let action = step.inner.as_object()?;
+    let part = action.get("part")?;
+    let call = action.get("call")?.as_str()?;
+    (action.len() == 2 && step.route == answered.service && call == answered.call)
+        .then_some((answered, part))
+}
+
 fn emit_service_step(
     out: &mut String,
     svc: &ExportServiceStep,
+    part: &Value,
     sched_fields: &[String],
-) -> CliResult<()> {
-    let sq = quote_ts(&svc.service);
-    let mq = quote_ts(&svc.method);
-    let pq = quote_ts(&svc.path);
+) {
     let mut opt_fields: Vec<String> = Vec::new();
     if svc.occurrence > 0 {
         opt_fields.push(format!("occurrence: {}", svc.occurrence));
@@ -464,197 +476,73 @@ fn emit_service_step(
     } else {
         format!(", {{ {} }}", opt_fields.join(", "))
     };
-
-    match svc.frames.as_slice() {
-        [] => {
-            let _ = writeln!(
-                out,
-                "    // service {} ({} {}): buffered partial frame",
-                sanitize_line_comment(&svc.service),
-                sanitize_line_comment(&svc.method),
-                sanitize_line_comment(&svc.path)
-            );
-        }
-        [frame] => match frame.kind {
-            "respond" => {
-                let spec = format_respond_spec(frame);
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).respond({mq}, {pq}, {spec}{opt_suffix});"
-                );
-            }
-            "head" => {
-                let spec = format_head_spec(frame);
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).head({mq}, {pq}, {spec}{opt_suffix});"
-                );
-            }
-            "chunk" => {
-                let chunk_expr = format_body_expr(frame.body.as_ref());
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).send({mq}, {pq}, {chunk_expr}{opt_suffix});"
-                );
-            }
-            "end" => {
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).end({mq}, {pq}{opt_suffix});"
-                );
-            }
-            "cut" => {
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).cut({mq}, {pq}{opt_suffix});"
-                );
-            }
-            other => {
-                return Err(CliError::new(format!(
-                    "unsupported service frame kind {other:?}"
-                )));
-            }
-        },
-        many => {
-            let items: Vec<String> = many
-                .iter()
-                .map(format_wire_frame)
-                .collect::<CliResult<Vec<_>>>()?;
-            let _ = writeln!(
-                out,
-                "    await sys.service({sq}).deliver({mq}, {pq}, [{}]{opt_suffix});",
-                items.join(", ")
-            );
-        }
-    }
-    Ok(())
+    let _ = writeln!(
+        out,
+        "    await sys.service({}).reply({}, {}, {}{opt_suffix});",
+        quote_ts(&svc.service),
+        quote_ts(&svc.method),
+        quote_ts(&svc.path),
+        reply_call(part).unwrap_or_else(|| format_ts_value(part))
+    );
 }
 
-fn format_headers_ts(headers: &Headers, skip_json_defaults: bool) -> Option<String> {
-    let entries: Vec<String> = headers
-        .iter()
-        .filter(|(k, v)| {
-            let lower = k.to_ascii_lowercase();
-            if skip_json_defaults && lower == "content-length" {
-                return false;
-            }
-            if skip_json_defaults
-                && lower == "content-type"
-                && v.values().len() == 1
-                && v.values()[0]
-                    .to_ascii_lowercase()
-                    .starts_with("application/json")
+/// The `reply.*` call that builds exactly this part, which reads better than its HTTP/1.1 bytes.
+/// `None` when no builder gives the same bytes.
+fn reply_call(part: &Value) -> Option<String> {
+    let fields = part.as_object().filter(|fields| fields.len() == 2)?;
+    let text = fields.get("text")?.as_str()?;
+    let same = |bytes: Vec<u8>, call: String| (bytes == text.as_bytes()).then_some(call);
+    match fields.get("kind")?.as_str()? {
+        "respond" => {
+            let (head, body) = text.split_once("\r\n\r\n")?;
+            let status = head.split(' ').nth(1)?.parse().ok()?;
+            let json = js_json(body)?;
+            let call = format!("reply.json({status}, {})", format_ts_value(&json));
+            same(codec::json_response(status, &json), call)
+        }
+        "send" => {
+            let ndjson_head = codec::stream_head(200, &[("content-type", "application/x-ndjson")]);
+            if let Some(head) = same(codec::sse_head(), "reply.sseHead()".to_owned())
+                .or_else(|| same(ndjson_head, "reply.ndjsonHead()".to_owned()))
             {
-                return false;
+                return Some(head);
             }
-            true
-        })
-        .map(|(k, v)| {
-            let key = format_ts_key(k);
-            let val = match v.values() {
-                [one] => quote_ts(one),
-                many => {
-                    let arr: Vec<String> = many.iter().map(|s| quote_ts(s)).collect();
-                    format!("[{}]", arr.join(", "))
+            let line = text.split_once("\r\n")?.1.strip_suffix("\n\r\n")?;
+            if let Some(data) = line.strip_prefix("data: ") {
+                let json = js_json(data.strip_suffix('\n')?)?;
+                let call = format!("reply.sseJson({})", format_ts_value(&json));
+                return same(codec::sse_json(&json), call);
+            }
+            let json = js_json(line)?;
+            let call = format!("reply.ndjson({})", format_ts_value(&json));
+            same(codec::stream_chunk(format!("{json}\n").as_bytes()), call)
+        }
+        _ => None,
+    }
+}
+
+/// `text` as a value whose literal `JSON.stringify` turns back into `text`.
+fn js_json(text: &str) -> Option<Value> {
+    fn keeps(value: &Value) -> bool {
+        match value {
+            // JavaScript writes 1.0 and 1e-6 another way, and rounds integers past 2^53.
+            Value::Number(n) => match n.as_i64() {
+                Some(int) => int.unsigned_abs() < 1 << 53,
+                None => {
+                    !n.is_u64() && !n.to_string().contains('e') && !n.to_string().ends_with(".0")
                 }
-            };
-            format!("{key}: {val}")
-        })
-        .collect();
-    if entries.is_empty() {
-        None
-    } else {
-        Some(format!("{{ {} }}", entries.join(", ")))
-    }
-}
-
-fn is_json_content_type(headers: &Headers) -> bool {
-    headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("content-type")
-            && v.values()
-                .iter()
-                .any(|val| val.to_ascii_lowercase().contains("json"))
-    })
-}
-
-fn format_body_expr(body: Option<&Body>) -> String {
-    match body {
-        None => "\"\"".to_owned(),
-        Some(Body::Text { text }) => quote_ts(text),
-        Some(b @ Body::Bytes { .. }) => {
-            let bytes: Vec<String> = b.to_bytes().iter().map(|x| x.to_string()).collect();
-            format!("new Uint8Array([{}])", bytes.join(", "))
+            },
+            Value::Array(items) => items.iter().all(keeps),
+            // It moves keys that are numbers to the front, and `__proto__: x` isn't a key.
+            Value::Object(map) => map.iter().all(|(key, value)| {
+                key != "__proto__" && !key.starts_with(|c: char| c.is_ascii_digit()) && keeps(value)
+            }),
+            _ => true,
         }
     }
-}
-
-fn format_respond_spec(frame: &ExportServiceFrame) -> String {
-    let mut fields = Vec::new();
-    if let Some(status) = frame.status {
-        fields.push(format!("status: {status}"));
-    }
-    let parsed_json = if is_json_content_type(&frame.headers) {
-        frame
-            .body
-            .as_ref()
-            .and_then(Body::as_text)
-            .and_then(|t| serde_json::from_str::<Value>(t).ok())
-    } else {
-        None
-    };
-    if let Some(hdrs) = format_headers_ts(&frame.headers, parsed_json.is_some()) {
-        fields.push(format!("headers: {hdrs}"));
-    }
-    if let Some(json_val) = parsed_json {
-        fields.push(format!("json: {}", format_ts_value(&json_val)));
-    } else if let Some(ref body) = frame.body {
-        let non_empty = match body {
-            Body::Text { text } => !text.is_empty(),
-            Body::Bytes { bytes } => !bytes.is_empty(),
-        };
-        if non_empty {
-            fields.push(format!("body: {}", format_body_expr(Some(body))));
-        }
-    }
-    format!("{{ {} }}", fields.join(", "))
-}
-
-fn format_head_spec(frame: &ExportServiceFrame) -> String {
-    let mut fields = Vec::new();
-    if let Some(status) = frame.status {
-        fields.push(format!("status: {status}"));
-    }
-    if let Some(hdrs) = format_headers_ts(&frame.headers, false) {
-        fields.push(format!("headers: {hdrs}"));
-    }
-    format!("{{ {} }}", fields.join(", "))
-}
-
-fn format_wire_frame(frame: &ExportServiceFrame) -> CliResult<String> {
-    match frame.kind {
-        "respond" => Err(CliError::new(
-            "unsupported \"respond\" frame inside multi-frame service deliver() wire array",
-        )),
-        "head" => {
-            let mut fields = vec!["kind: \"head\"".to_owned()];
-            if let Some(status) = frame.status {
-                fields.push(format!("status: {status}"));
-            }
-            if let Some(hdrs) = format_headers_ts(&frame.headers, false) {
-                fields.push(format!("headers: {hdrs}"));
-            }
-            Ok(format!("{{ {} }}", fields.join(", ")))
-        }
-        "chunk" => Ok(format!(
-            "{{ kind: \"chunk\", body: {} }}",
-            format_body_expr(frame.body.as_ref())
-        )),
-        "end" => Ok("{ kind: \"end\" }".to_owned()),
-        "cut" => Ok("{ kind: \"cut\" }".to_owned()),
-        other => Err(CliError::new(format!(
-            "unsupported service wire frame kind {other:?}"
-        ))),
-    }
+    let value: Value = serde_json::from_str(text).ok()?;
+    let same = serde_json::to_string(&value).is_ok_and(|json| json == text);
+    (same && keeps(&value)).then_some(value)
 }
 
 fn format_replay_decision(d: &ReplayDecision) -> String {
@@ -710,8 +598,6 @@ fn step_schedule_fields(step: &SystemExportStep) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tear_mbt_core::system::HeaderValue;
-    use tear_mbt_core::test::ReplyPart;
 
     fn base_step(index: usize, route: &str, inner: Value, tag: &str) -> SystemExportStep {
         SystemExportStep {
@@ -728,6 +614,31 @@ mod tests {
             runtime_decisions: BTreeMap::new(),
             db_decisions: BTreeMap::new(),
         }
+    }
+
+    /// A step whose action answers `call` with `part`.
+    fn answer_step(
+        index: usize,
+        service: &str,
+        call: &str,
+        occurrence: usize,
+        path: &str,
+        part: Value,
+    ) -> SystemExportStep {
+        let mut step = base_step(
+            index,
+            service,
+            json!({ "call": call, "part": part }),
+            service,
+        );
+        step.service_step = Some(ExportServiceStep {
+            service: service.to_owned(),
+            call: call.to_owned(),
+            occurrence,
+            method: "GET".to_owned(),
+            path: path.to_owned(),
+        });
+        step
     }
 
     fn render(steps: &[SystemExportStep]) -> String {
@@ -747,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_component_vitest_with_json_respond_and_env_advance() {
+    fn renders_component_vitest_with_service_reply_and_env_advance() {
         let mut s0 = base_step(0, "ui", json!({ "kind": "type", "ch": "a" }), "ui/type");
         s0.reply = Some(json!({ "ok": true }));
         let s1 = base_step(
@@ -756,26 +667,8 @@ mod tests {
             json!({ "kind": "advance", "ms": 250 }),
             "env/advance",
         );
-        let mut hdrs = Headers::new();
-        hdrs.insert(
-            "content-type".to_owned(),
-            HeaderValue::from("application/json"),
-        );
-        let mut s2 = base_step(2, "search", json!({ "kind": "deliver" }), "search/deliver");
-        s2.service_step = Some(ExportServiceStep {
-            service: "search".to_owned(),
-            call: "search#1".to_owned(),
-            occurrence: 0,
-            method: "GET".to_owned(),
-            path: "/api/search?q=a".to_owned(),
-            part: ReplyPart::Respond { bytes: Vec::new() },
-            frames: vec![ExportServiceFrame {
-                kind: "respond",
-                status: Some(200),
-                headers: hdrs,
-                body: Some(Body::text(r#"{"results":["a note"]}"#)),
-            }],
-        });
+        let part = json!({ "status": 200, "json": { "results": ["a note"] } });
+        let s2 = answer_step(2, "search", "search#1", 0, "/api/search?q=a", part);
 
         let code = render_system_test(&SystemRenderInput {
             runner: Runner::Vitest,
@@ -803,7 +696,7 @@ mod tests {
         );
         assert!(code.contains("await sys.advance({ ms: 250 });"), "{code}");
         assert!(
-            code.contains("await sys.service(\"search\").respond(\"GET\", \"/api/search?q=a\", { status: 200, json: { results: [\"a note\"] } });"),
+            code.contains("await sys.service(\"search\").reply(\"GET\", \"/api/search?q=a\", { status: 200, json: { results: [\"a note\"] } });"),
             "{code}"
         );
         assert!(!code.contains("expect("), "{code}");
@@ -874,57 +767,126 @@ mod tests {
     }
 
     #[test]
-    fn renders_multi_frame_deliver_and_occurrence() {
-        let mut first = base_step(0, "api", json!({ "kind": "deliver" }), "api/deliver");
-        first.service_step = Some(ExportServiceStep {
-            service: "api".to_owned(),
-            call: "api#1".to_owned(),
-            occurrence: 0,
-            method: "GET".to_owned(),
-            path: "/stream".to_owned(),
-            part: ReplyPart::Send { bytes: vec![] },
-            frames: vec![ExportServiceFrame {
-                kind: "head",
-                status: Some(200),
-                headers: Headers::new(),
-                body: None,
-            }],
-        });
-        let mut second = base_step(1, "api", json!({ "kind": "deliver" }), "api/deliver");
-        second.service_step = Some(ExportServiceStep {
-            service: "api".to_owned(),
-            call: "api#2".to_owned(),
-            occurrence: 1,
-            method: "GET".to_owned(),
-            path: "/stream".to_owned(),
-            part: ReplyPart::Send { bytes: vec![] },
-            frames: vec![
-                ExportServiceFrame {
-                    kind: "head",
-                    status: Some(200),
-                    headers: Headers::new(),
-                    body: None,
-                },
-                ExportServiceFrame {
-                    kind: "chunk",
-                    status: None,
-                    headers: Headers::new(),
-                    body: Some(Body::text("hello")),
-                },
-            ],
-        });
+    fn a_service_step_keeps_the_recorded_part_and_finds_its_call_by_request() {
+        // A whole event, half a chunk and bytes that aren't UTF-8: written as they were recorded.
+        let head = json!({ "kind": "send", "text": "HTTP/1.1 200 OK\r\nX-B: 1\r\n\r\n" });
+        let half = json!({ "kind": "send", "text": "3\r\na" });
+        let bytes = json!({ "kind": "send", "bytes": [255, 254] });
+        let mut second = answer_step(1, "api", "api#2", 1, "/stream", half);
+        second.switch_decisions = vec![ReplayDecision {
+            at: 0,
+            pick: 1,
+            among: None,
+            nth: None,
+        }];
+        let code = render(&[
+            answer_step(0, "api", "api#1", 0, "/stream", head),
+            second,
+            answer_step(2, "api", "api#1", 0, "/stream", bytes),
+            answer_step(3, "api", "api#1", 0, "/stream", json!({ "kind": "end" })),
+        ]);
+        for line in [
+            r#"reply("GET", "/stream", { kind: "send", text: "HTTP/1.1 200 OK\r\nX-B: 1\r\n\r\n" });"#,
+            r#"reply("GET", "/stream", { kind: "send", text: "3\r\na" }, { occurrence: 1, switch: [{ at: 0, pick: 1 }] });"#,
+            r#"reply("GET", "/stream", { kind: "send", bytes: [255, 254] });"#,
+            r#"reply("GET", "/stream", { kind: "end" });"#,
+        ] {
+            let line = format!("    await sys.service(\"api\").{line}\n");
+            assert!(code.contains(&line), "{line}\n{code}");
+        }
+    }
 
-        let code = render(&[first, second]);
-        assert!(
-            code.contains(
-                "await sys.service(\"api\").head(\"GET\", \"/stream\", { status: 200 });"
+    #[test]
+    fn a_part_a_builder_gives_is_written_as_that_builders_call() {
+        let respond = |status: u16, reason: &str, body: &str| {
+            let len = body.len();
+            json!({ "kind": "respond", "text": format!("HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}") })
+        };
+        let chunk = |body: &str| json!({ "kind": "send", "text": format!("{:x}\r\n{body}\r\n", body.len()) });
+        let head = |fields: &str| json!({ "kind": "send", "text": format!("HTTP/1.1 200 OK\r\n{fields}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n") });
+        for (part, call) in [
+            (
+                respond(200, "OK", r#"{"z":[1,-2.5,null],"a":"é\n"}"#),
+                r#"reply.json(200, { z: [1, -2.5, null], a: "é\n" })"#,
             ),
-            "{code}"
-        );
+            (respond(418, "Status", "\"x\""), "reply.json(418, \"x\")"),
+            (
+                head("content-type: text/event-stream\r\ncache-control: no-cache\r\n"),
+                "reply.sseHead()",
+            ),
+            (
+                head("content-type: application/x-ndjson\r\n"),
+                "reply.ndjsonHead()",
+            ),
+            (chunk("data: {\"d\":1}\n\n"), "reply.sseJson({ d: 1 })"),
+            (
+                chunk("{\"stdout\":\"hi\\n\"}\n"),
+                r#"reply.ndjson({ stdout: "hi\n" })"#,
+            ),
+        ] {
+            assert_eq!(reply_call(&part).as_deref(), Some(call), "{part}");
+        }
+        for part in [
+            // JavaScript wouldn't write these values back the same way.
+            respond(200, "OK", "1.0"),
+            respond(200, "OK", "0.000001"),
+            respond(200, "OK", "1e-6"),
+            respond(200, "OK", "9007199254740993"),
+            respond(200, "OK", "18446744073709551615"),
+            respond(200, "OK", r#"{"b":1,"2":1}"#),
+            respond(200, "OK", r#"{"a":1,"a":2}"#),
+            respond(200, "OK", r#"{"__proto__":1}"#),
+            // Bytes a builder wouldn't give.
+            respond(200, "OK", "{ \"a\": 1 }"),
+            respond(200, "Fine", "1"),
+            respond(200, "OK", "hello"),
+            head("X-B: 1\r\n"),
+            chunk("data: hello\n\n"),
+            chunk("data: 1\n\ndata: 2\n\n"),
+            json!({ "kind": "send", "text": "3\r\na" }),
+            json!({ "kind": "send", "bytes": [255] }),
+            json!({ "kind": "end" }),
+            json!({ "status": 200, "text": "1" }),
+        ] {
+            assert_eq!(reply_call(&part), None, "{part}");
+        }
+        let step = |part| render(&[answer_step(0, "api", "api#1", 0, "/item", part)]);
+        let import = "import { reply } from \"@anomaly/tear/mbt\";\n";
+        let code = step(chunk("data: 1\n\n"));
+        assert!(code.contains(import), "{code}");
         assert!(
-            code.contains("await sys.service(\"api\").deliver(\"GET\", \"/stream\", [{ kind: \"head\", status: 200 }, { kind: \"chunk\", body: \"hello\" }], { occurrence: 1 });"),
+            code.contains(r#".reply("GET", "/item", reply.sseJson(1));"#),
             "{code}"
         );
+        assert!(!step(json!({ "kind": "end" })).contains(import));
+    }
+
+    #[test]
+    fn a_step_that_is_more_than_a_call_and_its_part_goes_to_act_as_recorded() {
+        let end = json!({ "kind": "end" });
+        let answered = |route: &str, inner: Value| {
+            let mut step = answer_step(0, "api", "api#1", 0, "/stream", end.clone());
+            step.route = route.to_owned();
+            step.inner = inner;
+            step
+        };
+        let code = render(&[
+            // The test's act builds the reply itself.
+            answered("api", json!({ "kind": "deliver" })),
+            answered("api", json!({ "call": "api#1", "part": end, "note": 1 })),
+            // act answered another call than the action's, or on a host's action.
+            answered("api", json!({ "call": "api#2", "part": end })),
+            answered("ui", json!({ "call": "api#1", "part": end })),
+        ]);
+        for line in [
+            r#"sys.act("api", { kind: "deliver" });"#,
+            r#"sys.act("api", { call: "api#1", part: { kind: "end" }, note: 1 });"#,
+            r#"sys.act("api", { call: "api#2", part: { kind: "end" } });"#,
+            r#"sys.act("ui", { call: "api#1", part: { kind: "end" } });"#,
+        ] {
+            assert!(code.contains(line), "{line}\n{code}");
+        }
+        assert!(!code.contains("sys.service("), "{code}");
     }
 
     #[test]
@@ -950,20 +912,6 @@ mod tests {
         assert!(
             code.contains("import { openSystem } from \"@anomaly/tear/dst\";"),
             "{code}"
-        );
-    }
-
-    #[test]
-    fn nit_format_wire_frame_rejects_respond() {
-        let frame = ExportServiceFrame {
-            kind: "respond",
-            status: Some(200),
-            headers: Headers::new(),
-            body: None,
-        };
-        assert!(
-            format_wire_frame(&frame).is_err(),
-            "format_wire_frame must reject respond"
         );
     }
 }

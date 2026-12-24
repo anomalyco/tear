@@ -5,7 +5,6 @@
 use super::config::SystemConfig;
 use super::label::{message_label, timers_label};
 use super::message::{Body, HeaderValue, Headers, HostReply, Message, MessageKind};
-use super::ExportServiceFrame;
 use crate::services::ObservedRequest;
 use crate::test::ReplyPart;
 use serde_json::{json, Value};
@@ -1012,13 +1011,8 @@ impl<'c> Fabric<'c> {
     }
 
     /// Queues a fake service's reply part back to the caller: the stand-in codec's HTTP/1.1
-    /// bytes become a `response`, de-chunked `chunk`s, and `end` or `reset`, returning the
-    /// de-framed wire parts produced for this step.
-    pub fn service_reply(
-        &mut self,
-        conn: u64,
-        part: &ReplyPart,
-    ) -> Result<Vec<ExportServiceFrame>, String> {
+    /// bytes become a `response`, de-chunked `chunk`s, and `end` or `reset`.
+    pub fn service_reply(&mut self, conn: u64, part: &ReplyPart) -> Result<(), String> {
         let generation = *self
             .service_conns
             .get(&conn)
@@ -1054,7 +1048,7 @@ impl<'c> Fabric<'c> {
                 framing.buf.extend_from_slice(bytes);
                 if !framing.head_sent {
                     let Some(end) = framing.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        return Ok(Vec::new());
+                        return Ok(());
                     };
                     let (status, headers) = parse_head(&framing.buf[..end])?;
                     framing.chunked = is_chunked(&headers);
@@ -1095,56 +1089,10 @@ impl<'c> Fabric<'c> {
         {
             self.framing.remove(&conn);
         }
-        let frames: Vec<ExportServiceFrame> = out
-            .iter()
-            .filter_map(|m| match &m.kind {
-                MessageKind::Response {
-                    status,
-                    headers,
-                    body,
-                    stream: false,
-                } => Some(ExportServiceFrame {
-                    kind: "respond",
-                    status: Some(*status),
-                    headers: headers.clone(),
-                    body: body.clone(),
-                }),
-                MessageKind::Response {
-                    status,
-                    headers,
-                    body: _,
-                    stream: true,
-                } => Some(ExportServiceFrame {
-                    kind: "head",
-                    status: Some(*status),
-                    headers: headers.clone(),
-                    body: None,
-                }),
-                MessageKind::Chunk { body } => Some(ExportServiceFrame {
-                    kind: "chunk",
-                    status: None,
-                    headers: Headers::default(),
-                    body: Some(body.clone()),
-                }),
-                MessageKind::End => Some(ExportServiceFrame {
-                    kind: "end",
-                    status: None,
-                    headers: Headers::default(),
-                    body: None,
-                }),
-                MessageKind::Reset { .. } => Some(ExportServiceFrame {
-                    kind: "cut",
-                    status: None,
-                    headers: Headers::default(),
-                    body: None,
-                }),
-                _ => None,
-            })
-            .collect();
         for m in out {
             self.enqueue(m, generation);
         }
-        Ok(frames)
+        Ok(())
     }
 
     /// Resets every open connection between `a` and `b` (`b`: `None` for every peer of
@@ -1236,8 +1184,6 @@ impl<'c> Fabric<'c> {
     }
 }
 
-/// Statelessly de-frames a single `ReplyPart` into `ExportServiceFrame`s for export when a
-/// fake-service delivery step fails before a connection opened (`MissingRequest`).
 fn parse_head(head: &[u8]) -> Result<(u16, Headers), String> {
     let text = std::str::from_utf8(head).map_err(|_| "response head isn't UTF-8")?;
     let mut lines = text.split("\r\n");
