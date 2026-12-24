@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import { effectHost } from "../../src/effect/index.ts";
 import type { Message, SystemReply, TearEffectLayers } from "../../src/system/index.ts";
-import { NODE, NODE_IMPORTS, T, URLS, json, nodeImports, spawnNodeHost } from "./helpers.ts";
+import { NODE, NODE_IMPORTS, T, URLS, json, msg, nodeImports, spawnNodeHost } from "./helpers.ts";
 
 const FIX = join(import.meta.dir, "fixtures", "node");
 const SHELL_URLS = { ...URLS, shell: "http://shell.tear.test" };
@@ -629,4 +629,65 @@ console.log(JSON.stringify(out));
       dts: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING",
     });
   });
+});
+
+describe("an Effect HTTP server on Node under pure effectHost()", () => {
+  function httpEffectHost() {
+    const dir = outside();
+    const src = join(import.meta.dir, "..", "..", "src");
+    writeFileSync(
+      join(dir, "host.ts"),
+      [
+        'import { Effect, Layer } from "effect";',
+        'import { HttpRouter, HttpServerResponse } from "effect/http";',
+        `import { effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
+        "const log: string[] = [];",
+        "const Routes = Layer.mergeAll(",
+        '  HttpRouter.add("GET", "/plain", HttpServerResponse.text("hi")),',
+        '  HttpRouter.add("GET", "/hang", Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void log.push("interrupted"))))),',
+        '  HttpRouter.add("GET", "/weak", Effect.sync(() => HttpServerResponse.text(typeof new WeakRef({}).deref()))),',
+        ");",
+        "const App = HttpRouter.serve(Routes, { disableLogger: true, disableListenLog: true });",
+        "await effectHost({",
+        '  engine: "node",',
+        "  layer: (tear) => App.pipe(Layer.provide(tear.httpServer), Layer.provideMerge(tear.runtime)),",
+        "  observe: () => Effect.succeed(log),",
+        "}).serve();",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(dir, "node_modules"), { recursive: true });
+    symlinkSync(join(import.meta.dir, "..", "..", "node_modules", "effect"), join(dir, "node_modules", "effect"));
+    const imports = [...NODE_IMPORTS.slice(0, 5), "--import", pathToFileURL(join(src, "system", "preload-builtins.ts")).href];
+    return nodeHost(join(dir, "host.ts"), [], dir, imports);
+  }
+  const get = (conn: string, path: string) => msg.request(conn, "client", "solo", "GET", `http://solo.tear.test${path}`);
+
+  test("answers a request", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    expect(okay(await h.deliver(get("c1", "/plain"))).out).toMatchObject([{ kind: "response", status: 200, body: { text: "hi" } }]);
+    okay(await h.close());
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
+
+  test("interrupts the handler when the client disconnects", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    expect(okay(await h.deliver(get("c1", "/hang"))).out).toEqual([]);
+    okay(await h.deliver(msg.reset("c1", "client", "solo")));
+    expect(okay(await h.settle()).result).toEqual(["interrupted"]);
+    okay(await h.close());
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
+
+  test("still watches the app's own WeakRef", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    const r = await h.deliver(get("c1", "/weak"));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/^new WeakRef\(\) called directly at .*host\.ts:/);
+    await h.close();
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
 });
