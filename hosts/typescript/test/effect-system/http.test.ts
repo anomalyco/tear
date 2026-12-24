@@ -45,6 +45,59 @@ const Routes = Layer.mergeAll(
     }),
   ),
   HttpRouter.add(
+    "GET",
+    "/ndjson",
+    Effect.sync(() => {
+      const lines = Stream.fromIterable([1, 2, 3]).pipe(
+        Stream.tap(() => Effect.sleep("20 millis")),
+        Stream.map((n) => encoder.encode(`{"n":${n}}\n`)),
+      );
+      return HttpServerResponse.stream(lines, { contentType: "application/x-ndjson" });
+    }),
+  ),
+  HttpRouter.add(
+    "GET",
+    "/parts",
+    Effect.sync(() => {
+      const parts = Stream.fromIterable(["a", "b", "c"]).pipe(Stream.map((p) => encoder.encode(p)));
+      return HttpServerResponse.stream(parts, { contentType: "text/plain" });
+    }),
+  ),
+  HttpRouter.add(
+    "GET",
+    "/strings",
+    Effect.sync(() => {
+      const body = new ReadableStream({
+        start: (c) => {
+          c.enqueue("a");
+          c.enqueue(encoder.encode("b").buffer);
+          c.close();
+        },
+      });
+      return HttpServerResponse.raw(new Response(body));
+    }),
+  ),
+  HttpRouter.add(
+    "GET",
+    "/used",
+    Effect.promise(async () => {
+      const used = new Response("a");
+      await used.text();
+      return HttpServerResponse.raw(used);
+    }),
+  ),
+  HttpRouter.add(
+    "GET",
+    "/breaks",
+    Effect.sync(() => {
+      const parts = Stream.concat(
+        Stream.fromIterable([encoder.encode("a")]),
+        Stream.fromEffect(Effect.sleep("20 millis").pipe(Effect.andThen(Effect.die(new Error("broke"))))),
+      );
+      return HttpServerResponse.stream(parts, { contentType: "text/plain" });
+    }),
+  ),
+  HttpRouter.add(
     "POST",
     "/publish",
     Effect.gen(function* () {
@@ -138,6 +191,54 @@ describe("tear.httpServer: HttpRouter served in-band", () => {
     const last = expectOk(await d.deliver(request("client", "client/3", "server", "POST", `${URLS.server}/publish`, { events: ["d", "close"] })));
     expect(outOf(last).map((m) => `${m.conn}:${m.kind}`)).toEqual(["client/3:response", "client/1:chunk", "client/1:end"]);
     expect(textOf(outOf(last)[1]!)).toBe("data: d\n\n");
+  });
+
+  test("a body that sleeps between parts is streamed, whatever its content type", async () => {
+    const d = new Driver(serverHost(), "server");
+    expectOk(await d.open());
+    const opened = expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}/ndjson`)));
+    expect(outOf(opened)).toMatchObject([{ kind: "response", status: 200, headers: { "content-type": "application/x-ndjson" }, stream: true }]);
+    expect(opened.nextTimerNs).toBe(T0 + 20n * MS);
+    const got: string[] = [];
+    for (const ms of [20n, 40n, 60n]) {
+      for (const m of outOf(expectOk(await d.timers(T0 + ms * MS)))) got.push(m.kind === "chunk" ? textOf(m) : m.kind);
+    }
+    expect(got).toEqual(['{"n":1}\n', '{"n":2}\n', '{"n":3}\n', "end"]);
+  });
+
+  test("a streamed body that ends within the turn is still one whole response", async () => {
+    const d = new Driver(serverHost(), "server");
+    expectOk(await d.open());
+    const out = outOf(expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}/parts`))));
+    expect(out.map((m) => m.kind)).toEqual(["response"]);
+    expect(textOf(out[0]!)).toBe("abc");
+  });
+
+  test("a body of strings and buffers is read as bytes, and one already used answers 500", async () => {
+    const d = new Driver(serverHost(), "server");
+    expectOk(await d.open());
+    const strings = outOf(expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}/strings`))));
+    expect(strings.map((m) => m.kind)).toEqual(["response"]);
+    expect(textOf(strings[0]!)).toBe("ab");
+    const used = outOf(expectOk(await d.deliver(request("client", "client/2", "server", "GET", `${URLS.server}/used`))));
+    expect(used).toMatchObject([{ conn: "client/2", kind: "response", status: 500 }]);
+  });
+
+  test("a body that fails after its first turn resets the connection", async () => {
+    const d = new Driver(serverHost(), "server");
+    expectOk(await d.open());
+    const opened = outOf(expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}/breaks`))));
+    expect(opened.map((m) => m.kind)).toEqual(["response", "chunk"]);
+    expect(outOf(expectOk(await d.timers(T0 + 20n * MS)))).toMatchObject([{ conn: "client/1", kind: "reset", reason: expect.stringContaining("broke") }]);
+  });
+
+  test("a client that leaves a sleeping stream stops it", async () => {
+    const d = new Driver(serverHost(), "server");
+    expectOk(await d.open());
+    expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}/ndjson`)));
+    const left = expectOk(await d.deliver({ conn: "client/1", from: "client", to: "server", kind: "reset", reason: "aborted" }));
+    expect(outOf(left)).toEqual([]);
+    expect(left.nextTimerNs).toBeNull();
   });
 
   test("a reset from the client interrupts the request's fiber", async () => {
