@@ -93,3 +93,14 @@ test("a once listener the app removed, or that fired, comes back as once", async
   for (const event of ["fired-event", "removed-event"]) for (let i = 0; i < 2; i++) process.emit(event as never);
   expect(calls).toBe(2);
 });
+
+test("a global of tear's own that changed during a trial is left as it is", async () => {
+  const key = Symbol.for("@tear/trial-state-test");
+  const g = globalThis as unknown as Record<symbol, string>;
+  g[key] = "before";
+  const h = drive(js({ start: () => void (g[key] = "changed"), observe: () => null }), "solo");
+  ok(await h.open());
+  ok(await h.close());
+  expect(g[key]).toBe("changed");
+  delete g[key];
+});
