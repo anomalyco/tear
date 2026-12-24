@@ -438,6 +438,20 @@ function resolveNodeLoader(absFile: string): string {
   }
 }
 
+/**
+ * A host's preload, resolved from the system file, or for a package specifier that isn't
+ * installed there (`@tear/host/preload` in a project that only has `@anomaly/tear`), from
+ * `@tear/host` itself, as `tear test` does.
+ */
+function resolveHostPreload(p: string, absFile: string): string {
+  try {
+    return createRequire(absFile).resolve(p);
+  } catch (err) {
+    if (p.startsWith(".") || path.isAbsolute(p)) throw err;
+    return createRequire(import.meta.url).resolve(p);
+  }
+}
+
 function hostDeclOf(name: string, host: SystemHostLike, absFile: string): SystemHostDecl {
   if (typeof host !== "object" || host === null) {
     throw new Error(`openSystem(${absFile}): host "${name}" must be a SystemHost`);
@@ -450,7 +464,7 @@ function hostDeclOf(name: string, host: SystemHostLike, absFile: string): System
     ...(engine === "node" ? { nodeLoader: resolveNodeLoader(absFile) } : {}),
     nodes: hostNodesOf(name, host),
     dynamic: [...(host.dynamic ?? [])],
-    preload,
+    preload: preload.map((p) => resolveHostPreload(p, absFile)),
     ...(host.maxTrials === undefined ? {} : { maxTrials: host.maxTrials }),
     ...(host.keepModules === undefined ? {} : { keepModules: host.keepModules }),
     ...(host.ring2Only === undefined ? {} : { ring2Only: host.ring2Only }),
