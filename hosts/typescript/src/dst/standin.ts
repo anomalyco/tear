@@ -64,7 +64,12 @@ export interface DstStandin {
   readonly url: string;
   readonly port: number;
   readonly requests: readonly RecordedStandinRequest[];
-  nextRequest(): Promise<HeldStandinRequest>;
+  /**
+   * The oldest request not yet taken. An export passes the one the recorded run answered, "GET /search?q=ab",
+   * when that run skipped others: number `occurrence`, from 0, of the `open` ones like it. Until that many have
+   * come, the test waits, and stderr names the request.
+   */
+  nextRequest(recorded?: string, opts?: { occurrence?: number; open?: number }): Promise<HeldStandinRequest>;
   assertExhausted(): void;
   close(): Promise<void>;
 }
@@ -86,6 +91,14 @@ function readRequestBody(req: http.IncomingMessage): Promise<Uint8Array> {
     });
     req.on("error", reject);
   });
+}
+
+/**
+ * Waits until `done`, or long enough for a request that's on its way to arrive. It counts event-loop
+ * turns because a test's clock may be frozen; 10,000 take about 20 ms.
+ */
+async function waitTurns(done: () => boolean): Promise<void> {
+  for (let turn = 0; turn < 10_000 && !done(); turn++) await rawMacrotask();
 }
 
 function hasHeaderIgnoreCase(headers: Record<string, string | string[]>, name: string): boolean {
@@ -212,11 +225,33 @@ export async function createStandin(
   const scriptErrors: string[] = [];
 
   const requests: RecordedStandinRequest[] = [];
-  const heldQueue: HeldStandinRequest[] = [];
+  /** Hold mode's requests in arrival order: `request` once the body is read, `stalled` once it's not worth waiting for. */
+  const heldQueue: Array<{ name: string; res: http.ServerResponse; request?: HeldStandinRequest; stalled?: boolean }> = [];
   const waiterQueue: Array<{
+    recorded: string | undefined;
+    occurrence: number;
+    open: number;
     resolve: (req: HeldStandinRequest) => void;
     reject: (err: Error) => void;
   }> = [];
+  /** Gives each waiting test the request it asked for, unless its body is still arriving. */
+  const release = () => {
+    for (const waiter of [...waiterQueue]) {
+      const like = heldQueue.filter(
+        (held) => (held.request !== undefined || !held.stalled) && held.name === (waiter.recorded ?? held.name),
+      );
+      // Until as many have come as in the recorded run, `occurrence` could pick another one.
+      if (like.length < waiter.open) continue;
+      const open = like.filter((held) => !held.res.destroyed);
+      // With fewer open than in the recorded run, the app now cancels some, so count those too.
+      const all = waiter.recorded === undefined || open.length < waiter.open;
+      const held = (all ? like : open)[waiter.occurrence];
+      if (held?.request === undefined) continue;
+      heldQueue.splice(heldQueue.indexOf(held), 1);
+      waiterQueue.splice(waiterQueue.indexOf(waiter), 1);
+      waiter.resolve(held.request);
+    }
+  };
   const unsettledResponses = new Set<http.ServerResponse>();
   const openSockets = new Set<Socket>();
 
@@ -276,9 +311,17 @@ export async function createStandin(
       return;
     }
 
-    // In scripted mode, claim the FIFO slot synchronously on request arrival so concurrent
-    // requests with different body sizes cannot swap exchange order while buffering bodies.
+    // Claim the FIFO slot synchronously on request arrival so concurrent requests with
+    // different body sizes cannot swap order while buffering bodies.
     const claimedSlot = mode === "scripted" ? exchangeIndex++ : -1;
+    const heldSlot: (typeof heldQueue)[number] = { name: `${method} ${reqPath}`, res };
+    if (mode === "hold") {
+      heldQueue.push(heldSlot);
+      void waitTurns(() => heldSlot.request !== undefined || !heldQueue.includes(heldSlot)).then(() => {
+        heldSlot.stalled = true;
+        release();
+      });
+    }
 
     void readRequestBody(req).then(
       (rawBody) => {
@@ -328,7 +371,7 @@ export async function createStandin(
           unsettledResponses.delete(res);
         });
 
-        const held: HeldStandinRequest = {
+        heldSlot.request = {
           ...recorded,
           reply(response: StandinReply = {}) {
             if (closed) {
@@ -354,15 +397,13 @@ export async function createStandin(
           },
         };
 
-        const waiter = waiterQueue.shift();
-        if (waiter !== undefined) {
-          waiter.resolve(held);
-        } else {
-          heldQueue.push(held);
-        }
+        release();
       },
       () => {
         if (!res.destroyed) res.destroy();
+        // `tear test` never lists a request that ends mid-body.
+        heldQueue.splice(heldQueue.indexOf(heldSlot), 1);
+        release();
       },
     );
   });
@@ -482,17 +523,26 @@ export async function createStandin(
     url,
     port,
     requests,
-    nextRequest(): Promise<HeldStandinRequest> {
+    nextRequest(recorded, { occurrence = 0, open = 1 } = {}): Promise<HeldStandinRequest> {
       if (mode !== "hold") {
         return Promise.reject(new Error(`standin "${name}": nextRequest() is only available in hold mode (omit spec)`));
       }
       if (closed) {
         return Promise.reject(new Error(`standin "${name}": cannot await nextRequest() on a closed standin`));
       }
-      const next = heldQueue.shift();
-      if (next !== undefined) return Promise.resolve(next);
       return new Promise<HeldStandinRequest>((resolve, reject) => {
-        waiterQueue.push({ resolve, reject });
+        const waiter = { recorded, occurrence, open, resolve, reject };
+        waiterQueue.push(waiter);
+        release();
+        if (recorded === undefined) return;
+        void waitTurns(() => !waiterQueue.includes(waiter)).then(() => {
+          if (!waiterQueue.includes(waiter)) return;
+          const which = open > 1 ? ` (occurrence ${occurrence}, expected ${open} matching requests)` : "";
+          const others = heldQueue.map((held) => held.name + (held.request === undefined ? " (body still arriving)" : ""));
+          process.stderr.write(
+            `standin "${name}": still waiting for ${recorded}${which}; unanswered: [${others.join(", ")}]\n`,
+          );
+        });
       });
     },
     assertExhausted(): void {

@@ -203,8 +203,9 @@ pub trait HostLink: Send {
     fn service_calls(&mut self) -> Result<Vec<OpenCall>, String> {
         Ok(Vec::new())
     }
-    /// Answers (or ends) the open stand-in call call with part.
-    fn service_step(&mut self, call: &str, _part: &ReplyPart) -> Result<(), String> {
+    /// Answers (or ends) the open stand-in call call with part, and returns whether the app had
+    /// sent the service an earlier request that hasn't been answered.
+    fn service_step(&mut self, call: &str, _part: &ReplyPart) -> Result<bool, String> {
         Err(format!("no stand-in made the call {call:?}"))
     }
     /// Registers extra loopback ports (e.g. from LinkHost::with_services) that Ring-1
@@ -270,7 +271,7 @@ impl Standins {
         }
     }
 
-    pub(crate) fn deliver(&mut self, call: &str, part: &ReplyPart) -> Result<(), String> {
+    pub(crate) fn deliver(&mut self, call: &str, part: &ReplyPart) -> Result<bool, String> {
         match self.0.as_mut() {
             Some(svc) => svc
                 .deliver(call, part)
@@ -417,6 +418,11 @@ pub struct ServiceStepRecord {
     pub method: String,
     pub path: String,
     pub part: ReplyPart,
+    /// Whether an earlier request to the service was unanswered, even if since cancelled.
+    pub overtook: bool,
+    /// How many open calls had this one's method and path, and how many of those were earlier.
+    pub open: usize,
+    pub occurrence: usize,
 }
 
 /// A HostAdapter speaking host protocol v4 over a HostLink to a single-node host, which
@@ -1214,18 +1220,31 @@ impl<L: HostLink> HostAdapter for LinkHost<L> {
                     method: String::new(),
                     path: String::new(),
                     part: part.clone(),
+                    overtook: false,
+                    open: 1,
+                    occurrence: 0,
                 });
                 if let Some(last) = self.service_steps.last_mut() {
                     if let Ok(calls) = self.link.service_calls() {
                         if let Some(request) = calls.iter().find(|c| c.id == call) {
                             last.method.clone_from(&request.method);
                             last.path.clone_from(&request.path);
+                            let like = calls.iter().filter(|c| {
+                                (&c.service, &c.method, &c.path)
+                                    == (&request.service, &request.method, &request.path)
+                            });
+                            last.open = like.clone().count();
+                            last.occurrence = like.take_while(|c| c.id != call).count();
                         }
                     }
                 }
+                let delivered = self.link.service_step(&call, &part);
+                if let (Some(last), Ok(overtook)) = (self.service_steps.last_mut(), &delivered) {
+                    last.overtook = *overtook;
+                }
                 Reply::ServiceReplied(
-                    self.link
-                        .service_step(&call, &part)
+                    delivered
+                        .map(|_| ())
                         .map_err(|problem| format!("service reply {service}/{call}: {problem}")),
                 )
             }

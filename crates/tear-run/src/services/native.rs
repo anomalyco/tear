@@ -1,7 +1,7 @@
 //! Native TCP stand-in servers: one HTTP/1.1 listener per declared service. Every request the
 //! app makes is a call the test can list and answer by id ("llm#1", "llm#2", ...).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +48,8 @@ struct State {
     conns: BTreeMap<String, Conn>,
     /// The last call number each service was given, in arrival order.
     next: BTreeMap<String, u64>,
+    /// The ids of the requests not answered, even if the app has cancelled them.
+    unanswered: BTreeSet<String>,
 }
 
 struct Shared {
@@ -96,6 +98,7 @@ impl NativeServices {
             state: Mutex::new(State {
                 conns: BTreeMap::new(),
                 next: BTreeMap::new(),
+                unanswered: BTreeSet::new(),
             }),
             condvar: Condvar::new(),
             epoch: AtomicU64::new(0),
@@ -128,6 +131,7 @@ impl NativeServices {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.epoch.fetch_add(1, Ordering::AcqRel);
             state.next.clear();
+            state.unanswered.clear();
             std::mem::take(&mut state.conns).into_values().collect()
         };
         for conn in conns {
@@ -203,8 +207,9 @@ impl NativeServices {
         Ok(out.into_iter().map(|(_, call)| call).collect())
     }
 
-    /// Answers (or ends) the open call with part. A finished call is no longer listed.
-    pub fn deliver(&mut self, call: &str, part: &ReplyPart) -> io::Result<()> {
+    /// Answers (or ends) the open call with part. A finished call is no longer listed. Returns
+    /// whether the app had sent the service an earlier request that hasn't been answered.
+    pub fn deliver(&mut self, call: &str, part: &ReplyPart) -> io::Result<bool> {
         accept_pending(self);
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut conn) = state.conns.remove(call) else {
@@ -213,6 +218,15 @@ impl NativeServices {
                 format!("no open call {call:?}"),
             ));
         };
+        // A body still arriving isn't a call yet.
+        let read = |id: &&String| state.conns.get(*id).is_none_or(|conn| conn.call.is_some());
+        let unanswered = state.unanswered.iter().filter(read);
+        let mut unanswered = unanswered.filter_map(|id| split_call_id(id));
+        let overtook = split_call_id(call)
+            .is_some_and(|(service, n)| unanswered.any(|(s, m)| s == service && m < n));
+        if part.finishes() {
+            state.unanswered.remove(call);
+        }
         let result = match part {
             ReplyPart::Send { bytes } => {
                 conn.framing.observe(bytes);
@@ -236,14 +250,14 @@ impl NativeServices {
             ReplyPart::Cut => {
                 reset_stream(conn.stream);
                 self.shared.condvar.notify_all();
-                return Ok(());
+                return Ok(overtook);
             }
         };
         if matches!(part, ReplyPart::Send { .. }) {
             state.conns.insert(call.to_owned(), conn);
         }
         self.shared.condvar.notify_all();
-        result
+        result.map(|()| overtook)
     }
 
     /// Stops all stand-ins and closes all connections.
@@ -381,6 +395,9 @@ fn read_one_request(mut stream: TcpStream, id: String, epoch: u64, shared: Arc<S
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(conn) = state.conns.get_mut(&id) {
                         conn.started = true;
+                    }
+                    if shared.epoch.load(Ordering::Acquire) == epoch {
+                        state.unanswered.insert(id.clone());
                     }
                 }
                 shared.condvar.notify_all();

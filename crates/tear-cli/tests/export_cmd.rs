@@ -516,6 +516,29 @@ fn an_export_draws_the_same_random_values_for_a_host_not_named_app() {
 }
 
 #[test]
+fn an_export_answers_the_recorded_request_when_replies_arrive_out_of_order() {
+    let project = Project::new();
+    project.install("search.tear.ts", fixtures::SEARCH);
+    let token = capture_token_for(&project, "search.tear.ts", &["--runs", "200"]);
+    let out = ["--replay", &token, "--out", "search.test.ts"];
+    let exported = json(
+        &project.tear(&[&["export", "search.tear.ts"], &out[..]].concat()),
+        0,
+    );
+    let code = exported["code"].as_str().unwrap();
+    let asked = "nextRequest(\"POST /search\", { occurrence: 1, open: 2 });";
+    assert!(code.contains(asked), "{code}");
+    assert!(code.contains("nextRequest(\"POST /search\");"), "{code}");
+    let run = project.bun("search.test.ts");
+    assert!(said(&run).contains("shows a for ab"), "{}", said(&run));
+
+    let fixed = fixtures::SEARCH.replace("app.shown = q;", "if (app.latest === q) app.shown = q;");
+    project.install("search.tear.ts", &fixed);
+    let run = project.bun("search.test.ts");
+    assert_eq!(run.status.code(), Some(0), "{}", said(&run));
+}
+
+#[test]
 fn export_refuses_a_boundary_choices_failure_and_writes_no_file() {
     let project = Project::new();
     let token = choices_boundary_token(&project);
