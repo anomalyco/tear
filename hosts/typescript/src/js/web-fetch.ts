@@ -76,8 +76,8 @@ type Decoder = (first: Uint8Array) => Transform;
 /** What undoes `content-encoding`, last applied first; nothing if any of it is unknown, as on the engines. */
 function decodersOf(encoding: string | null): Decoder[] {
   const listed = (encoding ?? "").toLowerCase().split(",").map((name) => name.trim()).reverse();
-  // Bun undoes a single encoding only, besides `identity`, which Node doesn't know.
-  const names = onBun ? listed.filter((name) => name !== "identity") : listed;
+  // Bun undoes a single encoding only, besides empty names and `identity`, which Node doesn't know.
+  const names = onBun ? listed.filter((name) => name !== "" && name !== "identity") : listed;
   if (onBun && names.length > 1) return [];
   const decoders = names.map(decoderOf);
   return decoders.includes(undefined) ? [] : (decoders as Decoder[]);
