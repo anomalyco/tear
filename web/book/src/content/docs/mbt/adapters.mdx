@@ -90,7 +90,7 @@ While a node runs, its traffic goes to tear:
 
 | The app uses | Becomes |
 |---|---|
-| `fetch` to a peer or fake service | a `request` message; the response (whole or streamed, SSE included) arrives as `response`, `chunk` and `end` messages |
+| `fetch` to a peer or fake service | a `request` message; the response (whole or streamed, SSE included) arrives as `response`, `chunk` and `end` messages. Each redirect it follows is a `request` of its own, and `content-encoding` is decoded, as on the engine |
 | `node:http` and `node:https` `request`/`get` | the same, as a `ClientRequest` whose `IncomingMessage` streams the response |
 | `XMLHttpRequest` | the same |
 | `AbortSignal` on a request, a cancelled body | a `reset` message |

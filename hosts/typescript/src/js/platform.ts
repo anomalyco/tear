@@ -20,6 +20,7 @@ import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
 import { type SpawnApi, currentNetTarget, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
+import { webFetch } from "./web-fetch.ts";
 import { type HttpPort, TearHttpServer, clientRequest } from "./node-http.ts";
 import { builtins } from "../builtins/runtime.ts";
 import {
@@ -167,6 +168,8 @@ type Slot = () => Message[];
 interface ClientConn {
   readonly conn: string;
   readonly to: string;
+  /** Whether it's a `HEAD` request: its response has no body, whatever the server sent. */
+  readonly head: boolean;
   state: "waiting" | "streaming" | "closed";
   /** Whether the request went out (its body was read): only then does an abort send a reset. */
   sent(): boolean;
@@ -327,7 +330,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       fail: (err) => this.lateFailures.push(err),
     };
     this.httpPort = {
-      fetch: (input, init) => this.fetch(input, init),
+      fetch: (input, init) => this.fetch(input, init, false),
       routes: (url) => this.route(url) !== undefined,
       escape: (api, destination) => this.escape(api, destination),
       listen: (server) => this.captureNodeServer(server),
@@ -821,7 +824,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     return err;
   }
 
-  fetch(input: Request | string | URL, init: RequestInit | undefined): Promise<Response> {
+  /** `web` is the global `fetch`; without it, the peer's answer comes back as it was sent. */
+  fetch(input: Request | string | URL, init: RequestInit | undefined, web = true): Promise<Response> {
     let req: Request;
     try {
       req = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
@@ -832,9 +836,18 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     if (req.url.startsWith("data:") || req.url.startsWith("blob:")) {
       return trackLocalIo(raw.fetch(req));
     }
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const body = init?.body;
+    const blob = body instanceof Blob ? body : null;
+    if (!web) return this.exchange(req, signal, blob);
+    const streamed = typeof body === "object" && body !== null && Symbol.asyncIterator in body;
+    return webFetch(req, !streamed, (hop, onBody) => this.exchange(hop, signal, hop === req ? blob : null, onBody));
+  }
+
+  /** One request and its response. `blob` is the request's body, if it was given one. */
+  private exchange(req: Request, signal: AbortSignal | undefined, blob: Blob | null, onBody?: (body: Uint8Array | null) => void): Promise<Response> {
     const route = this.route(req.url);
     if (route === undefined) return Promise.reject(this.escape("fetch", `${req.method} ${req.url}`));
-    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     if (signal?.aborted) return Promise.reject(signal.reason);
     const node = this.nodeName();
     const conn = `${node}/${this.nextConn++}`;
@@ -843,6 +856,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.outbox.push(() => (entry.msg === null ? [] : [entry.msg]));
     const headers = headerMapOf(req.headers);
     const finish = (body: Uint8Array | null) => {
+      onBody?.(body);
       entry.msg = {
         conn,
         from: node,
@@ -856,7 +870,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     };
     let c!: ClientConn;
     const response = new Promise<Response>((resolve, reject) => {
-      c = { conn, to: route.name, state: "waiting", resolve, reject, sent: () => entry.msg !== null };
+      c = { conn, to: route.name, head: req.method === "HEAD", state: "waiting", resolve, reject, sent: () => entry.msg !== null };
     });
     this.clientConns.set(conn, c);
     if (signal !== undefined && signal !== null) {
@@ -873,7 +887,6 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       // A `Blob` body (`Bun.file`) is read natively, past the patched readers: it's the node's
       // local I/O, which the runtime waits for. A stream body stays untracked, so one that never
       // ends fails the request instead of holding the node.
-      const blob = init?.body instanceof Blob ? init.body : null;
       (blob === null ? req.arrayBuffer() : trackLocalIo(Blob.prototype.arrayBuffer.call(blob))).then(
         (b) => {
           this.bodies.delete(pending);
@@ -912,7 +925,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const port: SpawnPort = {
       url,
       pid: () => this.nextPid++,
-      fetch: (input, init) => this.fetch(input, init),
+      fetch: (input, init) => this.fetch(input, init, false),
       fail: (err) => this.lateFailures.push(err),
       track: (p) => {
         this.processes.set(p.pid, p);
@@ -1207,7 +1220,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     switch (m.kind) {
       case "response": {
         const init = { status: m.status, headers: webHeaders(m.headers) };
-        if ("stream" in m) {
+        const empty = c.head || NULL_BODY.has(m.status);
+        if ("stream" in m && !empty) {
           c.state = "streaming";
           const stream = new ReadableStream<Uint8Array>({
             start: (controller) => {
@@ -1224,7 +1238,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         } else {
           c.state = "closed";
           c.detach?.();
-          c.resolve(new Response(NULL_BODY.has(m.status) ? null : bytesOf(m.body), init));
+          c.resolve(new Response("stream" in m || empty ? null : bytesOf(m.body), init));
         }
         return;
       }
