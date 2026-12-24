@@ -1296,7 +1296,10 @@ function install(s: HookState): Saved[] {
     const delay = Math.trunc(n);
     const reason = isBunRuntime ? "The operation timed out." : "The operation was aborted due to timeout";
     const controller = new AbortController();
-    const handle = c.timer("abort-timeout", () => controller.abort(new DOMException(reason, "TimeoutError")), delay, false);
+    const abort = () => controller.abort(new DOMException(reason, "TimeoutError"));
+    // Listeners run in the context the signal was made in on Node, and in none on Bun.
+    const inContext = isBunRuntime ? null : captureContext();
+    const handle = c.timer("abort-timeout", inContext === null ? abort : () => inContext(abort), delay, false);
     // T08: AbortSignal.timeout is unref'd on Node and ref'd on Bun.
     if (!isBunRuntime) handle.unref?.();
     return controller.signal;

@@ -2,6 +2,7 @@
  * A plain Node.js app (no tear imports): each probe uses one of Node's APIs the way an app would,
  * statically imported as ESM or through `require`.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -53,6 +54,22 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
         (err: unknown) => log.push(["fetch failed", String(err)]),
       );
       return "sent";
+    },
+    "async context": () => {
+      const store = new AsyncLocalStorage<string>();
+      const note = (what: string) => log.push([what, store.getStore()]);
+      store.run("set", () => {
+        setImmediate(() => note("immediate"));
+        setTimeout(() => note("timeout"), 5);
+      });
+      const signal = store.run("made", () => AbortSignal.timeout(5));
+      store.run("listening", () =>
+        signal.addEventListener("abort", () => {
+          note("abort");
+          queueMicrotask(() => note("after abort"));
+        }),
+      );
+      return null;
     },
     ws: () => {
       const required = require("ws") as typeof WebSocketDefault & { WebSocketServer: unknown };

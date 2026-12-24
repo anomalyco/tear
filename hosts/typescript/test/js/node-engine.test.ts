@@ -85,6 +85,18 @@ describe("a js({ engine: \"node\" }) host process", () => {
     await h.exit();
   });
 
+  test("timer callbacks and AbortSignal.timeout's listeners run in the async context the timer was set in", async () => {
+    const h = probes();
+    okay(await h.open());
+    okay(await h.act({ probe: "async context" }));
+    okay(await h.timers(T + 5_000_000n));
+    // As on real Node, the abort listener gets the context the signal was made in, not its own.
+    expect(json(okay(await h.send({ op: "settle", node: "solo", nowNs: T + 5_000_000n })).result)).toEqual([["immediate", "set"], ["timeout", "set"], ["abort", "made"], ["after abort", "made"]]);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   test("node:fs and node:fs/promises are local I/O, util.promisify(fs.read) included", async () => {
     const h = probes();
     okay(await h.open());
