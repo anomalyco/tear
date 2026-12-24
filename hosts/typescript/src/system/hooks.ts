@@ -1888,7 +1888,8 @@ function install(s: HookState): Saved[] {
     const Raw = g[name] as BlobClass | undefined;
     if (Raw === undefined) continue;
     const Wrapped = blobClass(Raw);
-    set(Raw.prototype, "constructor", Wrapped);
+    // Bun's `File` shares `Blob`'s prototype, whose constructor is `Blob`.
+    if (Raw.prototype.constructor === Raw) set(Raw.prototype, "constructor", Wrapped);
     set(globalThis, name, Wrapped);
   }
 
@@ -3117,6 +3118,11 @@ function blobClass(Raw: BlobClass): BlobClass {
       const list = typeof parts === "object" && parts !== null && Symbol.iterator in parts ? [...(parts as Iterable<unknown>)] : null;
       const blob = Reflect.construct(target, list === null ? args : [list, ...rest], newTarget === Wrapped ? target : newTarget) as Blob;
       return list?.some((part) => fileBlobs.has(part as object)) ? trackBlob(blob) : blob;
+    },
+    get(target, prop, receiver) {
+      // On Bun only the class itself can tell a `File` from a `Blob`: they share a prototype.
+      if (prop === Symbol.hasInstance && receiver === Wrapped) return (value: unknown) => value instanceof target;
+      return Reflect.get(target, prop, receiver);
     },
   });
   blobClasses.set(Raw, Wrapped);
