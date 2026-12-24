@@ -358,7 +358,17 @@ export class Wire {
     const sock = this.sockets.get(msg.conn);
     if (sock !== undefined && msg.from === sock.to) {
       if (msg.kind === "ws-message") sock.end.receive(msg.body);
-      else if (msg.kind === "ws-close" || msg.kind === "reset") {
+      else if (msg.kind === "ws-ping") {
+        this.emit({
+          conn: msg.conn,
+          from: this.node,
+          to: sock.to,
+          kind: "ws-pong",
+          ...(msg.body === undefined ? {} : { body: msg.body }),
+        });
+      } else if (msg.kind === "ws-pong") {
+        // Cloudflare's WebSocket API exposes no pong event.
+      } else if (msg.kind === "ws-close" || msg.kind === "reset") {
         this.sockets.delete(msg.conn);
         sock.end.closed(msg.kind === "ws-close" ? msg.code : 1006, msg.kind === "ws-close" ? msg.reason : msg.reason, msg.kind === "ws-close");
       }

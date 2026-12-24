@@ -738,7 +738,7 @@ function build(data) {
 // ---- the backend, as data ----
 
 const ABSENT = Object.freeze({ absent: true });
-const RESP_KINDS = new Set(["response", "chunk", "end", "ws-accept", "ws-message", "call-return"]);
+const RESP_KINDS = new Set(["response", "chunk", "end", "ws-accept", "ws-message", "ws-pong", "call-return"]);
 
 // The swimlanes: every node and service the recording names, nodes first (in the order its
 // snapshots and hosts name them), services last.

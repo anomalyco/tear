@@ -165,6 +165,20 @@ describe("in-band networking", () => {
     await h.close();
   });
 
+  test("WebSocket: answers a ping while open and ignores one before open", async () => {
+    const h = harness(host);
+    await h.open();
+    await h.act("ws");
+    expect((await h.deliver({ conn: "web/0", kind: "ws-ping" })).out).toEqual([]);
+    await h.deliver({ conn: "web/0", kind: "ws-accept", protocol: "chat" });
+    const nonce = { text: "nonce" };
+    expect((await h.deliver({ conn: "web/0", kind: "ws-ping", body: nonce })).out).toEqual([
+      { conn: "web/0", from: "web", to: "server", kind: "ws-pong", body: nonce },
+    ]);
+    expect((await h.deliver({ conn: "web/0", kind: "ws-pong", body: nonce })).out).toEqual([]);
+    await h.close();
+  });
+
   test("an act that awaits a reply only tear can deliver fails clearly instead of hanging", async () => {
     const waiting = browser<void, string, string[]>({
       files: { "index.html": '<!doctype html><body><script src="/app.js"></script></body>', "app.js": APP },
