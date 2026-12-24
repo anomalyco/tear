@@ -370,6 +370,14 @@ export function currentNetTarget(): NetTarget | null {
   return s.saved === null ? null : s.net;
 }
 
+/** The requests made with a stream as their body, which no engine shows on the `Request`. */
+const streamBodied = new WeakSet<Request>();
+
+/** Whether `req`'s body came from a stream, so it can be sent only once. */
+export function hasStreamBody(req: Request): boolean {
+  return streamBodied.has(req);
+}
+
 /** Tracks local OS I/O on the node running, if its handler drains it. */
 export function trackLocalIo<T>(work: Promise<T>): Promise<T> {
   const h = currentTimeHandler();
@@ -1884,6 +1892,24 @@ function install(s: HookState): Saved[] {
   }
 
   // --- The network: clients.
+  const RawRequest = g["Request"] as typeof Request;
+  const rawClone = RawRequest.prototype.clone;
+  const noted = (req: Request, streamed: boolean): Request => {
+    if (streamed) streamBodied.add(req);
+    return req;
+  };
+  set(RawRequest.prototype, "clone", function clone(this: Request): Request {
+    return noted(rawClone.call(this), streamBodied.has(this));
+  });
+  const TearRequest: typeof Request = new Proxy(RawRequest, {
+    construct(target, args: [Request | string | URL, RequestInit?], newTarget) {
+      const req = Reflect.construct(target, args, newTarget === TearRequest ? target : newTarget) as Request;
+      const [input, init] = args;
+      const body = init?.body ?? null;
+      return noted(req, body === null ? streamBodied.has(input as Request) : typeof body === "object" && Symbol.asyncIterator in body);
+    },
+  });
+  set(globalThis, "Request", TearRequest);
   const rawFetch = raw.fetch;
   const tearFetch = function fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
     const c = h();
