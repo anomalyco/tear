@@ -2142,6 +2142,9 @@ function nativeTransfer(value: unknown): string | null {
   return null;
 }
 
+/** Runs a callback in no async context of the app's: this module loads outside any. */
+const inNoContext = captureContext();
+
 /**
  * A `MessageChannel` whose messages are zero-delay virtual tasks under a patching handler. As in
  * Node and Bun, a port delivers while it has a `message` listener and queues while it has none.
@@ -2160,10 +2163,12 @@ function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel 
     private readonly queue: unknown[] = [];
     private readonly pendingTimers = new Set<TearTimerHandle>();
     private readonly handler: TimeHandler;
+    private readonly inContext: typeof inNoContext;
 
-    constructor(handler: TimeHandler) {
+    constructor(handler: TimeHandler, inContext: typeof inNoContext) {
       super();
       this.handler = handler;
+      this.inContext = inContext;
     }
     get onmessage(): ((ev: MessageEvent) => unknown) | null {
       return this.messageHandler;
@@ -2204,8 +2209,10 @@ function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel 
           this.pendingTimers.delete(handle);
           if (this.closed || !this.listening) return;
           const ev = new MessageEvent("message", { data: this.queue.shift() });
-          this.messageHandler?.(ev);
-          this.dispatchEvent(ev);
+          this.inContext(() => {
+            this.messageHandler?.(ev);
+            this.dispatchEvent(ev);
+          });
         },
         0,
         false,
@@ -2237,8 +2244,10 @@ function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel 
     const c = h();
     if (c === null) return new RawChannel();
     watched(c, "unhooked-time", "new MessageChannel()");
-    const port1 = new TearMessagePort(c);
-    const port2 = new TearMessagePort(c);
+    // Listeners run in the context the channel was made in on Node, and in none on Bun.
+    const inContext = isBunRuntime ? inNoContext : captureContext();
+    const port1 = new TearMessagePort(c, inContext);
+    const port2 = new TearMessagePort(c, inContext);
     port1.other = port2;
     port2.other = port1;
     return { port1, port2 };
