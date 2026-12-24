@@ -171,10 +171,11 @@ describe("in-band networking", () => {
     await h.act("ws");
     expect((await h.deliver({ conn: "web/0", kind: "ws-ping" })).out).toEqual([]);
     await h.deliver({ conn: "web/0", kind: "ws-accept", protocol: "chat" });
-    expect((await h.deliver({ conn: "web/0", kind: "ws-ping" })).out).toEqual([
-      { conn: "web/0", from: "web", to: "server", kind: "ws-pong" },
+    const nonce = { text: "nonce" };
+    expect((await h.deliver({ conn: "web/0", kind: "ws-ping", body: nonce })).out).toEqual([
+      { conn: "web/0", from: "web", to: "server", kind: "ws-pong", body: nonce },
     ]);
-    expect((await h.deliver({ conn: "web/0", kind: "ws-pong" })).out).toEqual([]);
+    expect((await h.deliver({ conn: "web/0", kind: "ws-pong", body: nonce })).out).toEqual([]);
     await h.close();
   });
 

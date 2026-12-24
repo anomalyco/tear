@@ -119,10 +119,11 @@ test("a peer ping gets pong while the socket is up, without waking a hibernated 
   const ws = rig.wsOpen("/ws/counter?name=w&tag=room");
   await rig.run();
   expect(rig.frames(ws)).toEqual(["ws-accept"]);
-  rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-ping" });
-  rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-pong" });
+  rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-ping", body: { text: "nonce" } });
+  rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-pong", body: { text: "nonce" } });
   await rig.run();
   expect(rig.frames(ws)).toEqual(["ws-accept", "ws-pong"]);
+  expect(rig.client.at(-1)).toMatchObject({ conn: ws, kind: "ws-pong", body: { text: "nonce" } });
 
   await rig.evict(NODE);
   expect(rig.platform.inspect(NODE)).toMatchObject({ instantiated: false });

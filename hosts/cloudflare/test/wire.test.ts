@@ -104,9 +104,15 @@ describe("B2: the wire's crossing messages and AbortSignal", () => {
     ]);
     wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "ws-accept", protocol: null, seq: 1n });
     expect((await opening).status).toBe(101);
-    wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "ws-ping", seq: 2n });
-    expect(sent.at(-1)).toEqual({ conn: "n/1", from: "n", to: "payments", kind: "ws-pong" });
-    wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "ws-pong", seq: 3n });
+    wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "ws-ping", body: { text: "nonce" }, seq: 2n });
+    expect(sent.at(-1)).toEqual({
+      conn: "n/1",
+      from: "n",
+      to: "payments",
+      kind: "ws-pong",
+      body: { text: "nonce" },
+    });
+    wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "ws-pong", body: { text: "nonce" }, seq: 3n });
     expect(sent.filter((m) => m.kind === "ws-pong")).toHaveLength(1);
   });
 });

@@ -1118,6 +1118,7 @@ describe("openSystem() WebSocket ping/pong", () => {
       await sys.act("server", "ping");
       expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 0 });
       await sys.cut("server", "client");
+      await sys.release("server", "client");
       expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 0 });
     } finally {
       await sys.close();

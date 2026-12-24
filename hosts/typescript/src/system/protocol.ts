@@ -22,7 +22,8 @@
  * - Every reply may carry `state` (after an `act` or a passing `check`): the test's optional user
  *   state, as it stood after the request.
  * - Bodies are `{ text }` or `{ bytes }` (base64), for HTTP and WebSocket frames alike: a
- *   `ws-message` carries its frame as `body`. `ws-ping` and `ws-pong` carry control pings.
+ *   `ws-message` carries its frame as `body`. `ws-ping` and `ws-pong` carry control pings with an
+ *   optional body of at most 125 bytes.
  * - An HTTP `status` is an integer in 100..599; a `ws-close` `code` an integer in 0..65535.
  */
 import { MAX_PCT_DEPTH, ProtocolError, type ReplayDecision, type Schedule, type ScheduleDecision, type ScheduleLog } from "../protocol.ts";
@@ -63,8 +64,8 @@ export type MessagePayload =
   | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly cf?: true }
   | { readonly kind: "ws-accept"; readonly protocol: string | null }
   | { readonly kind: "ws-message"; readonly body: Body }
-  | { readonly kind: "ws-ping" }
-  | { readonly kind: "ws-pong" }
+  | { readonly kind: "ws-ping"; readonly body?: Body }
+  | { readonly kind: "ws-pong"; readonly body?: Body }
   | { readonly kind: "ws-close"; readonly code: number; readonly reason: string }
   | { readonly kind: "call"; readonly target: string; readonly method: string; readonly args: readonly unknown[] }
   | { readonly kind: "call-return"; readonly result: unknown }
@@ -900,6 +901,13 @@ export function errorToJson(error: SystemError): Record<string, unknown> {
   return out;
 }
 
+/** A control frame payload is at most 125 bytes, per RFC 6455. */
+const MAX_CONTROL_BODY_BYTES = 125;
+
+function controlBodyBytes(body: Body): number {
+  return "text" in body ? Buffer.byteLength(body.text, "utf8") : Buffer.from(body.bytes, "base64").length;
+}
+
 /** A message's kind-specific payload as a JSON object (app values pass through untouched). */
 function payloadToJson(m: MessagePayload): Record<string, unknown> {
   const out: Record<string, unknown> = { kind: m.kind };
@@ -921,8 +929,15 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
       out["body"] = m.body;
       break;
     case "end":
+      break;
     case "ws-ping":
     case "ws-pong":
+      if (m.body !== undefined) {
+        if (controlBodyBytes(m.body) > MAX_CONTROL_BODY_BYTES) {
+          throw new ProtocolError("a ws-ping or ws-pong body must be at most 125 bytes");
+        }
+        out["body"] = m.body;
+      }
       break;
     case "reset":
       out["reason"] = m.reason;
@@ -1224,8 +1239,8 @@ const MESSAGE_FIELDS: Record<MessageKind, readonly string[]> = {
   "ws-open": ["url", "protocols", "cf"],
   "ws-accept": ["protocol"],
   "ws-message": ["body"],
-  "ws-ping": [],
-  "ws-pong": [],
+  "ws-ping": ["body"],
+  "ws-pong": ["body"],
   "ws-close": ["code", "reason"],
   call: ["target", "method", "args"],
   "call-return": ["result", "error"],
@@ -1261,9 +1276,16 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
     case "ws-message":
       return { kind, body: r.body(r.has(o, "body"), "body") };
     case "end":
-    case "ws-ping":
-    case "ws-pong":
       return { kind };
+    case "ws-ping":
+    case "ws-pong": {
+      if (!("body" in o)) return { kind };
+      const body = r.body(o["body"], "body");
+      if (controlBodyBytes(body) > MAX_CONTROL_BODY_BYTES) {
+        r.fail("a ws-ping or ws-pong body must be at most 125 bytes");
+      }
+      return { kind, body };
+    }
     case "reset":
       return { kind, reason: r.str(o, "reason") };
     case "ws-open": {

@@ -795,7 +795,13 @@ export class CloudflarePlatform implements PlatformAdapter {
         const sock = d.sockets.get(item.conn)!;
         if (item.kind === "ws-ping") {
           if (item.from === sock.peer && sock.closing !== true && sock.answering === undefined) {
-            this.doSend(t, d, { conn: sock.conn, from: d.name, to: sock.peer, kind: "ws-pong" });
+            this.doSend(t, d, {
+              conn: sock.conn,
+              from: d.name,
+              to: sock.peer,
+              kind: "ws-pong",
+              ...(item.body === undefined ? {} : { body: item.body }),
+            });
           }
         } else if (item.kind === "ws-pong") {
           // Cloudflare's WebSocket API exposes no pong event.
@@ -1631,8 +1637,9 @@ export class CloudflarePlatform implements PlatformAdapter {
     const link = t.wsLinks.get(item.conn)!;
     const base = { conn: link.conn, from: this.workerNode, to: link.peer };
     if (item.kind === "ws-message") t.out.push({ ...base, kind: "ws-message", body: item.body });
-    else if (item.kind === "ws-ping" || item.kind === "ws-pong") t.out.push({ ...base, kind: item.kind });
-    else if (item.kind === "ws-close" || item.kind === "reset") {
+    else if (item.kind === "ws-ping" || item.kind === "ws-pong") {
+      t.out.push({ ...base, kind: item.kind, ...(item.body === undefined ? {} : { body: item.body }) });
+    } else if (item.kind === "ws-close" || item.kind === "reset") {
       // A close goes on and the other side answers it: the link ends once both sides closed.
       link.closed = true;
       if (item.kind === "reset" || t.wsLinks.get(link.conn)?.closed === true) {

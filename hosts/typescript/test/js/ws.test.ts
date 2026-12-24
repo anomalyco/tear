@@ -21,8 +21,20 @@ const ws = {
   bytes: (conn: string, from: string, to: string, bytes: number[]): Message => ({ conn, from, to, kind: "ws-message", body: { bytes: Buffer.from(bytes).toString("base64") } }),
   close: (conn: string, from: string, to: string, code = 1000, reason = ""): Message => ({ conn, from, to, kind: "ws-close", code, reason }),
   open: (conn: string, from: string, to: string, url: string, protocols: string[] = []): Message => ({ conn, from, to, kind: "ws-open", url, protocols }),
-  ping: (conn: string, from: string, to: string): Message => ({ conn, from, to, kind: "ws-ping" }),
-  pong: (conn: string, from: string, to: string): Message => ({ conn, from, to, kind: "ws-pong" }),
+  ping: (conn: string, from: string, to: string, body?: { text: string } | { bytes: string }): Message => ({
+    conn,
+    from,
+    to,
+    kind: "ws-ping",
+    ...(body === undefined ? {} : { body }),
+  }),
+  pong: (conn: string, from: string, to: string, body?: { text: string } | { bytes: string }): Message => ({
+    conn,
+    from,
+    to,
+    kind: "ws-pong",
+    ...(body === undefined ? {} : { body }),
+  }),
   reset: (conn: string, from: string, to: string, reason = "cut"): Message => ({ conn, from, to, kind: "reset", reason }),
 };
 
@@ -283,7 +295,7 @@ describe("Bun.serve's websocket handlers", () => {
 
   test("Bun.serve ping/pong handlers get data, and ping()/pong() send frames", async () => {
     const log: unknown[] = [];
-    let srvWs: { ping(): number; pong(): number } | null = null;
+    let srvWs: { ping(data?: string | Buffer): number; pong(data?: string | Buffer): number } | null = null;
     const h = track(
       drive(
         js<null, { kind: string }>({
@@ -309,8 +321,8 @@ describe("Bun.serve's websocket handlers", () => {
             return null;
           },
           act: (_app, a) => {
-            if (a.kind === "ping") srvWs!.ping();
-            else if (a.kind === "pong") srvWs!.pong();
+            if (a.kind === "ping") srvWs!.ping("nonce");
+            else if (a.kind === "pong") srvWs!.pong("reply");
             else if (a.kind === "log") return log.splice(0);
             return null;
           },
@@ -322,13 +334,32 @@ describe("Bun.serve's websocket handlers", () => {
     const up = ok(await h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/ws")));
     expect(json(up.out)).toMatchObject([{ kind: "ws-accept" }]);
     const ping = ok(await h.act({ kind: "ping" }));
-    expect(json(ping.out)).toEqual([{ conn: "c/0", from: "server", to: "c", kind: "ws-ping" }]);
-    const answered = ok(await h.deliver(ws.ping("c/0", "c", "server")));
-    expect(json(answered.out)).toEqual([{ conn: "c/0", from: "server", to: "c", kind: "ws-pong" }]);
-    ok(await h.deliver(ws.pong("c/0", "c", "server")));
+    expect(json(ping.out)).toEqual([
+      {
+        conn: "c/0",
+        from: "server",
+        to: "c",
+        kind: "ws-ping",
+        body: { bytes: Buffer.from("nonce").toString("base64") },
+      },
+    ]);
+    const ask = { bytes: Buffer.from("ask").toString("base64") };
+    const answered = ok(await h.deliver(ws.ping("c/0", "c", "server", ask)));
+    expect(json(answered.out)).toEqual([
+      { conn: "c/0", from: "server", to: "c", kind: "ws-pong", body: ask },
+    ]);
+    ok(await h.deliver(ws.pong("c/0", "c", "server", ask)));
     const pong = ok(await h.act({ kind: "pong" }));
-    expect(json(pong.out)).toEqual([{ conn: "c/0", from: "server", to: "c", kind: "ws-pong" }]);
-    expect(ok(await h.act({ kind: "log" })).result).toEqual([["ping", 0], ["pong", 0]]);
+    expect(json(pong.out)).toEqual([
+      {
+        conn: "c/0",
+        from: "server",
+        to: "c",
+        kind: "ws-pong",
+        body: { bytes: Buffer.from("reply").toString("base64") },
+      },
+    ]);
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([["ping", 3], ["pong", 3]]);
   });
 });
 
@@ -597,6 +628,26 @@ describe("the ws package, shimmed", () => {
     ]);
   });
 
+  test("the WebSocket global has no public ping or pong methods", async () => {
+    const h = track(
+      drive(
+        js<null, unknown>({
+          runtime: builtins(),
+          start: () => null,
+          act: () => {
+            const ws = new WebSocket("ws://server.tear.test/live") as unknown as Record<string, unknown>;
+            return [typeof ws["ping"], typeof ws["pong"]];
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h.open());
+    const act = ok(await h.act({}));
+    expect(json(act.out)).toMatchObject([{ kind: "ws-open", url: "ws://server.tear.test/live" }]);
+    expect(act.result).toEqual(["undefined", "undefined"]);
+  });
+
   test("the ws client sends control frames and emits ping/pong events", async () => {
     const log: unknown[] = [];
     let sock: WsSocket | null = null;
@@ -620,8 +671,20 @@ describe("the ws package, shimmed", () => {
                 return (err as Error).message;
               }
             }
-            if (a.kind === "ping") sock!.ping();
-            if (a.kind === "pong") sock!.pong();
+            if (a.kind === "ping") sock!.ping("nonce", false, (err?: Error) => log.push(["ping-cb", err?.message ?? "ok"]));
+            if (a.kind === "pong") sock!.pong("reply", (err?: Error) => log.push(["pong-cb", err?.message ?? "ok"]));
+            if (a.kind === "ping-too-long") {
+              try {
+                sock!.ping(Buffer.alloc(126));
+                return "no throw";
+              } catch (err) {
+                return (err as Error).name;
+              }
+            }
+            if (a.kind === "ping-closed") {
+              sock!.ping((err?: Error) => log.push(["closed-ping", err instanceof Error]));
+              sock!.pong((err?: Error) => log.push(["closed-pong", err instanceof Error]));
+            }
             if (a.kind === "log") return log.splice(0);
             return null;
           },
@@ -635,20 +698,48 @@ describe("the ws package, shimmed", () => {
     expect(json(connected.out)).toMatchObject([{ kind: "ws-open", url: "ws://server.tear.test/live" }]);
     expect(ok(await h.act({ kind: "ping-early" })).result).toContain("CONNECTING");
     ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    expect(ok(await h.act({ kind: "ping-too-long" })).result).toBe("RangeError");
     const ping = ok(await h.act({ kind: "ping" }));
     expect(json(ping.out)).toEqual([
-      { conn: "client/0", from: "client", to: "server", kind: "ws-ping" },
+      {
+        conn: "client/0",
+        from: "client",
+        to: "server",
+        kind: "ws-ping",
+        body: { bytes: Buffer.from("nonce").toString("base64") },
+      },
     ]);
-    const answered = ok(await h.deliver(ws.ping("client/0", "server", "client")));
+    const asked = { bytes: Buffer.from("ask").toString("base64") };
+    const answered = ok(await h.deliver(ws.ping("client/0", "server", "client", asked)));
     expect(json(answered.out)).toEqual([
-      { conn: "client/0", from: "client", to: "server", kind: "ws-pong" },
+      { conn: "client/0", from: "client", to: "server", kind: "ws-pong", body: asked },
     ]);
-    ok(await h.deliver(ws.pong("client/0", "server", "client")));
+    const ans = { bytes: Buffer.from("ans").toString("base64") };
+    ok(await h.deliver(ws.pong("client/0", "server", "client", ans)));
     const pong = ok(await h.act({ kind: "pong" }));
     expect(json(pong.out)).toEqual([
-      { conn: "client/0", from: "client", to: "server", kind: "ws-pong" },
+      {
+        conn: "client/0",
+        from: "client",
+        to: "server",
+        kind: "ws-pong",
+        body: { bytes: Buffer.from("reply").toString("base64") },
+      },
     ]);
-    expect(ok(await h.act({ kind: "log" })).result).toEqual([["open"], ["ping", 0], ["pong", 0]]);
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([
+      ["open"],
+      ["ping-cb", "ok"],
+      ["ping", 3],
+      ["pong", 3],
+      ["pong-cb", "ok"],
+    ]);
+    ok(await h.deliver(ws.reset("client/0", "server", "client")));
+    const closed = ok(await h.act({ kind: "ping-closed" }));
+    expect(json(closed.out)).toEqual([]);
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([
+      ["closed-ping", true],
+      ["closed-pong", true],
+    ]);
   });
 
   test("ws ping and pong frames reach the peer and back, and stop after a cut", async () => {
@@ -668,8 +759,8 @@ describe("the ws package, shimmed", () => {
             return null;
           },
           act: (_app, a) => {
-            if (a.kind === "ping") sock!.ping();
-            else if (a.kind === "pong") sock!.pong();
+            if (a.kind === "ping") sock!.ping("nonce");
+            else if (a.kind === "pong") sock!.pong("reply");
             else if (a.kind === "log") return log.splice(0);
             return null;
           },
@@ -681,19 +772,32 @@ describe("the ws package, shimmed", () => {
     ok(await h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/ping")));
     const ping = ok(await h.act({ kind: "ping" }));
     expect(json(ping.out)).toEqual([
-      { conn: "c/0", from: "server", to: "c", kind: "ws-ping" },
+      {
+        conn: "c/0",
+        from: "server",
+        to: "c",
+        kind: "ws-ping",
+        body: { bytes: Buffer.from("nonce").toString("base64") },
+      },
     ]);
     expect(ok(await h.act({ kind: "log" })).result).toEqual([]);
-    ok(await h.deliver(ws.pong("c/0", "c", "server")));
-    expect(ok(await h.act({ kind: "log" })).result).toEqual([["pong", 0]]);
-    const answered = ok(await h.deliver(ws.ping("c/0", "c", "server")));
+    const ask = { bytes: Buffer.from("ask").toString("base64") };
+    ok(await h.deliver(ws.pong("c/0", "c", "server", ask)));
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([["pong", 3]]);
+    const answered = ok(await h.deliver(ws.ping("c/0", "c", "server", ask)));
     expect(json(answered.out)).toEqual([
-      { conn: "c/0", from: "server", to: "c", kind: "ws-pong" },
+      { conn: "c/0", from: "server", to: "c", kind: "ws-pong", body: ask },
     ]);
-    expect(ok(await h.act({ kind: "log" })).result).toEqual([["ping", 0]]);
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([["ping", 3]]);
     const pong = ok(await h.act({ kind: "pong" }));
     expect(json(pong.out)).toEqual([
-      { conn: "c/0", from: "server", to: "c", kind: "ws-pong" },
+      {
+        conn: "c/0",
+        from: "server",
+        to: "c",
+        kind: "ws-pong",
+        body: { bytes: Buffer.from("reply").toString("base64") },
+      },
     ]);
     ok(await h.deliver(ws.reset("c/0", "c", "server")));
     const closed = ok(await h.act({ kind: "ping" }));
