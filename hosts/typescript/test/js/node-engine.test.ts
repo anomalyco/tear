@@ -97,6 +97,23 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(await h.stderr).toBe("");
   });
 
+  test("a MessagePort's listeners run in the async context its channel was made in", async () => {
+    const h = probes();
+    okay(await h.open());
+    // As on real Node: not the context they were added in, nor the one the message was posted in.
+    expect(json(okay(await h.act({ probe: "port context" })).result)).toEqual([
+      ["port1", "made"],
+      ["made in none", null],
+      ["port2", "made"],
+      ["after port2", "made"],
+      ["port2", "made"],
+      ["after port2", "made"],
+    ]);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   test("transferring a stream through a MessagePort fails the node: its chunks would arrive in no fixed order", async () => {
     const h = probes();
     okay(await h.open());

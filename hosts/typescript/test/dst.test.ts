@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import nodeCrypto from "node:crypto";
 import fs from "node:fs";
@@ -422,6 +423,27 @@ describe("DstController lifecycle & DstHandle", () => {
     srv.close();
     await controller._endTest();
   });
+});
+
+test("a MessagePort's listeners run in no async context on Bun, whoever posted the message", async () => {
+  const controller = initDstWorker({ suiteSeed: 1n });
+  controller._beginTest({ file: "port.test.ts", fullName: "port context" });
+  const store = new AsyncLocalStorage<string>();
+  const heard: unknown[] = [];
+  const { port1, port2 } = store.run("made", () => new MessageChannel());
+  store.run("listening", () => {
+    port2.onmessage = () => {
+      heard.push(store.getStore());
+      store.enterWith("entered");
+    };
+  });
+  store.run("posting", () => {
+    port1.postMessage(1);
+    port1.postMessage(2);
+  });
+  await new Promise((r) => setImmediate(r));
+  await controller._endTest();
+  expect(heard).toEqual([undefined, undefined]);
 });
 
 describe("attachRealm across vm.Context realms", () => {
