@@ -1176,6 +1176,28 @@ describe("openSystem() replays a streamed fake-service step as tear test deliver
   });
 });
 
+describe("openSystem() env.advance", () => {
+  const advanceSystem = path.join(import.meta.dir, "fixtures/advance.system.ts");
+
+  test("a timer past the advance target waits for a later advance", async () => {
+    const sys = await openSystem(advanceSystem, { seed: 1n });
+    try {
+      const start = sys.nowNs();
+      // The app's 400 ms timer is past the 250 ms boot horizon, so it waits.
+      expect(await sys.observe<{ fired: boolean }>("app")).toEqual({ fired: false });
+      // 400 ms is past this target but inside the horizon the settle after
+      // the advance would use if it were not clamped to the target.
+      await sys.advance({ ms: 300 });
+      expect(sys.nowNs()).toBe(start + 300_000_000n);
+      expect(await sys.observe<{ fired: boolean }>("app")).toEqual({ fired: false });
+      await sys.advance({ ms: 200 });
+      expect(await sys.observe<{ fired: boolean }>("app")).toEqual({ fired: true });
+    } finally {
+      await sys.close();
+    }
+  });
+});
+
 describe("openSystem() host environment", () => {
   const envSystem = path.join(import.meta.dir, "fixtures/env.system.ts");
   const preload = path.join(import.meta.dir, "fixtures/env-preload.ts");

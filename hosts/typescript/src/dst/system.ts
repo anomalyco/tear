@@ -937,6 +937,8 @@ class SystemSessionImpl implements DstSystemSession {
   private stepEvents: SystemEvent[] = [];
   private stepReplies: { sent: Sent; reply: unknown }[] = [];
   private lastSnapshots: Record<string, unknown> = {};
+  /** The target of this step's numeric `env.advance`, so its settle stops there. */
+  private advanceUntil: bigint | null = null;
   private recording: Recorded[] | null = null;
   private readonly sendCounts = new Map<string, number>();
   private closed = false;
@@ -1325,6 +1327,8 @@ class SystemSessionImpl implements DstSystemSession {
           typeof byObj.ns === "bigint" ? byObj.ns : typeof byObj.ns === "number" ? BigInt(Math.round(byObj.ns)) : typeof byObj.ms === "number" ? msToNs(byObj.ms) : null;
         if (deltaNs === null || deltaNs < 0n) throw new RangeError("advance: needs a non-negative duration");
         const target = this.sw.nowNs + deltaNs;
+        // The settle after this step must not fire timers past the target.
+        this.advanceUntil = target;
         const deltaMs = Number(deltaNs / MS_NS);
         const timerBudget = Math.min(1_000_000, Math.max(DEFAULT_TURN_LIMIT, deltaMs * 2));
         const stepTurnLimit = Math.max(DEFAULT_TURN_LIMIT, timerBudget * 2);
@@ -1377,6 +1381,7 @@ class SystemSessionImpl implements DstSystemSession {
     this.ensureOpen();
     this.beginStep();
     this.sw.beginStep(opts);
+    this.advanceUntil = null;
     const recorded: Recorded[] = [];
     this.recording = recorded;
     try {
@@ -1386,7 +1391,9 @@ class SystemSessionImpl implements DstSystemSession {
       this.recording = null;
     }
     const primary = await this.perform(recorded, opts);
-    await this.settle(this.sw.horizonNs === 0n);
+    const until = this.advanceUntil;
+    this.advanceUntil = null;
+    await this.settle(this.sw.horizonNs === 0n, DEFAULT_TURN_LIMIT, until ?? undefined);
     this.lastSnapshots = await this.snapshots();
     if (this.hasState) this.driverState = validateState(this.driverState);
     await this.runReplies();
@@ -1425,9 +1432,11 @@ class SystemSessionImpl implements DstSystemSession {
     await this.runCheck();
   }
 
-  private async settle(hold: boolean, limit = DEFAULT_TURN_LIMIT): Promise<number> {
+  private async settle(hold: boolean, limit = DEFAULT_TURN_LIMIT, until?: bigint): Promise<number> {
     const start = this.sw.nowNs;
-    const horizon = this.sw.horizonNs;
+    // After an advance, its target caps the horizon: nothing past it fires.
+    const left = until === undefined ? null : until > start ? until - start : 0n;
+    const horizon = left !== null && left < this.sw.horizonNs ? left : this.sw.horizonNs;
     let turns = 0;
     let timerFirings = 0;
 
