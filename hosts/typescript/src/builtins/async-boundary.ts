@@ -21,16 +21,27 @@ export interface ReadyAsyncOp extends TaskRef {
   run(): Promise<void>;
 }
 
-const tearStores: AsyncLocalStorage<unknown>[] = [];
+const STORES_KEY = Symbol.for("@tear/host/builtins/stores");
+type ProcessWithStores = typeof process & { [STORES_KEY]?: Map<string, AsyncLocalStorage<unknown>> };
 
-/** An `AsyncLocalStorage` for tear's own state, which `captureContext()` leaves out. Make one per module, never per instance. */
-export function tearStorage<T>(): AsyncLocalStorage<T> {
-  const store = new AsyncLocalStorage<T>();
-  tearStores.push(store as AsyncLocalStorage<unknown>);
-  return store;
+/**
+ * tear's own stores, by name. They're on `process` because a Jest test file loads its own copy of
+ * this module in a `vm` context, while the timer hooks run in the outer realm's: both must see the
+ * same stores, and `globalThis` differs between them.
+ */
+const tearStores = ((process as ProcessWithStores)[STORES_KEY] ??= new Map());
+
+/**
+ * The `AsyncLocalStorage` for a piece of tear's own state, which `captureContext()` leaves out.
+ * Every copy of the module that asks for `name` gets the same one.
+ */
+export function tearStorage<T>(name: string): AsyncLocalStorage<T> {
+  let store = tearStores.get(name);
+  if (store === undefined) tearStores.set(name, (store = new AsyncLocalStorage<unknown>()));
+  return store as AsyncLocalStorage<T>;
 }
 
-const bypassStorage = tearStorage<boolean>();
+const bypassStorage = tearStorage<boolean>("withoutGate");
 let bypassDepth = 0;
 
 /**
@@ -59,14 +70,14 @@ export function isGateBypassed(): boolean {
 export function captureContext(): <R>(fn: () => R) => R {
   const inContext = AsyncLocalStorage.snapshot();
   return <R>(fn: () => R): R => {
-    const current = tearStores.map((store) => store.getStore());
+    const current = Array.from(tearStores.values(), (store) => [store, store.getStore()] as const);
     return inContext(() => {
       let run = fn;
-      tearStores.forEach((store, i) => {
-        if (store.getStore() === current[i]) return;
+      for (const [store, value] of current) {
+        if (store.getStore() === value) continue;
         const next = run;
-        run = () => store.run(current[i], next);
-      });
+        run = () => store.run(value, next);
+      }
       return run();
     });
   };

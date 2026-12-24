@@ -112,7 +112,7 @@ const MAX_U64_NS = (1n << 64n) - 1n;
 const MAX_EPOCH_MS = 18_446_744_073_709;
 const TEST_NODE = "app";
 const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
-const scheduleScopeStorage = tearStorage<symbol>();
+const scheduleScopeStorage = tearStorage<symbol>("dst.withSchedule");
 
 export interface InitDstWorkerOptions {
   readonly suiteSeed?: bigint;

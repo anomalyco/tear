@@ -14,7 +14,7 @@ import { tearStorage } from "@tear/host/builtins";
 import type { DoStore, ListOptions } from "./storage.ts";
 import type { WebSocketRequestResponsePair } from "./websocket.ts";
 
-const activeTxn = tearStorage<GatedStorage>();
+const activeTxn = tearStorage<GatedStorage>("cloudflare.transaction");
 
 const MAX_BATCH_KEYS = 128;
 

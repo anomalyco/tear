@@ -21,7 +21,7 @@ import { raw, rawMacrotask } from "../system/raw.ts";
 import type { ConnectionOptions, GatedConnection, LockProbe, LockSnapshot, StatementHandle, Submission } from "./types.ts";
 
 /** The task the code is in, for each `DbGates` that has one. */
-const taskContext = tearStorage<ReadonlyMap<DbGates, string>>();
+const taskContext = tearStorage<ReadonlyMap<DbGates, string>>("DbGates.task");
 
 /** Pseudo-connections (one per task name or gate name) number from here, clear of server connections. */
 const PSEUDO_INDEX_BASE = 100_000;
