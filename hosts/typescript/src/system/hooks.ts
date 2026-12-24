@@ -3065,6 +3065,31 @@ function trackFileHandle(handle: unknown, byApp: boolean, pathArg?: unknown): un
   return handle;
 }
 
+/** A file's `Blob` (`fs.openAsBlob`), or a slice of one: its reads count as local I/O, however its stream is consumed. */
+function trackBlob(blob: Blob): Blob {
+  const own = (name: string, value: unknown) => Object.defineProperty(blob, name, { value, configurable: true, writable: true });
+  for (const name of ["arrayBuffer", "bytes", "text"] as const) {
+    const read = blob[name] as AnyFn | undefined;
+    if (typeof read === "function") own(name, () => trackLocalIo(read.call(blob) as Promise<unknown>));
+  }
+  const { slice, stream } = blob;
+  own("slice", (...args: Parameters<Blob["slice"]>) => trackBlob(slice.apply(blob, args)));
+  own("stream", () => {
+    const reader = stream.call(blob).getReader();
+    return new ReadableStream({
+      type: "bytes",
+      async pull(controller) {
+        const { done, value } = await trackLocalIo(reader.read());
+        if (!done) return controller.enqueue(value);
+        controller.close();
+        controller.byobRequest?.respond(0);
+      },
+      cancel: (reason) => reader.cancel(reason),
+    });
+  });
+  return blob;
+}
+
 /**
  * Callback-style `node:fs`: each call counts as local I/O on the node running until its callback
  * runs. A call on a descriptor counts only when the app opened it (`fs.open`, `fs.openSync`)
@@ -3073,6 +3098,12 @@ function trackFileHandle(handle: unknown, byApp: boolean, pathArg?: unknown): un
  * `read` and `close` (callback or promise) count too.
  */
 function wrapFs(fs: Mod): void {
+  const openAsBlob = fs["openAsBlob"];
+  if (typeof openAsBlob === "function") {
+    fs["openAsBlob"] = keepProps(function (this: unknown, ...args: unknown[]) {
+      return ((openAsBlob as AnyFn).apply(this, args) as Promise<Blob>).then(trackBlob);
+    }, openAsBlob as AnyFn);
+  }
   const s = state();
   for (const name of FS_CALLBACKS) {
     const original = fs[name];

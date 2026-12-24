@@ -71,10 +71,24 @@ const Routes = Layer.mergeAll(
         start: (c) => {
           c.enqueue("a");
           c.enqueue(encoder.encode("b").buffer);
+          c.enqueue(new Uint16Array(encoder.encode("cd").buffer));
+          c.enqueue(new DataView(encoder.encode("-ef-").buffer, 1, 2));
           c.close();
         },
       });
       return HttpServerResponse.raw(new Response(body));
+    }),
+  ),
+  HttpRouter.add("GET", "/number", Effect.sync(() => HttpServerResponse.raw(new Response(new ReadableStream({ start: (c) => c.enqueue(5) }))))),
+  HttpRouter.add(
+    "GET",
+    "/number-later",
+    Effect.sync(() => {
+      const parts = Stream.concat(
+        Stream.fromIterable([encoder.encode("a")]),
+        Stream.fromEffect(Effect.sleep("20 millis").pipe(Effect.as(5 as unknown as Uint8Array))),
+      );
+      return HttpServerResponse.stream(parts, { contentType: "text/plain" });
     }),
   ),
   HttpRouter.add(
@@ -83,6 +97,17 @@ const Routes = Layer.mergeAll(
     Effect.promise(async () => {
       const used = new Response("a");
       await used.text();
+      return HttpServerResponse.raw(used);
+    }),
+  ),
+  HttpRouter.add(
+    "GET",
+    "/part-used",
+    Effect.promise(async () => {
+      const used = new Response("a");
+      const reader = used.body!.getReader();
+      await reader.read();
+      reader.releaseLock();
       return HttpServerResponse.raw(used);
     }),
   ),
@@ -214,14 +239,26 @@ describe("tear.httpServer: HttpRouter served in-band", () => {
     expect(textOf(out[0]!)).toBe("abc");
   });
 
-  test("a body of strings and buffers is read as bytes, and one already used answers 500", async () => {
+  test("a body of strings, buffers and views is read as bytes", async () => {
     const d = new Driver(serverHost(), "server");
     expectOk(await d.open());
     const strings = outOf(expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}/strings`))));
     expect(strings.map((m) => m.kind)).toEqual(["response"]);
-    expect(textOf(strings[0]!)).toBe("ab");
-    const used = outOf(expectOk(await d.deliver(request("client", "client/2", "server", "GET", `${URLS.server}/used`))));
-    expect(used).toMatchObject([{ conn: "client/2", kind: "response", status: 500 }]);
+    expect(textOf(strings[0]!)).toBe("abcdef");
+  });
+
+  test.each(["/used", "/part-used", "/number"])("a body that can't be sent answers 500: %s", async (path) => {
+    const d = new Driver(serverHost(), "server");
+    expectOk(await d.open());
+    const out = outOf(expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}${path}`))));
+    expect(out).toMatchObject([{ conn: "client/1", kind: "response", status: 500 }]);
+  });
+
+  test("a chunk that isn't bytes resets a stream already sent", async () => {
+    const d = new Driver(serverHost(), "server");
+    expectOk(await d.open());
+    expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}/number-later`)));
+    expect(outOf(expectOk(await d.timers(T0 + 20n * MS)))).toMatchObject([{ conn: "client/1", kind: "reset", reason: expect.stringContaining("neither bytes nor text") }]);
   });
 
   test("a body that fails after its first turn resets the connection", async () => {

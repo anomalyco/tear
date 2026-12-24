@@ -39,7 +39,10 @@ export function bytesOf(body: Body): Uint8Array {
 /** One chunk of an app's body: a stream may also hold strings and buffers, as `arrayBuffer()` allows. */
 function chunkBytes(chunk: unknown): Uint8Array {
   if (typeof chunk === "string") return new TextEncoder().encode(chunk);
-  return chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBuffer);
+  if (chunk instanceof Uint8Array) return chunk;
+  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  throw new TypeError(`a response body's chunk is neither bytes nor text: ${String(chunk)}`);
 }
 
 function concat(parts: readonly Uint8Array[]): Uint8Array {
@@ -455,13 +458,16 @@ export class NodeNet {
       this.respondWhole(inb);
       return;
     }
+    // A body read in part and unlocked still gives a reader, of what is left.
+    if (res.bodyUsed) throw new TypeError("the response's body was already used");
     const reader: StreamReader = res.body.getReader();
     inb.reader = reader;
     inb.state = "reading";
     if (isStreamResponse(res)) this.startStream(inb);
     const next = (): void => {
-      reader.read().then(
-        ({ done, value }) => {
+      reader
+        .read()
+        .then(({ done, value }) => {
           if (inb.state === "closed") return;
           if (done) {
             if (inb.state === "reading") this.respondWhole(inb);
@@ -471,9 +477,10 @@ export class NodeNet {
           const bytes = chunkBytes(value);
           if (bytes.length > 0) inb.buffered.push(bytes);
           next();
-        },
-        (err: unknown) => {
+        })
+        .catch((err: unknown) => {
           if (inb.state === "closed") return;
+          reader.cancel().catch(() => {});
           const reason = err instanceof Error ? err.message : String(err);
           if (inb.state === "reading") {
             this.respondPlain(inb, 500, reason);
@@ -481,8 +488,7 @@ export class NodeNet {
           }
           inb.ended = true;
           inb.error = reason;
-        },
-      );
+        });
     };
     next();
   }
