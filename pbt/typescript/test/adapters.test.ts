@@ -7,6 +7,7 @@ import { createVitestPropTest, type PropTestFn as VitestPropTestFn } from "@tear
 import { HealthCheckError, PropertyFailureError, collect, decodeToken, gen, property } from "@tear/pbt";
 import {
   escapeRegExp,
+  replayCommandPath,
   shellQuote,
   testNameFilteredCommand,
 } from "../src/adapters/shared.ts";
@@ -301,6 +302,9 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
     expect(testNameFilteredCommand("node --test", "a+b", "--test-name-pattern")).toBe(
       "node --test --test-name-pattern='a\\+b$'",
     );
+    expect(replayCommandPath(path.join(process.cwd(), "-dash.test.ts"))).toBe(
+      "'./-dash.test.ts'",
+    );
   });
 
   test("replay filters escape line terminators and NUL, so the command stays one line", () => {
@@ -374,37 +378,44 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
   });
 
   test("every adapter prints a shell-quoted, escaped, end-anchored filter for arbitrary names", async () => {
-    const adapters = [
-      { base: "bun test", flag: "-t", make: createBunPropTest },
-      { base: "npx vitest run", flag: "-t", make: vitestWithoutFile },
-      { base: "npx jest", flag: "-t", make: createJestPropTest },
-      {
-        base: "node --test",
-        flag: "--test-name-pattern",
-        make: (host: any) => createNodePropTest(host, { testFile: () => undefined }),
-      },
-    ] as const;
-    const nameGen = gen.string({ minLength: 1, maxLength: 12, charset: "unicode" });
-    await property(nameGen, gen.array(nameGen, { minLength: 0, maxLength: 4 }), async (name, others) => {
-      for (const adapter of adapters) {
-        const command = await replayCommandFor(adapter.make as (host: any) => any, name);
-        const prefix = adapter.base + " " + adapter.flag + "=";
-        expect(command.startsWith(prefix)).toBe(true);
-        const argument = command.slice(prefix.length);
-        const pattern = unquoteShellWord(argument);
-        expect(argument).toBe(shellQuote(pattern));
-        expect(pattern).toBe(escapeRegExp(name) + "$");
+    const savedNodeOptions = process.env.NODE_OPTIONS;
+    delete process.env.NODE_OPTIONS;
+    try {
+      const adapters = [
+        { base: "bun test", flag: "-t", make: createBunPropTest },
+        { base: "npx vitest run", flag: "-t", make: vitestWithoutFile },
+        { base: "npx jest", flag: "-t", make: createJestPropTest },
+        {
+          base: "node --test",
+          flag: "--test-name-pattern",
+          make: (host: any) => createNodePropTest(host, { testFile: () => undefined }),
+        },
+      ] as const;
+      const nameGen = gen.string({ minLength: 1, maxLength: 12, charset: "unicode" });
+      await property(nameGen, gen.array(nameGen, { minLength: 0, maxLength: 4 }), async (name, others) => {
+        for (const adapter of adapters) {
+          const command = await replayCommandFor(adapter.make as (host: any) => any, name);
+          const prefix = adapter.base + " " + adapter.flag + "=";
+          expect(command.startsWith(prefix)).toBe(true);
+          const argument = command.slice(prefix.length);
+          const pattern = unquoteShellWord(argument);
+          expect(argument).toBe(shellQuote(pattern));
+          expect(pattern).toBe(escapeRegExp(name) + "$");
 
-        const filter = new RegExp(pattern);
-        expect(filter.test(name)).toBe(true);
-        expect(filter.test("suite " + name)).toBe(true);
-        expect(filter.test(name + "x")).toBe(false);
-        for (const other of others) {
-          if (couldEndWith(other, name)) continue;
-          expect(filter.test(other)).toBe(false);
+          const filter = new RegExp(pattern);
+          expect(filter.test(name)).toBe(true);
+          expect(filter.test("suite " + name)).toBe(true);
+          expect(filter.test(name + "x")).toBe(false);
+          for (const other of others) {
+            if (couldEndWith(other, name)) continue;
+            expect(filter.test(other)).toBe(false);
+          }
         }
-      }
-    }).check({ seed: 123n, maxRuns: 24, failureDir: "none" });
+      }).check({ seed: 123n, maxRuns: 24, failureDir: "none" });
+    } finally {
+      if (savedNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = savedNodeOptions;
+    }
   });
 
   test("an explicit testCommand is printed verbatim, without a name filter", async () => {

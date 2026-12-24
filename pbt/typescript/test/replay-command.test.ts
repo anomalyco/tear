@@ -36,6 +36,7 @@ function run(
     env: fixtureEnv(env),
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
+    timeout: 20_000,
   });
   if (result.error) throw result.error;
   return {
@@ -44,15 +45,26 @@ function run(
   };
 }
 
-function printedReplay(output: string): string {
+function printedReplays(output: string): string[] {
   const marker = "Replay natively:";
-  const at = output.indexOf(marker);
-  if (at === -1) throw new Error("no replay line in output:\n" + output);
-  const lineEnd = output.indexOf("\n", at);
-  const line = output.slice(at + marker.length, lineEnd === -1 ? undefined : lineEnd).trim();
-  const start = line.indexOf("PBT_REPLAY=");
-  if (start === -1) throw new Error("no PBT_REPLAY assignment in replay line: " + line);
-  return line.slice(start);
+  const lines: string[] = [];
+  let from = 0;
+  while (true) {
+    const at = output.indexOf(marker, from);
+    if (at === -1) break;
+    const lineEnd = output.indexOf("\n", at);
+    const line = output.slice(at + marker.length, lineEnd === -1 ? undefined : lineEnd).trim();
+    const start = line.indexOf("PBT_REPLAY=");
+    if (start !== -1) lines.push(line.slice(start));
+    from = lineEnd === -1 ? output.length : lineEnd + 1;
+  }
+  return lines;
+}
+
+function printedReplay(output: string): string {
+  const replays = printedReplays(output);
+  if (replays.length === 0) throw new Error("no replay line in output:\n" + output);
+  return replays[0]!;
 }
 
 function runPrinted(printed: string): RunResult {
@@ -60,7 +72,7 @@ function runPrinted(printed: string): RunResult {
 }
 
 describe("printed replay commands run the failing property", () => {
-  test("a directly run node:test file names its file without NODE_TEST_CONTEXT", () => {
+  test("a directly run node:test file names its file", () => {
     const initial = run("node", ["node-file.ts"]);
     expect(initial.status).toBe(1);
     const printed = printedReplay(initial.output);
@@ -69,7 +81,7 @@ describe("printed replay commands run the failing property", () => {
     const replay = runPrinted(printed);
     expect(replay.status).toBe(1);
     expect(replay.output).toContain("node replay fixture failure");
-  });
+  }, 30_000);
 
   test("a node:test file run with --test-isolation=none names its file", () => {
     const initial = run("node", ["--test", "--test-isolation=none", "node-file.ts"]);
@@ -80,7 +92,27 @@ describe("printed replay commands run the failing property", () => {
     const replay = runPrinted(printed);
     expect(replay.status).toBe(1);
     expect(replay.output).toContain("node replay fixture failure");
-  });
+  }, 30_000);
+
+  test("a multi-file --test-isolation=none run names the file that failed", () => {
+    const initial = run("node", [
+      "--test",
+      "--test-isolation=none",
+      "node-file.ts",
+      "node-second.ts",
+    ]);
+    expect(initial.status).toBe(1);
+    const printed = printedReplays(initial.output).find((line) =>
+      line.includes("second file fails"),
+    );
+    expect(printed).toContain(
+      "node --test --test-name-pattern='second file fails$' 'node-second.ts'",
+    );
+
+    const replay = runPrinted(printed!);
+    expect(replay.status).toBe(1);
+    expect(replay.output).toContain("node second file fixture failure");
+  }, 30_000);
 
   test("the Jest replay command carries NODE_OPTIONS from the failing run", () => {
     const initial = run("npx", ["jest"], {
@@ -94,7 +126,7 @@ describe("printed replay commands run the failing property", () => {
     expect(replay.status).toBe(1);
     expect(replay.output).toContain("expect(received).toBe(expected)");
     expect(replay.output).not.toContain("Must use import to load ES Module");
-  });
+  }, 30_000);
 
   test("a node:test name starting with a dash is passed with =", () => {
     const initial = run("node", ["--test", "node-leading-dash.ts"]);
@@ -106,7 +138,7 @@ describe("printed replay commands run the failing property", () => {
     expect(replay.status).toBe(1);
     expect(replay.output).toContain("node leading dash fixture failure");
     expect(replay.output).not.toContain("requires an argument");
-  });
+  }, 30_000);
 
   test("a Vitest name starting with a dash is passed with =", () => {
     const initial = run("npx", ["vitest", "run"]);
@@ -118,5 +150,5 @@ describe("printed replay commands run the failing property", () => {
     expect(replay.status).toBe(1);
     expect(replay.output).toContain("expected 1 to be 2");
     expect(replay.output).not.toContain("Usage:");
-  });
+  }, 30_000);
 });
