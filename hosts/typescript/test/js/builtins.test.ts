@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { js } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import { raw } from "../../src/system/index.ts";
@@ -179,6 +180,52 @@ describe("builtins(): the virtual clock", () => {
     ok(await h.timers(T + 50n * MS));
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["aborted", "TimeoutError", Number(T / MS) + 50]]);
   });
+
+  for (const from of ["global", "node:timers"]) {
+    test(`${from} setTimeout, setInterval and setImmediate callbacks run in the async context they were set in`, async () => {
+      const store = new AsyncLocalStorage<string>();
+      const seen: Record<string, unknown[]> = { timeout: [], refreshed: [], interval: [], immediate: [], nextTick: [] };
+      const h = (current = drive(
+        js<null, string>({
+          runtime: builtins(),
+          start: () => null,
+          act: () => {
+            // Looked up now: Bun froze an import of `node:timers` before tear wrapped it.
+            const timers = from === "global" ? globalThis : process.getBuiltinModule("node:timers");
+            store.run("set", () => {
+              const t = timers.setTimeout(function (this: unknown, arg: string) {
+                seen["timeout"]!.push(store.getStore(), arg, this === t);
+                process.nextTick(() => seen["nextTick"]!.push(store.getStore()));
+              }, 5, "arg");
+              const i = timers.setInterval(() => {
+                seen["interval"]!.push(store.getStore());
+                // Changes this tick's context only.
+                store.enterWith("left behind");
+                if (seen["interval"]!.length === 2) timers.clearInterval(i);
+              }, 5);
+              timers.setImmediate(() => seen["immediate"]!.push(store.getStore()));
+            });
+            const r = store.run("set", () => timers.setTimeout(() => seen["refreshed"]!.push(store.getStore()), 5));
+            store.run("refresh", () => r.refresh());
+            timers.setTimeout(() => (seen["none"] = [store.getStore()]), 5);
+          },
+        }),
+        "app",
+      ));
+      ok(await h.open());
+      ok(await h.act("arm"));
+      ok(await h.timers(T + 5n * MS));
+      ok(await h.timers(T + 10n * MS));
+      expect(seen).toEqual({
+        timeout: ["set", "arg", true],
+        refreshed: ["set"],
+        interval: ["set", "set"],
+        immediate: ["set"],
+        nextTick: ["set"],
+        none: [undefined],
+      });
+    });
+  }
 
   test("a timer callback that throws fails the request as a defect", async () => {
     const h = start();

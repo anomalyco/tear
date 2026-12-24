@@ -36,7 +36,7 @@ import { raw, stashInternal } from "./raw.ts";
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
-import { isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
+import { captureContext, isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
 import {
   clearVirtualFsWatchers,
   clearVirtualFsWatchersForHandler,
@@ -1193,9 +1193,7 @@ function install(s: HookState): Saved[] {
   // --- Timers.
   const schedule = (c: TimeHandler, kind: TimerKind, fn: unknown, delay: unknown, args: unknown[], repeat: boolean) => {
     if (typeof fn !== "function") throw new TypeError(`The "callback" argument must be of type function`);
-    let handle!: TearTimerHandle;
-    handle = c.timer(kind, () => (fn as AnyFn).apply(handle, args), clampTimeoutMs(delay), repeat);
-    return handle;
+    return appTimer(c, kind, fn as AnyFn, clampTimeoutMs(delay), args, repeat);
   };
   const timer = (name: string, kind: TimerKind, repeat: boolean, rawFn: AnyFn) =>
     function (fn: unknown, delay?: unknown, ...args: unknown[]): unknown {
@@ -3546,6 +3544,16 @@ function virtualTimerPromise(
   });
 }
 
+/**
+ * An app's `setTimeout`, `setInterval` or `setImmediate`. As in Node and Bun, the callback gets the
+ * handle as `this` and runs in the async context the timer was set in, not in tear's turn.
+ */
+function appTimer(c: TimeHandler, kind: TimerKind, fn: AnyFn, delayMs: number, args: unknown[], repeat: boolean): TearTimerHandle {
+  const inContext = captureContext();
+  const handle: TearTimerHandle = c.timer(kind, () => inContext(() => fn.apply(handle, args)), delayMs, repeat);
+  return handle;
+}
+
 /** T01: Wraps `node:timers` exports onto the node's virtual timer queue. */
 function wrapTimers(timers: Mod): void {
   const h = () => currentTimeHandler();
@@ -3567,9 +3575,7 @@ function wrapTimers(timers: Mod): void {
       if (c === null) return origSetTimeout(fn, delay, ...args);
       watched(c, "unhooked-time", "node:timers setTimeout()");
       if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
-      let handle!: TearTimerHandle;
-      handle = c.timer("timeout", () => (fn as AnyFn).apply(handle, args), clampTimeoutMs(delay), false);
-      return handle;
+      return appTimer(c, "timeout", fn as AnyFn, clampTimeoutMs(delay), args, false);
     }, origSetTimeout);
     Object.defineProperty(wrapped, PROMISIFY_CUSTOM, {
       value: (delay?: number, value?: unknown, options?: { signal?: AbortSignal; ref?: boolean }) => {
@@ -3593,9 +3599,7 @@ function wrapTimers(timers: Mod): void {
       if (c === null) return origSetInterval(fn, delay, ...args);
       watched(c, "unhooked-time", "node:timers setInterval()");
       if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
-      let handle!: TearTimerHandle;
-      handle = c.timer("interval", () => (fn as AnyFn).apply(handle, args), clampTimeoutMs(delay), true);
-      return handle;
+      return appTimer(c, "interval", fn as AnyFn, clampTimeoutMs(delay), args, true);
     }, origSetInterval);
   }
   const origSetImmediate = timers["setImmediate"] as AnyFn | undefined;
@@ -3605,9 +3609,7 @@ function wrapTimers(timers: Mod): void {
       if (c === null) return origSetImmediate(fn, ...args);
       watched(c, "unhooked-time", "node:timers setImmediate()");
       if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
-      let handle!: TearTimerHandle;
-      handle = c.timer("immediate", () => (fn as AnyFn).apply(handle, args), 0, false);
-      return handle;
+      return appTimer(c, "immediate", fn as AnyFn, 0, args, false);
     }, origSetImmediate);
     Object.defineProperty(wrapped, PROMISIFY_CUSTOM, {
       value: (value?: unknown, options?: { signal?: AbortSignal; ref?: boolean }) => {

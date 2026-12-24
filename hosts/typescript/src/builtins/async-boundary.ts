@@ -42,6 +42,15 @@ export function isGateBypassed(): boolean {
 }
 
 /**
+ * The caller's async context, for running a callback later: every `AsyncLocalStorage` store as it
+ * is now, except tear's own bypass, which ends with the `withoutGate()` work it was set for.
+ */
+export function captureContext(): <R>(fn: () => R) => R {
+  if (bypassStorage.getStore() !== true) return AsyncLocalStorage.snapshot();
+  return bypassStorage.run(false, () => AsyncLocalStorage.snapshot());
+}
+
+/**
  * Pre-execution async I/O and equal-deadline timer scheduler for one `builtins()` node.
  * Inactive (zero overhead, direct execution) when `schedule === undefined`.
  */
