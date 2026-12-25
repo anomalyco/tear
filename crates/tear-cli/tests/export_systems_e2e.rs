@@ -224,3 +224,46 @@ fn exported_system_checks_for_unfinished_sends() {
         assert!(result.status.success(), "{}", said(&result));
     }
 }
+
+#[test]
+fn a_system_test_exported_from_a_known_bug_passes_until_it_is_fixed() {
+    let project = Project::new();
+    project.install(
+        "hosts/seat.ts",
+        include_str!("fixtures/systems-pending/hosts/seat.ts"),
+    );
+    // The payment is still pending when the bug ends the run, which `tear test` accepts.
+    let seat = include_str!("fixtures/systems-pending/seat.system.ts")
+        .replace("links: {},", "links: {}, horizonMs: 0,")
+        .replace("  check(w) {", "  check(w) { late(w.state.phase);");
+    let install = |late: &str| {
+        let source = format!("import {{ knownBug }} from \"@tear/mbt\";\n{seat}\n{late}\n");
+        project.install("seat.system.ts", &source);
+    };
+    install("function late(phase: number) { if (phase > 0) knownBug(\"late\"); }");
+    let rep = json(&project.tear(&["test", "seat.system.ts", "--runs", "1"]), 0);
+    assert_eq!(rep["maskedBugs"]["late"], 1, "{rep}");
+    let export = json(
+        &project.tear(&[
+            "export",
+            "seat.system.ts",
+            "--replay",
+            rep["lastToken"].as_str().unwrap(),
+            "--out",
+            "known.test.ts",
+        ]),
+        0,
+    );
+    assert_eq!(export["reproducedFailure"], false, "{export}");
+    let run = project.bun("known.test.ts");
+    assert_eq!(run.status.code(), Some(0), "{}", said(&run));
+
+    install("function late(_phase: number) {}");
+    let run = project.bun("known.test.ts");
+    assert_eq!(run.status.code(), Some(1), "{}", said(&run));
+    assert!(
+        said(&run).contains("known bug late no longer happens here"),
+        "{}",
+        said(&run)
+    );
+}

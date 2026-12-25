@@ -303,6 +303,7 @@ const TS_SHIMS: &str = r#"declare module "@anomaly/tear/dst" {
   export const dst: {
     configure(opts: { seed?: bigint | number; epochMs?: number }): void;
     standin(name: string): Promise<{ url: string; close(): Promise<void> }>;
+    expectKnownBug(name: string, fn: () => unknown): Promise<void>;
   };
   export function currentDstController(): { _suspendForOrchestrator(): () => void } | null;
 }
