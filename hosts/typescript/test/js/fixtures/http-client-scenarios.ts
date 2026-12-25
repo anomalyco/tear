@@ -30,7 +30,8 @@ interface Scenario {
   onResponse?: (res: any, req: any, c: Ctx, s: State) => void;
 }
 
-const boom = () => Object.assign(new Error("boom"), { code: "CUSTOM" });
+const boom = (code = "CUSTOM") => Object.assign(new Error("boom"), { code });
+const destroyInAborted = (res: any, c: Ctx) => res.once("aborted", () => (c.mark(`destroyed=${res.destroyed}`), res.destroy()));
 const destroyOnTimeout = (req: any) => req.on("timeout", () => req.destroy());
 const destroyLater = (ms: number, req: any, c: Ctx, err?: Error) =>
   c.after(ms, () => (c.mark("call destroy"), req.destroy(err)));
@@ -90,7 +91,15 @@ export const SCENARIOS: Record<string, Scenario> = {
   "res-destroy-streamed": midBody((res) => res.destroy()),
   "res-destroy-with-error-streamed": midBody((res, _req, c) => (res.destroy(boom()), c.mark("returned"))),
   "res-destroy-err-twice": midBody((res) => (res.destroy(boom()), res.destroy(boom()))),
+  "res-destroy-err-unheard": midBody((res) => (res.removeAllListeners("error"), res.destroy(boom()))),
+  "res-destroy-null": midBody((res) => res.destroy(null)),
   "destroy-req-then-res": midBody((res, req) => (req.destroy(), res.destroy())),
+  "destroy-req-then-res-err": midBody((res, req) => (req.destroy(), res.destroy(boom()))),
+  "destroy-req-err-then-res-err": midBody((res, req) => (req.destroy(boom("REQ")), res.destroy(boom("RES")))),
+  "res-destroy-in-aborted": midBody((res, _req, c) => (destroyInAborted(res, c), res.destroy())),
+  "req-destroy-res-destroy-in-aborted": midBody((res, req, c) => (destroyInAborted(res, c), req.destroy())),
+  "lost-res-destroy-in-aborted": { route: "/cutmid", ms: 400, onResponse: (res, _req, c) => destroyInAborted(res, c) },
+  "res-destroy-err-in-end": { route: "/ok", onResponse: (res) => res.once("end", () => res.destroy(boom())) },
   "close-after-success": { route: "/ok" },
   "no-response-listener": { route: "/ok", noResponseListener: true },
   "unread-res-destroy": unread((res) => res.destroy()),
@@ -113,6 +122,7 @@ export const SCENARIOS: Record<string, Scenario> = {
   },
   "timeout-two-pauses": { route: "/pauses", opts: { timeout: 500 } },
   "setTimeout-after-timeout": { route: "/slow", ms: 1800, opts: { timeout: 500 }, setup: (req) => req.once("timeout", () => req.setTimeout(500)) },
+  "timeout-too-long": { route: "/slow", ms: 1300, opts: { timeout: 2 ** 31 } },
   "timeout-invalid": {
     route: "/ok",
     setup: (req, c) => {
