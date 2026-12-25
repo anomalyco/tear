@@ -9,13 +9,17 @@ export interface BunRoute {
   /** `null`: any method. */
   readonly method: string | null;
   readonly answer: Answer;
+  /** Where Bun tries it: of the routes that match, the lowest goes first, and the last one set wins a tie. */
+  readonly rank: string;
 }
 
-interface CookieMap {
+interface CookieMap extends Iterable<string[]> {
   toSetCookieHeaders(): string[];
 }
 interface BunApi {
-  readonly CookieMap: new (header: string) => CookieMap;
+  readonly CookieMap: new (init: string | string[][]) => CookieMap;
+  /** The value of a promise that has settled, else the promise. */
+  peek<T>(promise: Promise<T>): T | Promise<T>;
   readonly hash: { xxHash64(data: ArrayBuffer): bigint };
 }
 const bun = () => (globalThis as unknown as { Bun: BunApi }).Bun;
@@ -25,30 +29,36 @@ const METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CO
 /** The table in the order Bun tries it. A route tear can't serve (an HTML bundle, a file) throws `refuse(path)`. */
 export function bunRoutes(table: object, refuse: (path: string) => Error): BunRoute[] {
   const routes: BunRoute[] = [];
+  const add = (parts: string[], method: string | null, answer: Answer, value: unknown) => {
+    // Part by part, a fixed one goes before a parameter, and that before `*`. Then a route for one
+    // method goes before one for any, and a `Response` before `false`, before a handler.
+    const path = parts.map((p) => (p.startsWith("*") ? 2 : p.startsWith(":") ? 1 : 0)).join("");
+    routes.push({ parts, method, answer, rank: `${path} ${method === null ? 1 : 0}${value instanceof Response ? 0 : value === false ? 1 : 2}` });
+  };
   for (const [path, value] of Object.entries(table) as [string, unknown][]) {
     if (value === undefined) continue;
     if (!path.startsWith("/")) throw new TypeError(`Invalid route ${JSON.stringify(path)}. Path must start with '/'`);
+    if (/[^\0-\x7f]/.test(path)) throw new TypeError(`Invalid route ${JSON.stringify(path)}. Please encode all non-ASCII characters in the path.`);
     const parts = path.slice(1).split("/");
     const answer = answerOf(value);
     if (answer !== undefined) {
-      routes.push({ parts, method: null, answer });
+      add(parts, null, answer, value);
       continue;
     }
     const byMethod = (value ?? {}) as Record<string, unknown>;
-    const methods = METHODS.filter((method) => byMethod[method] !== undefined);
+    const methods = METHODS.filter((method) => method in Object(value));
     if (methods.length === 0) throw refuse(path);
     for (const method of methods) {
-      const answer = answerOf(byMethod[method]);
-      if (answer === undefined) throw refuse(path);
-      if (answer === false) continue;
-      routes.push({ parts, method, answer });
-      if (method === "GET" && !byMethod["HEAD"]) routes.push({ parts, method: "HEAD", answer });
+      const value = byMethod[method];
+      const answer = answerOf(value);
+      if (answer === undefined && typeof value === "object" && value !== null) throw refuse(path);
+      // Bun skips a method set to anything else.
+      if (!answer) continue;
+      add(parts, method, answer, value);
+      if (method === "GET" && !byMethod["HEAD"]) add(parts, "HEAD", answer, value);
     }
   }
-  // Part by part, a fixed one goes before a parameter, and that before `*`. Then a route for one
-  // method goes before one for any, and the last one set wins.
-  const rank = (r: BunRoute) => r.parts.map((p) => (p.startsWith("*") ? 2 : p.startsWith(":") ? 1 : 0)).join("") + (r.method === null ? " b" : " a");
-  return routes.reverse().sort((a, b) => (rank(a) < rank(b) ? -1 : rank(a) > rank(b) ? 1 : 0));
+  return routes.reverse().sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0));
 }
 
 function answerOf(value: unknown): Answer | undefined {
@@ -56,19 +66,26 @@ function answerOf(value: unknown): Answer | undefined {
   return typeof value === "function" || value === false ? (value as Answer) : undefined;
 }
 
-/** A `Response` given as a route: the same one each time, with an `etag`, or a 304 to a client that has it. */
+/** A `Response` given as a route: the same one each time, or a 304 to a client that has it. */
 function fixed(kept: Response): Answer {
+  const body = bun().peek<Blob & { name?: string }>(kept.clone().blob());
+  if (body instanceof Promise) throw new TypeError("Body must be fully buffered before it can be used in a static route");
+  // Bun makes no `etag` for an empty body, or for one read from disk: a `Bun.file`, whose name is its path.
+  const tagged = body.size > 0 && (body.name === undefined || body instanceof File);
   return async (req) => {
     const res = kept.clone();
-    const body: Blob & { name?: string } = await kept.clone().blob();
-    // Bun gives a file no `etag`.
-    if (body.size === 0 || body.name !== undefined) return res;
-    if (!res.headers.has("etag")) res.headers.set("etag", `"${bun().hash.xxHash64(await body.arrayBuffer()).toString(16).padStart(16, "0")}"`);
-    const bare = (tag: string) => tag.trim().replace(/^W\//, "").replaceAll('"', "");
-    const known = (req.headers.get("if-none-match") ?? "").split(",").map(bare);
-    const fresh = res.status === 200 && (req.method === "GET" || req.method === "HEAD") && (known.includes("*") || known.includes(bare(res.headers.get("etag")!)));
+    if (tagged && !res.headers.has("etag")) res.headers.set("etag", `"${bun().hash.xxHash64(await body.arrayBuffer()).toString(16).padStart(16, "0")}"`);
+    const fresh = res.status === 200 && (req.method === "GET" || req.method === "HEAD") && hasTag(req.headers.get("if-none-match"), res.headers.get("etag"));
     return fresh ? new Response(null, { status: 304, headers: res.headers }) : res;
   };
+}
+
+/** Whether an `if-none-match` header has `etag`, weak or not. A comma in quotes is part of a tag. */
+function hasTag(header: string | null, etag: string | null): boolean {
+  if (header === "*") return true;
+  if (header === null || etag === null) return false;
+  const bare = (tag: string) => tag.trim().replace(/^W\/\s*/, "").replace(/^"(.*)"$/, "$1");
+  return (header.match(/(?:"[^"]*(?:"|$)|[^",])+/g) ?? []).map(bare).includes(bare(etag));
 }
 
 /** The answer of the first route that matches `req`, which gets its `params` and `cookies`; `false` if none does. */
@@ -106,7 +123,7 @@ function decoded(text: string): string {
 /** The cookies of the requests whose handler read them: what it changes goes out with the response. */
 const cookiesOf = new WeakMap<Request, CookieMap>();
 
-/** Makes `req` the `BunRequest` a route's handler gets. */
+/** Makes `req` the `BunRequest` a route's handler gets. Its clones start with the cookies it has by then. */
 function bunRequest(req: Request, params: Record<string, string>): Request {
   const clone = req.clone.bind(req);
   const cookies = () => {
@@ -116,7 +133,13 @@ function bunRequest(req: Request, params: Record<string, string>): Request {
     cookiesOf.set(req, made);
     return made;
   };
-  return Object.defineProperties(req, { params: { value: params }, cookies: { get: cookies }, clone: { value: () => bunRequest(clone(), params) } });
+  const cloned = () => {
+    const copy = bunRequest(clone(), params);
+    const known = cookiesOf.get(req);
+    if (known !== undefined) cookiesOf.set(copy, new (bun().CookieMap)([...known]));
+    return copy;
+  };
+  return Object.defineProperties(req, { params: { value: params }, cookies: { get: cookies }, clone: { value: cloned } });
 }
 
 /** `res` with a `set-cookie` for each change the handler made to `req.cookies`. */

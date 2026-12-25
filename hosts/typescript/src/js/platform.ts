@@ -205,9 +205,17 @@ interface ServeOptions {
   routes?: object;
 }
 
+/** A captured `Bun.serve`. */
+interface BunHandler {
+  readonly kind: "bun";
+  readonly options: ServeOptions;
+  readonly routes: readonly BunRoute[];
+  readonly server: object;
+}
+
 /** The node's inbound side: a captured `Bun.serve`, or a listening `node:http` server. */
 type Handler =
-  | { readonly kind: "bun"; readonly options: ServeOptions; readonly routes: readonly BunRoute[]; readonly server: object }
+  | BunHandler
   | { readonly kind: "node"; readonly server: TearHttpServer };
 
 /** A `ws-open` being handled by the fetch handler, until it upgrades or answers. */
@@ -965,23 +973,28 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     });
   }
 
-  private bunRoutes(options: ServeOptions): BunRoute[] {
-    return bunRoutes(options.routes ?? {}, (path) =>
-      this.escape("Bun.serve routes", `${this.nodeName()}'s ${path} (only a Response, a handler or false is hooked: handle this path in fetch instead)`),
-    );
+  /** What `Bun.serve(next)` sets, or `reload(next)`, which keeps the `old` routes and `fetch` it doesn't replace. */
+  private bunHandler(next: ServeOptions, server: object, old?: BunHandler): BunHandler {
+    const options = old === undefined ? next : { ...old.options, ...next, fetch: next.fetch ?? old.options.fetch };
+    const routes =
+      old !== undefined && next.routes === undefined
+        ? old.routes
+        : bunRoutes(next.routes ?? {}, (path) =>
+            this.escape("Bun.serve routes", `${this.nodeName()}'s ${path} (only a Response, a handler or false is hooked: handle this path in fetch instead)`),
+          );
+    if (typeof options.fetch !== "function" && routes.every((r) => r.answer === false)) throw new TypeError("Bun.serve() needs either routes or a fetch handler");
+    return { kind: "bun", options, routes, server };
   }
 
   /** The app's answer to `req`: from the route that matches, as in Bun, else from `fetch`. */
-  private answer({ options, routes, server }: Extract<Handler, { kind: "bun" }>, req: Request): unknown {
+  private answer({ options, routes, server }: BunHandler, req: Request): unknown {
     const handler = matchRoute(routes, req) || options.fetch;
-    return handler === undefined ? new Response(null, { status: 404 }) : handler.call(server, req, server);
+    return handler ? handler.call(server, req, server) : new Response(null, { status: 404 });
   }
 
   captureServe(options: unknown): unknown {
     const node = this.nodeName();
     const o = (options ?? {}) as ServeOptions;
-    const routes = this.bunRoutes(o);
-    if (typeof o.fetch !== "function" && routes.length === 0) throw new TypeError("Bun.serve() needs either routes or a fetch handler");
     if (this.handler !== null) throw new Error(`js(): node ${node} called Bun.serve twice`);
     const base = new URL(this.opened?.urls[node] ?? `http://${node}.tear.test`);
     const self = this;
@@ -1000,11 +1013,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         return Promise.resolve();
       },
       reload(next: ServeOptions) {
-        const routes = next.routes === undefined ? undefined : self.bunRoutes(next);
-        if (self.handler?.server === server && self.handler.kind === "bun") {
-          const { options, routes: old } = self.handler;
-          self.handler = { kind: "bun", options: { ...options, ...next, fetch: next.fetch ?? options.fetch }, routes: routes ?? old, server };
-        }
+        if (self.handler?.server === server) self.handler = current = self.bunHandler(next, server, current);
         return server;
       },
       requestIP: () => null,
@@ -1025,14 +1034,16 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       ref() {},
       unref() {},
       fetch(req: Request) {
-        if (o.fetch === undefined) throw new Error("fetch() requires the server to have a fetch handler");
-        return o.fetch.call(server, req, server);
+        const { fetch } = current.options;
+        if (!fetch) throw new Error("fetch() requires the server to have a fetch handler");
+        return fetch.call(server, req, server);
       },
       [Symbol.dispose]() {
         void server.stop();
       },
     };
-    this.handler = { kind: "bun", options: o, routes, server };
+    let current = this.bunHandler(o, server);
+    this.handler = current;
     return server;
   }
 
@@ -1321,7 +1332,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
           res = await this.answer(handler, req);
         } catch (err) {
           res = options.error !== undefined ? await Promise.resolve(options.error.call(server, err)).catch(() => undefined) : undefined;
-          if (!(res instanceof Response)) res = new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 });
+          if (!(res instanceof Response)) return this.respond(s, new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 }));
         }
         if (res instanceof Response) res = withCookies(req, res);
       }

@@ -245,6 +245,11 @@ describe("js(): Bun.serve routes", () => {
       ["/", "/u", "/u/", "/u/1", "/u/me", "/u/me/", "/u/1/posts/2", "/u/me/posts", "/u/me/posts/2", "/u/1/x/y", "/dir", "/dir/", "/a/1/b", "/u/me?x=1", "/U/me"].map((path) => ["GET", path]),
     ],
     "parameters are decoded": [{ routes: { "/p/:x": name("p") } }, ["a%20b", "a%2Fb", "%C3%BC", "a+b", "%E4%B8x"].map((x) => ["GET", `/p/${x}`])],
+    "a method set to nothing is skipped": [{ routes: { "/a": { GET: undefined, POST: name("post") }, "/b": { GET: undefined }, "/c": { GET: name("get"), PUT: null } }, fetch: fallback }, [["GET", "/a"], ["POST", "/a"], ["GET", "/b"], ["GET", "/c"], ["PUT", "/c"]]],
+    "of routes that differ in a parameter's name, a Response wins, then false, then the last one": [
+      { routes: { "/a/:x": new Response("x"), "/a/:y": name("y"), "/b/:x": name("x"), "/b/:y": new Response("y"), "/c/:x": false, "/c/:y": name("y"), "/d/:x": false, "/d/:y": new Response("y"), "/e/:x": name("x"), "/e/:y": name("y"), "/f/:x": { GET: new Response("x") }, "/f/:y": { GET: name("y") } }, fetch: fallback },
+      ["a", "b", "c", "d", "e", "f"].map((x) => ["GET", `/${x}/1`]),
+    ],
     "methods": [
       { routes: { "/m": { GET: name("get"), POST: name("post"), DELETE: new Response("deleted"), PUT: false }, "/h": { GET: name("get"), HEAD: new Response(null, { status: 204 }) }, "/m/:x": { GET: name("one") }, "/m/1": { POST: name("1") }, "/any": name("any") }, fetch: fallback },
       [["GET", "/m"], ["HEAD", "/m"], ["POST", "/m"], ["DELETE", "/m"], ["PUT", "/m"], ["PATCH", "/m"], ["HEAD", "/h"], ["GET", "/m/1"], ["POST", "/m/1"], ["POST", "/m/2"], ["OPTIONS", "/any"]],
@@ -258,12 +263,29 @@ describe("js(): Bun.serve routes", () => {
       { routes: { "/s": new Response("s"), "/made": new Response("x", { status: 201 }) } },
       [["GET", "/s", { "if-none-match": tag("s") }], ["HEAD", "/s", { "if-none-match": `"other", W/${tag("s")}` }], ["GET", "/s", { "if-none-match": "*" }], ["GET", "/s", { "if-none-match": '"other"' }], ["POST", "/s", { "if-none-match": tag("s") }], ["GET", "/made", { "if-none-match": tag("x") }]],
     ],
+    "if-none-match is read tag by tag": [
+      { routes: Object.fromEntries(Object.entries({ none: '""', comma: '"a,b"', bare: "a", weak: 'W/"a"', plain: '"a"' }).map(([path, etag]) => [`/${path}`, new Response("x", { headers: { etag } })])) },
+      [
+        ["GET", "/none"], ["GET", "/none", { "if-none-match": '""' }], ["GET", "/comma", { "if-none-match": '"z", "a,b"' }], ["GET", "/comma", { "if-none-match": "a,b" }],
+        ...["/bare", "/weak", "/plain"].flatMap((path) => ['"a"', "a", 'W/"a"', '"z", a', '"z,"a"', '"a', '"z";"a"', '"z", *', '"*"'].map((tags): Ask => ["GET", path, { "if-none-match": tags }])),
+      ],
+    ],
+    "an etag of the app's own gets a 304 whatever the body, and a File gets one from Bun": [
+      { routes: { "/null": new Response(null, { headers: { etag: '"a"' } }), "/empty": new Response("", { headers: { etag: '"a"' } }), "/disk": new Response(Bun.file(import.meta.path), { headers: { etag: '"a"' } }), "/file": new Response(new File(["f"], "f.txt")) } },
+      [...["/null", "/empty", "/disk"].map((path): Ask => ["GET", path, { "if-none-match": '"a"' }]), ["GET", "/empty"], ["GET", "/file"], ["GET", "/file", { "if-none-match": tag("f") }]],
+    ],
     "cookies": [
       {
         routes: {
           "/read": (req: Bun.BunRequest) => new Response(req.cookies.get("a")),
           "/set": (req: Bun.BunRequest) => (req.cookies.set("b", "2"), req.cookies.delete("a"), new Response("set", { headers: { "set-cookie": "c=3" } })),
-          "/clone": (req: Bun.BunRequest) => ((req.clone() as Bun.BunRequest).cookies.set("b", "2"), Response.json((req.clone() as Bun.BunRequest).cookies.get("a"))),
+          "/clone": (req: Bun.BunRequest) => {
+            const before = req.clone() as Bun.BunRequest;
+            req.cookies.set("b", "2");
+            const after = req.clone().clone() as Bun.BunRequest;
+            after.cookies.delete("a");
+            return Response.json([before, req, after].map((r) => [...r.cookies]));
+          },
           "/throw": (req: Bun.BunRequest) => {
             req.cookies.set("b", "2");
             throw new Error("bug");
@@ -282,6 +304,74 @@ describe("js(): Bun.serve routes", () => {
       expect(await tears(options, asks, reloads)).toEqual(expected);
     });
   }
+
+  // Bun's own server would report these errors to the test runner.
+  const errors: Record<string, (() => unknown) | undefined> = { "no error()": undefined, "an error() that returns nothing": () => undefined, "an error() that throws": () => Promise.reject(new Error("again")) };
+  for (const [what, error] of Object.entries(errors)) {
+    test(`the 500 for a handler that throws, with ${what}, has none of its cookies`, async () => {
+      const route = (req: Bun.BunRequest) => {
+        req.cookies.set("b", "2");
+        throw new Error("bug");
+      };
+      expect(await tears({ routes: { "/a": route }, error }, [["GET", "/a"]])).toEqual([[500, "Internal Server Error: bug", null, []]]);
+    });
+  }
+
+  test("what Bun refuses to serve is a TypeError too", async () => {
+    const stream = new ReadableStream({ start: (c) => (c.enqueue("x"), c.close()) });
+    const refused: Record<string, object> = {
+      nothing: {},
+      "only false": { routes: { "/a": false } },
+      "only a skipped method": { routes: { "/a": { GET: undefined } } },
+      "a path without a slash": { routes: { a: fallback } },
+      "a path that isn't ASCII": { routes: { "/café": fallback } },
+      "a streaming Response": { routes: { "/a": new Response(stream) } },
+    };
+    const errors = (serve: (options: Options) => unknown) => Object.entries(refused).map(([what, options]) => {
+      try {
+        serve({ port: 0, ...options } as Options);
+        return [what, "served"];
+      } catch (err) {
+        return [what, (err as Error).name];
+      }
+    });
+    const expected = errors(Bun.serve);
+    const reload = (server: Bun.Server<unknown>) => {
+      try {
+        server.reload({ routes: {} } as Options);
+        return "reloaded";
+      } catch (err) {
+        return (err as Error).name;
+      }
+    };
+    const server = Bun.serve({ port: 0, routes: { "/a": fallback } });
+    expected.push(["reload() to nothing", reload(server)]);
+    await server.stop(true);
+    const host = drive(
+      js<unknown[], null>({ runtime: builtins(), start: () => [...errors(Bun.serve), ["reload() to nothing", reload(Bun.serve({ routes: { "/a": fallback } }))]], act: (seen) => seen }),
+      "server",
+    );
+    ok(await host.open());
+    expect(ok(await host.act(null)).result).toEqual(expected);
+    await host.close();
+  });
+
+  test("server.fetch() calls the fetch handler reload() set", async () => {
+    const host = drive(
+      js<Bun.Server<unknown>, null>({
+        runtime: builtins(),
+        start: () => Bun.serve({ routes: { "/a": fallback } }),
+        act: async (server) => {
+          server.reload({ fetch: () => new Response("new") });
+          return (await server.fetch(new Request("http://server.tear.test/a"))).text();
+        },
+      }),
+      "server",
+    );
+    ok(await host.open());
+    expect(ok(await host.act(null)).result).toBe("new");
+    await host.close();
+  });
 
   test("a route's handler can upgrade a WebSocket", async () => {
     h = serving({ routes: { "/ws/:room": (req: Bun.BunRequest, server: Bun.Server<unknown>) => void server.upgrade(req, { data: req.params }) }, websocket: { open: (ws: { data: unknown; send(s: string): void }) => ws.send(JSON.stringify(ws.data)), message() {} } });
