@@ -1205,7 +1205,7 @@ impl<'a> Trial<'a> {
             state.path.clone(),
             state.id.clone(),
         );
-        let frames = self.fabric.service_reply(conn, &part).map_err(|message| {
+        self.fabric.service_reply(conn, &part).map_err(|message| {
             Box::new(SystemFailureKind::Error {
                 step: self.step,
                 phase: "act".to_owned(),
@@ -1234,8 +1234,6 @@ impl<'a> Trial<'a> {
             occurrence,
             method: meta.1,
             path: meta.2,
-            part,
-            frames,
         })
     }
 

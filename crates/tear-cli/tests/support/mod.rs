@@ -80,7 +80,7 @@ fn symlink_dir(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<
 }
 
 /// A scratch project of its own (its own `.git`, so discovery stays inside it) where
-/// `@tear/mbt`, `@tear/host`, `@anomaly/tear/dst` and a stub `vitest` resolve.
+/// `@tear/mbt`, `@tear/host`, `@anomaly/tear/dst`, `@anomaly/tear/mbt` and a stub `vitest` resolve.
 pub struct Project {
     dir: tempfile::TempDir,
 }
@@ -100,7 +100,7 @@ impl Project {
         symlink_dir(root.join("mbt/typescript"), scope.join("mbt")).unwrap();
         symlink_dir(root.join("hosts/typescript"), scope.join("host")).unwrap();
 
-        // The compiled tests import `@anomaly/tear/dst`; point it at the source.
+        // The compiled tests import `@anomaly/tear/dst` and `/mbt`; point them at the source.
         let anomaly = dir.path().join("node_modules/@anomaly/tear");
         std::fs::create_dir_all(&anomaly).unwrap();
         std::fs::write(
@@ -109,6 +109,7 @@ impl Project {
         )
         .unwrap();
         symlink_dir(root.join("hosts/typescript/src/dst"), anomaly.join("dst")).unwrap();
+        symlink_dir(root.join("mbt/typescript/src"), anomaly.join("mbt")).unwrap();
 
         // A `test()` that runs the generated body under one DST trial.
         let vitest = dir.path().join("node_modules/vitest");
@@ -275,7 +276,10 @@ const TARGET_STUB: &str = r#"const test = { kind: "tear-test", id: "counter-ts",
 export default test;
 "#;
 
-const TS_SHIMS: &str = r#"declare module "@anomaly/tear/dst" {
+const TS_SHIMS: &str = r#"declare module "@anomaly/tear/mbt" {
+    export const reply: any;
+}
+declare module "@anomaly/tear/dst" {
   export interface TestHost {
     clock?: "virtual";
     scheduler?(app: unknown): unknown;

@@ -41,7 +41,7 @@ import {
 } from "../system/tear-shm.ts";
 import { type Choice } from "../gen.ts";
 import { passthroughEnv } from "./host-env.ts";
-import { actionTag, type EnvPort, freezeState, type HostPort, type Sent, type ServicePort, TestFailure, validateState } from "../test.ts";
+import { actionTag, type EnvPort, freezeState, type HostPort, type Sent, type ServicePort, servicePart, TestFailure, validateState } from "../test.ts";
 import { ensureComponentBuild } from "./component-cache.ts";
 import {
   ReplaySwitch,
@@ -78,6 +78,11 @@ export interface OpenSystemOptions {
 }
 
 export interface ServiceController {
+  /**
+   * Answers the open call with a reply part, as the test's `act` got it in `tear test` (what
+   * `tear export` writes): a `reply.*` part or a plain `{ status, json | text, headers }` response.
+   */
+  reply(method: string, path: string, part: unknown, opts?: ServiceStepOptions): Promise<void>;
   respond(method: string, path: string, reply: ServiceReplySpec, opts?: ServiceStepOptions): Promise<void>;
   head(
     method: string,
@@ -1146,7 +1151,9 @@ class SystemSessionImpl implements DstSystemSession {
     if (this.recording === null) throw new Error("services.reply is only for act");
     if (!this.sw.isService(service)) throw new Error('services.reply: "' + service + '" is not a declared service');
     if (typeof call !== "string" || call.length === 0) throw new Error("services.reply needs a call id");
-    this.recording.push({ command: { serviceReply: { service, call, part } } });
+    // A plain response becomes the part its bytes make, headers included, as in `tear test`.
+    const plain = typeof part === "object" && part !== null && !("kind" in part);
+    this.recording.push({ command: { serviceReply: { service, call, part: plain ? servicePart(part) : part } } });
   }
 
   private recordEnv(action: EnvAction): void {
@@ -1541,40 +1548,22 @@ class SystemSessionImpl implements DstSystemSession {
 
   service(name: string): ServiceController {
     if (!this.sw.isService(name)) throw new Error('service("' + name + '"): not a declared fake service');
+    const reply = async (method: string, reqPath: string, part: unknown, opts?: ServiceStepOptions): Promise<void> => {
+      await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, opts?.occurrence ?? 0), part } }, opts);
+    };
+    // `act` gets frames as the `send` part that carries them: `head` and `frames` aren't reply parts.
+    const stream = async (method: string, reqPath: string, frames: readonly ServiceWireFrame[], opts?: ServiceStepOptions): Promise<void> => {
+      const call = this.callFor(name, method, reqPath, opts?.occurrence ?? 0);
+      await reply(method, reqPath, this.sw.sendPart(call, frames) ?? { kind: "frames", frames }, opts);
+    };
     return {
-      respond: async (method, reqPath, reply, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        await this.runStep(
-          { [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "respond", ...reply } } },
-          opts,
-        );
-      },
-      head: async (method, reqPath, reply, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        await this.runStep(
-          { [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "head", ...reply } } },
-          opts,
-        );
-      },
-      send: async (method, reqPath, chunk, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        // The chunk is already the body (what `tear export` writes for a streamed step): sent as a
-        // wire frame, so it is never read as HTTP/1.1 bytes and de-chunked again.
-        const part = { kind: "frames", frames: [{ kind: "chunk", body: chunk }] };
-        await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part } }, opts);
-      },
-      end: async (method, reqPath, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "end" } } }, opts);
-      },
-      cut: async (method, reqPath, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "cut" } } }, opts);
-      },
-      deliver: async (method, reqPath, frames, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "frames", frames } } }, opts);
-      },
+      reply,
+      respond: (method, reqPath, spec, opts) => reply(method, reqPath, { kind: "respond", ...spec }, opts),
+      head: (method, reqPath, spec, opts) => stream(method, reqPath, [{ kind: "head", ...spec }], opts),
+      send: (method, reqPath, chunk, opts) => stream(method, reqPath, [{ kind: "chunk", body: chunk }], opts),
+      end: (method, reqPath, opts) => reply(method, reqPath, { kind: "end" }, opts),
+      cut: (method, reqPath, opts) => reply(method, reqPath, { kind: "cut" }, opts),
+      deliver: (method, reqPath, frames, opts) => stream(method, reqPath, frames, opts),
       assertNoOpenRequests: () => {
         this.ensureOpen();
         this.sw.assertNoOpenRequests(name);

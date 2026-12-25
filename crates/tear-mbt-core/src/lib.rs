@@ -46,13 +46,13 @@ pub use schedule::{
 pub use system::{
     drive_system, explore_system, explore_system_trial, finish_system_batch, message_label,
     path_pattern, replay_system, replay_system_traced, shrink_system, timers_label, BatchPoints,
-    BatchTrial, Body, BootOutcome as SystemBootOutcome, DoneAct, ExportServiceFrame,
-    ExportServiceStep, HeaderValue, Headers, HostDecl, HostError as SystemHostError, HostErrorKind,
-    HostEvent, HostReply, Links, Message, MessageKind, NodeInfo, StepCommand as SystemStepCommand,
-    StepNext as SystemStepNext, StepOutcome as SystemStepOutcome, SystemAdapter, SystemAnswer,
-    SystemBatch, SystemConfig, SystemExportStep, SystemFailure, SystemFailureKind, SystemNeed,
-    SystemNext, SystemOccurrence, SystemReply, SystemReport, SystemRun, SystemRunConfig,
-    SystemStep, SystemStepper, SystemTrialReport, TurnItem,
+    BatchTrial, Body, BootOutcome as SystemBootOutcome, DoneAct, ExportServiceStep, HeaderValue,
+    Headers, HostDecl, HostError as SystemHostError, HostErrorKind, HostEvent, HostReply, Links,
+    Message, MessageKind, NodeInfo, StepCommand as SystemStepCommand, StepNext as SystemStepNext,
+    StepOutcome as SystemStepOutcome, SystemAdapter, SystemAnswer, SystemBatch, SystemConfig,
+    SystemExportStep, SystemFailure, SystemFailureKind, SystemNeed, SystemNext, SystemOccurrence,
+    SystemReply, SystemReport, SystemRun, SystemRunConfig, SystemStep, SystemStepper,
+    SystemTrialReport, TurnItem,
 };
 pub use tape::{decode_token, encode_token, StatefulHeader, StatefulTape, StepFrame, Tape};
 pub use tape_walk::{draw_choice_at, is_stale_token, TraceStep, STALE_TOKEN};

@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DstController,
+  type DstSystemSession,
   TEAR_MODE,
   TestFailure,
   fnv1a64,
@@ -30,7 +31,7 @@ import {
   rebaseDecisions,
   timersLabel,
 } from "../src/dst/switch.ts";
-import { reply } from "@tear/mbt";
+import { reply, type ReplyPart, type ServicePart, streamHead } from "@tear/mbt";
 import { deriveSubseed } from "../src/effect/prng.ts";
 import { emptyLog, type SystemReply } from "../src/system/protocol.ts";
 
@@ -615,9 +616,9 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
     ]);
   });
 
-  test("a chunked head given as its own part (what an exported sys.service().head() step sends) de-chunks the raw send after it", () => {
-    // `tear export` writes a failing streamed step as `sys.act(service, { call, part })` with the
-    // raw part, after a `sys.service(..).head(..)` step that declared the stream chunked.
+  test("a chunked head given as its own part (what a sys.service().head() step sends) de-chunks the raw send after it", () => {
+    // An earlier `tear export` wrote a failing streamed step as `sys.act(service, { call, part })`
+    // with the raw part, after a `sys.service(..).head(..)` step that declared the stream chunked.
     const sw = openCall();
     sw.enqueueServiceFrames("llm", "POST", "/v1/chat", [
       { kind: "head", status: 200, headers: { "content-type": "text/event-stream", "transfer-encoding": "chunked" } },
@@ -636,6 +637,15 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
     expect(appReceives(sw)).toEqual([{ kind: "response", status: 200, body: undefined, stream: true }]);
     sw.replyService("llm", "llm#1", { kind: "send", text: part.text.slice(9) });
     expect(appReceives(sw)).toEqual(streamed(200, 'data: {"d":"é"}\n\n'));
+  });
+
+  test("a head split across sends reaches the app once it is whole, and a bad one fails", () => {
+    const sw = openCall();
+    sw.replyService("llm", "llm#1", { kind: "send", text: "HTTP/1.1 200 OK\r\nX-A" });
+    expect(appReceives(sw)).toEqual([]);
+    sw.replyService("llm", "llm#1", { kind: "send", text: ": 1\r\n\r\nabc" });
+    expect(appReceives(sw)).toEqual(streamed(200, "abc"));
+    expect(() => openCall().replyService("llm", "llm#1", { kind: "send", text: "nope\r\n\r\n" })).toThrow('llm#1: bad status line "nope"');
   });
 
   test("the terminating chunk in a send ends the response", () => {
@@ -1232,7 +1242,7 @@ describe("openSystem() replays a streamed fake-service step as tear test deliver
   });
 
   test("a body sent with sys.service().send() after a chunked head reaches the app as given", async () => {
-    // `tear export` writes each successful streamed step this way: the head keeps
+    // An earlier `tear export` wrote each successful streamed step this way: the head keeps
     // `transfer-encoding: chunked`, and the chunk is the de-chunked body.
     const sys = await openSystem(sseSystem, { seed: 1n });
     try {
@@ -1364,6 +1374,157 @@ describe("openSystem() host environment", () => {
       restore("TZ", previous.tz);
       restore("BUN_OPTIONS", previous.bun);
       restore("TEAR_PASSTHROUGH_ENV", previous.list);
+    }
+  });
+});
+
+describe("openSystem() gives the test's act the reply parts tear test gives it", () => {
+  const file = path.join(import.meta.dir, "fixtures/sse-parts.system.ts");
+  const text = (part: ReplyPart) => (part as { text: string }).text;
+  const chunked = { "cache-control": "no-cache", connection: "close", "content-type": "text/event-stream", "transfer-encoding": "chunked" };
+  const RAW_HEAD = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n";
+  type Llm = ReturnType<DstSystemSession["service"]>;
+  type Step = (llm: Llm) => Promise<void>;
+  const at = ["POST", "/v1/chat"] as const;
+  const end: Step = (llm) => llm.end(...at);
+
+  /** What `act` got from `reply()` steps with these parts, and what the app got for them. */
+  async function replies(given: readonly ServicePart[]) {
+    const seen = (await import(file)) as { parts: ServicePart[]; steps: number[]; heads: unknown[] };
+    for (const list of [seen.parts, seen.steps, seen.heads]) list.length = 0;
+    const sys = await openSystem(file, { seed: 1n });
+    try {
+      await sys.act("app", "ask");
+      for (const part of given) await sys.service("llm").reply(...at, part);
+      const app = await sys.observe<{ text: string; done: boolean }>("app");
+      return { parts: [...seen.parts], steps: [...seen.steps], heads: [...seen.heads], app };
+    } finally {
+      await sys.close();
+    }
+  }
+
+  test("reply() passes on a plain response, and the app gets the headers tear test sends with it", async () => {
+    const spec = { status: 418, json: { a: 1 }, headers: { "X-B": "1", "Content-Length": "99" } };
+    expect(await replies([spec])).toEqual({
+      parts: [spec],
+      steps: [2],
+      heads: [{ connection: "close", "content-length": "7", "content-type": "application/json", "x-b": "1" }],
+      app: { text: '{"a":1}', done: true },
+    });
+  });
+
+  test("reply() passes on a whole response part, as text or as bytes", async () => {
+    const bytes = [...Buffer.from("HTTP/1.1 200 OK\r\nX-B: 1\r\n\r\n"), 0xff, 0x61];
+    for (const [part, body] of [[reply.json(404, { e: [1, null] }), '{"e":[1,null]}'], [{ kind: "respond", bytes }, "\uFFFDa"]] as const) {
+      const got = await replies([part as ReplyPart]);
+      expect(got.parts).toEqual([part as ReplyPart]);
+      expect(got.app).toEqual({ text: body, done: true });
+    }
+  });
+
+  test("every part of a stream is a step of its own, also one that ends inside the head or a chunk", async () => {
+    const given: ReplyPart[] = [
+      { kind: "send", text: "HTTP/1.1 200 OK\r\nTransfer-Enc" },
+      { kind: "send", text: "oding: chunked\r\n\r\n3\r\na" },
+      { kind: "send", text: "bc\r\n1\r\nd\r\n" },
+      { kind: "end" },
+    ];
+    expect(await replies(given)).toEqual({
+      parts: given,
+      steps: [2, 3, 4, 5],
+      heads: [{ "transfer-encoding": "chunked" }],
+      app: { text: "abcd", done: true },
+    });
+  });
+
+  // Each step as an earlier `tear export` wrote it, and the part the recorded run gave `act` for it.
+  const cases: { name: string; steps: [Step, ReplyPart][]; app: string }[] = [
+    {
+      name: "an SSE stream",
+      steps: [
+        [(llm) => llm.head(...at, { status: 200, headers: chunked }), reply.sseHead()],
+        [(llm) => llm.send(...at, 'data: {"d":"é"}\n\n'), reply.sseJson({ d: "é" })],
+        [end, reply.end()],
+      ],
+      app: 'data: {"d":"é"}\n\n',
+    },
+    {
+      name: "an ndjson stream",
+      steps: [
+        [(llm) => llm.head(...at, { status: 200, headers: { connection: "close", "content-type": "application/x-ndjson", "transfer-encoding": "chunked" } }), reply.ndjsonHead()],
+        [(llm) => llm.send(...at, '{"n":1}\n'), reply.ndjson({ n: 1 })],
+        [end, reply.end()],
+      ],
+      app: '{"n":1}\n',
+    },
+    {
+      name: "a head and an event in one part, then an event and the last chunk",
+      steps: [
+        [
+          (llm) => llm.deliver(...at, [{ kind: "head", status: 200, headers: chunked }, { kind: "chunk", body: "data: 1\n\n" }]),
+          { kind: "send", text: text(reply.sseHead()) + text(reply.sseJson(1)) },
+        ],
+        [
+          (llm) => llm.deliver(...at, [{ kind: "chunk", body: "data: 2\n\n" }, { kind: "end" }]),
+          { kind: "send", text: text(reply.sseJson(2)) + "0\r\n\r\n" },
+        ],
+      ],
+      app: "data: 1\n\ndata: 2\n\n",
+    },
+    {
+      name: "a chunk that isn't UTF-8",
+      steps: [
+        [(llm) => llm.head(...at, { status: 200, headers: chunked }), reply.sseHead()],
+        [(llm) => llm.send(...at, new Uint8Array([0xff, 0x61])), { kind: "send", bytes: [0x32, 13, 10, 0xff, 0x61, 13, 10] }],
+        [end, reply.end()],
+      ],
+      app: "\uFFFDa",
+    },
+    {
+      name: "a body that isn't chunked",
+      steps: [
+        [(llm) => llm.head(...at, { status: 200, headers: { "content-type": "text/plain" } }), { kind: "send", text: RAW_HEAD }],
+        [(llm) => llm.send(...at, "3\r\nabc\r\n"), { kind: "send", text: "3\r\nabc\r\n" }],
+        [end, reply.end()],
+      ],
+      app: "3\r\nabc\r\n",
+    },
+  ];
+  for (const c of cases) {
+    test(c.name, async () => {
+      const { parts } = (await import(file)) as { parts: ReplyPart[] };
+      parts.length = 0;
+      const sys = await openSystem(file, { seed: 1n });
+      try {
+        await sys.act("app", "ask");
+        for (const [step] of c.steps) await step(sys.service("llm"));
+        expect(parts).toEqual(c.steps.map(([, part]) => part));
+        // `act` passed on a copy of each part, and the app still got the body.
+        expect(await sys.observe<{ text: string; done: boolean }>("app")).toEqual({ text: c.app, done: true });
+      } finally {
+        await sys.close();
+      }
+    });
+  }
+
+  test("deliver() can still cut a stream after a chunk, which no single part can", async () => {
+    const sys = await openSystem(file, { seed: 1n });
+    try {
+      await sys.act("app", "ask");
+      await sys.service("llm").deliver(...at, [{ kind: "head", status: 200, headers: chunked }, { kind: "chunk", body: "x" }, { kind: "cut" }]);
+      const { text: got, done } = await sys.observe<{ text: string; done: boolean }>("app");
+      expect(done).toBe(true);
+      expect(got).toStartWith("error: ");
+    } finally {
+      await sys.close();
+    }
+  });
+
+  test("a head has the status line streamHead() writes", () => {
+    const sw = new ReplaySwitch({ hosts: [], services: ["llm"], links: {}, epochNs: 0n, horizonNs: 0n });
+    for (let status = 200; status < 600; status++) {
+      const headers = { "transfer-encoding": "chunked", connection: "close" };
+      expect(sw.sendPart("llm#1", [{ kind: "head", status, headers }])).toEqual({ kind: "send", text: streamHead(status) });
     }
   });
 });
