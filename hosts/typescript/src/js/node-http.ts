@@ -8,8 +8,10 @@
  */
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
+import { inspect } from "node:util";
 import { httpDestination } from "../system/hooks.ts";
 import { NULL_BODY } from "./body.ts";
+import { isFetchReset } from "./http-reset.ts";
 
 type Module = "node:http" | "node:https";
 
@@ -85,6 +87,45 @@ function toBuffer(chunk: unknown, encoding?: unknown): Buffer {
 
 const STATUS_TEXT: Record<number, string> = { 200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error" };
 
+/** Node's AbortError: an `Error` named `AbortError` with `code: "ABORT_ERR"`. */
+function abortError(cause: unknown): Error {
+  const err = new Error("The operation was aborted", { cause });
+  err.name = "AbortError";
+  Object.assign(err, { code: "ABORT_ERR" });
+  return err;
+}
+
+/** Node's ECONNRESET error for a request whose connection is gone. */
+function resetError(message: string): Error {
+  return Object.assign(new Error(message), { code: "ECONNRESET" });
+}
+
+/** The longest timer Node takes (about 24.8 days). */
+const MAX_TIMEOUT = 2 ** 31 - 1;
+
+/** Node's validation of a timeout value (`msecs` for setTimeout, `timeout` for the option). */
+function validateTimeout(value: unknown, name: "msecs" | "timeout"): number {
+  if (typeof value !== "number") {
+    const received =
+      value === null || value === undefined
+        ? String(value)
+        : typeof value === "object"
+          ? `an instance of ${value.constructor?.name ?? "Object"}`
+          : `type ${typeof value} (${inspect(value)})`;
+    throw Object.assign(new TypeError(`The "${name}" argument must be of type number. Received ${received}`), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw Object.assign(new RangeError(`The value of "${name}" is out of range. It must be a non-negative finite number. Received ${value}`), {
+      code: "ERR_OUT_OF_RANGE",
+    });
+  }
+  if (value > MAX_TIMEOUT) {
+    process.emitWarning(`${value} does not fit into a 32-bit signed integer.\nTimer duration was truncated to ${MAX_TIMEOUT}.`, "TimeoutOverflowWarning");
+    return MAX_TIMEOUT;
+  }
+  return value;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Client
 
@@ -97,6 +138,7 @@ interface RequestOptions {
   method?: string;
   headers?: Headers_;
   signal?: AbortSignal;
+  timeout?: number;
 }
 
 /** The URL and options a `request(url?, options?, cb?)` call names. */
@@ -116,8 +158,19 @@ function parseArgs(module: Module, args: unknown[]): { url: string; opts: Reques
 }
 
 /** An `IncomingMessage`: a readable body with the head as properties. */
-function incoming(head: { statusCode?: number; statusMessage?: string; method?: string; url?: string; headers: Headers }): Readable & Record<string, unknown> {
-  const msg = new Readable({ read() {} }) as Readable & Record<string, unknown>;
+function incoming(
+  head: { statusCode?: number; statusMessage?: string; method?: string; url?: string; headers: Headers },
+  onDestroy?: (err: Error | null) => void,
+): Readable & Record<string, unknown> {
+  const msg = new Readable({
+    read() {},
+    // As Node's `_destroy`: `destroyed` is already true, and an error needs a listener to be emitted.
+    destroy(err, done) {
+      if (onDestroy === undefined) return done(err);
+      onDestroy(err);
+      process.nextTick(() => done(this.listenerCount("error") === 0 ? null : err));
+    },
+  }) as Readable & Record<string, unknown>;
   // As node:http reads them: `set-cookie` always an array, one raw line per cookie.
   const headers: HeaderLines = {};
   const headersDistinct: Record<string, string[]> = {};
@@ -157,27 +210,47 @@ function incoming(head: { statusCode?: number; statusMessage?: string; method?: 
 }
 
 /** Streams a web body into a readable, then ends it (or destroys it with the error). */
-function pump(body: ReadableStream<Uint8Array> | null, into: Readable & Record<string, unknown>): void {
+function pump(
+  body: ReadableStream<Uint8Array> | null,
+  into: Readable & Record<string, unknown>,
+  hooks?: {
+    /** Whether the destination was destroyed from outside, so incoming chunks are dropped. */
+    stopped(): boolean;
+    chunk(): void;
+    done(): void;
+    fail(err: Error): void;
+  },
+): void {
   if (body === null) {
     into.complete = true;
     into.push(null);
+    hooks?.done();
     return;
   }
   const reader = body.getReader();
   const next = (): void => {
     reader.read().then(
       ({ done, value }) => {
+        if (into.destroyed || hooks?.stopped()) return;
         if (done) {
           into.complete = true;
           into.push(null);
+          hooks?.done();
           return;
         }
         into.push(Buffer.from(value));
+        hooks?.chunk();
         next();
       },
       (err: unknown) => {
+        if (into.destroyed || hooks?.stopped()) return;
+        const error = err instanceof Error ? err : new Error(String(err));
+        if (hooks !== undefined) {
+          hooks.fail(error);
+          return;
+        }
         into.aborted = true;
-        into.destroy(err instanceof Error ? err : new Error(String(err)));
+        into.destroy(error);
       },
     );
   };
@@ -200,6 +273,14 @@ export class TearClientRequest extends EventEmitter {
   private readonly headers: HeaderLines;
   private readonly parts: Buffer[] = [];
   private readonly controller = new AbortController();
+  private timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private timeoutMs: number | null = null;
+  private timeoutFired = false;
+  private response: (Readable & Record<string, unknown>) | null = null;
+  /** Whether the connection is gone or going, whoever ended it. */
+  private disconnected = false;
+  private closed = false;
+  private detachSignal: (() => void) | null = null;
 
   private readonly port: HttpPort;
   private readonly url: string;
@@ -220,7 +301,18 @@ export class TearClientRequest extends EventEmitter {
     this.protocol = u.protocol;
     this.headers = lowerHeaders(opts.headers);
     if (cb !== undefined) this.once("response", cb);
-    opts.signal?.addEventListener("abort", () => this.destroy(new DOMException("The operation was aborted.", "AbortError")), { once: true });
+    const timeout = opts.timeout === undefined ? 0 : validateTimeout(opts.timeout, "timeout");
+    const signal = opts.signal;
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        this.destroy(abortError(signal.reason));
+      } else {
+        const onAbort = () => this.destroy(abortError(signal.reason));
+        signal.addEventListener("abort", onAbort, { once: true });
+        this.detachSignal = () => signal.removeEventListener("abort", onAbort);
+      }
+    }
+    if (timeout > 0) this.applyTimeout(timeout);
   }
 
   setHeader(name: string, value: string | number | string[]): this {
@@ -254,9 +346,79 @@ export class TearClientRequest extends EventEmitter {
   }
 
   flushHeaders(): void {}
-  setTimeout(_ms: number, cb?: () => void): this {
+  setTimeout(ms: number, cb?: () => void): this {
+    const value = validateTimeout(ms, "msecs");
     if (cb !== undefined) this.once("timeout", cb);
+    this.applyTimeout(value);
     return this;
+  }
+
+  private applyTimeout(ms: number): void {
+    this.timeoutMs = ms;
+    if (!this.timeoutFired && ms > 0 && !this.destroyed) this.touch();
+    else this.clearTimer();
+  }
+
+  /** Clears the inactivity timer. */
+  private clearTimer(): void {
+    if (this.timeoutTimer !== null) {
+      clearTimeout(this.timeoutTimer);
+      this.timeoutTimer = null;
+    }
+  }
+
+  /** Socket activity: restarts the inactivity timer from now, as Node resets the socket timeout. */
+  private touch(): void {
+    if (this.timeoutFired || this.timeoutMs === null || this.timeoutMs <= 0 || this.destroyed) return;
+    this.clearTimer();
+    this.timeoutTimer = setTimeout(() => {
+      this.timeoutTimer = null;
+      this.timeoutFired = true;
+      if (!this.destroyed) this.emit("timeout");
+    }, this.timeoutMs);
+  }
+
+  /** Marks the request destroyed and releases its timer and signal listener. */
+  private detach(): void {
+    this.destroyed = true;
+    this.clearTimer();
+    this.detachSignal?.();
+    this.detachSignal = null;
+  }
+
+  /** Emits the request's `close` once. */
+  private closeRequest(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.detach();
+    this.emit("close");
+  }
+
+  /** `IncomingMessage._destroy`: the response was destroyed, by the caller or with its connection. */
+  private responseDestroyed(msg: Readable & Record<string, unknown>, err: Error | null): void {
+    if (msg.complete && msg.readableEnded) return;
+    msg.aborted = true;
+    msg.emit("aborted");
+    msg.once("close", () => this.closeRequest());
+    if (this.disconnected) return;
+    this.disconnect(err);
+    if (err) process.nextTick(() => this.emit("error", err));
+  }
+
+  /** Drops the connection: the server sees a reset. */
+  private disconnect(err?: Error | null): void {
+    this.disconnected = true;
+    this.clearTimer();
+    this.controller.abort(err ?? abortError(undefined));
+  }
+
+  /** Node's `socketCloseListener`: a response cut short fails, then the request closes. */
+  private connectionClosed(error: Error): void {
+    const msg = this.response;
+    // The caller destroyed the response already: the request closes after it.
+    if (msg?.destroyed) return;
+    msg?.destroy(error);
+    this.closeRequest();
   }
   setNoDelay(): void {}
   setSocketKeepAlive(): void {}
@@ -267,33 +429,58 @@ export class TearClientRequest extends EventEmitter {
       return false;
     }
     this.parts.push(toBuffer(chunk, encoding));
+    this.touch();
     const done = typeof encoding === "function" ? (encoding as () => void) : cb;
     if (done !== undefined) queueMicrotask(done);
     return true;
   }
 
   end(chunk?: unknown, encoding?: unknown, cb?: () => void): this {
-    if (this.writableEnded) return this;
+    if (this.writableEnded || this.destroyed) return this;
     if (typeof chunk === "function") cb = chunk as () => void;
     else if (chunk !== undefined && chunk !== null) this.parts.push(toBuffer(chunk, encoding));
     if (typeof encoding === "function") cb = encoding as () => void;
     this.writableEnded = true;
     this.headersSent = true;
+    this.touch();
     const body = this.parts.length === 0 ? undefined : Buffer.concat(this.parts);
     const init: RequestInit = { method: this.method, headers: webOf(this.headers), signal: this.controller.signal };
     if (body !== undefined && this.method !== "GET" && this.method !== "HEAD") init.body = body;
     this.port.fetch(this.url, init).then(
       (res) => {
-        if (this.destroyed) return;
+        if (this.destroyed) {
+          res.body?.cancel().catch(() => {});
+          return;
+        }
         this.finished = true;
-        const msg = incoming({ statusCode: res.status, statusMessage: res.statusText || STATUS_TEXT[res.status] || "", headers: res.headers });
+        this.touch();
+        const msg = incoming(
+          { statusCode: res.status, statusMessage: res.statusText || STATUS_TEXT[res.status] || "", headers: res.headers },
+          (err) => this.responseDestroyed(msg, err),
+        );
+        this.response = msg;
+        // Before the caller's own listeners, so that the request closes before what they queue.
+        msg.once("end", () => process.nextTick(() => this.closeRequest()));
+        const hasResponseListener = this.listenerCount("response") > 0;
         this.emit("response", msg);
-        pump(res.body, msg);
+        if (this.destroyed || msg.destroyed) return;
+        pump(res.body, msg, {
+          stopped: () => this.destroyed,
+          chunk: () => this.touch(),
+          done: () => this.clearTimer(),
+          fail: (err) => {
+            this.disconnected = true;
+            this.connectionClosed(isFetchReset(err) ? resetError("aborted") : err);
+          },
+        });
+        if (!hasResponseListener) msg.resume();
       },
       (err: unknown) => {
-        if (this.destroyed && this.aborted) return;
-        this.emit("error", err instanceof Error ? err : new Error(String(err)));
-        this.emit("close");
+        if (this.destroyed) return;
+        this.detach();
+        const out = isFetchReset(err) ? resetError("socket hang up") : err instanceof Error ? err : new Error(String(err));
+        this.emit("error", out);
+        this.closeRequest();
       },
     );
     this.emit("finish");
@@ -304,17 +491,30 @@ export class TearClientRequest extends EventEmitter {
   abort(): void {
     if (this.aborted) return;
     this.aborted = true;
+    if (!this.writableEnded && this.response === null) {
+      // Not sent yet: Node closes the request, then emits `abort`, with no error.
+      this.detach();
+      this.controller.abort(abortError(undefined));
+      this.closeRequest();
+      this.emit("abort");
+      return;
+    }
     this.destroy();
     this.emit("abort");
   }
 
-  destroy(err?: Error): this {
+  destroy(err?: Error | null): this {
     if (this.destroyed) return this;
-    this.destroyed = true;
-    this.aborted = true;
-    this.controller.abort(err ?? new DOMException("The operation was aborted.", "AbortError"));
-    if (err !== undefined) queueMicrotask(() => this.emit("error", err));
-    queueMicrotask(() => this.emit("close"));
+    this.detach();
+    const msg = this.response;
+    // Node dumps the response: a finished one ends unread, and the request closes with it.
+    msg?.removeAllListeners("data").resume();
+    if (this.disconnected || msg?.complete) return this;
+    this.disconnect(err);
+    const error = err ?? (msg === null ? resetError("socket hang up") : null);
+    if (error) process.nextTick(() => this.emit("error", error));
+    // The socket closes after what the caller queued behind this call.
+    process.nextTick(() => process.nextTick(() => this.connectionClosed(resetError("aborted"))));
     return this;
   }
 }
