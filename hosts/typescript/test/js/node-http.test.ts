@@ -543,13 +543,36 @@ const CLIENT_SCENARIOS = [
   "abort-before-end",
   "abort-waiting",
   "abort-after-response",
+  "destroy-req-then-res",
+  "destroy-res-then-req",
+  "destroy-unread-finished",
+  "destroy-err-unread-finished",
+  "signal-abort-unread-finished",
+  "write-pieces-no-timeout",
+  "write-pause-before-end",
+  "res-destroy-err-twice",
+  "res-destroy-err-no-listener",
+  "timeout-two-pauses",
+  "setTimeout-after-timeout",
+  "abort-unread-finished",
+  "destroy-in-timeout-handler",
+  "destroy-in-data-handler",
+  "destroy-in-aborted-handler",
+  "timeout-invalid-setTimeout-NaN",
+  "timeout-invalid-option-NaN",
+  "timeout-invalid-setTimeout-negative",
+  "timeout-invalid-option-negative",
+  "timeout-invalid-setTimeout-Infinity",
+  "timeout-invalid-option-Infinity",
+  "timeout-invalid-setTimeout-string",
+  "timeout-invalid-option-string",
 ] as const;
 
 interface ScenarioResult {
   events: string[];
   final: {
-    reqDestroyed: boolean;
-    reqAborted: boolean;
+    reqDestroyed: boolean | null;
+    reqAborted: boolean | null;
     res: { complete: boolean; aborted: boolean; errored: string | null; destroyed: boolean } | null;
     server: string[];
   };

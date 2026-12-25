@@ -25,6 +25,7 @@ interface Scenario {
   noEnd?: boolean;
   noResponseListener?: boolean;
   unread?: boolean; // attach res listeners but never read the body
+  noReqErrorListener?: boolean;
   settle?: number; // wait after the request's `close` before the scenario is done (default 350 ms)
   setup?: (req: any, c: Ctx, s: State) => void;
   onResponse?: (res: any, req: any, c: Ctx, s: State) => void;
@@ -78,7 +79,14 @@ const SCENARIOS: Record<string, Scenario> = {
   "res-destroy-streamed": { route: "/hold", onResponse: (res, _r, c) => res.once("data", () => c.after(400, () => (c.mark("call res.destroy"), res.destroy()))) },
   "res-destroy-with-error-streamed": {
     route: "/hold",
-    onResponse: (res, _r, c) => res.once("data", () => c.after(400, () => (c.mark("call res.destroy"), res.destroy(boom())))),
+    onResponse: (res, _r, c) =>
+      res.once("data", () =>
+        c.after(400, () => {
+          c.mark("call res.destroy");
+          res.destroy(boom());
+          c.mark("returned");
+        }),
+      ),
   },
   "close-after-success": { route: "/ok" },
   "no-response-listener": { route: "/ok", noResponseListener: true },
@@ -90,7 +98,184 @@ const SCENARIOS: Record<string, Scenario> = {
   "abort-before-end": { route: "/ok", noEnd: true, setup: (req, c) => (c.mark("call abort"), req.abort()) },
   "abort-waiting": { route: "/slow", ms: 1500, setup: (req, c) => abortLater(400, req, c) },
   "abort-after-response": { route: "/hold", onResponse: (res, req, c) => res.once("data", () => abortLater(400, req, c)) },
+  "destroy-req-then-res": {
+    route: "/hold",
+    onResponse: (res, req, c) =>
+      res.once("data", () =>
+        c.after(400, () => {
+          c.mark("call req.destroy");
+          req.destroy();
+          c.mark("call res.destroy");
+          res.destroy();
+        }),
+      ),
+  },
+  "destroy-res-then-req": {
+    route: "/hold",
+    onResponse: (res, req, c) =>
+      res.once("data", () =>
+        c.after(400, () => {
+          c.mark("call res.destroy");
+          res.destroy();
+          c.mark("call req.destroy");
+          req.destroy();
+        }),
+      ),
+  },
+  "destroy-unread-finished": {
+    route: "/ok",
+    unread: true,
+    onResponse: (res, req, c) =>
+      c.after(400, () => {
+        c.mark(`complete=${res.complete}`);
+        c.mark("call req.destroy");
+        req.destroy();
+      }),
+  },
+  "destroy-err-unread-finished": {
+    route: "/ok",
+    unread: true,
+    onResponse: (res, req, c) =>
+      c.after(400, () => {
+        c.mark(`complete=${res.complete}`);
+        c.mark("call req.destroy");
+        req.destroy(boom());
+      }),
+  },
+  "signal-abort-unread-finished": {
+    route: "/ok",
+    unread: true,
+    opts: withSignal,
+    onResponse: (res, _req, c, s) =>
+      c.after(400, () => {
+        c.mark(`complete=${res.complete}`);
+        c.mark("signal.abort");
+        s.ac!.abort();
+      }),
+  },
+  "write-pieces-no-timeout": {
+    route: "/buffered",
+    noEnd: true,
+    opts: { method: "POST", timeout: 1000 },
+    setup: (req, c) => {
+      req.write("a");
+      c.after(650, () => req.write("b"));
+      c.after(1300, () => req.write("c"));
+      c.after(1950, () => {
+        req.write("d");
+        req.end();
+      });
+    },
+  },
+  "write-pause-before-end": {
+    route: "/buffered",
+    noEnd: true,
+    opts: { method: "POST", timeout: 500 },
+    setup: (req, c) => {
+      req.write("a");
+      c.after(900, () => {
+        c.mark("end");
+        req.end();
+      });
+    },
+  },
+  "res-destroy-err-twice": {
+    route: "/hold",
+    onResponse: (res, _r, c) =>
+      res.once("data", () =>
+        c.after(400, () => {
+          c.mark("call res.destroy");
+          res.destroy(boom());
+          c.mark(`destroyed=${res.destroyed}`);
+          res.destroy(boom());
+        }),
+      ),
+  },
+  "res-destroy-err-no-listener": {
+    route: "/hold",
+    noReqErrorListener: true,
+    onResponse: (res, req, c) =>
+      res.once("data", () =>
+        c.after(400, () => {
+          c.mark("call res.destroy");
+          try {
+            res.destroy(boom());
+            c.mark("returned");
+          } catch (e) {
+            c.mark(`threw=${fmtErr(e)}`);
+          }
+          req.on("error", (e: Error) => c.mark(`req.error-late(${fmtErr(e)})`));
+        }),
+      ),
+  },
+  "timeout-two-pauses": { route: "/pauses", opts: { timeout: 500 } },
+  "setTimeout-after-timeout": {
+    route: "/slow",
+    ms: 1800,
+    opts: { timeout: 500 },
+    setup: (req, c) => {
+      let n = 0;
+      req.on("timeout", () => {
+        c.mark(`timeout-handler=${++n}`);
+        if (n === 1) {
+          c.mark("setTimeout-after");
+          req.setTimeout(500);
+        }
+      });
+    },
+  },
+  "abort-unread-finished": {
+    route: "/ok",
+    unread: true,
+    onResponse: (res, req, c) =>
+      c.after(400, () => {
+        c.mark(`complete=${res.complete}`);
+        c.mark("call abort");
+        req.abort();
+      }),
+  },
+  "destroy-in-timeout-handler": {
+    route: "/slow",
+    ms: 1500,
+    opts: { timeout: 500 },
+    setup: (req, c) =>
+      req.on("timeout", () => {
+        c.mark("in timeout");
+        req.destroy();
+      }),
+  },
+  "destroy-in-data-handler": {
+    route: "/hold",
+    onResponse: (res, req, c) =>
+      res.once("data", () => {
+        c.mark("in data");
+        req.destroy();
+      }),
+  },
+  "destroy-in-aborted-handler": {
+    route: "/cutmid",
+    ms: 400,
+    onResponse: (res, req, c) =>
+      res.once("aborted", () => {
+        c.mark("in aborted");
+        req.destroy();
+      }),
+  },
 };
+for (const [label, value] of [["NaN", NaN], ["negative", -1], ["Infinity", Infinity], ["string", "100"]] as const) {
+  SCENARIOS[`timeout-invalid-setTimeout-${label}`] = {
+    route: "/ok",
+    setup: (req, c) => {
+      try {
+        req.setTimeout(value as any);
+        c.mark("setTimeout=ok");
+      } catch (e) {
+        c.mark(`throw=${fmtErr(e)}`);
+      }
+    },
+  };
+  SCENARIOS[`timeout-invalid-option-${label}`] = { route: "/ok", opts: { timeout: value as any } };
+}
 
 const fmtErr = (e: any): string => (e ? `${e.name}/${e.code ?? "-"}/${JSON.stringify(e.message)}` : "none");
 
@@ -110,6 +295,14 @@ function handler(slog: (id: string, ev: string) => void): (req: any, res: any) =
     else if (route === "/slow") setTimeout(() => res.end("slow"), ms);
     else if (route === "/slowstream") slowStream(res, ms);
     else if (route === "/hold") res.writeHead(200, { "content-type": "text/plain" }).write("a");
+    else if (route === "/buffered") {
+      req.on("data", () => {});
+      req.on("end", () => res.end("ok"));
+    } else if (route === "/pauses") {
+      res.writeHead(200, { "content-type": "text/plain" }).write("a");
+      setTimeout(() => res.write("b"), 900);
+      setTimeout(() => res.end("c"), 1800);
+    }
     else if (route === "/chunks") {
       res.writeHead(200, { "content-type": "text/plain" });
       let n = 0;
@@ -143,8 +336,8 @@ interface ClientApp {
 function finalOf(app: ClientApp) {
   const { req, res } = app;
   return {
-    reqDestroyed: req?.destroyed,
-    reqAborted: req?.aborted,
+    reqDestroyed: req ? req.destroyed : null,
+    reqAborted: req ? req.aborted : null,
     res: res ? { complete: res.complete, aborted: res.aborted, errored: res.errored ? fmtErr(res.errored) : null, destroyed: res.destroyed } : null,
   };
 }
@@ -182,10 +375,17 @@ function startClient(app: ClientApp, name: string, def: Scenario, base: string) 
     r.on("close", () => mark("res.close"));
     def.onResponse?.(r, req, ctx, state);
   };
-  const req = def.noResponseListener === true ? http.request(url, opts) : http.request(url, opts, onResponse);
+  let req: any;
+  try {
+    req = def.noResponseListener === true ? http.request(url, opts) : http.request(url, opts, onResponse);
+  } catch (e) {
+    mark(`throw=${fmtErr(e)}`);
+    fin();
+    return;
+  }
   app.req = req;
   req.on("timeout", () => mark("req.timeout"));
-  req.on("error", (e: Error) => mark(`req.error(${fmtErr(e)})`));
+  if (def.noReqErrorListener !== true) req.on("error", (e: Error) => mark(`req.error(${fmtErr(e)})`));
   req.on("aborted", () => mark("req.aborted"));
   req.on("abort", () => mark("req.abort"));
   req.on("finish", () => mark("req.finish"));

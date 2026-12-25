@@ -8,6 +8,7 @@
  */
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
+import { inspect } from "node:util";
 import { httpDestination } from "../system/hooks.ts";
 import { NULL_BODY } from "./body.ts";
 import { isFetchReset } from "./http-reset.ts";
@@ -97,6 +98,25 @@ function abortError(cause: unknown): Error {
 /** Node's ECONNRESET error for a request whose connection is gone. */
 function resetError(message: string): Error {
   return Object.assign(new Error(message), { code: "ECONNRESET" });
+}
+
+/** Node's validation of a timeout value (`msecs` for setTimeout, `timeout` for the option). */
+function validateTimeout(value: unknown, name: "msecs" | "timeout"): number {
+  if (typeof value !== "number") {
+    const received =
+      value === null || value === undefined
+        ? String(value)
+        : typeof value === "object"
+          ? `an instance of ${value.constructor?.name ?? "Object"}`
+          : `type ${typeof value} (${inspect(value)})`;
+    throw Object.assign(new TypeError(`The "${name}" argument must be of type number. Received ${received}`), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw Object.assign(new RangeError(`The value of "${name}" is out of range. It must be a non-negative finite number. Received ${value}`), {
+      code: "ERR_OUT_OF_RANGE",
+    });
+  }
+  return value;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -247,6 +267,7 @@ export class TearClientRequest extends EventEmitter {
   private readonly controller = new AbortController();
   private timeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private timeoutMs: number | null = null;
+  private timeoutFired = false;
   private response: (Readable & Record<string, unknown>) | null = null;
   private closed = false;
   private detachSignal: (() => void) | null = null;
@@ -270,6 +291,7 @@ export class TearClientRequest extends EventEmitter {
     this.protocol = u.protocol;
     this.headers = lowerHeaders(opts.headers);
     if (cb !== undefined) this.once("response", cb);
+    if (opts.timeout !== undefined) validateTimeout(opts.timeout, "timeout");
     const signal = opts.signal;
     if (signal !== undefined) {
       if (signal.aborted) {
@@ -280,7 +302,7 @@ export class TearClientRequest extends EventEmitter {
         this.detachSignal = () => signal.removeEventListener("abort", onAbort);
       }
     }
-    if (opts.timeout !== undefined) this.setTimeout(opts.timeout);
+    if (opts.timeout !== undefined) this.applyTimeout(opts.timeout);
   }
 
   setHeader(name: string, value: string | number | string[]): this {
@@ -315,11 +337,16 @@ export class TearClientRequest extends EventEmitter {
 
   flushHeaders(): void {}
   setTimeout(ms: number, cb?: () => void): this {
+    const value = validateTimeout(ms, "msecs");
     if (cb !== undefined) this.once("timeout", cb);
-    this.timeoutMs = ms;
-    if (ms > 0 && !this.destroyed) this.touch();
-    else this.clearTimer();
+    this.applyTimeout(value);
     return this;
+  }
+
+  private applyTimeout(ms: number): void {
+    this.timeoutMs = ms;
+    if (!this.timeoutFired && ms > 0 && !this.destroyed) this.touch();
+    else this.clearTimer();
   }
 
   /** Clears the inactivity timer. */
@@ -332,25 +359,21 @@ export class TearClientRequest extends EventEmitter {
 
   /** Socket activity: restarts the inactivity timer from now, as Node resets the socket timeout. */
   private touch(): void {
-    if (this.timeoutMs === null || this.timeoutMs <= 0 || this.destroyed) return;
+    if (this.timeoutFired || this.timeoutMs === null || this.timeoutMs <= 0 || this.destroyed) return;
     this.clearTimer();
     this.timeoutTimer = setTimeout(() => {
       this.timeoutTimer = null;
+      this.timeoutFired = true;
       if (!this.destroyed) this.emit("timeout");
     }, this.timeoutMs);
-  }
-
-  /** Clears the timer and detaches the signal listener. */
-  private settled(): void {
-    this.clearTimer();
-    this.detachSignal?.();
-    this.detachSignal = null;
   }
 
   /** Marks the request destroyed and releases its timer and signal listener. */
   private detach(): void {
     this.destroyed = true;
-    this.settled();
+    this.clearTimer();
+    this.detachSignal?.();
+    this.detachSignal = null;
   }
 
   /** Emits the request's `close` once. */
@@ -373,7 +396,8 @@ export class TearClientRequest extends EventEmitter {
     this.controller.abort(err ?? abortError(undefined));
     msg.aborted = true;
     msg.emit("aborted");
-    if (err !== undefined) this.emit("error", err);
+    // The request's error comes after this call returns, and before the response's own.
+    if (err !== undefined) process.nextTick(() => this.emit("error", err));
     // `res.close`, then the request's `close`.
     msg.once("close", () => this.closeRequest());
     Readable.prototype.destroy.call(msg, err);
@@ -398,6 +422,7 @@ export class TearClientRequest extends EventEmitter {
       return false;
     }
     this.parts.push(toBuffer(chunk, encoding));
+    this.touch();
     const done = typeof encoding === "function" ? (encoding as () => void) : cb;
     if (done !== undefined) queueMicrotask(done);
     return true;
@@ -434,7 +459,7 @@ export class TearClientRequest extends EventEmitter {
         pump(res.body, msg, {
           stopped: () => this.destroyed,
           chunk: () => this.touch(),
-          done: () => this.settled(),
+          done: () => this.clearTimer(),
           fail: (err) => this.responseFailed(msg, err),
         });
         if (!hasResponseListener) msg.resume();
@@ -470,11 +495,21 @@ export class TearClientRequest extends EventEmitter {
   destroy(err?: Error): this {
     if (this.destroyed) return this;
     this.detach();
-    this.controller.abort(err ?? abortError(undefined));
     const msg = this.response;
     if (msg !== null && !this.closed && !msg.destroyed) {
+      if (msg.complete) {
+        // A finished but unread response closes without an abort or error.
+        queueMicrotask(() => {
+          if (msg.destroyed) return;
+          this.closeRequest();
+          Readable.prototype.destroy.call(msg);
+        });
+        return this;
+      }
+      this.controller.abort(err ?? abortError(undefined));
       // The response has started: abort it, then close the request, then its error and close.
       queueMicrotask(() => {
+        if (msg.destroyed) return;
         if (err !== undefined) this.emit("error", err);
         msg.aborted = true;
         msg.emit("aborted");
@@ -483,6 +518,7 @@ export class TearClientRequest extends EventEmitter {
       });
       return this;
     }
+    this.controller.abort(err ?? abortError(undefined));
     const error = err ?? resetError("socket hang up");
     queueMicrotask(() => {
       this.emit("error", error);
