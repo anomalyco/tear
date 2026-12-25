@@ -99,6 +99,8 @@ class PropertyDriver<Args extends unknown[]> {
   /** This run's copies of the constants it draws. */
   private readonly snapshots = new WeakMap<object, unknown>();
   private usageError: unknown = undefined;
+  /** Failing trials that drew their arguments: the failure found, its confirmation, then shrink candidates. */
+  private drawnFailures = 0;
   private readonly t0 = performance.now();
   private readonly spec: PlainPropertySpec<Args>;
   private readonly cfg: ResolvedRunConfig;
@@ -200,6 +202,15 @@ class PropertyDriver<Args extends unknown[]> {
       } catch (err) {
         if (err instanceof FilterRejectedError) return this.report(src, null, { kind: "filtered" }, startedMs);
         if (err instanceof OverrunAbortError) return this.report(src, null, { kind: "tooLarge" }, startedMs);
+        // A confirmed failure is being shrunk: a candidate that can't be drawn isn't a simpler failure.
+        if (this.drawnFailures > 1) return this.report(src, null, { kind: "filtered" }, startedMs);
+        // Exploration and targeting draw from the seed; a saved or explicit replay doesn't.
+        if (c.kind === "explore" || c.fallback !== null) {
+          throw new Error(
+            `Generator threw: ${errorMessageOf(err)}\n  Replay seed:      PBT_SEED=${this.cfg.seed} ${this.cfg.testCommand}`,
+            { cause: err },
+          );
+        }
         throw err;
       }
     }
@@ -219,6 +230,7 @@ class PropertyDriver<Args extends unknown[]> {
       this.usageError = res.error;
       outcome = { kind: "usage", message: res.error.message };
     } else {
+      if (src !== null) this.drawnFailures += 1;
       const value = this.kept.push({ args, src, error: res.error }) - 1;
       outcome = {
         kind: "failed",
