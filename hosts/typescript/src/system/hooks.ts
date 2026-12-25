@@ -941,6 +941,7 @@ function install(s: HookState): Saved[] {
   // mode these pass straight through to native C/VDSO hooks. Thin watch traps stay for pure effect()
   // stack traces, and in-process fallback remains for standalone unit tests without Ring 1.
   const RawDate = raw.Date;
+  raw.warmDate();
   const rawDateUTC = RawDate.UTC.bind(RawDate);
   const rawDateParse = RawDate.parse.bind(RawDate);
   // On Windows, V8's Time::Now() caches GetSystemTimeAsFileTime() for 60s of QPC time,
