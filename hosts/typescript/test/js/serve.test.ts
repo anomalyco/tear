@@ -250,9 +250,13 @@ describe("js(): Bun.serve routes", () => {
       { routes: { "/a/:x": new Response("x"), "/a/:y": name("y"), "/b/:x": name("x"), "/b/:y": new Response("y"), "/c/:x": false, "/c/:y": name("y"), "/d/:x": false, "/d/:y": new Response("y"), "/e/:x": name("x"), "/e/:y": name("y"), "/f/:x": { GET: new Response("x") }, "/f/:y": { GET: name("y") } }, fetch: fallback },
       ["a", "b", "c", "d", "e", "f"].map((x) => ["GET", `/${x}/1`]),
     ],
+    "for HEAD, a Response wins such a tie, and false beats a handler for one method": [
+      { routes: { "/a/:x": { GET: name("x") }, "/a/:y": new Response("y"), "/b/:x": false, "/b/:y": { GET: name("y") }, "/c/:x": { GET: new Response("x") }, "/c/:y": { HEAD: name("y") }, "/d/:x": { GET: name("x") }, "/d/:y": name("y") }, fetch: fallback },
+      ["a", "b", "c", "d"].flatMap((x) => ["HEAD", "GET"].map((method): Ask => [method, `/${x}/1`])),
+    ],
     "methods": [
-      { routes: { "/m": { GET: name("get"), POST: name("post"), DELETE: new Response("deleted"), PUT: false }, "/h": { GET: name("get"), HEAD: new Response(null, { status: 204 }) }, "/m/:x": { GET: name("one") }, "/m/1": { POST: name("1") }, "/any": name("any") }, fetch: fallback },
-      [["GET", "/m"], ["HEAD", "/m"], ["POST", "/m"], ["DELETE", "/m"], ["PUT", "/m"], ["PATCH", "/m"], ["HEAD", "/h"], ["GET", "/m/1"], ["POST", "/m/1"], ["POST", "/m/2"], ["OPTIONS", "/any"]],
+      { routes: { "/m": { GET: name("get"), POST: name("post"), DELETE: new Response("deleted"), PUT: false }, "/h": { GET: name("get"), HEAD: new Response(null, { status: 204 }) }, "/m/:x": { GET: name("one") }, "/m/1": { POST: name("1") }, "/any": name("any"), "/odd": { GET: name("get"), HEAD: true } }, fetch: fallback },
+      [["GET", "/m"], ["HEAD", "/m"], ["POST", "/m"], ["DELETE", "/m"], ["PUT", "/m"], ["PATCH", "/m"], ["HEAD", "/h"], ["GET", "/m/1"], ["POST", "/m/1"], ["POST", "/m/2"], ["OPTIONS", "/any"], ["HEAD", "/any"], ["HEAD", "/odd"]],
     ],
     "false goes to fetch, past less specific routes": [{ routes: { "/api/*": name("api"), "/api/no": false }, fetch: fallback }, [["GET", "/api/no"], ["GET", "/api/yes"]]],
     "a Response is sent each time, with an etag": [
@@ -264,9 +268,9 @@ describe("js(): Bun.serve routes", () => {
       [["GET", "/s", { "if-none-match": tag("s") }], ["HEAD", "/s", { "if-none-match": `"other", W/${tag("s")}` }], ["GET", "/s", { "if-none-match": "*" }], ["GET", "/s", { "if-none-match": '"other"' }], ["POST", "/s", { "if-none-match": tag("s") }], ["GET", "/made", { "if-none-match": tag("x") }]],
     ],
     "if-none-match is read tag by tag": [
-      { routes: Object.fromEntries(Object.entries({ none: '""', comma: '"a,b"', bare: "a", weak: 'W/"a"', plain: '"a"' }).map(([path, etag]) => [`/${path}`, new Response("x", { headers: { etag } })])) },
+      { routes: Object.fromEntries(Object.entries({ empty: "", none: '""', comma: '"a,b"', bare: "a", weak: 'W/"a"', plain: '"a"' }).map(([path, etag]) => [`/${path}`, new Response("x", { headers: { etag } })])) },
       [
-        ["GET", "/none"], ["GET", "/none", { "if-none-match": '""' }], ["GET", "/comma", { "if-none-match": '"z", "a,b"' }], ["GET", "/comma", { "if-none-match": "a,b" }],
+        ["GET", "/empty", { "if-none-match": '""' }], ["GET", "/none"], ["GET", "/none", { "if-none-match": '""' }], ["GET", "/comma", { "if-none-match": '"z", "a,b"' }], ["GET", "/comma", { "if-none-match": "a,b" }],
         ...["/bare", "/weak", "/plain"].flatMap((path) => ['"a"', "a", 'W/"a"', '"z", a', '"z,"a"', '"a', '"z";"a"', '"z", *', '"*"'].map((tags): Ask => ["GET", path, { "if-none-match": tags }])),
       ],
     ],
@@ -306,7 +310,7 @@ describe("js(): Bun.serve routes", () => {
   }
 
   // Bun's own server would report these errors to the test runner.
-  const errors: Record<string, (() => unknown) | undefined> = { "no error()": undefined, "an error() that returns nothing": () => undefined, "an error() that throws": () => Promise.reject(new Error("again")) };
+  const errors: Record<string, (() => unknown) | undefined> = { "no error()": undefined, "an error() that returns nothing": () => undefined, "an error() that throws": () => { throw new Error("again"); }, "an error() that rejects": () => Promise.reject(new Error("again")) };
   for (const [what, error] of Object.entries(errors)) {
     test(`the 500 for a handler that throws, with ${what}, has none of its cookies`, async () => {
       const route = (req: Bun.BunRequest) => {
@@ -354,6 +358,22 @@ describe("js(): Bun.serve routes", () => {
     ok(await host.open());
     expect(ok(await host.act(null)).result).toEqual(expected);
     await host.close();
+  });
+
+  test("a streaming Response it refused can fail later", async () => {
+    const unhandled: unknown[] = [];
+    const seen = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", seen);
+    try {
+      let stream!: ReadableStreamDefaultController;
+      h = serving({ routes: { "/a": new Response(new ReadableStream({ start: (c) => void (stream = c) })) } });
+      expect(failed(await h.open()).error.message).toContain("Body must be fully buffered");
+      stream.error(new Error("late"));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", seen);
+    }
   });
 
   test("server.fetch() calls the fetch handler reload() set", async () => {

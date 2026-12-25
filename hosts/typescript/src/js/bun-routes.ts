@@ -6,7 +6,7 @@ type Answer = ((this: unknown, req: Request, server: unknown) => unknown) | fals
 export interface BunRoute {
   /** The path's parts: fixed, `:name`, or a last `*`. */
   readonly parts: readonly string[];
-  /** `null`: any method. */
+  /** `null`: any method but HEAD, which has routes of its own. */
   readonly method: string | null;
   readonly answer: Answer;
   /** Where Bun tries it: of the routes that match, the lowest goes first, and the last one set wins a tie. */
@@ -29,11 +29,13 @@ const METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CO
 /** The table in the order Bun tries it. A route tear can't serve (an HTML bundle, a file) throws `refuse(path)`. */
 export function bunRoutes(table: object, refuse: (path: string) => Error): BunRoute[] {
   const routes: BunRoute[] = [];
-  const add = (parts: string[], method: string | null, answer: Answer, value: unknown) => {
+  const add = (parts: string[], method: string | null, answer: Answer, value: unknown, any = 0) => {
     // Part by part, a fixed one goes before a parameter, and that before `*`. Then a route for one
-    // method goes before one for any, and a `Response` before `false`, before a handler.
+    // method goes before one for any, and a `Response` before `false`, before a handler. For HEAD,
+    // those two swap.
     const path = parts.map((p) => (p.startsWith("*") ? 2 : p.startsWith(":") ? 1 : 0)).join("");
-    routes.push({ parts, method, answer, rank: `${path} ${method === null ? 1 : 0}${value instanceof Response ? 0 : value === false ? 1 : 2}` });
+    const kind = value instanceof Response ? 0 : value === false ? 1 : 2;
+    routes.push({ parts, method, answer, rank: `${path} ${method === "HEAD" ? `${kind}${any}` : `${any}${kind}`}` });
   };
   for (const [path, value] of Object.entries(table) as [string, unknown][]) {
     if (value === undefined) continue;
@@ -42,7 +44,8 @@ export function bunRoutes(table: object, refuse: (path: string) => Error): BunRo
     const parts = path.slice(1).split("/");
     const answer = answerOf(value);
     if (answer !== undefined) {
-      add(parts, null, answer, value);
+      add(parts, null, answer, value, 1);
+      add(parts, "HEAD", answer, value, 1);
       continue;
     }
     const byMethod = (value ?? {}) as Record<string, unknown>;
@@ -55,7 +58,7 @@ export function bunRoutes(table: object, refuse: (path: string) => Error): BunRo
       // Bun skips a method set to anything else.
       if (!answer) continue;
       add(parts, method, answer, value);
-      if (method === "GET" && !byMethod["HEAD"]) add(parts, "HEAD", answer, value);
+      if (method === "GET" && !answerOf(byMethod["HEAD"])) add(parts, "HEAD", answer, value);
     }
   }
   return routes.reverse().sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0));
@@ -69,7 +72,11 @@ function answerOf(value: unknown): Answer | undefined {
 /** A `Response` given as a route: the same one each time, or a 304 to a client that has it. */
 function fixed(kept: Response): Answer {
   const body = bun().peek<Blob & { name?: string }>(kept.clone().blob());
-  if (body instanceof Promise) throw new TypeError("Body must be fully buffered before it can be used in a static route");
+  if (body instanceof Promise) {
+    // The stream may fail later.
+    body.catch(() => {});
+    throw new TypeError("Body must be fully buffered before it can be used in a static route");
+  }
   // Bun makes no `etag` for an empty body, or for one read from disk: a `Bun.file`, whose name is its path.
   const tagged = body.size > 0 && (body.name === undefined || body instanceof File);
   return async (req) => {
@@ -83,7 +90,7 @@ function fixed(kept: Response): Answer {
 /** Whether an `if-none-match` header has `etag`, weak or not. A comma in quotes is part of a tag. */
 function hasTag(header: string | null, etag: string | null): boolean {
   if (header === "*") return true;
-  if (header === null || etag === null) return false;
+  if (header === null || !etag) return false;
   const bare = (tag: string) => tag.trim().replace(/^W\/\s*/, "").replace(/^"(.*)"$/, "$1");
   return (header.match(/(?:"[^"]*(?:"|$)|[^",])+/g) ?? []).map(bare).includes(bare(etag));
 }
@@ -92,7 +99,7 @@ function hasTag(header: string | null, etag: string | null): boolean {
 export function matchRoute(routes: readonly BunRoute[], req: Request): Answer {
   const path = new URL(req.url).pathname.slice(1).split("/");
   for (const { parts, method, answer } of routes) {
-    if (method !== null && method !== req.method) continue;
+    if (method === null ? req.method === "HEAD" : method !== req.method) continue;
     const params = paramsOf(parts, path);
     if (params === null) continue;
     if (answer !== false) bunRequest(req, params);

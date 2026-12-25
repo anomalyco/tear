@@ -1331,7 +1331,11 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         try {
           res = await this.answer(handler, req);
         } catch (err) {
-          res = options.error !== undefined ? await Promise.resolve(options.error.call(server, err)).catch(() => undefined) : undefined;
+          try {
+            res = await options.error?.call(server, err);
+          } catch {
+            // Answered below, as without `error`.
+          }
           if (!(res instanceof Response)) return this.respond(s, new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 }));
         }
         if (res instanceof Response) res = withCookies(req, res);
