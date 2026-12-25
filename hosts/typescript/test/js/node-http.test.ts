@@ -1,10 +1,14 @@
 /** node:http(s) and XMLHttpRequest in-band, and the HTTP adapter checks (plan §8, §13.3). */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { js, rawNet } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
-import { raw } from "../../src/system/index.ts";
-import { drive, failed, json, msg, ok } from "./helpers.ts";
+import { raw, type SystemRequest } from "../../src/system/index.ts";
+import { MS, NODE, T, drive, failed, json, msg, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
 
 let open: ReturnType<typeof drive>[] = [];
 afterEach(async () => {
@@ -506,6 +510,165 @@ describe("ServerResponse.end(chunk, cb)", () => {
     ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/")));
     expect(ok(await h.settle()).result).toEqual(["finish", "cb"]);
   });
+});
+
+/** The scenarios in `fixtures/http-client-scenarios.ts`, in order. */
+const CLIENT_SCENARIOS = [
+  "timeout-wait-no-destroy",
+  "timeout-destroy-on-timeout",
+  "timeout-during-body",
+  "timeout-during-body-destroy-on-timeout",
+  "setTimeout-cb",
+  "setTimeout-0-with-timeout-option",
+  "setTimeout-reset-later-call",
+  "timeout-cleared-after-success",
+  "timeout-reset-by-activity",
+  "signal-already-aborted",
+  "signal-aborted-later",
+  "signal-detached-read",
+  "signal-detached-unread",
+  "destroy-before-end",
+  "destroy-err-before-end",
+  "destroy-waiting",
+  "destroy-waiting-err",
+  "destroy-after-response",
+  "destroy-err-after-response",
+  "lost-before-response",
+  "lost-mid-body",
+  "res-destroy-streamed",
+  "res-destroy-with-error-streamed",
+  "close-after-success",
+  "no-response-listener",
+  "destroy-unread-complete",
+  "abort-before-end",
+  "abort-waiting",
+  "abort-after-response",
+] as const;
+
+interface ScenarioResult {
+  events: string[];
+  final: {
+    reqDestroyed: boolean;
+    reqAborted: boolean;
+    res: { complete: boolean; aborted: boolean; errored: string | null; destroyed: boolean } | null;
+    server: string[];
+  };
+}
+
+const HTTP_CLIENT_FIXTURE = join(import.meta.dir, "fixtures", "http-client-scenarios.ts");
+
+const stripTimes = (events: string[]) => events.map((e) => e.replace(/@\d+$/, ""));
+
+/** Runs the scenario fixture against a real local server on real Node (the reference). */
+function realResults(): Record<string, ScenarioResult> {
+  return JSON.parse(execFileSync(NODE, [HTTP_CLIENT_FIXTURE, "real"], { encoding: "utf8" })) as Record<string, ScenarioResult>;
+}
+
+/** Runs every scenario through a js() client and server host on one engine, stepping the virtual clock. */
+async function runScenarios(engine: "bun" | "node", names: readonly string[]) {
+  const spawn = (mode: string) =>
+    engine === "bun" ? spawnHost(HTTP_CLIENT_FIXTURE, [mode]) : spawnNodeHost(HTTP_CLIENT_FIXTURE, [mode]);
+  const client = spawn("client");
+  const server = spawn("server");
+  const dataDir = mkdtempSync(join(tmpdir(), "tear-http-client-"));
+  const urls = { client: "http://client.tear.test", server: "http://server.tear.test" };
+  let now = T;
+  let clientSeq = 0n;
+  let serverSeq = 0n;
+  try {
+    const open = (proc: typeof client, node: string) =>
+      proc.send({ op: "open", seed: 7n, nowNs: T, nodes: [node], urls, dataDir: join(dataDir, node), bug: null, restart: false });
+    ok(await open(client, "client"));
+    ok(await open(server, "server"));
+    const act = (proc: typeof client, node: string, action: unknown) => proc.send({ op: "act", node, nowNs: now, action, schedules: {} });
+    const deliver = (proc: typeof client, node: string, m: Record<string, unknown>) =>
+      proc.send({ op: "turn", node, nowNs: now, deliver: { ...m, seq: node === "client" ? ++clientSeq : ++serverSeq }, schedules: {} } as SystemRequest);
+    const timers = (proc: typeof client, node: string, at: bigint) => proc.send({ op: "turn", node, nowNs: at, timers: true, schedules: {} });
+
+    const results: Record<string, ScenarioResult> = {};
+    const pending: Record<string, boolean> = {};
+    for (const name of names) {
+      const queue: { to: "client" | "server"; m: Record<string, unknown> }[] = [];
+      const enqueueOut = (out: readonly Record<string, unknown>[] | undefined) => {
+        for (const m of out ?? []) queue.push({ to: m["to"] as "client" | "server", m });
+      };
+      const pump = async () => {
+        while (queue.length > 0) {
+          const { to, m } = queue.shift()!;
+          const reply = ok(await deliver(to === "client" ? client : server, to, m));
+          enqueueOut(reply.out);
+          if (to === "server" && m["kind"] === "request" && new URL(String(m["url"])).pathname === "/cut") {
+            // The peer resets the connection before answering.
+            queue.push({ to: "client", m: { conn: m["conn"], from: "server", to: "client", kind: "reset", reason: "cut" } });
+            queue.push({ to: "server", m: { conn: m["conn"], from: "client", to: "server", kind: "reset", reason: "cut" } });
+          }
+        }
+      };
+      const start = ok(await act(client, "client", { kind: "start", name }));
+      enqueueOut(start.out);
+      await pump();
+      for (let turns = 0; ; turns++) {
+        const clog = ok(await act(client, "client", { kind: "log" }));
+        enqueueOut(clog.out);
+        await pump();
+        if ((clog.result as { done?: boolean } | undefined)?.done === true) break;
+        const slog = ok(await act(server, "server", { kind: "log", name }));
+        enqueueOut(slog.out);
+        await pump();
+        const candidates = [clog.nextTimerNs, slog.nextTimerNs].filter((x): x is bigint => x !== null);
+        if (candidates.length === 0 || turns > 5000) break;
+        const next = candidates.reduce((a, b) => (a < b ? a : b));
+        if (next > now + 6000n * MS) break;
+        now = next;
+        const ct = ok(await timers(client, "client", now));
+        enqueueOut(ct.out);
+        await pump();
+        const st = ok(await timers(server, "server", now));
+        enqueueOut(st.out);
+        await pump();
+      }
+      const log = ok(await act(client, "client", { kind: "log" }));
+      const slog = ok(await act(server, "server", { kind: "log", name }));
+      const result = log.result as { events: string[]; done: boolean; final: Omit<ScenarioResult["final"], "server"> };
+      results[name] = { events: result.events, final: { ...result.final, server: (slog.result as { events: string[] }).events } };
+      pending[name] = log.nextTimerNs !== null;
+    }
+    return { results, pending };
+  } finally {
+    await client.send({ op: "close" }).catch(() => {});
+    await server.send({ op: "close" }).catch(() => {});
+    await client.exit();
+    await server.exit();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+describe.each(["bun", "node"] as const)("node:http client timeouts, aborts and errors on %s", (engine) => {
+  let expected: Record<string, ScenarioResult>;
+  let run: Awaited<ReturnType<typeof runScenarios>>;
+  // The expected order comes from running the same scenarios on real Node, now.
+  beforeAll(async () => {
+    expected = realResults();
+    expect(Object.keys(expected)).toEqual([...CLIENT_SCENARIOS]);
+    run = await runScenarios(engine, CLIENT_SCENARIOS);
+  }, 60_000);
+
+  for (const name of CLIENT_SCENARIOS) {
+    test(name, () => {
+      const want = expected[name]!;
+      const got = run.results[name]!;
+      expect(stripTimes(got.events)).toEqual(stripTimes(want.events));
+      expect(got.final.reqDestroyed).toBe(want.final.reqDestroyed);
+      expect(got.final.reqAborted).toBe(want.final.reqAborted);
+      expect(got.final.res).toEqual(want.final.res);
+      // A finished request leaves no timeout timer pending to keep a later timer on the node alive.
+      expect(run.pending[name]).toBe(false);
+      if (name === "res-destroy-streamed" || name === "res-destroy-with-error-streamed") {
+        // Destroying the response resets the streamed response on the server.
+        expect(got.final.server).toContain("res.close ended=false");
+      }
+    });
+  }
 });
 
 void raw;
