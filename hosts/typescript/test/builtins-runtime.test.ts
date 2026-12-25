@@ -7,6 +7,29 @@ import { createVirtualClock } from "../src/system/contract.ts";
 import { currentTimeHandler } from "../src/system/hooks.ts";
 import { T0 } from "./wire.ts";
 
+test("builtins(): a timer that fired another one inside it can still clear itself by id", async () => {
+  const rt = builtins();
+  const clock = createVirtualClock(T0);
+  rt.install(1n, clock);
+  try {
+    const out: string[] = [];
+    await rt.run("a", () => {
+      setTimeout(() => out.push("inner"), 5);
+      const outer = setTimeout(() => {
+        out.push("outer");
+        void rt.advance("a", T0 + 5_000_000n);
+        clearTimeout(Number(outer));
+        outer.refresh();
+      }, 0);
+    }, T0);
+    clock.setNowNs(T0 + 20_000_000n);
+    await rt.run("a", () => null, clock.nowNs());
+    expect(out).toEqual(["outer", "inner"]);
+  } finally {
+    rt.uninstall();
+  }
+});
+
 describe("builtins(): a purged node", () => {
   /** UUIDs node `a` draws before and after each of `purges` purges, in one trial seeded `seed`. */
   async function draws(seed: bigint, purges: number): Promise<string[]> {

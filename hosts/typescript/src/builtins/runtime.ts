@@ -52,11 +52,10 @@ export interface Timer {
   readonly repeat: boolean;
   readonly kind: TimerKind;
   readonly label: string;
-  readonly fn: () => void;
+  /** `null` once cleared: a held handle keeps nothing alive, and `refresh()` never starts it again. */
+  fn: (() => void) | null;
   /** Counts toward `nextTimerNs` (`unref()` clears it). */
   refd: boolean;
-  /** Cleared: `refresh()` never starts it again. */
-  cleared: boolean;
 }
 
 class NodeRuntime implements ActiveNode {
@@ -284,7 +283,7 @@ class NodeRuntime implements ActiveNode {
     const period = repeat && delayNs === 0n ? MS : delayNs;
     const now = this.nowNs();
     const dueNs = clampU64Ns(now + (repeat ? period : delayNs));
-    const t: Timer = { id, seq: id, dueNs, delayNs: period, repeat, kind, label: opLabel(`timer:${kind}`), fn, refd: true, cleared: false };
+    const t: Timer = { id, seq: id, dueNs, delayNs: period, repeat, kind, label: opLabel(`timer:${kind}`), fn, refd: true };
     this.timers.set(id, t);
     this.runtime.owner.set(id, this);
     if (dueNs <= now) {
@@ -313,7 +312,7 @@ class NodeRuntime implements ActiveNode {
   }
 
   close(t: Timer): void {
-    t.cleared = true;
+    t.fn = null;
     this.drop(t.id);
   }
 
@@ -324,7 +323,7 @@ class NodeRuntime implements ActiveNode {
 
   /** Starts `t` over, one that fired included, as Node and Bun do. Not after its node or trial ended. */
   refresh(t: Timer): void {
-    if (t.cleared || this.runtime.nodes.get(this.name) !== this) return;
+    if (t.fn === null || this.runtime.nodes.get(this.name) !== this) return;
     this.timers.set(t.id, t);
     this.runtime.owner.set(t.id, this);
     const now = this.nowNs();
@@ -395,13 +394,15 @@ class NodeRuntime implements ActiveNode {
     } else {
       this.drop(t.id);
     }
+    // A callback can move the clock, which fires other timers inside it.
+    const outer = this.firing;
     this.firing = t;
     try {
-      t.fn();
+      t.fn?.();
     } catch (err) {
       this.failures.push(err);
     } finally {
-      this.firing = null;
+      this.firing = outer;
     }
   }
 }
@@ -811,7 +812,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     if (n === undefined) return;
     clearStateForHandler(n);
     n.asyncGate.clear();
-    for (const id of n.timers.keys()) this.owner.delete(id);
+    for (const t of n.timers.values()) n.close(t);
     this.nodes.delete(node);
     this.generations.set(node, (this.generations.get(node) ?? 0) + 1);
     n.rejections.clear();

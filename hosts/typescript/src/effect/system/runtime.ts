@@ -617,7 +617,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
    * a dormant timer that fires when a request passes its due time, never in an observation;
    * `ref()` puts the sleep back. The rule `builtins()` follows too.
    */
-  private setTimer(n: NodeState, callback: () => void, ms: number, repeat: boolean): VirtualTimerHandle {
+  private setTimer(n: NodeState, callback: (() => void) | null, ms: number, repeat: boolean): VirtualTimerHandle {
     const clamped = !Number.isFinite(ms) ? (ms > 0 ? 1 : 0) : ms > 2_147_483_647 ? 1 : ms > 0 ? ms : 0;
     const delay = repeat ? Math.max(1, clamped) : clamped;
     const periodNs = BigInt(Math.round(delay * 1e6));
@@ -632,11 +632,12 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
         n.timers.delete(id);
         n.spent.add(handle);
       }
+      const outer = n.firing;
       n.firing = handle;
       try {
-        callback();
+        callback?.();
       } finally {
-        n.firing = null;
+        n.firing = outer;
       }
     };
     const fire = Effect.sync(() => {
@@ -680,6 +681,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
         drop();
         n.timers.delete(id);
         n.spent.delete(handle);
+        callback = null;
         return handle;
       },
       ref: () => {
