@@ -155,15 +155,31 @@ describe("printed replay commands run the failing property", () => {
 
 describe("a token is refused by a property with the same name in another file", () => {
   const runners = [
-    { runner: "bun", command: process.execPath, args: ["test"], env: {} },
+    { runner: "bun", command: process.execPath, args: ["test"], env: {}, named: (file: string) => `bun test './${file}'`, config: "" },
     {
       runner: "jest",
       command: "npx",
       args: ["jest", "--testMatch=**/jest-same-name-*.ts", "--runTestsByPath"],
       env: { NODE_OPTIONS: "--experimental-vm-modules" },
+      named: (file: string) => `npx jest --runTestsByPath '${file}'`,
+      // The fixtures' Jest config doesn't match these files, so the replay needs the run's flag too.
+      config: " --testMatch='**/jest-same-name-*.ts'",
     },
   ];
-  for (const { runner, command, args, env } of runners) {
+  for (const { runner, command, args, env, named, config } of runners) {
+    test(`the printed ${runner} command runs only the file that failed`, () => {
+      const [failing, passing] = [runner + "-same-name-first.ts", runner + "-same-name-second.ts"];
+      const initial = run(command, [...args, "./" + passing, "./" + failing], env);
+      expect(initial.status).toBe(1);
+      const printed = printedReplay(initial.output);
+      expect(printed).toContain(named(failing) + " -t='same name$'");
+
+      const replay = runPrinted(printed + config);
+      expect(replay.status).toBe(1);
+      expect(replay.output).toContain(runner + " first file fixture failure");
+      expect(replay.output).not.toContain("UsageError");
+    }, 30_000);
+
     test(runner, () => {
       const first = "./" + runner + "-same-name-first.ts";
       const second = "./" + runner + "-same-name-second.ts";

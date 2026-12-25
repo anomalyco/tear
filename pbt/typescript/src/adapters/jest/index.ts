@@ -4,9 +4,11 @@ import {
   type DefaultTestCommand,
   type HostTestFn,
   type PropTestFn,
+  type ReplayContext,
   type RunnableProperty,
   type RunnablePropertyInput,
   createPropTest,
+  replayCommandPath,
   expectTestFile,
   shellQuote,
   testNameFilteredCommand,
@@ -72,9 +74,14 @@ export function createJestPropTest(
 ): PropTestFn {
   return createPropTest(
     () => customTest ?? resolveDefaultJestTest(),
-    (name) => {
+    (name: string, ctx: ReplayContext) => {
       const nodeOptions = jestNodeOptions();
-      const command = testNameFilteredCommand("npx jest", name);
+      const command = testNameFilteredCommand(
+        ctx.testFile === undefined
+          ? "npx jest"
+          : "npx jest --runTestsByPath " + replayCommandPath(ctx.testFile),
+        name,
+      );
       return nodeOptions === undefined
         ? command
         : shellEnvAssignment("NODE_OPTIONS", nodeOptions) + " " + command;
