@@ -129,12 +129,12 @@ pub struct AttrDefaults {
 /// Derives the `libtest`-runnable test filter path from `module_path!()` and the function name.
 ///
 /// Strips the leading crate-root module segment (`my_crate::sub` -> `sub::fn_name`,
-/// `my_crate` -> `fn_name`) so `cargo test <id>` matches the test inside its binary.
+/// `my_crate` -> `fn_name`) so `cargo test <id>` matches the test inside its binary. A raw
+/// identifier keeps its `r#`, as in `module_path!()`: libtest names `fn r#match` `r#match`.
 pub fn derive_test_id(module_path: &str, fn_name: &str) -> String {
-    let clean_fn = fn_name.strip_prefix("r#").unwrap_or(fn_name);
     match module_path.split_once("::") {
-        Some((_, rel_mod)) if !rel_mod.is_empty() => format!("{rel_mod}::{clean_fn}"),
-        _ => clean_fn.to_owned(),
+        Some((_, rel_mod)) if !rel_mod.is_empty() => format!("{rel_mod}::{fn_name}"),
+        _ => fn_name.to_owned(),
     }
 }
 

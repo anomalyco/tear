@@ -640,7 +640,8 @@ impl<L: HostLink> LinkHost<L> {
             .with_state(opt_value(&reply.state))
             .with_events(reply.events.clone())
             .with_log(self.logs())
-            .with_phase(e.phase.clone());
+            .with_phase(e.phase.clone())
+            .with_stack(e.stack.clone());
         err
     }
 
@@ -1803,5 +1804,24 @@ mod tests {
             parse_open_timeout_ms(Some("999999999999")),
             MAX_CALL_TIMEOUT
         );
+    }
+
+    #[test]
+    fn host_error_preserves_reply_stack() {
+        let mut host = LinkHost::<Quiet>::new(Quiet::new());
+        let reply = WireReply::quiet(1);
+        let err = host.host_error(
+            "act",
+            1,
+            &reply,
+            &ReplyError {
+                kind: ErrorKind::Defect,
+                message: "boom".to_owned(),
+                stack: Some("at boom (app/test.ts:4:7)".to_owned()),
+                phase: None,
+                failure: None,
+            },
+        );
+        assert_eq!(err.stack.as_deref(), Some("at boom (app/test.ts:4:7)"));
     }
 }

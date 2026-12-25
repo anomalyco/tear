@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import fsp from "node:fs/promises";
 import zlib from "node:zlib";
@@ -320,6 +321,37 @@ console.log(JSON.stringify({ found: bugReplay !== null, bugTrace, rep1: rep1?.re
       const replayed = await runOnce({ replay: addressed(explored.log) });
       expect(replayed.order).toBe(explored.order);
     }
+  });
+
+  test("a timer set inside withoutGate() keeps the app's async context, but not the bypass", async () => {
+    const file = join(makeDir(), "timer.txt");
+    writeFileSync(file, "data");
+    const store = new AsyncLocalStorage<string>();
+    const h = track(
+      drive(
+        js<null, string>({
+          runtime: builtins(),
+          start: () => null,
+          act: () =>
+            new Promise((resolve) => {
+              store.run("app", () =>
+                withoutGate(() =>
+                  setTimeout(() => {
+                    const seen = store.getStore();
+                    // Two gated reads: one choice point, as for any other callback.
+                    void Promise.all([fsp.readFile(file), fsp.readFile(file)]).then(() => resolve(seen));
+                  }, 0),
+                ),
+              );
+            }),
+        }),
+        "app",
+      ),
+    );
+    ok(await h.open());
+    const r = ok(await h.send({ op: "act", node: "app", nowNs: T, action: "go", schedules: { runtime: { strategy: "random", seed: 1n } } }));
+    expect(r.result).toBe("app");
+    expect(r.decisions.runtime.decisions.length).toBeGreaterThan(0);
   });
 
   test("Finding #10: async withoutGate retains bypass across awaits, and AbortSignal removes queued ops", async () => {

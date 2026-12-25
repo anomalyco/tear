@@ -29,7 +29,7 @@ pub enum ScheduleKind {
 /// stops only where two or more tasks are runnable, decides locally, and returns the decisions in
 /// each reply's `decisions`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Schedule {
     /// Decide with `strategy`, seeded by `seed` (a decimal string on the wire, so JavaScript
     /// hosts get every bit; a number is accepted too).
@@ -87,6 +87,7 @@ impl Schedule {
 /// (the multiset of names must match; order doesn't matter). Without `among`, it is addressed
 /// by index: "at choice point `at`, run the task at index `pick` of the default order".
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayDecision {
     /// The choice point's index in the step (0-based): the address without `among`.
     pub at: u32,
@@ -103,6 +104,7 @@ pub struct ReplayDecision {
 /// One choice point of a [`ScheduleLog`]: the runnable task ids in the host's default order, and
 /// the index of the one that ran. Index 0 is the default; anything else is a deviation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleDecision {
     pub pick: u32,
     pub runnable: Vec<String>,
@@ -120,6 +122,7 @@ impl ScheduleDecision {
 /// Scheduling decisions a host made on one stream. Each reply's `decisions` carries those made
 /// during that request (failures included); a step's log is its requests' logs in order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleLog {
     /// Choice points (two or more runnable tasks), in order.
     #[serde(default)]

@@ -28,6 +28,7 @@
  * a built-in's ESM namespace at its first import, so they're wrapped once per process before the
  * app loads ({@link wrapBuiltins}) and pass through while no handler is set.
  */
+import { getEventListeners } from "node:events";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
 import { SystemFailure } from "./contract.ts";
@@ -36,7 +37,7 @@ import { raw, stashInternal } from "./raw.ts";
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
-import { isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
+import { captureContext, isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
 import {
   clearVirtualFsWatchers,
   clearVirtualFsWatchersForHandler,
@@ -369,6 +370,14 @@ export function currentNetTarget(): NetTarget | null {
   return s.saved === null ? null : s.net;
 }
 
+/** The requests made with a stream as their body, which no engine shows on the `Request`. */
+const streamBodied = new WeakSet<Request>();
+
+/** Whether `req`'s body came from a stream, so it can be sent only once. */
+export function hasStreamBody(req: Request): boolean {
+  return streamBodied.has(req);
+}
+
 /** Tracks local OS I/O on the node running, if its handler drains it. */
 export function trackLocalIo<T>(work: Promise<T>): Promise<T> {
   const h = currentTimeHandler();
@@ -579,8 +588,15 @@ function clampTimeoutMs(delay: unknown): number {
   const ms = Number(delay);
   if (!Number.isFinite(ms)) return ms > 0 ? 1 : 0;
   if (ms <= 0) return 0;
-  if (ms > TIMEOUT_MAX_MS) return 1;
+  // Like Node and Bun, a delay below 1 ms is 1 ms. 0 stays 0: it drains within the turn.
+  if (ms < 1 || ms > TIMEOUT_MAX_MS) return 1;
   return ms;
+}
+
+/** The id a clear function was given: a number, or exactly its decimal string (`"5"`, never `" 5"` or `"5.0"`). */
+function timerIdOf(handle: unknown): number | null {
+  if (typeof handle === "number") return handle;
+  return typeof handle === "string" && String(Number(handle)) === handle ? Number(handle) : null;
 }
 
 /** Authorizes internal Ring-1 CLOCK_REALTIME and/or RNG reads during clean operations (Intl init, SQLite open) in pure effect() watch mode. */
@@ -839,7 +855,8 @@ function guardBunDrbg(c: TimeHandler | null, api: string): SystemFailure | null 
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
 
-function isUndiciInternalTimer(): boolean {
+/** Whether Node's `fetch` and `Request` code made this call, not the app. */
+function calledFromUndici(): boolean {
   const stack = new Error().stack;
   if (!stack) return false;
   const frames = stack.split("\n");
@@ -931,6 +948,7 @@ function install(s: HookState): Saved[] {
   // mode these pass straight through to native C/VDSO hooks. Thin watch traps stay for pure effect()
   // stack traces, and in-process fallback remains for standalone unit tests without Ring 1.
   const RawDate = raw.Date;
+  raw.warmDate();
   const rawDateUTC = RawDate.UTC.bind(RawDate);
   const rawDateParse = RawDate.parse.bind(RawDate);
   // On Windows, V8's Time::Now() caches GetSystemTimeAsFileTime() for 60s of QPC time,
@@ -1193,15 +1211,13 @@ function install(s: HookState): Saved[] {
   // --- Timers.
   const schedule = (c: TimeHandler, kind: TimerKind, fn: unknown, delay: unknown, args: unknown[], repeat: boolean) => {
     if (typeof fn !== "function") throw new TypeError(`The "callback" argument must be of type function`);
-    let handle!: TearTimerHandle;
-    handle = c.timer(kind, () => (fn as AnyFn).apply(handle, args), clampTimeoutMs(delay), repeat);
-    return handle;
+    return appTimer(c, kind, fn as AnyFn, clampTimeoutMs(delay), args, repeat);
   };
   const timer = (name: string, kind: TimerKind, repeat: boolean, rawFn: AnyFn) =>
     function (fn: unknown, delay?: unknown, ...args: unknown[]): unknown {
       const c = h();
       if (c === null) return rawFn(fn, delay, ...args);
-      if (c.mode === "patch" && isUndiciInternalTimer()) {
+      if (c.mode === "patch" && calledFromUndici()) {
         return createInertTimerHandle();
       }
       watched(c, "unhooked-time", `${name}()`);
@@ -1215,7 +1231,8 @@ function install(s: HookState): Saved[] {
         return;
       }
       const c = h();
-      if (c !== null && c.mode === "patch" && typeof handle === "number" && c.clear(handle)) return;
+      const id = timerIdOf(handle);
+      if (c !== null && c.mode === "patch" && id !== null && c.clear(id)) return;
       rawClear?.(handle);
     };
   const globalSetTimeout = timer("setTimeout", "timeout", false, raw.setTimeout as unknown as AnyFn);
@@ -1298,7 +1315,10 @@ function install(s: HookState): Saved[] {
     const delay = Math.trunc(n);
     const reason = isBunRuntime ? "The operation timed out." : "The operation was aborted due to timeout";
     const controller = new AbortController();
-    const handle = c.timer("abort-timeout", () => controller.abort(new DOMException(reason, "TimeoutError")), delay, false);
+    const abort = () => controller.abort(new DOMException(reason, "TimeoutError"));
+    // Listeners run in the context the signal was made in on Node, and in none on Bun.
+    const inContext = isBunRuntime ? null : captureContext();
+    const handle = c.timer("abort-timeout", inContext === null ? abort : () => inContext(abort), delay, false);
     // T08: AbortSignal.timeout is unref'd on Node and ref'd on Bun.
     if (!isBunRuntime) handle.unref?.();
     return controller.signal;
@@ -1519,12 +1539,13 @@ function install(s: HookState): Saved[] {
   // --- Bucket-2: WeakRef & WeakRef.prototype.deref (Gate-3 wall #1, T56).
   // Do NOT setPrototypeOf(TearWeakRef, RawWeakRef) and replace RawWeakRef.prototype.constructor
   // so Object.getPrototypeOf(WeakRef) and WeakRef.prototype.constructor cannot bypass pinning.
+  // Node's own `Request` holds its signal's controller in one, so the watch lets that through, pinned.
   const RawWeakRef = g["WeakRef"] as (new <T extends object>(target: T) => WeakRef<T>) | undefined;
   if (RawWeakRef !== undefined) {
     const rawDeref = RawWeakRef.prototype.deref;
     set(RawWeakRef.prototype, "deref", function deref<T extends object>(this: WeakRef<T>): T | undefined {
       const c = h();
-      if (c !== null && c.mode === "watch") throw escapeOn(c, "unhooked-time", "WeakRef.prototype.deref()");
+      if (c !== null && c.mode === "watch" && !calledFromUndici()) throw escapeOn(c, "unhooked-time", "WeakRef.prototype.deref()");
       const pinned = pinnedWeakRefs.get(this as object);
       if (pinned !== undefined) return pinned.target as T;
       return rawDeref.call(this) as T | undefined;
@@ -1532,7 +1553,7 @@ function install(s: HookState): Saved[] {
     const TearWeakRef = function WeakRef<T extends object>(this: unknown, target: T): WeakRef<T> {
       if (new.target === undefined) throw new TypeError("Constructor WeakRef requires 'new'");
       const c = h();
-      if (c !== null && c.mode === "watch") throw escapeOn(c, "unhooked-time", "new WeakRef()");
+      if (c !== null && c.mode === "watch" && !calledFromUndici()) throw escapeOn(c, "unhooked-time", "new WeakRef()");
       const targetCtor = (new.target as unknown) === (TearWeakRef as unknown) ? RawWeakRef : new.target;
       const inst = Reflect.construct(RawWeakRef, [target], targetCtor) as WeakRef<T>;
       if (c !== null && target !== null && (typeof target === "object" || typeof target === "function")) {
@@ -1741,7 +1762,8 @@ function install(s: HookState): Saved[] {
         watched(c, "unhooked-time", "Bun.sleep()");
         const delay = ms instanceof raw.Date ? ms.getTime() - msOf(c.nowNs()) : Number(ms);
         return new Promise<void>((resolve) => {
-          c.timer("sleep", resolve, clampTimeoutMs(delay), false);
+          // Unlike setTimeout, Bun.sleep drops the fraction, so below 1 ms is 0; the runtime clamps the rest.
+          c.timer("sleep", resolve, Math.trunc(delay), false);
         });
       });
     }
@@ -1879,7 +1901,37 @@ function install(s: HookState): Saved[] {
     });
   }
 
+  // --- Blobs made from a file's blob.
+  for (const name of ["Blob", "File"] as const) {
+    const Raw = g[name] as BlobClass | undefined;
+    if (Raw === undefined) continue;
+    const Wrapped = blobClass(Raw);
+    // Bun's `File` shares `Blob`'s prototype, whose constructor is `Blob`.
+    if (Raw.prototype.constructor === Raw) set(Raw.prototype, "constructor", Wrapped);
+    set(globalThis, name, Wrapped);
+  }
+  if (!isBunRuntime && typeof Blob === "function") hookBlobClones(set);
+
   // --- The network: clients.
+  const RawRequest = g["Request"] as typeof Request;
+  const rawClone = RawRequest.prototype.clone;
+  const noted = (req: Request, streamed: boolean): Request => {
+    if (streamed) streamBodied.add(req);
+    return req;
+  };
+  set(RawRequest.prototype, "clone", function clone(this: Request): Request {
+    return noted(rawClone.call(this), streamBodied.has(this));
+  });
+  const TearRequest: typeof Request = new Proxy(RawRequest, {
+    construct(target, args: [Request | string | URL, RequestInit?], newTarget) {
+      const req = Reflect.construct(target, args, newTarget === TearRequest ? target : newTarget) as Request;
+      const [input, init] = args;
+      const body = init?.body ?? null;
+      return noted(req, body === null ? streamBodied.has(input as Request) : typeof body === "object" && Symbol.asyncIterator in body);
+    },
+  });
+  set(RawRequest.prototype, "constructor", TearRequest);
+  set(globalThis, "Request", TearRequest);
   const rawFetch = raw.fetch;
   const tearFetch = function fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
     const c = h();
@@ -2118,46 +2170,114 @@ function guardClass<C extends new (...args: unknown[]) => object>(
   return proxy;
 }
 
-/** A `MessageChannel` whose messages are zero-delay virtual tasks under a patching handler. */
+/** One item in `structuredClone`'s transfer list, derived from the active runtime's own types. */
+type Transferable = NonNullable<NonNullable<Parameters<typeof structuredClone>[1]>["transfer"]>[number];
+
+/** `postMessage`'s transfer list: its second argument is the list itself, or `{ transfer }`. */
+function transferOf(options: unknown): Transferable[] | undefined {
+  if (options === undefined || options === null || typeof options === "function") return undefined;
+  const list = typeof options !== "object" || Symbol.iterator in options ? options : (options as { transfer?: unknown }).transfer;
+  if (typeof list === "object" && list !== null && Symbol.iterator in list) return [...(list as Iterable<Transferable>)];
+  // Anything else goes to structuredClone as it is, which throws as postMessage would.
+  return list as Transferable[] | undefined;
+}
+
+/**
+ * What a transferred `value` is when it would go on talking through a native port, whose messages
+ * arrive in an order of their own. (Bun can't transfer a stream: structuredClone refuses it.)
+ */
+function nativeTransfer(value: unknown): string | null {
+  for (const name of isBunRuntime ? ["MessagePort"] : ["MessagePort", "ReadableStream", "WritableStream", "TransformStream"]) {
+    // Looked up by name: a test environment may lack some of them.
+    const Class = (globalThis as Record<string, unknown>)[name];
+    if (typeof Class === "function" && value instanceof Class) return name;
+  }
+  return null;
+}
+
+/** Runs a callback in no async context of the app's: this module loads outside any. */
+const inNoContext = captureContext();
+
+/**
+ * A `MessageChannel` whose messages are zero-delay virtual tasks under a patching handler. As in
+ * Node and Bun, a port delivers while it has a `message` listener and queues while it has none.
+ * A message's task is made when it's posted. If nobody listens when it fires, the message waits
+ * without a task, so it never keeps the node busy, and gets a new one with the next listener.
+ */
 function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel {
   const RawChannel = raw.MessageChannel;
   class TearMessagePort extends EventTarget {
-    onmessage: ((ev: MessageEvent) => unknown) | null = null;
     onmessageerror: ((ev: MessageEvent) => unknown) | null = null;
     other: TearMessagePort | null = null;
     closed = false;
+    private messageHandler: ((ev: MessageEvent) => unknown) | null = null;
     private refd = true;
+    /** Messages not delivered yet, oldest first; each of `pendingTimers` delivers the first one then. */
+    private readonly queue: unknown[] = [];
     private readonly pendingTimers = new Set<TearTimerHandle>();
     private readonly handler: TimeHandler;
+    private readonly inContext: typeof inNoContext;
 
-    constructor(handler: TimeHandler) {
+    constructor(handler: TimeHandler, inContext: typeof inNoContext) {
       super();
       this.handler = handler;
+      this.inContext = inContext;
     }
-    postMessage(data: unknown): void {
+    get onmessage(): ((ev: MessageEvent) => unknown) | null {
+      return this.messageHandler;
+    }
+    set onmessage(fn: ((ev: MessageEvent) => unknown) | null) {
+      this.messageHandler = typeof fn === "function" ? fn : null;
+      this.pump();
+    }
+    override addEventListener(...args: Parameters<EventTarget["addEventListener"]>): void {
+      super.addEventListener(...args);
+      this.pump();
+    }
+    postMessage(data: unknown, options?: unknown): void {
+      const transfer = transferOf(options);
+      for (const item of Array.isArray(transfer) ? (transfer as unknown[]) : []) {
+        const what = item instanceof TearMessagePort ? "MessagePort" : nativeTransfer(item);
+        if (what !== null) blocked("MessagePort.postMessage()", `a transferred ${what} (not hooked)`, "always");
+      }
+      // Cloned first: a closed port still detaches what it's given, and still refuses what can't be cloned.
+      const copy = structuredClone(data, { transfer });
       const target = this.other;
-      if (this.closed || target === null) return;
-      const copy = structuredClone(data);
-      if (target.closed) return;
-      let handle!: TearTimerHandle;
-      handle = this.handler.timer(
+      if (this.closed || target === null || target.closed) return;
+      target.queue.push(copy);
+      target.schedule();
+    }
+    private get listening(): boolean {
+      return this.messageHandler !== null || getEventListeners(this, "message").length > 0;
+    }
+    /** Once someone listens, schedules the messages whose task fired while nobody did. */
+    private pump(): void {
+      if (this.closed || !this.listening) return;
+      while (this.pendingTimers.size < this.queue.length) this.schedule();
+    }
+    private schedule(): void {
+      const handle = this.handler.timer(
         "macrotask",
         () => {
-          target.pendingTimers.delete(handle);
-          if (target.closed) return;
-          const ev = new MessageEvent("message", { data: copy });
-          target.onmessage?.(ev);
-          target.dispatchEvent(ev);
+          this.pendingTimers.delete(handle);
+          if (this.closed || !this.listening) return;
+          const ev = new MessageEvent("message", { data: this.queue.shift() });
+          this.inContext(() => {
+            this.messageHandler?.(ev);
+            this.dispatchEvent(ev);
+          });
         },
         0,
         false,
       );
-      target.pendingTimers.add(handle);
-      if (!target.refd) handle.unref?.();
+      this.pendingTimers.add(handle);
+      if (!this.refd) handle.unref?.();
     }
+    /** Nothing to do: a listener starts the port. (After `start()` with none, Node drops messages; Bun keeps them, as here.) */
     start(): void {}
     close(): void {
       this.closed = true;
+      this.queue.length = 0;
       for (const handle of this.pendingTimers) handle.close();
       this.pendingTimers.clear();
     }
@@ -2177,8 +2297,10 @@ function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel 
     const c = h();
     if (c === null) return new RawChannel();
     watched(c, "unhooked-time", "new MessageChannel()");
-    const port1 = new TearMessagePort(c);
-    const port2 = new TearMessagePort(c);
+    // Listeners run in the context the channel was made in on Node, and in none on Bun.
+    const inContext = isBunRuntime ? inNoContext : captureContext();
+    const port1 = new TearMessagePort(c, inContext);
+    const port2 = new TearMessagePort(c, inContext);
     port1.other = port2;
     port2.other = port1;
     return { port1, port2 };
@@ -2991,6 +3113,88 @@ function trackFileHandle(handle: unknown, byApp: boolean, pathArg?: unknown): un
   return handle;
 }
 
+/** The blobs that read a file, `fs.openAsBlob`'s and those made from one, with the file's path. */
+const fileBlobs = new WeakMap<object, string>();
+
+/**
+ * A blob that reads the file at `path`: its reads count as local I/O, however its stream is
+ * consumed. Under `--schedule` its direct reads are held too, but not its stream's.
+ */
+function trackBlob<T extends Blob>(blob: T, path: string): T {
+  fileBlobs.set(blob, path);
+  // Node gives some blobs their own `constructor`, the raw `Blob`: let them inherit the hooked one.
+  Reflect.deleteProperty(blob, "constructor");
+  const own = (name: string, value: unknown) => Object.defineProperty(blob, name, { value, configurable: true, writable: true });
+  for (const name of ["arrayBuffer", "bytes", "text"] as const) {
+    const read = blob[name] as AnyFn | undefined;
+    if (typeof read === "function") own(name, () => gateLocalIo(opLabel(`fs.openAsBlob.${name}`, path), () => read.call(blob) as Promise<unknown>));
+  }
+  const { slice, stream } = blob;
+  own("slice", (...args: Parameters<Blob["slice"]>) => trackBlob(slice.apply(blob, args), path));
+  own("stream", () => {
+    const reader = stream.call(blob).getReader();
+    return new ReadableStream({
+      type: "bytes",
+      async pull(controller) {
+        const { done, value } = await trackLocalIo(reader.read());
+        if (!done) return controller.enqueue(value);
+        controller.close();
+        controller.byobRequest?.respond(0);
+      },
+      cancel: (reason) => reader.cancel(reason),
+    });
+  });
+  return blob;
+}
+
+type BlobClass = new (parts?: Iterable<unknown>, ...rest: unknown[]) => Blob;
+const blobClasses = new WeakMap<BlobClass, BlobClass>();
+
+/** `Blob` or `File`, whose instances made from a file's blob read that file too. One wrapper per class. */
+function blobClass(Raw: BlobClass): BlobClass {
+  const known = blobClasses.get(Raw);
+  if (known !== undefined) return known;
+  const Wrapped: BlobClass = new Proxy(Raw, {
+    construct(target, args: unknown[], newTarget) {
+      const [parts, ...rest] = args;
+      // Read once: the parts may be a generator.
+      const list = typeof parts === "object" && parts !== null && Symbol.iterator in parts ? [...(parts as Iterable<unknown>)] : null;
+      const blob = Reflect.construct(target, list === null ? args : [list, ...rest], newTarget === Wrapped ? target : newTarget) as Blob;
+      const file = list?.find((part) => fileBlobs.has(part as object));
+      return file === undefined ? blob : trackBlob(blob, fileBlobs.get(file as object)!);
+    },
+    get(target, prop, receiver) {
+      // On Bun only the class itself can tell a `File` from a `Blob`: they share a prototype.
+      if (prop === Symbol.hasInstance && receiver === Wrapped) return (value: unknown) => value instanceof target;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  blobClasses.set(Raw, Wrapped);
+  blobClasses.set(Wrapped, Wrapped);
+  return Wrapped;
+}
+
+/**
+ * Tracks Node's clones of a file's blob. `structuredClone` and `postMessage` copy a blob, however
+ * deep in the value, with these two methods of its prototype, so its path goes along in the data.
+ */
+function hookBlobClones(set: (target: object, key: PropertyKey, value: unknown) => void): void {
+  const proto = Blob.prototype as unknown as Record<symbol, AnyFn>;
+  const method = (name: string) => Object.getOwnPropertySymbols(proto).find((s) => s.description === name);
+  const [clone, revive] = [method("messaging_clone_symbol"), method("messaging_deserialize_symbol")];
+  if (clone === undefined || revive === undefined) return;
+  const [rawClone, rawRevive] = [proto[clone]!, proto[revive]!];
+  set(proto, clone, function (this: Blob) {
+    const cloned = rawClone.call(this) as { data: object };
+    const path = fileBlobs.get(this);
+    return path === undefined ? cloned : { ...cloned, data: { ...cloned.data, path } };
+  });
+  set(proto, revive, function (this: Blob, data: { path?: string }) {
+    rawRevive.call(this, data);
+    if (data.path !== undefined) trackBlob(this, data.path);
+  });
+}
+
 /**
  * Callback-style `node:fs`: each call counts as local I/O on the node running until its callback
  * runs. A call on a descriptor counts only when the app opened it (`fs.open`, `fs.openSync`)
@@ -2999,6 +3203,13 @@ function trackFileHandle(handle: unknown, byApp: boolean, pathArg?: unknown): un
  * `read` and `close` (callback or promise) count too.
  */
 function wrapFs(fs: Mod): void {
+  const openAsBlob = fs["openAsBlob"];
+  if (typeof openAsBlob === "function") {
+    fs["openAsBlob"] = keepProps(function (this: unknown, ...args: unknown[]) {
+      const opened = () => (openAsBlob as AnyFn).apply(this, args) as Promise<Blob>;
+      return gateLocalIo(opLabel("fs.openAsBlob", args[0]), opened).then((blob) => trackBlob(blob, String(args[0])));
+    }, openAsBlob as AnyFn);
+  }
   const s = state();
   for (const name of FS_CALLBACKS) {
     const original = fs[name];
@@ -3546,6 +3757,16 @@ function virtualTimerPromise(
   });
 }
 
+/**
+ * An app's `setTimeout`, `setInterval` or `setImmediate`. As in Node and Bun, the callback gets the
+ * handle as `this` and runs in the async context the timer was set in, not in tear's turn.
+ */
+function appTimer(c: TimeHandler, kind: TimerKind, fn: AnyFn, delayMs: number, args: unknown[], repeat: boolean): TearTimerHandle {
+  const inContext = captureContext();
+  const handle: TearTimerHandle = c.timer(kind, () => inContext(() => fn.apply(handle, args)), delayMs, repeat);
+  return handle;
+}
+
 /** T01: Wraps `node:timers` exports onto the node's virtual timer queue. */
 function wrapTimers(timers: Mod): void {
   const h = () => currentTimeHandler();
@@ -3557,7 +3778,8 @@ function wrapTimers(timers: Mod): void {
         return;
       }
       const c = h();
-      if (c !== null && c.mode === "patch" && typeof handle === "number" && c.clear(handle)) return;
+      const id = timerIdOf(handle);
+      if (c !== null && c.mode === "patch" && id !== null && c.clear(id)) return;
       rawClear?.(handle);
     };
   const origSetTimeout = timers["setTimeout"] as AnyFn | undefined;
@@ -3567,9 +3789,7 @@ function wrapTimers(timers: Mod): void {
       if (c === null) return origSetTimeout(fn, delay, ...args);
       watched(c, "unhooked-time", "node:timers setTimeout()");
       if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
-      let handle!: TearTimerHandle;
-      handle = c.timer("timeout", () => (fn as AnyFn).apply(handle, args), clampTimeoutMs(delay), false);
-      return handle;
+      return appTimer(c, "timeout", fn as AnyFn, clampTimeoutMs(delay), args, false);
     }, origSetTimeout);
     Object.defineProperty(wrapped, PROMISIFY_CUSTOM, {
       value: (delay?: number, value?: unknown, options?: { signal?: AbortSignal; ref?: boolean }) => {
@@ -3593,9 +3813,7 @@ function wrapTimers(timers: Mod): void {
       if (c === null) return origSetInterval(fn, delay, ...args);
       watched(c, "unhooked-time", "node:timers setInterval()");
       if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
-      let handle!: TearTimerHandle;
-      handle = c.timer("interval", () => (fn as AnyFn).apply(handle, args), clampTimeoutMs(delay), true);
-      return handle;
+      return appTimer(c, "interval", fn as AnyFn, clampTimeoutMs(delay), args, true);
     }, origSetInterval);
   }
   const origSetImmediate = timers["setImmediate"] as AnyFn | undefined;
@@ -3605,9 +3823,7 @@ function wrapTimers(timers: Mod): void {
       if (c === null) return origSetImmediate(fn, ...args);
       watched(c, "unhooked-time", "node:timers setImmediate()");
       if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
-      let handle!: TearTimerHandle;
-      handle = c.timer("immediate", () => (fn as AnyFn).apply(handle, args), 0, false);
-      return handle;
+      return appTimer(c, "immediate", fn as AnyFn, 0, args, false);
     }, origSetImmediate);
     Object.defineProperty(wrapped, PROMISIFY_CUSTOM, {
       value: (value?: unknown, options?: { signal?: AbortSignal; ref?: boolean }) => {
@@ -3657,7 +3873,7 @@ function wrapTimersPromises(tp: Mod): void {
       if (c === null) return origInterval(delay, value, options);
       watched(c, "unhooked-time", "node:timers/promises setInterval()");
       const ms = Number(delay ?? 1);
-      const period = Number.isFinite(ms) && ms > 0 ? ms : 1;
+      const period = Number.isFinite(ms) && ms >= 1 ? ms : 1;
       const signal = options?.signal;
       return (async function* () {
         if (signal?.aborted) throw makeTimerAbortError(signal);
@@ -3720,8 +3936,7 @@ function wrapTimersPromises(tp: Mod): void {
         const c = h();
         if (c === null) return origWait.call(sched, delay, options);
         watched(c, "unhooked-time", "node:timers/promises scheduler.wait()");
-        const ms = Number(delay ?? 0);
-        return virtualTimerPromise(c, "timeout", Number.isFinite(ms) ? ms : 0, undefined, options);
+        return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), undefined, options);
       };
     }
     const origYield = sched["yield"] as AnyFn | undefined;
@@ -3780,7 +3995,7 @@ const WRAPPED_WS = new WeakSet<object>();
 export function wrapWs(m: Mod): void {
   if (WRAPPED_WS.has(m)) return;
   WRAPPED_WS.add(m);
-  const wrap = (key: string, make: (t: NetTarget) => ((args: unknown[]) => object) | undefined, api: string) => {
+  const wrap = (key: string, make: (t: NetTarget) => ((args: unknown[]) => object) | undefined, api: string, checks: readonly string[] = []) => {
     const Raw = m[key] as (new (...args: unknown[]) => object) | undefined;
     if (typeof Raw !== "function") return;
     const Wrapped = function (this: unknown, ...args: unknown[]) {
@@ -3790,6 +4005,9 @@ export function wrapWs(m: Mod): void {
       if (t !== null) {
         const f = make(t);
         if (f === undefined) throw t.escape(api, String(args[0] ?? "a server"));
+        // The stand-in isn't an instance of the app's subclass, so it would skip a check made there.
+        const own = checks.find((name) => new.target !== undefined && (new.target.prototype as Mod)[name] !== (Raw.prototype as Mod)[name]);
+        if (own !== undefined) throw t.escape(api, `a subclass's ${own}() (not hooked: it would never check a client)`);
         return f(args);
       }
       refuseOffTurn(c, api, String(args[0] ?? "a server"));
@@ -3819,8 +4037,8 @@ export function wrapWs(m: Mod): void {
       Object.setPrototypeOf(m, GuardedBase);
     }
   }
-  wrap("WebSocketServer", (t) => t.wsServer?.bind(t), "ws WebSocketServer");
-  wrap("Server", (t) => t.wsServer?.bind(t), "ws WebSocketServer");
+  wrap("WebSocketServer", (t) => t.wsServer?.bind(t), "ws WebSocketServer", ["shouldHandle", "handleUpgrade"]);
+  wrap("Server", (t) => t.wsServer?.bind(t), "ws WebSocketServer", ["shouldHandle", "handleUpgrade"]);
   wrap("WebSocket", (t) => t.wsClient?.bind(t), "ws WebSocket");
   const wsCtor = m["WebSocket"] as Mod | undefined;
   if (typeof wsCtor === "function") {
@@ -4205,6 +4423,9 @@ export function wrapBuiltins(): void {
       };
       Object.defineProperty(WrappedSlowBuffer, "prototype", { value: RawSlowBuffer.prototype, writable: false });
       setModuleProp(bufMod, "SlowBuffer", WrappedSlowBuffer);
+    }
+    for (const name of ["Blob", "File"]) {
+      if (typeof bufMod[name] === "function") setModuleProp(bufMod, name, blobClass(bufMod[name] as BlobClass));
     }
   } catch {
     // node:buffer unavailable.

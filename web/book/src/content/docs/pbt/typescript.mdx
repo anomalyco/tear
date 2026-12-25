@@ -140,10 +140,10 @@ propTest(
       empty     :  14.3% (1/7 runs, 1 hits)
 
   Saved to: /home/you/rle/.tear-failures/decode_encode_s_returns_s.jsonl
-  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEA3ottejnV0n4VAQIAAAIAAQIA… bun test -t 'decode\(encode\(s\)\) returns s$'
+  Replay natively:  PBT_REPLAY=tpbt2_VFBCVAEA3ottejnV0n4VAQIAAAIAAQIA… bun test './rle.test.ts' -t='decode\(encode\(s\)\) returns s$'
 ```
 
-Ten `a`s is the smallest input with a two-digit run. Copy the `PBT_REPLAY=…` line to rerun exactly this case; its `-t` filter runs only this property, so other tests in the suite don't try to replay the token. Run `bun test` again without it and the saved failure is tried first. [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) explains each line.
+Ten `a`s is the smallest input with a two-digit run. Copy the `PBT_REPLAY=…` line to rerun exactly this case; its file and `-t` filter run only this property, so other tests in the suite don't try to replay the token. Run `bun test` again without it and the saved failure is tried first. [Shrinking and replay](/tear-docs/pbt/shrinking-and-replay/) explains each line.
 
 To keep a suite from writing into the repository at all, as a hermetic file-system guard requires, pass `failureDir: "none"` to the property or its adapter (`propTest(name, { failureDir: "none" }, prop)`, or `.check({ failureDir: "none" })`). The failure still prints with its replay token, but nothing is saved and no `.tear-failures/` directory is created. `PBT_FAILURE_DIR=none` does the same for every property in the run; being an environment variable, it wins over the option.
 
@@ -183,11 +183,13 @@ A `Gen<T>` describes how to build a value of type `T` from random choices. tear 
 | `gen.label(name, g)`, `g.label(name)` | the same values as `g`, counting `name` like `collect(name)` each time `g` is drawn | as `g` |
 | `gen.edges(g, on)`, `g.edges(on)` | the same values as `g`, with the 1-in-8 edge-case bias switched on or off inside it (on by default) | as `g` |
 
+`gen.constant`, `gen.constantFrom`, the `nil` of `gen.option` and pinned examples give each run its own copy of plain objects, arrays, `Map`, `Set`, `Date`, `ArrayBuffer` and typed arrays, so a property can change its argument. Functions, class instances and shared memory are passed as they are: don't change those. `Object.freeze` keeps an object or array from being copied. Use it on a value the property compares by identity (`===`), or on a big constant it only reads, where a copy per run is slow. Freezing is shallow: what a frozen object holds is shared too, and it doesn't stop changes to a `Map`, `Set` or `Date`.
+
 Integer ranges are inclusive: `gen.int(0, 3)` (or `gen.int({ min: 0, max: 3 })`) returns 0, 1, 2 or 3. `gen.int(5)` is a type error because it is ambiguous: pass both bounds or an options object. Strings count length in Unicode scalar values, not UTF-16 code units, so `maxLength: 16` means 16 characters in every language. `gen.date` bounds accept a `Date` or milliseconds and are inclusive. `gen.float64({ allowInfinity: true })` also draws `+Infinity` and `-Infinity` however the finite bounds are set: infinity is a class of its own, not a value to clamp into `[min, max]`. Rust and Swift draw it the same way. `gen.record` defines each field as an own enumerable property, so a `"__proto__"` field stays data rather than changing the object's prototype; write it as a computed key, `gen.record({ ["__proto__"]: gen.string() })`, because a literal `"__proto__":` key sets the prototype of the shape instead.
 
 A `minLength` above a collection's default cap raises the cap, so `gen.array(g, { minLength: 40 })` needs no `maxLength` (the defaults are 32 for `array`, `set`, `map` and `stringOf`, and 64 for `string` and `bytes`). `gen.stringOf` counts its bounds in units, not characters. An explicit `maxLength` below `minLength` still throws.
 
-Counterexample reports read domain values as you'd expect: Dates print as ISO strings (`Invalid Date` when invalid), URLs as `URL("…")`, RegExps as `/source/flags`, Errors as `Name: message`, and every TypedArray or `DataView` element by element. `gen.set` and `gen.map` compare them by value, so distinct Dates and URLs are not treated as duplicates.
+Counterexample reports read domain values as you'd expect: Dates print as ISO strings (`Invalid Date` when invalid), URLs as `URL("…")`, RegExps as `/source/flags`, Errors as `Name: message`, and every TypedArray or `DataView` element by element. `gen.set` and `gen.map` compare them by value, so distinct Dates and URLs are not treated as duplicates. They also compare plain objects, arrays, `Set`s, `Map`s and `ArrayBuffer`s by value, and any other object, function or symbol by reference.
 
 Every generator also has `.map(fn)`, `.filter(pred)` and `.flatMap(fn)`:
 
@@ -328,7 +330,7 @@ Run your `.ts` test files with `node --test` (Node.js 22.18 or later strips the 
 
 All four support `propTest.skip`, `propTest.only` and `propTest.todo`. A failure throws an error whose message is the full report, so your runner shows it like any failed assertion.
 
-The replay line names the failing test and, where the runner reports it, the file the test lives in: `npx vitest run 'test/duration.tear.ts' -t '…$'`, and for `node:test` the file plus the loader and TypeScript flags its process ran with (`node --import tsx --test --test-name-pattern '…$' 'checks/rates.node.ts'`). A file-scoped replay can only run that file, so it cannot collect another suite, skip every test in it and exit 0. A Vitest project that runs its properties under its own `--config` should pass `testCommand` with that config: Vitest does not hand the config file to the test process, so the printed line would otherwise use the project's default config, which rejects the file with "No test files found".
+The replay line names the failing test and, where the runner reports it, the file the test lives in: `bun test './test/duration.test.ts' -t='…$'`, `npx vitest run 'test/duration.tear.ts' -t='…$'`, `npx jest --runTestsByPath 'test/duration.test.ts' -t='…$'`, and for `node:test` the file plus the loader and TypeScript flags its process ran with (`node --import tsx --test --test-name-pattern='…$' 'checks/rates.node.ts'`). A Jest replay repeats the `NODE_OPTIONS` the failing run used (`NODE_OPTIONS=--experimental-vm-modules npx jest …`). A file-scoped replay can only run that file, so it cannot collect another suite, skip every test in it and exit 0. A Vitest project that runs its properties under its own `--config` should pass `testCommand` with that config: Vitest does not hand the config file to the test process, so the printed line would otherwise use the project's default config, which rejects the file with "No test files found".
 
 For Mocha, AVA, Deno or a runner without an adapter module, bind its test function with `createPropTest` from `@anomaly/tear/pbt`, passing the command to print in the replay line: a string, or a `(testName, ctx) => string` builder that scopes the command to the failing test and, when the runner reports it, to `ctx.testFile` (as the built-in adapters do). Its third argument, `resolveTestFile`, supplies the file when your runner does not.
 

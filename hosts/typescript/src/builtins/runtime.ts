@@ -13,7 +13,7 @@ import { isRing1Active, tearShm } from "../system/tear-shm.ts";
 import { type Escape, clearStateForHandler, clearStateForOwner, opLabel } from "../system/hooks.ts";
 import { AsyncBoundaryScheduler, type SavedScheduleState } from "./async-boundary.ts";
 import { type ActiveNode, TearTimer, type TimerKind, active, enter, installGlobals, uninstallGlobals } from "./globals.ts";
-import { SplitMix64, newV7State, nodeRandom, uuidV4, uuidV7Bytes } from "./random.ts";
+import { SplitMix64, type V7State, newV7State, nodeRandom, uuidV4, uuidV7Bytes } from "./random.ts";
 
 const MS = 1_000_000n;
 const MAX_U64_NS = (1n << 64n) - 1n;
@@ -43,7 +43,7 @@ export interface BuiltinsOptions {
   ambientPump?: boolean;
 }
 
-interface Timer {
+export interface Timer {
   readonly id: number;
   /** Registration order: ties at one due time fire in it. */
   seq: number;
@@ -52,9 +52,16 @@ interface Timer {
   readonly repeat: boolean;
   readonly kind: TimerKind;
   readonly label: string;
-  readonly fn: () => void;
+  /** `null` once cleared: a held handle keeps nothing alive, and `refresh()` never starts it again. */
+  fn: (() => void) | null;
   /** Counts toward `nextTimerNs` (`unref()` clears it). */
   refd: boolean;
+}
+
+/** One name's random draws in a trial, with the UUIDv7 sequence drawn from them. */
+interface RandomStream {
+  readonly rng: SplitMix64;
+  readonly v7: V7State;
 }
 
 class NodeRuntime implements ActiveNode {
@@ -68,8 +75,8 @@ class NodeRuntime implements ActiveNode {
   failures: unknown[] = [];
   /** While catching up: the due time of the timer firing, which is what the node reads as now. */
   cursorNs: bigint | null = null;
-  /** Currently executing timer, so `this.refresh()` inside a one-shot callback re-arms it. */
-  private firingTimer: Timer | null = null;
+  /** The timer whose callback is running: a one-shot has left `timers`, but can still be cleared by id. */
+  private firing: Timer | null = null;
   /**
    * Clock moves in progress or queued (`clock: "virtual"`'s `advanceMs`): the drain waits for
    * them, firing nothing.
@@ -91,11 +98,13 @@ class NodeRuntime implements ActiveNode {
   readonly rejections = new Map<Promise<unknown>, unknown>();
   private advanceWaiters: (() => void)[] = [];
   private dueWaiters: (() => void)[] = [];
-  private rng: SplitMix64;
-  private readonly v7 = newV7State();
+  /** The random stream the node draws from now, and each one it has drawn from, by name. */
+  private stream: RandomStream;
+  private readonly streams = new Map<string, RandomStream>();
 
   readonly runtime: BuiltinsRuntime;
   readonly name: string;
+  private readonly seed: bigint;
 
   constructor(
     runtime: BuiltinsRuntime,
@@ -105,10 +114,22 @@ class NodeRuntime implements ActiveNode {
   ) {
     this.runtime = runtime;
     this.name = name;
+    this.seed = seed;
     // A node rebuilt after a purge draws a stream of its own, so its UUIDs never repeat the
     // purged one's; the generation count resets with the trial, so a trial still replays.
     const base = nodeRandom(seed, name);
-    this.rng = generation === 0 ? base : new SplitMix64(new SplitMix64(base.next() ^ BigInt(generation)).next());
+    const rng = generation === 0 ? base : new SplitMix64(new SplitMix64(base.next() ^ BigInt(generation)).next());
+    this.stream = { rng, v7: newV7State() };
+    this.streams.set(name, this.stream);
+  }
+
+  drawAs(name: string): void {
+    let stream = this.streams.get(name);
+    if (stream === undefined) {
+      stream = { rng: nodeRandom(this.seed, name), v7: newV7State() };
+      this.streams.set(name, stream);
+    }
+    this.stream = stream;
   }
 
   /** Resolves once no clock move is in progress or queued. */
@@ -256,11 +277,6 @@ class NodeRuntime implements ActiveNode {
     }
   }
 
-  setRef(id: number, ref: boolean): void {
-    const t = this.timers.get(id);
-    if (t !== undefined) t.refd = ref;
-  }
-
   hasRef(id: number): boolean {
     return this.timers.get(id)?.refd ?? false;
   }
@@ -287,18 +303,23 @@ class NodeRuntime implements ActiveNode {
     const period = repeat && delayNs === 0n ? MS : delayNs;
     const now = this.nowNs();
     const dueNs = clampU64Ns(now + (repeat ? period : delayNs));
-    this.timers.set(id, { id, seq: id, dueNs, delayNs: period, repeat, kind, label: opLabel(`timer:${kind}`), fn, refd: true });
+    const t: Timer = { id, seq: id, dueNs, delayNs: period, repeat, kind, label: opLabel(`timer:${kind}`), fn, refd: true };
+    this.timers.set(id, t);
     this.runtime.owner.set(id, this);
     if (dueNs <= now) {
       this.notifyDue();
       if (kind === "immediate" || kind === "macrotask") this.scheduleAmbientPump();
     }
-    return new TearTimer(id, this);
+    return new TearTimer(t, this);
   }
 
   clear(handle: unknown): boolean {
     const id = typeof handle === "number" ? handle : handle instanceof TearTimer ? handle.id : null;
     if (id === null) return false;
+    if (this.firing?.id === id) {
+      this.close(this.firing);
+      return true;
+    }
     const owner = this.runtime.owner.get(id);
     if (owner === undefined) return false;
     owner.clearId(id);
@@ -306,38 +327,46 @@ class NodeRuntime implements ActiveNode {
   }
 
   clearId(id: number): void {
+    const t = this.timers.get(id);
+    if (t !== undefined) this.close(t);
+  }
+
+  close(t: Timer): void {
+    t.fn = null;
+    this.drop(t.id);
+  }
+
+  private drop(id: number): void {
     this.timers.delete(id);
     this.runtime.owner.delete(id);
   }
 
-  refresh(id: number): void {
-    let t = this.timers.get(id);
-    if (t === undefined && this.firingTimer !== null && this.firingTimer.id === id) {
-      t = this.firingTimer;
-      this.timers.set(id, t);
-      this.runtime.owner.set(id, this);
-    }
-    if (t === undefined) return;
+  /** Starts `t` over, one that fired included, as Node and Bun do. Not after its node or trial ended. */
+  refresh(t: Timer): void {
+    if (t.fn === null || this.runtime.nodes.get(this.name) !== this) return;
+    this.timers.set(t.id, t);
+    this.runtime.owner.set(t.id, this);
     const now = this.nowNs();
-    t.dueNs = clampU64Ns(now + t.delayNs);
+    // Never 0: a 0 ms timer that refreshes itself would refire forever within one turn.
+    t.dueNs = clampU64Ns(now + (t.delayNs || MS));
     t.seq = this.runtime.nextTimerId();
     if (t.dueNs <= now) this.notifyDue();
   }
 
   random(): number {
-    return this.rng.float();
+    return this.stream.rng.float();
   }
 
   fill(bytes: Uint8Array): void {
-    this.rng.fill(bytes);
+    this.stream.rng.fill(bytes);
   }
 
   uuid() {
-    return uuidV4(this.rng);
+    return uuidV4(this.stream.rng);
   }
 
   uuidV7(unixMs: number): Uint8Array {
-    return uuidV7Bytes(this.rng, unixMs, this.v7);
+    return uuidV7Bytes(this.stream.rng, unixMs, this.stream.v7);
   }
 
   /**
@@ -383,16 +412,17 @@ class NodeRuntime implements ActiveNode {
       t.dueNs = clampU64Ns(t.dueNs + t.delayNs);
       t.seq = this.runtime.nextTimerId();
     } else {
-      this.clearId(t.id);
+      this.drop(t.id);
     }
-    const prevFiring = this.firingTimer;
-    this.firingTimer = t;
+    // A callback can move the clock, which fires other timers inside it.
+    const outer = this.firing;
+    this.firing = t;
     try {
-      t.fn();
+      t.fn?.();
     } catch (err) {
       this.failures.push(err);
     } finally {
-      this.firingTimer = prevFiring;
+      this.firing = outer;
     }
   }
 }
@@ -413,7 +443,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   private clock: VirtualClock | null = null;
   private seed = 0n;
   private installed = false;
-  private readonly nodes = new Map<string, NodeRuntime>();
+  readonly nodes = new Map<string, NodeRuntime>();
 
   /** Purges per node this trial: a node rebuilt after one seeds its random stream with the count. */
   private readonly generations = new Map<string, number>();
@@ -503,6 +533,14 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     if (!this.installed) throw new Error("builtins(): the runtime isn't installed");
     this.current = this.node(node);
     enter(this.current);
+  }
+
+  /**
+   * Makes `node` draw from the random stream a node called `name` would have, from where that
+   * stream was left: for several hosts sharing one node.
+   */
+  drawAs(node: string, name: string): void {
+    this.node(node).drawAs(name);
   }
 
   begin(node: string, schedule: Schedule | undefined): void {
@@ -802,7 +840,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     if (n === undefined) return;
     clearStateForHandler(n);
     n.asyncGate.clear();
-    for (const id of n.timers.keys()) this.owner.delete(id);
+    for (const t of n.timers.values()) n.close(t);
     this.nodes.delete(node);
     this.generations.set(node, (this.generations.get(node) ?? 0) + 1);
     n.rejections.clear();

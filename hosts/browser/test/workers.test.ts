@@ -17,9 +17,10 @@ import { EPOCH, MS, harness, ok } from "./helpers.ts";
 
 afterAll(() => closeSharedBrowser());
 
-const evalHost = (files: Record<string, string>) =>
+const evalHost = (files: Record<string, string>, crossOriginIsolated = false) =>
   browser<void, string, unknown>({
     files,
+    crossOriginIsolated,
     act: (page, code) => page.evaluate((c) => (0, eval)(c) as unknown, code),
     observe: (page) => page.evaluate(() => (globalThis as unknown as { __obs?: unknown }).__obs ?? null),
   });
@@ -710,4 +711,325 @@ describe("Atomics.wait in workers (#74)", () => {
       await h.close();
     }
   });
+});
+
+describe("Atomics.waitAsync on tear's clock (#74)", () => {
+  // `memory.atomic.notify` on address 0: wasmNotify(memory, count).
+  const wasm = [
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 2, 9, 1, 1, 101, 1, 109, 2, 3, 1, 4, 3, 2, 1, 0, 7, 5, 1, 1, 110, 0, 0,
+    10, 12, 1, 10, 0, 65, 0, 32, 0, 254, 0, 2, 0, 11,
+  ];
+  // Every realm logs to the page over a BroadcastChannel, with its own clock.
+  const lib = `
+    var log = (x) => new BroadcastChannel("log").postMessage(x + "@" + (Date.now() - ${Number(EPOCH / MS)}));
+    var shared = () => new WebAssembly.Memory({ initial: 1, maximum: 4, shared: true });
+    var wait = (name, memory, timeout) => Atomics.waitAsync(new Int32Array(memory.buffer), 0, 0, timeout).value.then((v) => log(name + ":" + v));
+    var notify = (memory, count) => Atomics.notify(new Int32Array(memory.buffer), 0, count);
+    var wasmNotify = (memory, count) =>
+      new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(${JSON.stringify(wasm)})), { e: { m: memory } }).exports.n(count);`;
+  const files = {
+    "index.html": `<!doctype html><body></body><script src="/lib.js"></script><script>
+      var __obs = [], m = shared();
+      const chan = new BroadcastChannel("log");
+      chan.onmessage = (e) => __obs.push(e.data);
+    </script>`,
+    "lib.js": lib,
+    "empty.html": `<!doctype html><script src="/lib.js"></script>`,
+    "wait.html": `<!doctype html><script src="/lib.js"></script><script>wait("own", shared(), 300);</script>`,
+    "wait.js": `importScripts("/lib.js"); wait("own", shared(), 300);`,
+    "wait.mjs": `${lib} await wait("own", shared(), 300);`,
+    "wait-for-notify.mjs": `${lib}
+      const memory = shared();
+      new BroadcastChannel('polling').postMessage(memory);
+      await wait('module', memory);`,
+    "notify.js": `importScripts('/lib.js'); onmessage = ({ data }) => log(notify(data, 1));`,
+    "outer.js": `new Worker("/wait.js");`,
+    "worker.js": `importScripts("/lib.js"); onmessage = (e) => (0, eval)("(m) => { " + e.data[1] + " }")(e.data[0]);`,
+  };
+  const at = (r: { nextTimerNs: bigint | null }) => (r.nextTimerNs === null ? null : Number((r.nextTimerNs - EPOCH) / MS));
+
+  for (const [name, code] of [
+    ["page", "wait('own', m, 300)"],
+    ["subframe", "document.body.appendChild(document.createElement('iframe')).src = '/wait.html'"],
+    ["popup", "window.open('/wait.html')"],
+    ["worker", "new Worker('/wait.js')"],
+    ["module worker at top level", "new Worker('/wait.mjs', { type: 'module' })"],
+    ["shared worker", "new SharedWorker('/wait.js')"],
+    ["nested worker", "new Worker('/outer.js')"],
+  ] as const) {
+    test(`${name}: a timeout is reported as the next timer and fires at it`, async () => {
+      const h = harness(evalHost(files, true));
+      await h.open();
+      try {
+        expect(at(ok(await h.act(`${code}; 0`)))).toBe(300);
+        await h.timers(EPOCH + 299n * MS);
+        expect(await h.observe()).toEqual([]);
+        expect(at(await h.timers(EPOCH + 300n * MS))).toBeNull();
+        expect(await h.observe()).toEqual(["own:timed-out@300"]);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  /** Runs each step (an action, or a time to advance to) and returns its result, the next timer and what it logged. */
+  const play = async (steps: readonly (string | number)[], crossOriginIsolated = true) => {
+    const h = harness(evalHost(files, crossOriginIsolated));
+    await h.open();
+    try {
+      const seen: unknown[] = [];
+      let logged = 0;
+      for (const s of steps) {
+        const r = typeof s === "number" ? await h.timers(EPOCH + BigInt(s) * MS) : ok(await h.act(s));
+        const obs = await h.observe<string[]>();
+        seen.push([typeof s === "number" ? null : r.result, at(r), ...obs.slice(logged)]);
+        logged = obs.length;
+      }
+      return seen;
+    } finally {
+      await h.close();
+    }
+  };
+  // Two workers sharing the page's memory: run(worker, code).
+  const workers = "var w1 = new Worker('/worker.js'), w2 = new Worker('/worker.js'), run = (w, code) => w.postMessage([m, code]); 0";
+
+  test("a module worker waiting without a timeout lets the notifying worker boot", async () => {
+    expect(await play([
+      `new BroadcastChannel('polling').onmessage = ({ data }) => new Worker('/notify.js').postMessage(data);
+       new Worker('/wait-for-notify.mjs', { type: 'module' }); 0`,
+    ])).toEqual([[0, null, "1@0", "module:ok@0"]]);
+  });
+
+  test("a wait that timed out uses up no later notify, across the page and workers, and the others keep their order", async () => {
+    expect(
+      await play([
+        workers,
+        "run(w1, 'wait(`w1 timed`, m, 100)'); 0",
+        "wait('page', m); run(w2, 'wait(`w2`, m)'); 0",
+        "wait('page timed', m, 100); run(w1, 'wait(`w1`, m)'); 0",
+        100,
+        "run(w2, 'log(notify(m, 1))'); 0", // worker to page
+        "notify(m, 1)", // page to worker
+        "run(w2, 'log(notify(m))'); 0", // worker to worker
+        "notify(m)",
+      ]),
+    ).toEqual([
+      [0, null],
+      [0, 100],
+      [0, 100],
+      [0, 100],
+      [null, null, "w1 timed:timed-out@100", "page timed:timed-out@100"],
+      [0, null, "1@100", "page:ok@100"],
+      [1, null, "w2:ok@100"],
+      [0, null, "1@100", "w1:ok@100"],
+      [0, null],
+    ]);
+  });
+
+  for (const crossOriginIsolated of [true, false]) {
+    test(`Wasm notify preserves wait order after memory.grow (crossOriginIsolated: ${crossOriginIsolated})`, async () => {
+      expect(
+        await play([
+          "wait('timed', m, 100); wait('a', m, 500); m.grow(1); wait('b', m); 0",
+          100,
+          "wasmNotify(m, 1)",
+          "wasmNotify(m, 9)",
+        ], crossOriginIsolated),
+      ).toEqual([
+        [0, 100],
+        [null, 500, "timed:timed-out@100"],
+        [1, null, "a:ok@100"],
+        [1, null, "b:ok@100"],
+      ]);
+    });
+  }
+
+  test("clones and shifted views of a SharedArrayBuffer use the same cell", async () => {
+    expect(await play([
+      `var buffer = new SharedArrayBuffer(8), clone = structuredClone(buffer);
+       var cell = new Int32Array(buffer, 4), alias = new Int32Array(clone);
+       var reads = 0;
+       Object.defineProperty(buffer, 'constructor', { get() { reads++; throw new Error('unexpected getter'); } });
+       Atomics.waitAsync(cell, 0, 0, 100).value.then((v) => log('first:' + v));
+       Atomics.waitAsync(alias, 1, 0).value.then((v) => log('second:' + v)); 0`,
+      100,
+      "[reads, Atomics.notify(alias, 1)]",
+      "Atomics.notify(cell, 0)",
+    ])).toEqual([[0, 100], [null, null, "first:timed-out@100"], [[0, 1], null, "second:ok@100"], [0, null]]);
+  });
+
+  test("a wait notified in the instant it times out resolves as notified", async () => {
+    for (const notify of ["notify", "wasmNotify"]) {
+      const [, fired, rest] = await play([
+        `setTimeout(() => log(${notify}(m, 1)), 100); wait('first', m, 100); wait('second', m, 100); wait('third', m); 0`,
+        100,
+        "notify(m)",
+      ]);
+      expect((fired as unknown[]).slice(2).sort()).toEqual(["1@100", "first:ok@100", "second:timed-out@100"]);
+      expect(rest).toEqual([1, null, "third:ok@100"]);
+    }
+  });
+
+  test("other cells and other memories at the same offset are left alone", async () => {
+    const [started, fired, rest] = await play([
+      `var other = shared(), cells = new Int32Array(m.buffer);
+       setTimeout(() => log(notify(other, 1)), 100);
+       wait('timed', m, 100); wait('first other', other); wait('second other', other);
+       Atomics.waitAsync(cells, 1, 0); 0`,
+      100,
+      "[notify(m), Atomics.notify(cells, 1), notify(other), cells[0], new Int32Array(other.buffer)[0]]",
+    ]);
+    expect(started).toEqual([0, 100]);
+    expect((fired as unknown[]).slice(2).sort()).toEqual(["1@100", "first other:ok@100", "timed:timed-out@100"]);
+    expect(rest).toEqual([[0, 1, 1, 0, 0], null, "second other:ok@100"]);
+  });
+
+  test("a timeout on one memory never wakes a detached popup on another memory", async () => {
+    expect(await play([
+      "var popup = window.open('/empty.html'); 0",
+      `popup.eval('window.opener = null; location.href = "/empty.html?detached"'); 0`,
+      `var other = shared();
+       popup.cells = new Int32Array(structuredClone(other.buffer));
+       popup.eval('var wakes = []; Atomics.waitAsync(cells, 0, 0, 1000).value.then((v) => wakes.push(v))');
+       wait('other', other); wait('first', m, 100);
+       [popup.opener === null, popup.location.search]`,
+      100,
+      "popup.wakes.slice()",
+      "notify(other, 1)",
+      "popup.wakes.slice()",
+      "notify(other, 1)",
+    ])).toEqual([
+      [0, null],
+      [0, null],
+      [[true, "?detached"], 100],
+      [null, 1000, "first:timed-out@100"],
+      [[], 1000],
+      [1, null],
+      [["ok"], null],
+      [1, null, "other:ok@100"],
+    ]);
+  }, 60_000);
+
+  test("a closed realm's waits are dropped: terminate(), self.close(), a removed subframe and a closed popup", async () => {
+    expect(
+      await play([
+        workers,
+        "run(w1, 'wait(`w1`, m); wait(`w1`, m, 100)'); run(w2, 'wait(`w2`, m); close(); wait(`w2`, m); wait(`w2`, m, 100)'); 0",
+        "var f = document.body.appendChild(document.createElement('iframe')); f.src = '/empty.html'; var p = window.open('/empty.html'); 0",
+        "for (const w of [f.contentWindow, p]) { w.m = m; w.eval('wait(`window`, m); wait(`window`, m, 100)'); } wait('page', m); 0",
+        "w1.terminate(); f.remove(); p.close(); 0",
+        "notify(m)",
+        1000,
+      ]),
+    ).toEqual([[0, null], [0, 100], [0, 100], [0, 100], [0, null], [1, null, "page:ok@0"], [null, null]]);
+  });
+
+  test("notifying and closing a worker in one turn leaves other waits alive", async () => {
+    expect(await play([
+      workers,
+      "run(w1, 'wait(`worker`, m, 500)'); 0",
+      "wait('page', m, 100); run(w1, 'log(notify(m, 1)); close()'); 0",
+      100,
+      "notify(m)",
+    ])).toEqual([[0, null], [0, 500], [0, 100, "1@0"], [null, null, "page:timed-out@100"], [0, null]]);
+  });
+
+  test("native wait addresses ignore shadowed typed array properties", async () => {
+    expect(await play([
+      `var cells = new Int32Array(m.buffer, 4), reads = 0;
+       for (const key of ['buffer', 'byteOffset', 'BYTES_PER_ELEMENT', Symbol.toStringTag]) {
+         Object.defineProperty(cells, key, { get() { reads++; throw new Error('unexpected getter'); } });
+       }
+       Atomics.waitAsync(cells, 1, 0, 100).value.then(log); 0`,
+      100,
+      "[reads, Atomics.notify(cells, 1)]",
+    ])).toEqual([[0, 100], [null, null, "timed-out@100"], [[0, 0], null]]);
+  });
+
+  test("results that need no wait, argument errors and their order are V8's", async () => {
+    const [[result]] = (await play([
+      `(() => {
+        const c = new Int32Array(m.buffer), order = [];
+        const arg = (name, value) => ({ valueOf() { order.push(name); return value; } });
+        const attempt = (...args) => { try { const r = Atomics.waitAsync(...args); return r.async || r.value; } catch (e) { return e.name; } };
+        return [
+          attempt(c, 0, 1), attempt(c, 0, 0, 0), attempt(c, 0, 0, -1), attempt(c, 0, 0, null), attempt(c, 0, 0, NaN),
+          attempt(new Int32Array(1), 0, 0), attempt(new Float32Array(m.buffer), 0, 0), attempt(c, 1e9, 0), attempt(c, 0, 0, 0n),
+          attempt(new BigInt64Array(m.buffer), 1.9, 0n), Atomics.notify(c, 2),
+          attempt(new Int32Array(1), arg("none"), 0), attempt(c, arg("index", 0), arg("value", 0), arg("timeout", 0)), order.join(),
+        ];
+      })()`,
+    ])) as [[unknown[]]];
+    expect(result).toEqual([
+      "not-equal", "timed-out", "timed-out", "timed-out", true,
+      "TypeError", "TypeError", "RangeError", "TypeError",
+      true, 1,
+      "TypeError", "timed-out", "index,value,timeout",
+    ]);
+  });
+
+  test("a fractional timeout never ends early, so a loop waiting for a deadline ends", async () => {
+    expect(await play([
+      `wait('short', m, 0.4);
+       (async () => {
+         const cells = new Int32Array(m.buffer), end = performance.now() + 10.5;
+         let waits = 0;
+         for (; performance.now() < end; waits++) await Atomics.waitAsync(cells, 0, 0, end - performance.now()).value;
+         log('waits ' + waits);
+       })(); 0`,
+      1, 10, 11,
+    ])).toEqual([[0, 1], [null, 11, "short:timed-out@1"], [null, 11], [null, null, "waits 1@11"]]);
+  });
+
+  test("back-to-back 1 ms waits each take 1 ms, in the page and a worker", async () => {
+    const chain = "(async () => { for (let i = 1; i <= 10; i++) await wait(i, m, 1); })();";
+    const ticks = Array.from({ length: 10 }, (_, i) => i + 1);
+    const expected = ticks.map((t) => [null, t < 10 ? t + 1 : null, `${t}:timed-out@${t}`]);
+    expect(await play([`${chain} 0`, ...ticks])).toEqual([[0, 1], ...expected]);
+    expect(await play([workers, `run(w1, ${JSON.stringify(chain)}); 0`, ...ticks])).toEqual([[0, null], [0, 1], ...expected]);
+  });
+
+  test("a timeout longer than setTimeout's maximum fires on time", async () => {
+    expect(await play(["wait('long', m, 3e9); 0", 2_999_999_999, 3_000_000_000])).toEqual([
+      [0, 2 ** 31 - 1],
+      [null, 3e9],
+      [null, null, "long:timed-out@3000000000"],
+    ]);
+  }, 30_000);
+
+  test("a page and two workers racing on one cell replay the same: every wake, time and request", async () => {
+    // Each party retries on a timeout and passes the turn on; the page reports each of its turns to the server.
+    const party = (me: number, timeout: number) => `(async () => {
+      const c = new Int32Array(m.buffer);
+      for (let turn; (turn = c[0]) < 6; ) {
+        if (turn % 3 !== ${me}) { log("${me} " + turn + " " + await Atomics.waitAsync(c, 0, turn, ${timeout}).value); continue; }
+        await Atomics.waitAsync(new Int32Array(shared().buffer), 0, 0, 5 + Math.random() * 40).value;
+        c[0]++;
+        log("${me} woke " + Atomics.notify(c, 0));
+        ${me === 0 ? "fetch('http://server.tear.test/turn/' + turn);" : ""}
+      }
+    })();`;
+    const race = async (seed: bigint) => {
+      const h = harness(evalHost(files, true));
+      await h.open({ seed });
+      try {
+        ok(await h.act(workers));
+        const timers: unknown[] = [];
+        let r = ok(await h.act(`run(w1, ${JSON.stringify(party(1, 13))}); run(w2, ${JSON.stringify(party(2, 17))}); ${party(0, 19)} 0`));
+        while (r.nextTimerNs !== null) {
+          timers.push(at(r));
+          r = await h.timers(r.nextTimerNs);
+        }
+        return { timers, log: await h.observe<string[]>(), sent: h.sent.map((m) => JSON.stringify(m, (_, v: unknown) => (typeof v === "bigint" ? `${v}` : v))) };
+      } finally {
+        await h.close();
+      }
+    };
+    const first = await race(5n);
+    expect(first.sent).toHaveLength(2);
+    expect(first.log.some((l) => l.includes("timed-out"))).toBe(true);
+    expect(first.log.some((l) => l.includes("ok"))).toBe(true);
+    expect(await race(5n)).toEqual(first);
+    expect((await race(6n)).log).not.toEqual(first.log);
+  }, 30_000);
 });

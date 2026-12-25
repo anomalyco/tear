@@ -1462,13 +1462,97 @@
 
   // Drift-gated passive timer observer: Blink VirtualTime drives timers natively; if Blink's
   // post-navigation +10ms jump or pulsePinned fires a callback before tear's allowedMs ceiling
-  // (or while inAct is true), hold it and flush in exact (due, seq) order once allowedMs >= due.
+  // (or while inAct is true), hold it. Once due, new callbacks must also wait behind
+  // older held timers, including those in other realms that share the same root.
   const pendingTimers = new Map(), pendingTimerSeqs = new Map(), heldTimers = new Map(), pendingRafs = new Map();
   const origSetTimeout = W.setTimeout.bind(W), origClearTimeout = W.clearTimeout.bind(W);
   const origSetInterval = W.setInterval.bind(W), origClearInterval = W.clearInterval.bind(W);
   const origRAF = W.requestAnimationFrame.bind(W), origCAF = W.cancelAnimationFrame.bind(W);
   const clampDelay = (d) => { const n = Number(d); return !Number.isFinite(n) || n <= 0 || n > 2147483647 ? 0 : Math.floor(n); };
   let macRafSeq = 1, timerSeq = 1, hasObservers = false;
+  const ownTimerOrder = { nextSeq: 1, heldRealms: new Set() };
+  const timerRoots = topRoot === topWin ? [topWin] : [topRoot, topWin];
+  const timerRealm = {
+    heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending,
+    canBatch: () => isDetWorker || timerNavigation?.currentEntry != null,
+  };
+  let heldOrder = null;
+  const timerNavigation = W.navigation;
+  let departingNavigation = null;
+  timerNavigation?.addEventListener("navigate", (event) => {
+    if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null) departingNavigation = event;
+  });
+  const endTimerNavigation = (event) => { if (event.isTrusted) departingNavigation = null; };
+  timerNavigation?.addEventListener("navigateerror", endTimerNavigation);
+  timerNavigation?.addEventListener("navigatesuccess", endTimerNavigation);
+  function timerNavigationPending() {
+    if (departingNavigation !== null && !departingNavigation.defaultPrevented &&
+        !departingNavigation.signal.aborted && timerNavigation.transition === null) return true;
+    // Same-origin frames and worker iframes leave with their ancestors.
+    try { return W.parent !== W && W.parent.__tear?.timerNavigationPending() === true; } catch { return false; }
+  }
+  function cancelTimerNavigation(url) {
+    // Chromium can abort a request (for example on HTTP 204) without sending
+    // navigateerror to the old document. Let its held timers run again.
+    if (departingNavigation === null) return;
+    const destination = new RealURL(departingNavigation.destination.url);
+    const request = new RealURL(url);
+    destination.hash = request.hash = "";
+    if (destination.href === request.href) departingNavigation = null;
+  }
+  function timerRealmIsLive() {
+    // A popup can reuse its initial about:blank realm for the first document.
+    try { return !W.closed && leaving !== W.document && W.__tear?.flushHeld === flushHeld; } catch { return false; }
+  }
+  function timerOrder() {
+    // A popup can outlive its opener's document. Look up the current order and
+    // move any held timers with it before the host gives Blink more time.
+    let order = ownTimerOrder;
+    for (const root of timerRoots) {
+      try {
+        const shared = !root.closed && root.__tear?.ownTimerOrder;
+        if (shared) { order = shared; break; }
+      } catch {}
+    }
+    order.nextSeq = Math.max(order.nextSeq, timerSeq);
+    if (heldTimers.size > 0 && heldOrder !== order) {
+      heldOrder?.heldRealms.delete(timerRealm);
+      order.heldRealms.add(timerRealm);
+      heldOrder = order;
+    }
+    return order;
+  }
+  function nextTimerSeq() {
+    const order = timerOrder(), seq = order.nextSeq++;
+    timerSeq = order.nextSeq;
+    return seq;
+  }
+  const precedes = (a, b) => a.due < b.due || (a.due === b.due && a.seq < b.seq);
+  function oldestHeldTimer(excludedRealm) {
+    const { heldRealms } = timerOrder();
+    let oldest = null;
+    for (const realm of heldRealms) {
+      if (realm === excludedRealm) continue;
+      if (!realm.live()) { heldRealms.delete(realm); continue; }
+      for (const timer of realm.heldTimers.values()) {
+        if (oldest === null || precedes(timer, oldest)) oldest = timer;
+      }
+    }
+    return oldest;
+  }
+  function holdTimer(timer) {
+    heldTimers.set(timer.id, { ...timer, realm: timerRealm });
+    if (heldTimers.size === 1) timerOrder();
+  }
+  function unholdTimer(id) {
+    if (heldTimers.delete(id) && heldTimers.size === 0) {
+      heldOrder.heldRealms.delete(timerRealm);
+      heldOrder = null;
+    }
+  }
+  function forgetTimer(id) {
+    pendingTimers.delete(id); pendingTimerSeqs.delete(id); unholdTimer(id);
+  }
   const macRafQ = new Map(), macObservers = [];
   const advanceUnpinFloor = (dueMs) => {
     if (isDetWorker && topWin !== W && topWin.__tear && typeof topWin.__tear.advanceUnpinFloor === "function") {
@@ -1488,14 +1572,19 @@
     else syncAllSvgs(Number(cbPinNs - T0_NS) / 1e9);
     try { return fn(...a); } finally { captureNewAnims(Number(cbPinNs - T0_NS) / 1e6); cbPinNs = prev; }
   };
-  const shouldHold = (due) => { const c = getCeiling(); return c.inAct || due > c.allowedMs; };
+  function shouldHold(due, seq) {
+    const { allowedMs, inAct } = getCeiling();
+    if (inAct || due > allowedMs || timerNavigationPending()) return true;
+    const oldest = oldestHeldTimer();
+    return oldest !== null && precedes(oldest, { due, seq });
+  }
   W.setTimeout = function setTimeout(fn, delay, ...args) {
-    activity += 1; const ms = clampDelay(delay), due = curMs() + ms, seq = timerSeq++;
+    activity += 1; const ms = clampDelay(delay), due = curMs() + ms, seq = nextTimerSeq();
     const invoke = typeof fn === "function" ? fn : () => (0, eval)(String(fn));
     const wrapped = () => {
       if (!pendingTimers.has(id)) return;
-      if (shouldHold(due)) { heldTimers.set(id, { id, due, seq, fn: invoke, args, period: 0 }); return; }
-      pendingTimers.delete(id); pendingTimerSeqs.delete(id); heldTimers.delete(id); activity += 1;
+      if (shouldHold(due, seq)) { holdTimer({ id, due, seq, fn: invoke, args, period: 0 }); return; }
+      forgetTimer(id); activity += 1;
       runAt(due, invoke, args);
     };
     const id = origSetTimeout(wrapped, ms);
@@ -1503,15 +1592,18 @@
     if (isDetWorker && typeof topRoot.__tearActiveYieldBoot === "function") topRoot.__tearActiveYieldBoot();
     return id;
   };
-  W.clearTimeout = function clearTimeout(id) { pendingTimers.delete(id); pendingTimerSeqs.delete(id); heldTimers.delete(id); return origClearTimeout(id); };
+  W.clearTimeout = function clearTimeout(id) { forgetTimer(id); return origClearTimeout(id); };
   W.setInterval = function setInterval(fn, delay, ...args) {
-    activity += 1; const ms = Math.max(1, clampDelay(delay)), seq = timerSeq++;
+    activity += 1; const ms = Math.max(1, clampDelay(delay)), seq = nextTimerSeq();
     const invoke = typeof fn === "function" ? fn : () => (0, eval)(String(fn));
     const wrapped = () => {
       const due = pendingTimers.get(id);
       if (due === undefined) return;
-      if (shouldHold(due)) { if (!heldTimers.has(id)) heldTimers.set(id, { id, due, seq, fn: invoke, args, period: ms }); return; }
-      heldTimers.delete(id);
+      if (shouldHold(due, seq)) {
+        if (!heldTimers.has(id)) holdTimer({ id, due, seq, fn: invoke, args, period: ms });
+        return;
+      }
+      unholdTimer(id);
       pendingTimers.set(id, due + ms);
       activity += 1;
       runAt(due, invoke, args);
@@ -1521,7 +1613,7 @@
     if (isDetWorker && typeof topRoot.__tearActiveYieldBoot === "function") topRoot.__tearActiveYieldBoot();
     return id;
   };
-  W.clearInterval = function clearInterval(id) { pendingTimers.delete(id); pendingTimerSeqs.delete(id); heldTimers.delete(id); return origClearInterval(id); };
+  W.clearInterval = function clearInterval(id) { forgetTimer(id); return origClearInterval(id); };
   if (W.requestIdleCallback) {
     const idleTimers = new Map();
     let idleSeq = 1;
@@ -1541,23 +1633,70 @@
   }
   function flushHeld(targetMs) {
     allowedMs = targetMs; inAct = false;
-    for (let guard = 0; guard < 1024; guard++) {
-      let best = null;
-      for (const h of heldTimers.values()) {
-        if (h.due <= targetMs && (best === null || h.due < best.due || (h.due === best.due && h.seq < best.seq))) best = h;
+    const timer = readyHeldTimer(targetMs);
+    if (timer === null) return false;
+    const { realm, due } = timer;
+    // The Navigation API can be disabled, such as in an opaque-origin frame.
+    if (realm.canBatch()) {
+      const other = oldestHeldTimer(realm);
+      let count = 0;
+      for (const held of realm.heldTimers.values()) {
+        if (held.due === due && (other === null || precedes(held, other))) count += 1;
       }
-      if (best === null) break;
-      heldTimers.delete(best.id);
-      if (!pendingTimers.has(best.id)) continue;
-      if (best.period > 0) {
-        const nextDue = best.due + best.period;
-        pendingTimers.set(best.id, nextDue);
-        if (nextDue <= targetMs) heldTimers.set(best.id, { ...best, due: nextDue });
-      } else {
-        pendingTimers.delete(best.id); pendingTimerSeqs.delete(best.id);
+      if (count > 1) return flushHeldBatch(realm, due, count, targetMs);
+    }
+    realm.release(timer, targetMs);
+    return readyHeldTimer(targetMs) !== null;
+  }
+
+  function readyHeldTimer(targetMs) {
+    const timer = oldestHeldTimer();
+    return timer !== null && timer.due <= targetMs && !timer.realm.navigating() ? timer : null;
+  }
+
+  const RealFileReader = W.FileReader;
+  const TimerBatchPromise = W.Promise;
+  const addReaderListener = RealFileReader.prototype.addEventListener;
+  const readTimerBatch = RealFileReader.prototype.readAsArrayBuffer;
+  const stopTimerBatch = W.Event.prototype.stopImmediatePropagation;
+  const emptyTimerBlob = new RealBlob();
+  // A FileReader event runs even with virtual time paused. Its native dispatch
+  // drains microtasks after each listener without running another browser task.
+  function flushHeldBatch(realm, due, count, targetMs) {
+    return new TimerBatchPromise((resolve) => {
+      const reader = new RealFileReader();
+      for (let i = 0; i < count; i++) {
+        addReaderListener.call(reader, "loadend", (event) => {
+          // The previous timer's microtasks can cancel the next timer or navigate.
+          const timer = readyHeldTimer(targetMs);
+          if (timer?.realm === realm && timer.due === due) {
+            realm.release(timer, targetMs);
+          } else {
+            stopTimerBatch.call(event);
+            resolve(timer !== null);
+          }
+        });
       }
+      addReaderListener.call(reader, "loadend", () => resolve(readyHeldTimer(targetMs) !== null));
+      readTimerBatch.call(reader, emptyTimerBlob);
+    });
+  }
+  const queueTimerCallback = W.queueMicrotask.bind(W);
+  function releaseHeld(timer, targetMs) {
+    const { id, due, period, fn, args } = timer;
+    if (period > 0) {
+      const nextDue = due + period;
+      pendingTimers.set(id, nextDue);
+      if (nextDue <= targetMs) heldTimers.set(id, { ...timer, due: nextDue });
+      else unholdTimer(id);
+    } else {
+      forgetTimer(id);
+    }
+    // Enter the timer's own realm on an empty stack, even when another window
+    // picked it. The flush gives its microtasks a checkpoint before the next timer.
+    queueTimerCallback(() => {
       activity += 1;
-      try { runAt(best.due, best.fn, best.args); } catch (e) {
+      try { runAt(due, fn, args); } catch (e) {
         if (isDetWorker) {
           const ev = new ErrorEvent("error", { error: e, message: String(e && e.message || e), cancelable: true });
           let handled = false;
@@ -1575,8 +1714,7 @@
           failure(e);
         }
       }
-    }
-    if (W.__tearWorkers) for (const wk of W.__tearWorkers) wk.flushHeld(targetMs);
+    });
   }
   if (cfg.macMode) {
     // Gate 3 (macOS BeginFrameControl unsupported): gate rAF, ResizeObserver & IntersectionObserver.
@@ -1694,9 +1832,9 @@
     const origPost = W.scheduler.postTask.bind(W.scheduler);
     let taskSeq = -1000000;
     define(W.scheduler, "postTask", (cb, opts) => {
-      const k = taskSeq--, ms = opts && opts.delay ? clampDelay(opts.delay) : 0, due = curMs() + ms, seq = timerSeq++;
+      const k = taskSeq--, ms = opts && opts.delay ? clampDelay(opts.delay) : 0, due = curMs() + ms, seq = nextTimerSeq();
       const sig = opts && opts.signal && typeof opts.signal.addEventListener === "function" ? opts.signal : null;
-      const cleanup = () => { pendingTimers.delete(k); pendingTimerSeqs.delete(k); heldTimers.delete(k); };
+      const cleanup = () => forgetTimer(k);
       if (ms > 0 && !(sig && sig.aborted)) {
         pendingTimers.set(k, due); pendingTimerSeqs.set(k, seq);
         if (sig) sig.addEventListener("abort", cleanup, { once: true });
@@ -1704,14 +1842,14 @@
       try {
         return origPost(() => {
           if (sig) sig.removeEventListener("abort", cleanup);
-          if (ms > 0 && shouldHold(due)) {
+          if (ms > 0 && shouldHold(due, seq)) {
             return new Promise((res, rej) => {
               const onAbort = () => { cleanup(); rej(sig.reason); };
               if (sig) {
                 if (sig.aborted) { onAbort(); return; }
                 sig.addEventListener("abort", onAbort, { once: true });
               }
-              heldTimers.set(k, {
+              holdTimer({
                 id: k, due, seq,
                 fn: () => {
                   if (sig) sig.removeEventListener("abort", onAbort);
@@ -2051,6 +2189,10 @@
       else if (m.kind === "ws-message" && this.readyState === 1) {
         const d = "text" in m.body ? m.body.text : (this.binaryType === "arraybuffer" ? bytesOf(m.body).buffer : new RealBlob([bytesOf(m.body)]));
         fire(this, new MessageEvent("message", { data: d, origin: new RealURL(this.url).origin }));
+      } else if (m.kind === "ws-ping") {
+        if (this.readyState === 1) out(this._conn, this._to, { kind: "ws-pong", ...(m.body === undefined ? {} : { body: m.body }) });
+      } else if (m.kind === "ws-pong") {
+        // Pongs only answer pings; the browser API exposes no event for them.
       } else if (m.kind === "ws-close") {
         const init = this.readyState === 2; this.readyState = 3; this._q = []; conns.delete(this._conn);
         if (!init) out(this._conn, this._to, { kind: "ws-close", code: m.code, reason: m.reason });
@@ -2158,7 +2300,7 @@
     const fetchUrl = pin ? pin.real : resolveBlobUrl(absUrl);
     // Serialize worker boots globally on topRoot.__tearBootChain so concurrent module fetches
     // never race Chromium's NetworkService, while yielding the chain immediately if a module's
-    // top-level await suspends on a peer switch openConn() or timer.
+    // top-level await suspends on a peer switch openConn(), timer, or Atomics.waitAsync.
     let releaseChain = null;
     const chainSlot = new Promise((r) => { releaseChain = r; });
     const prevChain = topRoot.__tearBootChain;
@@ -2826,15 +2968,146 @@
   if ("WebTransport" in W) W.WebTransport = blockCtor("WebTransport", (a) => String(a[0] || "webtransport"));
   if ("AudioContext" in W) W.AudioContext = blockTimeCtor("AudioContext", () => "live Web Audio clock");
   if ("webkitAudioContext" in W) W.webkitAudioContext = blockTimeCtor("webkitAudioContext", () => "live Web Audio clock");
+  // Gate 3: V8's waitAsync timeout runs outside CDP virtual time. Keep V8's FIFO waiter list,
+  // which Atomics.notify and Wasm's memory.atomic.notify both use, and time out via tear's timer:
+  // postTask, because Blink clamps nested setTimeouts to 4 ms and doesn't clamp waitAsync.
+  const nativeWaitAsync = W.Atomics.waitAsync, nativeNotify = W.Atomics.notify, atomicsLoad = W.Atomics.load;
+  const postTask = W.scheduler.postTask;
+  const typedArrayProto = Object.getPrototypeOf(W.Int32Array.prototype);
+  const getWaitBuffer = Object.getOwnPropertyDescriptor(typedArrayProto, "buffer").get;
+  const getWaitOffset = Object.getOwnPropertyDescriptor(typedArrayProto, "byteOffset").get;
+  const getWaitType = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get;
+  const MAX_WAIT_TIMER_MS = 2147483647;
+  const { waiters, sharedPrototypes } = (topRoot.__tearAtomics ??= { waiters: [], sharedPrototypes: new WeakSet() });
+  // Chromium hides the SAB global outside cross-origin isolation, but Wasm can still allocate one.
+  const sharedProto = W.SharedArrayBuffer?.prototype ??
+    Object.getPrototypeOf(new W.WebAssembly.Memory({ initial: 0, maximum: 0, shared: true }).buffer);
+  sharedPrototypes.add(sharedProto);
+  const sharedSlice = sharedProto.slice;
+  const { defineProperty, getOwnPropertyDescriptor, getPrototypeOf, isExtensible } = W.Object;
+  const apply = W.Reflect.apply, species = W.Symbol.species;
+  // The root can still clone during pagehide after a worker's iframe has been removed.
+  const cloneWaitBuffer = W.crossOriginIsolated ? topRoot.__tearOrigStructuredClone : null;
+  const sharesWaitMemory = (probe, buffer) => {
+    const proto = getPrototypeOf(probe);
+    // Without cloning, only Wasm can give us distinct wrappers. V8 freezes those wrappers
+    // with their native prototype, so an app-defined constructor cannot mask the probe.
+    if (!sharedPrototypes.has(proto) || getOwnPropertyDescriptor(probe, "constructor")) return false;
+    const target = cloneWaitBuffer && isExtensible(probe) ? probe : proto;
+    const saved = getOwnPropertyDescriptor(target, "constructor");
+    defineProperty(target, "constructor", {
+      configurable: saved?.configurable ?? true,
+      value: { [species]: function () { return buffer; } },
+    });
+    try {
+      // slice(0, 0) rejects a species result with the same shared data block. It reads and
+      // writes no bytes, and its only callback here is the species constructor above.
+      apply(sharedSlice, probe, [0, 0]);
+      return false;
+    } catch {
+      return true; // Both buffers are SABs and the result needs zero bytes.
+    } finally {
+      if (saved) defineProperty(target, "constructor", saved);
+      else delete target.constructor;
+    }
+  };
+  const waitersOnCell = (waiter) => {
+    const sameMemory = new Map([[waiter.buffer, true]]);
+    let probe;
+    return waiters.filter((w) => {
+      if (w.at !== waiter.at) return false;
+      if (!sameMemory.has(w.buffer)) {
+        probe ??= cloneWaitBuffer ? cloneWaitBuffer(waiter.buffer) : waiter.buffer;
+        sameMemory.set(w.buffer, sharesWaitMemory(probe, w.buffer));
+      }
+      return sameMemory.get(w.buffer);
+    });
+  };
+  // V8 can't cancel an individual wait. Drain this cell and re-arm the survivors. A genuine
+  // notify may already have dequeued the oldest entries, so match the number still waiting
+  // to the newest entries and leave the older promises alone.
+  const cancelWait = (waiter) => {
+    let cell;
+    try {
+      cell = waitersOnCell(waiter);
+    } catch {
+      // A frozen SAB prototype can prevent the species check on a frozen Wasm wrapper.
+      // Report the escape before notifying anything when we can't establish the queue identity.
+      escapeTime("Atomics.waitAsync", "cannot identify the shared memory's native waiter queue");
+      return false;
+    }
+    const waiting = [];
+    for (let i = cell.length - 1; i >= 0; i--) {
+      if (nativeNotify(waiter.cells, waiter.i, 1) !== 1) break;
+      waiting.push(cell[i]);
+    }
+    for (let i = waiting.length - 1; i >= 0; i--) {
+      if (waiting[i] !== waiter) waiting[i].arm();
+    }
+    return waiting.includes(waiter);
+  };
+  const dropOwnWaits = () => {
+    for (const w of waiters.filter((x) => x.win === W)) {
+      cancelWait(w);
+      w.drop();
+    }
+  };
+  W.addEventListener("pagehide", dropOwnWaits);
+  define(W.Atomics, "waitAsync", function waitAsync(typedArray, index, value, timeout) {
+    let i, ms;
+    // V8 validates and coerces the arguments, in its own order.
+    const result = nativeWaitAsync(typedArray, { valueOf() { return (i = +index); } }, value, {
+      valueOf() { ms = +timeout; return ms <= 0 ? 0 : Infinity; },
+    });
+    if (!result.async) return result;
+    i = Math.trunc(i) || 0;
+    const native = result.value;
+    const at = getWaitOffset.call(typedArray) + i * (getWaitType.call(typedArray) === "Int32Array" ? 4 : 8);
+    result.value = new Promise((resolve) => {
+      const timer = new AbortController();
+      const watch = (p) => {
+        waiter.native = p;
+        p.then(() => {
+          if (waiter.native === p) settle("ok");
+        });
+      };
+      const waiter = {
+        win: W, cells: typedArray, i, at, buffer: getWaitBuffer.call(typedArray), native: null,
+        arm: () => watch(nativeWaitAsync(typedArray, i, atomicsLoad(typedArray, i)).value),
+        drop: () => {
+          waiter.native = null;
+          waiters.splice(waiters.indexOf(waiter), 1);
+          timer.abort();
+          activity += 1;
+        },
+      };
+      const settle = (outcome) => {
+        waiter.drop();
+        resolve(outcome);
+      };
+      waiters.push(waiter);
+      watch(native);
+      activity += 1;
+      const schedule = (left) => {
+        postTask(() => {
+          if (left > MAX_WAIT_TIMER_MS) schedule(left - MAX_WAIT_TIMER_MS);
+          else if (cancelWait(waiter)) settle("timed-out");
+        }, { delay: Math.min(left, MAX_WAIT_TIMER_MS), signal: timer.signal }).catch(() => {}); // aborted by drop()
+      };
+      if (ms < Infinity) schedule(Math.ceil(ms));
+      if (isDetWorker && typeof topRoot.__tearActiveYieldBoot === "function") topRoot.__tearActiveYieldBoot();
+    });
+    if (W.closed) dropOwnWaits(); // a worker still running after self.close()
+    return result;
+  });
   // Real workers can block and these can't. No browser lets a window block, so windows keep the native error.
   if (isDetWorker) {
-    const waitAsync = W.Atomics.waitAsync;
     const refuseWait = blockTimeCtor("Atomics.wait", () => "worker script " + W.__tearWorkerBaseUrl);
     define(W.Atomics, "wait", function wait(typedArray, index, value, timeout) {
       let timeoutMs;
       // Let V8 validate the arguments and coerce the timeout before reading the cell.
       // A zero timeout makes waitAsync answer synchronously without queuing a waiter.
-      const { value: result } = waitAsync(typedArray, index, value, {
+      const { value: result } = nativeWaitAsync(typedArray, index, value, {
         valueOf() { timeoutMs = +timeout; return 0; },
       });
       return result === "not-equal" || timeoutMs <= 0 ? result : refuseWait();
@@ -3017,6 +3290,7 @@
     }
   }
   W.__tear = {
+    ownTimerOrder,
     state(from, fromTimer = 0, fromRaf = 0) {
       let waiting = 0, waitingTimers = 0, waitingRafs = 0;
       for (const [id, h] of conns) if (id >= from && h.waiting && h.waiting()) waiting += 1;
@@ -3062,8 +3336,14 @@
     advanceUnpinFloor,
     curNs() { return curNs().toString(); },
     ceiling() { return { allowedMs, inAct }; },
-    setCeiling(ms, act) { allowedMs = ms; inAct = Boolean(act); },
+    setCeiling(ms, act) {
+      allowedMs = ms; inAct = Boolean(act);
+      if (heldTimers.size > 0) timerOrder();
+      if (W.__tearWorkers) for (const wk of W.__tearWorkers) wk.setCeiling(ms, act);
+    },
     flushHeld,
+    timerNavigationPending,
+    cancelTimerNavigation,
     ownSoonestMs,
     ownSoonestHeldMs,
     async deliver(r) {

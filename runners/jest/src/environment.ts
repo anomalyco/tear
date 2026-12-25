@@ -360,6 +360,37 @@ function wrapDstForVmRealm<T extends object>(
   return shell as T;
 }
 
+function wrapControllerForVmRealm<T extends object>(
+  controller: T,
+  vmGlobal: Record<string, unknown>,
+): T {
+  return new Proxy(controller, {
+    get(target, prop) {
+      let value: unknown;
+      try {
+        value = Reflect.get(target, prop, target);
+      } catch (err) {
+        throw remapErrorToVmRealm(err, vmGlobal);
+      }
+      if (typeof value !== "function") return value;
+      const fn = value as (...args: unknown[]) => unknown;
+      if (prop === "_suspendForOrchestrator") {
+        return wrapFnForVmRealm(
+          function (this: unknown, ...args: unknown[]): unknown {
+            const restore = fn.apply(target, args);
+            return typeof restore === "function"
+              ? wrapFnForVmRealm(restore as (...a: unknown[]) => unknown, vmGlobal)
+              : restore;
+          },
+          vmGlobal,
+          target,
+        );
+      }
+      return wrapFnForVmRealm(fn, vmGlobal, target);
+    },
+  });
+}
+
 function wrapStandinForVmRealm<T extends object>(standin: T, vmGlobal: Record<string, unknown>): T {
   return wrapDstForVmRealm(standin, vmGlobal, (prop, resolved) => {
     if (prop === "nextRequest" && resolved !== null && typeof resolved === "object") {
@@ -641,10 +672,30 @@ export default class TearJestEnvironment extends BaseNodeEnvironment {
       vmGlobal,
     );
 
+    let cachedCtrl: ReturnType<typeof currentDstController> = null;
+    let cachedWrappedCtrl: ReturnType<typeof currentDstController> = null;
+    const vmCurrentDstController = wrapFnForVmRealm(
+      (() => {
+        const ctrl = currentDstController();
+        if (ctrl === null) {
+          cachedCtrl = null;
+          cachedWrappedCtrl = null;
+          return null;
+        }
+        if (ctrl !== cachedCtrl) {
+          cachedCtrl = ctrl;
+          cachedWrappedCtrl = wrapControllerForVmRealm(ctrl, vmGlobal);
+        }
+        return cachedWrappedCtrl;
+      }) as unknown as (...args: unknown[]) => unknown,
+      vmGlobal,
+    );
+
     Object.defineProperty(vmGlobal, "__tearDstBridge", {
       value: {
         dst: vmDst,
         TEAR_DEFAULT_EPOCH_NS,
+        currentDstController: vmCurrentDstController,
         virtualPidForFile: wrapFnForVmRealm(
           virtualPidForFile as unknown as (...args: unknown[]) => unknown,
           vmGlobal,

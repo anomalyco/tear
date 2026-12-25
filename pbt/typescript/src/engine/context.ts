@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { formatValue } from "./report.ts";
 import { FilterRejectedError } from "./source.ts";
 
 export type FailureVerdict = "assertionFailed" | "defect";
@@ -160,7 +161,17 @@ export function extractFailureOrigin(err: unknown, defaultPropertyId: string): F
   };
 }
 
+/** The thrown value's message, or its text. Never throws. */
 export function errorMessageOf(err: unknown): string {
-  if (isErrorObject(err)) return err.message;
-  return String(err);
+  try {
+    const message: unknown = isErrorObject(err) ? err.message : undefined;
+    return typeof message === "string" ? message : String(err);
+  } catch {
+    // No usable `toString` (a null prototype, say), or a getter that throws.
+  }
+  try {
+    return formatValue(err);
+  } catch {
+    return "[unprintable]";
+  }
 }

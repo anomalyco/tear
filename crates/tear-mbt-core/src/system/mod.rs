@@ -192,6 +192,9 @@ pub enum SystemFailureKind {
         step: Option<usize>,
         phase: String,
         message: String,
+        /// Where the driver threw: a few stack frames, one per line, when it sent them.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stack: Option<String>,
     },
     /// Traffic the system doesn't allow.
     UnhookedTraffic {
@@ -327,6 +330,7 @@ impl SystemFailureKind {
                 step,
                 phase,
                 message,
+                ..
             } => format!("{phase} error {}: {message}", at(*step)),
             Self::UnhookedTraffic {
                 step,
@@ -2067,6 +2071,66 @@ mod tests {
             "{}",
             failure.kind.message()
         );
+    }
+
+    /// Fails an act with a defect carrying a stack trace.
+    #[derive(Default)]
+    struct DefectWithStack;
+
+    impl SystemAdapter for DefectWithStack {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::DriverOpen { .. }
+                | SystemNeed::DriverReply { .. }
+                | SystemNeed::DriverCheck { .. }
+                | SystemNeed::DriverClose => quiet_driver(),
+                SystemNeed::Open { .. }
+                | SystemNeed::Act { .. }
+                | SystemNeed::Turn { .. }
+                | SystemNeed::Close { .. } => quiet_host(),
+                SystemNeed::Settle { .. } => {
+                    let mut r = HostReply::quiet();
+                    r.result = Some(json!({}));
+                    Ok(SystemAnswer::Host(r))
+                }
+                SystemNeed::DriverChoices { world } => {
+                    let choices = if world.step == 1 {
+                        vec![json!({ "action": { "app": { "kind": "go" } } })]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(SystemAnswer::Driver(DriverReply {
+                        id: 0,
+                        outcome: DriverReplyOutcome::Result(raw(json!({ "choices": choices }))),
+                        state: None,
+                        labels: Vec::new(),
+                    }))
+                }
+                SystemNeed::DriverAct { .. } => Ok(SystemAnswer::Driver(DriverReply {
+                    id: 0,
+                    outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                        kind: tear_protocol::ErrorKind::Defect,
+                        message: "boom".to_owned(),
+                        stack: Some("at boom (app/main.ts:3:9)".to_owned()),
+                        phase: None,
+                        failure: None,
+                    }),
+                    state: None,
+                    labels: Vec::new(),
+                })),
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_defect_error_keeps_its_stack() {
+        let sys = SystemConfig::new([("app", vec!["app"])], Vec::<String>::new());
+        let report = drive_system(explore_system(&sys, &rc()), &mut DefectWithStack);
+        let failure = report.failure.expect("the defect fails the trial");
+        let kind = serde_json::to_value(&failure.kind).expect("failure kind serializes");
+        assert_eq!(kind["kind"], "error", "{kind}");
+        assert_eq!(kind["stack"], "at boom (app/main.ts:3:9)", "{kind}");
     }
 
     #[test]

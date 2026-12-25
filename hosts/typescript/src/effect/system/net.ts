@@ -4,22 +4,23 @@
  * response, streamed chunk and reset is a message the platform hands to tear, and tear's
  * deliveries come back through {@link NodeNet.deliver}.
  *
- * Streams (SSE): a response whose `content-type` is `text/event-stream` is sent as
- * `response { stream: true }`; the platform keeps one persistent `reader.read()` per open stream,
- * outside the node's pending work, collects every chunk the app enqueued during the turn and
- * flushes them as **one** `chunk` message per connection when the turn ends ({@link flush}). An
- * open stream with nothing enqueued never blocks quiet.
+ * Streams: a response whose `content-type` is `text/event-stream` (SSE), or whose body is still
+ * open when the turn ends, is sent as `response { stream: true }`; the platform keeps one
+ * persistent `reader.read()` per open stream, outside the node's pending work, collects every
+ * chunk the app enqueued during the turn and flushes them as **one** `chunk` message per
+ * connection when the turn ends ({@link flush}). An open stream with nothing enqueued never
+ * blocks quiet.
  */
 import { SystemFailure } from "../../system/contract.ts";
 import { headerMapOf, webHeaders } from "../../system/headers.ts";
 import { trackLocalIo } from "../../system/hooks.ts";
 import { raw } from "../../system/raw.ts";
-import type { Body, Message, WireMessage } from "../../system/protocol.ts";
+import type { Body, HeaderMap, Message, WireMessage } from "../../system/protocol.ts";
 
 /** A web handler: what `HttpEffect.toWebHandlerWith` returns for the app. */
 export type WebHandler = (request: Request) => Promise<Response>;
 
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** A message body: text when the bytes are UTF-8, else base64. */
 export function bodyOf(bytes: Uint8Array): Body {
@@ -33,6 +34,15 @@ export function bodyOf(bytes: Uint8Array): Body {
 /** A message body's bytes. */
 export function bytesOf(body: Body): Uint8Array {
   return "text" in body ? new TextEncoder().encode(body.text) : new Uint8Array(Buffer.from(body.bytes, "base64"));
+}
+
+/** One chunk of an app's body: a stream may also hold strings and buffers, as `arrayBuffer()` allows. */
+function chunkBytes(chunk: unknown): Uint8Array {
+  if (typeof chunk === "string") return new TextEncoder().encode(chunk);
+  if (chunk instanceof Uint8Array) return chunk;
+  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  throw new TypeError(`a response body's chunk is neither bytes nor text: ${String(chunk)}`);
 }
 
 function concat(parts: readonly Uint8Array[]): Uint8Array {
@@ -82,7 +92,9 @@ interface Inbound {
   readonly conn: string;
   readonly from: string;
   readonly abort: AbortController;
-  state: "handling" | "streaming" | "closed";
+  /** `reading`: the app answered, and its body is read until it ends or the turn does. */
+  state: "handling" | "reading" | "streaming" | "closed";
+  head: { readonly status: number; readonly headers: HeaderMap } | null;
   reader: StreamReader | null;
   buffered: Uint8Array[];
   ended: boolean;
@@ -294,11 +306,13 @@ export class NodeNet {
   }
 
   /**
-   * Ends the turn's streaming: every chunk the app enqueued on an open stream since the last flush
-   * goes out as one `chunk` message per connection, then `end` for streams that finished.
+   * Ends the turn's streaming: a response whose body is still open goes out as a stream, as under
+   * `js()`; every chunk the app enqueued on an open stream since the last flush goes out as one
+   * `chunk` message per connection, then `end` for streams that finished.
    */
   flush(): void {
     for (const [conn, inb] of this.inbound) {
+      if (inb.state === "reading") this.startStream(inb);
       if (inb.state !== "streaming") continue;
       if (inb.buffered.length > 0) {
         const body = bodyOf(concat(inb.buffered));
@@ -397,6 +411,7 @@ export class NodeNet {
       from: msg.from,
       abort: new AbortController(),
       state: "handling",
+      head: null,
       reader: null,
       buffered: [],
       ended: false,
@@ -415,10 +430,9 @@ export class NodeNet {
       body: hasBody && msg.body !== null ? bytesOf(msg.body) : undefined,
       signal: inb.abort.signal,
     });
-    handler(request).then(
-      (res) => this.respond(inb, res),
-      (err: unknown) => this.respondPlain(inb, 500, err instanceof Error ? err.message : String(err)),
-    );
+    handler(request)
+      .then((res) => this.respond(inb, res))
+      .catch((err: unknown) => this.respondPlain(inb, 500, err instanceof Error ? err.message : String(err)));
   }
 
   private respondPlain(inb: Inbound, status: number, text: string): void {
@@ -427,44 +441,55 @@ export class NodeNet {
     this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "response", status, headers: { "content-type": "text/plain" }, body: { text } });
   }
 
+  private startStream(inb: Inbound): void {
+    inb.state = "streaming";
+    this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "response", ...inb.head!, stream: true });
+  }
+
+  private respondWhole(inb: Inbound): void {
+    this.closeInbound(inb);
+    this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "response", ...inb.head!, body: bodyOf(concat(inb.buffered)) });
+  }
+
   private respond(inb: Inbound, res: Response): void {
     if (inb.state === "closed") return;
-    const headers = headerMapOf(res.headers);
-    if (isStreamResponse(res) && res.body !== null) {
-      inb.state = "streaming";
-      this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "response", status: res.status, headers, stream: true });
-      const reader: StreamReader = res.body.getReader();
-      inb.reader = reader;
-      const next = (): void => {
-        reader.read().then(
-          ({ done, value }) => {
-            if (inb.state !== "streaming") return;
-            if (done) {
-              inb.ended = true;
-              return;
-            }
-            if (value !== undefined && value.length > 0) inb.buffered.push(value);
-            next();
-          },
-          (err: unknown) => {
-            if (inb.state !== "streaming") return;
-            inb.ended = true;
-            inb.error = err instanceof Error ? err.message : String(err);
-          },
-        );
-      };
-      next();
+    inb.head = { status: res.status, headers: headerMapOf(res.headers) };
+    if (res.body === null) {
+      this.respondWhole(inb);
       return;
     }
-    this.track(
-      res.arrayBuffer().then(
-        (buf) => {
+    // A body read in part and unlocked still gives a reader, of what is left.
+    if (res.bodyUsed) throw new TypeError("the response's body was already used");
+    const reader: StreamReader = res.body.getReader();
+    inb.reader = reader;
+    inb.state = "reading";
+    if (isStreamResponse(res)) this.startStream(inb);
+    const next = (): void => {
+      reader
+        .read()
+        .then(({ done, value }) => {
           if (inb.state === "closed") return;
-          this.closeInbound(inb);
-          this.emit({ conn: inb.conn, from: this.node, to: inb.from, kind: "response", status: res.status, headers, body: bodyOf(new Uint8Array(buf)) });
-        },
-        (err: unknown) => this.respondPlain(inb, 500, err instanceof Error ? err.message : String(err)),
-      ),
-    );
+          if (done) {
+            if (inb.state === "reading") this.respondWhole(inb);
+            else inb.ended = true;
+            return;
+          }
+          const bytes = chunkBytes(value);
+          if (bytes.length > 0) inb.buffered.push(bytes);
+          next();
+        })
+        .catch((err: unknown) => {
+          if (inb.state === "closed") return;
+          reader.cancel().catch(() => {});
+          const reason = err instanceof Error ? err.message : String(err);
+          if (inb.state === "reading") {
+            this.respondPlain(inb, 500, reason);
+            return;
+          }
+          inb.ended = true;
+          inb.error = reason;
+        });
+    };
+    next();
   }
 }

@@ -80,6 +80,7 @@ Systems run several real process hosts on one clock, one seed and one switch. A 
 | `examples/two-host-race` | `two-host-chat` | A plain Bun chat server and a plain `fetch` + SSE client on `js()` and `builtins()`, with a fake `llm`. The choices type a prompt, press Esc, answer each open model call by id, and hold/release the client→server link. `reply` checks each reply and keeps a small state; `check` compares the client's busy indicator and transcript with the server at global quiet. Planted `response-clobbers-sse` and `abort-before-prompt`. |
 | `examples/two-host-race-effect` | `chat-effect`, `chat-mixed-effect` | The same race in Effect 4 on `effectHost()`, plus a mixed client on `effect({ patchBuiltins: true })` that uses plain `setTimeout` and `fetch`. Planted switch and fiber races, including one that needs both. |
 | `examples/browser-chat` | `browser-chat` | A real page in headless Chromium under `browser()` beside a Bun server. The page's own `EventSource` and `fetch` race the message's id (`sse-duplicate`); `check` compares the page's messages with the server's. `--record` keeps the page's screenshots for `tear view --video`. |
+| `examples/browser-chat` | `wait-async-replay` | One page under `browser()`, no peers. Its worker polls a shared cell with `Atomics.waitAsync` and a 50 ms timeout until the page notifies it; `check` expects two timeouts, then the wake at +120 ms. The planted bug notifies the wrong cell (`wrong-cell`). |
 | `examples/node-http-race` | `node-orders` | Two plain Node.js apps (`node:http`, `node:crypto`, `fetch`) on `js({ engine: "node" })`. An order's confirmation arrives on the SSE stream while the response still says `placed` (`response-clobbers-confirm`). |
 | `examples/ws-race` | `ws-room` | A WebSocket chat room with presence and a lobby bot. The buggy client applies whichever presence arrives last, so an older join response can hide the bot (`ws-stale-presence`). |
 | `examples/shell-runner` | `shell-runner` | `js({ spawn: "shell" })`: `Bun.spawn` and `node:child_process` become requests to a fake `shell` service, so the test answers each process's stdout and exit by call id. The planted `leaked-timeout` lets a finished job's 30 s timeout mark it timed out. |
@@ -89,6 +90,7 @@ Systems run several real process hosts on one clock, one seed and one switch. A 
 tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 20
 tear test examples/two-host-race-effect/chat.system.ts --bug-name stale-response-busy --schedule random --runs 200
 tear test examples/browser-chat/chat.system.ts --plant-bug --schedule pct --runs 20
+tear test examples/browser-chat/wait-async.system.ts --plant-bug
 tear test examples/node-http-race/orders.system.ts --plant-bug --schedule pct
 tear test examples/ws-race/room.system.ts --plant-bug --schedule pct
 tear test examples/shell-runner/runner.system.ts --plant-bug --seed 2

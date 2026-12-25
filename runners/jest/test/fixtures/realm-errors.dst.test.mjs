@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from "@jest/globals";
-import { dst, openTest as runnerOpenTest } from "@tear/jest-runner";
-import { openTest } from "@tear/host/dst";
+import { currentDstController as runnerCurrentDstController, dst, openTest as runnerOpenTest } from "@tear/jest-runner";
+import { currentDstController, openTest } from "@tear/host/dst";
 
 let beforeAllSeedErr = null;
 beforeAll(() => {
@@ -119,4 +119,52 @@ test("t06-05 / t10-05: dst.* and realm-attached errors are VM-realm Error instan
   await expect(scriptedStandin.nextRequest()).rejects.toBeInstanceOf(Error);
   expect(() => scriptedStandin.assertExhausted()).toThrow(Error);
   await scriptedStandin.close();
+});
+
+test("currentDstController() proxy is stable, supports suspend/restore with real-time hosts, and remaps errors", async () => {
+  const ctrl = currentDstController();
+  expect(ctrl).not.toBeNull();
+  expect(currentDstController()).toBe(ctrl);
+  expect(runnerCurrentDstController()).toBe(ctrl);
+
+  expect(() => ctrl.allowLoopbackPort(0)).toThrow(RangeError);
+  expect(() => ctrl.configure({ seed: NaN })).toThrow(RangeError);
+  expect(() => ctrl._beginTest({ file: "dup.test.mjs", fullName: "dup" })).toThrow(Error);
+  await expect(ctrl.advanceMs(-1)).rejects.toBeInstanceOf(RangeError);
+
+  const restoreOuter = ctrl._suspendForOrchestrator();
+  const restoreInner = ctrl._suspendForOrchestrator();
+  restoreInner();
+  restoreInner(); // double restore must be a no-op while restoreOuter is still active
+
+  const realTimeTest = {
+    kind: "tear-test",
+    id: "realm-realtime",
+    hosts: {
+      app: {
+        kind: "tear-host",
+        open: () => ({ ticks: 0 }),
+        act: async (app) => {
+          await new Promise((r) => setTimeout(r, 10));
+          return { ticks: ++app.ticks };
+        },
+      },
+    },
+    choices: () => [],
+    act: (w, action) => { w.hosts.app.send(action); },
+  };
+  const handle = await openTest(realTimeTest);
+  expect(await handle.act(null)).toEqual({ ticks: 1 });
+  await handle.close();
+
+  restoreOuter();
+  restoreOuter(); // double restore after active count returns to zero is also a no-op
+
+  let fired = false;
+  setTimeout(() => { fired = true; }, 50);
+  await Promise.resolve();
+  expect(fired).toBe(false);
+  expect(dst.pendingTimerCount()).toBeGreaterThanOrEqual(1);
+  await dst.advanceMs(50);
+  expect(fired).toBe(true);
 });

@@ -74,7 +74,8 @@ private func wireEvents(_ events: [HostEvent], node: String, tNs: UInt64) -> [Wi
 
 /// Reads newline-terminated frames from a file descriptor (tear's channel, or a socket) with one
 /// reused 64 KiB read buffer, and refuses a line longer than `maxFrameBytes + 2` as soon as it
-/// crosses that bound, instead of letting the pending buffer grow without limit.
+/// crosses that bound, instead of letting the pending buffer grow without limit. A line that
+/// isn't UTF-8 is refused too.
 final class FDLineReader {
     private let fd: Int32
     private let maxLineBytes: Int
@@ -83,7 +84,7 @@ final class FDLineReader {
     private var end = 0
     private var pending: [UInt8] = []
     private var eof = false
-    /// Why reading stopped, when a line was too large; the peers' frames are then unusable.
+    /// Why reading stopped, when a line was too large or not UTF-8; the peers' frames are then unusable.
     private(set) var failure: ProtocolError?
 
     init(fd: Int32, maxLineBytes: Int = maxFrameBytes) {
@@ -132,7 +133,12 @@ final class FDLineReader {
     private func takeLine() -> String? {
         if exceededLimit() { return nil }
         defer { pending.removeAll(keepingCapacity: true) }
-        return String(decoding: pending, as: UTF8.self)
+        // Strict, like tear's reader: decoding with repair would hand on U+FFFD for bytes tear never sent.
+        guard let line = String(validating: pending, as: UTF8.self) else {
+            failure = ProtocolError("frame is not valid UTF-8")
+            return nil
+        }
+        return line
     }
 }
 

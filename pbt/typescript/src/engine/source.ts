@@ -37,6 +37,8 @@ export class ChoiceSource {
   public biasEnabled: boolean;
   /** Labels recorded by `gen.label` during this draw, in order (§4.7 item 10). */
   public readonly labels: string[] = [];
+  /** A run's snapshots of the constants it draws (see `drawShared`), or `null` outside a run. */
+  public snapshots: WeakMap<object, unknown> | null = null;
   private readonly replay: BigUint64Array | null;
   private readonly fallback: ChoiceRng | null;
   private pos = 0;
@@ -221,4 +223,9 @@ function checkAtom(value: bigint, width: bigint, shrinkToward: bigint): void {
       "atom value " + value.toString() + " or shrinkToward " + shrinkToward.toString() + " >= width " + width.toString(),
     );
   }
+}
+
+/** Whether two tapes, as word triples, hold the same choices. */
+export function sameChoices(a: BigUint64Array, b: BigUint64Array): boolean {
+  return a.length === b.length && a.every((w, i) => w === b[i]);
 }

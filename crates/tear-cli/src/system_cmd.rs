@@ -2179,6 +2179,9 @@ fn failure_head(f: &Value) -> Vec<String> {
             if let Some(message) = k["message"].as_str().filter(|m| !m.is_empty()) {
                 lines.push(format!("    {message}"));
             }
+            if let Some(stack) = k["stack"].as_str() {
+                lines.extend(stack.lines().map(|l| format!("      {}", l.trim())));
+            }
         }
         Some("unhookedTraffic") => {
             lines.push(format!(
@@ -2561,7 +2564,9 @@ impl SystemOpts {
                 }
                 "--max-steps" => {
                     explore_only(flag)?;
-                    o.max_steps = Some(max_steps_flag(number("a number of steps")?)?);
+                    // 0 means the test's own maxSteps, as for a single-host test.
+                    o.max_steps =
+                        Some(max_steps_flag(number("a number of steps")?)?).filter(|&n| n > 0);
                 }
                 "--max-trials" => {
                     o.shrink.max_trials = number("a number of shrink trials")? as usize;
@@ -2932,6 +2937,43 @@ mod tests {
     }
 
     #[test]
+    fn an_error_failure_prints_its_stack_when_present() {
+        let with_stack = json!({
+            "origin": { "operator": "error:act", "verdict": "error" },
+            "kind": {
+                "kind": "error",
+                "step": 0,
+                "phase": "act",
+                "message": "boom",
+                "stack": "  at boom (app/main.ts:3:9)\n  at run (app/main.ts:10:5)",
+            },
+        });
+        assert_eq!(
+            failure_head(&with_stack),
+            s(&[
+                "  failed: error:act (error)",
+                "    boom",
+                "      at boom (app/main.ts:3:9)",
+                "      at run (app/main.ts:10:5)",
+            ])
+        );
+
+        let without_stack = json!({
+            "origin": { "operator": "error:act", "verdict": "error" },
+            "kind": {
+                "kind": "error",
+                "step": 0,
+                "phase": "act",
+                "message": "boom",
+            },
+        });
+        assert_eq!(
+            failure_head(&without_stack),
+            s(&["  failed: error:act (error)", "    boom"])
+        );
+    }
+
+    #[test]
     fn an_assert_diff_with_an_omitted_side_prints_missing() {
         let f = json!({
             "origin": { "operator": "assert:reply@/a", "verdict": "assert" },
@@ -3008,6 +3050,14 @@ mod tests {
             e.message,
             "--max-steps takes at most 16384 (the most steps a replay token holds), got 16385"
         );
+    }
+
+    #[test]
+    fn max_steps_zero_means_the_test_default_as_for_a_single_host_test() {
+        let o = SystemOpts::parse(SystemMode::Explore, &s(&["--max-steps", "0"])).unwrap();
+        assert_eq!(o.max_steps, None);
+        let o = SystemOpts::parse(SystemMode::Explore, &s(&["--max-steps", "1"])).unwrap();
+        assert_eq!(o.max_steps, Some(1));
     }
 
     #[test]

@@ -1783,6 +1783,51 @@ fn a_max_steps_above_the_replay_token_limit_is_a_usage_error_not_a_panic() {
     assert_eq!(rep["verdict"], "unknown", "{rep}");
 }
 
+/// A --weight N above u32 used to wrap silently: Dec=4294967296 became weight 0, so Dec was
+/// never chosen while Inc was offered and the planted Dec bug passed unseen. It is now refused
+/// before any trial runs, as a system's --weight already was; u32::MAX itself is still accepted.
+#[test]
+fn a_weight_above_u32_is_a_usage_error_not_a_wrapped_weight() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let refused = "error: --weight takes at most 4294967295, got \"4294967296\"";
+
+    let out = project.tear(&[
+        "test",
+        "counter.tear.ts",
+        "--plant-bug",
+        "--runs",
+        "20",
+        "--weight",
+        "Dec=4294967296",
+    ]);
+    let text = said(&out);
+    assert_eq!(out.status.code(), Some(3), "{text}");
+    assert!(out.stdout.is_empty(), "a usage error, not a report: {text}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(refused),
+        "{text}"
+    );
+
+    let human = project.tear_human(&["test", "counter.tear.ts", "--weight=Dec=4294967296"]);
+    assert_eq!(human.status.code(), Some(3), "{}", said(&human));
+    assert!(said(&human).contains(refused), "{}", said(&human));
+
+    // The largest u32 still parses and runs (a zero time budget keeps the run short).
+    let rep = json(
+        &project.tear(&[
+            "test",
+            "counter.tear.ts",
+            "--weight",
+            "Dec=4294967295",
+            "--time",
+            "0s",
+        ]),
+        2,
+    );
+    assert_eq!(rep["verdict"], "unknown", "{rep}");
+}
+
 /// --record for a single-host test: the recording trial's host gets <DIR>/host as its
 /// recordDir, its frame series is collected into the manifest after the host exits, and the
 /// steps are stamped with the frames' clock (the first frame is the epoch). Only the recording

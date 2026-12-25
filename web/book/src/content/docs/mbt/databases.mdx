@@ -206,7 +206,7 @@ A file of MySQL tests weighs twice in `--jobs`: the default CPU count means at m
 
 `--schedule` covers the `db` stream too. A single-host test has two streams, `runtime:app` and `db:app`; one `--schedule` strategy applies to both, each with a seed of its own. Start with `pct` when one changed release is enough, and sweep `random` when the bug needs several. Without `--schedule`, statements are released in the default order: by connection, then by the statement's place in that connection.
 
-The failure is usually a `check` assertion at quiet, after the step's transactions have committed. Replay the printed token to repeat the same statement order, add `--twice` to compare two replays, and run `--fixed` through the same token: with `FOR UPDATE`, the second read waits and the second withdrawal is declined.
+The failure is usually a `check` assertion at quiet, after the step's transactions have committed. Replay the printed token to repeat the same statement order, add `--twice` to compare two replays, and run `--fixed` through the same token: with `FOR UPDATE`, the second read waits and the second withdrawal is declined. `tear export` and `tear pin` refuse a token that depends on a statement order, because the exported test can't replay it yet.
 
 <Steps>
 

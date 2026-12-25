@@ -441,6 +441,10 @@ fn a_service_step_exports_as_act_and_runs() {
     let code = bug["code"].as_str().unwrap();
     assert_valid_ts(code);
     assert!(code.contains("await h.act({ llm: {"), "{code}");
+    assert!(
+        code.contains("{ deliver: () => req_llm_1.reply({ status: 200, json: { ok: true } }) });"),
+        "{code}"
+    );
     assert!(!code.contains("await h.after("), "{code}");
 
     let run = project.bun("service.bug.test.ts");
@@ -479,6 +483,38 @@ fn a_service_step_exports_as_act_and_runs() {
         run.status.code(),
         Some(0),
         "the fixed app passes: {}",
+        said(&run)
+    );
+}
+
+#[test]
+fn an_export_draws_the_same_random_values_for_a_host_not_named_app() {
+    let project = Project::new();
+    project.install("jitter.tear.ts", fixtures::JITTER);
+    let found = json(
+        &project.tear(&["test", "jitter.tear.ts", "--runs", "200"]),
+        1,
+    );
+    let token = found["failure"]["replayToken"].as_str().unwrap();
+    let message = found["failure"]["kind"]["message"].as_str().unwrap();
+    assert!(message.contains("delay 0."), "{found}");
+
+    json(
+        &project.tear(&[
+            "export",
+            "jitter.tear.ts",
+            "--replay",
+            token,
+            "--out",
+            "jitter.test.ts",
+        ]),
+        0,
+    );
+    let run = project.bun("jitter.test.ts");
+    assert_eq!(run.status.code(), Some(1), "{}", said(&run));
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains(message),
+        "expected {message}: {}",
         said(&run)
     );
 }
@@ -575,6 +611,52 @@ fn pin_refuses_a_boundary_choices_failure_and_leaves_the_pins_file_unchanged() {
         std::fs::read(&pins_path).unwrap(),
         before,
         "the pins file changed on the --from refusal path"
+    );
+}
+
+#[test]
+fn export_and_pin_refuse_a_recorded_database_order_and_write_nothing() {
+    let project = Project::new();
+    project.install("db-order.tear.ts", fixtures::DB_ORDER);
+    let token = capture_token_for(
+        &project,
+        "db-order.tear.ts",
+        &["--schedule", "random", "--runs", "200", "--seed", "1"],
+    );
+    let refusal = "step 0 depends on a recorded database order (db:app)";
+
+    let out_file = project.path().join("db-order.dst.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "db-order.tear.ts",
+        "--replay",
+        &token,
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains(refusal), "{}", said(&out));
+    assert!(
+        !out_file.exists(),
+        "export wrote {} on the refusal path",
+        out_file.display()
+    );
+
+    let pins = "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n";
+    let pins_path = project.write("tear.pins.json", pins);
+    let out = project.tear_human(&[
+        "pin",
+        "db-order.tear.ts",
+        &token,
+        "--pins",
+        "tear.pins.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert!(said(&out).contains(refusal), "{}", said(&out));
+    assert_eq!(
+        std::fs::read_to_string(&pins_path).unwrap(),
+        pins,
+        "the pins file changed on the refusal path"
     );
 }
 

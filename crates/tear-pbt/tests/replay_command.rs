@@ -117,6 +117,7 @@ fn the_printed_replay_command_runs_only_the_failing_test_from_a_workspace_root()
         .iter()
         .all(|name| manifest.contains(&format!("name = \"{name}\"")))
             && read("app-core/src/lib.rs").contains("fn same_name")
+            && read("app-core/tests/it-one.rs").contains("fn r#match(")
             && read("app-core/benches/nightly.rs").contains("#![feature(test)]")
             && read("app-core/examples/demo.rs").contains("mod common;")
             && read("app-core/benches/plain-bench.rs").contains("mod common;")
@@ -169,6 +170,12 @@ fn the_printed_replay_command_runs_only_the_failing_test_from_a_workspace_root()
             "app-core",
             "--example custom-example tests::custom_example_round_trip",
             "cargo test -p app-core --example custom-example tests::custom_example_round_trip -- --exact",
+        ),
+        // A raw identifier: libtest names the test `r#match`, and `--exact` needs that name.
+        (
+            "app-core",
+            "--test it-one r#match",
+            "cargo test -p app-core --test it-one r#match -- --exact",
         ),
         // A builder in a plain `#[test]`: the binary it runs in and its file name the target.
         (

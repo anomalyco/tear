@@ -533,6 +533,84 @@ final class MobileHostTests: XCTestCase {
         XCTAssertNil(normal.failure)
     }
 
+    /// A line that isn't UTF-8 is refused, as tear's own reader and the Kotlin host refuse it,
+    /// instead of reaching the decoder with U+FFFD in place of the bytes tear sent.
+    func testFDLineReaderRefusesALineThatIsNotUTF8() throws {
+        let prefix = Array(#"{"v":4,"id":2,"op":"act","node":"app","nowNs":"1","action":""#.utf8)
+        let suffix = Array(#"","schedules":{}}"#.utf8) + [UInt8(ascii: "\n")]
+        let valid = Array(#"{"v":4,"id":3,"op":"close"}"#.utf8) + [UInt8(ascii: "\n")]
+        for bad: [UInt8] in [[0xFF], [0x80], [0xC0, 0xAF], [0xED, 0xA0, 0x80], [0xE2, 0x82], [0xF4, 0x90, 0x80, 0x80]] {
+            // A bad line ends the stream, whether a valid line follows it or it is the last,
+            // unterminated line.
+            for tail: [UInt8] in [suffix + valid, []] {
+                var fds: [Int32] = [0, 0]
+                XCTAssertEqual(socketpair(AF_UNIX, loopbackStreamType, 0, &fds), 0)
+                writeAll(fds[1], prefix + bad + tail)
+                close(fds[1])
+                let reader = FDLineReader(fd: fds[0])
+                XCTAssertNil(reader.readLine(), "\(bad)")
+                XCTAssertTrue(reader.failure?.message.contains("not valid UTF-8") ?? false, "\(bad): \(String(describing: reader.failure))")
+                XCTAssertNil(reader.readLine(), "\(bad): nothing is read after the failure")
+                close(fds[0])
+            }
+        }
+
+        // Valid UTF-8 of every length still reads, with its bytes intact.
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, loopbackStreamType, 0, &fds), 0)
+        defer { close(fds[0]) }
+        let text = "a\u{e9}\u{20ac}\u{1F600}"
+        writeAll(fds[1], prefix + Array(text.utf8) + suffix)
+        close(fds[1])
+        let reader = FDLineReader(fd: fds[0])
+        let line = try XCTUnwrap(reader.readLine())
+        XCTAssertNil(reader.failure)
+        guard case .act(_, _, let action, _) = try decodeRequest(line).request else {
+            return XCTFail("not an act: \(line)")
+        }
+        XCTAssertEqual(action, .string(text))
+    }
+
+    /// Served over a descriptor, an act whose action string isn't UTF-8 ends the host with that
+    /// error; it is never run with U+FFFD as its action.
+    func testServeStopsAtARequestThatIsNotUTF8() throws {
+        var input: [Int32] = [0, 0]
+        var output: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, loopbackStreamType, 0, &input), 0)
+        XCTAssertEqual(socketpair(AF_UNIX, loopbackStreamType, 0, &output), 0)
+        defer {
+            close(input[0])
+            close(output[0])
+            close(output[1])
+        }
+        let act = Array(actLine(2).utf8)
+        // The action's key "add" becomes "a\xFFd": one byte that can't start a UTF-8 character.
+        let n = act.firstRange(of: Array(#""add""#.utf8))!.lowerBound + 2
+        let bad = Array(act[..<n] + [0xFF] + act[(n + 1)...])
+        // A valid act and a close follow it; neither is answered.
+        let after = actLine(3) + "\n" + closeLine(4) + "\n"
+        writeAll(input[1], Array((openLine(1) + "\n").utf8) + bad + [UInt8(ascii: "\n")] + Array(after.utf8))
+        close(input[1])
+
+        XCTAssertThrowsError(
+            try serveOnDescriptor([AnyTearTest(EchoTest())], input: input[0], output: output[0])
+        ) { error in
+            XCTAssertTrue("\(error)".contains("not valid UTF-8"), "\(error)")
+        }
+        close(output[0])
+        output[0] = -1
+        var replies: [UInt8] = []
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let got = read(output[1], &buf, buf.count)
+            if got <= 0 { break }
+            replies += buf[..<got]
+        }
+        let lines = String(decoding: replies, as: UTF8.self).split(separator: "\n")
+        XCTAssertEqual(lines.count, 1, "only the open is answered: \(lines)")
+        XCTAssertEqual(jsonObject(String(lines[0]))["id"] as? Int, 1)
+    }
+
     func testHelloLineEscapesTheHostName() throws {
         let line = helloLine(name: "ph\"one\\main")
         XCTAssertTrue(line.hasSuffix("\n"))

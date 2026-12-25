@@ -324,7 +324,9 @@ impl Opts {
                                 "--weight expects TAG=N (e.g. Cancel=20), got {raw:?}"
                             ))
                         })?;
-                    let n: u32 = number(n, &flag)? as u32;
+                    let n = u32::try_from(number(n, &flag)?).map_err(|_| {
+                        CliError::new(format!("{flag} takes at most {}, got {n:?}", u32::MAX))
+                    })?;
                     o.weights.retain(|w| w.key != key);
                     o.weights.push(ActionWeight::new(key, n));
                 }
@@ -1399,6 +1401,22 @@ mod tests {
             assert_eq!(
                 e.message,
                 "--max-steps takes at most 16384 (the most steps a replay token holds), got 16385",
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn weight_above_u32_is_refused_not_wrapped() {
+        let (o, _) = Opts::parse(&s(&["--weight", "Inc=4294967295"])).unwrap();
+        assert_eq!(o.weights, [ActionWeight::new("Inc", u32::MAX)]);
+        for args in [
+            &["--weight", "Inc=4294967296"][..],
+            &["--weight=Inc=4294967296"][..],
+        ] {
+            let e = Opts::parse(&s(args)).unwrap_err();
+            assert_eq!(
+                e.message, "--weight takes at most 4294967295, got \"4294967296\"",
                 "{args:?}"
             );
         }

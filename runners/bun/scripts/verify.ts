@@ -709,7 +709,7 @@ test("blocks forever", () => {
     assert.equal(expRes.status, 0, `tear export failed:\n${expRes.output}`);
     const generated = fs.readFileSync(outFile, "utf8");
     assert.ok(generated.includes('import { test } from "bun:test";'), generated);
-    assert.ok(generated.includes('import { dst, openTest } from "@anomaly/tear/dst";'), generated);
+    assert.ok(generated.includes('import { currentDstController, dst, openTest } from "@anomaly/tear/dst";'), generated);
 
     const runRes = runCmd(process.execPath, ["test", outFile], outDir);
     assert.equal(runRes.status, 0, `exported local-host test failed:\n${runRes.output}`);
@@ -718,7 +718,12 @@ test("blocks forever", () => {
 
   step("E2E: tear export --runner bun on process-host *.system.ts", () => {
     const sysFile = path.join(repoRoot, "examples", "two-host-race", "chat.system.ts");
-    const findRes = runCmd(TEAR_BIN, ["test", sysFile, "--plant-bug", "--runs", "40", "--json"], repoRoot);
+    // PCT is needed to find this task-order race (the default schedule misses it).
+    const findRes = runCmd(
+      TEAR_BIN,
+      ["test", sysFile, "--plant-bug", "--schedule", "pct", "--runs", "40", "--json"],
+      repoRoot,
+    );
     const tokenMatch = /tpbt1_[A-Za-z0-9_-]+/.exec(findRes.output);
     assert.ok(tokenMatch, `could not find replay token for chat.system.ts:\n${findRes.output}`);
     const token = tokenMatch[0];

@@ -7,6 +7,7 @@ import { createVitestPropTest, type PropTestFn as VitestPropTestFn } from "@tear
 import { HealthCheckError, PropertyFailureError, collect, decodeToken, gen, property } from "@tear/pbt";
 import {
   escapeRegExp,
+  replayCommandPath,
   shellQuote,
   testNameFilteredCommand,
 } from "../src/adapters/shared.ts";
@@ -100,7 +101,7 @@ describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/je
       },
       { skip: () => {}, only: () => {}, todo: () => {} },
     );
-    const pTest = createBunPropTest(hostFn);
+    const pTest = createBunPropTest(hostFn, () => undefined);
     pTest(
       "base-file",
       { seed: 1n, maxRuns: 1, failureDir: "none", env: {} },
@@ -259,10 +260,14 @@ describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/je
 });
 
 describe("Adapter replay commands are scoped to the failing test (§12.2)", () => {
-  // Bun 1.5 exposes its own testPath through expect.getState(). The synthetic Vitest
-  // host here has no file. The file-scoped cases below supply one explicitly.
+  // Bun knows its test file, and Bun 1.5 exposes it through expect.getState() too. The synthetic
+  // hosts here have no file. The file-scoped cases below supply one explicitly.
+  const bunWithoutFile = (host: Parameters<typeof createBunPropTest>[0]) =>
+    createBunPropTest(host, () => undefined);
   const vitestWithoutFile = (host: Parameters<typeof createVitestPropTest>[0]) =>
     createVitestPropTest(host, () => undefined);
+  const jestWithoutFile = (host: Parameters<typeof createJestPropTest>[0]) =>
+    createJestPropTest(host, () => undefined);
 
   const runFailingProperty = async (
     factory: (host: any) => VitestPropTestFn | JestPropTestFn,
@@ -297,9 +302,12 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
       "a\\+b \\(c\\) \\[d\\] \\{e\\} \\^\\$ \\.\\*\\?\\|\\\\",
     );
     expect(shellQuote("it's")).toBe("'it'\\''s'");
-    expect(testNameFilteredCommand("bun test", "a+b")).toBe("bun test -t 'a\\+b$'");
+    expect(testNameFilteredCommand("bun test", "a+b")).toBe("bun test -t='a\\+b$'");
     expect(testNameFilteredCommand("node --test", "a+b", "--test-name-pattern")).toBe(
-      "node --test --test-name-pattern 'a\\+b$'",
+      "node --test --test-name-pattern='a\\+b$'",
+    );
+    expect(replayCommandPath(path.join(process.cwd(), "-dash.test.ts"))).toBe(
+      "'./-dash.test.ts'",
     );
   });
 
@@ -324,7 +332,7 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
       .map((parts) => parts.join(""));
     await property(nameGen, async (name) => {
       const command = testNameFilteredCommand("bun test", name);
-      const prefix = "bun test -t ";
+      const prefix = "bun test -t=";
       expect(command.startsWith(prefix)).toBe(true);
       expect(command).not.toMatch(/[\n\r\u2028\u2029\0]/);
       const pattern = unquoteShellWord(command.slice(prefix.length));
@@ -336,22 +344,22 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
   });
 
   test("the filter is end-anchored only, so a test inside describe still matches", () => {
-    expect(testNameFilteredCommand("bun test", "inner")).toBe("bun test -t 'inner$'");
+    expect(testNameFilteredCommand("bun test", "inner")).toBe("bun test -t='inner$'");
   });
 
   test("bun, vitest and jest append an escaped, end-anchored -t name filter", async () => {
     const name = "fails on a+b (and 'quotes')";
-    const filter = " -t 'fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
-    expect(await runFailingProperty(createBunPropTest, name)).toContain("bun test" + filter);
+    const filter = " -t='fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
+    expect(await runFailingProperty(bunWithoutFile, name)).toContain("bun test" + filter);
     expect(await runFailingProperty(vitestWithoutFile, name)).toContain(
       "npx vitest run" + filter,
     );
-    expect(await runFailingProperty(createJestPropTest, name)).toContain("npx jest" + filter);
+    expect(await runFailingProperty(jestWithoutFile, name)).toContain("npx jest" + filter);
   });
 
   test("node --test appends an escaped, end-anchored --test-name-pattern filter", async () => {
     const name = "fails on a+b (and 'quotes')";
-    const filter = " --test-name-pattern 'fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
+    const filter = " --test-name-pattern='fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
     const registered: { name: string; fn: () => Promise<void> }[] = [];
     const registrar = (testName: string, optionsOrFn?: unknown, fn?: () => Promise<void>) => {
       const run = typeof optionsOrFn === "function" ? (optionsOrFn as () => Promise<void>) : fn!;
@@ -374,48 +382,59 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
   });
 
   test("every adapter prints a shell-quoted, escaped, end-anchored filter for arbitrary names", async () => {
-    const adapters = [
-      { base: "bun test", flag: "-t", make: createBunPropTest },
-      { base: "npx vitest run", flag: "-t", make: vitestWithoutFile },
-      { base: "npx jest", flag: "-t", make: createJestPropTest },
-      { base: "node --test", flag: "--test-name-pattern", make: createNodePropTest },
-    ] as const;
-    const nameGen = gen.string({ minLength: 1, maxLength: 12, charset: "unicode" });
-    await property(nameGen, gen.array(nameGen, { minLength: 0, maxLength: 4 }), async (name, others) => {
-      for (const adapter of adapters) {
-        const command = await replayCommandFor(adapter.make as (host: any) => any, name);
-        const prefix = adapter.base + " " + adapter.flag + " ";
-        expect(command.startsWith(prefix)).toBe(true);
-        const argument = command.slice(prefix.length);
-        const pattern = unquoteShellWord(argument);
-        expect(argument).toBe(shellQuote(pattern));
-        expect(pattern).toBe(escapeRegExp(name) + "$");
+    const savedNodeOptions = process.env.NODE_OPTIONS;
+    delete process.env.NODE_OPTIONS;
+    try {
+      const adapters = [
+        { base: "bun test", flag: "-t", make: bunWithoutFile },
+        { base: "npx vitest run", flag: "-t", make: vitestWithoutFile },
+        { base: "npx jest", flag: "-t", make: jestWithoutFile },
+        {
+          base: "node --test",
+          flag: "--test-name-pattern",
+          make: (host: any) => createNodePropTest(host, { testFile: () => undefined }),
+        },
+      ] as const;
+      const nameGen = gen.string({ minLength: 1, maxLength: 12, charset: "unicode" });
+      await property(nameGen, gen.array(nameGen, { minLength: 0, maxLength: 4 }), async (name, others) => {
+        for (const adapter of adapters) {
+          const command = await replayCommandFor(adapter.make as (host: any) => any, name);
+          const prefix = adapter.base + " " + adapter.flag + "=";
+          expect(command.startsWith(prefix)).toBe(true);
+          const argument = command.slice(prefix.length);
+          const pattern = unquoteShellWord(argument);
+          expect(argument).toBe(shellQuote(pattern));
+          expect(pattern).toBe(escapeRegExp(name) + "$");
 
-        const filter = new RegExp(pattern);
-        expect(filter.test(name)).toBe(true);
-        expect(filter.test("suite " + name)).toBe(true);
-        expect(filter.test(name + "x")).toBe(false);
-        for (const other of others) {
-          if (couldEndWith(other, name)) continue;
-          expect(filter.test(other)).toBe(false);
+          const filter = new RegExp(pattern);
+          expect(filter.test(name)).toBe(true);
+          expect(filter.test("suite " + name)).toBe(true);
+          expect(filter.test(name + "x")).toBe(false);
+          for (const other of others) {
+            if (couldEndWith(other, name)) continue;
+            expect(filter.test(other)).toBe(false);
+          }
         }
-      }
-    }).check({ seed: 123n, maxRuns: 24, failureDir: "none" });
+      }).check({ seed: 123n, maxRuns: 24, failureDir: "none" });
+    } finally {
+      if (savedNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = savedNodeOptions;
+    }
   });
 
   test("an explicit testCommand is printed verbatim, without a name filter", async () => {
-    const report = await runFailingProperty(createJestPropTest, "named", {
+    const report = await runFailingProperty(jestWithoutFile, "named", {
       testCommand: "npx jest test/money.test.ts",
     });
     expect(report).toContain("npx jest test/money.test.ts");
-    expect(report).not.toContain("-t 'named$'");
+    expect(report).not.toContain("-t='named$'");
   });
 
   test("a wrapper forwarding testCommand: undefined keeps the adapter's runner command", async () => {
     // Wrapper helpers spread `{ testCommand: opts?.testCommand }` over the adapter's options; an
     // explicit undefined must fall back to the adapter's command, not the bare "bun test" default.
-    const report = await runFailingProperty(createJestPropTest, "wrapped", { testCommand: undefined });
-    expect(report).toContain("npx jest -t 'wrapped$'");
+    const report = await runFailingProperty(jestWithoutFile, "wrapped", { testCommand: undefined });
+    expect(report).toContain("npx jest -t='wrapped$'");
     expect(report).not.toContain("bun test");
   });
 });
@@ -430,7 +449,7 @@ describe("Replay commands name the file and flags the runner needs", () => {
       (host) => createVitestPropTest(host, () => file),
       "named",
     );
-    expect(command).toBe("npx vitest run 'test/counter.tear.ts' -t 'named$'");
+    expect(command).toBe("npx vitest run 'test/counter.tear.ts' -t='named$'");
   });
 
   test("a vitest test file outside the working directory is printed absolute", async () => {
@@ -438,7 +457,7 @@ describe("Replay commands name the file and flags the runner needs", () => {
       (host) => createVitestPropTest(host, () => "/work/app/test/counter.tear.ts"),
       "named",
     );
-    expect(command).toBe("npx vitest run '/work/app/test/counter.tear.ts' -t 'named$'");
+    expect(command).toBe("npx vitest run '/work/app/test/counter.tear.ts' -t='named$'");
   });
 
   test("the vitest replay command keeps its old shape when the file is unknown", async () => {
@@ -446,6 +465,6 @@ describe("Replay commands name the file and flags the runner needs", () => {
       (host) => createVitestPropTest(host, () => undefined),
       "named",
     );
-    expect(command).toBe("npx vitest run -t 'named$'");
+    expect(command).toBe("npx vitest run -t='named$'");
   });
 });

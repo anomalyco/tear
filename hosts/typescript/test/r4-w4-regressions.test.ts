@@ -210,28 +210,32 @@ describe("Round-4 W4 regressions", () => {
     await ctrl._endTest({ failOnLeakedTimers: true });
   });
 
-  test("R4-57: openTest() runs its hosts on node 'app', like tear test", async () => {
+  test("R4-57: openTest() draws each host's random values from its own name, like tear test", async () => {
     const ctrl = makeCtrl();
     ctrl._beginTest({ file: "r4-opentest.test.ts", fullName: "parity", seed: 777n });
 
-    // The first Math.random() from node "app" with seed 777n.
-    const expectedFirst = nodeRandom(777n, "app").float();
-    const app = host<Record<string, never>, string, number>({
+    const draws = host<Record<string, never>, string, number>({
       clock: "virtual",
       open: () => ({}),
       act: (_app, _action) => Math.random(),
     });
-    const t: Test<string, undefined, { app: Host<Record<string, never>, string, number> }> = {
+    type Name = "app" | "client";
+    const t: Test<Name, undefined, Record<Name, Host<Record<string, never>, string, number>>> = {
       kind: "tear-test",
       id: "t1",
-      hosts: { app },
+      hosts: { app: draws, client: draws },
       choices: () => [],
-      act(w, action) {
-        w.hosts.app.send(action);
+      act(w, name) {
+        w.hosts[name].send("random");
       },
     };
+    const app = nodeRandom(777n, "app");
+    const client = nodeRandom(777n, "client");
     const h = await openTest(t);
-    expect(await h.act("random")).toBe(expectedFirst);
+    // Each stream goes on from its own last draw, whatever the other host drew in between.
+    expect(await h.act("client")).toBe(client.float());
+    expect(await h.act("app")).toBe(app.float());
+    expect(await h.act("client")).toBe(client.float());
     await h.close();
     await ctrl._endTest();
   });

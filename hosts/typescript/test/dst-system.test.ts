@@ -903,6 +903,59 @@ async function expectTestFailure(name: string, run: () => Promise<unknown>): Pro
   throw new Error(`expected the test to fail with "${name}"`);
 }
 
+describe("openSystem() env.advance", () => {
+  const sseSystem = path.join(import.meta.dir, "fixtures/sse.system.ts");
+
+  test("converts fractional ms to ns before rounding, and keeps whole ms exact", async () => {
+    const sys = await openSystem(sseSystem, { seed: 1n });
+    try {
+      const before = sys.nowNs();
+      await sys.advance({ ms: 0.4 });
+      expect(sys.nowNs() - before).toBe(400_000n);
+
+      // Above 2^53 ns, ms * 1e6 would lose precision: whole ms multiply as integers.
+      const afterSubMs = sys.nowNs();
+      await sys.advance({ ms: 9_007_199_254_741 });
+      expect(sys.nowNs() - afterSubMs).toBe(9_007_199_254_741_000_000n);
+    } finally {
+      await sys.close();
+    }
+  });
+
+  test.each([-0.4, -1e-7, Number.NaN, Number.POSITIVE_INFINITY])("refuses %p ms", async (ms) => {
+    const sys = await openSystem(sseSystem, { seed: 1n });
+    try {
+      await expect(sys.advance({ ms })).rejects.toThrow("advance: needs a non-negative duration");
+    } finally {
+      await sys.close();
+    }
+  });
+});
+
+describe("openSystem() restart", () => {
+  const randomSystem = path.join(import.meta.dir, "fixtures/random.system.ts");
+
+  test("a restarted host draws the random values it drew in tear test", async () => {
+    // The snapshots `tear test random.system.ts --runs 1 --seed 7 --record` writes for these steps.
+    const a1 = { random: 0.5989308411511899, uuid: "1057f272-f826-48e4-aaae-d2bf1f39d7c4" };
+    const a2 = { random: 0.23437049984603042, uuid: "214b103a-ca21-4e24-b2fa-eccec4cd768c" };
+    const b0 = { random: 0.30038828955822516, uuid: "cbedea55-2a68-45f3-839b-eaa1ed8d605f" };
+    const b1 = { random: 0.8015691305719365, uuid: "d780ff77-6666-43e2-8463-9c674f0ddb41" };
+    const sys = await openSystem(randomSystem, { seed: 7n });
+    try {
+      await sys.restart("a");
+      expect(await sys.observe()).toEqual({ a: a1, b: b0 });
+      await sys.advance({ ms: 5 });
+      await sys.restart("b");
+      expect(await sys.observe()).toEqual({ a: a1, b: b1 });
+      await sys.restart("a");
+      expect(await sys.observe()).toEqual({ a: a2, b: b1 });
+    } finally {
+      await sys.close();
+    }
+  });
+});
+
 describe("openSystem() integration on examples/two-host-race/chat.system.ts (non-browser)", () => {
   const twoHostSystem = path.join(REPO_ROOT, "examples/two-host-race/chat.system.ts");
 
@@ -1018,6 +1071,57 @@ describe("openSystem() integration on examples/two-host-race/chat.system.ts (non
       });
     } finally {
       await fixed.close();
+    }
+  });
+});
+
+describe("openSystem() WebSocket ping/pong", () => {
+  const wsPingSystem = path.join(TEST_DIR, "fixtures/ws-ping.system.ts");
+  type ServerSnap = { connected: boolean; pings: number; pongs: number };
+  type ClientSnap = { opened: boolean; readyState: number };
+
+  test("answers while the link is up, waits while held, and stops after a cut", async () => {
+    const sys = await openSystem(wsPingSystem, { seed: 1n });
+    try {
+      await sys.act("client", "connect");
+      expect(await sys.observe<ClientSnap>("client")).toMatchObject({ opened: true, readyState: 1 });
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({
+        connected: true,
+        pings: 0,
+        pongs: 0,
+      });
+
+      await sys.act("server", "ping");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 1, pings: 0 });
+
+      await sys.hold("server", "client");
+      await sys.act("server", "ping");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 1, pings: 0 });
+      await sys.release("server", "client");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 2, pings: 0 });
+
+      await sys.cut("server", "client");
+      await sys.act("server", "ping");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 2, pings: 0 });
+      expect(await sys.observe<ClientSnap>("client")).toMatchObject({ readyState: 3 });
+    } finally {
+      await sys.close();
+    }
+  });
+
+  test("a ping queued while held is dropped when the link is cut", async () => {
+    const sys = await openSystem(wsPingSystem, { seed: 1n });
+    try {
+      await sys.act("client", "connect");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ connected: true, pongs: 0 });
+      await sys.hold("server", "client");
+      await sys.act("server", "ping");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 0 });
+      await sys.cut("server", "client");
+      await sys.release("server", "client");
+      expect(await sys.observe<ServerSnap>("server")).toMatchObject({ pongs: 0 });
+    } finally {
+      await sys.close();
     }
   });
 });
@@ -1144,6 +1248,58 @@ describe("openSystem() replays a streamed fake-service step as tear test deliver
     } finally {
       await sys.close();
     }
+  });
+});
+
+describe("openSystem()'s world has the seed and collect, as in tear test", () => {
+  const collectSystem = path.join(import.meta.dir, "fixtures/collect.system.ts");
+  type Label = readonly [tag: string, category?: string];
+
+  /** Runs one step whose `at` hook collects `labels`, and gives its failure's message. */
+  async function step(at: "act" | "reply" | "check", labels: readonly Label[], seed: bigint | number = 7n): Promise<string | null> {
+    const sys = await openSystem(collectSystem, { seed });
+    try {
+      await sys.act("app", { at, labels, seed: String(seed) });
+      return null;
+    } catch (err) {
+      return (err as Error).message;
+    } finally {
+      await sys.close();
+    }
+  }
+
+  test("check collects labels, and a repeated one counts once towards the limit of 64", async () => {
+    expect(await step("check", [["ran"], ["ran", "phase"]])).toBeNull();
+    const tags = Array.from({ length: 64 }, (_, i): Label => [`t${i}`]);
+    expect(await step("check", [...tags, ...tags, ["t0", "events"]])).toBeNull();
+    expect(await step("check", [...tags, ["t0", "phase"]])).toBe("collect: more than 64 labels in one check");
+  });
+
+  test("each check starts with no labels", async () => {
+    const sys = await openSystem(collectSystem, { seed: 7n });
+    try {
+      for (const run of ["a", "b"]) {
+        const labels = Array.from({ length: 64 }, (_, i): Label => [run + i]);
+        await sys.act("app", { at: "check", labels, seed: "7" });
+      }
+    } finally {
+      await sys.close();
+    }
+  });
+
+  test("a label tear test refuses fails the step with the same message", async () => {
+    expect(await step("check", [[""]])).toBe("collect: tag must be a non-empty string up to 1024 bytes");
+    expect(await step("check", [["ran", ""]])).toBe("collect: category must be a non-empty string up to 256 bytes");
+  });
+
+  test("collect outside check fails the step", async () => {
+    expect(await step("act", [["ran"]])).toBe("collect is only available in check");
+    expect(await step("reply", [["ran"]])).toBe("collect is only available in check");
+  });
+
+  test("act, reply and check read the run's seed as a bigint", async () => {
+    expect(await step("check", [], 12905205531164239171n)).toBeNull();
+    expect(await step("check", [], 6)).toBeNull();
   });
 });
 

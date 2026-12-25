@@ -168,7 +168,8 @@ type ShimGlobal = {
     pinned?(): string | null;
     state(from: number, fromTimer?: number, fromRaf?: number): PageState;
     setCeiling(ms: number, inAct: boolean): void;
-    flushHeld(targetMs: number): void;
+    flushHeld(targetMs: number): boolean | Promise<boolean>;
+    cancelTimerNavigation(url: string): void;
     hasObservers?(): boolean;
     needsAnimFrame?(): boolean;
     pendingViewTransitions?(): number;
@@ -395,6 +396,22 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       acceptDownloads: false,
     });
     this.context = context;
+    context.on("requestfailed", (request) => {
+      if (this.context !== context || !request.isNavigationRequest()) return;
+      // A superseded navigation can fail after its replacement has already started.
+      // Only use this path for responses Chromium cannot commit as a document.
+      const response = request.existingResponse();
+      const status = response?.status();
+      const headers = response?.headers();
+      if (status !== 204 && status !== 205 &&
+          !/^attachment(?:\s*;|$)/i.test(headers?.["content-disposition"] ?? "") &&
+          !/^application\/octet-stream(?:\s*;|$)/i.test(headers?.["content-type"] ?? "")) return;
+      let original = request;
+      for (let previous = original.redirectedFrom(); previous !== null; previous = original.redirectedFrom()) original = previous;
+      try {
+        void request.frame().evaluate((url) => (globalThis as unknown as ShimGlobal).__tear?.cancelTimerNavigation(url), original.url()).catch(() => {});
+      } catch { /* A popup's first request can fail before it has a frame. */ }
+    });
     await context.route("**/*", (route) => (this.context === context ? this.serve(route) : route.abort("blockedbyclient").catch(() => {})));
     await context.routeWebSocket(/.*/, (ws) => {
       if (this.context === context) this.escape("WebSocket (native)", ws.url());
@@ -920,10 +937,15 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   }
 
   private async flushHeldAll(targetMs: number): Promise<void> {
-    if (this.pageRef === null) return;
-    await this.pageRef.evaluate((m: number) => (globalThis as unknown as ShimGlobal).__tear?.flushHeld(m), targetMs).catch(() => {});
-    for (const f of await this.otherFrames()) {
-      await this.inFrame<void, number>(f, (m) => (globalThis as unknown as ShimGlobal).__tear?.flushHeld(m), targetMs);
+    const page = this.pageRef;
+    if (page === null) return;
+    const flush = (m: number) => (globalThis as unknown as ShimGlobal).__tear?.flushHeld(m);
+    for (const frame of [page.mainFrame(), ...(await this.otherFrames())]) {
+      // Each batch shares a deadline and realm. The shim stops if that document is navigating.
+      let more: boolean | null;
+      do {
+        more = await this.inFrame(frame, flush, targetMs);
+      } while (more);
     }
   }
 

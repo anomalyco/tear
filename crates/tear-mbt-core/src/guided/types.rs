@@ -340,6 +340,9 @@ pub enum GuidedFailureKind {
         step: Option<usize>,
         phase: String,
         message: String,
+        /// Where the host threw: a few stack frames, one per line, when the host sent them.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stack: Option<String>,
     },
 }
 
@@ -413,6 +416,7 @@ impl GuidedFailureKind {
                 step,
                 phase,
                 message,
+                ..
             } => {
                 let at = step.map_or_else(
                     || "at the start".to_owned(),

@@ -811,6 +811,34 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     });
   });
 
+  test("state accepts cross-realm plain, null-prototype, and nested objects and rejects non-plain or extra-prototype objects", async () => {
+    const runState = (state: () => unknown) =>
+      run([{ kind: "tear-test", id: "vm-state", state, hosts: { app: counter() }, choices: () => [] } as unknown as Test], [open(1)]);
+    const okCases: readonly [string, unknown][] = [
+      ["({ a: 1 })", { a: 1 }],
+      ["Object.assign(Object.create(null), { b: 2 })", { b: 2 }],
+      ["({ nested: { x: 1 }, bare: Object.assign(Object.create(null), { y: 2 }), list: [{ z: 3 }] })", { nested: { x: 1 }, bare: { y: 2 }, list: [{ z: 3 }] }],
+    ];
+    for (const [expr, expected] of okCases) {
+      expect((await runState(() => runInNewContext(expr)))[0]).toMatchObject({ ok: true, state: expected });
+    }
+    for (const [expr, message] of [
+      ["new Date(0)", "state is a Date"],
+      ["new Map([[1, 2]])", "state is a Map"],
+      ["new Set([1])", "state is a Set"],
+      ["class Box {}; new Box()", "state is a Box"],
+      ["class Object {}; new Object()", "state is a Object"],
+      ["Object.create({ a: 1 })", "state is a Object"],
+      ["Object.create(Object.create(null))", "state is a a non-JSON object"],
+      ["({ when: new Date(0) })", "state.when is a Date"],
+    ] as const) {
+      const [res] = await runState(() => runInNewContext(expr));
+      expect(res).toMatchObject({ ok: false, error: { kind: "defect", message, phase: "state" } });
+    }
+    const [sameRealmExtra] = await runState(() => Object.create({ a: 1 }));
+    expect(sameRealmExtra).toMatchObject({ ok: false, error: { kind: "defect", message: "state is a Object", phase: "state" } });
+  });
+
   test("assertion names are required and failures carry their structure", async () => {
     expect(() => tearExpect(1, "")).toThrow("expect needs a non-empty name");
     expect(() => assert(true, "")).toThrow("assert needs a non-empty name");

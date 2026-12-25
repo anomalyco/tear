@@ -71,6 +71,7 @@
     "test:seat-booking": "bun run --cwd examples/seat-booking test",
     "typecheck:ws-race": "bun run --cwd examples/ws-race typecheck",
     "test:ws-race": "bun run --cwd examples/ws-race test",
+    "test:viewer": "bun test ./crates/tear-cli/tests/viewer.test.ts",
     "typecheck:shell-runner": "bun run --cwd examples/shell-runner typecheck",
     "test:shell-runner": "bun run --cwd examples/shell-runner test",
     "typecheck:browser-chat": "bun run --cwd examples/browser-chat typecheck",

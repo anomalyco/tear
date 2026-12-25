@@ -95,7 +95,7 @@ import {
 import { DoStore, StorageFile, storageDir, storagePath } from "./storage.ts";
 import { TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
 import { Wire, bytesOf } from "./wire.ts";
-import { type WranglerConfig, loadWrangler } from "./wrangler.ts";
+import { type WranglerConfig, duplicateBindingName, loadWrangler } from "./wrangler.ts";
 
 /** tear's layers for one Durable Object node. */
 export interface CloudflareEffectLayers {
@@ -182,11 +182,11 @@ export type WorkerAction =
   | { readonly kind: "scheduled"; readonly cron?: string; readonly scheduledTime?: number };
 
 export interface CloudflareOptions {
-  /** `wrangler.toml`: `main`, bindings and `vars`. Relative to the working directory. */
+  /** `wrangler.toml`: `main` (relative to the file), bindings and `vars`; a string path resolves from the working directory. */
   readonly wrangler?: string | URL;
-  /** The Worker's module, instead of (or overriding) `wrangler`'s `main`. */
+  /** The Worker's module, instead of (or overriding) `wrangler`'s `main`. A string path resolves from the working directory; must be non-empty. */
   readonly main?: string | URL;
-  /** Durable Object bindings, instead of (or added to) `wrangler`'s. */
+  /** Durable Object bindings added to `wrangler`'s; names must be unique across the merged bindings. */
   readonly bindings?: readonly { readonly name: string; readonly className: string }[];
   /** The runtime adapter (default `builtins()`). */
   readonly runtime?: RuntimeAdapter;
@@ -445,6 +445,7 @@ let trials = 0;
 export class CloudflarePlatform implements PlatformAdapter {
   private trial: Trial | null = null;
   private config: WranglerConfig | null = null;
+  private configFailure: { readonly error: unknown } | null = null;
   readonly workerNode: string;
 
   readonly opts: CloudflareOptions;
@@ -461,14 +462,52 @@ export class CloudflarePlatform implements PlatformAdapter {
   /** The Worker's `main` and bindings, from `wrangler.toml` and the options. */
   get wrangler(): WranglerConfig {
     if (this.config !== null) return this.config;
+    if (this.configFailure !== null) throw this.configFailure.error;
+    try {
+      this.config = this.loadConfig();
+      return this.config;
+    } catch (error) {
+      this.configFailure = { error };
+      throw error;
+    }
+  }
+
+  private mainOption(): string | undefined {
+    const main = this.opts.main;
+    if (main === undefined) return undefined;
+    if (typeof main === "string") {
+      if (main.trim() === "") throw new SystemFailure("defect", "cloudflare() needs main (a non-empty string or file URL)");
+      return resolve(main);
+    }
+    if (main instanceof URL) {
+      try {
+        return fileURLToPath(main);
+      } catch {
+        // Fall through to the clear defect below.
+      }
+    }
+    throw new SystemFailure("defect", "cloudflare() needs main (a non-empty string or file URL)");
+  }
+
+  private loadConfig(): WranglerConfig {
     const path = (p: string | URL) => (p instanceof URL ? fileURLToPath(p) : resolve(p));
-    const fromFile = this.opts.wrangler === undefined ? null : loadWrangler(path(this.opts.wrangler));
-    const main = this.opts.main !== undefined ? path(this.opts.main) : fromFile?.main;
-    if (main === undefined) throw new SystemFailure("defect", "cloudflare() needs wrangler (a wrangler.toml) or main");
-    this.config = {
+    const main = this.mainOption();
+    const fromFile = this.opts.wrangler === undefined ? null : loadWrangler(path(this.opts.wrangler), main === undefined ? undefined : { main });
+    const resolvedMain = main ?? fromFile?.main;
+    if (resolvedMain === undefined) throw new SystemFailure("defect", "cloudflare() needs wrangler (a wrangler.toml) or main");
+    const durableObjects = [...(fromFile?.durableObjects ?? []), ...(this.opts.bindings ?? [])];
+    const dup = duplicateBindingName([
+      ...durableObjects.map((b) => b.name),
+      ...(fromFile?.kvNamespaces ?? []).map((b) => b.binding),
+      ...(fromFile?.d1Databases ?? []).map((b) => b.binding),
+      ...(fromFile?.queueProducers ?? []).map((b) => b.binding),
+      ...(fromFile?.services ?? []).map((b) => b.binding),
+    ]);
+    if (dup !== null) throw new SystemFailure("defect", `binding ${dup} is declared twice`);
+    return {
       name: fromFile?.name ?? null,
-      main,
-      durableObjects: [...(fromFile?.durableObjects ?? []), ...(this.opts.bindings ?? [])],
+      main: resolvedMain,
+      durableObjects,
       vars: fromFile?.vars ?? {},
       kvNamespaces: fromFile?.kvNamespaces ?? [],
       d1Databases: fromFile?.d1Databases ?? [],
@@ -478,10 +517,19 @@ export class CloudflarePlatform implements PlatformAdapter {
       compatibilityDate: fromFile?.compatibilityDate ?? null,
       compatibilityFlags: fromFile?.compatibilityFlags ?? [],
     };
-    return this.config;
   }
 
   async open(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void> {
+    try {
+      await this.openTrial(req, runtime, clock);
+    } catch (err) {
+      if (this.trial !== null) await this.close();
+      else (runtime as { uninstall?: () => void }).uninstall?.();
+      throw err;
+    }
+  }
+
+  private async openTrial(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void> {
     const cfg = this.wrangler;
     for (const cls of Object.keys(this.opts.durableObjects ?? {})) {
       if (!(runtime instanceof EffectRuntimeAdapter)) throw new SystemFailure("defect", `class ${cls} is wired as Effect, which needs the effect() runtime`);
@@ -551,39 +599,34 @@ export class CloudflarePlatform implements PlatformAdapter {
     };
     this.trial = t;
     installPlatformGlobals(() => t.clock.nowNs());
-    try {
-      t.worker = this.newWire(t, this.workerNode);
-      if (runtime instanceof EffectRuntimeAdapter) runtime.attach(this.workerNode);
-      // T73 & #13: Enter the worker node context BEFORE evaluating opts.env(ctx) so Date/Math.random/crypto
-      // inside env() read the trial's virtual clock and seed instead of real OS time/entropy.
-      if (this.opts.env !== undefined) {
-        if (runtime instanceof EffectRuntimeAdapter) {
-          t.extraEnv = await runtime.within(this.workerNode, async () => this.opts.env!(ctx));
-        } else {
-          const envRan = await t.runtime.run(this.workerNode, () => this.opts.env!(ctx), t.clock.nowNs());
-          t.extraEnv = envRan.done ? envRan.value : await envRan.result;
-        }
+    t.worker = this.newWire(t, this.workerNode);
+    if (runtime instanceof EffectRuntimeAdapter) runtime.attach(this.workerNode);
+    // T73 & #13: Enter the worker node context BEFORE evaluating opts.env(ctx) so Date/Math.random/crypto
+    // inside env() read the trial's virtual clock and seed instead of real OS time/entropy.
+    if (this.opts.env !== undefined) {
+      if (runtime instanceof EffectRuntimeAdapter) {
+        t.extraEnv = await runtime.within(this.workerNode, async () => this.opts.env!(ctx));
+      } else {
+        const envRan = await t.runtime.run(this.workerNode, () => this.opts.env!(ctx), t.clock.nowNs());
+        t.extraEnv = envRan.done ? envRan.value : await envRan.result;
       }
-      const mod = await this.isolate(t, "worker");
-      // Traffic the module's top level started (refused: workerd allows no I/O in global scope).
-      this.raiseFailures(t);
-      for (const b of cfg.durableObjects) {
-        if (typeof mod[b.className] !== "function") throw new SystemFailure("defect", `binding ${b.name}: ${cfg.main} exports no class ${b.className}`);
-      }
-      for (const b of cfg.kvNamespaces) t.kv.set(b.binding, new KvStore(b.binding, join(req.dataDir, "kv", `${encodeURIComponent(b.binding)}.sqlite`), this.opts.fsync === true));
-      for (const b of cfg.d1Databases) {
-        const path = join(req.dataDir, "d1", `${encodeURIComponent(b.binding)}.sqlite`);
-        t.d1.set(b.binding, new D1Store(b.binding, path, this.sqlEnv(t, `d1:${b.binding}`), this.opts.fsync === true));
-      }
-      t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
-      if (req.restart) {
-        this.restoreUniqueCounter(t);
-        this.loadDelayed(t);
-        this.rescan(t);
-      }
-    } catch (err) {
-      await this.close();
-      throw err;
+    }
+    const mod = await this.isolate(t, "worker");
+    // Traffic the module's top level started (refused: workerd allows no I/O in global scope).
+    this.raiseFailures(t);
+    for (const b of cfg.durableObjects) {
+      if (typeof mod[b.className] !== "function") throw new SystemFailure("defect", `binding ${b.name}: ${cfg.main} exports no class ${b.className}`);
+    }
+    for (const b of cfg.kvNamespaces) t.kv.set(b.binding, new KvStore(b.binding, join(req.dataDir, "kv", `${encodeURIComponent(b.binding)}.sqlite`), this.opts.fsync === true));
+    for (const b of cfg.d1Databases) {
+      const path = join(req.dataDir, "d1", `${encodeURIComponent(b.binding)}.sqlite`);
+      t.d1.set(b.binding, new D1Store(b.binding, path, this.sqlEnv(t, `d1:${b.binding}`), this.opts.fsync === true));
+    }
+    t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
+    if (req.restart) {
+      this.restoreUniqueCounter(t);
+      this.loadDelayed(t);
+      this.rescan(t);
     }
   }
 
@@ -750,7 +793,19 @@ export class CloudflarePlatform implements PlatformAdapter {
         d.inbox.push({ id: d.nextEvent++, kind: "request", msg: item, label: `gate do:${d.className}/*: ${method} ${pathPattern(item.url)}` });
       } else if (d.sockets.has(item.conn)) {
         const sock = d.sockets.get(item.conn)!;
-        if (sock.live === true) {
+        if (item.kind === "ws-ping") {
+          if (item.from === sock.peer && sock.closing !== true && sock.answering === undefined) {
+            this.doSend(t, d, {
+              conn: sock.conn,
+              from: d.name,
+              to: sock.peer,
+              kind: "ws-pong",
+              ...(item.body === undefined ? {} : { body: item.body }),
+            });
+          }
+        } else if (item.kind === "ws-pong") {
+          // Cloudflare's WebSocket API exposes no pong event.
+        } else if (sock.live === true) {
           // A live socket's frames wait at the instance's gate like any other input, then run on it.
           this.liveSocketEvent(d, item);
         } else {
@@ -1582,7 +1637,9 @@ export class CloudflarePlatform implements PlatformAdapter {
     const link = t.wsLinks.get(item.conn)!;
     const base = { conn: link.conn, from: this.workerNode, to: link.peer };
     if (item.kind === "ws-message") t.out.push({ ...base, kind: "ws-message", body: item.body });
-    else if (item.kind === "ws-close" || item.kind === "reset") {
+    else if (item.kind === "ws-ping" || item.kind === "ws-pong") {
+      t.out.push({ ...base, kind: item.kind, ...(item.body === undefined ? {} : { body: item.body }) });
+    } else if (item.kind === "ws-close" || item.kind === "reset") {
       // A close goes on and the other side answers it: the link ends once both sides closed.
       link.closed = true;
       if (item.kind === "reset" || t.wsLinks.get(link.conn)?.closed === true) {
@@ -2393,13 +2450,19 @@ export interface CloudflareHost {
 export function cloudflare(opts: CloudflareOptions): CloudflareHost {
   const runtime = opts.runtime ?? builtins();
   const platform = new CloudflarePlatform(opts);
+  let dynamic: string[] = [];
+  try {
+    dynamic = [...new Set(platform.wrangler.durableObjects.map((b) => `do:${b.className}/*`))];
+  } catch {
+    // A bad wrangler file or options fails each open() as a defect; the host can still be described.
+  }
   return {
     kind: "tear-cloudflare",
     platform: () => platform,
     adapter: platform,
     runtime,
     nodes: [platform.workerNode],
-    dynamic: [...new Set(platform.wrangler.durableObjects.map((b) => `do:${b.className}/*`))],
+    dynamic,
     // On every runtime: the Worker's static `import { randomUUID } from "node:crypto"` (or
     // `node:net`, `node:child_process`) binds the built-ins for good on first import, so they're
     // wrapped before anything loads: seeded on a patching runtime, watched on a pure one.

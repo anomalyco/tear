@@ -247,6 +247,18 @@ describe("T70: DO storage semantics", () => {
             });
             return Response.json({ outer: await s.get("outer"), nested: await s.get("nested") });
           }
+          if (url.pathname === "/txn-timer") {
+            // A write from a timer set inside transaction() waits for it: the rollback doesn't undo the write.
+            let late: Promise<void> | undefined;
+            await s.transaction(async (txn: any) => {
+              setTimeout(() => { late = s.put("late", 30); }, 0);
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
+              await txn.put("undone", 40);
+              txn.rollback();
+            });
+            await late;
+            return Response.json({ late: await s.get("late"), undone: (await s.get("undone")) ?? null });
+          }
           return new Response("404", { status: 404 });
         }
       }
@@ -277,6 +289,10 @@ describe("T70: DO storage semantics", () => {
       const c3 = rig.send("/txn-outer");
       await rig.run();
       expect(JSON.parse(rig.response(c3)!.text)).toEqual({ outer: 10, nested: 20 });
+
+      const c4 = rig.send("/txn-timer");
+      await rig.run();
+      expect(JSON.parse(rig.response(c4)!.text)).toEqual({ late: 30, undone: null });
     } finally {
       await rig.close();
       rmSync(dir, { recursive: true, force: true });

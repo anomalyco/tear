@@ -5,12 +5,11 @@
  * Pure Node built-ins + shared `hooks.ts` / `BuiltinsRuntime` / `virtualTrialClock` — runs
  * natively under both Node 26 TypeScript stripping and Bun.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { BuiltinsRuntime } from "../builtins/runtime.ts";
-import { type SavedScheduleState, withoutGate } from "../builtins/async-boundary.ts";
+import { type SavedScheduleState, tearStorage, withoutGate } from "../builtins/async-boundary.ts";
 import { StepScheduler } from "../schedule.ts";
 import type { Schedule } from "../system/contract.ts";
 import {
@@ -36,7 +35,7 @@ import { raw } from "../system/raw.ts";
 import { type Host, type Test, TestFailure } from "../test.ts";
 import type { OpenCall } from "../system/protocol.ts";
 import { type VirtualTrialClock, virtualTrialClock } from "../virtual-clock.ts";
-import { type DstTestSession, type OpenTestOptions, openTest as openTestWithController } from "./host.ts";
+import { type ActOptions, type DstTestSession, type OpenTestOptions, openTest as openTestWithController } from "./host.ts";
 import { decodeOpenCallBody } from "./body.ts";
 import { fnv1a64 } from "./launcher.ts";
 import {
@@ -48,6 +47,7 @@ import {
   type StandinReply,
   type StandinSpec,
   createStandin,
+  isOpenRequest,
 } from "./standin.ts";
 import type {
   ServiceReplySpec,
@@ -65,7 +65,7 @@ import {
 
 export { attachRealm, type HookOptions, type TimerKind };
 export type { Schedule };
-export { type DstTestSession, type OpenTestOptions, TestFailure };
+export { type ActOptions, type DstTestSession, type OpenTestOptions, TestFailure };
 export type {
   DstStandin,
   DstSystemSession,
@@ -113,7 +113,7 @@ const MAX_U64_NS = (1n << 64n) - 1n;
 const MAX_EPOCH_MS = 18_446_744_073_709;
 const TEST_NODE = "app";
 const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
-const scheduleScopeStorage = new AsyncLocalStorage<symbol>();
+const scheduleScopeStorage = tearStorage<symbol>("dst.withSchedule");
 
 export interface InitDstWorkerOptions {
   readonly suiteSeed?: bigint;
@@ -798,19 +798,22 @@ export class DstController {
     };
   }
 
-  /** @internal Runs a `clock: "virtual"` host callback through `BuiltinsRuntime.run()`, draining 0ms timers, setImmediate, and localIo. */
-  async _runVirtual<A>(invoke: () => A | Promise<A>): Promise<A> {
+  /** @internal Runs a `clock: "virtual"` host callback through `BuiltinsRuntime.run()` on the host's own random stream, draining 0ms timers, setImmediate, and localIo. */
+  async _runVirtual<A>(host: string, invoke: () => A | Promise<A>): Promise<A> {
     const active = this.requireActiveTest();
+    active.runtime.drawAs(TEST_NODE, host);
     const ran = await active.runtime.run(TEST_NODE, invoke, active.trial.clock.nowNs());
     if (ran.done) return ran.value;
     const val = await ran.result;
+    active.runtime.drawAs(TEST_NODE, host);
     const tail = await active.runtime.run(TEST_NODE, () => val, active.trial.clock.nowNs());
     return tail.done ? tail.value : await tail.result;
   }
 
-  /** @internal Runs a `clock: "virtual"` host `observe()` through `BuiltinsRuntime.observe()` without firing already-due future timers. */
-  async _observeVirtual<A>(invoke: () => A | Promise<A>): Promise<A> {
+  /** @internal Runs a `clock: "virtual"` host `observe()` through `BuiltinsRuntime.observe()` on the host's own random stream, without firing already-due future timers. */
+  async _observeVirtual<A>(host: string, invoke: () => A | Promise<A>): Promise<A> {
     const active = this.requireActiveTest();
+    active.runtime.drawAs(TEST_NODE, host);
     const ran = await active.runtime.observe(TEST_NODE, invoke, active.trial.clock.nowNs());
     return ran.done ? ran.value : await ran.result;
   }
@@ -834,6 +837,7 @@ export class DstController {
     const out: OpenCall[] = [];
     for (const standin of this.standins) {
       standin.requests.forEach((request, i) => {
+        if (!isOpenRequest(request)) return;
         const headers: Record<string, string | string[]> = {};
         for (const [name, value] of Object.entries(request.headers)) {
           if (value !== undefined) headers[name] = value;

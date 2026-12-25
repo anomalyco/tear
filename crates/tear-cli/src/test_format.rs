@@ -472,8 +472,12 @@ pub fn failure_lines(f: &GuidedFailure, command: &str) -> Vec<String> {
             phase,
             message,
             step,
+            stack,
         } => {
             lines.push(format!("    {phase} error {}: {message}", at(*step)));
+            if let Some(stack) = stack {
+                lines.extend(stack.lines().map(|l| format!("      {}", l.trim())));
+            }
         }
     }
     if f.unshrunk_steps > f.steps.len() {
@@ -996,6 +1000,55 @@ mod tests {
         assert!(
             lines.contains(&"    at /b: expected (missing), observed null".to_owned()),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn failure_lines_prints_error_stack_when_present() {
+        let make = |stack: Option<&str>| GuidedFailure {
+            seed: 1,
+            kind: GuidedFailureKind::Error {
+                step: Some(0),
+                phase: "act".to_owned(),
+                message: "boom".to_owned(),
+                stack: stack.map(str::to_owned),
+            },
+            origin: FailureOrigin {
+                property: "t".to_owned(),
+                operator: "error:act".to_owned(),
+                verdict: "error".to_owned(),
+            },
+            steps: Vec::new(),
+            replay_token: "tpbt1_demo".to_owned(),
+            unshrunk_steps: 0,
+            shrink_trials: 0,
+            run_index: 0,
+            step: Some(0),
+            elapsed_ms: 0,
+        };
+        let with_stack = failure_lines(
+            &make(Some(
+                "  at boom (app/test.ts:4:7)\n  at run (app/test.ts:9:3)",
+            )),
+            "tear test t --replay tpbt1_demo",
+        );
+        assert_eq!(
+            with_stack[..4],
+            vec![
+                "  failed: error:act (error)".to_owned(),
+                "    act error at step 1: boom".to_owned(),
+                "      at boom (app/test.ts:4:7)".to_owned(),
+                "      at run (app/test.ts:9:3)".to_owned(),
+            ]
+        );
+        let without_stack = failure_lines(&make(None), "tear test t --replay tpbt1_demo");
+        assert_eq!(
+            without_stack[..3],
+            vec![
+                "  failed: error:act (error)".to_owned(),
+                "    act error at step 1: boom".to_owned(),
+                "  steps:".to_owned(),
+            ]
         );
     }
 }

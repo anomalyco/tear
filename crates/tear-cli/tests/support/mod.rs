@@ -11,11 +11,13 @@ pub mod fixtures {
     pub const CAUSE: &str = include_str!("../fixtures/tests/cause.tear.ts");
     pub const LABEL: &str = include_str!("../fixtures/tests/label.tear.ts");
     pub const SERVICE_EXPORT: &str = include_str!("../fixtures/tests/service-export.tear.ts");
+    pub const JITTER: &str = include_str!("../fixtures/tests/jitter.tear.ts");
     pub const KEEPGOING: &str = include_str!("../fixtures/tests/keepgoing.tear.ts");
     pub const MASKS: &str = include_str!("../fixtures/tests/masks.tear.ts");
     pub const CONCURRENCY: &str = include_str!("../fixtures/tests/concurrency.tear.ts");
     pub const LIST: &str = include_str!("../fixtures/tests/list.tear.ts");
     pub const RECORDING: &str = include_str!("../fixtures/tests/recording.tear.ts");
+    pub const DB_ORDER: &str = include_str!("../fixtures/tests/db-order.tear.ts");
     pub const DRIFT: &str = include_str!("../fixtures/tests/drift.tear.ts");
     pub const EXPLORE: &str = include_str!("../fixtures/tests/explore.tear.ts");
     pub const COMPONENT: &str = include_str!("../fixtures/component/counter.tear.tsx");
@@ -284,7 +286,7 @@ const TS_SHIMS: &str = r#"declare module "@anomaly/tear/dst" {
     readonly hosts: Record<string, TestHost>;
   }
   export interface DstSession {
-    act(action: unknown): Promise<unknown>;
+    act(action: unknown, opts?: { deliver?: () => void | Promise<void> }): Promise<unknown>;
     round(actions: readonly unknown[]): Promise<unknown[]>;
     check(): Promise<void>;
     observe(): Promise<unknown>;

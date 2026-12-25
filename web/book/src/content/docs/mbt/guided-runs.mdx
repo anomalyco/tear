@@ -39,7 +39,7 @@ FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 28/30 passe
   …
 ```
 
-- **`--max-steps N`** caps a trial. Without it, a test's own `maxSteps` is used, else 32. `N` can be at most 16384, the most steps a replay token holds; a larger value is a usage error (exit 3).
+- **`--max-steps N`** caps a trial. Without it, a test's own `maxSteps` is used, else 32. `--max-steps 0` is the same as leaving it out, for a system too (whose default is its `maxSteps`, else 12). `N` can be at most 16384, the most steps a replay token holds; a larger value is a usage error (exit 3).
 - **`--seed S`** and **`--seeds`** are mutually exclusive.
 
 The seed decides every random draw: which choice at each step, the generated action values, and the scheduling decisions when `--schedule` is on.
@@ -49,7 +49,7 @@ The seed decides every random draw: which choice at each step, the generated act
 A step's action is drawn from the list `choices` returns for that state, by weight. Three things shape the odds without changing what's legal:
 
 - **Choice weights.** `choice(action, 3)` weighs an exact action; `generated("note", g.alphanumeric(), { weight: 10 })` weighs a generated one. The default is 1.
-- **`--weight KEY=N`** multiplies every choice whose action tag or generated-choice name matches `KEY` (repeatable). `N=0` means "only when nothing else is offered". A node action's tag is `<route>/<kind>` (`client/esc`, `llm/chunk`); a local host's action tag is its `op`/`kind`/`type`, or its variant name.
+- **`--weight KEY=N`** multiplies every choice whose action tag or generated-choice name matches `KEY` (repeatable). `N=0` means "only when nothing else is offered". `N` can be at most 4294967295; a larger value is a usage error (exit 3). A node action's tag is `<route>/<kind>` (`client/esc`, `llm/chunk`); a local host's action tag is its `op`/`kind`/`type`, or its variant name.
 - **Empty choices end the trial.** A `choices` list that is empty means the test is done; the trial passes.
 
 There is no novelty mode, no choice subsets and no start prefix. If you want a specific sequence, replay a token, use `tear export` for a regression, or make the choices depend on the state.

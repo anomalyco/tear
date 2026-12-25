@@ -7,6 +7,7 @@ import {
   errorMessageOf,
   extractFailureOrigin,
 } from "./context.ts";
+import { copyShared } from "./copy.ts";
 import { type CoverageResult, validateCoverage } from "./coverage.ts";
 import { FailureFile, resolveFailureDir } from "./failure-db.ts";
 import {
@@ -17,7 +18,7 @@ import {
 } from "./profile.ts";
 import { type HealthCheckCode, HealthCheckError, PropertyFailureError } from "./report.ts";
 import { type PropertyReport, failureSummary } from "./run-report.ts";
-import { ChoiceSource, FilterRejectedError, OverrunAbortError } from "./source.ts";
+import { ChoiceSource, FilterRejectedError, OverrunAbortError, sameChoices } from "./source.ts";
 import { claimReplayToken } from "./replay-scope.ts";
 import { ChoiceRng } from "../core/prng.ts";
 import { TokenDecodeError } from "../core/token.ts";
@@ -77,6 +78,12 @@ function callProperty<Args extends unknown[]>(
   });
 }
 
+/** A pinned example's arguments for one trial, with the references between them kept. */
+function copyArgs<Args extends unknown[]>(args: Args): Args {
+  const seen = new Map<object, unknown>();
+  return args.map((a) => copyShared(a, seen)) as Args;
+}
+
 const NO_WORDS = new BigUint64Array(0);
 
 /**
@@ -87,9 +94,13 @@ const NO_WORDS = new BigUint64Array(0);
 class PropertyDriver<Args extends unknown[]> {
   private readonly run: CoreRun;
   private readonly file: FailureFile;
-  /** Failing trials' arguments and errors; the core refers to them by index. */
-  private readonly kept: { readonly args: Args; readonly error: unknown }[] = [];
+  /** Failing trials' arguments, choices (none for an example) and errors; the core refers to them by index. */
+  private readonly kept: { readonly args: Args; readonly src: ChoiceSource | null; readonly error: unknown }[] = [];
+  /** This run's copies of the constants it draws. */
+  private readonly snapshots = new WeakMap<object, unknown>();
   private usageError: unknown = undefined;
+  /** Failing trials that drew their arguments: the failure found, its confirmation, then shrink candidates. */
+  private drawnFailures = 0;
   private readonly t0 = performance.now();
   private readonly spec: PlainPropertySpec<Args>;
   private readonly cfg: ResolvedRunConfig;
@@ -185,16 +196,26 @@ class PropertyDriver<Args extends unknown[]> {
         c.kind === "explore"
           ? ChoiceSource.forExploration(new ChoiceRng(c.seed, c.words, c.next), true)
           : ChoiceSource.forReplay(c.atoms, c.fallback === null ? null : new ChoiceRng(c.fallback));
+      src.snapshots = this.snapshots;
       try {
         args = drawAllArgs<Args>(this.spec.gens, src);
       } catch (err) {
         if (err instanceof FilterRejectedError) return this.report(src, null, { kind: "filtered" }, startedMs);
         if (err instanceof OverrunAbortError) return this.report(src, null, { kind: "tooLarge" }, startedMs);
+        // A confirmed failure is being shrunk: a candidate that can't be drawn isn't a simpler failure.
+        if (this.drawnFailures > 1) return this.report(src, null, { kind: "filtered" }, startedMs);
+        // Exploration and targeting draw from the seed; a saved or explicit replay doesn't.
+        if (c.kind === "explore" || c.fallback !== null) {
+          throw new Error(
+            `Generator threw: ${errorMessageOf(err)}\n  Replay seed:      PBT_SEED=${this.cfg.seed} ${this.cfg.testCommand}`,
+            { cause: err },
+          );
+        }
         throw err;
       }
     }
     const cx = new TrialContextImpl();
-    const res = callProperty(this.spec.fn, args, cx);
+    const res = callProperty(this.spec.fn, src === null ? copyArgs(args) : args, cx);
     if (res instanceof Promise) return res.then((r) => this.called(r, args, src, cx, startedMs));
     this.called(res, args, src, cx, startedMs);
   }
@@ -209,7 +230,8 @@ class PropertyDriver<Args extends unknown[]> {
       this.usageError = res.error;
       outcome = { kind: "usage", message: res.error.message };
     } else {
-      const value = this.kept.push({ args, error: res.error }) - 1;
+      if (src !== null) this.drawnFailures += 1;
+      const value = this.kept.push({ args, src, error: res.error }) - 1;
       outcome = {
         kind: "failed",
         origin: extractFailureOrigin(res.error, this.cfg.propertyId),
@@ -258,6 +280,23 @@ class PropertyDriver<Args extends unknown[]> {
     throw err;
   }
 
+  /**
+   * The arguments a failing trial's body was given, drawn again from its choices as `regenerate`
+   * does: the body may have changed the ones it ran with. Generators that don't repeat their
+   * choices can't rebuild the value, so those keep the arguments they have.
+   */
+  private givenArgs({ args, src }: { readonly args: Args; readonly src: ChoiceSource | null }): Args {
+    if (src === null) return args;
+    try {
+      const again = ChoiceSource.forReplay(src.words());
+      again.snapshots = this.snapshots;
+      const given = drawAllArgs<Args>(this.spec.gens, again);
+      return sameChoices(src.words(), again.words()) ? given : args;
+    } catch {
+      return args;
+    }
+  }
+
   private failureError(f: CoreFailure): unknown {
     if (f.kind === "usage") {
       if (f.label === "InvalidReplayToken") return new TokenDecodeError(f.message);
@@ -272,7 +311,7 @@ class PropertyDriver<Args extends unknown[]> {
       propertyTitle: cfg.propertyTitle,
       verdictLabel: f.label,
       seed: f.seed,
-      minimalArgs: kept?.args ?? example?.args,
+      minimalArgs: kept === undefined ? example?.args : this.givenArgs(kept),
       savedPath: f.savedTo,
       token: f.token,
       testCommand: cfg.testCommand,
@@ -303,7 +342,7 @@ class PropertyDriver<Args extends unknown[]> {
           f.example !== null ? "Explicit example #" + String(f.example + 1) + " failed: " + f.message : f.message,
         secondaryFailures: f.secondary.map((s) => ({
           origin: s.origin,
-          minimalArgs: this.kept[s.value]!.args,
+          minimalArgs: this.givenArgs(this.kept[s.value]!),
           token: s.token,
           errorMessage: s.message,
         })),

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   type HostTestFn,
   PropertyFailureError,
@@ -8,6 +9,7 @@ import {
   property,
 } from "@tear/pbt";
 import { createNodePropTest, type NodeTestFn, type NodeTestOptions } from "@tear/pbt/node";
+import { replayCommandPath } from "../src/adapters/shared.ts";
 
 type Registration = {
   readonly name: string;
@@ -151,7 +153,7 @@ describe("@tear/pbt/node adapter and the public createPropTest", () => {
     expect(error).toBeInstanceOf(PropertyFailureError);
     const failure = error as PropertyFailureError;
     expect(failure.minimalArgs).toEqual([25]);
-    expect(failure.message).toContain("node --test --test-name-pattern 'shrunk-node-failure$'");
+    expect(failure.message).toContain("node --test --test-name-pattern='shrunk-node-failure$'");
     expect(failure.message).toContain("PBT_REPLAY=tpbt2_");
   });
 });
@@ -195,7 +197,7 @@ describe("node replay commands name the file and its loader flags", () => {
     });
     expect(command).toBe(
       "node --import 'tsx' --experimental-transform-types --test " +
-        "--test-name-pattern 'named$' 'checks/rates.node.ts'",
+        "--test-name-pattern='named$' 'checks/rates.node.ts'",
     );
   });
 
@@ -205,7 +207,7 @@ describe("node replay commands name the file and its loader flags", () => {
       execArgv: () => [],
     });
     expect(command).toBe(
-      "node --test --test-name-pattern 'named$' '/work/app/checks/rates.node.ts'",
+      "node --test --test-name-pattern='named$' '/work/app/checks/rates.node.ts'",
     );
   });
 
@@ -214,6 +216,51 @@ describe("node replay commands name the file and its loader flags", () => {
       testFile: () => undefined,
       execArgv: () => [],
     });
-    expect(command).toBe("node --test --test-name-pattern 'named$'");
+    expect(command).toBe("node --test --test-name-pattern='named$'");
+  });
+
+  test("without a node:test filePath, only a single file argument is named", async () => {
+    const savedArgv = process.argv;
+    const existing = fileURLToPath(new URL("./fixtures/replay/node-file.ts", import.meta.url));
+    const commandFor = async (
+      argv: readonly string[],
+      context?: { readonly filePath?: string },
+    ): Promise<string> => {
+      process.argv = [...argv];
+      const { test: nodeTest, registered } = captureNodeTest();
+      const propTest = createNodePropTest(nodeTest, { execArgv: () => [] });
+      propTest(
+        "named",
+        { seed: 7n, maxRuns: 1, failureDir: "none" },
+        property(gen.bool(), () => {
+          throw new Error("always fails");
+        }),
+      );
+      const run = registered[0]!.fn as (t?: { readonly filePath?: string }) => Promise<void>;
+      const error = await run(context).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(PropertyFailureError);
+      return (error as PropertyFailureError).details.testCommand;
+    };
+
+    try {
+      expect(await commandFor(["node", existing])).toBe(
+        "node --test --test-name-pattern='named$' " + replayCommandPath(existing),
+      );
+      expect(await commandFor(["node", existing, existing])).toBe(
+        "node --test --test-name-pattern='named$'",
+      );
+      expect(await commandFor(["node", "*.node.ts"])).toBe(
+        "node --test --test-name-pattern='named$'",
+      );
+      expect(await commandFor(["node"])).toBe("node --test --test-name-pattern='named$'");
+      expect(
+        await commandFor(["node", existing], { filePath: "/work/app/test/second.node.ts" }),
+      ).toBe("node --test --test-name-pattern='named$' '/work/app/test/second.node.ts'");
+    } finally {
+      process.argv = savedArgv;
+    }
   });
 });

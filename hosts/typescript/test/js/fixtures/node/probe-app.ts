@@ -2,6 +2,7 @@
  * A plain Node.js app (no tear imports): each probe uses one of Node's APIs the way an app would,
  * statically imported as ESM or through `require`.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -53,6 +54,66 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
         (err: unknown) => log.push(["fetch failed", String(err)]),
       );
       return "sent";
+    },
+    "async context": () => {
+      const store = new AsyncLocalStorage<string>();
+      const note = (what: string) => log.push([what, store.getStore()]);
+      store.run("set", () => {
+        setImmediate(() => note("immediate"));
+        setTimeout(() => note("timeout"), 5);
+      });
+      const signal = store.run("made", () => AbortSignal.timeout(5));
+      store.run("listening", () =>
+        signal.addEventListener("abort", () => {
+          note("abort");
+          queueMicrotask(() => note("after abort"));
+        }),
+      );
+      return null;
+    },
+    "port context": async () => {
+      const store = new AsyncLocalStorage<string>();
+      const heard: unknown[] = [];
+      const turn = () => new Promise((r) => setImmediate(r));
+      const { port1, port2 } = store.run("made", () => new MessageChannel());
+      const none = new MessageChannel();
+      store.run("listening", () => {
+        port1.onmessage = () => heard.push(["port1", store.getStore()]);
+        none.port2.onmessage = () => heard.push(["made in none", store.getStore() ?? null]);
+      });
+      await store.run("posting", async () => {
+        port2.postMessage(1);
+        none.port1.postMessage(1);
+        port1.postMessage("early");
+        await turn();
+      });
+      store.run("listening", () =>
+        port2.addEventListener("message", () => {
+          heard.push(["port2", store.getStore()]);
+          queueMicrotask(() => heard.push(["after port2", store.getStore()]));
+          store.enterWith("entered");
+        }),
+      );
+      port1.postMessage("late");
+      await turn();
+      return heard;
+    },
+    "stream transfer": () => {
+      try {
+        const stream = new ReadableStream();
+        new MessageChannel().port1.postMessage(stream, [stream as unknown as ArrayBuffer]);
+        return "transferred";
+      } catch (err) {
+        return `caught ${(err as Error).name}`;
+      }
+    },
+    "blob reads": async () => {
+      await writeFile(file, "kept");
+      const [blob] = await Promise.all([fs.openAsBlob(file), fs.openAsBlob(file)]);
+      const order: string[] = [];
+      const read = async (what: string, from: Blob) => order.push(`${what}: ${await from.text()}`);
+      await Promise.all([read("file", blob), read("slice", blob.slice(1)), read("made", new Blob([blob, "!"]))]);
+      return order;
     },
     ws: () => {
       const required = require("ws") as typeof WebSocketDefault & { WebSocketServer: unknown };
