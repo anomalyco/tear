@@ -32,7 +32,7 @@ import {
   tearShm,
 } from "../system/tear-shm.ts";
 import { raw } from "../system/raw.ts";
-import { type Host, type Test, TestFailure } from "../test.ts";
+import { type Host, isTestFailure, type Test, TestFailure } from "../test.ts";
 import type { OpenCall } from "../system/protocol.ts";
 import { type VirtualTrialClock, virtualTrialClock } from "../virtual-clock.ts";
 import { type ActOptions, type DstTestSession, type OpenTestOptions, openTest as openTestWithController } from "./host.ts";
@@ -906,9 +906,7 @@ async function expectKnownBug(name: string, fn: () => unknown): Promise<void> {
   try {
     await fn();
   } catch (error) {
-    // Not `instanceof`, because in Jest the error can come from another realm.
-    const failure = (error as Partial<TestFailure> | null | undefined)?.failure;
-    if (failure?.knownBug === true && failure.name === name) return;
+    if (isTestFailure(error) && error.failure.knownBug === true && error.failure.name === name) return;
     throw error;
   }
   throw new Error(`known bug ${name} no longer happens here: if it's fixed, remove its knownBug() call and export this test again`);

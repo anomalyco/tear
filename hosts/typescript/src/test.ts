@@ -326,6 +326,17 @@ export class TestFailure extends Error {
   }
 }
 
+/** Whether err is a TestFailure, from any realm: in Jest the test's own is another class. */
+export function isTestFailure(err: unknown): err is TestFailure {
+  try {
+    if (err instanceof TestFailure) return true;
+    const { name, failure } = err as Partial<TestFailure>;
+    return name === "TestFailure" && typeof failure === "object" && failure !== null;
+  } catch {
+    return false;
+  }
+}
+
 const MAX_PREVIEW = 2_000;
 
 /** A value as a failure message shows it: compact, and never longer than a screenful. */
@@ -567,13 +578,13 @@ class Failed extends Error {
 
 /** err with phase, when it doesn't name one already. */
 function phased(err: unknown, phase: string): unknown {
-  if (err instanceof TestFailure && err.phase === undefined) {
+  if (isTestFailure(err) && err.phase === undefined) {
     const out = new TestFailure(err.failure, phase);
     out.stack = err.stack;
     return out;
   }
   if (err instanceof Failed && err.phase === undefined) return new Failed(err.kind, err.message, phase);
-  if (err instanceof TestFailure || err instanceof Failed || err instanceof Phased) return err;
+  if (isTestFailure(err) || err instanceof Failed || err instanceof Phased) return err;
   return new Phased(err, phase);
 }
 
@@ -1716,7 +1727,7 @@ export class LocalTrial {
   }
 
   private named(err: unknown, phase: string, tag?: string): unknown {
-    if (err instanceof TestFailure && err.failure.name === undefined) {
+    if (isTestFailure(err) && err.failure.name === undefined) {
       return new TestFailure({ ...err.failure, name: tag ?? phase }, err.phase);
     }
     return err;
@@ -1739,7 +1750,7 @@ function errorMessage(err: unknown): string {
 function failureOf(err: unknown): SystemError {
   try {
     if (err instanceof Phased) return { ...failureOf(err.inner), phase: err.phase };
-    if (err instanceof TestFailure) {
+    if (isTestFailure(err)) {
       const stack = thrownStack(err);
       return {
         kind: "assert",
@@ -1763,7 +1774,7 @@ function failureOf(err: unknown): SystemError {
 function replyFailure(err: unknown, sent: Sent, tag: string): unknown {
   if (err instanceof Failed && (err.message === "collect is only available in check" || err.message.startsWith("collect: "))) return err;
   const prefix = "reply to " + sent.host + "/" + tag + " (sent in step " + sent.step + "): ";
-  if (err instanceof TestFailure) {
+  if (isTestFailure(err)) {
     return new TestFailure({ ...err.failure, name: err.failure.name ?? tag, message: prefix + err.failure.message });
   }
   if (err instanceof Failed) return new Failed(err.kind, prefix + err.message);

@@ -228,10 +228,8 @@ fn exported_system_checks_for_unfinished_sends() {
 #[test]
 fn a_system_test_exported_from_a_known_bug_passes_until_it_is_fixed() {
     let project = Project::new();
-    project.install(
-        "hosts/seat.ts",
-        include_str!("fixtures/systems-pending/hosts/seat.ts"),
-    );
+    let host = include_str!("fixtures/systems-pending/hosts/seat.ts");
+    project.install("hosts/seat.ts", host);
     // The payment is still pending when the bug ends the run, which `tear test` accepts.
     let seat = include_str!("fixtures/systems-pending/seat.system.ts")
         .replace("links: {},", "links: {}, horizonMs: 0,")
@@ -243,21 +241,36 @@ fn a_system_test_exported_from_a_known_bug_passes_until_it_is_fixed() {
     install("function late(phase: number) { if (phase > 0) knownBug(\"late\"); }");
     let rep = json(&project.tear(&["test", "seat.system.ts", "--runs", "1"]), 0);
     assert_eq!(rep["maskedBugs"]["late"], 1, "{rep}");
-    let export = json(
-        &project.tear(&[
-            "export",
-            "seat.system.ts",
-            "--replay",
-            rep["lastToken"].as_str().unwrap(),
-            "--out",
-            "known.test.ts",
-        ]),
+    let token = rep["lastToken"].as_str().unwrap();
+    let export = ["export", "seat.system.ts", "--replay", token];
+    let out = json(
+        &project.tear(&[&export[..], &["--out", "known.test.ts"]].concat()),
         0,
     );
-    assert_eq!(export["reproducedFailure"], false, "{export}");
+    assert_eq!(out["reproducedFailure"], false, "{out}");
     let run = project.bun("known.test.ts");
     assert_eq!(run.status.code(), Some(0), "{}", said(&run));
 
+    // With no timer the payment can never settle, and that still fails, as in `tear test`.
+    let hung = host.replace("settle === undefined ? null : now + 10_000_000n", "null");
+    assert_ne!(hung, host);
+    project.install("hosts/seat.ts", &hung);
+    let rep = json(&project.tear(&["test", "seat.system.ts", "--runs", "1"]), 1);
+    assert_eq!(
+        rep["failure"]["origin"]["operator"], "pending-act:seat:pay",
+        "{rep}"
+    );
+    let out = json(&project.tear(&export), 0);
+    assert_eq!(out["reproducedFailure"], true, "{out}");
+    let run = project.bun("known.test.ts");
+    assert_eq!(run.status.code(), Some(1), "{}", said(&run));
+    assert!(
+        said(&run).contains("pending-act:seat:pay"),
+        "{}",
+        said(&run)
+    );
+
+    project.install("hosts/seat.ts", host);
     install("function late(_phase: number) {}");
     let run = project.bun("known.test.ts");
     assert_eq!(run.status.code(), Some(1), "{}", said(&run));

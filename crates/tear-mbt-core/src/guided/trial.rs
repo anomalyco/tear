@@ -19,6 +19,8 @@ pub(crate) struct TrialRun {
     pub masked_bugs: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    /// The step a masked known bug ended; None if none did, or if it fired at boot.
+    pub masked_step: Option<usize>,
     pub failure: Option<GuidedFailureKind>,
     pub stop_batch: bool,
     /// The test's state after open, and the host's snapshot at that quiet.
@@ -39,6 +41,7 @@ impl TrialRun {
             steps: Vec::new(),
             masked_bugs: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             failure: Some(kind),
             stop_batch: false,
             boot_state: None,
@@ -81,6 +84,7 @@ pub(crate) struct Masking {
     pub masked: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    pub masked_step: Option<usize>,
     /// The trials of the batch stop here (Masks::Stop).
     pub stop: bool,
     /// A known bug ended the current trial cleanly.
@@ -138,6 +142,7 @@ impl Masking {
             }
             self.stop = self.masks == Masks::Stop;
             self.masked_clean = true;
+            self.masked_step = step;
             return None;
         }
         let info = failure_info(phase, default_name, &failure);
@@ -1059,6 +1064,7 @@ pub(crate) async fn run_single_trial(
         steps,
         masked_bugs: masking.masked,
         masked_issues: masking.masked_issues,
+        masked_step: masking.masked_step,
         failure,
         stop_batch: masking.stop,
         boot_state,

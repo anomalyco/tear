@@ -168,3 +168,21 @@ test("currentDstController() proxy is stable, supports suspend/restore with real
   await dst.advanceMs(50);
   expect(fired).toBe(true);
 });
+
+test("a known bug from any hook of a VM-realm test reaches dst.expectKnownBug()", async () => {
+  // What knownBug() throws when Jest loads the test file: TestFailure is the VM realm's own class.
+  class TestFailure extends Error {
+    name = "TestFailure";
+    failure = { name: "late", message: "known bug: late", knownBug: true };
+  }
+  const late = () => {
+    throw new TestFailure();
+  };
+  const app = { kind: "tear-host", open: () => ({}), act: () => null };
+  const base = { kind: "tear-test", id: "realm-known-bug", choices: () => [], act: (w, action) => { w.hosts.app.send(action); } };
+  for (const hooks of [{ act: late }, { reply: late }, { check: (w) => { if (w.step > 0) late(); } }, { hosts: { app: { ...app, act: late } } }]) {
+    const h = await openTest({ ...base, hosts: { app }, ...hooks });
+    await dst.expectKnownBug("late", () => h.act(null));
+    await h.close();
+  }
+});

@@ -2,9 +2,9 @@
 //! single-file component tests (tear export).
 
 use crate::export_cmd::{
-    boundary_choices_refusal, check_known_bug_step, expect_known_bug, format_ts_key,
-    format_ts_value, recorded_token_steps, relative_import_path, sanitize_line_comment,
-    token_prefix, write_stdout, ExportGenerated, ExportOpts, Runner,
+    boundary_choices_refusal, expect_known_bug, exported_known_bug, format_ts_key, format_ts_value,
+    recorded_token_steps, relative_import_path, sanitize_line_comment, token_prefix, write_stdout,
+    ExportGenerated, ExportOpts, Runner,
 };
 use crate::file_safety::atomic_write;
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
@@ -83,21 +83,17 @@ pub(crate) fn generate_system_export(
         token: &opts.token,
         plant_bug: opts.plant_bug,
         bug_name: opts.bug_name.as_deref(),
-        // Skipping a known bug would lose where it fired.
-        masks: Masks::Run,
+        masks: Masks::Skip,
         no_build: opts.no_build,
     })?;
 
     let report = data.report;
-    let known_bug = match &report.failure {
-        Some((_, SystemFailureKind::KnownBug { name, step, .. })) => {
-            check_known_bug_step(name, *step, report.export_steps.len())?;
-            Some(name.as_str())
-        }
-        _ => None,
-    };
-    // `tear test` passes on a known bug, and so does the exported test.
-    let reproduced_failure = report.failure.is_some() && known_bug.is_none();
+    let known_bug = exported_known_bug(
+        &report.masked,
+        report.masked_step,
+        report.export_steps.len(),
+    )?;
+    let reproduced_failure = report.failure.is_some();
     let origin = report
         .failure
         .as_ref()
@@ -108,6 +104,7 @@ pub(crate) fn generate_system_export(
                 o.operator.clone()
             }
         })
+        .or_else(|| known_bug.map(|name| format!("known-bug:{name}")))
         .unwrap_or_else(|| "pass".to_owned());
     // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
     if let Some((_, kind)) = &report.failure {
@@ -362,10 +359,9 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
     }
 
     // Check only after the last successful step: cleanup must not mask a prior failure. A known bug
-    // can end its step before the reply, so then a send may be pending.
-    if input.known_bug.is_none() {
-        let _ = writeln!(out, "    sys.checkPending();");
-    }
+    // can end the run before a reply that is still on its way.
+    let at_end = input.known_bug.map_or("", |_| "{ atEnd: false }");
+    let _ = writeln!(out, "    sys.checkPending({at_end});");
     let _ = writeln!(out, "  }} finally {{");
     let _ = writeln!(out, "    await sys.close();");
     let _ = writeln!(out, "  }}");

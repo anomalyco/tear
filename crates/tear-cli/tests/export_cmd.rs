@@ -2160,6 +2160,23 @@ fn a_test_exported_from_a_known_bug_passes_until_it_is_fixed() {
         assert!(said(&run).contains(message), "{}", said(&run));
     }
 
+    // A failure after the bug still counts, as in `tear test`.
+    let unclosed = buggy.replace(
+        "observe: (app)",
+        "close: () => { throw new Error(\"close failed\"); },\n  observe: (app)",
+    );
+    assert_ne!(unclosed, buggy);
+    project.install("masks.tear.ts", &unclosed);
+    json(
+        &project.tear(&["test", "masks.tear.ts", "--runs", "1", "--seed", "0"]),
+        1,
+    );
+    let meta = json(&project.tear(&export), 0);
+    assert_eq!(meta["reproducedFailure"], true, "{meta}");
+    let run = project.bun("known.test.ts");
+    assert_eq!(run.status.code(), Some(1), "{}", said(&run));
+    assert!(said(&run).contains("close failed"), "{}", said(&run));
+
     // An exported test never calls choices(), and boot has no step to expect the bug in.
     let choices = "choices: () => [";
     let open = "open: (ctx) => (";

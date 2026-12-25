@@ -6,11 +6,11 @@ use crate::file_safety::{atomic_write, resolve_path_identity};
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
-use tear_mbt_core::guided::{GuidedFailureKind, GuidedStep, Masks};
+use tear_mbt_core::guided::{GuidedFailureKind, GuidedStep};
 use tear_mbt_core::schedule::{decisions_from_log, ReplayDecision};
 use tear_mbt_core::tape::{decode_token, Tape};
 use tear_mbt_core::tape_walk::TraceStep;
@@ -786,11 +786,18 @@ pub(crate) fn boundary_choices_refusal(origin: &str) -> CliError {
     ))
 }
 
-/// Checks that a known bug fired in the last replayed step. An exported test can't expect one from
-/// boot, which has no step, or from `choices()`, which it never calls.
-pub(crate) fn check_known_bug_step(name: &str, step: Option<usize>, steps: usize) -> CliResult<()> {
+/// The known bug that ended a replay of `steps` steps, if one did. An exported test can't expect
+/// one from boot, which has no step, or from `choices()`, which it never calls.
+pub(crate) fn exported_known_bug(
+    masked: &BTreeMap<tear_mbt_core::test::Name, usize>,
+    step: Option<usize>,
+    steps: usize,
+) -> CliResult<Option<&str>> {
+    let Some(name) = masked.keys().next() else {
+        return Ok(None);
+    };
     if step.is_some_and(|s| s + 1 == steps) {
-        return Ok(());
+        return Ok(Some(name));
     }
     Err(CliError::new(format!(
         "cannot export known bug {name}: it fires at boot or in choices(), not in a step an exported test runs; replay the token with tear test --replay instead"
@@ -893,8 +900,6 @@ fn generate_single_host_export(
         seed,
         concurrency: rounds,
         bug: bug.clone(),
-        // Skipping a known bug would lose where it fired.
-        masks: Masks::Run,
         ..BatchConfig::default()
     };
     let report = test
@@ -902,15 +907,9 @@ fn generate_single_host_export(
         .map_err(|e| CliError::new(format!("invalid --replay token: {e}")))?
         .report;
 
-    let known_bug = match report.failure.as_ref().map(|f| &f.kind) {
-        Some(GuidedFailureKind::KnownBug { name, step, .. }) => {
-            check_known_bug_step(name, *step, report.steps.len())?;
-            Some(name.as_str())
-        }
-        _ => None,
-    };
-    // `tear test` passes on a known bug, and so does the exported test.
-    let reproduced_failure = report.failure.is_some() && known_bug.is_none();
+    let known_bug =
+        exported_known_bug(&report.masked_bugs, report.masked_step, report.steps.len())?;
+    let reproduced_failure = report.failure.is_some();
     let origin = report
         .failure
         .as_ref()
@@ -921,6 +920,7 @@ fn generate_single_host_export(
                 f.origin.operator.clone()
             }
         })
+        .or_else(|| known_bug.map(|name| format!("known-bug:{name}")))
         .unwrap_or_else(|| "pass".to_owned());
     // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
     if let Some(failure) = &report.failure {
