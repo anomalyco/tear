@@ -1749,8 +1749,8 @@ function install(s: HookState): Saved[] {
         watched(c, "unhooked-time", "Bun.sleep()");
         const delay = ms instanceof raw.Date ? ms.getTime() - msOf(c.nowNs()) : Number(ms);
         return new Promise<void>((resolve) => {
-          // Unlike setTimeout, Bun.sleep keeps a delay below 1 ms; the runtime clamps the rest.
-          c.timer("sleep", resolve, delay, false);
+          // Unlike setTimeout, Bun.sleep drops the fraction, so below 1 ms is 0; the runtime clamps the rest.
+          c.timer("sleep", resolve, Math.trunc(delay), false);
         });
       });
     }

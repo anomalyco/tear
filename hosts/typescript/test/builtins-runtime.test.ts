@@ -90,12 +90,13 @@ for (const [name, runtime] of [
           setTimeout(() => log("0.5"), 0.5);
           void timersPromises.scheduler.wait(0.5).then(() => log("wait 0.5"));
           void timersPromises.setInterval(0.5)[Symbol.asyncIterator]().next().then(() => log("interval 0.5"));
-          // Bun.sleep keeps its fraction, as in Bun.
+          // Bun.sleep drops the fraction, as in Bun.
+          void Bun.sleep(2.5).then(() => log("sleep 2.5"));
           void Bun.sleep(0.5).then(() => log("sleep 0.5"));
           // Deliberately not Node's order (1 ms first): see the book's builtins() section.
           setTimeout(() => log("0"), 0);
         }),
-      ).toEqual(["0: 0", "0.5: sleep 0.5", "1: 1", "1: 0.5", "1: wait 0.5", "1: interval 0.5"]);
+      ).toEqual(["0: sleep 0.5", "0: 0", "1: 1", "1: 0.5", "1: wait 0.5", "1: interval 0.5", "2: sleep 2.5"]);
     });
 
     test("refresh() starts a timer that fired again, from its callback too, and never a cleared one", async () => {
@@ -111,12 +112,22 @@ for (const [name, runtime] of [
             if (++n === 2) clearTimeout(self);
             self.refresh();
           }, 5);
+          const byId = setTimeout(() => {
+            log("byId");
+            clearTimeout(Number(byId));
+            byId.refresh();
+          }, 5);
+          let zeros = 0;
+          const zero = setTimeout(() => {
+            log("zero");
+            if (++zeros < 3) zero.refresh();
+          }, 0);
           setTimeout(() => {
             clearTimeout(cleared);
             for (const t of [again, cleared, early]) t.refresh();
           }, 20);
         }),
-      ).toEqual(["5: again", "5: cleared", "5: self", "10: self", "25: again"]);
+      ).toEqual(["0: zero", "1: zero", "2: zero", "5: again", "5: cleared", "5: self", "5: byId", "10: self", "25: again"]);
     });
 
     test("refresh() keeps an unref'd timer unref'd", async () => {

@@ -70,6 +70,8 @@ class NodeRuntime implements ActiveNode {
   failures: unknown[] = [];
   /** While catching up: the due time of the timer firing, which is what the node reads as now. */
   cursorNs: bigint | null = null;
+  /** The timer whose callback is running: a one-shot has left `timers`, but can still be cleared by id. */
+  private firing: Timer | null = null;
   /**
    * Clock moves in progress or queued (`clock: "virtual"`'s `advanceMs`): the drain waits for
    * them, firing nothing.
@@ -295,6 +297,10 @@ class NodeRuntime implements ActiveNode {
   clear(handle: unknown): boolean {
     const id = typeof handle === "number" ? handle : handle instanceof TearTimer ? handle.id : null;
     if (id === null) return false;
+    if (this.firing?.id === id) {
+      this.close(this.firing);
+      return true;
+    }
     const owner = this.runtime.owner.get(id);
     if (owner === undefined) return false;
     owner.clearId(id);
@@ -316,13 +322,14 @@ class NodeRuntime implements ActiveNode {
     this.runtime.owner.delete(id);
   }
 
-  /** Starts `t` over, one that fired included, as Node and Bun do. */
+  /** Starts `t` over, one that fired included, as Node and Bun do. Not after its node or trial ended. */
   refresh(t: Timer): void {
-    if (t.cleared) return;
+    if (t.cleared || this.runtime.nodes.get(this.name) !== this) return;
     this.timers.set(t.id, t);
     this.runtime.owner.set(t.id, this);
     const now = this.nowNs();
-    t.dueNs = clampU64Ns(now + t.delayNs);
+    // Never 0: a 0 ms timer that refreshes itself would refire forever within one turn.
+    t.dueNs = clampU64Ns(now + (t.delayNs || MS));
     t.seq = this.runtime.nextTimerId();
     if (t.dueNs <= now) this.notifyDue();
   }
@@ -388,10 +395,13 @@ class NodeRuntime implements ActiveNode {
     } else {
       this.drop(t.id);
     }
+    this.firing = t;
     try {
       t.fn();
     } catch (err) {
       this.failures.push(err);
+    } finally {
+      this.firing = null;
     }
   }
 }
@@ -412,7 +422,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   private clock: VirtualClock | null = null;
   private seed = 0n;
   private installed = false;
-  private readonly nodes = new Map<string, NodeRuntime>();
+  readonly nodes = new Map<string, NodeRuntime>();
 
   /** Purges per node this trial: a node rebuilt after one seeds its random stream with the count. */
   private readonly generations = new Map<string, number>();
