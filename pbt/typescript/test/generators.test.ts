@@ -375,9 +375,7 @@ describe("gen.uniqueArray and gen.dictionary", () => {
     const same = bytes([1, 35]);
 
     const kept = drawTwoByIndex(gen.uniqueArray(gen.constantFrom(a, b), two), 0n, 1n);
-    expect(kept.length).toBe(2);
-    expect(kept[0]).toBe(a);
-    expect(kept[1]).toBe(b);
+    expect(kept.map((buffer) => [...new Uint8Array(buffer)])).toEqual([[1, 35], [18, 3]]);
 
     expect(() => drawTwoByIndex(gen.uniqueArray(gen.constantFrom(a, same), two), 0n, 1n)).toThrow(
       FilterRejectedError,
@@ -808,6 +806,10 @@ describe("gen.date and gen.url", () => {
     const vmLiteral: unknown = runInNewContext("({ a: 1, b: [2] })");
     const vmBuffer: unknown = runInNewContext("new ArrayBuffer(1)");
     expect(canonicalValueKey(vmBuffer)).toBe(canonicalValueKey(new ArrayBuffer(1)));
+    const detached = new ArrayBuffer(1);
+    structuredClone(detached, { transfer: [detached] });
+    expect(canonicalValueKey(detached)).toBe(canonicalValueKey(detached));
+    expect(canonicalValueKey({ a: 1, [Symbol.toStringTag]: "ArrayBuffer" })).toBe(canonicalValueKey({ a: 1 }));
     expect(canonicalValueKey({ a: 1, b: [2] })).toBe(canonicalValueKey(nullProto));
     expect(canonicalValueKey(nullProto)).toBe(canonicalValueKey(vmLiteral));
 

@@ -77,14 +77,18 @@ export function canonicalValueKey(val: unknown): string {
     const name = (val as unknown as { constructor: { name: string } }).constructor.name;
     return "ta:" + name + ":[" + Array.from(val as unknown as ArrayLike<unknown>, canonicalValueKey).join(",") + "]";
   }
-  // By tag, because in Jest a buffer can come from another realm.
-  if (Object.prototype.toString.call(val) === "[object ArrayBuffer]") {
-    return "ab:" + canonicalValueKey(new Uint8Array(val as ArrayBuffer));
-  }
   if (t === "object" && isPlainObject(val as object)) {
     const rec = val as Record<string, unknown>;
     const keys = Object.keys(rec).sort();
     return "obj:{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalValueKey(rec[k])).join(",") + "}";
+  }
+  if (t === "object") {
+    try {
+      // Not `instanceof`, because in Jest a buffer can come from another realm.
+      return "ab:" + canonicalValueKey(new Uint8Array(ArrayBuffer.prototype.slice.call(val, 0)));
+    } catch {
+      // Not an ArrayBuffer, or a detached one.
+    }
   }
   const ids = (t === "symbol" ? symbolIds : refIds) as Map<unknown, number>;
   let id = ids.get(val);
