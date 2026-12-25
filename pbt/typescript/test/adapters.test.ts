@@ -260,10 +260,14 @@ describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/je
 });
 
 describe("Adapter replay commands are scoped to the failing test (§12.2)", () => {
-  // Bun 1.5 exposes its own testPath through expect.getState(). The synthetic Vitest
-  // host here has no file. The file-scoped cases below supply one explicitly.
+  // Bun knows its test file, and Bun 1.5 exposes it through expect.getState() too. The synthetic
+  // hosts here have no file. The file-scoped cases below supply one explicitly.
+  const bunWithoutFile = (host: Parameters<typeof createBunPropTest>[0]) =>
+    createBunPropTest(host, () => undefined);
   const vitestWithoutFile = (host: Parameters<typeof createVitestPropTest>[0]) =>
     createVitestPropTest(host, () => undefined);
+  const jestWithoutFile = (host: Parameters<typeof createJestPropTest>[0]) =>
+    createJestPropTest(host, () => undefined);
 
   const runFailingProperty = async (
     factory: (host: any) => VitestPropTestFn | JestPropTestFn,
@@ -346,11 +350,11 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
   test("bun, vitest and jest append an escaped, end-anchored -t name filter", async () => {
     const name = "fails on a+b (and 'quotes')";
     const filter = " -t='fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
-    expect(await runFailingProperty(createBunPropTest, name)).toContain("bun test" + filter);
+    expect(await runFailingProperty(bunWithoutFile, name)).toContain("bun test" + filter);
     expect(await runFailingProperty(vitestWithoutFile, name)).toContain(
       "npx vitest run" + filter,
     );
-    expect(await runFailingProperty(createJestPropTest, name)).toContain("npx jest" + filter);
+    expect(await runFailingProperty(jestWithoutFile, name)).toContain("npx jest" + filter);
   });
 
   test("node --test appends an escaped, end-anchored --test-name-pattern filter", async () => {
@@ -382,9 +386,9 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
     delete process.env.NODE_OPTIONS;
     try {
       const adapters = [
-        { base: "bun test", flag: "-t", make: createBunPropTest },
+        { base: "bun test", flag: "-t", make: bunWithoutFile },
         { base: "npx vitest run", flag: "-t", make: vitestWithoutFile },
-        { base: "npx jest", flag: "-t", make: createJestPropTest },
+        { base: "npx jest", flag: "-t", make: jestWithoutFile },
         {
           base: "node --test",
           flag: "--test-name-pattern",
@@ -419,7 +423,7 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
   });
 
   test("an explicit testCommand is printed verbatim, without a name filter", async () => {
-    const report = await runFailingProperty(createJestPropTest, "named", {
+    const report = await runFailingProperty(jestWithoutFile, "named", {
       testCommand: "npx jest test/money.test.ts",
     });
     expect(report).toContain("npx jest test/money.test.ts");
@@ -429,7 +433,7 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
   test("a wrapper forwarding testCommand: undefined keeps the adapter's runner command", async () => {
     // Wrapper helpers spread `{ testCommand: opts?.testCommand }` over the adapter's options; an
     // explicit undefined must fall back to the adapter's command, not the bare "bun test" default.
-    const report = await runFailingProperty(createJestPropTest, "wrapped", { testCommand: undefined });
+    const report = await runFailingProperty(jestWithoutFile, "wrapped", { testCommand: undefined });
     expect(report).toContain("npx jest -t='wrapped$'");
     expect(report).not.toContain("bun test");
   });
