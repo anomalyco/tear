@@ -123,7 +123,10 @@ function capture(): RawPrimitives {
   const dtfProto = RawDTF?.prototype;
   const dtfFormatGetter = dtfProto === undefined ? undefined : Object.getOwnPropertyDescriptor(dtfProto, "format")?.get;
   const dtfFormatToParts = dtfProto?.formatToParts;
+  let dateWarmed = false;
   const warmDate = () => {
+    if (dateWarmed) return;
+    dateWarmed = true;
     const warm = (fn: () => unknown) => {
       try {
         fn();
@@ -151,8 +154,8 @@ function capture(): RawPrimitives {
     if (RawDTF !== undefined) {
       warm(() => {
         const dtf = new RawDTF();
-        if (dtfFormatGetter !== undefined) dtfFormatGetter.call(dtf)(d);
-        if (dtfFormatToParts !== undefined) dtfFormatToParts.call(dtf, d);
+        if (dtfFormatGetter !== undefined) dtfFormatGetter.call(dtf)(0);
+        if (dtfFormatToParts !== undefined) dtfFormatToParts.call(dtf, 0);
       });
     }
   };

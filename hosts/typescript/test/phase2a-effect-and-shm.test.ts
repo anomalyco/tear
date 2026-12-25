@@ -327,4 +327,24 @@ console.log(JSON.stringify({
       { date: t0Ms + 3000, origin: t0Ms },
     ]);
   });
+
+  test("raw.warmDate() does not call app-patched Date.prototype.valueOf or Symbol.toPrimitive", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tear-warm-date-"));
+    dirs.push(dir);
+    const probe = join(dir, "probe.ts");
+    writeFileSync(
+      probe,
+      `
+import { raw } from ${JSON.stringify(join(import.meta.dir, "../src/system/raw.ts"))};
+let calls = 0;
+Object.defineProperty(Date.prototype, "valueOf", { value: () => { calls += 1; return 0; }, configurable: true, writable: true });
+Object.defineProperty(Date.prototype, Symbol.toPrimitive, { value: () => { calls += 1; return 0; }, configurable: true, writable: true });
+raw.warmDate();
+console.log(JSON.stringify({ calls }));
+`,
+    );
+    const proc = Bun.spawnSync([process.execPath, probe], { stdout: "pipe", stderr: "pipe" });
+    expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+    expect(JSON.parse(proc.stdout.toString().trim())).toEqual({ calls: 0 });
+  });
 });
