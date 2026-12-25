@@ -14,12 +14,16 @@ import {
 } from "../src/gen/char-table.ts";
 import { ChoiceAtom, SpanKind } from "../src/engine/atom.ts";
 import { PropertyFailureError } from "../src/engine/report.ts";
-import { canonicalValueKey } from "../src/gen/collections.ts";
+import { canonicalValueKey as keyInDraw } from "../src/gen/collections.ts";
 import { gen } from "../src/gen/combinators.ts";
 import { DBL_MAX, ExpBuckets, bitsToFloat64, float64ToBits } from "../src/gen/float64.ts";
 import { type Gen } from "../src/gen/gen-core.ts";
 import { property } from "../src/property.ts";
 import { sample } from "../src/sample.ts";
+
+const refIds = new Map<unknown, number>();
+/** Keys every value as if one draw had made them all. */
+const canonicalValueKey = (val: unknown) => keyInDraw(val, refIds);
 
 /** Draws two required collection elements, forcing each element's choice index on a replay tape. */
 function drawTwoByIndex<T>(g: Gen<T>, first: bigint, second: bigint): T {
@@ -806,6 +810,12 @@ describe("gen.date and gen.url", () => {
     const vmLiteral: unknown = runInNewContext("({ a: 1, b: [2] })");
     const vmBuffer: unknown = runInNewContext("new ArrayBuffer(1)");
     expect(canonicalValueKey(vmBuffer)).toBe(canonicalValueKey(new ArrayBuffer(1)));
+    class NoCopy extends ArrayBuffer {
+      static override get [Symbol.species](): never {
+        throw new Error("compared by copying");
+      }
+    }
+    expect(canonicalValueKey(new NoCopy(1))).toBe(canonicalValueKey(new ArrayBuffer(1)));
     const detached = new ArrayBuffer(1);
     structuredClone(detached, { transfer: [detached] });
     expect(canonicalValueKey(detached)).toBe(canonicalValueKey(detached));

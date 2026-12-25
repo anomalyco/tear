@@ -272,8 +272,8 @@ export function buildDslGen(spec: Record<string, unknown>): Gen<unknown> {
     const minLen = spec.minLen !== undefined ? Number(spec.minLen) : 0;
     const maxLen = spec.maxLen !== undefined ? Number(spec.maxLen) : 32;
     return new Gen((src) =>
-      drawCollectionElements(src, minLen, maxLen, (s) => elemGen.draw(s), (v) =>
-        canonicalValueKey(unwrapDslValue(v)),
+      drawCollectionElements(src, minLen, maxLen, (s) => elemGen.draw(s), (v, ids) =>
+        canonicalValueKey(unwrapDslValue(v), ids),
       ),
     );
   }
