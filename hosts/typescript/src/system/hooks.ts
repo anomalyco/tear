@@ -588,8 +588,15 @@ function clampTimeoutMs(delay: unknown): number {
   const ms = Number(delay);
   if (!Number.isFinite(ms)) return ms > 0 ? 1 : 0;
   if (ms <= 0) return 0;
-  if (ms > TIMEOUT_MAX_MS) return 1;
+  // Like Node and Bun, a delay below 1 ms is 1 ms. 0 stays 0: it drains within the turn.
+  if (ms < 1 || ms > TIMEOUT_MAX_MS) return 1;
   return ms;
+}
+
+/** The id a clear function was given: a number, or exactly its decimal string (`"5"`, never `" 5"` or `"5.0"`). */
+function timerIdOf(handle: unknown): number | null {
+  if (typeof handle === "number") return handle;
+  return typeof handle === "string" && String(Number(handle)) === handle ? Number(handle) : null;
 }
 
 /** Authorizes internal Ring-1 CLOCK_REALTIME and/or RNG reads during clean operations (Intl init, SQLite open) in pure effect() watch mode. */
@@ -1224,7 +1231,8 @@ function install(s: HookState): Saved[] {
         return;
       }
       const c = h();
-      if (c !== null && c.mode === "patch" && typeof handle === "number" && c.clear(handle)) return;
+      const id = timerIdOf(handle);
+      if (c !== null && c.mode === "patch" && id !== null && c.clear(id)) return;
       rawClear?.(handle);
     };
   const globalSetTimeout = timer("setTimeout", "timeout", false, raw.setTimeout as unknown as AnyFn);
@@ -1754,7 +1762,8 @@ function install(s: HookState): Saved[] {
         watched(c, "unhooked-time", "Bun.sleep()");
         const delay = ms instanceof raw.Date ? ms.getTime() - msOf(c.nowNs()) : Number(ms);
         return new Promise<void>((resolve) => {
-          c.timer("sleep", resolve, clampTimeoutMs(delay), false);
+          // Unlike setTimeout, Bun.sleep drops the fraction, so below 1 ms is 0; the runtime clamps the rest.
+          c.timer("sleep", resolve, Math.trunc(delay), false);
         });
       });
     }
@@ -3769,7 +3778,8 @@ function wrapTimers(timers: Mod): void {
         return;
       }
       const c = h();
-      if (c !== null && c.mode === "patch" && typeof handle === "number" && c.clear(handle)) return;
+      const id = timerIdOf(handle);
+      if (c !== null && c.mode === "patch" && id !== null && c.clear(id)) return;
       rawClear?.(handle);
     };
   const origSetTimeout = timers["setTimeout"] as AnyFn | undefined;
@@ -3863,7 +3873,7 @@ function wrapTimersPromises(tp: Mod): void {
       if (c === null) return origInterval(delay, value, options);
       watched(c, "unhooked-time", "node:timers/promises setInterval()");
       const ms = Number(delay ?? 1);
-      const period = Number.isFinite(ms) && ms > 0 ? ms : 1;
+      const period = Number.isFinite(ms) && ms >= 1 ? ms : 1;
       const signal = options?.signal;
       return (async function* () {
         if (signal?.aborted) throw makeTimerAbortError(signal);
@@ -3926,8 +3936,7 @@ function wrapTimersPromises(tp: Mod): void {
         const c = h();
         if (c === null) return origWait.call(sched, delay, options);
         watched(c, "unhooked-time", "node:timers/promises scheduler.wait()");
-        const ms = Number(delay ?? 0);
-        return virtualTimerPromise(c, "timeout", Number.isFinite(ms) ? ms : 0, undefined, options);
+        return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), undefined, options);
       };
     }
     const origYield = sched["yield"] as AnyFn | undefined;
