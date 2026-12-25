@@ -3401,6 +3401,7 @@ mod tests {
             trace: Vec::new(),
             masked: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             turns: 1,
         });
         assert!(replay.get("labels").is_none(), "{replay}");

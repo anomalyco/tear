@@ -2,9 +2,9 @@
 //! single-file component tests (tear export).
 
 use crate::export_cmd::{
-    boundary_choices_refusal, format_ts_key, format_ts_value, recorded_token_steps,
-    relative_import_path, sanitize_line_comment, token_prefix, write_stdout, ExportGenerated,
-    ExportOpts, Runner,
+    boundary_choices_refusal, expect_known_bug, exported_known_bug, format_ts_key, format_ts_value,
+    recorded_token_steps, relative_import_path, sanitize_line_comment, token_prefix, write_stdout,
+    ExportGenerated, ExportOpts, Runner,
 };
 use crate::file_safety::atomic_write;
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
@@ -88,6 +88,11 @@ pub(crate) fn generate_system_export(
     })?;
 
     let report = data.report;
+    let known_bug = exported_known_bug(
+        &report.masked,
+        report.masked_step,
+        report.export_steps.len(),
+    )?;
     let reproduced_failure = report.failure.is_some();
     let origin = report
         .failure
@@ -99,6 +104,7 @@ pub(crate) fn generate_system_export(
                 o.operator.clone()
             }
         })
+        .or_else(|| known_bug.map(|name| format!("known-bug:{name}")))
         .unwrap_or_else(|| "pass".to_owned());
     // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
     if let Some((_, kind)) = &report.failure {
@@ -154,6 +160,7 @@ pub(crate) fn generate_system_export(
         include_bug: include_bug_val,
         conditions: &opts.conditions,
         export_steps: &report.export_steps,
+        known_bug,
     })?;
 
     Ok(ExportGenerated {
@@ -218,6 +225,8 @@ pub(crate) struct SystemRenderInput<'a> {
     pub include_bug: Option<&'a str>,
     pub conditions: &'a [String],
     pub export_steps: &'a [SystemExportStep],
+    /// The known bug that ends the last step.
+    pub known_bug: Option<&'a str>,
 }
 
 fn build_system_export_comment(opts: &ExportOpts, file: &str) -> String {
@@ -289,7 +298,11 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
     } else {
         "openSystem"
     };
-    let _ = writeln!(out, "import {{ {open_fn} }} from \"@anomaly/tear/dst\";");
+    let dst = input.known_bug.map_or("", |_| "dst, ");
+    let _ = writeln!(
+        out,
+        "import {{ {dst}{open_fn} }} from \"@anomaly/tear/dst\";"
+    );
     out.push('\n');
 
     let title_lit = quote_ts(input.title);
@@ -312,6 +325,7 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
     let _ = writeln!(out, "  try {{");
 
     for (idx, step) in input.export_steps.iter().enumerate() {
+        let start = out.len();
         let _ = writeln!(
             out,
             "    // Step {idx}: {}",
@@ -336,10 +350,18 @@ pub(crate) fn render_system_test(input: &SystemRenderInput<'_>) -> CliResult<Str
                 );
             }
         }
+        if let Some(name) = input
+            .known_bug
+            .filter(|_| idx + 1 == input.export_steps.len())
+        {
+            expect_known_bug(&mut out, start, name);
+        }
     }
 
-    // Check only after the last successful step: cleanup must not mask a prior failure.
-    let _ = writeln!(out, "    sys.checkPending();");
+    // Check only after the last successful step: cleanup must not mask a prior failure. A known bug
+    // can end the run before a reply that is still on its way.
+    let at_end = input.known_bug.map_or("", |_| "{ atEnd: false }");
+    let _ = writeln!(out, "    sys.checkPending({at_end});");
     let _ = writeln!(out, "  }} finally {{");
     let _ = writeln!(out, "    await sys.close();");
     let _ = writeln!(out, "  }}");
@@ -742,6 +764,7 @@ mod tests {
             include_bug: None,
             conditions: &[],
             export_steps: steps,
+            known_bug: None,
         })
         .expect("render")
     }
@@ -788,6 +811,7 @@ mod tests {
             include_bug: None,
             conditions: &[],
             export_steps: &[s0, s1, s2],
+            known_bug: None,
         })
         .expect("render");
 
@@ -847,6 +871,7 @@ mod tests {
             include_bug: Some("late-chunk"),
             conditions: &["development".to_owned()],
             export_steps: &[s0, s1],
+            known_bug: None,
         })
         .expect("render");
 
@@ -941,6 +966,7 @@ mod tests {
             include_bug: None,
             conditions: &[],
             export_steps: &[s0],
+            known_bug: None,
         })
         .expect("render bun system test");
         assert!(

@@ -156,6 +156,7 @@ fn empty_report(test_id: String) -> GuidedReport {
         total_steps: 0,
         masked_bugs: BTreeMap::new(),
         masked_issues: BTreeMap::new(),
+        masked_step: None,
         failure: None,
         failures: Vec::new(),
         secondary_failures: Vec::new(),
@@ -369,6 +370,7 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
                 steps: outcome.steps,
                 masked_bugs: BTreeMap::new(),
                 masked_issues: BTreeMap::new(),
+                masked_step: None,
                 failure: Some(fail_kind),
                 stop_batch: false,
                 boot_state: outcome.boot_state,
@@ -503,6 +505,7 @@ async fn replay_tape(
     report.boot_labels = outcome.boot_labels;
     report.masked_bugs = outcome.masked_bugs;
     report.masked_issues = outcome.masked_issues;
+    report.masked_step = outcome.masked_step;
     // A stale replay keeps the recorded tape as its token: the effective tape holds
     // only what this host applied, so encoding it would drop the part that did not
     // fit and the returned token would pass on replay.

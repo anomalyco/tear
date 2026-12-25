@@ -71,6 +71,8 @@ pub(crate) struct TrialOut {
     pub masked: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    /// The step a masked known bug ended; None if none did, or if it fired at boot.
+    pub masked_step: Option<usize>,
     pub turns: usize,
     pub trace: Vec<Value>,
     pub unmatched: Vec<(usize, usize, Vec<ReplayDecision>)>,
@@ -149,6 +151,7 @@ pub(crate) struct Trial<'a> {
     failure: Option<SystemFailureKind>,
     masked: BTreeMap<Name, usize>,
     masked_issues: BTreeMap<Name, String>,
+    masked_step: Option<usize>,
     stop_batch: bool,
     capture_export: bool,
     capture_trace: bool,
@@ -614,6 +617,7 @@ impl<'a> Trial<'a> {
                 self.stop_batch = true;
             }
             self.masked_clean = true;
+            self.masked_step = step;
             return None;
         }
         let info = failure_info(phase, default_name, &failure);
@@ -1535,6 +1539,7 @@ impl<'a> Trial<'a> {
             failure: None,
             masked: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             stop_batch: false,
             capture_export: capture.export,
             capture_trace: capture.trace,
@@ -1714,6 +1719,7 @@ pub(crate) async fn run_trial(
             }),
             masked: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             turns: 0,
             trace: Vec::new(),
             unmatched: Vec::new(),
@@ -1986,6 +1992,7 @@ pub(crate) async fn run_trial(
         failure: trial.failure,
         masked: trial.masked,
         masked_issues: trial.masked_issues,
+        masked_step: trial.masked_step,
         turns: trial.total_turns,
         trace: trial.fabric.trace.take().unwrap_or_default(),
         unmatched: trial.unmatched,
