@@ -22,10 +22,14 @@
  */
 import { wrapCryptoBuiltins } from "../builtins/globals.ts";
 import { wrapNetBuiltins } from "./intercept.ts";
+import { trackImportIo } from "./import-io.ts";
 import type { JsHost as Host, JsOptions, JsPlatform as Platform } from "./platform.ts";
 
 wrapNetBuiltins();
 wrapCryptoBuiltins();
+// Hook module loading before any app file is imported: in a host process the preload runs before
+// the host file, and in an in-process host this module loads before the app's modules do.
+trackImportIo();
 
 const platform = await import("./platform.ts");
 
