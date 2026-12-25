@@ -246,6 +246,8 @@ unhooked-time:server: Date.now() called directly at stampReceived (app/server.ts
 
 Effect's own direct calls are covered by the services above (span IDs from `Math.random` through the tracer, UUIDs through `SecureRandom`). In pure and mixed hosts, each node caches new hashes for one trial. Effect's `Hash.random` uses a separate seeded stream, so hashing a function or a `Ref` leaves the app's random sequence unchanged. Keys hashed before the trial keep their original hashes. Build identity-keyed collections inside the host if their iteration order matters for replay.
 
+The engine's timezone work is authorized for `Intl` formatters, Temporal, local-time `Date` formatting and `process.env.TZ` writes, defines and deletes during a turn. A cached environment object captured before the hooks install (`Bun.env`, a saved `process.env`, or an imported `env` binding saved earlier) is not proxied, so writing `TZ` through it still fails the watch.
+
 `examples/two-host-race-effect` plants three escapes (`escape-date-now`, `escape-math-random`, `escape-fetch`), each caught at its call site.
 
 ### Mixed hosts: `effect({ patchBuiltins: true })`

@@ -2580,6 +2580,19 @@ fn effect_host_intl_and_tz_changes_pass_on_node() {
     assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
 }
 
+/// A fake ZonedDateTime is not branded, so a native clock read in its getter still fails the watch.
+#[test]
+fn effect_host_rejects_clock_read_in_fake_zoned_date_time_argument() {
+    let p = node_project();
+    let (code, r) = tear(
+        p.path(),
+        &["test", "node/effect-intl-escape.system.ts", "--runs", "1"],
+    );
+    assert_ne!(code, 0, "{r}");
+    assert_eq!(r["status"], "fail", "{r}");
+    assert_eq!(r["failure"]["kind"]["kind"], "unhookedTime", "{r}");
+}
+
 /// On macOS, a TEAR_NODE that is a `#!/bin/sh` script loses DYLD_INSERT_LIBRARIES (SIP drops it
 /// through /bin/sh), so its host would run on the real clock: the open fails, naming the cause.
 /// The node binary itself loads the shim and the same system passes --twice; TEAR_DET=0, the way
