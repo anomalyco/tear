@@ -230,7 +230,7 @@ The context `cx`, passed after the generated values, has four methods. Each is a
 | `cx.target(score, label?)` | Asks tear to search for inputs that maximize `score` after the random phase. |
 | `cx.fail(message)` | Fails the case with a message. |
 
-Pin cases you always want to run with `.example(args)`. They run first, before random cases. `.xfailExample(args)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`.
+Pin cases you always want to run with `.example(args)`. They run first, before random cases. `.xfailExample(args)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`. If `assume` rejects it, the test fails with a `UsageError`, because the case was never checked.
 
 ```ts title="percent.test.ts"
 import { expect } from "bun:test";
