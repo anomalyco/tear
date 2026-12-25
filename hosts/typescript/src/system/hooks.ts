@@ -1900,6 +1900,7 @@ function install(s: HookState): Saved[] {
     if (Raw.prototype.constructor === Raw) set(Raw.prototype, "constructor", Wrapped);
     set(globalThis, name, Wrapped);
   }
+  if (!isBunRuntime && typeof Blob === "function") hookBlobClones(set);
 
   // --- The network: clients.
   const RawRequest = g["Request"] as typeof Request;
@@ -3111,6 +3112,8 @@ const fileBlobs = new WeakMap<object, string>();
  */
 function trackBlob<T extends Blob>(blob: T, path: string): T {
   fileBlobs.set(blob, path);
+  // Node gives some blobs their own `constructor`, the raw `Blob`: let them inherit the hooked one.
+  Reflect.deleteProperty(blob, "constructor");
   const own = (name: string, value: unknown) => Object.defineProperty(blob, name, { value, configurable: true, writable: true });
   for (const name of ["arrayBuffer", "bytes", "text"] as const) {
     const read = blob[name] as AnyFn | undefined;
@@ -3159,6 +3162,27 @@ function blobClass(Raw: BlobClass): BlobClass {
   blobClasses.set(Raw, Wrapped);
   blobClasses.set(Wrapped, Wrapped);
   return Wrapped;
+}
+
+/**
+ * Tracks Node's clones of a file's blob. `structuredClone` and `postMessage` copy a blob, however
+ * deep in the value, with these two methods of its prototype, so its path goes along in the data.
+ */
+function hookBlobClones(set: (target: object, key: PropertyKey, value: unknown) => void): void {
+  const proto = Blob.prototype as unknown as Record<symbol, AnyFn>;
+  const method = (name: string) => Object.getOwnPropertySymbols(proto).find((s) => s.description === name);
+  const [clone, revive] = [method("messaging_clone_symbol"), method("messaging_deserialize_symbol")];
+  if (clone === undefined || revive === undefined) return;
+  const [rawClone, rawRevive] = [proto[clone]!, proto[revive]!];
+  set(proto, clone, function (this: Blob) {
+    const cloned = rawClone.call(this) as { data: object };
+    const path = fileBlobs.get(this);
+    return path === undefined ? cloned : { ...cloned, data: { ...cloned.data, path } };
+  });
+  set(proto, revive, function (this: Blob, data: { path?: string }) {
+    rawRevive.call(this, data);
+    if (data.path !== undefined) trackBlob(this, data.path);
+  });
 }
 
 /**

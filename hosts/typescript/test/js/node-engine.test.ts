@@ -649,7 +649,7 @@ console.log(JSON.stringify(out));
 });
 
 describe("an Effect HTTP server on Node under pure effectHost()", () => {
-  function httpEffectHost() {
+  function httpEffectHost(mixed = false) {
     const dir = outside();
     const src = join(import.meta.dir, "..", "..", "src");
     writeFileSync(
@@ -659,10 +659,15 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
         'import { openAsBlob, writeFileSync } from "node:fs";',
         'import { Effect, Layer } from "effect";',
         'import { HttpRouter, HttpServerResponse } from "effect/http";',
-        `import { effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
+        `import { effect, effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
         "const log: string[] = [];",
         'writeFileSync("big.txt", "x".repeat(1_000_000));',
         "const blob = (use: (b: Blob) => BodyInit) => Effect.promise(async () => HttpServerResponse.raw(new Response(use(await openAsBlob(\"big.txt\")))));",
+        "const form = (b: Blob) => {",
+        "  const data = new FormData();",
+        '  data.append("file", b);',
+        "  return data;",
+        "};",
         "const Routes = Layer.mergeAll(",
         '  HttpRouter.add("GET", "/plain", HttpServerResponse.text("hi")),',
         '  HttpRouter.add("GET", "/blob", blob((b) => b)),',
@@ -671,12 +676,18 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
         '  HttpRouter.add("GET", "/new-blob", blob((b) => new Blob(new Set([b, "end"])))),',
         '  HttpRouter.add("GET", "/node-blob", blob((b) => new NodeBlob([b]) as Blob)),',
         '  HttpRouter.add("GET", "/new-file", blob((b) => new Blob([new File([b], "big.txt")]))),',
+        '  HttpRouter.add("GET", "/form", blob((b) => form(b))),',
+        '  HttpRouter.add("GET", "/clone", blob((b) => structuredClone(new Blob([b])))),',
+        '  HttpRouter.add("GET", "/clone-nested", blob((b) => structuredClone({ files: [new File([b], "big.txt")] }).files[0]!)),',
+        '  HttpRouter.add("GET", "/constructor", blob((b) => new (b.constructor as typeof Blob)([b]))),',
+        '  HttpRouter.add("GET", "/slice-constructor", blob((b) => new (b.slice(1).constructor as typeof Blob)([b]))),',
         '  HttpRouter.add("GET", "/hang", Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void log.push("interrupted"))))),',
         '  HttpRouter.add("GET", "/weak", Effect.sync(() => HttpServerResponse.text(typeof new WeakRef({}).deref()))),',
         ");",
         "const App = HttpRouter.serve(Routes, { disableLogger: true, disableListenLog: true });",
         "await effectHost({",
         '  engine: "node",',
+        mixed ? "  runtime: effect({ patchBuiltins: true })," : "",
         "  layer: (tear) => App.pipe(Layer.provide(tear.httpServer), Layer.provideMerge(tear.runtime)),",
         "  observe: () => Effect.succeed(log),",
         "}).serve();",
@@ -709,6 +720,19 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
     okay(await h.close());
     expect(await h.exit()).toBe(0);
   }, 30_000);
+
+  for (const path of ["/clone", "/clone-nested", "/constructor", "/slice-constructor", "/form"]) {
+    test(`answers a copy of a file's Blob whole: ${path}`, async () => {
+      // Pure `effect()` refuses the random boundary of a `FormData` body.
+      const h = httpEffectHost(path === "/form");
+      okay(await h.open());
+      const { out } = okay(await h.deliver(get("c1", path)));
+      expect(out.map((m) => m.kind)).toEqual(["response"]);
+      expect((out[0] as { body: { text: string } }).body.text).toContain("x".repeat(1_000_000));
+      okay(await h.close());
+      expect(await h.exit()).toBe(0);
+    }, 30_000);
+  }
 
   test("interrupts the handler when the client disconnects", async () => {
     const h = httpEffectHost();
