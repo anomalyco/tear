@@ -1900,6 +1900,7 @@ function install(s: HookState): Saved[] {
     if (Raw.prototype.constructor === Raw) set(Raw.prototype, "constructor", Wrapped);
     set(globalThis, name, Wrapped);
   }
+  if (!isBunRuntime && typeof Blob === "function") hookBlobClones(set);
 
   // --- The network: clients.
   const RawRequest = g["Request"] as typeof Request;
@@ -3102,19 +3103,24 @@ function trackFileHandle(handle: unknown, byApp: boolean, pathArg?: unknown): un
   return handle;
 }
 
-/** The blobs that read a file: `fs.openAsBlob`'s, and those made from one. */
-const fileBlobs = new WeakSet<object>();
+/** The blobs that read a file, `fs.openAsBlob`'s and those made from one, with the file's path. */
+const fileBlobs = new WeakMap<object, string>();
 
-/** A blob that reads a file: its reads count as local I/O, however its stream is consumed. */
-function trackBlob<T extends Blob>(blob: T): T {
-  fileBlobs.add(blob);
+/**
+ * A blob that reads the file at `path`: its reads count as local I/O, however its stream is
+ * consumed. Under `--schedule` its direct reads are held too, but not its stream's.
+ */
+function trackBlob<T extends Blob>(blob: T, path: string): T {
+  fileBlobs.set(blob, path);
+  // Node gives some blobs their own `constructor`, the raw `Blob`: let them inherit the hooked one.
+  Reflect.deleteProperty(blob, "constructor");
   const own = (name: string, value: unknown) => Object.defineProperty(blob, name, { value, configurable: true, writable: true });
   for (const name of ["arrayBuffer", "bytes", "text"] as const) {
     const read = blob[name] as AnyFn | undefined;
-    if (typeof read === "function") own(name, () => trackLocalIo(read.call(blob) as Promise<unknown>));
+    if (typeof read === "function") own(name, () => gateLocalIo(opLabel(`fs.openAsBlob.${name}`, path), () => read.call(blob) as Promise<unknown>));
   }
   const { slice, stream } = blob;
-  own("slice", (...args: Parameters<Blob["slice"]>) => trackBlob(slice.apply(blob, args)));
+  own("slice", (...args: Parameters<Blob["slice"]>) => trackBlob(slice.apply(blob, args), path));
   own("stream", () => {
     const reader = stream.call(blob).getReader();
     return new ReadableStream({
@@ -3144,7 +3150,8 @@ function blobClass(Raw: BlobClass): BlobClass {
       // Read once: the parts may be a generator.
       const list = typeof parts === "object" && parts !== null && Symbol.iterator in parts ? [...(parts as Iterable<unknown>)] : null;
       const blob = Reflect.construct(target, list === null ? args : [list, ...rest], newTarget === Wrapped ? target : newTarget) as Blob;
-      return list?.some((part) => fileBlobs.has(part as object)) ? trackBlob(blob) : blob;
+      const file = list?.find((part) => fileBlobs.has(part as object));
+      return file === undefined ? blob : trackBlob(blob, fileBlobs.get(file as object)!);
     },
     get(target, prop, receiver) {
       // On Bun only the class itself can tell a `File` from a `Blob`: they share a prototype.
@@ -3158,6 +3165,27 @@ function blobClass(Raw: BlobClass): BlobClass {
 }
 
 /**
+ * Tracks Node's clones of a file's blob. `structuredClone` and `postMessage` copy a blob, however
+ * deep in the value, with these two methods of its prototype, so its path goes along in the data.
+ */
+function hookBlobClones(set: (target: object, key: PropertyKey, value: unknown) => void): void {
+  const proto = Blob.prototype as unknown as Record<symbol, AnyFn>;
+  const method = (name: string) => Object.getOwnPropertySymbols(proto).find((s) => s.description === name);
+  const [clone, revive] = [method("messaging_clone_symbol"), method("messaging_deserialize_symbol")];
+  if (clone === undefined || revive === undefined) return;
+  const [rawClone, rawRevive] = [proto[clone]!, proto[revive]!];
+  set(proto, clone, function (this: Blob) {
+    const cloned = rawClone.call(this) as { data: object };
+    const path = fileBlobs.get(this);
+    return path === undefined ? cloned : { ...cloned, data: { ...cloned.data, path } };
+  });
+  set(proto, revive, function (this: Blob, data: { path?: string }) {
+    rawRevive.call(this, data);
+    if (data.path !== undefined) trackBlob(this, data.path);
+  });
+}
+
+/**
  * Callback-style `node:fs`: each call counts as local I/O on the node running until its callback
  * runs. A call on a descriptor counts only when the app opened it (`fs.open`, `fs.openSync`)
  * while the table was installed: any other may be a pipe or tear's own channel, which would never
@@ -3168,7 +3196,8 @@ function wrapFs(fs: Mod): void {
   const openAsBlob = fs["openAsBlob"];
   if (typeof openAsBlob === "function") {
     fs["openAsBlob"] = keepProps(function (this: unknown, ...args: unknown[]) {
-      return ((openAsBlob as AnyFn).apply(this, args) as Promise<Blob>).then(trackBlob);
+      const opened = () => (openAsBlob as AnyFn).apply(this, args) as Promise<Blob>;
+      return gateLocalIo(opLabel("fs.openAsBlob", args[0]), opened).then((blob) => trackBlob(blob, String(args[0])));
     }, openAsBlob as AnyFn);
   }
   const s = state();
