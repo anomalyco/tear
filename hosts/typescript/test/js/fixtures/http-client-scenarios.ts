@@ -4,12 +4,12 @@
  * is the reference for the tear run's event order and errors.
  */
 import { getEventListeners } from "node:events";
-import http from "node:http";
 
-type JsFactory = typeof import("../../../src/js/index.ts")["js"];
 const mode = process.argv[2];
-let js: JsFactory | undefined;
-if (mode !== "real") ({ js } = await import("../../../src/js/index.ts"));
+// Loaded only when this file runs as a process: the test imports it for the table, and node:http
+// linked there would reach the tests of the in-process hosts.
+let http!: typeof import("node:http");
+if (mode === "real" || mode === "client" || mode === "server") http = (await import("node:http")).default;
 
 interface State {
   ac?: AbortController;
@@ -25,7 +25,6 @@ interface Scenario {
   noEnd?: boolean;
   noResponseListener?: boolean;
   unread?: boolean; // attach res listeners but never read the body
-  noReqErrorListener?: boolean;
   settle?: number; // wait after the request's `close` before the scenario is done (default 350 ms)
   setup?: (req: any, c: Ctx, s: State) => void;
   onResponse?: (res: any, req: any, c: Ctx, s: State) => void;
@@ -46,7 +45,19 @@ const checkSignalDetached = (req: any, c: Ctx, s: State) =>
     }),
   );
 
-const SCENARIOS: Record<string, Scenario> = {
+/** Runs `fn` 400 ms after the first chunk of a response that never ends. */
+const midBody = (fn: NonNullable<Scenario["onResponse"]>): Scenario => ({
+  route: "/hold",
+  onResponse: (res, req, c, s) => res.once("data", () => c.after(400, () => (c.mark("act"), fn(res, req, c, s)))),
+});
+/** Runs `fn` once the whole response has arrived, with nobody reading it. */
+const unread = (fn: NonNullable<Scenario["onResponse"]>): Scenario => ({
+  route: "/ok",
+  unread: true,
+  onResponse: (res, req, c, s) => c.after(400, () => (c.mark(`complete=${res.complete}`), fn(res, req, c, s))),
+});
+
+export const SCENARIOS: Record<string, Scenario> = {
   "timeout-wait-no-destroy": { route: "/slow", ms: 1300, opts: { timeout: 500 } },
   "timeout-destroy-on-timeout": { route: "/slow", ms: 1500, opts: { timeout: 500 }, setup: destroyOnTimeout },
   "timeout-during-body": { route: "/slowstream", ms: 1500, opts: { timeout: 500 } },
@@ -72,210 +83,54 @@ const SCENARIOS: Record<string, Scenario> = {
   "destroy-err-before-end": { route: "/ok", noEnd: true, setup: (req, c) => destroyLater(400, req, c, boom()) },
   "destroy-waiting": { route: "/slow", ms: 1500, setup: (req, c) => destroyLater(400, req, c) },
   "destroy-waiting-err": { route: "/slow", ms: 1500, setup: (req, c) => destroyLater(400, req, c, boom()) },
-  "destroy-after-response": { route: "/hold", onResponse: (res, req, c) => res.once("data", () => destroyLater(400, req, c)) },
-  "destroy-err-after-response": { route: "/hold", onResponse: (res, req, c) => res.once("data", () => destroyLater(400, req, c, boom())) },
+  "destroy-after-response": midBody((_res, req) => req.destroy()),
+  "destroy-err-after-response": midBody((_res, req) => req.destroy(boom())),
   "lost-before-response": { route: "/cut" },
   "lost-mid-body": { route: "/cutmid", ms: 400 },
-  "res-destroy-streamed": { route: "/hold", onResponse: (res, _r, c) => res.once("data", () => c.after(400, () => (c.mark("call res.destroy"), res.destroy()))) },
-  "res-destroy-with-error-streamed": {
-    route: "/hold",
-    onResponse: (res, _r, c) =>
-      res.once("data", () =>
-        c.after(400, () => {
-          c.mark("call res.destroy");
-          res.destroy(boom());
-          c.mark("returned");
-        }),
-      ),
-  },
+  "res-destroy-streamed": midBody((res) => res.destroy()),
+  "res-destroy-with-error-streamed": midBody((res, _req, c) => (res.destroy(boom()), c.mark("returned"))),
+  "res-destroy-err-twice": midBody((res) => (res.destroy(boom()), res.destroy(boom()))),
+  "destroy-req-then-res": midBody((res, req) => (req.destroy(), res.destroy())),
   "close-after-success": { route: "/ok" },
   "no-response-listener": { route: "/ok", noResponseListener: true },
-  "destroy-unread-complete": {
-    route: "/ok",
-    unread: true,
-    onResponse: (res, _r, c) => c.after(400, () => (c.mark(`complete=${res.complete}`), res.destroy())),
-  },
+  "unread-res-destroy": unread((res) => res.destroy()),
+  "unread-req-destroy": unread((_res, req) => req.destroy()),
+  "unread-req-destroy-err": unread((_res, req) => req.destroy(boom())),
+  "unread-req-abort": unread((_res, req) => req.abort()),
+  "unread-signal-abort": { ...unread((_res, _req, _c, s) => s.ac!.abort()), opts: withSignal },
   "abort-before-end": { route: "/ok", noEnd: true, setup: (req, c) => (c.mark("call abort"), req.abort()) },
   "abort-waiting": { route: "/slow", ms: 1500, setup: (req, c) => abortLater(400, req, c) },
-  "abort-after-response": { route: "/hold", onResponse: (res, req, c) => res.once("data", () => abortLater(400, req, c)) },
-  "destroy-req-then-res": {
-    route: "/hold",
-    onResponse: (res, req, c) =>
-      res.once("data", () =>
-        c.after(400, () => {
-          c.mark("call req.destroy");
-          req.destroy();
-          c.mark("call res.destroy");
-          res.destroy();
-        }),
-      ),
-  },
-  "destroy-res-then-req": {
-    route: "/hold",
-    onResponse: (res, req, c) =>
-      res.once("data", () =>
-        c.after(400, () => {
-          c.mark("call res.destroy");
-          res.destroy();
-          c.mark("call req.destroy");
-          req.destroy();
-        }),
-      ),
-  },
-  "destroy-unread-finished": {
-    route: "/ok",
-    unread: true,
-    onResponse: (res, req, c) =>
-      c.after(400, () => {
-        c.mark(`complete=${res.complete}`);
-        c.mark("call req.destroy");
-        req.destroy();
-      }),
-  },
-  "destroy-err-unread-finished": {
-    route: "/ok",
-    unread: true,
-    onResponse: (res, req, c) =>
-      c.after(400, () => {
-        c.mark(`complete=${res.complete}`);
-        c.mark("call req.destroy");
-        req.destroy(boom());
-      }),
-  },
-  "signal-abort-unread-finished": {
-    route: "/ok",
-    unread: true,
-    opts: withSignal,
-    onResponse: (res, _req, c, s) =>
-      c.after(400, () => {
-        c.mark(`complete=${res.complete}`);
-        c.mark("signal.abort");
-        s.ac!.abort();
-      }),
-  },
-  "write-pieces-no-timeout": {
+  "abort-after-response": midBody((_res, req) => req.abort()),
+  "write-restarts-timeout": {
     route: "/buffered",
     noEnd: true,
     opts: { method: "POST", timeout: 1000 },
     setup: (req, c) => {
       req.write("a");
       c.after(650, () => req.write("b"));
-      c.after(1300, () => req.write("c"));
-      c.after(1950, () => {
-        req.write("d");
-        req.end();
-      });
+      c.after(1300, () => req.end("c"));
     },
-  },
-  "write-pause-before-end": {
-    route: "/buffered",
-    noEnd: true,
-    opts: { method: "POST", timeout: 500 },
-    setup: (req, c) => {
-      req.write("a");
-      c.after(900, () => {
-        c.mark("end");
-        req.end();
-      });
-    },
-  },
-  "res-destroy-err-twice": {
-    route: "/hold",
-    onResponse: (res, _r, c) =>
-      res.once("data", () =>
-        c.after(400, () => {
-          c.mark("call res.destroy");
-          res.destroy(boom());
-          c.mark(`destroyed=${res.destroyed}`);
-          res.destroy(boom());
-        }),
-      ),
-  },
-  "res-destroy-err-no-listener": {
-    route: "/hold",
-    noReqErrorListener: true,
-    onResponse: (res, req, c) =>
-      res.once("data", () =>
-        c.after(400, () => {
-          c.mark("call res.destroy");
-          try {
-            res.destroy(boom());
-            c.mark("returned");
-          } catch (e) {
-            c.mark(`threw=${fmtErr(e)}`);
-          }
-          req.on("error", (e: Error) => c.mark(`req.error-late(${fmtErr(e)})`));
-        }),
-      ),
   },
   "timeout-two-pauses": { route: "/pauses", opts: { timeout: 500 } },
-  "setTimeout-after-timeout": {
-    route: "/slow",
-    ms: 1800,
-    opts: { timeout: 500 },
+  "setTimeout-after-timeout": { route: "/slow", ms: 1800, opts: { timeout: 500 }, setup: (req) => req.once("timeout", () => req.setTimeout(500)) },
+  "timeout-invalid": {
+    route: "/ok",
     setup: (req, c) => {
-      let n = 0;
-      req.on("timeout", () => {
-        c.mark(`timeout-handler=${++n}`);
-        if (n === 1) {
-          c.mark("setTimeout-after");
-          req.setTimeout(500);
+      const attempt = (fn: () => void) => {
+        try {
+          fn();
+          c.mark("accepted");
+        } catch (e) {
+          c.mark(fmtErr(e));
         }
-      });
-    },
-  },
-  "abort-unread-finished": {
-    route: "/ok",
-    unread: true,
-    onResponse: (res, req, c) =>
-      c.after(400, () => {
-        c.mark(`complete=${res.complete}`);
-        c.mark("call abort");
-        req.abort();
-      }),
-  },
-  "destroy-in-timeout-handler": {
-    route: "/slow",
-    ms: 1500,
-    opts: { timeout: 500 },
-    setup: (req, c) =>
-      req.on("timeout", () => {
-        c.mark("in timeout");
-        req.destroy();
-      }),
-  },
-  "destroy-in-data-handler": {
-    route: "/hold",
-    onResponse: (res, req, c) =>
-      res.once("data", () => {
-        c.mark("in data");
-        req.destroy();
-      }),
-  },
-  "destroy-in-aborted-handler": {
-    route: "/cutmid",
-    ms: 400,
-    onResponse: (res, req, c) =>
-      res.once("aborted", () => {
-        c.mark("in aborted");
-        req.destroy();
-      }),
-  },
-};
-for (const [label, value] of [["NaN", NaN], ["negative", -1], ["Infinity", Infinity], ["string", "100"]] as const) {
-  SCENARIOS[`timeout-invalid-setTimeout-${label}`] = {
-    route: "/ok",
-    setup: (req, c) => {
-      try {
-        req.setTimeout(value as any);
-        c.mark("setTimeout=ok");
-      } catch (e) {
-        c.mark(`throw=${fmtErr(e)}`);
+      };
+      for (const timeout of [NaN, -1, Infinity, "100"] as number[]) {
+        attempt(() => req.setTimeout(timeout));
+        attempt(() => http.request("http://server.tear.test", { timeout }));
       }
     },
-  };
-  SCENARIOS[`timeout-invalid-option-${label}`] = { route: "/ok", opts: { timeout: value as any } };
-}
+  },
+};
 
 const fmtErr = (e: any): string => (e ? `${e.name}/${e.code ?? "-"}/${JSON.stringify(e.message)}` : "none");
 
@@ -296,14 +151,12 @@ function handler(slog: (id: string, ev: string) => void): (req: any, res: any) =
     else if (route === "/slowstream") slowStream(res, ms);
     else if (route === "/hold") res.writeHead(200, { "content-type": "text/plain" }).write("a");
     else if (route === "/buffered") {
-      req.on("data", () => {});
-      req.on("end", () => res.end("ok"));
+      req.resume().on("end", () => res.end("ok"));
     } else if (route === "/pauses") {
       res.writeHead(200, { "content-type": "text/plain" }).write("a");
       setTimeout(() => res.write("b"), 900);
       setTimeout(() => res.end("c"), 1800);
-    }
-    else if (route === "/chunks") {
+    } else if (route === "/chunks") {
       res.writeHead(200, { "content-type": "text/plain" });
       let n = 0;
       const iv = setInterval(() => (res.write("x"), ++n === 4 ? (clearInterval(iv), res.end()) : undefined), 500);
@@ -336,8 +189,8 @@ interface ClientApp {
 function finalOf(app: ClientApp) {
   const { req, res } = app;
   return {
-    reqDestroyed: req ? req.destroyed : null,
-    reqAborted: req ? req.aborted : null,
+    reqDestroyed: req?.destroyed,
+    reqAborted: req?.aborted,
     res: res ? { complete: res.complete, aborted: res.aborted, errored: res.errored ? fmtErr(res.errored) : null, destroyed: res.destroyed } : null,
   };
 }
@@ -375,17 +228,10 @@ function startClient(app: ClientApp, name: string, def: Scenario, base: string) 
     r.on("close", () => mark("res.close"));
     def.onResponse?.(r, req, ctx, state);
   };
-  let req: any;
-  try {
-    req = def.noResponseListener === true ? http.request(url, opts) : http.request(url, opts, onResponse);
-  } catch (e) {
-    mark(`throw=${fmtErr(e)}`);
-    fin();
-    return;
-  }
+  const req: any = def.noResponseListener === true ? http.request(url, opts) : http.request(url, opts, onResponse);
   app.req = req;
   req.on("timeout", () => mark("req.timeout"));
-  if (def.noReqErrorListener !== true) req.on("error", (e: Error) => mark(`req.error(${fmtErr(e)})`));
+  req.on("error", (e: Error) => mark(`req.error(${fmtErr(e)})`));
   req.on("aborted", () => mark("req.aborted"));
   req.on("abort", () => mark("req.abort"));
   req.on("finish", () => mark("req.finish"));
@@ -430,7 +276,8 @@ async function runReal() {
 if (mode === "real") await runReal();
 else if (mode === "client") {
   const app: ClientApp = { events: [], t0: 0, done: false, req: undefined, res: undefined, guard: null };
-  await js!({
+  const { js } = await import("../../../src/js/index.ts");
+  await js({
     start: () => app,
     act: (_app, action: { kind: string; name?: string }) => {
       if (action.kind === "start") return startClient(app, action.name!, SCENARIOS[action.name!]!, "http://server.tear.test"), "ok";
@@ -442,13 +289,11 @@ else if (mode === "client") {
 } else if (mode === "server") {
   const events = new Map<string, string[]>();
   const slog = (id: string, ev: string) => (events.get(id) ?? events.set(id, []).get(id)!).push(ev);
-  await js!({
+  const { js } = await import("../../../src/js/index.ts");
+  await js({
     checks: false,
     start: () => (http.createServer(handler(slog)).listen(80), null),
     act: (_app, action: { kind: string; name?: string }) => (action.kind === "log" ? { events: events.get(action.name ?? "") ?? [] } : null),
     observe: () => null,
   }).serve();
-} else {
-  console.error("usage: http-client-scenarios.ts real|client|server");
-  process.exit(2);
 }

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { js, rawNet } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import { raw, type SystemRequest } from "../../src/system/index.ts";
+import { SCENARIOS } from "./fixtures/http-client-scenarios.ts";
 import { MS, NODE, T, drive, failed, json, msg, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
 
 let open: ReturnType<typeof drive>[] = [];
@@ -512,67 +513,11 @@ describe("ServerResponse.end(chunk, cb)", () => {
   });
 });
 
-/** The scenarios in `fixtures/http-client-scenarios.ts`, in order. */
-const CLIENT_SCENARIOS = [
-  "timeout-wait-no-destroy",
-  "timeout-destroy-on-timeout",
-  "timeout-during-body",
-  "timeout-during-body-destroy-on-timeout",
-  "setTimeout-cb",
-  "setTimeout-0-with-timeout-option",
-  "setTimeout-reset-later-call",
-  "timeout-cleared-after-success",
-  "timeout-reset-by-activity",
-  "signal-already-aborted",
-  "signal-aborted-later",
-  "signal-detached-read",
-  "signal-detached-unread",
-  "destroy-before-end",
-  "destroy-err-before-end",
-  "destroy-waiting",
-  "destroy-waiting-err",
-  "destroy-after-response",
-  "destroy-err-after-response",
-  "lost-before-response",
-  "lost-mid-body",
-  "res-destroy-streamed",
-  "res-destroy-with-error-streamed",
-  "close-after-success",
-  "no-response-listener",
-  "destroy-unread-complete",
-  "abort-before-end",
-  "abort-waiting",
-  "abort-after-response",
-  "destroy-req-then-res",
-  "destroy-res-then-req",
-  "destroy-unread-finished",
-  "destroy-err-unread-finished",
-  "signal-abort-unread-finished",
-  "write-pieces-no-timeout",
-  "write-pause-before-end",
-  "res-destroy-err-twice",
-  "res-destroy-err-no-listener",
-  "timeout-two-pauses",
-  "setTimeout-after-timeout",
-  "abort-unread-finished",
-  "destroy-in-timeout-handler",
-  "destroy-in-data-handler",
-  "destroy-in-aborted-handler",
-  "timeout-invalid-setTimeout-NaN",
-  "timeout-invalid-option-NaN",
-  "timeout-invalid-setTimeout-negative",
-  "timeout-invalid-option-negative",
-  "timeout-invalid-setTimeout-Infinity",
-  "timeout-invalid-option-Infinity",
-  "timeout-invalid-setTimeout-string",
-  "timeout-invalid-option-string",
-] as const;
-
 interface ScenarioResult {
   events: string[];
   final: {
-    reqDestroyed: boolean | null;
-    reqAborted: boolean | null;
+    reqDestroyed: boolean;
+    reqAborted: boolean;
     res: { complete: boolean; aborted: boolean; errored: string | null; destroyed: boolean } | null;
     server: string[];
   };
@@ -672,11 +617,10 @@ describe.each(["bun", "node"] as const)("node:http client timeouts, aborts and e
   // The expected order comes from running the same scenarios on real Node, now.
   beforeAll(async () => {
     expected = realResults();
-    expect(Object.keys(expected)).toEqual([...CLIENT_SCENARIOS]);
-    run = await runScenarios(engine, CLIENT_SCENARIOS);
+    run = await runScenarios(engine, Object.keys(SCENARIOS));
   }, 60_000);
 
-  for (const name of CLIENT_SCENARIOS) {
+  for (const name of Object.keys(SCENARIOS)) {
     test(name, () => {
       const want = expected[name]!;
       const got = run.results[name]!;
