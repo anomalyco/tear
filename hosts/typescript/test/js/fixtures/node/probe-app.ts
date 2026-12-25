@@ -32,6 +32,18 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
   const probes: Record<string, () => unknown> = {
     engine: () => ({ node: process.versions.node, bun: typeof Bun, release: process.release.name, pid: process.pid }),
     uuid: () => [randomUUID(), randomUUID()],
+    fifo: () =>
+      new Promise((resolve) => {
+        const got: string[] = [];
+        const push = (what: string) => {
+          got.push(what);
+          if (got.length === 6) resolve(got);
+        };
+        const { port1, port2 } = new MessageChannel();
+        port2.onmessage = (e) => push(`p${e.data}`);
+        for (const i of [1, 2, 3]) port1.postMessage(i);
+        for (const i of [1, 2, 3]) setImmediate(() => push(`i${i}`));
+      }),
     fs: async () => {
       await writeFile(file, "kept");
       const viaPromises = await readFile(file, "utf8");

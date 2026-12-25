@@ -96,7 +96,7 @@ export interface TimeHandler {
   /** Where `performance.now()`, `process.hrtime` and `Bun.nanoseconds()` count from. */
   readonly originNs: bigint;
   /** Registers a virtual timer; `delayMs <= 0` is due now (drained within the turn). */
-  timer(kind: TimerKind, fn: () => void, delayMs: number, repeat: boolean): TearTimerHandle;
+  timer(kind: TimerKind, fn: () => void, delayMs: number, repeat: boolean, queue?: object | null): TearTimerHandle;
   /** Clears a timer by numeric id; `false` if it isn't one of this handler's. */
   clear(handle: unknown): boolean;
   random(): number;
@@ -1649,7 +1649,7 @@ function install(s: HookState): Saved[] {
             w.timer?.close();
             w.timer = null;
             woken++;
-            c.timer("immediate", () => w.resolve("ok"), 0, false);
+            c.timer("immediate", () => w.resolve("ok"), 0, false, null);
           }
         }
         return woken + rawNotify(typedArray as Int32Array, index, count);
@@ -2269,6 +2269,7 @@ function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel 
         },
         0,
         false,
+        this,
       );
       this.pendingTimers.add(handle);
       if (!this.refd) handle.unref?.();
@@ -3303,7 +3304,7 @@ function wrapFs(fs: Mod): void {
 /** `node:crypto`'s randomness: watched or served from the node's stream. */
 function wrapCrypto(nodeCrypto: Mod): void {
   const h = () => currentTimeHandler();
-  const later = (c: TimeHandler, fn: () => void) => c.timer("immediate", fn, 0, false);
+  const later = (c: TimeHandler, fn: () => void) => c.timer("immediate", fn, 0, false, null);
   const serve = (api: string): TimeHandler | null => {
     const c = h();
     watched(c, "unhooked-time", `node:crypto ${api}()`);
@@ -3492,14 +3493,14 @@ function wrapCrypto(nodeCrypto: Mod): void {
             const kp = trySynthKeyPair(c, args[0], args.length >= 3 ? args[1] : undefined);
             if (kp !== null) {
               const self = this;
-              c.timer("immediate", () => cb.call(self, null, kp.publicKey, kp.privateKey), 0, false);
+              c.timer("immediate", () => cb.call(self, null, kp.publicKey, kp.privateKey), 0, false, null);
               return undefined;
             }
           } else if (name === "generateKey" && cb !== null) {
             const k = trySynthSecretKey(c, args[0], args[1]);
             if (k !== null) {
               const self = this;
-              c.timer("immediate", () => cb.call(self, null, k), 0, false);
+              c.timer("immediate", () => cb.call(self, null, k), 0, false, null);
               return undefined;
             }
           }
@@ -3507,7 +3508,7 @@ function wrapCrypto(nodeCrypto: Mod): void {
           if (drbgErr !== null) {
             if (cb !== null) {
               const self = this;
-              c.timer("immediate", () => cb.call(self, drbgErr), 0, false);
+              c.timer("immediate", () => cb.call(self, drbgErr), 0, false, null);
               return undefined;
             }
             throw drbgErr;

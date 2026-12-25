@@ -54,6 +54,7 @@ export interface Timer {
   readonly label: string;
   /** `null` once cleared: a held handle keeps nothing alive, and `refresh()` never starts it again. */
   fn: (() => void) | null;
+  readonly queue: object | null;
   /** Counts toward `nextTimerNs` (`unref()` clears it). */
   refd: boolean;
 }
@@ -220,9 +221,16 @@ class NodeRuntime implements ActiveNode {
     for (const t of this.timers.values()) {
       if ((t.kind === "immediate" || t.kind === "macrotask") && t.dueNs === minDue) batch.push(t);
     }
+    return this.pickDue(batch);
+  }
+
+  private pickDue(batch: Timer[]): Timer {
     batch.sort((a, b) => a.seq - b.seq);
     if (batch.length === 1 || !this.asyncGate.enabled) return batch[0]!;
-    const refs = batch.map((t) => ({ id: `tm:${String(t.seq).padStart(8, "0")}`, label: t.label, timer: t }));
+    const queues = new Set<object>();
+    const refs = batch
+      .filter((t) => t.queue === null || (!queues.has(t.queue) && queues.add(t.queue)))
+      .map((t) => ({ id: `tm:${String(t.seq).padStart(8, "0")}`, label: t.label, timer: t }));
     return this.asyncGate.pickEqualTimer(refs).timer;
   }
 
@@ -285,7 +293,13 @@ class NodeRuntime implements ActiveNode {
     return this.cursorNs ?? this.runtime.clockNow();
   }
 
-  timer(kind: TimerKind, fn: () => void, delayMs: number, repeat: boolean): TearTimer {
+  timer(
+    kind: TimerKind,
+    fn: () => void,
+    delayMs: number,
+    repeat: boolean,
+    queue: object | null = kind === "immediate" ? this.timers : null,
+  ): TearTimer {
     let delayNs: bigint;
     if (kind === "abort-timeout") {
       // AbortSignal.timeout takes WebIDL [EnforceRange] unsigned long long (not setTimeout's 32-bit clamp).
@@ -303,7 +317,7 @@ class NodeRuntime implements ActiveNode {
     const period = repeat && delayNs === 0n ? MS : delayNs;
     const now = this.nowNs();
     const dueNs = clampU64Ns(now + (repeat ? period : delayNs));
-    const t: Timer = { id, seq: id, dueNs, delayNs: period, repeat, kind, label: opLabel(`timer:${kind}`), fn, refd: true };
+    const t: Timer = { id, seq: id, dueNs, delayNs: period, repeat, kind, label: opLabel(`timer:${kind}`), fn, queue, refd: true };
     this.timers.set(id, t);
     this.runtime.owner.set(id, this);
     if (dueNs <= now) {
@@ -385,10 +399,7 @@ class NodeRuntime implements ActiveNode {
     for (const t of this.timers.values()) {
       if (t.dueNs === minDue && t.id >= fromId) batch.push(t);
     }
-    batch.sort((a, b) => a.seq - b.seq);
-    if (batch.length === 1 || !this.asyncGate.enabled) return batch[0]!;
-    const refs = batch.map((t) => ({ id: `tm:${String(t.seq).padStart(8, "0")}`, label: t.label, timer: t }));
-    return this.asyncGate.pickEqualTimer(refs).timer;
+    return this.pickDue(batch);
   }
 
   /** The earliest ref'd timer: an unref'd one never makes tear move time by itself. */

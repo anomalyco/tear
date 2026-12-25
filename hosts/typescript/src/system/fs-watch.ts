@@ -95,6 +95,7 @@ export function notifyVirtualFsMutation(pathArg: unknown, eventType: "change" | 
       },
       0,
       false,
+      null,
     );
   }
 }

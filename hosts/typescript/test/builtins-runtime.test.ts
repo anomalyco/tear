@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import nodeTimers from "node:timers";
 import timersPromises from "node:timers/promises";
 import { builtins } from "../src/builtins/index.ts";
@@ -199,3 +202,197 @@ for (const [name, runtime] of [
     });
   });
 }
+
+describe("builtins() under --schedule: ports and immediates", () => {
+  const SEEDS = 100n;
+  const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+
+  async function scheduled(seed: bigint, app: (got: string[]) => void, strategy: "random" | "pct" = "random"): Promise<string[]> {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    rt.install(1n, clock);
+    try {
+      const got: string[] = [];
+      rt.begin("a", { strategy, seed });
+      const ran = await rt.run("a", () => app(got), clock.nowNs());
+      if (!ran.done) throw new Error("didn't finish");
+      return got;
+    } finally {
+      rt.uninstall();
+    }
+  }
+
+  async function outcomes(app: (got: string[]) => void): Promise<string[]> {
+    const seen = new Set<string>();
+    for (const strategy of ["random", "pct"] as const) {
+      for (let seed = 0n; seed < SEEDS; seed++) seen.add((await scheduled(seed, app, strategy)).join(" "));
+    }
+    return [...seen].sort();
+  }
+
+  const only = (name: string, n: number) => upTo(n).map((i) => `${name}${i}`).join(" ");
+
+  test("a port delivers in posting order", async () => {
+    const app = (got: string[]) => {
+      const { port1, port2 } = new MessageChannel();
+      port2.onmessage = (e) => got.push(`p${e.data}`);
+      for (const i of upTo(5)) port1.postMessage(i);
+    };
+    expect(await outcomes(app)).toEqual([only("p", 5)]);
+  });
+
+  test("immediates run in the order they were set, through every API", async () => {
+    const app = (got: string[]) => {
+      setImmediate(() => got.push("i1"));
+      process.getBuiltinModule("node:timers").setImmediate(() => got.push("i2"));
+      void process.getBuiltinModule("node:timers/promises").setImmediate().then(() => got.push("i3"));
+      setImmediate(() => got.push("i4")).unref();
+      setImmediate(() => got.push("i5"));
+    };
+    expect(await outcomes(app)).toEqual([only("i", 5)]);
+  });
+
+  test("messages posted and immediates set from inside a handler queue behind the waiting ones", async () => {
+    const app = (got: string[]) => {
+      const { port1, port2 } = new MessageChannel();
+      port2.onmessage = (e) => {
+        got.push(`p${e.data}`);
+        if (e.data === 1) port1.postMessage(4);
+      };
+      for (const i of upTo(3)) port1.postMessage(i);
+    };
+    expect(await outcomes(app)).toEqual([only("p", 4)]);
+    const immediates = (got: string[]) => {
+      setImmediate(() => {
+        got.push("i1");
+        setImmediate(() => got.push("i4"));
+      });
+      setImmediate(() => got.push("i2"));
+      setImmediate(() => got.push("i3"));
+    };
+    expect(await outcomes(immediates)).toEqual([only("i", 4)]);
+  });
+
+  test("clearing the oldest immediate leaves the rest in order", async () => {
+    const app = (got: string[]) => {
+      const first = setImmediate(() => got.push("cleared"));
+      for (const i of upTo(3)) setImmediate(() => got.push(`i${i}`));
+      clearImmediate(first);
+    };
+    expect(await outcomes(app)).toEqual([only("i", 3)]);
+  });
+
+  test("a port closed with messages waiting drops them, and another port still delivers", async () => {
+    const app = (got: string[]) => {
+      const a = new MessageChannel();
+      const b = new MessageChannel();
+      a.port2.onmessage = (e) => {
+        got.push(`a${e.data}`);
+        a.port2.close();
+      };
+      b.port2.onmessage = (e) => got.push(`b${e.data}`);
+      for (const i of upTo(3)) a.port1.postMessage(i);
+      for (const i of upTo(2)) b.port1.postMessage(i);
+    };
+    for (const outcome of await outcomes(app)) {
+      expect(outcome.split(" ").sort()).toEqual(["a1", "b1", "b2"]);
+      expect(outcome.indexOf("b1")).toBeLessThan(outcome.indexOf("b2"));
+    }
+  });
+
+  test("two ports, and a port and an immediate, still swap in some seed", async () => {
+    const app = (got: string[]) => {
+      const a = new MessageChannel();
+      const b = new MessageChannel();
+      a.port2.onmessage = () => got.push("a");
+      b.port2.onmessage = () => got.push("b");
+      a.port1.postMessage(null);
+      b.port1.postMessage(null);
+      setImmediate(() => got.push("i"));
+    };
+    const seen = await outcomes(app);
+    expect(seen).toContain("a b i");
+    expect(seen).toContain("b a i");
+    expect(seen).toContain("i a b");
+  });
+
+  test("callbacks of concurrent node:crypto work still swap in some seed", async () => {
+    const app = (got: string[]) => {
+      const crypto = process.getBuiltinModule("node:crypto");
+      crypto.randomBytes(1, () => got.push("first"));
+      crypto.randomBytes(1, () => got.push("second"));
+    };
+    expect(await outcomes(app)).toEqual(["first second", "second first"]);
+  });
+
+  test("an fs.watch event and an immediate still swap in some seed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tear-watch-"));
+    try {
+      const app = (got: string[]) => {
+        const fs = process.getBuiltinModule("node:fs");
+        const watcher = fs.watch(dir, () => {
+          got.push("watch");
+          watcher.close();
+        });
+        fs.writeFileSync(join(dir, "file"), "x");
+        setImmediate(() => got.push("immediate"));
+      };
+      expect(await outcomes(app)).toEqual(["immediate watch", "watch immediate"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a replay of the recorded decisions runs the same order", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const app = (got: string[]) => {
+      const { port1, port2 } = new MessageChannel();
+      port2.onmessage = (e) => got.push(`p${e.data}`);
+      for (const i of upTo(3)) port1.postMessage(i);
+      for (const i of upTo(3)) setImmediate(() => got.push(`i${i}`));
+    };
+    const trial = async (schedule: Parameters<typeof rt.begin>[1]) => {
+      rt.install(1n, clock);
+      try {
+        const got: string[] = [];
+        rt.begin("a", schedule);
+        await rt.run("a", () => app(got), clock.nowNs());
+        return { order: got.join(" "), decisions: rt.drainDecisions("a").decisions };
+      } finally {
+        rt.uninstall();
+      }
+    };
+    for (let seed = 0n; seed < SEEDS; seed++) {
+      const first = await trial({ strategy: "random", seed });
+      const replay = first.decisions.map((d, at) => ({ at, pick: d.pick }));
+      expect((await trial({ replay })).order).toBe(first.order);
+    }
+  });
+
+  test("the ambient pump keeps both orders too", async () => {
+    for (let seed = 0n; seed < SEEDS; seed++) {
+      const rt = builtins({ ambientPump: true });
+      rt.install(1n, createVirtualClock(T0));
+      try {
+        rt.begin("a", { strategy: "random", seed });
+        rt.enter("a");
+        const got: string[] = [];
+        await new Promise<void>((resolve) => {
+          const { port1, port2 } = new MessageChannel();
+          const push = (what: string) => {
+            got.push(what);
+            if (got.length === 6) resolve();
+          };
+          port2.onmessage = (e) => push(`p${e.data}`);
+          for (const i of upTo(3)) port1.postMessage(i);
+          for (const i of upTo(3)) setImmediate(() => push(`i${i}`));
+        });
+        expect(got.filter((s) => s.startsWith("p")).join(" ")).toBe(only("p", 3));
+        expect(got.filter((s) => s.startsWith("i")).join(" ")).toBe(only("i", 3));
+      } finally {
+        rt.uninstall();
+      }
+    }
+  });
+});
