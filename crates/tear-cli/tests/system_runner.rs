@@ -2544,6 +2544,18 @@ fn effect_hosts_run_on_node_pure_and_mixed_and_twice_the_same() {
     }
 }
 
+/// A pure effectHost whose act only logs through Effect.logInfo passes on Bun: the engine's first
+/// timezone and date work must not trip the native CLOCK_REALTIME watch.
+#[test]
+fn effect_host_logging_passes_on_bun() {
+    let p = node_project();
+    let (code, r) = tear(
+        p.path(),
+        &["test", "node/effect-log.system.ts", "--runs", "1"],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+}
+
 /// On macOS, a TEAR_NODE that is a `#!/bin/sh` script loses DYLD_INSERT_LIBRARIES (SIP drops it
 /// through /bin/sh), so its host would run on the real clock: the open fails, naming the cause.
 /// The node binary itself loads the shim and the same system passes --twice; TEAR_DET=0, the way

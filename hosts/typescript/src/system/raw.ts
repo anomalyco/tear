@@ -51,6 +51,8 @@ export interface RawPrimitives {
   readonly pid: number;
   /** `performance.now()` the moment the primitives were captured. */
   readonly capturedAt: number;
+  /** Runs the engine's first timezone/date work on the captured intrinsics. */
+  readonly warmDate: () => void;
 }
 
 // Module-private store (never exposed on globalThis[Symbol.for(...)]) so user code cannot forge raw primitives.
@@ -86,6 +88,74 @@ function capture(): RawPrimitives {
   const hrtime = ((time?: [number, number]) => hrtimeFn.call(process, time)) as NodeJS.HRTime;
   hrtime.bigint = () => hrtimeBigint.call(hrtimeFn);
   const performanceNow = perf.now.bind(perf);
+  const RawDate = g.Date;
+  const dateProto = RawDate.prototype;
+  const dateMethods: Array<(this: Date) => unknown> = [
+    dateProto.getHours,
+    dateProto.getMinutes,
+    dateProto.getSeconds,
+    dateProto.getMilliseconds,
+    dateProto.getTimezoneOffset,
+    dateProto.getFullYear,
+    dateProto.getMonth,
+    dateProto.getDate,
+    dateProto.getDay,
+    dateProto.toString,
+    dateProto.toDateString,
+    dateProto.toTimeString,
+    dateProto.toUTCString,
+    dateProto.toISOString,
+    dateProto.toLocaleString,
+    dateProto.toLocaleDateString,
+    dateProto.toLocaleTimeString,
+  ];
+  const dateSetters = {
+    setHours: dateProto.setHours,
+    setMinutes: dateProto.setMinutes,
+    setSeconds: dateProto.setSeconds,
+    setMilliseconds: dateProto.setMilliseconds,
+    setFullYear: dateProto.setFullYear,
+    setMonth: dateProto.setMonth,
+    setDate: dateProto.setDate,
+  };
+  const dateParse = RawDate.parse;
+  const RawDTF = typeof Intl !== "undefined" ? Intl.DateTimeFormat : undefined;
+  const dtfProto = RawDTF?.prototype;
+  const dtfFormatGetter = dtfProto === undefined ? undefined : Object.getOwnPropertyDescriptor(dtfProto, "format")?.get;
+  const dtfFormatToParts = dtfProto?.formatToParts;
+  const warmDate = () => {
+    const warm = (fn: () => unknown) => {
+      try {
+        fn();
+      } catch {
+        // An app may have replaced a Date or Intl method before the trial opened.
+      }
+    };
+    let d: Date;
+    try {
+      d = new RawDate(0);
+    } catch {
+      return;
+    }
+    for (const method of dateMethods) {
+      warm(() => method.call(d));
+    }
+    warm(() => dateSetters.setHours.call(d, 0));
+    warm(() => dateSetters.setMinutes.call(d, 0));
+    warm(() => dateSetters.setSeconds.call(d, 0));
+    warm(() => dateSetters.setMilliseconds.call(d, 0));
+    warm(() => dateSetters.setFullYear.call(d, 2000));
+    warm(() => dateSetters.setMonth.call(d, 0));
+    warm(() => dateSetters.setDate.call(d, 1));
+    warm(() => dateParse.call(RawDate, "2000-01-01T00:00:00"));
+    if (RawDTF !== undefined) {
+      warm(() => {
+        const dtf = new RawDTF();
+        if (dtfFormatGetter !== undefined) dtfFormatGetter.call(dtf)(d);
+        if (dtfFormatToParts !== undefined) dtfFormatToParts.call(dtf, d);
+      });
+    }
+  };
   return Object.freeze({
     setTimeout: g.setTimeout.bind(g) as typeof globalThis.setTimeout,
     clearTimeout: g.clearTimeout.bind(g) as typeof globalThis.clearTimeout,
@@ -116,6 +186,7 @@ function capture(): RawPrimitives {
     exit: process.exit.bind(process),
     pid: process.pid,
     capturedAt: performanceNow(),
+    warmDate,
   });
 }
 
