@@ -51,6 +51,22 @@ import {
 
 export { withoutGate };
 
+const rawReflectApply = Reflect.apply;
+const rawReflectConstruct = Reflect.construct;
+const rawReflectSet = Reflect.set;
+const rawReflectDefineProperty = Reflect.defineProperty;
+const rawReflectDeleteProperty = Reflect.deleteProperty;
+const rawObjectSetPrototypeOf = Object.setPrototypeOf;
+const rawObjectCreate = Object.create;
+const isWin32 = process.platform === "win32";
+
+const rawApply = (fn: AnyFn, thisArg: unknown, args: unknown[]) => rawReflectApply(fn, thisArg, args);
+
+const setFnMeta = (fn: AnyFn, name: string, length: number) => {
+  rawReflectDefineProperty(fn, "name", { value: name, configurable: true });
+  rawReflectDefineProperty(fn, "length", { value: length, configurable: true });
+};
+
 /** The async spawn APIs a platform may route through the switch (`js({ spawn })`). */
 export type SpawnApi = "Bun.spawn" | "node:child_process spawn" | "node:child_process exec" | "node:child_process execFile";
 
@@ -615,31 +631,151 @@ function withAuthorizedNative<T>(opts: { clock?: boolean; rand?: boolean }, fn: 
   }
 }
 
+/** Abstract ToString without `String`'s Symbol exception, so symbols throw as the spec does. */
+function toStr(value: unknown): string {
+  return `${value as string}`;
+}
+
+function isObjectLike(value: unknown): value is Record<string, unknown> {
+  return value !== null && (typeof value === "object" || typeof value === "function");
+}
+
+function snapshotOptions(opt: unknown): unknown {
+  if (opt === undefined) return undefined;
+  if (!isObjectLike(opt)) return opt;
+  const copy = rawObjectCreate(null) as Record<string, unknown>;
+  for (const k of Object.keys(opt)) {
+    const v = opt[k];
+    copy[k] = typeof v === "boolean" || typeof v === "number" || typeof v === "string" || v === undefined ? v : toStr(v);
+  }
+  return copy;
+}
+
+type OptionKind = "string" | "number" | "boolean";
+
+function snapshotIntlOptions(opt: unknown, spec: Record<string, OptionKind>): unknown {
+  if (opt === undefined) return undefined;
+  if (!isObjectLike(opt)) return opt;
+  const copy = rawObjectCreate(null) as Record<string, unknown>;
+  for (const k of Object.keys(spec)) {
+    const v = opt[k];
+    if (v === undefined) continue;
+    const kind = spec[k];
+    copy[k] = kind === "string" ? toStr(v) : kind === "number" ? +(v as number) : Boolean(v);
+  }
+  return copy;
+}
+
+function snapshotLocales(locales: unknown): unknown {
+  if (locales === undefined || typeof locales === "string") return locales;
+  if (locales === null) return null;
+  if (!isObjectLike(locales)) return [];
+  const out: string[] = [];
+  let len = 0;
+  if (Array.isArray(locales)) {
+    len = locales.length;
+    for (let i = 0; i < len; i++) if (i in locales) out.push(toStr(locales[i]));
+    return out;
+  }
+  const rawLen = locales["length"];
+  if (rawLen !== undefined && rawLen !== null) {
+    const n = +rawLen;
+    if (Number.isFinite(n) && n > 0) len = Math.min(Math.floor(n), 2 ** 32 - 1);
+  }
+  for (let i = 0; i < len; i++) if (i in locales) out.push(toStr(locales[i]));
+  return out;
+}
+
 /** Snapshots user-supplied Intl locales/options before entering withAuthorizedNative so sneaky getters cannot hide native calls. */
 function snapshotIntlArgs(args: unknown[]): unknown[] {
   const out: unknown[] = [];
-  if (args.length >= 1) {
-    const loc = args[0];
-    if (loc === undefined || typeof loc === "string") out.push(loc);
-    else if (Array.isArray(loc)) out.push(loc.map((x) => String(x)));
-    else out.push(String(loc));
-  }
-  if (args.length >= 2) {
-    const opt = args[1];
-    if (opt === undefined) {
-      out.push(undefined);
-    } else if (typeof opt === "object" && opt !== null) {
-      const copy: Record<string, unknown> = {};
-      for (const k of Object.keys(opt)) {
-        const v = (opt as Record<string, unknown>)[k];
-        copy[k] = typeof v === "boolean" || typeof v === "number" || typeof v === "string" || v === undefined ? v : String(v);
-      }
-      out.push(copy);
+  if (args.length >= 1) out.push(snapshotLocales(args[0]));
+  if (args.length >= 2) out.push(snapshotOptions(args[1]));
+  return out;
+}
+
+function snapshotIntlCtorArgs(args: unknown[], spec: Record<string, OptionKind>): unknown[] {
+  const out: unknown[] = [];
+  if (args.length >= 1) out.push(snapshotLocales(args[0]));
+  if (args.length >= 2) out.push(snapshotIntlOptions(args[1], spec));
+  return out;
+}
+
+const RTF_OPTIONS: Record<string, OptionKind> = {
+  localeMatcher: "string",
+  numeric: "string",
+  style: "string",
+  numberingSystem: "string",
+};
+const DN_OPTIONS: Record<string, OptionKind> = {
+  localeMatcher: "string",
+  style: "string",
+  type: "string",
+  fallback: "string",
+  languageDisplay: "string",
+};
+const DF_OPTIONS: Record<string, OptionKind> = {
+  localeMatcher: "string",
+  numberingSystem: "string",
+  style: "string",
+  fractionalDigits: "number",
+  years: "string",
+  yearsDisplay: "string",
+  months: "string",
+  monthsDisplay: "string",
+  weeks: "string",
+  weeksDisplay: "string",
+  days: "string",
+  daysDisplay: "string",
+  hours: "string",
+  hoursDisplay: "string",
+  minutes: "string",
+  minutesDisplay: "string",
+  seconds: "string",
+  secondsDisplay: "string",
+  milliseconds: "string",
+  millisecondsDisplay: "string",
+  microseconds: "string",
+  microsecondsDisplay: "string",
+  nanoseconds: "string",
+  nanosecondsDisplay: "string",
+};
+
+function snapshotTemporalLike(value: unknown, zdtCtor?: Function): unknown {
+  if (!isObjectLike(value)) return value;
+  if (zdtCtor !== undefined && value instanceof zdtCtor) return value;
+  const copy = rawObjectCreate(null) as Record<string, unknown>;
+  for (const k of [
+    "epochNanoseconds",
+    "calendar",
+    "timeZone",
+    "offset",
+    "era",
+    "eraYear",
+    "plainTime",
+    "year",
+    "month",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "millisecond",
+    "microsecond",
+    "nanosecond",
+  ]) {
+    const v = value[k];
+    if (v === undefined) continue;
+    if (k === "timeZone") {
+      copy[k] = zdtCtor !== undefined && isObjectLike(v) && v instanceof zdtCtor ? v : toStr(v);
+    } else if (k === "calendar" || k === "offset" || k === "era" || k === "plainTime") {
+      copy[k] = toStr(v);
+    } else if (k === "epochNanoseconds") {
+      copy[k] = typeof v === "bigint" ? v : BigInt(v as never);
     } else {
-      out.push(opt);
+      copy[k] = +(v as number);
     }
   }
-  return out;
+  return copy;
 }
 
 type AnyFn = (...args: unknown[]) => unknown;
@@ -980,17 +1116,65 @@ function install(s: HookState): Saved[] {
     configurable: true,
   });
   Object.defineProperty(TearDate, "UTC", { value: rawDateUTC, writable: true, configurable: true });
-  Object.defineProperty(TearDate, "parse", { value: rawDateParse, writable: true, configurable: true });
+  const tearDateParse = function parse(this: unknown, ...args: unknown[]) {
+    const s = args.length === 0 ? undefined : toStr(args[0]);
+    return withAuthorizedNative({ clock: true }, () => (rawDateParse as AnyFn)(s));
+  };
+  setFnMeta(tearDateParse as AnyFn, "parse", 1);
+  Object.defineProperty(TearDate, "parse", {
+    value: tearDateParse,
+    writable: true,
+    configurable: true,
+  });
   set(RawDate.prototype, "constructor", TearDate);
   set(globalThis, "Date", TearDate);
 
+  const rawDateGetTime = RawDate.prototype.getTime;
+  for (const method of [
+    "getHours",
+    "getMinutes",
+    "getSeconds",
+    "getMilliseconds",
+    "getTimezoneOffset",
+    "getFullYear",
+    "getMonth",
+    "getDate",
+    "getDay",
+    "setHours",
+    "setMinutes",
+    "setSeconds",
+    "setMilliseconds",
+    "setFullYear",
+    "setMonth",
+    "setDate",
+    "toString",
+    "toDateString",
+    "toTimeString",
+  ] as const) {
+    const orig = RawDate.prototype[method];
+    if (typeof orig !== "function") continue;
+    const setter = method.startsWith("set");
+    const wrapped = function (this: Date, ...args: unknown[]) {
+      let safeArgs = args;
+      if (setter) {
+        rawApply(rawDateGetTime, this, []);
+        safeArgs = [];
+        for (let i = 0; i < args.length; i++) safeArgs.push(+(args[i] as number));
+      }
+      return withAuthorizedNative({ clock: true }, () => rawApply(orig as AnyFn, this, safeArgs));
+    };
+    setFnMeta(wrapped as AnyFn, method, (orig as AnyFn).length);
+    set(RawDate.prototype, method, wrapped);
+  }
   for (const localeMethod of ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"] as const) {
     const origLocale = RawDate.prototype[localeMethod];
     if (typeof origLocale !== "function") continue;
-    set(RawDate.prototype, localeMethod, function (this: Date, ...args: unknown[]) {
+    const wrapped = function (this: Date, ...args: unknown[]) {
       const safeArgs = snapshotIntlArgs(args);
-      return withAuthorizedNative({ clock: true }, () => (origLocale as AnyFn).apply(this, safeArgs));
-    });
+      return withAuthorizedNative({ clock: true }, () => rawApply(origLocale as AnyFn, this, safeArgs));
+    };
+    setFnMeta(wrapped as AnyFn, localeMethod, (origLocale as AnyFn).length);
+    set(RawDate.prototype, localeMethod, wrapped);
   }
 
   // Watch-only traps for Intl.DateTimeFormat no-arg format() / formatToParts() and Temporal.Now (T10, T11, T81),
@@ -1061,6 +1245,105 @@ function install(s: HookState): Saved[] {
       });
     }
   }
+  const intl = Intl as unknown as Record<string, unknown>;
+  const wrapIntlConstructor = (
+    name: string,
+    snapshot: (args: unknown[]) => unknown[],
+    requiresNew: boolean,
+  ): AnyFn | null => {
+    const raw = intl[name];
+    if (typeof raw !== "function") return null;
+    const Tear = function (this: unknown, ...args: unknown[]) {
+      const target = new.target;
+      if (target === undefined) {
+        if (requiresNew) return rawReflectApply(raw as AnyFn, undefined, []);
+        const safeArgs = snapshot(args);
+        return withAuthorizedNative({ clock: true }, () => rawReflectApply(raw as AnyFn, undefined, safeArgs));
+      }
+      const safeArgs = snapshot(args);
+      const proto = (target as { prototype?: unknown }).prototype;
+      const instance = withAuthorizedNative({ clock: true }, () => rawReflectConstruct(raw as AnyFn, safeArgs));
+      if (target !== Tear && (typeof proto === "object" || typeof proto === "function") && proto !== null) {
+        rawObjectSetPrototypeOf(instance as object, proto as object);
+      }
+      return instance;
+    } as unknown as AnyFn;
+    setFnMeta(Tear, name, (raw as AnyFn).length);
+    for (const key of Object.getOwnPropertyNames(raw as object)) {
+      if (key === "length" || key === "name" || key === "prototype") continue;
+      const desc = Object.getOwnPropertyDescriptor(raw as object, key);
+      if (desc !== undefined) rawReflectDefineProperty(Tear, key, desc);
+    }
+    const rawProto = (raw as AnyFn).prototype as object;
+    rawReflectDefineProperty(Tear, "prototype", { value: rawProto, writable: false });
+    if (isObjectLike(rawProto)) set(rawProto, "constructor", Tear);
+    set(intl, name, Tear);
+    return raw as AnyFn;
+  };
+  const wrapIntlMethod = (proto: object, name: string, coerce: (args: unknown[]) => unknown[]) => {
+    const desc = Object.getOwnPropertyDescriptor(proto, name);
+    if (desc === undefined) return;
+    if (desc.get !== undefined) {
+      const rawGetter = desc.get;
+      replaceGetter(saved, proto, name, function (this: unknown) {
+        const bound = rawReflectApply(rawGetter, this, []) as AnyFn;
+        const wrapped = function (this: unknown, ...args: unknown[]) {
+          const safeArgs = coerce(args);
+          return withAuthorizedNative({ clock: true }, () => rawReflectApply(bound, undefined, safeArgs));
+        };
+        setFnMeta(wrapped as AnyFn, name, (bound as AnyFn).length);
+        return wrapped;
+      });
+      return;
+    }
+    const raw = desc.value;
+    if (typeof raw !== "function") return;
+    const wrapped = function (this: unknown, ...args: unknown[]) {
+      const safeArgs = coerce(args);
+      return withAuthorizedNative({ clock: true }, () => rawReflectApply(raw as AnyFn, this, safeArgs));
+    };
+    setFnMeta(wrapped as AnyFn, name, (raw as AnyFn).length);
+    set(proto, name, wrapped);
+  };
+  const RawRTF = wrapIntlConstructor("RelativeTimeFormat", (args) => snapshotIntlCtorArgs(args, RTF_OPTIONS), true);
+  if (RawRTF !== null) {
+    const proto = RawRTF.prototype as object;
+    const coerce = (args: unknown[]) => [+(args[0] as number), toStr(args[1])];
+    wrapIntlMethod(proto, "format", coerce);
+    wrapIntlMethod(proto, "formatToParts", coerce);
+  }
+  const RawDN = wrapIntlConstructor("DisplayNames", (args) => snapshotIntlCtorArgs(args, DN_OPTIONS), true);
+  if (RawDN !== null) {
+    const proto = RawDN.prototype as object;
+    wrapIntlMethod(proto, "of", (args) => [toStr(args[0])]);
+  }
+  const RawDF = wrapIntlConstructor("DurationFormat", (args) => snapshotIntlCtorArgs(args, DF_OPTIONS), true);
+  if (RawDF !== null) {
+    const proto = RawDF.prototype as object;
+    const snapshotDuration = (args: unknown[]) => {
+      const duration = args[0];
+      if (!isObjectLike(duration)) return [duration];
+      const copy = rawObjectCreate(null) as Record<string, unknown>;
+      for (const k of [
+        "years",
+        "months",
+        "weeks",
+        "days",
+        "hours",
+        "minutes",
+        "seconds",
+        "milliseconds",
+        "microseconds",
+        "nanoseconds",
+      ]) {
+        const v = duration[k];
+        if (v !== undefined) copy[k] = typeof v === "number" ? v : +(v as number);
+      }
+      return [copy];
+    };
+    wrapIntlMethod(proto, "format", snapshotDuration);
+    wrapIntlMethod(proto, "formatToParts", snapshotDuration);
+  }
   const temporalObj = g["Temporal"] as
     | {
         Now?: Record<string, unknown>;
@@ -1105,6 +1388,71 @@ function install(s: HookState): Saved[] {
       });
     }
   }
+  const temporalAny = temporalObj as unknown as Record<string, unknown> | undefined;
+  const temporalProto = (ctorName: string) =>
+    (temporalAny?.[ctorName] as { prototype?: Record<string, unknown> } | undefined)?.prototype;
+  const wrapTemporalMethod = (
+    holder: Record<string, unknown> | undefined,
+    methodName: string,
+    snapshot: (args: unknown[]) => unknown[],
+  ) => {
+    if (holder === undefined) return;
+    const raw = holder[methodName];
+    if (typeof raw !== "function") return;
+    const wrapped = function (this: unknown, ...args: unknown[]) {
+      const safeArgs = snapshot(args);
+      return withAuthorizedNative({ clock: true }, () => rawApply(raw as AnyFn, this, safeArgs));
+    };
+    setFnMeta(wrapped as AnyFn, methodName, (raw as AnyFn).length);
+    set(holder, methodName, wrapped);
+  };
+  const snapshotOptionsArg = (args: unknown[]) => (args.length === 0 ? [] : [snapshotOptions(args[0])]);
+  const ZonedDateTime = temporalAny?.["ZonedDateTime"] as (new (...args: any[]) => unknown) | undefined;
+  const snapshotTemporalItem = (args: unknown[]) => {
+    const out = args.slice();
+    if (args.length >= 1) out[0] = snapshotTemporalLike(args[0], ZonedDateTime);
+    if (args.length >= 2) out[1] = snapshotOptions(args[1]);
+    return out;
+  };
+  wrapTemporalMethod(temporalProto("Instant"), "toZonedDateTimeISO", snapshotTemporalItem);
+  wrapTemporalMethod(temporalProto("PlainDateTime"), "toZonedDateTime", snapshotTemporalItem);
+  wrapTemporalMethod(temporalProto("PlainDate"), "toZonedDateTime", snapshotTemporalItem);
+  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toString", snapshotOptionsArg);
+  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toJSON", () => []);
+  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toLocaleString", snapshotIntlArgs);
+  wrapTemporalMethod(temporalProto("ZonedDateTime"), "withTimeZone", snapshotTemporalItem);
+  wrapTemporalMethod(temporalProto("ZonedDateTime"), "getTimeZoneTransition", snapshotOptionsArg);
+  wrapTemporalMethod(temporalAny?.["ZonedDateTime"] as Record<string, unknown> | undefined, "from", snapshotTemporalItem);
+
+  const rawEnv = process.env;
+  const isTzKey = (prop: PropertyKey) =>
+    prop === "TZ" || (isWin32 && typeof prop === "string" && prop.toLowerCase() === "tz");
+  const envProxy = new Proxy(rawEnv, {
+    set(target, prop, value) {
+      if (isTzKey(prop)) {
+        const safeValue = toStr(value);
+        return withAuthorizedNative({ clock: true }, () => rawReflectSet(target, prop, safeValue, target));
+      }
+      return rawReflectSet(target, prop, value, target);
+    },
+    defineProperty(target, prop, descriptor) {
+      if (isTzKey(prop)) {
+        const safeDescriptor =
+          descriptor !== undefined && "value" in descriptor && descriptor.value !== undefined
+            ? { ...descriptor, value: toStr(descriptor.value) }
+            : descriptor;
+        return withAuthorizedNative({ clock: true }, () => rawReflectDefineProperty(target, prop, safeDescriptor));
+      }
+      return rawReflectDefineProperty(target, prop, descriptor);
+    },
+    deleteProperty(target, prop) {
+      if (isTzKey(prop)) {
+        return withAuthorizedNative({ clock: true }, () => rawReflectDeleteProperty(target, prop));
+      }
+      return rawReflectDeleteProperty(target, prop);
+    },
+  });
+  set(process, "env", envProxy);
 
   set(performance, "now", function now(): number {
     const c = h();
