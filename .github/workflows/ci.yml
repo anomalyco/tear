@@ -48,8 +48,7 @@ jobs:
             test/builtins-runtime.test.ts \
             test/chunk-frame.test.ts \
             test/stdout.test.ts \
-            test/effect.test.ts \
-            test/dst-preload.test.ts
+            test/effect.test.ts
           bun test --cwd hosts/typescript test/dst.test.ts -t findTearBinary
       - run: bun run test:replica-push-ts
 

@@ -439,16 +439,25 @@ function resolveNodeLoader(absFile: string): string {
 }
 
 /**
- * A host's preload, resolved from the system file, or for a package specifier that isn't
- * installed there (`@tear/host/preload` in a project that only has `@anomaly/tear`), from
- * `@tear/host` itself, as `tear test` does.
+ * A host's preload as written, for the host to resolve. The exception is a package specifier
+ * that isn't found from the system file (`@tear/host/preload` in a project that only has
+ * `@anomaly/tear`): that one resolves from `@tear/host` itself.
  */
 function resolveHostPreload(p: string, absFile: string): string {
+  // Relative paths, absolute paths and URLs are never rewritten.
+  if (p.startsWith(".") || path.isAbsolute(p) || p.includes(":")) return p;
   try {
-    return createRequire(absFile).resolve(p);
+    createRequire(absFile).resolve(p);
+    return p;
   } catch (err) {
-    if (p.startsWith(".") || path.isAbsolute(p)) throw err;
+    // Any other code, such as ERR_PACKAGE_PATH_NOT_EXPORTED, means the package is there.
+    if ((err as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") return p;
+  }
+  try {
     return createRequire(import.meta.url).resolve(p);
+  } catch {
+    // Bun also reports an import-only package as not found. The host can still load it.
+    return p;
   }
 }
 
