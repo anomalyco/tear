@@ -20,6 +20,7 @@ import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
 import { type SpawnApi, currentNetTarget, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
+import { type BunRoute, bunRoutes, matchRoute, withCookies } from "./bun-routes.ts";
 import { webFetch } from "./web-fetch.ts";
 import { type HttpPort, TearHttpServer, clientRequest } from "./node-http.ts";
 import { builtins } from "../builtins/runtime.ts";
@@ -201,12 +202,12 @@ interface ServeOptions {
   fetch?: (this: unknown, req: Request, server: unknown) => Response | Promise<Response>;
   error?: (this: unknown, err: unknown) => Response | Promise<Response>;
   websocket?: BunWebSocketHandlers;
-  routes?: unknown;
+  routes?: object;
 }
 
 /** The node's inbound side: a captured `Bun.serve`, or a listening `node:http` server. */
 type Handler =
-  | { readonly kind: "bun"; readonly options: ServeOptions; readonly server: object }
+  | { readonly kind: "bun"; readonly options: ServeOptions; readonly routes: readonly BunRoute[]; readonly server: object }
   | { readonly kind: "node"; readonly server: TearHttpServer };
 
 /** A `ws-open` being handled by the fetch handler, until it upgrades or answers. */
@@ -964,17 +965,23 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     });
   }
 
-  /** Bun matches `routes` before `fetch` and nothing here does, so they're refused, not skipped. */
-  private refuseRoutes(options: ServeOptions): void {
-    if (Object.keys(options.routes ?? {}).length === 0) return;
-    throw this.escape("Bun.serve routes", `${this.nodeName()}'s routes (not hooked: handle these paths in fetch instead)`);
+  private bunRoutes(options: ServeOptions): BunRoute[] {
+    return bunRoutes(options.routes ?? {}, (path) =>
+      this.escape("Bun.serve routes", `${this.nodeName()}'s ${path} (only a Response, a handler or false is hooked: handle this path in fetch instead)`),
+    );
+  }
+
+  /** The app's answer to `req`: from the route that matches, as in Bun, else from `fetch`. */
+  private answer({ options, routes, server }: Extract<Handler, { kind: "bun" }>, req: Request): unknown {
+    const handler = matchRoute(routes, req) || options.fetch;
+    return handler === undefined ? new Response(null, { status: 404 }) : handler.call(server, req, server);
   }
 
   captureServe(options: unknown): unknown {
     const node = this.nodeName();
     const o = (options ?? {}) as ServeOptions;
-    if (typeof o.fetch !== "function") throw this.escape("Bun.serve routes", `${node}'s routes without a fetch handler (not hooked)`);
-    this.refuseRoutes(o);
+    const routes = this.bunRoutes(o);
+    if (typeof o.fetch !== "function" && routes.length === 0) throw new TypeError("Bun.serve() needs either routes or a fetch handler");
     if (this.handler !== null) throw new Error(`js(): node ${node} called Bun.serve twice`);
     const base = new URL(this.opened?.urls[node] ?? `http://${node}.tear.test`);
     const self = this;
@@ -993,9 +1000,10 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         return Promise.resolve();
       },
       reload(next: ServeOptions) {
-        self.refuseRoutes(next);
-        if (self.handler?.server === server && typeof next.fetch === "function") {
-          self.handler = { kind: "bun", options: { ...(self.handler as { options: ServeOptions }).options, ...next }, server };
+        const routes = next.routes === undefined ? undefined : self.bunRoutes(next);
+        if (self.handler?.server === server && self.handler.kind === "bun") {
+          const { options, routes: old } = self.handler;
+          self.handler = { kind: "bun", options: { ...options, ...next, fetch: next.fetch ?? options.fetch }, routes: routes ?? old, server };
         }
         return server;
       },
@@ -1016,12 +1024,15 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       subscriberCount: (topic: string) => self.topics.count(topic),
       ref() {},
       unref() {},
-      fetch: (req: Request) => o.fetch!.call(server, req, server),
+      fetch(req: Request) {
+        if (o.fetch === undefined) throw new Error("fetch() requires the server to have a fetch handler");
+        return o.fetch.call(server, req, server);
+      },
       [Symbol.dispose]() {
         void server.stop();
       },
     };
-    this.handler = { kind: "bun", options: o, server };
+    this.handler = { kind: "bun", options: o, routes, server };
     return server;
   }
 
@@ -1307,11 +1318,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       } else {
         const { options, server } = handler;
         try {
-          res = await options.fetch!.call(server, req, server);
+          res = await this.answer(handler, req);
         } catch (err) {
           res = options.error !== undefined ? await Promise.resolve(options.error.call(server, err)).catch(() => undefined) : undefined;
           if (!(res instanceof Response)) res = new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 });
         }
+        if (res instanceof Response) res = withCookies(req, res);
       }
       this.respond(s, res);
     });
@@ -1320,7 +1332,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   /**
    * A `ws-open` from a peer: a `ws` `WebSocketServer` takes it if one listens on its path, else
-   * `Bun.serve`'s fetch handler gets it as an upgrade request; `server.upgrade()` accepts it
+   * `Bun.serve`'s route or fetch handler gets it as an upgrade request; `server.upgrade()` accepts it
    * (`ws-accept`, then the `open` handler), and any other answer refuses it (a `reset`).
    */
   private async inboundWs(m: Extract<WireMessage, { kind: "ws-open" }>): Promise<void> {
@@ -1359,14 +1371,14 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       refuse(`${node} serves no WebSockets`);
       return;
     }
-    const { options, server } = handler;
+    const { options } = handler;
     const pending: PendingUpgrade = { conn: m.conn, from: m.from, protocols: m.protocols, upgraded: null, cancelled: false, abort };
     this.upgrades.set(req, pending);
     this.pendingUpgrades.set(m.conn, pending);
     const ran = await this.run(async () => {
       let res: unknown;
       try {
-        res = await options.fetch!.call(server, req, server);
+        res = await this.answer(handler, req);
       } catch (err) {
         res = err;
       } finally {
