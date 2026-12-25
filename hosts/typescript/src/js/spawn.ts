@@ -62,7 +62,7 @@ function bytesOfField(text: unknown, base64: unknown): Uint8Array {
 /** `stdin` as text when it's valid UTF-8, else `stdinBytes` as base64. */
 function stdinField(bytes: Uint8Array): Pick<SpawnBody, "stdin" | "stdinBytes"> {
   try {
-    return { stdin: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+    return { stdin: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
   } catch {
     return { stdinBytes: Buffer.from(bytes).toString("base64") };
   }

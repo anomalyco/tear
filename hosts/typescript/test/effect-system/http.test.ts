@@ -2,6 +2,7 @@ import { afterEach, afterAll, beforeAll, describe, expect, test } from "bun:test
 import { Clock, Context, Effect, Layer, PubSub, Stream } from "effect";
 import { FetchHttpClient, HttpClient, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { effectHost } from "../../src/effect/index.ts";
+import { bodyOf, bytesOf } from "../../src/effect/system/index.ts";
 import type { Message } from "../../src/system/index.ts";
 import { closeDrivers, Driver, MS, T0, URLS, errorOf, expectOk, request, resultOf, textOf } from "./helpers.ts";
 
@@ -355,4 +356,11 @@ test("HttpServer's address names the node, not a port", async () => {
   );
   expectOk(await d.open());
   expect(resultOf(expectOk(await d.act(null)))).toMatchObject({ _tag: "UnixPathAddress", path: "tear/server" });
+});
+
+test("effectHost(): a leading UTF-8 BOM is kept byte for byte in message bodies", () => {
+  const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]);
+  const body = bodyOf(bom);
+  expect(body).toEqual({ text: "\uFEFFa" });
+  expect([...bytesOf(body)]).toEqual([...bom]);
 });
