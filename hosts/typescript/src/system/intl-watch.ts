@@ -58,7 +58,6 @@ function captureIntlWatchIntrinsics() {
   const rawObjectDefineProperty = Object.defineProperty;
   const rawObjectKeys = Object.keys;
   const rawArrayIsArray = Array.isArray;
-  const rawArrayPush = Array.prototype.push;
   const rawProcessEnv = process.env;
   const rawProxy = Proxy;
   const rawBigInt = BigInt;
@@ -222,7 +221,6 @@ function captureIntlWatchIntrinsics() {
     rawObjectDefineProperty,
     rawObjectKeys,
     rawArrayIsArray,
-    rawArrayPush,
     rawProcessEnv,
     rawProxy,
     rawBigInt,
@@ -271,7 +269,6 @@ const {
   rawObjectDefineProperty,
   rawObjectKeys,
   rawArrayIsArray,
-  rawArrayPush,
   rawProcessEnv,
   rawProxy,
   rawBigInt,
@@ -363,19 +360,6 @@ function temporalTimeZoneOption(value: unknown): string {
     return temporalZoneIdOf(value) ?? toStr(value);
   }
   throw new TypeError("Time zone must be a string or ZonedDateTime");
-}
-
-function timeZoneValueOf(value: unknown): string {
-  if (hasTemporalBrand(value, rawTemporalBrand.zdtEpoch)) {
-    const own = (value as Record<string, unknown>)["timeZone"];
-    if (own !== undefined) {
-      if (typeof own === "string") return own;
-      if (hasTemporalBrand(own, rawTemporalBrand.zdtEpoch)) return temporalZoneIdOf(own) ?? toStr(own);
-      throw new TypeError("Time zone must be a string or ZonedDateTime");
-    }
-    return temporalZoneIdOf(value) ?? toStr(value);
-  }
-  return toStr(value);
 }
 
 function isBrandedPlainTime(value: unknown): boolean {
@@ -507,7 +491,8 @@ function snapshotLocales(locales: unknown): unknown {
   };
   const out: string[] = newArgList() as string[];
   if (isArray(locales)) {
-    for (let i = 0; i < locales.length; i++) if (i in locales) argListPush(out, element(locales[i]));
+    const len = locales.length;
+    for (let i = 0; i < len; i++) if (i in locales) argListPush(out, element(locales[i]));
     return out;
   }
   const rawLen = locales["length"];
@@ -795,7 +780,6 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
       if (useNativeDate()) return RawDate();
       return rawReflectConstruct(RawDate, [msOf(c.nowNs())]).toString();
     }
-    const target = new.target;
     let safeArgs = args;
     let noArgVirtual = false;
     if (args.length === 0 && c !== null) {
@@ -1217,12 +1201,14 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
     const brandGetter = rawReflectApply(rawWeakMapGet, rawTemporalBrandByProto, [holder]) as
       | ((this: unknown) => unknown)
       | undefined;
-    const wrapped = function (this: unknown, ...args: unknown[]) {
-      if (brandGetter !== undefined) rawReflectApply(brandGetter, this, []);
-      const safeArgs = snapshot(args, this);
-      return withAuthorizedNative({ clock: true }, () => rawApply(raw as AnyFn, this, safeArgs));
-    };
-    setFnMeta(wrapped as AnyFn, methodName, (raw as AnyFn).length);
+    const wrapped = {
+      [methodName](this: unknown, ...args: unknown[]) {
+        if (brandGetter !== undefined) rawReflectApply(brandGetter, this, []);
+        const safeArgs = snapshot(args, this);
+        return withAuthorizedNative({ clock: true }, () => rawApply(raw as AnyFn, this, safeArgs));
+      },
+    }[methodName] as AnyFn;
+    setFnMeta(wrapped, methodName, (raw as AnyFn).length);
     set(holder, methodName, wrapped);
   };
   const wrapTemporalGetters = (proto: Record<string, unknown> | undefined) => {
@@ -1327,10 +1313,34 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
     smallestUnit: "string",
   } as Record<string, OptionKind>;
   const snapshotRoundOptions = { roundingIncrement: "number", roundingMode: "string", smallestUnit: "string" } as Record<string, OptionKind>;
+  const validateTimeZoneIdentifier = (zone: string): void => {
+    const instantCtor = rawTemporal?.ctors["Instant"];
+    const fromEpoch = instantCtor?.statics["fromEpochNanoseconds"]?.value;
+    const instantProto = instantCtor?.proto;
+    const descriptors =
+      instantProto === undefined
+        ? undefined
+        : (rawReflectApply(rawWeakMapGet, rawTemporalMemberDescriptors, [instantProto]) as
+            | Record<string, PropertyDescriptor>
+            | undefined);
+    const toZonedDateTimeISO = descriptors?.["toZonedDateTimeISO"]?.value;
+    if (typeof fromEpoch !== "function" || typeof toZonedDateTimeISO !== "function" || instantCtor === undefined) return;
+    withAuthorizedNative({ clock: true }, () => {
+      const instant = rawReflectApply(fromEpoch as AnyFn, instantCtor.ctor, [0n]);
+      rawReflectApply(toZonedDateTimeISO as AnyFn, instant, [zone]);
+    });
+  };
   const snapshotRelativeTo = (value: unknown): unknown => {
     if (typeof value === "string" || value === undefined || !isObjectLike(value)) return value;
     if (isZonedDateTime(value) || isPlainDate(value) || isPlainDateTime(value)) return value;
     return snapshotTemporalLike(value, isZonedDateTime);
+  };
+  const snapshotRelativeToOptions = (opt: unknown): unknown => {
+    if (opt === undefined || !isObjectLike(opt)) return opt;
+    const copy = rawObjectCreate(null) as Record<string, unknown>;
+    const relativeTo = opt["relativeTo"];
+    if (relativeTo !== undefined) copy["relativeTo"] = snapshotRelativeTo(relativeTo);
+    return copy;
   };
   const snapshotTotalOptions = (args: unknown[]) => {
     if (args.length === 0) return [];
@@ -1344,16 +1354,53 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
     if (unit !== undefined) copy["unit"] = toStr(unit);
     return [copy];
   };
+  const snapshotDurationRoundOptions = (args: unknown[]) => {
+    if (args.length === 0) return [];
+    const opt = args[0];
+    if (opt === undefined || !isObjectLike(opt)) return [opt];
+    const copy = rawObjectCreate(null) as Record<string, unknown>;
+    const keys = ["largestUnit", "relativeTo", "roundingIncrement", "roundingMode", "smallestUnit"] as const;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      const value = opt[key];
+      if (value === undefined) continue;
+      if (key === "relativeTo") copy[key] = snapshotRelativeTo(value);
+      else if (key === "roundingIncrement") copy[key] = +(value as number);
+      else copy[key] = toStr(value);
+    }
+    return [copy];
+  };
+  const snapshotDurationCompare = (args: unknown[]) => {
+    const out = newArgList();
+    if (args.length >= 1) argListPush(out, snapshotDurationLike(args[0]));
+    if (args.length >= 2) argListPush(out, snapshotDurationLike(args[1]));
+    if (args.length >= 3) argListPush(out, snapshotRelativeToOptions(args[2]));
+    return out;
+  };
   const snapshotPlainDateZoned = (args: unknown[]) => {
     if (args.length === 0) return [];
     const first = args[0];
     const out = newArgList();
-    argListPush(
-      out,
-      isZonedDateTime(first)
-        ? timeZoneValueOf(first)
-        : snapshotTemporalLike(first, isZonedDateTime, ["timeZone", "plainTime"]),
-    );
+    if (isZonedDateTime(first)) {
+      const ownZone = (first as Record<string, unknown>)["timeZone"];
+      if (ownZone === undefined) {
+        argListPush(out, temporalZoneIdOf(first) ?? toStr(first));
+      } else {
+        const zone = temporalTimeZoneOption(ownZone);
+        if ("plainTime" in (first as object)) {
+          validateTimeZoneIdentifier(zone);
+          const bag = rawObjectCreate(null) as Record<string, unknown>;
+          bag["timeZone"] = zone;
+          const plainTime = (first as Record<string, unknown>)["plainTime"];
+          if (plainTime !== undefined) bag["plainTime"] = snapshotPlainTimeValue(plainTime);
+          argListPush(out, bag);
+        } else {
+          argListPush(out, zone);
+        }
+      }
+    } else {
+      argListPush(out, snapshotTemporalLike(first, isZonedDateTime, ["timeZone", "plainTime"]));
+    }
     return out;
   };
   const overflowOption = { overflow: "string" } as Record<string, OptionKind>;
@@ -1394,6 +1441,18 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
   wrapTemporalMethod(temporalProto("Instant"), "toString", snapshotKnownOptionsArg(INSTANT_TOSTRING_OPTIONS));
   wrapTemporalMethod(temporalProto("Instant"), "toLocaleString", snapshotIntlArgs);
   wrapTemporalMethod(temporalProto("Duration"), "total", snapshotTotalOptions);
+  wrapTemporalMethod(temporalProto("Duration"), "round", snapshotDurationRoundOptions);
+  const DurationCtor = rawTemporal?.ctors["Duration"]?.ctor as
+    | (Record<string, unknown> & { prototype?: Record<string, unknown> })
+    | undefined;
+  wrapTemporalMethod(DurationCtor, "compare", snapshotDurationCompare);
+  wrapTemporalMethod(temporalProto("Duration"), "toLocaleString", (args) =>
+    snapshotIntlCtorArgs(args, DF_OPTIONS),
+  );
+  const plainLocaleCtors = ["PlainDate", "PlainDateTime", "PlainTime", "PlainYearMonth", "PlainMonthDay"] as const;
+  for (let ci = 0; ci < plainLocaleCtors.length; ci++) {
+    wrapTemporalMethod(temporalProto(plainLocaleCtors[ci]!), "toLocaleString", snapshotIntlArgs);
+  }
 
   const rawEnv = rawProcessEnv;
   const isTzKey = (prop: PropertyKey) =>

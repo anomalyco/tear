@@ -218,6 +218,108 @@ export function effectIntlSystem(engine: "bun" | "node") {
               Temporal["Duration"].from({ days: 1 }).total({ unit: "hours", relativeTo: "2020-01-01T00:00:00[America/New_York]" }) === 24,
               "duration total relativeTo",
             );
+            expect(
+              Temporal["Duration"].from({ days: 1, hours: 2 }).toLocaleString("en", { style: "narrow" }) === "1d 2h",
+              "duration toLocaleString",
+            );
+            expect(
+              throwsType(() => Temporal["Duration"].from({ days: 1 }).toLocaleString("en", "short" as never)),
+              "duration toLocaleString primitive option",
+            );
+            expect(
+              Temporal["Duration"].from({ hours: 24 }).round({
+                largestUnit: "days",
+                relativeTo: "2020-03-08T00:00:00[America/New_York]",
+              }).toString() === "P1DT1H",
+              "duration round relativeTo",
+            );
+            expect(
+              Temporal["Duration"].from({ hours: 24 }).round("hour" as never).hours === 24,
+              "duration round string shorthand",
+            );
+            expect(
+              Temporal["Duration"].from({ months: 1 }).round({
+                largestUnit: "days",
+                relativeTo: Temporal["PlainDate"].from("2020-02-01"),
+              }).days === 29,
+              "duration round relativeTo PlainDate",
+            );
+            expect(
+              Temporal["Duration"].from({ months: 1 }).round({
+                largestUnit: "days",
+                relativeTo: { year: 2020, month: 2, day: 1 },
+              }).days === 29,
+              "duration round relativeTo bag",
+            );
+            expect(
+              Temporal["Duration"].compare(Temporal["Duration"].from({ days: 1 }), Temporal["Duration"].from({ hours: 24 }), {
+                relativeTo: "2020-03-08T00:00:00[America/New_York]",
+              }) === -1,
+              "duration compare relativeTo",
+            );
+            expect(
+              Temporal["PlainDate"].from("2020-01-01")
+                .toLocaleString("en", { calendar: "iso8601", weekday: "long" })
+                .includes("Wednesday"),
+              "plain date toLocaleString weekday",
+            );
+            for (const [plain, expected] of [
+              [Temporal["PlainDate"].from("2020-01-01"), "2020-01-01"],
+              [Temporal["PlainDateTime"].from("2020-01-01T00:00:00"), "2020-01-01, 12:00:00 AM"],
+              [Temporal["PlainTime"].from("12:00:00"), "12:00:00 PM"],
+              [Temporal["PlainYearMonth"].from("2020-01"), "2020-01"],
+              [Temporal["PlainMonthDay"].from("01-01"), "01-01"],
+            ] as const) {
+              expect(plain.toLocaleString("en", { calendar: "iso8601" }) === expected, "plain toLocaleString");
+            }
+            const wrappedTemporalMethods = [
+              Temporal["Duration"].prototype.round,
+              Temporal["Duration"].prototype.toLocaleString,
+              Temporal["Duration"].compare,
+              Temporal["PlainDate"].prototype.toLocaleString,
+              Temporal["PlainDateTime"].prototype.toLocaleString,
+              Temporal["PlainTime"].prototype.toLocaleString,
+              Temporal["PlainYearMonth"].prototype.toLocaleString,
+              Temporal["PlainMonthDay"].prototype.toLocaleString,
+            ];
+            for (const method of wrappedTemporalMethods) {
+              expect(
+                !Object.hasOwn(method, "prototype") && throwsType(() => new (method as new () => unknown)()),
+                "temporal method non-constructible",
+              );
+            }
+            const zOwn = Temporal["Instant"].fromEpochNanoseconds(0n).toZonedDateTimeISO("UTC");
+            Object.defineProperty(zOwn, "timeZone", {
+              configurable: true,
+              get() {
+                return "America/New_York";
+              },
+            });
+            Object.defineProperty(zOwn, "plainTime", {
+              configurable: true,
+              get() {
+                return "12:00";
+              },
+            });
+            expect(
+              Temporal["PlainDate"].from("2020-01-01").toZonedDateTime(zOwn).toString() ===
+                "2020-01-01T12:00:00-05:00[America/New_York]",
+              "plain date zoned own plainTime",
+            );
+            let ownPlainReads = 0;
+            const zOwnPlainOnly = Temporal["Instant"].fromEpochNanoseconds(0n).toZonedDateTimeISO("UTC");
+            Object.defineProperty(zOwnPlainOnly, "plainTime", {
+              configurable: true,
+              get() {
+                ownPlainReads += 1;
+                return "12:00";
+              },
+            });
+            expect(
+              Temporal["PlainDate"].from("2020-01-01").toZonedDateTime(zOwnPlainOnly).toString() ===
+                "2020-01-01T00:00:00+00:00[UTC]" && ownPlainReads === 0,
+              "plain date zoned own plainTime ignored without own timeZone",
+            );
             expect(zdt.withTimeZone(zdt).toString() === zdt.toString(), "withTimeZone zoned");
             expect(
               Temporal["PlainDateTime"].from("2020-01-01T00:00:00")
