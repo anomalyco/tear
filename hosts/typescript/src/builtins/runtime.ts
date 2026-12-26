@@ -460,14 +460,15 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   private readonly generations = new Map<string, number>();
   private current: NodeRuntime | null = null;
   private readonly quietRounds: number;
-  private readonly maxRounds: number;
+  readonly maxRounds: number;
   readonly ambientPump: boolean;
   /**
-   * Every installed runtime listens; only the one whose node is running records the rejection,
+   * Every installed runtime listens; only the one whose node is running records the rejection
+   * (on the node whose request it is, when a clock move runs another node's timers),
    * so a sibling runtime in the same process (two hosts in one test) is never blamed.
    */
   private readonly onUnhandled = (reason: unknown, promise: Promise<unknown>) => {
-    if (this.current === null || active() !== this.current) return;
+    if (this.current === null || active()?.owner !== this) return;
     this.current.rejections.set(promise, reason);
   };
   /** A rejection handled after it was reported (`try { await slow; await fast } catch`) fails nothing. */
@@ -798,6 +799,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
    * each one starts finish before the next. A drain running meanwhile waits for it. Resolves with
    * how many timers fired (0 ms timers they set included); rejects with the error of a timer
    * that threw, or once more than `maxTimers` fired, leaving later timers unfired.
+   * The patched globals serve `node` meanwhile, whichever node's request moves the clock.
    */
   async advance(node: string, target: bigint, opts: { onFire?: (dueNs: bigint) => void; maxTimers?: number } = {}): Promise<number> {
     if (!this.installed) throw new Error("builtins(): the runtime isn't installed");
@@ -809,6 +811,8 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     // (an earlier timer's), and catching it leaves the request's rejections to fail it.
     const outer = n.failures;
     n.failures = [];
+    const resume = active();
+    enter(n);
     try {
       for (;;) {
         const t = n.due(target);
@@ -829,6 +833,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
       n.failures = outer;
       n.cursorNs = previous;
       tearShm()?.writeRealtimeNs(previous ?? target);
+      if (active() === n) enter(resume);
       n.endMove();
     }
   }
@@ -979,6 +984,18 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   /** Local I/O operations the node has in flight (for tests and diagnostics). */
   pendingLocalIo(node: string): number {
     return this.nodes.get(node)?.local.size ?? 0;
+  }
+
+  /** Sets Ring 1's clock to the time the running node reads, once a move over several nodes is done. */
+  syncRealtime(): void {
+    tearShm()?.writeRealtimeNs(this.current?.nowNs() ?? this.clockNow());
+  }
+
+  /** When the node's earliest timer is due, unref'd ones included. */
+  earliestTimerNs(node: string): bigint | null {
+    let earliest: bigint | null = null;
+    for (const t of this.nodes.get(node)?.timers.values() ?? []) if (earliest === null || t.dueNs < earliest) earliest = t.dueNs;
+    return earliest;
   }
 
   /** The node's pending timers, earliest first (for tests and diagnostics). */

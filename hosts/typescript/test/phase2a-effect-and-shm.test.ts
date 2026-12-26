@@ -21,7 +21,10 @@ import {
   TEAR_SHM_OFFSETS,
   openTearShm,
   resetTearShmCache,
+  tearShm,
 } from "../src/system/index.ts";
+import { host, serveTestsOn } from "../src/index.ts";
+import { T0, act, close, fromLines, open, replies } from "./wire.ts";
 
 const T = TEAR_EPOCH_NS;
 const SEC = 1_000_000_000n;
@@ -117,6 +120,40 @@ describe("Phase 2A Effect Fixes (T06, T55, T81) & TEAR_SHM Watch", () => {
     const c2 = await d.handle(5, { op: "close" });
     expect(c2.ok).toBe(true);
     expect(finalized).toEqual([]);
+  });
+
+  test("a virtual clock move across two hosts only moves Ring 1's clock forward, to its target", async () => {
+    const shmPath = makeShmFile();
+    process.env["TEAR_SHM_PATH"] = shmPath;
+    resetTearShmCache();
+    const writes: bigint[] = [];
+    const shm = tearShm()!;
+    const write = shm.writeRealtimeNs.bind(shm);
+    shm.writeRealtimeNs = (ns) => {
+      writes.push(ns);
+      write(ns);
+    };
+    const moved: bigint[][] = [];
+    const app = (delays: number[]) =>
+      host<null, string, null>({
+        clock: "virtual",
+        open: () => {
+          for (const d of delays) setTimeout(() => {}, d);
+          return null;
+        },
+        async act(_app, _action, ctx) {
+          const from = writes.length;
+          await ctx.clock!.advanceMs(20);
+          moved.push(writes.slice(from).map((ns) => (ns - T0) / 1_000_000n));
+          return null;
+        },
+      });
+    const t = { kind: "tear-test", id: "shm-move", hosts: { a: app([5, 15]), b: app([10]) }, choices: () => [], act: (w: any, a: string) => w.hosts.a.send(a) };
+    const frames: string[] = [];
+    await serveTestsOn([t as never], fromLines([open(1), act(2, "go"), close(3)]), (f) => frames.push(f));
+    expect(replies(frames).map((r) => r.ok)).toEqual([true, true, true]);
+    expect(moved.map((m) => [...new Set(m)])).toEqual([[5n, 10n, 15n, 20n]]);
+    expect(moved[0]).toEqual([...moved[0]!].sort((x, y) => Number(x - y)));
   });
 
   test("TEAR_SHM helper reads/writes exact tear_shm.h offsets and pure effect() catches cnt_main_realtime_clock / cnt_main_rand deltas", async () => {
