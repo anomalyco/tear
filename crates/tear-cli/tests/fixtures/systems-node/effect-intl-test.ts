@@ -33,6 +33,15 @@ export function effectIntlSystem(engine: "bun" | "node") {
       Effect.sync(() => {
         const prevTz = process.env.TZ;
         try {
+          const Temporal = (globalThis as { Temporal?: Record<string, any> }).Temporal;
+          if (Temporal !== undefined) {
+            // Keep this first: earlier ICU work can warm the calendar and hide the clock read.
+            const hebrewDay = Temporal["PlainMonthDay"].from(new Temporal["PlainDate"](2020, 1, 1, "hebrew"));
+            expect(
+              hebrewDay.calendarId === "hebrew" && hebrewDay.monthCode === "M04" && hebrewDay.day === 4,
+              "cold PlainMonthDay.from a Hebrew PlainDate",
+            );
+          }
           const dtfMeta = new Intl.DateTimeFormat("en");
           const dtfFormat = dtfMeta.format;
           expect(
@@ -130,7 +139,6 @@ export function effectIntlSystem(engine: "bun" | "node") {
             new Intl.RelativeTimeFormat("ja").format({ valueOf: () => -1 } as never, { toString: () => "day" } as never).length > 0,
             "relative time coercion",
           );
-          const Temporal = (globalThis as { Temporal?: Record<string, any> }).Temporal;
           if (Temporal !== undefined) {
             const fromReads: string[] = [];
             const day = Temporal["PlainMonthDay"].from({
@@ -144,6 +152,12 @@ export function effectIntlSystem(engine: "bun" | "node") {
             expect(day.monthCode === "M01" && fromReads.join() === "day,monthCode,overflow", "plain from field order");
             const date = Temporal["PlainDate"].from({ year: 5785, monthCode: "M01", day: 1, calendar: "hebrew" });
             expect(date.day === 1 && date.calendarId === "hebrew", "non-ISO PlainDate.from");
+            const dateTime = Temporal["PlainDateTime"].from({ calendar: "gregory", year: 2020, month: 1, day: 1, hour: 14 });
+            expect(dateTime.calendarId === "gregory" && dateTime.hour === 14, "PlainDateTime.from a calendar bag");
+            const yearMonth = Temporal["PlainYearMonth"].from(Temporal["PlainDate"].from("2020-01-01[u-ca=gregory]"));
+            expect(yearMonth.year === 2020 && yearMonth.monthCode === "M01", "PlainYearMonth.from a Gregorian PlainDate");
+            const time = Temporal["PlainTime"].from({ hour: 13, minute: 45 });
+            expect(time.hour === 13 && time.minute === 45, "PlainTime.from a time bag");
             const sentinel = new Error("day getter");
             let caught;
             try {

@@ -1720,7 +1720,8 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
         if (!isObjectLike(args[1])) return args;
         // A malformed string throws before overflow is read, but a parsed date outside
         // Temporal's range can throw after it. Stop the native parser at that boundary.
-        const probe = { get overflow(): never { throw probe; } };
+        const probe = rawObjectCreate(null);
+        rawObjectDefineProperty(probe, "overflow", { get(): never { throw probe; } });
         try {
           withAuthorizedNative({ clock: true }, () => rawApply(from, undefined, [value, probe]));
         } catch (err) {
@@ -1733,9 +1734,14 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
           const cal = dateLike(value) || isPlainYearMonth(value) || isPlainMonthDay(value)
             ? strictCalendarValue(value)
             : value["calendar"];
-          if (cal !== undefined) calendar = validateRelativeToField("calendar", strictCalendarValue(cal)) as string;
+          if (cal !== undefined) {
+            const rawCalendar = strictCalendarValue(cal);
+            const validated = validateRelativeToField("calendar", rawCalendar);
+            calendar = typeof validated === "string" ? validated : rawCalendar;
+          }
         }
-        const eraCalendar = calendar === "chinese" || calendar === "dangi" ? undefined : calendar;
+        const calendarId = calendar === undefined ? undefined : rawReflectApply(rawStringToLowerCase, calendar, []);
+        const eraCalendar = calendarId === "chinese" || calendarId === "dangi" ? undefined : calendar;
         const bag = snapshotTemporalLike(value, undefined, fields, eraCalendar, validateRelativeToField) as Record<string, unknown>;
         if (calendar !== undefined) bag["calendar"] = calendar;
         if (name === "PlainTime" && objectKeys(bag).length === 0) return [bag];
@@ -1754,9 +1760,13 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
   ]);
   wrapPlainFrom("PlainTime", isTimeCarryingTemporal, ["hour", "microsecond", "millisecond", "minute", "nanosecond", "second"]);
 
-  const plainLocaleCtors = ["PlainDate", "PlainDateTime", "PlainTime", "PlainYearMonth", "PlainMonthDay"] as const;
-  for (let ci = 0; ci < plainLocaleCtors.length; ci++) {
-    wrapTemporalMethod(temporalProto(plainLocaleCtors[ci]!), "toLocaleString", snapshotIntlArgs);
+  const plainCtors = ["PlainDate", "PlainDateTime", "PlainTime", "PlainYearMonth", "PlainMonthDay"] as const;
+  for (let ci = 0; ci < plainCtors.length; ci++) {
+    const name = plainCtors[ci]!;
+    const proto = temporalProto(name);
+    // Cross-type conversions can initialize ICU while reading native calendar fields.
+    if (name !== "PlainTime") wrapTemporalGetters(proto);
+    wrapTemporalMethod(proto, "toLocaleString", snapshotIntlArgs);
   }
 
   const rawEnv = rawProcessEnv;

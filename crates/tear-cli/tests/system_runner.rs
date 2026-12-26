@@ -2615,6 +2615,9 @@ fn effect_host_rejects_clock_read_in_second_review_escape_probes() {
         "node/effect-intl-escape-duration-relativeTo-bag.system.ts",
         "node/effect-intl-escape-duration-compare-bag.system.ts",
         "node/effect-intl-escape-duration-compare-bag-second.system.ts",
+        "node/effect-intl-escape-plain-from-bag.system.ts",
+        "node/effect-intl-escape-plain-from-overflow.system.ts",
+        "node/effect-intl-escape-plain-from-own-day.system.ts",
     ] {
         let (code, r) = tear(p.path(), &["test", file, "--runs", "1"]);
         assert_ne!(code, 0, "{file}: {r}");
