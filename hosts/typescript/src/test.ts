@@ -1922,15 +1922,10 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
   const onFire = (dueNs: bigint) => {
     if (dueNs > clock.nowNs()) clock.setNowNs(dueNs);
   };
-  const dueOf = (node: string): bigint | null => {
-    let due: bigint | null = null;
-    for (const timer of runtime.pendingTimers(node)) if (due === null || timer.dueNs < due) due = timer.dueNs;
-    return due;
-  };
   const next = (): bigint | null => {
     let due: bigint | null = null;
     for (const node of nodes) {
-      const at = dueOf(node);
+      const at = runtime.earliestTimerNs(node);
       if (at !== null && (due === null || at < due)) due = at;
     }
     return due;
@@ -1944,18 +1939,19 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
       if (earliest === null || earliest > target) break;
       const step = nodes.length === 1 ? target : earliest;
       for (const node of nodes) {
-        const due = dueOf(node);
+        const due = runtime.earliestTimerNs(node);
         if (due === null || due > step) continue;
         const before = firedOn.get(node) ?? 0;
         if (before >= runtime.maxRounds) throw new Error("builtins(): node " + node + " fired " + before + " timers moving to " + target + " and still has more due");
         const budget = limit === Infinity ? undefined : Math.max(0, limit - fired);
         if (budget === 0) throw new Error("clock.runAllTimers: fired " + limit + " timers and still more pending (an interval never runs out; pass maxMs)");
-        const count = await runtime.advance(node, step, { onFire, endNs: target, ...(budget === undefined ? {} : { maxTimers: budget }) });
+        const count = await runtime.advance(node, step, budget === undefined ? { onFire } : { onFire, maxTimers: budget });
         firedOn.set(node, before + count);
         fired += count;
       }
     }
     if (target > clock.nowNs()) clock.setNowNs(target);
+    runtime.syncRealtime();
     return fired;
   };
   const duration = (what: string, ms: number): bigint => {

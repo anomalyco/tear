@@ -376,6 +376,18 @@ describe('clock: "virtual" on several hosts', () => {
     });
     expect(fired).toEqual(["b4 at 4", "b8 at 8", "a12 at 12", "b16 at 16"]);
   });
+
+  test("a timer set inside a host's timer belongs to that host", async () => {
+    const fired = await hostsWithTimers({
+      a: (fire) => {
+        setTimeout(() => setTimeout(() => fire("a10"), 5), 5);
+      },
+      b: (fire) => {
+        setTimeout(() => fire("b10"), 10);
+      },
+    });
+    expect(fired).toEqual(["a10 at 10", "b10 at 10"]);
+  });
 });
 
 describe("VirtualHostClock", () => {

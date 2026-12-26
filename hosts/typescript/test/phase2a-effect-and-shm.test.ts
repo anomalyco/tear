@@ -122,11 +122,18 @@ describe("Phase 2A Effect Fixes (T06, T55, T81) & TEAR_SHM Watch", () => {
     expect(finalized).toEqual([]);
   });
 
-  test("a virtual clock move across two hosts leaves Ring 1's clock at its target", async () => {
+  test("a virtual clock move across two hosts only moves Ring 1's clock forward, to its target", async () => {
     const shmPath = makeShmFile();
     process.env["TEAR_SHM_PATH"] = shmPath;
     resetTearShmCache();
-    const seen: bigint[] = [];
+    const writes: bigint[] = [];
+    const shm = tearShm()!;
+    const write = shm.writeRealtimeNs.bind(shm);
+    shm.writeRealtimeNs = (ns) => {
+      writes.push(ns);
+      write(ns);
+    };
+    const moved: bigint[][] = [];
     const app = (delays: number[]) =>
       host<null, string, null>({
         clock: "virtual",
@@ -135,8 +142,9 @@ describe("Phase 2A Effect Fixes (T06, T55, T81) & TEAR_SHM Watch", () => {
           return null;
         },
         async act(_app, _action, ctx) {
+          const from = writes.length;
           await ctx.clock!.advanceMs(20);
-          seen.push(tearShm()!.readRealtimeNs());
+          moved.push(writes.slice(from).map((ns) => (ns - T0) / 1_000_000n));
           return null;
         },
       });
@@ -144,7 +152,8 @@ describe("Phase 2A Effect Fixes (T06, T55, T81) & TEAR_SHM Watch", () => {
     const frames: string[] = [];
     await serveTestsOn([t as never], fromLines([open(1), act(2, "go"), close(3)]), (f) => frames.push(f));
     expect(replies(frames).map((r) => r.ok)).toEqual([true, true, true]);
-    expect(seen).toEqual([T0 + 20_000_000n]);
+    expect(moved.map((m) => [...new Set(m)])).toEqual([[5n, 10n, 15n, 20n]]);
+    expect(moved[0]).toEqual([...moved[0]!].sort((x, y) => Number(x - y)));
   });
 
   test("TEAR_SHM helper reads/writes exact tear_shm.h offsets and pure effect() catches cnt_main_realtime_clock / cnt_main_rand deltas", async () => {
