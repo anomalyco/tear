@@ -149,6 +149,23 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(await h.stderr).toBe("");
   });
 
+  test("--schedule keeps each port's messages and the immediates in order", async () => {
+    const h = probes();
+    const orders = new Set<string>();
+    for (let seed = 1n; seed <= 50n; seed++) {
+      okay(await h.open());
+      const r = okay(await h.send({ op: "act", node: "solo", nowNs: T, action: { probe: "fifo" }, schedules: { runtime: { strategy: "random", seed } } }));
+      const got = r.result as string[];
+      expect(got.filter((s) => s.startsWith("p"))).toEqual(["p1", "p2", "p3"]);
+      expect(got.filter((s) => s.startsWith("i"))).toEqual(["i1", "i2", "i3"]);
+      orders.add(got.join(" "));
+      okay(await h.close());
+    }
+    expect(orders.size).toBeGreaterThan(1);
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  }, 60_000);
+
   test("fetch with a ReadableStream body (duplex: \"half\") goes out through the switch", async () => {
     const h = probes();
     okay(await h.open());
