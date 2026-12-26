@@ -16,6 +16,15 @@ const throwsType = (fn: () => unknown): boolean => {
   }
 };
 
+const throwsRange = (fn: () => unknown): boolean => {
+  try {
+    fn();
+    return false;
+  } catch (err) {
+    return err instanceof RangeError;
+  }
+};
+
 export function effectIntlSystem(engine: "bun" | "node") {
   const app = effectHost({
     engine,
@@ -188,6 +197,68 @@ export function effectIntlSystem(engine: "bun" | "node") {
               throwsType(() => Temporal["PlainDate"].from("2020-01-01").toZonedDateTime({ timeZone: "UTC", plainTime: {} })),
               "empty plainTime bag type",
             );
+            expect(
+              throwsType(() =>
+                Temporal["ZonedDateTime"].from({
+                  year: 2020,
+                  monthCode: { toString: () => 1 },
+                  day: 1,
+                  hour: 12,
+                  timeZone: "UTC",
+                } as never),
+              ),
+              "monthCode non-string coercion type",
+            );
+            expect(
+              Temporal["ZonedDateTime"].from({
+                year: 2020,
+                monthCode: { toString: null, valueOf: () => "M01" },
+                day: 1,
+                hour: 12,
+                timeZone: "UTC",
+              } as never)
+                .toString()
+                .includes("T12:00"),
+              "monthCode valueOf fallback",
+            );
+            expect(
+              throwsType(() =>
+                Temporal["ZonedDateTime"].from({
+                  year: 2020,
+                  monthCode: { [Symbol.toPrimitive]: () => ({}) },
+                  day: 1,
+                  hour: 12,
+                  timeZone: "UTC",
+                } as never),
+              ),
+              "monthCode toPrimitive object type",
+            );
+            expect(
+              Temporal["ZonedDateTime"].from({
+                year: 2020,
+                month: 1,
+                day: 1,
+                hour: 12,
+                timeZone: "UTC",
+                offset: { toString: null, valueOf: () => "+00:00" },
+              } as never)
+                .toString()
+                .includes("T12:00"),
+              "offset valueOf fallback",
+            );
+            expect(
+              throwsType(() =>
+                Temporal["ZonedDateTime"].from({
+                  year: 2020,
+                  month: 1,
+                  day: 1,
+                  hour: 12,
+                  timeZone: "UTC",
+                  offset: { toString: () => 0 },
+                } as never),
+              ),
+              "offset non-string coercion type",
+            );
             expect(throwsType(() => zdt.withPlainTime({})), "withPlainTime empty type");
             expect(
               throwsType(() => Temporal["Duration"].from({ days: 1 }).total({ unit: "hours", relativeTo: {} })),
@@ -229,7 +300,7 @@ export function effectIntlSystem(engine: "bun" | "node") {
             expect(
               Temporal["Duration"].from({ hours: 24 }).round({
                 largestUnit: "days",
-                relativeTo: "2020-03-08T00:00:00[America/New_York]",
+                relativeTo: "2020-03-08T00:00:00[America/Denver]",
               }).toString() === "P1DT1H",
               "duration round relativeTo",
             );
@@ -253,15 +324,485 @@ export function effectIntlSystem(engine: "bun" | "node") {
             );
             expect(
               Temporal["Duration"].compare(Temporal["Duration"].from({ days: 1 }), Temporal["Duration"].from({ hours: 24 }), {
-                relativeTo: "2020-03-08T00:00:00[America/New_York]",
+                relativeTo: "2020-03-08T00:00:00[America/Los_Angeles]",
               }) === -1,
               "duration compare relativeTo",
+            );
+            const invalidLargestReads: string[] = [];
+            const invalidLargestOptions: Record<string, unknown> = {};
+            for (const [key, value] of [
+              ["largestUnit", "bogus"],
+              ["relativeTo", "2020-01-01"],
+              ["roundingIncrement", 2],
+              ["roundingMode", "ceil"],
+              ["smallestUnit", "hour"],
+            ] as const) {
+              Object.defineProperty(invalidLargestOptions, key, {
+                enumerable: true,
+                get() {
+                  invalidLargestReads.push(key);
+                  return value;
+                },
+              });
+            }
+            expect(
+              throwsRange(() => Temporal["Duration"].from({ hours: 1 }).round(invalidLargestOptions)),
+              "duration round invalid largestUnit",
+            );
+            expect(invalidLargestReads.join(",") === "largestUnit", "duration round invalid largestUnit read order");
+            const invalidRelativeReads: string[] = [];
+            const invalidRelativeOptions: Record<string, unknown> = {};
+            for (const [key, value] of [
+              ["largestUnit", "day"],
+              ["relativeTo", "not-a-date"],
+              ["roundingIncrement", 2],
+              ["roundingMode", "ceil"],
+              ["smallestUnit", "hour"],
+            ] as const) {
+              Object.defineProperty(invalidRelativeOptions, key, {
+                enumerable: true,
+                get() {
+                  invalidRelativeReads.push(key);
+                  return value;
+                },
+              });
+            }
+            expect(
+              throwsRange(() => Temporal["Duration"].from({ hours: 1 }).round(invalidRelativeOptions)),
+              "duration round invalid relativeTo",
+            );
+            expect(
+              invalidRelativeReads.join(",") === "largestUnit,relativeTo",
+              "duration round invalid relativeTo read order",
+            );
+            const invalidIncrementReads: string[] = [];
+            const invalidIncrementOptions: Record<string, unknown> = {};
+            for (const [key, value] of [
+              ["largestUnit", "day"],
+              ["relativeTo", undefined],
+              ["roundingIncrement", 0],
+              ["roundingMode", "ceil"],
+              ["smallestUnit", "hour"],
+            ] as const) {
+              Object.defineProperty(invalidIncrementOptions, key, {
+                enumerable: true,
+                get() {
+                  invalidIncrementReads.push(key);
+                  return value;
+                },
+              });
+            }
+            expect(
+              throwsRange(() => Temporal["Duration"].from({ hours: 1 }).round(invalidIncrementOptions)),
+              "duration round invalid increment",
+            );
+            expect(
+              invalidIncrementReads.join(",") === "largestUnit,relativeTo,roundingIncrement",
+              "duration round invalid increment read order",
+            );
+            const compareFirstReads: string[] = [];
+            const invalidFirstDuration: Record<string, unknown> = {};
+            Object.defineProperty(invalidFirstDuration, "days", {
+              enumerable: true,
+              get() {
+                compareFirstReads.push("one.days");
+                return NaN;
+              },
+            });
+            Object.defineProperty(invalidFirstDuration, "hours", {
+              enumerable: true,
+              get() {
+                compareFirstReads.push("one.hours");
+                return 1;
+              },
+            });
+            const compareSecondBag: Record<string, unknown> = {};
+            Object.defineProperty(compareSecondBag, "days", {
+              enumerable: true,
+              get() {
+                compareFirstReads.push("two.days");
+                return 1;
+              },
+            });
+            const compareOptions: Record<string, unknown> = {};
+            Object.defineProperty(compareOptions, "relativeTo", {
+              enumerable: true,
+              get() {
+                compareFirstReads.push("options.relativeTo");
+                return undefined;
+              },
+            });
+            expect(
+              throwsRange(() => Temporal["Duration"].compare(invalidFirstDuration, compareSecondBag, compareOptions)),
+              "duration compare invalid first field",
+            );
+            expect(compareFirstReads.join(",") === "one.days", "duration compare invalid first field read order");
+            compareFirstReads.length = 0;
+            const compareSecondReads = compareFirstReads;
+            const invalidSecondDuration: Record<string, unknown> = {};
+            Object.defineProperty(invalidSecondDuration, "days", {
+              enumerable: true,
+              get() {
+                compareSecondReads.push("two.days");
+                return 1.5;
+              },
+            });
+            Object.defineProperty(invalidSecondDuration, "hours", {
+              enumerable: true,
+              get() {
+                compareSecondReads.push("two.hours");
+                return 1;
+              },
+            });
+            expect(
+              throwsRange(() => Temporal["Duration"].compare({ days: 1 }, invalidSecondDuration, compareOptions)),
+              "duration compare invalid second field",
+            );
+            expect(compareSecondReads.join(",") === "two.days", "duration compare invalid second field read order");
+            compareSecondReads.length = 0;
+            expect(
+              throwsType(() => Temporal["Duration"].compare(1 as never, compareSecondBag, compareOptions)) &&
+                compareSecondReads.length === 0,
+              "duration compare primitive first stops",
+            );
+            expect(
+              throwsRange(() => Temporal["Duration"].compare("bogus" as never, compareSecondBag, compareOptions)) &&
+                compareSecondReads.length === 0,
+              "duration compare invalid string first stops",
+            );
+            const invalidModeReads: string[] = [];
+            const invalidModeOptions: Record<string, unknown> = {};
+            for (const [key, value] of [
+              ["largestUnit", "day"],
+              ["relativeTo", undefined],
+              ["roundingIncrement", 2],
+              ["roundingMode", "bogus"],
+              ["smallestUnit", "hour"],
+            ] as const) {
+              Object.defineProperty(invalidModeOptions, key, {
+                enumerable: true,
+                get() {
+                  invalidModeReads.push(key);
+                  return value;
+                },
+              });
+            }
+            expect(
+              throwsRange(() => Temporal["Duration"].from({ hours: 1 }).round(invalidModeOptions)),
+              "duration round invalid roundingMode",
+            );
+            expect(
+              invalidModeReads.join(",") === "largestUnit,relativeTo,roundingIncrement,roundingMode",
+              "duration round invalid roundingMode read order",
+            );
+            const invalidUnitReads: string[] = [];
+            const invalidUnitOptions: Record<string, unknown> = {};
+            for (const [key, value] of [
+              ["largestUnit", "day"],
+              ["relativeTo", undefined],
+              ["roundingIncrement", 2],
+              ["roundingMode", "ceil"],
+              ["smallestUnit", "bogus"],
+            ] as const) {
+              Object.defineProperty(invalidUnitOptions, key, {
+                enumerable: true,
+                get() {
+                  invalidUnitReads.push(key);
+                  return value;
+                },
+              });
+            }
+            expect(
+              throwsRange(() => Temporal["Duration"].from({ hours: 1 }).round(invalidUnitOptions)),
+              "duration round invalid smallestUnit",
+            );
+            expect(
+              invalidUnitReads.join(",") === "largestUnit,relativeTo,roundingIncrement,roundingMode,smallestUnit",
+              "duration round invalid smallestUnit read order",
+            );
+            const hugeDurationReads: string[] = [];
+            const hugeDurationBag: Record<string, unknown> = {};
+            for (const [key, value] of [
+              ["days", 1e15],
+              ["hours", 1],
+            ] as const) {
+              Object.defineProperty(hugeDurationBag, key, {
+                enumerable: true,
+                get() {
+                  hugeDurationReads.push(key);
+                  return value;
+                },
+              });
+            }
+            expect(
+              throwsRange(() => Temporal["Duration"].compare(hugeDurationBag, { days: 1 })),
+              "duration compare huge finite field",
+            );
+            expect(hugeDurationReads.join(",") === "days,hours", "duration compare huge finite field read order");
+            hugeDurationReads.length = 0;
+            expect(
+              throwsRange(() => Temporal["Duration"].compare({ days: 1 }, hugeDurationBag)),
+              "duration compare huge finite second field",
+            );
+            expect(
+              hugeDurationReads.join(",") === "days,hours",
+              "duration compare huge finite second field read order",
+            );
+            const DFCtor = (Intl as unknown as Record<string, unknown>)["DurationFormat"];
+            if (typeof DFCtor === "function") {
+              const df = new (DFCtor as new (locale: string) => {
+                format(duration: unknown): string;
+                formatToParts(duration: unknown): unknown[];
+              })("en");
+              hugeDurationReads.length = 0;
+              expect(throwsRange(() => df.format(hugeDurationBag)), "duration format huge finite field");
+              expect(hugeDurationReads.join(",") === "days,hours", "duration format huge finite field read order");
+              hugeDurationReads.length = 0;
+              expect(throwsRange(() => df.formatToParts(hugeDurationBag)), "duration formatToParts huge finite field");
+              expect(
+                hugeDurationReads.join(",") === "days,hours",
+                "duration formatToParts huge finite field read order",
+              );
+              const fractionalReads: string[] = [];
+              const fractionalBag: Record<string, unknown> = {};
+              for (const [key, value] of [
+                ["days", 1.5],
+                ["hours", 1],
+              ] as const) {
+                Object.defineProperty(fractionalBag, key, {
+                  enumerable: true,
+                  get() {
+                    fractionalReads.push(key);
+                    return value;
+                  },
+                });
+              }
+              expect(throwsRange(() => df.format(fractionalBag)), "duration format fractional field");
+              expect(fractionalReads.join(",") === "days", "duration format fractional field read order");
+              fractionalReads.length = 0;
+              expect(throwsRange(() => df.formatToParts(fractionalBag)), "duration formatToParts fractional field");
+              expect(
+                fractionalReads.join(",") === "days",
+                "duration formatToParts fractional field read order",
+              );
+            }
+            const makeRelativeBag = (field: string, value: unknown) => {
+              const reads: string[] = [];
+              const bag: Record<string, unknown> = {};
+              const values: Record<string, unknown> = {
+                calendar: "iso8601",
+                day: 1,
+                hour: 12,
+                microsecond: 0,
+                millisecond: 0,
+                minute: 0,
+                month: 1,
+                nanosecond: 0,
+                second: 0,
+                year: 2020,
+              };
+              values[field] = value;
+              for (const key of Object.keys(values)) {
+                Object.defineProperty(bag, key, {
+                  enumerable: true,
+                  get() {
+                    reads.push(key);
+                    return values[key];
+                  },
+                });
+              }
+              return { bag, reads };
+            };
+            const relativeInvalidCases = [
+              ["calendar", "bogus", "calendar"],
+              ["day", -1, "calendar,day"],
+              ["hour", Infinity, "calendar,day,hour"],
+              ["month", 0, "calendar,day,hour,microsecond,millisecond,minute,month"],
+              [
+                "monthCode",
+                "bogus",
+                "calendar,day,hour,microsecond,millisecond,minute,month,monthCode",
+              ],
+              [
+                "monthCode",
+                "M00L",
+                "calendar,day,hour,microsecond,millisecond,minute,month,monthCode,nanosecond,second,year",
+              ],
+              [
+                "monthCode",
+                "M01L",
+                "calendar,day,hour,microsecond,millisecond,minute,month,monthCode,nanosecond,second,year",
+              ],
+              [
+                "offset",
+                "bad",
+                "calendar,day,hour,microsecond,millisecond,minute,month,nanosecond,offset",
+              ],
+              [
+                "timeZone",
+                "Bogus/Zone",
+                "calendar,day,hour,microsecond,millisecond,minute,month,nanosecond,second,timeZone",
+              ],
+            ] as const;
+            for (const [field, value, expected] of relativeInvalidCases) {
+              const roundRun = makeRelativeBag(field, value);
+              expect(
+                throwsRange(() =>
+                  Temporal["Duration"].from({ hours: 1 }).round({
+                    largestUnit: "day",
+                    relativeTo: roundRun.bag,
+                  }),
+                ),
+                `duration round invalid relativeTo ${field}`,
+              );
+              expect(
+                roundRun.reads.join(",") === expected,
+                `duration round invalid relativeTo ${field} read order`,
+              );
+              const compareRun = makeRelativeBag(field, value);
+              expect(
+                throwsRange(() =>
+                  Temporal["Duration"].compare(
+                    Temporal["Duration"].from({ days: 1 }),
+                    Temporal["Duration"].from({ days: 1 }),
+                    { relativeTo: compareRun.bag },
+                  ),
+                ),
+                `duration compare invalid relativeTo ${field}`,
+              );
+              expect(
+                compareRun.reads.join(",") === expected,
+                `duration compare invalid relativeTo ${field} read order`,
+              );
+            }
+            const hebrewLeap = { calendar: "hebrew", monthCode: "M05L", day: 1, hour: 12, year: 5781 };
+            expect(
+              Temporal["Duration"].from({ hours: 1 }).round({
+                largestUnit: "day",
+                relativeTo: hebrewLeap,
+              }).toString() === "PT1H",
+              "duration round hebrew leap month",
+            );
+            expect(
+              Temporal["Duration"].from({ hours: 1 }).total({
+                unit: "hours",
+                relativeTo: { calendar: "chinese", monthCode: "M02L", day: 1, hour: 12, year: 2020 },
+              }) === 1,
+              "duration total chinese leap month",
+            );
+            expect(
+              Temporal["Duration"].from({ hours: 1 }).round({
+                largestUnit: "day",
+                relativeTo: {
+                  calendar: "ISO8601",
+                  year: 2020,
+                  month: 1,
+                  day: 1,
+                  era: Symbol("ignored"),
+                  eraYear: 2020,
+                },
+              }).toString() === "PT1H",
+              "duration round ISO calendar alias skips era",
+            );
+            expect(
+              Temporal["ZonedDateTime"].from({
+                calendar: "Iso8601",
+                year: 2020,
+                month: 1,
+                day: 1,
+                hour: 12,
+                timeZone: "UTC",
+                era: Symbol("ignored"),
+                eraYear: 2020,
+              })
+                .toString()
+                .includes("T12:00"),
+              "zoned from ISO calendar alias skips era",
+            );
+            let totalUnitReads = 0;
+            const invalidTotalRelative: Record<string, unknown> = {
+              relativeTo: "not-a-date",
+              get unit() {
+                totalUnitReads += 1;
+                throw new SyntaxError("unit getter ran");
+              },
+            };
+            expect(
+              throwsRange(() => Temporal["Duration"].from({ hours: 1 }).total(invalidTotalRelative)),
+              "duration total invalid relativeTo before unit",
+            );
+            expect(totalUnitReads === 0, "duration total invalid relativeTo unit read order");
+            let totalMissingUnitReads = 0;
+            const missingTotalRelative: Record<string, unknown> = {
+              relativeTo: { calendar: "iso8601", year: 2020, month: 1 },
+              get unit() {
+                totalMissingUnitReads += 1;
+                throw new SyntaxError("unit getter ran");
+              },
+            };
+            expect(
+              throwsType(() => Temporal["Duration"].from({ hours: 1 }).total(missingTotalRelative)),
+              "duration total missing relativeTo field before unit",
+            );
+            expect(totalMissingUnitReads === 0, "duration total missing relativeTo field unit read order");
+            let totalMonthCodeUnitReads = 0;
+            const monthCodeTotalRelative: Record<string, unknown> = {
+              relativeTo: { calendar: "iso8601", year: 2020, monthCode: "M13", day: 1 },
+              get unit() {
+                totalMonthCodeUnitReads += 1;
+                throw new SyntaxError("unit getter ran");
+              },
+            };
+            expect(
+              throwsRange(() => Temporal["Duration"].from({ hours: 1 }).total(monthCodeTotalRelative)),
+              "duration total invalid monthCode before unit",
+            );
+            expect(
+              totalMonthCodeUnitReads === 0,
+              "duration total invalid monthCode unit read order",
+            );
+            const totalLeapRun = makeRelativeBag("monthCode", "M00L");
+            let totalLeapUnitReads = 0;
+            const totalLeapOptions: Record<string, unknown> = {
+              relativeTo: totalLeapRun.bag,
+              get unit() {
+                totalLeapUnitReads += 1;
+                return "hours";
+              },
+            };
+            expect(
+              throwsRange(() => Temporal["Duration"].from({ hours: 1 }).total(totalLeapOptions)),
+              "duration total invalid leap monthCode",
+            );
+            expect(
+              totalLeapRun.reads.join(",") ===
+                "calendar,day,hour,microsecond,millisecond,minute,month,monthCode,nanosecond,second,year" &&
+                totalLeapUnitReads === 0,
+              "duration total invalid leap monthCode read order",
             );
             expect(
               Temporal["PlainDate"].from("2020-01-01")
                 .toLocaleString("en", { calendar: "iso8601", weekday: "long" })
                 .includes("Wednesday"),
               "plain date toLocaleString weekday",
+            );
+            expect(
+              throwsType(() => zdt.with(new Temporal["PlainYearMonth"](2020, 1, "gregory", 1))),
+              "with plain year month type",
+            );
+            expect(
+              throwsType(() => zdt.with(new Temporal["PlainMonthDay"](1, 1, "gregory", 2020))),
+              "with plain month day type",
+            );
+            expect(
+              new Temporal["PlainYearMonth"](2020, 1, "gregory", 1).toLocaleString("en", { calendar: "gregory" }) ===
+                "1/2020",
+              "plain year month gregory toLocaleString",
+            );
+            expect(
+              new Temporal["PlainMonthDay"](1, 1, "gregory", 2020).toLocaleString("en", { calendar: "gregory" }) ===
+                "1/1",
+              "plain month day gregory toLocaleString",
             );
             for (const [plain, expected] of [
               [Temporal["PlainDate"].from("2020-01-01"), "2020-01-01"],
@@ -288,6 +829,31 @@ export function effectIntlSystem(engine: "bun" | "node") {
                 "temporal method non-constructible",
               );
             }
+            let missingZoneReads = 0;
+            expect(
+              throwsType(() =>
+                Temporal["PlainDate"].from("2020-01-01").toZonedDateTime({
+                  get plainTime() {
+                    missingZoneReads += 1;
+                    return "12:00";
+                  },
+                } as never),
+              ) && missingZoneReads === 0,
+              "plain date zoned missing timeZone skips plainTime",
+            );
+            let invalidZoneReads = 0;
+            expect(
+              throwsRange(() =>
+                Temporal["PlainDate"].from("2020-01-01").toZonedDateTime({
+                  timeZone: "Invalid/Zone",
+                  get plainTime() {
+                    invalidZoneReads += 1;
+                    return "12:00";
+                  },
+                } as never),
+              ) && invalidZoneReads === 0,
+              "plain date zoned invalid timeZone skips plainTime",
+            );
             const zOwn = Temporal["Instant"].fromEpochNanoseconds(0n).toZonedDateTimeISO("UTC");
             Object.defineProperty(zOwn, "timeZone", {
               configurable: true,
@@ -320,6 +886,23 @@ export function effectIntlSystem(engine: "bun" | "node") {
                 "2020-01-01T00:00:00+00:00[UTC]" && ownPlainReads === 0,
               "plain date zoned own plainTime ignored without own timeZone",
             );
+            const proxyProto = new Proxy(Object.create(null), {
+              get(_target, prop) {
+                return prop === "plainTime" ? "12:00" : undefined;
+              },
+              has() {
+                return false;
+              },
+            });
+            const zProxyPlain = Object.setPrototypeOf(
+              Temporal["Instant"].fromEpochNanoseconds(0n).toZonedDateTimeISO("UTC"),
+              proxyProto,
+            );
+            Object.defineProperty(zProxyPlain, "timeZone", { configurable: true, value: "UTC" });
+            expect(
+              Temporal["PlainDate"].from("2020-01-01").toZonedDateTime(zProxyPlain).toString().includes("T12:00"),
+              "plain date zoned proxy plainTime get",
+            );
             expect(zdt.withTimeZone(zdt).toString() === zdt.toString(), "withTimeZone zoned");
             expect(
               Temporal["PlainDateTime"].from("2020-01-01T00:00:00")
@@ -328,6 +911,26 @@ export function effectIntlSystem(engine: "bun" | "node") {
                 .includes("2020-01-01"),
               "plain datetime zoned",
             );
+            const RealSymbol = Symbol;
+            const symbolPrimitive = RealSymbol.toPrimitive;
+            let symbolMonthOk = false;
+            let symbolDateOk = false;
+            try {
+              (globalThis as unknown as { Symbol: unknown }).Symbol = function FakeSymbol() {};
+              symbolMonthOk = Temporal["ZonedDateTime"].from({
+                year: 2020,
+                monthCode: { [symbolPrimitive]: () => "M01" },
+                day: 1,
+                hour: 12,
+                timeZone: "UTC",
+              } as never)
+                .toString()
+                .includes("T12:00");
+              symbolDateOk = new Date({ [symbolPrimitive]: () => 0 } as never).getTime() === 0;
+            } finally {
+              (globalThis as unknown as { Symbol: unknown }).Symbol = RealSymbol;
+            }
+            expect(symbolMonthOk && symbolDateOk, "captured Symbol.toPrimitive");
           }
           expect(
             Date.parse({ toString: () => "2020-01-01T00:00:00Z", valueOf: () => 0 } as never) === 1577836800000,
