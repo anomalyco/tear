@@ -252,40 +252,30 @@ fn manifest_error(path: &Path, problem: impl std::fmt::Display) -> CliError {
     ))
 }
 
-fn manifest_trial_verdict(
-    manifest: &serde_json::Map<String, Value>,
-    path: &Path,
-) -> CliResult<Option<RecordedVerdict>> {
-    match manifest.get("verdict") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) if v == "pass" => Ok(Some(RecordedVerdict::Pass)),
-        Some(Value::String(v)) if v == "fail" => Ok(Some(RecordedVerdict::Fail)),
-        Some(_) => Err(manifest_error(path, "verdict must be \"pass\" or \"fail\"")),
+fn manifest_trial_verdict(manifest: &serde_json::Map<String, Value>) -> Option<RecordedVerdict> {
+    match manifest.get("verdict").and_then(Value::as_str) {
+        Some("pass") => Some(RecordedVerdict::Pass),
+        Some("fail") => Some(RecordedVerdict::Fail),
+        _ => None,
     }
 }
 
-fn manifest_run_status(
-    manifest: &serde_json::Map<String, Value>,
-    path: &Path,
-) -> CliResult<Option<RecordedVerdict>> {
-    match manifest.get("status") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) if v == "pass" => Ok(Some(RecordedVerdict::Pass)),
-        Some(Value::String(v)) if v == "fail" => Ok(Some(RecordedVerdict::Fail)),
-        Some(Value::String(v)) if v == "unknown" || v == "error" => Ok(None),
-        Some(_) => Err(manifest_error(
-            path,
-            "status must be \"pass\", \"fail\", \"unknown\", or \"error\"",
-        )),
+fn manifest_run_status(manifest: &serde_json::Map<String, Value>) -> Option<RecordedVerdict> {
+    match manifest.get("status").and_then(Value::as_str) {
+        Some("pass") => Some(RecordedVerdict::Pass),
+        Some("fail") => Some(RecordedVerdict::Fail),
+        _ => None,
     }
 }
 
 /// Reads and validates the recording manifest fields that `tear export --from-record` and
-/// `tear pin --from` use. A `bug` value must be null or a non-empty string. When both `verdict`
-/// and `status` are present, `verdict` is the recorded trial's outcome and `status` is the
-/// run/batch outcome (a batch failure can leave the trial passing), so `verdict` governs the
-/// replay check and `status` is only the fallback for legacy manifests without `verdict`.
-/// Missing both leaves the recorded outcome unknown, so only the shape checks apply.
+/// `tear pin --from` use. The shared manifest validator checks the recording shape and the
+/// optional `bug`, `status`, `verdict`, `replayToken` and `artifacts` fields. When both
+/// `verdict` and `status` are present, `verdict` is the recorded trial's outcome and `status`
+/// is the run/batch outcome (a batch failure can leave the trial passing), so `verdict`
+/// governs the replay check and `status` is only the fallback for legacy manifests without
+/// `verdict`. Missing, null, `unknown` or `error` outcomes leave the recorded outcome
+/// unknown, so only the shape checks apply.
 pub(crate) fn load_recording_manifest(rec_dir: &Path) -> CliResult<RecordingManifest> {
     let manifest_path = rec_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path).map_err(|e| {
@@ -300,21 +290,17 @@ pub(crate) fn load_recording_manifest(rec_dir: &Path) -> CliResult<RecordingMani
             manifest_path.display()
         ))
     })?;
+    crate::recording::validate_manifest(&parsed)
+        .map_err(|problem| manifest_error(&manifest_path, problem))?;
     let manifest = parsed
         .as_object()
         .ok_or_else(|| manifest_error(&manifest_path, "manifest must be a JSON object"))?;
-    let bug = match manifest.get("bug") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(b)) if !b.trim().is_empty() => Some(b.clone()),
-        Some(_) => {
-            return Err(manifest_error(
-                &manifest_path,
-                "bug must be a non-empty string or null",
-            ))
-        }
-    };
-    let verdict = manifest_trial_verdict(manifest, &manifest_path)?;
-    let status = manifest_run_status(manifest, &manifest_path)?;
+    let bug = manifest
+        .get("bug")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let verdict = manifest_trial_verdict(manifest);
+    let status = manifest_run_status(manifest);
     let mut conditions = Vec::new();
     if let Some(arr) = manifest.get("conditions").and_then(Value::as_array) {
         for c in arr.iter().filter_map(Value::as_str) {

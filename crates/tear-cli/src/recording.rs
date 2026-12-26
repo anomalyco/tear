@@ -75,13 +75,10 @@ pub fn prepare_dir(dir: &Path, hosts: &[String]) -> Result<PathBuf, String> {
         None => None,
         Some(kind) if kind.is_file() => {
             let m = read_manifest(&dir).map_err(|_| refuse(&manifest))?;
-            if m["version"] != MANIFEST_VERSION
-                || !m["testId"].is_string()
-                || !m["steps"].is_array()
+            if !m["hosts"].is_array()
                 || !m["replayToken"]
                     .as_str()
-                    .is_some_and(|s| s.starts_with("tpbt1_"))
-                || !m["hosts"].is_array()
+                    .is_some_and(|s| s.starts_with("tpbt1_") || s.starts_with("tpbt2_"))
             {
                 return Err(refuse(&manifest));
             }
@@ -857,7 +854,80 @@ fn frame_json(f: &Frame) -> Value {
     v
 }
 
-/// Reads a recording's manifest.
+/// Checks that `manifest` is a recording manifest rather than arbitrary JSON:
+/// an object at version MANIFEST_VERSION with a non-empty testId and a steps array;
+/// optional status is "pass", "fail", "unknown", "error", or null; optional verdict
+/// is "pass", "fail", or null; optional bug is null or a non-empty trimmed string;
+/// optional replayToken starts with tpbt1_ or tpbt2_; and optional artifacts is an array.
+pub fn validate_manifest(manifest: &Value) -> Result<(), String> {
+    let Some(obj) = manifest.as_object() else {
+        return Err("manifest must be a JSON object".to_owned());
+    };
+    match obj.get("version").and_then(Value::as_u64) {
+        Some(v) if v == MANIFEST_VERSION => {}
+        Some(v) => {
+            return Err(format!(
+                "manifest version must be {MANIFEST_VERSION}, got {v}"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "manifest version must be the integer {MANIFEST_VERSION}"
+            ));
+        }
+    }
+    if !obj
+        .get("testId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+    {
+        return Err("manifest testId must be a non-empty string".to_owned());
+    }
+    if !obj.get("steps").is_some_and(Value::is_array) {
+        return Err("manifest steps must be an array".to_owned());
+    }
+    if let Some(value) = obj.get("status") {
+        let ok = matches!(value, Value::Null)
+            || matches!(value.as_str(), Some("pass" | "fail" | "unknown" | "error"));
+        if !ok {
+            return Err(
+                "manifest status must be \"pass\", \"fail\", \"unknown\", \"error\", or null"
+                    .to_owned(),
+            );
+        }
+    }
+    if let Some(value) = obj.get("verdict") {
+        let ok = matches!(value, Value::Null) || matches!(value.as_str(), Some("pass" | "fail"));
+        if !ok {
+            return Err("manifest verdict must be \"pass\", \"fail\", or null".to_owned());
+        }
+    }
+    if let Some(value) = obj.get("bug") {
+        let ok = matches!(value, Value::Null)
+            || value.as_str().is_some_and(|bug| !bug.trim().is_empty());
+        if !ok {
+            return Err("manifest bug must be a non-empty string or null".to_owned());
+        }
+    }
+    if let Some(value) = obj.get("replayToken") {
+        let ok = value
+            .as_str()
+            .is_some_and(|token| token.starts_with("tpbt1_") || token.starts_with("tpbt2_"));
+        if !ok {
+            return Err(
+                "manifest replayToken must be a string starting with tpbt1_ or tpbt2_".to_owned(),
+            );
+        }
+    }
+    if let Some(value) = obj.get("artifacts") {
+        if !value.is_array() {
+            return Err("manifest artifacts must be an array".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Reads a recording's manifest and checks its shape.
 pub fn read_manifest(dir: &Path) -> Result<Value, String> {
     let path = dir.join("manifest.json");
     let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -867,7 +937,10 @@ pub fn read_manifest(dir: &Path) -> Result<Value, String> {
             dir.display()
         )
     })?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let manifest: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    validate_manifest(&manifest).map_err(|problem| format!("{}: {problem}", path.display()))?;
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -1009,11 +1082,160 @@ mod tests {
         );
 
         let tmp = tempfile::tempdir().unwrap();
-        let m = json!({ "verdict": "fail", "failure": named, "steps": steps, "artifacts": [] });
+        let m = json!({ "version": MANIFEST_VERSION, "testId": "failed-step", "verdict": "fail", "failure": named, "steps": steps, "artifacts": [] });
         write_manifest(tmp.path(), &m).unwrap();
         let back = read_manifest(tmp.path()).unwrap();
         assert_eq!(back["failedStep"], 1);
         assert_eq!(back["steps"], steps, "the rest as it was");
+    }
+
+    #[test]
+    fn manifest_validation_requires_the_recording_shape() {
+        let valid = [
+            json!({
+                "version": MANIFEST_VERSION,
+                "testId": "counter-ts",
+                "steps": [],
+                "status": "pass",
+                "verdict": "fail",
+                "replayToken": "tpbt2_example",
+                "artifacts": [],
+            }),
+            json!({
+                "version": MANIFEST_VERSION,
+                "testId": "t",
+                "steps": [],
+                "status": null,
+                "verdict": null,
+            }),
+            json!({
+                "version": MANIFEST_VERSION,
+                "testId": "t",
+                "steps": [],
+                "status": "unknown",
+                "verdict": "pass",
+            }),
+            json!({
+                "version": MANIFEST_VERSION,
+                "testId": "t",
+                "steps": [],
+                "status": "error",
+                "verdict": "fail",
+            }),
+            json!({
+                "version": MANIFEST_VERSION,
+                "testId": "t",
+                "steps": [],
+                "bug": null,
+            }),
+            json!({
+                "version": MANIFEST_VERSION,
+                "testId": "t",
+                "steps": [],
+                "bug": "dec_twice",
+            }),
+        ];
+        for m in valid {
+            assert_eq!(validate_manifest(&m), Ok(()), "rejected valid manifest {m}");
+        }
+        let bad_cases = [
+            (json!({}), "version"),
+            (
+                json!({ "version": 999, "testId": "t", "steps": [] }),
+                "version",
+            ),
+            (json!([]), "object"),
+            (json!("hello"), "object"),
+            (json!(null), "object"),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": 123, "steps": [] }),
+                "testId",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "", "steps": [] }),
+                "testId",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": {} }),
+                "steps",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": null }),
+                "steps",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "status": "passed" }),
+                "status",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "status": 1 }),
+                "status",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "verdict": 123 }),
+                "verdict",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "verdict": "unknown" }),
+                "verdict",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "bug": true }),
+                "bug",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "bug": 7 }),
+                "bug",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "bug": "" }),
+                "bug",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "bug": " " }),
+                "bug",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "bug": ["dec_twice"] }),
+                "bug",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "replayToken": "nope" }),
+                "replayToken",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "replayToken": 7 }),
+                "replayToken",
+            ),
+            (
+                json!({ "version": MANIFEST_VERSION, "testId": "t", "steps": [], "artifacts": {} }),
+                "artifacts",
+            ),
+        ];
+        for (bad, problem) in bad_cases {
+            let e = match validate_manifest(&bad) {
+                Ok(()) => panic!("accepted invalid manifest {bad}"),
+                Err(e) => e,
+            };
+            assert!(e.contains(problem), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn read_manifest_rejects_invalid_manifests_with_the_file_and_problem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("manifest.json");
+        for (text, problem) in [
+            ("{}", "version"),
+            (r#"{"version":999,"testId":"t","steps":[]}"#, "version"),
+            ("[]", "object"),
+            ("{", "EOF"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = read_manifest(tmp.path()).unwrap_err();
+            assert!(err.contains(path.to_str().unwrap()), "{text}: {err}");
+            assert!(err.contains(problem), "{text}: {err}");
+        }
     }
 
     #[test]
@@ -1655,8 +1877,7 @@ mod tests {
     fn embedded_data_cannot_break_out_of_the_players_script() {
         let tmp = tempfile::tempdir().unwrap();
         let evil = "<!--<script></script><img src=x onerror=alert(1)>' \u{2028}";
-        let m =
-            json!({ "testId": evil, "steps": [{ "action": { "text": evil } }], "artifacts": [] });
+        let m = json!({ "version": MANIFEST_VERSION, "testId": evil, "steps": [{ "action": { "text": evil } }], "artifacts": [] });
         write_manifest(tmp.path(), &m).unwrap();
         let html = std::fs::read_to_string(tmp.path().join("index.html")).unwrap();
         let start = html.find("const EMBEDDED = ").unwrap() + "const EMBEDDED = ".len();

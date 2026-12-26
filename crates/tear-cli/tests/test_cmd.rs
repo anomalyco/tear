@@ -1940,6 +1940,26 @@ fn a_single_host_test_records_frames_and_stamps_its_steps() {
 }
 
 #[test]
+fn view_info_keeps_the_command_verdict_and_reports_the_recordings_verdict() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    let recorded = project.tear(&[
+        "test",
+        "counter.tear.ts",
+        "--plant-bug",
+        "--runs",
+        "20",
+        "--record",
+        "rec",
+    ]);
+    assert_eq!(recorded.status.code(), Some(1), "{}", said(&recorded));
+    let info = json(&project.tear(&["view", "rec", "--info"]), 0);
+    assert_eq!(info["verdict"], "pass", "{info}");
+    assert_eq!(info["recordingVerdict"], "fail", "{info}");
+    assert_eq!(info["status"], "fail", "{info}");
+}
+
+#[test]
 fn recording_refuses_to_replace_unrelated_project_files() {
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
