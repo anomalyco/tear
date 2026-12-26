@@ -442,6 +442,38 @@ function resolveNodeLoader(absFile: string): string {
   }
 }
 
+/**
+ * A host's preload as written, for the host to resolve. The exception is a package specifier
+ * that isn't found from the system file (`@tear/host/preload` in a project that only has
+ * `@anomaly/tear`): that one resolves from `@tear/host` itself.
+ */
+function resolveHostPreload(p: string, absFile: string): string {
+  // Relative paths, absolute paths and URLs are never rewritten.
+  if (p.startsWith(".") || path.isAbsolute(p) || p.includes(":")) return p;
+  try {
+    createRequire(absFile).resolve(p);
+    return p;
+  } catch (err) {
+    // Any other code, such as ERR_PACKAGE_PATH_NOT_EXPORTED, means the package is there.
+    if ((err as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") return p;
+  }
+  // Bun's createRequire also reports an import-only package as not found, so ask it as an import.
+  const bun = (globalThis as { Bun?: { resolveSync(id: string, from: string): string } }).Bun;
+  if (bun !== undefined) {
+    try {
+      bun.resolveSync(p, path.dirname(absFile));
+      return p;
+    } catch {
+      // Not found from the system file either way.
+    }
+  }
+  try {
+    return createRequire(import.meta.url).resolve(p);
+  } catch {
+    return p;
+  }
+}
+
 function hostDeclOf(name: string, host: SystemHostLike, absFile: string): SystemHostDecl {
   if (typeof host !== "object" || host === null) {
     throw new Error(`openSystem(${absFile}): host "${name}" must be a SystemHost`);
@@ -454,7 +486,7 @@ function hostDeclOf(name: string, host: SystemHostLike, absFile: string): System
     ...(engine === "node" ? { nodeLoader: resolveNodeLoader(absFile) } : {}),
     nodes: hostNodesOf(name, host),
     dynamic: [...(host.dynamic ?? [])],
-    preload,
+    preload: preload.map((p) => resolveHostPreload(p, absFile)),
     ...(host.maxTrials === undefined ? {} : { maxTrials: host.maxTrials }),
     ...(host.keepModules === undefined ? {} : { keepModules: host.keepModules }),
     ...(host.ring2Only === undefined ? {} : { ring2Only: host.ring2Only }),
