@@ -117,11 +117,31 @@ export async function dial(
   };
 }
 
-/** Writes all of `frame` to `fd`: a write to a pipe may take only part of a large frame. */
-function writeAll(fd: number, frame: string): void {
+const EAGAIN_WAIT = new Int32Array(new SharedArrayBuffer(4));
+
+/** Writes all of `frame` to `fd`: a write to a pipe may take only part of a large frame,
+ * and a non-blocking pipe (for example stdout after `process.stdout` was touched) throws
+ * `EAGAIN` once its buffer fills. Retry the remaining bytes after a brief wait so large
+ * replies arrive whole without spinning the CPU. */
+export function writeAll(fd: number, frame: string): void {
   const bytes = Buffer.from(frame, "utf8");
   let offset = 0;
-  while (offset < bytes.length) offset += writeSync(fd, bytes, offset);
+  let backoffMs = 1;
+  while (offset < bytes.length) {
+    try {
+      const written = writeSync(fd, bytes, offset);
+      offset += written;
+      backoffMs = 1;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "EAGAIN" || code === "EWOULDBLOCK") {
+        Atomics.wait(EAGAIN_WAIT, 0, 0, backoffMs);
+        backoffMs = Math.min(backoffMs * 2, 16);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 /** `TEAR_CHANNEL_FDS` ("3,4"): read requests from the first descriptor, write frames to the second. */
