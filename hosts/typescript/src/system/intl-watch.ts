@@ -1707,6 +1707,53 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
   wrapTemporalMethod(temporalProto("Duration"), "toLocaleString", (args) =>
     snapshotIntlCtorArgs(args, DF_OPTIONS),
   );
+  // A non-ISO calendar can initialize ICU during Plain*.from. Read the caller's
+  // fields in native order, before allowing the conversion's internal clock reads.
+  const dateLike = (value: unknown) => isPlainDate(value) || isPlainDateTime(value) || isZonedDateTime(value);
+  const wrapPlainFrom = (name: string, branded: (value: unknown) => boolean, fields: readonly string[]) => {
+    const info = rawTemporal?.ctors[name];
+    const from = info?.statics["from"]?.value;
+    wrapTemporalMethod(info?.ctor as Record<string, unknown> | undefined, "from", (args) => {
+      const value = args[0];
+      let item = value;
+      if (!isObjectLike(value)) {
+        if (!isObjectLike(args[1])) return args;
+        // A malformed string throws before overflow is read, but a parsed date outside
+        // Temporal's range can throw after it. Stop the native parser at that boundary.
+        const probe = { get overflow(): never { throw probe; } };
+        try {
+          withAuthorizedNative({ clock: true }, () => rawApply(from, undefined, [value, probe]));
+        } catch (err) {
+          if (err !== probe) throw err;
+        }
+      } else if (!branded(value)) {
+        // A different calendar-bearing Temporal type supplies its internal calendar.
+        let calendar: string | undefined;
+        if (name !== "PlainTime") {
+          const cal = dateLike(value) || isPlainYearMonth(value) || isPlainMonthDay(value)
+            ? strictCalendarValue(value)
+            : value["calendar"];
+          if (cal !== undefined) calendar = validateRelativeToField("calendar", strictCalendarValue(cal)) as string;
+        }
+        const eraCalendar = calendar === "chinese" || calendar === "dangi" ? undefined : calendar;
+        const bag = snapshotTemporalLike(value, undefined, fields, eraCalendar, validateRelativeToField) as Record<string, unknown>;
+        if (calendar !== undefined) bag["calendar"] = calendar;
+        if (name === "PlainTime" && objectKeys(bag).length === 0) return [bag];
+        item = bag;
+      }
+      return args.length < 2 ? [item] : [item, snapshotIntlOptions(args[1], overflowOption)];
+    });
+  };
+  const dateFields = ["day", "era", "eraYear", "month", "monthCode", "year"];
+  wrapPlainFrom("PlainDate", dateLike, dateFields);
+  wrapPlainFrom("PlainMonthDay", isPlainMonthDay, dateFields);
+  wrapPlainFrom("PlainYearMonth", isPlainYearMonth, ["era", "eraYear", "month", "monthCode", "year"]);
+  wrapPlainFrom("PlainDateTime", dateLike, [
+    "day", "era", "eraYear", "hour", "microsecond", "millisecond", "minute",
+    "month", "monthCode", "nanosecond", "second", "year",
+  ]);
+  wrapPlainFrom("PlainTime", isTimeCarryingTemporal, ["hour", "microsecond", "millisecond", "minute", "nanosecond", "second"]);
+
   const plainLocaleCtors = ["PlainDate", "PlainDateTime", "PlainTime", "PlainYearMonth", "PlainMonthDay"] as const;
   for (let ci = 0; ci < plainLocaleCtors.length; ci++) {
     wrapTemporalMethod(temporalProto(plainLocaleCtors[ci]!), "toLocaleString", snapshotIntlArgs);

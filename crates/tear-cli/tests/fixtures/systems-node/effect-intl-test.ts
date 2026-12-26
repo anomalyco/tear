@@ -132,6 +132,38 @@ export function effectIntlSystem(engine: "bun" | "node") {
           );
           const Temporal = (globalThis as { Temporal?: Record<string, any> }).Temporal;
           if (Temporal !== undefined) {
+            const fromReads: string[] = [];
+            const day = Temporal["PlainMonthDay"].from({
+              calendar: "gregory",
+              get day() { fromReads.push("day"); return 1; },
+              get monthCode() { fromReads.push("monthCode"); return "M01"; },
+              get hour() { throw new Error("PlainMonthDay read hour"); },
+            }, {
+              get overflow() { fromReads.push("overflow"); return "reject"; },
+            });
+            expect(day.monthCode === "M01" && fromReads.join() === "day,monthCode,overflow", "plain from field order");
+            const date = Temporal["PlainDate"].from({ year: 5785, monthCode: "M01", day: 1, calendar: "hebrew" });
+            expect(date.day === 1 && date.calendarId === "hebrew", "non-ISO PlainDate.from");
+            const sentinel = new Error("day getter");
+            let caught;
+            try {
+              Temporal["PlainDate"].from({ get day() { throw sentinel; } });
+            } catch (err) {
+              caught = err;
+            }
+            expect(caught === sentinel, "plain from propagates a getter error");
+            expect(
+              throwsRange(() => Temporal["PlainDate"].from("invalid", { get overflow() { throw sentinel; } })),
+              "plain from rejects an invalid string before reading options",
+            );
+            if (engine === "bun") {
+              expect(
+                throwsType(() => Temporal["PlainDate"].from("+275760-09-14", {
+                  get overflow() { throw new TypeError("overflow getter"); },
+                })),
+                "plain from reads options before the final date range check",
+              );
+            }
             expect(
               Object.getOwnPropertyDescriptor(Temporal["ZonedDateTime"].prototype, "offset")?.get?.name === "get offset",
               "zoned getter name",
