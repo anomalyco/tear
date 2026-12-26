@@ -1641,8 +1641,43 @@ struct ParsedHttpReply {
 #[derive(Clone, Debug)]
 enum ParsedHttpBody {
     Empty,
+    Json(Value),
     Text(String),
     Bytes(Vec<u8>),
+}
+
+// JSON.stringify emits array-index keys first, in numeric order. Compact
+// serde_json output alone doesn't catch {"10":1,"2":2} changing order.
+fn stable_in_js(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_i64().is_some_and(|i| i.unsigned_abs() < (1 << 53)),
+        Value::Array(items) => items.iter().all(stable_in_js),
+        Value::Object(fields) => {
+            let mut last = 0;
+            fields.iter().all(|(key, value)| {
+                let index = key
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|i| i.to_string() == *key)
+                    .unwrap_or(u32::MAX);
+                let ordered = index >= last;
+                last = index;
+                ordered && stable_in_js(value)
+            })
+        }
+        _ => true,
+    }
+}
+
+// Use the editable json: form only when the stand-in will send identical bytes.
+fn replayable_json(headers: &[(String, String)], body: &[u8]) -> Option<Value> {
+    if !headers.iter().any(|(name, value)| {
+        name == "content-type" && value.eq_ignore_ascii_case("application/json")
+    }) {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    (stable_in_js(&value) && serde_json::to_vec(&value).ok()? == body).then_some(value)
 }
 
 /// Parses a raw HTTP/1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
@@ -1670,10 +1705,10 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
         }
     }
 
-    // Preserve the recorded bytes even for JSON. A JS object literal would
-    // round large integers and lose the original formatting on replay.
     let body = if body_bytes.is_empty() {
         ParsedHttpBody::Empty
+    } else if let Some(value) = replayable_json(&headers, body_bytes) {
+        ParsedHttpBody::Json(value)
     } else if let Ok(s) = std::str::from_utf8(body_bytes) {
         ParsedHttpBody::Text(s.to_owned())
     } else {
@@ -1711,6 +1746,7 @@ fn format_standin_reply_fields(reply: &ParsedHttpReply) -> String {
     }
     match &reply.body {
         ParsedHttpBody::Empty => {}
+        ParsedHttpBody::Json(v) => fields.push(format!("json: {}", format_ts_value(v))),
         ParsedHttpBody::Text(s) => fields.push(format!(
             "body: {}",
             serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
@@ -2357,7 +2393,7 @@ mod tests {
         assert_eq!(parsed.status, 201);
         assert_eq!(
             format_standin_reply_fields(&parsed),
-            r#"{ status: 201, headers: { "content-type": "application/json", "x-req": "abc" }, body: "{\"ok\":true}" }"#
+            r#"{ status: 201, headers: { "content-type": "application/json", "x-req": "abc" }, json: { ok: true } }"#
         );
     }
 
@@ -2370,6 +2406,29 @@ mod tests {
             format_standin_reply_fields(&parsed),
             r#"{ status: 200, headers: { "content-type": "application/json; v=2" }, body: "{ \"id\": 12345678901234567890 }\n" }"#
         );
+    }
+
+    #[test]
+    fn uses_readable_json_only_for_exact_replays() {
+        let fields = |body: &str| {
+            let raw = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+            format_standin_reply_fields(&parse_http_response(raw.as_bytes()).unwrap())
+        };
+        assert!(fields(r#"{"ids":[-9007199254740991,9007199254740991]}"#)
+            .contains("json: { ids: [-9007199254740991, 9007199254740991] }"));
+        for body in [
+            r#"{"id":12345678901234567890}"#,
+            r#"{"ids":[-9007199254740992]}"#,
+            r#"{"ids":[9007199254740992]}"#,
+            r#"{"ratio":1.5}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{ "a":1 }"#,
+            r#"{"a":"\u0062"}"#,
+            r#"{"10":1,"2":2}"#,
+        ] {
+            let quoted = serde_json::to_string(body).unwrap();
+            assert!(fields(body).contains(&format!("body: {quoted}")), "{body}");
+        }
     }
 
     #[test]
@@ -2480,7 +2539,7 @@ mod tests {
         assert!(
             code.contains(concat!(
                 r#"await h.act({ llm: { call: "llm#1", part: { kind: "respond", bytes: [1] } } }, "#,
-                r#"{ deliver: () => req_llm_1.reply({ status: 200, headers: { "content-type": "application/json" }, body: "{\"charged\":true}" }) });"#,
+                r#"{ deliver: () => req_llm_1.reply({ status: 200, headers: { "content-type": "application/json" }, json: { charged: true } }) });"#,
             )),
             "{code}"
         );

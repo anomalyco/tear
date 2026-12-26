@@ -442,7 +442,7 @@ fn a_service_step_exports_as_act_and_runs() {
     assert_valid_ts(code);
     assert!(code.contains("await h.act({ llm: {"), "{code}");
     assert!(
-        code.contains(r#"{ deliver: () => req_llm_1.reply({ status: 200, headers: { "content-type": "application/json" }, body: "{\"ok\":true}" }) });"#),
+        code.contains(r#"{ deliver: () => req_llm_1.reply({ status: 200, headers: { "content-type": "application/json" }, json: { ok: true } }) });"#),
         "{code}"
     );
     assert!(!code.contains("await h.after("), "{code}");
