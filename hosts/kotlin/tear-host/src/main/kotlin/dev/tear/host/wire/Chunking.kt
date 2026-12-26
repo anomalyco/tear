@@ -78,23 +78,23 @@ class FrameReassembler(
     fun pushLine(line: String): String? {
         val trimmed = checkFrame(line, maxFrameBytes)
         val envelope = tryParseEnvelope(trimmed) ?: return line
-        if (envelope.v != PROTOCOL_VERSION) {
+        if (envelope.v != PROTOCOL_VERSION.toLong()) {
             refuse(null, "unsupported protocol version: " + envelope.v + " (expected " + PROTOCOL_VERSION + ")")
         }
         val id = envelope.id
         if (id > MAX_ID.toULong()) {
             refuse(null, "chunk: id " + id + " is past 2^53 - 1, which a JavaScript host can't read")
         }
-        val total = envelope.total
-        if (total == 0) refuse(null, "chunk: 'total' must be at least 1")
+        if (envelope.total == 0L) refuse(null, "chunk: 'total' must be at least 1")
         val maxChunks = minOf(MAX_CHUNKS_PER_FRAME, maxOf(1, maxReassembledBytes))
-        if (total > maxChunks) {
-            refuse(null, "chunk: 'total' " + total + " exceeds limit " + maxChunks)
+        if (envelope.total > maxChunks) {
+            refuse(null, "chunk: 'total' " + envelope.total + " exceeds limit " + maxChunks)
         }
-        val seq = envelope.seq
-        if (seq < 0 || seq >= total) {
-            refuse(null, "chunk: seq " + seq + " is out of range for total " + total)
+        if (envelope.seq >= envelope.total) {
+            refuse(null, "chunk: seq " + envelope.seq + " is out of range for total " + envelope.total)
         }
+        val total = envelope.total.toInt()
+        val seq = envelope.seq.toInt()
         val decoded = decodeBase64(envelope.data)
             ?: refuse(null, "chunk: invalid base64 payload")
         if (total > 1 && decoded.isEmpty()) {
@@ -149,7 +149,7 @@ class FrameReassembler(
         return removed
     }
 
-    private class Envelope(val v: Int, val id: ULong, val seq: Int, val total: Int, val data: String)
+    private class Envelope(val v: Long, val id: ULong, val seq: Long, val total: Long, val data: String)
 
     /** A chunk envelope, or `null` when the line is an ordinary frame (as serde treats it). */
     private fun tryParseEnvelope(trimmed: String): Envelope? {
@@ -164,7 +164,7 @@ class FrameReassembler(
         if (obj.entries.size != 2 || !obj.entries.containsKey("v") || !obj.entries.containsKey("chunk")) {
             return null
         }
-        val v = obj.entries["v"].asUInt() ?: return null
+        val v = obj.u32("v") ?: return null
         val chunk = obj.entries["chunk"] as? JsonObject ?: return null
         if (chunk.entries.size != 4) return null
         if (!chunk.entries.containsKey("id") || !chunk.entries.containsKey("seq") ||
@@ -180,8 +180,8 @@ class FrameReassembler(
         } catch (e: IllegalArgumentException) {
             return null
         }
-        val seq = chunk.entries["seq"].asUInt() ?: return null
-        val total = chunk.entries["total"].asUInt() ?: return null
+        val seq = chunk.u32("seq") ?: return null
+        val total = chunk.u32("total") ?: return null
         val data = chunk.entries["data"].asString() ?: return null
         return Envelope(v, id, seq, total, data)
     }

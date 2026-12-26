@@ -931,7 +931,7 @@ internal class ServeLoop(
 
     private fun act(id: Long, open: Session, request: WireRequest.Act) {
         val schedule = request.schedules.runtime
-        val wanted = schedule?.calls ?: 1
+        val wanted = schedule?.calls ?: 1L
         val concurrency = openConcurrency(open)
         if (wanted > 1 && concurrency < 2) {
             send(bareFailure(id, HostErrorKind.PROTOCOL, "host doesn't support concurrent rounds"))
@@ -950,7 +950,8 @@ internal class ServeLoop(
         open.nowNs = maxOf(open.nowNs, request.nowNs)
         if (wanted > 1 || open.round.isNotEmpty()) {
             if (open.round.isEmpty()) {
-                open.roundExpected = maxOf(1, wanted)
+                // The checks above hold `wanted` to the test's Int concurrency, so it fits an Int.
+                open.roundExpected = maxOf(1, wanted.toInt())
                 open.roundSchedule = schedule
             }
             open.round.add(QueuedAct(id, request.action, request.nowNs))

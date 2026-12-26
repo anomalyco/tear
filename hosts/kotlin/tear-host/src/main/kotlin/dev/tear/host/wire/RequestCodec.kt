@@ -43,9 +43,9 @@ object RequestCodec {
             ?: refuse(null, "request: 'id' must be an integer")
         checkId(id)
 
-        val version = obj.uint("v")
+        val version = obj.u32("v")
             ?: refuse(id, "unsupported protocol version: " + render(obj.entries["v"]) + " (expected " + PROTOCOL_VERSION + ")")
-        if (version != PROTOCOL_VERSION) {
+        if (version != PROTOCOL_VERSION.toLong()) {
             refuse(id, "unsupported protocol version: " + version + " (expected " + PROTOCOL_VERSION + ")")
         }
 
@@ -387,8 +387,8 @@ object RequestCodec {
         for (key in obj.entries.keys) {
             if (key !in REPLAY_DECISION_FIELDS) refuse(id, "'" + at + "' has unknown field '" + key + "'")
         }
-        val atValue = obj.uint("at") ?: refuse(id, "'" + at + ".at' must be a non-negative integer")
-        val pick = obj.uint("pick") ?: refuse(id, "'" + at + ".pick' must be a non-negative integer")
+        val atValue = obj.u32("at") ?: refuse(id, "'" + at + ".at' must be a non-negative integer")
+        val pick = obj.u32("pick") ?: refuse(id, "'" + at + ".pick' must be a non-negative integer")
         val among = if (obj.has("among")) {
             val items = obj.arrayValue("among") ?: refuse(id, "'" + at + ".among' must be an array of strings")
             items.map { item ->
@@ -398,11 +398,8 @@ object RequestCodec {
             null
         }
         val nth = if (obj.has("nth")) {
-            val value = obj.entries["nth"].asLong()
-            if (value == null || value < 1 || value > 0xFFFF_FFFFL) {
-                refuse(id, "'" + at + ".nth' must be at least 1")
-            }
-            value.toInt()
+            obj.u32("nth")?.takeIf { it > 0 }
+                ?: refuse(id, "'" + at + ".nth' must be at least 1")
         } else {
             null
         }
@@ -421,15 +418,15 @@ object RequestCodec {
         return value.toInt()
     }
 
-    private fun optionalPositive(obj: JsonObject, name: String, field: String, id: Long): Int? {
+    private fun optionalPositive(obj: JsonObject, name: String, field: String, id: Long): Long? {
         val entry = obj.entries[name] ?: return null
         if (entry == JsonNull) return null
         val value = entry.asLong()
             ?: refuse(id, "'" + field + "." + name + "' must be an integer")
-        if (value < 1 || value > 0xFFFF_FFFFL) {
+        if (value !in 1L..MAX_U32) {
             refuse(id, "'" + field + "." + name + "' must be at least 1")
         }
-        return value.toInt()
+        return value
     }
 
     private val CALL_FIELDS = setOf("id", "service", "method", "path", "headers", "body", "started")

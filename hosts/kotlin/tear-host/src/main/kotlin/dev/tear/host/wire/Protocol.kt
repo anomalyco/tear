@@ -244,6 +244,8 @@ class WireProtocolException(
 // ---------------------------------------------------------------------------------------------
 // Shared strict-decoding helpers
 
+internal const val MAX_U32: Long = 0xFFFF_FFFFL
+
 internal fun refuse(id: Long?, message: String): Nothing = throw WireProtocolException(id, message)
 
 internal fun JsonValue?.asString(): String? = (this as? JsonString)?.value
@@ -257,11 +259,8 @@ internal fun JsonValue?.asLong(): Long? = when (this) {
     else -> null
 }
 
-/** An exact integer in u32's range. */
-internal fun JsonValue?.asUInt(): Int? {
-    val value = asLong() ?: return null
-    return if (value in 0..0xFFFF_FFFFL) value.toInt() else null
-}
+/** An exact integer in u32's range, represented as a Long. */
+internal fun JsonValue?.asU32(): Long? = asLong()?.takeIf { it in 0L..MAX_U32 }
 
 /** An exact integer in u64's range. */
 internal fun JsonValue?.asULongValue(): ULong? = when (this) {
@@ -280,7 +279,7 @@ internal fun JsonObject.boolean(name: String): Boolean? = entries[name].asBoolea
 
 internal fun JsonObject.long(name: String): Long? = entries[name].asLong()
 
-internal fun JsonObject.uint(name: String): Int? = entries[name].asUInt()
+internal fun JsonObject.u32(name: String): Long? = entries[name].asU32()
 
 internal fun JsonObject.objectValue(name: String): JsonObject? = entries[name].asObject()
 

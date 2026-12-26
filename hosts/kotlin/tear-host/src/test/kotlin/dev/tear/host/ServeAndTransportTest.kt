@@ -705,6 +705,54 @@ class ServeAndTransportTest {
             "\"schedules\":{\"runtime\":{\"replay\":[],\"calls\":2}}}"
 
     @Test
+    fun largeRoundSizesNeedConcurrencySupport() {
+        assertLargeRoundsRefused(CounterTest(), { "host doesn't support concurrent rounds" }) { reply ->
+            assertEquals(jsonInt(1), (reply.entries["state"] as JsonObject).entries["count"])
+        }
+    }
+
+    @Test
+    fun largeRoundSizesExceedTheConcurrencyLimit() {
+        assertLargeRoundsRefused(PartialTest(ArrayList()), { calls ->
+            "a round of $calls acts exceeds test \"partial\"'s concurrency: 2"
+        }) { reply ->
+            assertEquals(jsonInt(1), reply.entries["result"])
+        }
+    }
+
+    private fun assertLargeRoundsRefused(
+        test: TearTest<*>,
+        message: (Long) -> String,
+        checkNextAct: (JsonObject) -> Unit,
+    ) {
+        val peer = Peer(listOf(test))
+        try {
+            described(peer)
+            open(peer, id = 2)
+            for ((index, calls) in listOf(2_147_483_648L, 4_294_967_295L).withIndex()) {
+                val id = index + 3
+                peer.send(
+                    """{"v":4,"id":$id,"op":"act","node":"client","nowNs":"0","action":{"inc":1},"schedules":{"runtime":{"replay":[],"calls":$calls}}}""",
+                )
+                val reply = json(peer.next())
+                assertEquals(jsonInt(id), reply.entries["id"])
+                assertFalse("calls=$calls: $reply", reply.bool("ok"))
+                val error = reply.entries["error"] as JsonObject
+                assertEquals(jsonStr("protocol"), error.entries["kind"])
+                assertEquals(jsonStr(message(calls)), error.entries["message"])
+            }
+            peer.send(actFrame(5, """{"inc":1}"""))
+            val reply = json(peer.next())
+            assertTrue("the next act failed: $reply", reply.bool("ok"))
+            checkNextAct(reply)
+            close(peer, id = 6)
+        } finally {
+            peer.endInput()
+            peer.awaitExit()
+        }
+    }
+
+    @Test
     fun aPartialRoundBeforeSettleIsRejectedWithoutRunningItsActs() {
         val peer = Peer(listOf(PartialTest(ArrayList())))
         described(peer)
