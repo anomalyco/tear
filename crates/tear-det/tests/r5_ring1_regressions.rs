@@ -97,7 +97,7 @@ fn r5_05_windows_custom_env_and_launcher_propagate_determinism_baseline() {
 fn macos_vtid_cache_is_trial_gen_stamped() {
     // Source-level pin only: the macOS shim cannot execute on the Linux
     // hosts running this suite. The behaviour it pins is the duplicate-id
-    // guard for a warm reset, where sync_trial resets vtid_alloc to 1 and
+    // guard for a warm reset, where sync_trial resets vtid_alloc to TEAR_VTID_BASE and
     // bumps trial_gen in the same step.
     assert!(
         MAC_C.contains("struct { pthread_t pt; uint64_t vtid; uint32_t gen; } g_vtids[MAX_VTIDS];"),

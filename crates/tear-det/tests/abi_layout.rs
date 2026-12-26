@@ -2,7 +2,7 @@
 
 use std::mem::offset_of;
 use tear_det::shm::TearPidMapEntry;
-use tear_det::{DetMode, TearShm, TearShmRaw, TimerMode, TEAR_DEFAULT_EPOCH_NS};
+use tear_det::{DetMode, TearShm, TearShmRaw, TimerMode, TEAR_DEFAULT_EPOCH_NS, TEAR_VTID_BASE};
 
 #[test]
 fn tear_shm_abi_offsets_match_c_header_all_platforms() {
@@ -135,8 +135,8 @@ fn tear_shm_sync_trial_resets_pid_allocators_and_preserves_live_root() {
     );
     assert_eq!(
         read_u64_at(&path, offset_of!(TearShmRaw, vtid_alloc) as u64),
-        1,
-        "vtid_alloc must reset to 1"
+        TEAR_VTID_BASE,
+        "vtid_alloc must reset to the high virtual tid base"
     );
     assert_eq!(
         read_u64_at(&path, offset_of!(TearShmRaw, root_real_pid) as u64),

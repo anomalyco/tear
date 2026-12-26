@@ -43,7 +43,7 @@ static tear_shm_t *open_shm(const wchar_t *path, int create_if_missing) {
             s.vpid = 4242;
             s.vppid = 4241;
             s.vpid_alloc = 4243;
-            s.vtid_alloc = 1;
+            s.vtid_alloc = TEAR_VTID_BASE;
             DWORD w;
             SetFilePointer(f, 0, NULL, FILE_BEGIN);
             WriteFile(f, &s, sizeof s, &w, NULL);

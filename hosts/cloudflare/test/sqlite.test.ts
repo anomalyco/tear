@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { TEAR_VTID_BASE } from "@tear/host/system";
 import { splitStatements } from "../src/sql.ts";
 import { DoStore } from "../src/storage.ts";
 import { MS, T0 } from "./helpers.ts";
@@ -55,7 +56,7 @@ function makeShmFile(dir: string, seed: bigint, realtimeNs: bigint): string {
   buf.writeBigUInt64LE(4242n, 80); // vpid
   buf.writeBigUInt64LE(4241n, 88); // vppid
   buf.writeBigUInt64LE(4243n, 96); // vpid_alloc
-  buf.writeBigUInt64LE(1n, 104); // vtid_alloc
+  buf.writeBigUInt64LE(TEAR_VTID_BASE, 104); // vtid_alloc
   writeFileSync(path, buf);
   return path;
 }
@@ -119,7 +120,7 @@ describe("Ring 1 libtear_det + sqlite3_tearsqlite_init + per-DO TEAR_SHM slot sw
     }
   }
 
-  test('T64: zero SQL rewriting — datetime(\'now\'), datetime("now"), DDL DEFAULT CURRENT_TIMESTAMP (+1h), per-row random(), and D1', () => {
+  test('T64: zero SQL rewriting - datetime(\'now\'), datetime("now"), DDL DEFAULT CURRENT_TIMESTAMP (+1h), per-row random(), and D1', () => {
     if (detLib === null) return;
     const out = runRing1Child(`
       import { Rig, T0, MS, fixtureHost } from "${resolve(import.meta.dir, "helpers.ts")}";

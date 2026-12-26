@@ -94,7 +94,7 @@ static tear_shm_t default_shm = {
     .vpid         = 4242,
     .vppid        = 4241,
     .vpid_alloc   = 4243,
-    .vtid_alloc   = 1,
+    .vtid_alloc   = TEAR_VTID_BASE,
 };
 
 static tear_shm_t *volatile g_shm = &default_shm;
@@ -111,6 +111,7 @@ static bool g_strict_sleep = false;
 static bool g_fixed_ino = false;
 static bool g_tsc_trap = false;
 static bool g_segv_handler_installed = false;
+static void ensure_segv_guard_handler(void);
 // True when libtear_det owns the SIGSEGV disposition (the TSC emulator on
 // x86_64, or the fault guard handler installed with it): app handlers are
 // chained behind ours and SIGSEGV stays unblocked in emulated masks.
@@ -169,6 +170,270 @@ static __thread uint32_t tls_bg_rng_gen = 0;
 static __thread uint64_t tls_bg_rng_counter = 0;
 static __thread uint64_t tls_bg_priv_counter = 0;
 static __thread pid_t tls_pending_fork_vpid = 0;
+static __thread pid_t tls_vtid = 0;
+static __thread pid_t tls_vtid_real_tid = 0;
+static __thread uint32_t tls_vtid_gen = 0;
+#define MAX_TRACKED_VTIDS 2048
+/* Per-slot seqlock: seq 0 = empty, odd = writer owns, even > 0 = published.
+ * Pure atomics: no spinlock, so a signal handler calling gettid cannot
+ * deadlock on a lock held by the interrupted context and a fork child
+ * cannot inherit a stuck lock. */
+typedef struct {
+    volatile uint32_t seq;
+    volatile uint32_t pad;
+    volatile uint64_t meta; /* real_tgid << 32 | real_tid */
+    volatile uint64_t data; /* gen << 32 | virt_tid */
+} tracked_vtid_t;
+static tracked_vtid_t g_tracked_vtids[MAX_TRACKED_VTIDS];
+
+typedef enum {
+    VFD_NONE = 0,
+    VFD_PROC_DIR,
+    VFD_TASK_ROOT,
+    VFD_TASK_DIR,
+    VFD_LEAF
+} virtual_fd_kind_t;
+typedef struct {
+    volatile uint32_t seq;
+    volatile uint32_t kind;
+    volatile uint32_t tid;
+    volatile uint32_t gen;
+    volatile uint32_t dir_pos;
+    char path[64];
+} virtual_fd_entry_t;
+/* Fixed-size chunks are allocated on demand and never moved or copied, so
+ * concurrent opens and reads never observe a stale table snapshot. Memory is
+ * bounded by the highest fd chunk touched, and losing a chunk-creation race
+ * unmaps its unpublished allocation immediately. */
+#define VFD_CHUNK_BITS 12
+#define VFD_CHUNK_SIZE (1u << VFD_CHUNK_BITS)
+#define VFD_CHUNK_MASK (VFD_CHUNK_SIZE - 1u)
+#define MAX_VFD_CHUNKS 65536
+static virtual_fd_entry_t *volatile g_vfd_chunks[MAX_VFD_CHUNKS];
+
+typedef enum {
+    VLEAF_NONE = 0,
+    VLEAF_STAT,
+    VLEAF_STATUS,
+    VLEAF_STATM,
+    VLEAF_COMM,
+    VLEAF_ENVIRON
+} vleaf_t;
+
+typedef enum {
+    VP_NONE = 0,
+    VP_BLOCKED,
+    VP_PROC_DIR,
+    VP_TASK_ROOT,
+    VP_TASK_DIR,
+    VP_TASK_LEAF,
+    VP_PROC_LEAF,
+    VP_SELF_LINK,
+    VP_THREAD_SELF_LINK
+} vpath_kind_t;
+
+typedef struct {
+    vpath_kind_t kind;
+    vleaf_t leaf;
+    pid_t tid;
+    char canon[96];
+    char raw[96];
+} vpath_t;
+
+static int resolve_vproc_path(int dirfd, const char *pathname, bool follow_final, vpath_t *out);
+static long tear_raw_syscall6(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+static pid_t current_vpid(void);
+static pid_t current_vtid(void);
+
+static void vfd_path_read(const virtual_fd_entry_t *e, char *tmp, size_t cap) {
+    if (!tmp || cap == 0) return;
+    size_t i = 0;
+    for (; i + 1 < cap && i < sizeof(e->path); i++) {
+        char c = __atomic_load_n((const char *)&e->path[i], __ATOMIC_RELAXED);
+        tmp[i] = c;
+        if (c == '\0') return;
+    }
+    tmp[i] = '\0';
+}
+
+static void vfd_path_write(virtual_fd_entry_t *e, const char *path) {
+    size_t i = 0;
+    if (path) {
+        for (; i + 1 < sizeof(e->path) && path[i]; i++) {
+            __atomic_store_n(&e->path[i], path[i], __ATOMIC_RELAXED);
+        }
+    }
+    for (; i < sizeof(e->path); i++) {
+        __atomic_store_n(&e->path[i], 0, __ATOMIC_RELAXED);
+    }
+}
+
+static virtual_fd_entry_t *vfd_entry_get(int fd, bool create) {
+    if (fd < 0) return NULL;
+    unsigned int ufd = (unsigned int)fd;
+    size_t ci = (size_t)(ufd >> VFD_CHUNK_BITS);
+    if (ci >= MAX_VFD_CHUNKS) return NULL;
+    virtual_fd_entry_t *chunk = __atomic_load_n(&g_vfd_chunks[ci], __ATOMIC_ACQUIRE);
+    if (!chunk) {
+        if (!create) return NULL;
+        size_t bytes = (size_t)VFD_CHUNK_SIZE * sizeof(virtual_fd_entry_t);
+        void *p = (void *)tear_raw_syscall6(SYS_mmap, 0, (long)bytes,
+                                            PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if ((long)p < 0 && (long)p >= -4095) return NULL;
+        chunk = (virtual_fd_entry_t *)p;
+        virtual_fd_entry_t *expected = NULL;
+        if (!__atomic_compare_exchange_n(&g_vfd_chunks[ci], &expected, chunk,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tear_raw_syscall6(SYS_munmap, (long)chunk, (long)bytes, 0, 0, 0, 0);
+            chunk = expected;
+        }
+    }
+    return &chunk[ufd & VFD_CHUNK_MASK];
+}
+
+static uint32_t vfd_dir_get_pos(int fd) {
+    virtual_fd_entry_t *e = vfd_entry_get(fd, false);
+    if (!e) return 0;
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s == 0 || (s & 1u)) return 0;
+    return __atomic_load_n(&e->dir_pos, __ATOMIC_RELAXED);
+}
+
+static void vfd_dir_set_pos(int fd, uint32_t pos) {
+    virtual_fd_entry_t *e = vfd_entry_get(fd, false);
+    if (!e) return;
+    uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s == 0 || (s & 1u)) return;
+    __atomic_store_n(&e->dir_pos, pos, __ATOMIC_RELAXED);
+}
+
+static bool vfd_read(int fd, virtual_fd_kind_t *kind, pid_t *tid, uint32_t *gen,
+                     char *path, size_t path_cap) {
+    virtual_fd_entry_t *e = vfd_entry_get(fd, false);
+    if (!e) return false;
+    for (int attempt = 0; attempt < 1000000; attempt++) {
+        uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0) return false;
+        if (s1 & 1u) {
+#if defined(__x86_64__)
+            __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+            continue;
+        }
+        uint32_t k = __atomic_load_n(&e->kind, __ATOMIC_RELAXED);
+        uint32_t ti = __atomic_load_n(&e->tid, __ATOMIC_RELAXED);
+        uint32_t g = __atomic_load_n(&e->gen, __ATOMIC_RELAXED);
+        char tmp[64];
+        vfd_path_read(e, tmp, sizeof(tmp));
+        uint32_t s2 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s1 != s2) continue;
+        if (k == VFD_NONE || tmp[0] == '\0') return false;
+        if (kind) *kind = (virtual_fd_kind_t)k;
+        if (tid) *tid = (pid_t)ti;
+        if (gen) *gen = g;
+        if (path && path_cap > 0) {
+            size_t i = 0;
+            for (; i + 1 < path_cap && tmp[i]; i++) path[i] = tmp[i];
+            path[i] = '\0';
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool vfd_write(int fd, virtual_fd_kind_t kind, pid_t tid, uint32_t gen, const char *path) {
+    if (!path) return false;
+    virtual_fd_entry_t *e = vfd_entry_get(fd, true);
+    if (!e) return false;
+    uint32_t s0 = 0;
+    for (;;) {
+        s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u) continue;
+        if (__atomic_compare_exchange_n(&e->seq, &s0, s0 + 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    __atomic_store_n(&e->kind, (uint32_t)kind, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->tid, (uint32_t)tid, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->gen, gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->dir_pos, 0, __ATOMIC_RELAXED);
+    vfd_path_write(e, path);
+    __atomic_store_n(&e->seq, s0 + 2u, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void vfd_clear_entry(virtual_fd_entry_t *e) {
+    uint32_t s0 = 0;
+    for (;;) {
+        s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u) continue;
+        if (s0 == 0 && __atomic_load_n(&e->kind, __ATOMIC_RELAXED) == VFD_NONE) return;
+        if (__atomic_compare_exchange_n(&e->seq, &s0, s0 + 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    __atomic_store_n(&e->kind, VFD_NONE, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->tid, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->gen, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->dir_pos, 0, __ATOMIC_RELAXED);
+    vfd_path_write(e, "");
+    __atomic_store_n(&e->seq, s0 + 2u, __ATOMIC_RELEASE);
+}
+
+static void vfd_clear(int fd) {
+    virtual_fd_entry_t *e = vfd_entry_get(fd, false);
+    if (!e) return;
+    vfd_clear_entry(e);
+}
+
+static void vfd_copy_fd(int oldfd, int newfd) {
+    if (oldfd == newfd) return;
+    virtual_fd_kind_t kind = VFD_NONE;
+    pid_t tid = 0;
+    uint32_t gen = 0;
+    char path[64];
+    if (vfd_read(oldfd, &kind, &tid, &gen, path, sizeof(path))) {
+        uint32_t pos = vfd_dir_get_pos(oldfd);
+        if (vfd_write(newfd, kind, tid, gen, path)) vfd_dir_set_pos(newfd, pos);
+    } else {
+        vfd_clear(newfd);
+    }
+}
+
+static void vfd_clear_range(unsigned int first, unsigned int last) {
+    if (first > last) return;
+    size_t c0 = (size_t)(first >> VFD_CHUNK_BITS);
+    size_t c1 = (size_t)(last >> VFD_CHUNK_BITS);
+    if (c0 >= MAX_VFD_CHUNKS) return;
+    if (c1 >= MAX_VFD_CHUNKS) c1 = MAX_VFD_CHUNKS - 1;
+    for (size_t ci = c0; ci <= c1; ci++) {
+        virtual_fd_entry_t *chunk = __atomic_load_n(&g_vfd_chunks[ci], __ATOMIC_ACQUIRE);
+        if (!chunk) continue;
+        unsigned int lo = (ci == c0) ? (first & VFD_CHUNK_MASK) : 0u;
+        unsigned int hi = (ci == c1) ? (last & VFD_CHUNK_MASK) : (VFD_CHUNK_SIZE - 1u);
+        for (unsigned int ei = lo; ei <= hi; ei++) {
+            vfd_clear_entry(&chunk[ei]);
+        }
+    }
+}
+
+static void vfd_fork_reset_odd(void) {
+    for (size_t ci = 0; ci < MAX_VFD_CHUNKS; ci++) {
+        virtual_fd_entry_t *chunk = __atomic_load_n(&g_vfd_chunks[ci], __ATOMIC_ACQUIRE);
+        if (!chunk) continue;
+        for (size_t ei = 0; ei < VFD_CHUNK_SIZE; ei++) {
+            virtual_fd_entry_t *e = &chunk[ei];
+            if ((__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) & 1u) == 0) continue;
+            __atomic_store_n(&e->kind, VFD_NONE, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->tid, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->gen, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->dir_pos, 0, __ATOMIC_RELAXED);
+            vfd_path_write(e, "");
+            __atomic_store_n(&e->seq, 0, __ATOMIC_RELEASE);
+        }
+    }
+}
 static volatile uint32_t g_main_child_rng_seq = 0;
 static volatile uint32_t g_bg_rng_tid_seq = 0;
 static uintptr_t g_ldso_lo = 0, g_ldso_hi = 0;
@@ -1145,9 +1410,17 @@ static bool parse_proc_fd_path(const char *path, int *out_fd) {
     const char *p = path + 6;
     if (strncmp(p, "self/fd/", 8) == 0) {
         p += 8;
+    } else if (strncmp(p, "thread-self/fd/", 15) == 0) {
+        p += 15;
     } else if (*p >= '0' && *p <= '9') {
-        while (*p >= '0' && *p <= '9') p++;
+        unsigned long long num = 0;
+        while (*p >= '0' && *p <= '9') {
+            num = num * 10ULL + (unsigned long long)(*p - '0');
+            if (num > 0x7fffffffULL) return false;
+            p++;
+        }
         if (strncmp(p, "/fd/", 4) != 0) return false;
+        if ((pid_t)num != current_vpid()) return false;
         p += 4;
     } else {
         return false;
@@ -1182,6 +1455,14 @@ static void canonicalize_proc_fd_target(int fd_num, char *buf, size_t *len_p, si
 
 static ssize_t readlink_fd_raw(int fd, char *out, size_t out_sz) {
     if (fd < 0 || !out || out_sz < 2) return -1;
+    char vpath[64];
+    if (!is_passthrough() && vfd_read(fd, NULL, NULL, NULL, vpath, sizeof(vpath))) {
+        size_t n = strlen(vpath);
+        if (n >= out_sz) n = out_sz - 1;
+        memcpy(out, vpath, n);
+        out[n] = '\0';
+        return (ssize_t)n;
+    }
     char link_path[48];
     const char *pfx = "/proc/self/fd/";
     size_t n = 14;
@@ -1262,16 +1543,33 @@ static bool resolve_path_symlinks(const char *base_canon, size_t base_len, const
             should_follow = false;
         }
         if (should_follow) {
-            long tr = tear_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)res, (long)target, (long)(sizeof(target) - 1), 0, 0);
-            if (tr > 0) {
+            bool got_target = false;
+            size_t tlen = 0;
+            int proc_fd = -1;
+            if (parse_proc_fd_path(res, &proc_fd)) {
+                char vpath[64];
+                if (!is_passthrough() && vfd_read(proc_fd, NULL, NULL, NULL, vpath, sizeof(vpath))) {
+                    tlen = strlen(vpath);
+                    if (tlen >= sizeof(target)) return false;
+                    memcpy(target, vpath, tlen);
+                    target[tlen] = '\0';
+                    got_target = true;
+                }
+            }
+            if (!got_target) {
+                long tr = tear_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)res, (long)target, (long)(sizeof(target) - 1), 0, 0);
+                if (tr > 0) {
+                    tlen = (size_t)tr;
+                    target[tlen] = '\0';
+                    if (parse_proc_fd_path(res, &proc_fd)) {
+                        canonicalize_proc_fd_target(proc_fd, target, &tlen, sizeof(target));
+                    }
+                    got_target = true;
+                }
+            }
+            if (got_target) {
                 if (hops >= 40) return false;
                 hops++;
-                size_t tlen = (size_t)tr;
-                int proc_fd = -1;
-                if (parse_proc_fd_path(res, &proc_fd)) {
-                    target[tlen] = '\0';
-                    canonicalize_proc_fd_target(proc_fd, target, &tlen, sizeof(target));
-                }
                 size_t rem_len = is_last ? 0 : strlen(pending + peek);
                 if (tlen + (rem_len ? 1 + rem_len : 0) >= sizeof(pending)) {
                     return false;
@@ -1351,8 +1649,78 @@ static void bump_path_gen_for_path(int dirfd, const char *pathname) {
 }
 
 static pid_t current_vpid(void);
+static pid_t current_vtid(void);
+static bool base_path_for_dirfd(int dirfd, char *out, size_t cap);
+static bool parse_pid_digits(const char *s, size_t n, pid_t *out);
+static bool virtual_tid_is_known(pid_t tid);
+static pid_t vtid_to_real_tid(pid_t vtid);
+static size_t vtid_table_live_for_process(uint32_t *out, size_t cap);
+static void vtid_thread_exit_cleanup(void);
+static long det_getpgid(pid_t pid);
+static long det_getsid(pid_t pid);
+static pid_t resolve_task_handle(pid_t pid, bool allow_real);
+static int virtual_proc_stat_path(int dirfd, const char *pathname, int flags,
+                                  char *raw_out, size_t raw_cap);
+static int virtual_proc_canonical(int dirfd, const char *pathname, int flags,
+                                  char *out, size_t out_cap);
+static void reset_fork_child_locks(void);
 
 static long handle_readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
+    if (!is_passthrough() && buf && bufsiz > 0) {
+        if (!pathname) return -EFAULT;
+        vpath_t vp;
+        int vr = resolve_vproc_path(dirfd, pathname, false, &vp);
+        if (vr < 0) return vr;
+        if (vr > 0) {
+            char tmp[64];
+            int n = 0;
+            if (vp.kind == VP_SELF_LINK) {
+                n = snprintf(tmp, sizeof(tmp), "%d", (int)current_vpid());
+            } else if (vp.kind == VP_THREAD_SELF_LINK) {
+                n = snprintf(tmp, sizeof(tmp), "%d/task/%d",
+                             (int)current_vpid(), (int)current_vtid());
+            } else {
+                return -EINVAL;
+            }
+            if (n > 0) {
+                size_t out_n = (size_t)n < bufsiz ? (size_t)n : bufsiz;
+                memcpy(buf, tmp, out_n);
+                return (long)out_n;
+            }
+        }
+    }
+    if (!is_passthrough() && pathname) {
+        char resolved[PATH_MAX];
+        bool have_resolved = false;
+        if (pathname[0] == '/') {
+            have_resolved = resolve_path_symlinks(NULL, 0, pathname, false, resolved, sizeof(resolved));
+        } else {
+            char base[PATH_MAX];
+            if (base_path_for_dirfd(dirfd, base, sizeof(base))) {
+                have_resolved = resolve_path_symlinks(base, strlen(base), pathname, false,
+                                                      resolved, sizeof(resolved));
+            }
+        }
+        int probe_fd = -1;
+        if (have_resolved && parse_proc_fd_path(resolved, &probe_fd)) {
+            char vpath[64];
+            if (vfd_read(probe_fd, NULL, NULL, NULL, vpath, sizeof(vpath))) {
+                size_t n = strlen(vpath);
+                size_t out_n = n < bufsiz ? n : bufsiz;
+                if (buf && out_n > 0) memcpy(buf, vpath, out_n);
+                return (long)out_n;
+            }
+        }
+        if (parse_proc_fd_path(pathname, &probe_fd)) {
+            char vpath[64];
+            if (vfd_read(probe_fd, NULL, NULL, NULL, vpath, sizeof(vpath))) {
+                size_t n = strlen(vpath);
+                size_t out_n = n < bufsiz ? n : bufsiz;
+                if (buf && out_n > 0) memcpy(buf, vpath, out_n);
+                return (long)out_n;
+            }
+        }
+    }
     char self_fd_path[64];
     const char *raw_path = pathname;
     int raw_dirfd = dirfd;
@@ -1368,6 +1736,13 @@ static long handle_readlinkat(int dirfd, const char *pathname, char *buf, size_t
         if (strncmp(p, "/fd/", 4) == 0 && parse_proc_fd_path(pathname, &pre_fd_num)) {
             pid_t vp = current_vpid();
             if (vp > 0 && pid_val == (unsigned long long)vp) {
+                char vpath[64];
+                if (vfd_read(pre_fd_num, NULL, NULL, NULL, vpath, sizeof(vpath))) {
+                    size_t n = strlen(vpath);
+                    size_t out_n = n < bufsiz ? n : bufsiz;
+                    if (buf && out_n > 0) memcpy(buf, vpath, out_n);
+                    return (long)out_n;
+                }
                 snprintf(self_fd_path, sizeof(self_fd_path), "/proc/self/fd/%d", pre_fd_num);
                 raw_path = self_fd_path;
                 raw_dirfd = AT_FDCWD;
@@ -1611,7 +1986,18 @@ static void apply_det_stat(int dirfd, const char *pathname, int flags, struct st
     if (is_passthrough()) return;
     CNT(cnt_stat);
     char res[PATH_MAX];
-    bool resolved = resolve_stat_path(dirfd, pathname, flags, res, sizeof(res));
+    char vcanon[PATH_MAX];
+    int vc = pathname ? virtual_proc_canonical(dirfd, pathname, flags, vcanon, sizeof(vcanon)) : 0;
+    bool resolved;
+    if (vc > 0) {
+        resolved = true;
+        memcpy(res, vcanon, strlen(vcanon) + 1);
+    } else if (vc < 0) {
+        resolved = false;
+        res[0] = '\0';
+    } else {
+        resolved = resolve_stat_path(dirfd, pathname, flags, res, sizeof(res));
+    }
     uint64_t base_pino = g_fixed_ino ? 424242ULL
         : (resolved ? fnv1a_path_ino(res) : ((pathname && pathname[0] != '\0') ? fnv1a_path_ino(pathname) : 0));
     uint64_t def_ts = untouched_file_ns();
@@ -1658,7 +2044,18 @@ static void apply_det_statx(int dirfd, const char *pathname, int flags, struct s
     CNT(cnt_stat);
     uint64_t rdev = (uint64_t)makedev(sx->stx_dev_major, sx->stx_dev_minor);
     char res[PATH_MAX];
-    bool resolved = resolve_stat_path(dirfd, pathname, flags, res, sizeof(res));
+    char vcanon[PATH_MAX];
+    int vc = pathname ? virtual_proc_canonical(dirfd, pathname, flags, vcanon, sizeof(vcanon)) : 0;
+    bool resolved;
+    if (vc > 0) {
+        resolved = true;
+        memcpy(res, vcanon, strlen(vcanon) + 1);
+    } else if (vc < 0) {
+        resolved = false;
+        res[0] = '\0';
+    } else {
+        resolved = resolve_stat_path(dirfd, pathname, flags, res, sizeof(res));
+    }
     uint64_t base_pino = g_fixed_ino ? 424242ULL
         : (resolved ? fnv1a_path_ino(res) : ((pathname && pathname[0] != '\0') ? fnv1a_path_ino(pathname) : 0));
     uint64_t def_ts = untouched_file_ns();
@@ -1734,160 +2131,302 @@ typedef struct {
     size_t   total_len;
     size_t   pos;
     bool     active;
+    bool     task_dir_check;
+    bool     virtual_listing;
+    pid_t    task_tid;
+    uint32_t task_gen;
 } dir_sort_slot_t;
 
 #define MAX_DIR_SLOTS 256
 static dir_sort_slot_t g_dir_slots[MAX_DIR_SLOTS];
 static tear_spin_t g_dir_lk = 0;
 
+static void release_dir_slot_locked(dir_sort_slot_t *slot) {
+    if (!slot) return;
+    if (slot->buf) {
+        tear_raw_syscall6(SYS_munmap, (long)slot->buf, (long)slot->buf_cap, 0, 0, 0, 0);
+        slot->buf = NULL;
+        slot->buf_cap = 0;
+    }
+    slot->active = false;
+    slot->total_len = 0;
+    slot->pos = 0;
+    slot->task_dir_check = false;
+    slot->virtual_listing = false;
+    slot->task_tid = 0;
+    slot->task_gen = 0;
+}
+
 static void close_dir_slot(int fd) {
     spin_lock(&g_dir_lk);
     for (int i = 0; i < MAX_DIR_SLOTS; i++) {
         if (g_dir_slots[i].active && g_dir_slots[i].fd == fd) {
-            if (g_dir_slots[i].buf) {
-                tear_raw_syscall6(SYS_munmap, (long)g_dir_slots[i].buf, (long)g_dir_slots[i].buf_cap, 0, 0, 0, 0);
-                g_dir_slots[i].buf = NULL;
-                g_dir_slots[i].buf_cap = 0;
-            }
-            g_dir_slots[i].active = false;
+            release_dir_slot_locked(&g_dir_slots[i]);
         }
     }
     spin_unlock(&g_dir_lk);
 }
 
+static void close_dir_slots_in_range(unsigned int first, unsigned int last) {
+    if (first > last) return;
+    spin_lock(&g_dir_lk);
+    for (int i = 0; i < MAX_DIR_SLOTS; i++) {
+        if (!g_dir_slots[i].active) continue;
+        unsigned int f = (unsigned int)g_dir_slots[i].fd;
+        if (f >= first && f <= last) release_dir_slot_locked(&g_dir_slots[i]);
+    }
+    spin_unlock(&g_dir_lk);
+}
+
+static struct tear_dirent64 *append_synth_dirent(uint8_t *buf, size_t cap, size_t *used,
+                                                 struct tear_dirent64 **ents, size_t *nents,
+                                                 size_t max_ents, const char *name, unsigned char type) {
+    if (*nents >= max_ents) return NULL;
+    size_t nl = strlen(name);
+    size_t need = (offsetof(struct tear_dirent64, d_name) + nl + 1 + 7) & ~7ULL;
+    if (*used + need > cap) return NULL;
+    struct tear_dirent64 *vd = (struct tear_dirent64 *)(buf + *used);
+    memset(vd, 0, need);
+    vd->d_ino = 0;
+    vd->d_reclen = (unsigned short)need;
+    vd->d_type = type;
+    memcpy(vd->d_name, name, nl + 1);
+    if (ents) ents[*nents] = vd;
+    (*nents)++;
+    *used += need;
+    return vd;
+}
+
 static long handle_getdents64(int fd, void *dirp, size_t count) {
     if (!dirp || count == 0) return -EINVAL;
+    dir_sort_slot_t fallback_slot;
+    bool use_fallback_slot = false;
     spin_lock(&g_dir_lk);
     dir_sort_slot_t *slot = NULL;
     for (int i = 0; i < MAX_DIR_SLOTS; i++) {
         if (g_dir_slots[i].active && g_dir_slots[i].fd == fd) { slot = &g_dir_slots[i]; break; }
+    }
+    if (slot && slot->task_dir_check) {
+        uint32_t tgen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+        if (slot->task_gen != tgen || !virtual_tid_is_known(slot->task_tid)) {
+            release_dir_slot_locked(slot);
+            spin_unlock(&g_dir_lk);
+            return -ENOENT;
+        }
     }
     if (!slot) {
         for (int i = 0; i < MAX_DIR_SLOTS; i++) {
             if (!g_dir_slots[i].active) { slot = &g_dir_slots[i]; break; }
         }
         if (!slot) {
-            spin_unlock(&g_dir_lk);
-            return tear_raw_syscall6(SYS_getdents64, fd, (long)dirp, (long)count, 0, 0, 0);
-        }
-        // Slurp entire directory via kernel SYS_getdents64 into mmap buffer and sort by d_name!
-        size_t cap = 65536;
-        uint8_t *raw = (uint8_t *)tear_raw_syscall6(SYS_mmap, 0, (long)cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if ((long)raw < 0 && (long)raw >= -4095) {
-            spin_unlock(&g_dir_lk);
-            return tear_raw_syscall6(SYS_getdents64, fd, (long)dirp, (long)count, 0, 0, 0);
-        }
-        size_t len = 0;
-        for (;;) {
-            if (cap - len < 8192) {
-                size_t ncap = cap * 2;
-                uint8_t *nraw = (uint8_t *)tear_raw_syscall6(SYS_mmap, 0, (long)ncap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if ((long)nraw < 0 && (long)nraw >= -4095) break;
-                memcpy(nraw, raw, len);
-                tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
-                raw = nraw; cap = ncap;
+            bool is_virtual_task = false;
+            if (!is_passthrough()) {
+                virtual_fd_kind_t vk = VFD_NONE;
+                if (vfd_read(fd, &vk, NULL, NULL, NULL, 0) &&
+                    (vk == VFD_TASK_ROOT || vk == VFD_TASK_DIR)) {
+                    is_virtual_task = true;
+                }
             }
-            long n = tear_raw_syscall6(SYS_getdents64, fd, (long)(raw + len), (long)(cap - len), 0, 0, 0);
-            if (n < 0) {
-                tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
+            if (!is_virtual_task) {
                 spin_unlock(&g_dir_lk);
-                return n;
+                return tear_raw_syscall6(SYS_getdents64, fd, (long)dirp, (long)count, 0, 0, 0);
             }
-            if (n == 0) break;
-            len += (size_t)n;
+            memset(&fallback_slot, 0, sizeof(fallback_slot));
+            slot = &fallback_slot;
+            use_fallback_slot = true;
+        }
+        virtual_fd_kind_t vkind = VFD_NONE;
+        pid_t vtid = 0;
+        uint32_t vgen = 0;
+        char vpath[64];
+        bool has_vfd = (!is_passthrough() &&
+                        vfd_read(fd, &vkind, &vtid, &vgen, vpath, sizeof(vpath)));
+        bool virtual_listing = has_vfd && (vkind == VFD_TASK_ROOT || vkind == VFD_TASK_DIR);
+        uint8_t *raw = NULL;
+        size_t cap = 0;
+        size_t len = 0;
+        if (!virtual_listing) {
+            cap = 65536;
+            raw = (uint8_t *)tear_raw_syscall6(SYS_mmap, 0, (long)cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if ((long)raw < 0 && (long)raw >= -4095) {
+                spin_unlock(&g_dir_lk);
+                return tear_raw_syscall6(SYS_getdents64, fd, (long)dirp, (long)count, 0, 0, 0);
+            }
+            for (;;) {
+                if (cap - len < 8192) {
+                    size_t ncap = cap * 2;
+                    uint8_t *nraw = (uint8_t *)tear_raw_syscall6(SYS_mmap, 0, (long)ncap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if ((long)nraw < 0 && (long)nraw >= -4095) break;
+                    memcpy(nraw, raw, len);
+                    tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
+                    raw = nraw; cap = ncap;
+                }
+                long n = tear_raw_syscall6(SYS_getdents64, fd, (long)(raw + len), (long)(cap - len), 0, 0, 0);
+                if (n < 0) {
+                    tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
+                    spin_unlock(&g_dir_lk);
+                    return n;
+                }
+                if (n == 0) break;
+                len += (size_t)n;
+            }
+        }
+        if (has_vfd && vkind == VFD_TASK_DIR && vgen != __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE)) {
+            if (raw) tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
+            spin_unlock(&g_dir_lk);
+            return -ENOENT;
+        }
+        if (has_vfd && vkind == VFD_TASK_DIR && !virtual_tid_is_known(vtid)) {
+            if (raw) tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
+            spin_unlock(&g_dir_lk);
+            return -ENOENT;
         }
         struct stat dir_st;
         uint64_t dir_dev = 0;
         if (tear_raw_syscall6(SYS_fstat, fd, (long)&dir_st, 0, 0, 0, 0) == 0) dir_dev = (uint64_t)dir_st.st_dev;
         char dir_path[PATH_MAX];
         ssize_t dir_len = readlink_fd_raw(fd, dir_path, sizeof(dir_path));
+        if (dir_len < 0) { dir_path[0] = '\0'; dir_len = 0; }
+        else if ((size_t)dir_len >= sizeof(dir_path)) dir_len = (ssize_t)sizeof(dir_path) - 1;
+        dir_path[dir_len] = '\0';
         bool is_proc_root = (!is_passthrough() && dir_len == 5 && memcmp(dir_path, "/proc", 5) == 0);
+        bool legacy_task_root = (!has_vfd && !is_passthrough() && dir_len == 15 &&
+                                 memcmp(dir_path, "/proc/self/task", 15) == 0);
+        bool task_root = (has_vfd && vkind == VFD_TASK_ROOT) || legacy_task_root;
+        bool task_dir = (has_vfd && vkind == VFD_TASK_DIR);
 
-        // Synthesize virtual PID dirent64 entries if reading /proc
-        uint8_t vpid_buf[(TEAR_SHM_PID_MAP_LEN + 2) * 48];
-        size_t vpid_nents = 0;
-        size_t vpid_bytes = 0;
-        struct tear_dirent64 *vpid_ents[TEAR_SHM_PID_MAP_LEN + 2];
-        if (is_proc_root) {
-            uint32_t vpids[TEAR_SHM_PID_MAP_LEN + 2];
-            size_t nvp = 0;
-            pid_t self_vp = current_vpid();
-            if (self_vp > 0) vpids[nvp++] = (uint32_t)self_vp;
-            for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
-                tear_pid_map_u64_t u;
-                u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-                uint32_t vp = u.e.virt_pid;
-                uint32_t rp = u.e.real_pid;
-                if (vp == 0 || rp == 0) continue;
-                if (tear_raw_syscall6(SYS_kill, (pid_t)rp, 0, 0, 0, 0, 0) == -ESRCH) continue;
-                bool dup = false;
-                for (size_t k = 0; k < nvp; k++) { if (vpids[k] == vp) { dup = true; break; } }
-                if (!dup && nvp < TEAR_SHM_PID_MAP_LEN + 2) vpids[nvp++] = vp;
+        uint8_t *synth = NULL;
+        size_t synth_cap = 0;
+        size_t synth_len = 0;
+        size_t synth_nents = 0;
+        struct tear_dirent64 *synth_ents[MAX_TRACKED_VTIDS + 16];
+        if (is_proc_root || task_root || task_dir) {
+            synth_cap = ((MAX_TRACKED_VTIDS + 32) * 32 + 4095u) & ~(size_t)4095u;
+            synth = (uint8_t *)tear_raw_syscall6(SYS_mmap, 0, (long)synth_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if ((long)synth < 0 && (long)synth >= -4095) {
+                if (raw) tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
+                spin_unlock(&g_dir_lk);
+                return -ENOMEM;
             }
-            for (size_t k = 0; k < nvp; k++) {
-                struct tear_dirent64 *vd = (struct tear_dirent64 *)(vpid_buf + vpid_bytes);
-                char nbuf[24];
-                size_t nl = fmt_u64_dec((uint64_t)vpids[k], nbuf);
-                nbuf[nl] = '\0';
-                unsigned short rl = (unsigned short)((offsetof(struct tear_dirent64, d_name) + nl + 1 + 7) & ~7ULL);
-                if (vpid_bytes + rl > sizeof(vpid_buf)) break;
-                memset(vd, 0, rl);
-                vd->d_ino = 0;
-                vd->d_reclen = rl;
-                vd->d_type = DT_DIR;
-                memcpy(vd->d_name, nbuf, nl + 1);
-                vpid_ents[vpid_nents++] = vd;
-                vpid_bytes += rl;
-            }
-        }
-
-        // Count entries (skipping raw host numeric PIDs when reading /proc)
-        size_t nents = vpid_nents, off = 0;
-        while (off < len) {
-            struct tear_dirent64 *d = (struct tear_dirent64 *)(raw + off);
-            if (d->d_reclen == 0) break;
-            bool skip = false;
-            if (is_proc_root && d->d_name[0] >= '0' && d->d_name[0] <= '9') {
-                skip = true;
-                for (const char *q = d->d_name; *q; q++) {
-                    if (*q < '0' || *q > '9') { skip = false; break; }
+            if (is_proc_root) {
+                uint32_t vpids[TEAR_SHM_PID_MAP_LEN + 2];
+                size_t nvp = 0;
+                pid_t self_vp = current_vpid();
+                if (self_vp > 0) vpids[nvp++] = (uint32_t)self_vp;
+                for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+                    tear_pid_map_u64_t u;
+                    u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+                    uint32_t vp = u.e.virt_pid;
+                    uint32_t rp = u.e.real_pid;
+                    if (vp == 0 || rp == 0) continue;
+                    if (tear_raw_syscall6(SYS_kill, (pid_t)rp, 0, 0, 0, 0, 0) == -ESRCH) continue;
+                    bool dup = false;
+                    for (size_t k = 0; k < nvp; k++) { if (vpids[k] == vp) { dup = true; break; } }
+                    if (!dup && nvp < TEAR_SHM_PID_MAP_LEN + 2) vpids[nvp++] = vp;
+                }
+                for (size_t k = 0; k < nvp; k++) {
+                    char nbuf[24];
+                    fmt_u64_dec((uint64_t)vpids[k], nbuf);
+                    append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                        MAX_TRACKED_VTIDS + 16, nbuf, DT_DIR);
+                }
+            } else if (task_root) {
+                append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                    MAX_TRACKED_VTIDS + 16, ".", DT_DIR);
+                append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                    MAX_TRACKED_VTIDS + 16, "..", DT_DIR);
+                pid_t main_vp = current_vpid();
+                uint32_t vtids[MAX_TRACKED_VTIDS];
+                size_t nvt = vtid_table_live_for_process(vtids, MAX_TRACKED_VTIDS);
+                if (main_vp > 0) {
+                    char nbuf[24];
+                    fmt_u64_dec((uint64_t)main_vp, nbuf);
+                    append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                        MAX_TRACKED_VTIDS + 16, nbuf, DT_DIR);
+                }
+                for (size_t k = 0; k < nvt; k++) {
+                    if (vtids[k] == 0 || (main_vp > 0 && vtids[k] == (uint32_t)main_vp)) continue;
+                    char nbuf[24];
+                    fmt_u64_dec((uint64_t)vtids[k], nbuf);
+                    append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                        MAX_TRACKED_VTIDS + 16, nbuf, DT_DIR);
+                }
+            } else if (task_dir) {
+                append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                    MAX_TRACKED_VTIDS + 16, ".", DT_DIR);
+                append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                    MAX_TRACKED_VTIDS + 16, "..", DT_DIR);
+                static const char *leaves[] = { "comm", "environ", "stat", "statm", "status" };
+                for (size_t k = 0; k < sizeof(leaves) / sizeof(leaves[0]); k++) {
+                    append_synth_dirent(synth, synth_cap, &synth_len, synth_ents, &synth_nents,
+                                        MAX_TRACKED_VTIDS + 16, leaves[k], DT_REG);
                 }
             }
-            if (!skip) nents++;
-            off += d->d_reclen;
         }
-        // Allocate pointer array + sorted output buffer
+
+        size_t nents = synth_nents, off = 0;
+        if (raw) {
+            while (off < len) {
+                struct tear_dirent64 *d = (struct tear_dirent64 *)(raw + off);
+                if (d->d_reclen == 0) break;
+                bool skip = false;
+                if (is_proc_root && d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    skip = true;
+                    for (const char *q = d->d_name; *q; q++) {
+                        if (*q < '0' || *q > '9') { skip = false; break; }
+                    }
+                }
+                if (task_root && (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0)) skip = true;
+                if (task_root && d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    skip = true;
+                    for (const char *q = d->d_name; *q; q++) {
+                        if (*q < '0' || *q > '9') { skip = false; break; }
+                    }
+                }
+                if (!skip) nents++;
+                off += d->d_reclen;
+            }
+        }
         size_t ptr_bytes = (nents ? nents : 1) * sizeof(struct tear_dirent64 *);
-        size_t out_cap = ((len + vpid_bytes + 4095) & ~4095ULL);
+        size_t out_cap = ((len + synth_len + 4095) & ~4095ULL);
         if (out_cap == 0) out_cap = 4096;
         size_t ptr_cap = (ptr_bytes + 4095) & ~4095ULL;
         struct tear_dirent64 **ptrs = (struct tear_dirent64 **)tear_raw_syscall6(SYS_mmap, 0, (long)ptr_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         uint8_t *sorted = (uint8_t *)tear_raw_syscall6(SYS_mmap, 0, (long)out_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (((long)ptrs < 0 && (long)ptrs >= -4095) || ((long)sorted < 0 && (long)sorted >= -4095)) {
-            tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
+            if (synth) tear_raw_syscall6(SYS_munmap, (long)synth, (long)synth_cap, 0, 0, 0, 0);
+            if (raw) tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
             spin_unlock(&g_dir_lk);
             return -ENOMEM;
         }
         size_t pi = 0;
-        for (size_t k = 0; k < vpid_nents; k++) {
-            ptrs[pi++] = vpid_ents[k];
+        for (size_t k = 0; k < synth_nents && pi < nents; k++) {
+            ptrs[pi++] = synth_ents[k];
         }
-        off = 0;
-        while (off < len && pi < nents) {
-            struct tear_dirent64 *d = (struct tear_dirent64 *)(raw + off);
-            if (d->d_reclen == 0) break;
-            bool skip = false;
-            if (is_proc_root && d->d_name[0] >= '0' && d->d_name[0] <= '9') {
-                skip = true;
-                for (const char *q = d->d_name; *q; q++) {
-                    if (*q < '0' || *q > '9') { skip = false; break; }
+        if (raw) {
+            off = 0;
+            while (off < len && pi < nents) {
+                struct tear_dirent64 *d = (struct tear_dirent64 *)(raw + off);
+                if (d->d_reclen == 0) break;
+                bool skip = false;
+                if (is_proc_root && d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    skip = true;
+                    for (const char *q = d->d_name; *q; q++) {
+                        if (*q < '0' || *q > '9') { skip = false; break; }
+                    }
                 }
+                if (task_root && (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0)) skip = true;
+                if (task_root && d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    skip = true;
+                    for (const char *q = d->d_name; *q; q++) {
+                        if (*q < '0' || *q > '9') { skip = false; break; }
+                    }
+                }
+                if (!skip) ptrs[pi++] = d;
+                off += d->d_reclen;
             }
-            if (!skip) ptrs[pi++] = d;
-            off += d->d_reclen;
         }
         nents = pi;
-        // Shell sort by d_name (O(N log^2 N), zero recursion, zero libc calls!)
         for (size_t gap = nents / 2; gap > 0; gap /= 2) {
             for (size_t i = gap; i < nents; i++) {
                 struct tear_dirent64 *tmp = ptrs[i];
@@ -1910,16 +2449,27 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
                 pino = 424242ULL;
             } else if (dir_len > 0) {
                 char entry_path[PATH_MAX];
-                size_t bl = (size_t)dir_len;
-                if (bl >= sizeof(entry_path) - 2) bl = sizeof(entry_path) - 2;
-                memcpy(entry_path, dir_path, bl);
-                if (bl > 0 && entry_path[bl - 1] != '/') entry_path[bl++] = '/';
-                size_t nl = strlen(dst->d_name);
-                size_t avail = sizeof(entry_path) - 1 - bl;
-                if (nl > avail) nl = avail;
-                memcpy(entry_path + bl, dst->d_name, nl);
-                entry_path[bl + nl] = '\0';
-                normalize_path_inplace(entry_path);
+                bool proc_self_entry = false;
+                if (is_proc_root && dst->d_name[0] >= '0' && dst->d_name[0] <= '9') {
+                    pid_t num = 0;
+                    if (parse_pid_digits(dst->d_name, strlen(dst->d_name), &num) && num == current_vpid()) {
+                        proc_self_entry = true;
+                    }
+                }
+                if (proc_self_entry) {
+                    snprintf(entry_path, sizeof(entry_path), "/proc/self");
+                } else {
+                    size_t bl = (size_t)dir_len;
+                    if (bl >= sizeof(entry_path) - 2) bl = sizeof(entry_path) - 2;
+                    memcpy(entry_path, dir_path, bl);
+                    if (bl > 0 && entry_path[bl - 1] != '/') entry_path[bl++] = '/';
+                    size_t nl = strlen(dst->d_name);
+                    size_t avail = sizeof(entry_path) - 1 - bl;
+                    if (nl > avail) nl = avail;
+                    memcpy(entry_path + bl, dst->d_name, nl);
+                    entry_path[bl + nl] = '\0';
+                    normalize_path_inplace(entry_path);
+                }
                 pino = fnv1a_path_ino(entry_path);
             }
             if (g_fixed_ino) {
@@ -1952,18 +2502,28 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
             dst->d_off = (int64_t)out_pos;
         }
         tear_raw_syscall6(SYS_munmap, (long)ptrs, (long)ptr_cap, 0, 0, 0, 0);
-        tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
+        if (synth) tear_raw_syscall6(SYS_munmap, (long)synth, (long)synth_cap, 0, 0, 0, 0);
+        if (raw) tear_raw_syscall6(SYS_munmap, (long)raw, (long)cap, 0, 0, 0, 0);
 
         slot->fd = fd;
         slot->buf = sorted;
         slot->buf_cap = out_cap;
         slot->total_len = out_pos;
         slot->pos = 0;
+        slot->task_dir_check = task_dir;
+        slot->task_tid = task_dir ? vtid : 0;
+        slot->task_gen = task_dir ? vgen : 0;
+        slot->virtual_listing = task_root || task_dir;
+        if (slot->virtual_listing) {
+            uint32_t saved_pos = vfd_dir_get_pos(fd);
+            if (saved_pos <= out_pos) slot->pos = saved_pos;
+        }
         slot->active = true;
         CNT(cnt_readdir_sorted);
     }
 
     if (slot->pos >= slot->total_len) {
+        if (use_fallback_slot) release_dir_slot_locked(slot);
         spin_unlock(&g_dir_lk);
         return 0; // EOF
     }
@@ -1971,13 +2531,19 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
     while (slot->pos < slot->total_len) {
         struct tear_dirent64 *d = (struct tear_dirent64 *)(slot->buf + slot->pos);
         if (copied + d->d_reclen > count) {
-            if (copied == 0) { spin_unlock(&g_dir_lk); return -EINVAL; }
+            if (copied == 0) {
+                if (use_fallback_slot) release_dir_slot_locked(slot);
+                spin_unlock(&g_dir_lk);
+                return -EINVAL;
+            }
             break;
         }
         memcpy((uint8_t *)dirp + copied, d, d->d_reclen);
         copied += d->d_reclen;
         slot->pos += d->d_reclen;
     }
+    if (slot->virtual_listing) vfd_dir_set_pos(fd, (uint32_t)slot->pos);
+    if (use_fallback_slot) release_dir_slot_locked(slot);
     spin_unlock(&g_dir_lk);
     return (long)copied;
 }
@@ -1989,6 +2555,7 @@ static pid_t current_vppid(void);
 static int make_det_memfd(const char *tag, const void *data, size_t len) {
     int fd = (int)tear_raw_syscall6(SYS_memfd_create, (long)tag, 1 /* MFD_CLOEXEC */, 0, 0, 0, 0);
     if (fd >= 0) {
+        vfd_clear(fd);
         if (len > 0) tear_raw_syscall6(SYS_write, fd, (long)data, (long)len, 0, 0, 0);
         tear_raw_syscall6(SYS_lseek, fd, 0, SEEK_SET, 0, 0, 0);
     }
@@ -2080,11 +2647,477 @@ static int make_filtered_environ_memfd(void) {
     return mfd;
 }
 
+static bool parse_pid_digits(const char *s, size_t n, pid_t *out) {
+    if (!s || n == 0 || n > 10) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (uint64_t)(s[i] - '0');
+        if (v > 0x7fffffffULL) return false;
+    }
+    if (v == 0 || !out) return false;
+    *out = (pid_t)v;
+    return true;
+}
+
+static vleaf_t vleaf_from_name(const char *s, size_t n) {
+    if (!s) return VLEAF_NONE;
+    if (n == 4 && memcmp(s, "stat", 4) == 0) return VLEAF_STAT;
+    if (n == 6 && memcmp(s, "status", 6) == 0) return VLEAF_STATUS;
+    if (n == 5 && memcmp(s, "statm", 5) == 0) return VLEAF_STATM;
+    if (n == 4 && memcmp(s, "comm", 4) == 0) return VLEAF_COMM;
+    if (n == 7 && memcmp(s, "environ", 7) == 0) return VLEAF_ENVIRON;
+    return VLEAF_NONE;
+}
+
+static const char *vleaf_name(vleaf_t leaf) {
+    switch (leaf) {
+        case VLEAF_STAT: return "stat";
+        case VLEAF_STATUS: return "status";
+        case VLEAF_STATM: return "statm";
+        case VLEAF_COMM: return "comm";
+        case VLEAF_ENVIRON: return "environ";
+        default: return "";
+    }
+}
+
+static bool path_starts_proc(const char *path) {
+    if (!path || path[0] != '/') return false;
+    if (strncmp(path + 1, "proc", 4) != 0) return false;
+    return path[5] == '\0' || path[5] == '/';
+}
+
+static bool path_mentions_proc(const char *path) {
+    if (!path) return false;
+    const char *p = path;
+    while (*p == '/') p++;
+    if (strncmp(p, "proc", 4) != 0) return false;
+    return p[4] == '\0' || p[4] == '/';
+}
+
+static int normalize_path_lexical(const char *path, char *out, size_t out_cap, bool *had_bad) {
+    if (!path || path[0] != '/') return 0;
+    if (out_cap < 2) return -ENAMETOOLONG;
+    *had_bad = false;
+    size_t len = 0;
+    out[len++] = '/';
+    out[len] = '\0';
+    const char *p = path;
+    while (*p) {
+        const char *slash_start = p;
+        while (*p == '/') p++;
+        size_t slashes = (size_t)(p - slash_start);
+        if (slashes > 1) *had_bad = true;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t clen = (size_t)(p - start);
+        if (clen == 1 && start[0] == '.') {
+            *had_bad = true;
+            continue;
+        }
+        if (clen == 2 && start[0] == '.' && start[1] == '.') {
+            *had_bad = true;
+            while (len > 1 && out[len - 1] != '/') len--;
+            if (len > 1) len--;
+            out[len] = '\0';
+            continue;
+        }
+        if (len + (len > 1 ? 1 : 0) + clen >= out_cap) return -ENAMETOOLONG;
+        if (len > 1) out[len++] = '/';
+        memcpy(out + len, start, clen);
+        len += clen;
+        out[len] = '\0';
+    }
+    return 1;
+}
+
+static bool base_path_for_dirfd(int dirfd, char *out, size_t cap) {
+    if (dirfd == AT_FDCWD) {
+        long r = tear_raw_syscall6(SYS_getcwd, (long)out, (long)cap, 0, 0, 0, 0);
+        return r > 1;
+    }
+    if (dirfd < 0) return false;
+    char vpath[64];
+    if (!is_passthrough() && vfd_read(dirfd, NULL, NULL, NULL, vpath, sizeof(vpath))) {
+        size_t n = strlen(vpath);
+        if (n >= cap) return false;
+        memcpy(out, vpath, n + 1);
+        return true;
+    }
+    return readlink_fd_raw(dirfd, out, cap) > 0;
+}
+
+static size_t split_proc_components(const char *norm, const char **comp, size_t *clen, size_t maxc) {
+    const char *p = norm;
+    if (strncmp(p, "/proc", 5) != 0) return 0;
+    p += 5;
+    size_t n = 0;
+    while (*p) {
+        if (*p == '/') { p++; continue; }
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        if (n < maxc) {
+            comp[n] = start;
+            clen[n] = (size_t)(p - start);
+        }
+        n++;
+    }
+    return n;
+}
+
+static int classify_task_subtree(const char **comp, const size_t *clen, size_t ncomp,
+                                 size_t task_idx, vpath_t *out) {
+    size_t i = task_idx + 1;
+    if (i == ncomp) {
+        out->kind = VP_TASK_ROOT;
+        snprintf(out->canon, sizeof(out->canon), "/proc/self/task");
+        return 1;
+    }
+    if (ncomp > i + 2) return -ENOENT;
+    pid_t tid = 0;
+    if (!parse_pid_digits(comp[i], clen[i], &tid)) return -ENOENT;
+    if (!virtual_tid_is_known(tid)) return -ENOENT;
+    i++;
+    if (i == ncomp) {
+        out->kind = VP_TASK_DIR;
+        out->tid = tid;
+        snprintf(out->canon, sizeof(out->canon), "/proc/self/task/%d", (int)tid);
+        return 1;
+    }
+    vleaf_t leaf = vleaf_from_name(comp[i], clen[i]);
+    if (leaf == VLEAF_NONE) return -ENOENT;
+    out->kind = VP_TASK_LEAF;
+    out->leaf = leaf;
+    out->tid = tid;
+    snprintf(out->canon, sizeof(out->canon), "/proc/self/task/%d/%s",
+             (int)tid, vleaf_name(leaf));
+    return 1;
+}
+
+static int classify_virtual_proc_path(const char *norm, bool follow_final, vpath_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->kind = VP_NONE;
+    if (strcmp(norm, "/proc") == 0) return 0;
+    const char *comp[12];
+    size_t clen[12];
+    size_t ncomp = split_proc_components(norm, comp, clen, 12);
+    if (ncomp == 0 || ncomp > 12) return 0;
+    if (clen[0] == 4 && memcmp(comp[0], "self", 4) == 0) {
+        if (ncomp == 1) {
+            if (follow_final) {
+                out->kind = VP_PROC_DIR;
+                snprintf(out->canon, sizeof(out->canon), "/proc/self");
+            } else {
+                out->kind = VP_SELF_LINK;
+                snprintf(out->canon, sizeof(out->canon), "/proc/self");
+            }
+            return 1;
+        }
+        if (clen[1] == 4 && memcmp(comp[1], "task", 4) == 0) {
+            return classify_task_subtree(comp, clen, ncomp, 1, out);
+        }
+        if (ncomp == 2) {
+            vleaf_t leaf = vleaf_from_name(comp[1], clen[1]);
+            if (leaf != VLEAF_NONE) {
+                out->kind = VP_PROC_LEAF;
+                out->leaf = leaf;
+                out->tid = current_vpid();
+                snprintf(out->canon, sizeof(out->canon), "/proc/self/%s", vleaf_name(leaf));
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (clen[0] == 11 && memcmp(comp[0], "thread-self", 11) == 0) {
+        if (ncomp == 1) {
+            if (!follow_final) {
+                out->kind = VP_THREAD_SELF_LINK;
+                snprintf(out->canon, sizeof(out->canon), "/proc/thread-self");
+                return 1;
+            }
+            pid_t tid = current_vtid();
+            out->kind = VP_TASK_DIR;
+            out->tid = tid;
+            snprintf(out->canon, sizeof(out->canon), "/proc/self/task/%d", (int)tid);
+            return 1;
+        }
+        if (ncomp == 2) {
+            vleaf_t leaf = vleaf_from_name(comp[1], clen[1]);
+            if (leaf == VLEAF_NONE) return -ENOENT;
+            pid_t tid = current_vtid();
+            out->kind = VP_TASK_LEAF;
+            out->leaf = leaf;
+            out->tid = tid;
+            snprintf(out->canon, sizeof(out->canon), "/proc/self/task/%d/%s",
+                     (int)tid, vleaf_name(leaf));
+            return 1;
+        }
+        return -ENOENT;
+    }
+    if (clen[0] > 0 && comp[0][0] >= '0' && comp[0][0] <= '9') {
+        pid_t num = 0;
+        if (!parse_pid_digits(comp[0], clen[0], &num)) return 0;
+        if (num != current_vpid()) return 0;
+        if (ncomp == 1) {
+            out->kind = VP_PROC_DIR;
+            snprintf(out->canon, sizeof(out->canon), "/proc/self");
+            return 1;
+        }
+        if (clen[1] == 4 && memcmp(comp[1], "task", 4) == 0) {
+            return classify_task_subtree(comp, clen, ncomp, 1, out);
+        }
+        if (ncomp == 2) {
+            vleaf_t leaf = vleaf_from_name(comp[1], clen[1]);
+            if (leaf != VLEAF_NONE) {
+                out->kind = VP_PROC_LEAF;
+                out->leaf = leaf;
+                out->tid = current_vpid();
+                snprintf(out->canon, sizeof(out->canon), "/proc/self/%s", vleaf_name(leaf));
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int resolve_vproc_path(int dirfd, const char *pathname, bool follow_final, vpath_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->kind = VP_NONE;
+    if (is_passthrough() || !g_shm || !pathname || pathname[0] == '\0') return 0;
+    bool trailing_slash = pathname[strlen(pathname) - 1] == '/';
+    char raw_norm[PATH_MAX];
+    bool had_bad = false;
+    bool raw_proc_like = false;
+    char base_norm[PATH_MAX];
+    bool have_base = false;
+    if (pathname[0] == '/') {
+        int vr = normalize_path_lexical(pathname, raw_norm, sizeof(raw_norm), &had_bad);
+        if (vr < 0 && pathname[0] == '/' && strstr(pathname, "proc") != NULL) return vr;
+        if (vr > 0) raw_proc_like = path_mentions_proc(pathname) || path_starts_proc(raw_norm);
+        else raw_norm[0] = '\0';
+    } else {
+        char base[PATH_MAX];
+        if (!base_path_for_dirfd(dirfd, base, sizeof(base))) return 0;
+        int bvr = normalize_path_lexical(base, base_norm, sizeof(base_norm), &have_base);
+        if (bvr <= 0) {
+            if (bvr < 0 && strstr(pathname, "proc") != NULL) return bvr;
+            return 0;
+        }
+        have_base = true;
+        size_t bl = strlen(base_norm);
+        size_t pl = strlen(pathname);
+        if (bl + 1 + pl >= sizeof(raw_norm)) return -ENAMETOOLONG;
+        char joined[PATH_MAX];
+        memcpy(joined, base_norm, bl);
+        joined[bl++] = '/';
+        memcpy(joined + bl, pathname, pl + 1);
+        int vr = normalize_path_lexical(joined, raw_norm, sizeof(raw_norm), &had_bad);
+        if (vr < 0) return vr;
+        raw_proc_like = path_starts_proc(base_norm) || path_starts_proc(raw_norm);
+    }
+    char norm[PATH_MAX];
+    bool resolved;
+    if (pathname[0] == '/') {
+        resolved = resolve_path_symlinks(NULL, 0, pathname, follow_final, norm, sizeof(norm));
+    } else {
+        size_t blen = strlen(base_norm);
+        resolved = have_base &&
+            resolve_path_symlinks(base_norm, blen, pathname, follow_final, norm, sizeof(norm));
+    }
+    if (!resolved) {
+        if (raw_proc_like || (raw_norm[0] && path_starts_proc(raw_norm))) return -ENOENT;
+        return 0;
+    }
+    bool proc_like = raw_proc_like || path_starts_proc(norm);
+    if (!proc_like) return 0;
+    if (had_bad) return -ENOENT;
+    int cr = classify_virtual_proc_path(norm, follow_final, out);
+    if (cr < 0) return cr;
+    if (cr == 0) {
+        out->kind = VP_NONE;
+        return 0;
+    }
+    if (trailing_slash && (out->kind == VP_TASK_LEAF || out->kind == VP_PROC_LEAF)) {
+        out->kind = VP_NONE;
+        return -ENOTDIR;
+    }
+    switch (out->kind) {
+        case VP_PROC_DIR: snprintf(out->raw, sizeof(out->raw), "/proc/self/."); break;
+        case VP_TASK_ROOT: snprintf(out->raw, sizeof(out->raw), "/proc/self/task"); break;
+        case VP_TASK_DIR: snprintf(out->raw, sizeof(out->raw), "/proc/self/task"); break;
+        case VP_TASK_LEAF:
+            snprintf(out->raw, sizeof(out->raw), "/proc/self/%s", vleaf_name(out->leaf));
+            break;
+        case VP_PROC_LEAF:
+            snprintf(out->raw, sizeof(out->raw), "/proc/self/%s", vleaf_name(out->leaf));
+            break;
+        case VP_SELF_LINK: snprintf(out->raw, sizeof(out->raw), "/proc/self"); break;
+        case VP_THREAD_SELF_LINK: snprintf(out->raw, sizeof(out->raw), "/proc/thread-self"); break;
+        default: break;
+    }
+    return 1;
+}
+
+static int make_proc_stat_file(pid_t pid_field, pid_t vp, pid_t vpp) {
+    long g = det_getpgid(vp);
+    long s = det_getsid(vp);
+    pid_t pgrp = g >= 0 ? (pid_t)g : vp;
+    pid_t sess = s >= 0 ? (pid_t)s : vp;
+    char pstat[256];
+    int pn = snprintf(pstat, sizeof(pstat),
+        "%d (tear-host) R %d %d %d 0 -1 4194304 100 0 0 0 1 1 0 0 20 0 1 0 100 67108864 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+        (int)pid_field, (int)vpp, (int)pgrp, (int)sess);
+    return make_det_memfd("tear_pstat", pstat, (size_t)pn);
+}
+
+static int make_proc_statm_file(void) {
+    static const char statm[] = "16384 4096 1024 128 0 2048 0\n";
+    return make_det_memfd("tear_statm", statm, sizeof(statm) - 1);
+}
+
+static int make_proc_comm_file(void) {
+    static const char comm_txt[] = "tear-host\n";
+    return make_det_memfd("tear_pcomm", comm_txt, sizeof(comm_txt) - 1);
+}
+
+static int make_proc_status_file(pid_t tid, pid_t vp, pid_t vpp, bool with_ids) {
+    char status_txt[512];
+    int sn;
+    if (with_ids) {
+        sn = snprintf(status_txt, sizeof(status_txt),
+            "Name:\ttear-host\n"
+            "State:\tR (running)\n"
+            "Tgid:\t%d\n"
+            "Pid:\t%d\n"
+            "PPid:\t%d\n"
+            "Uid:\t1000\t1000\t1000\t1000\n"
+            "Gid:\t1000\t1000\t1000\t1000\n"
+            "VmPeak:\t   65536 kB\n"
+            "VmSize:\t   65536 kB\n"
+            "VmHWM:\t   16384 kB\n"
+            "VmRSS:\t   16384 kB\n"
+            "RssAnon:\t   12288 kB\n"
+            "RssFile:\t    4096 kB\n"
+            "RssShmem:\t       0 kB\n"
+            "VmData:\t    8192 kB\n"
+            "VmStk:\t     132 kB\n"
+            "VmExe:\t     512 kB\n"
+            "VmLib:\t    4096 kB\n"
+            "Threads:\t1\n",
+            (int)vp, (int)tid, (int)vpp);
+    } else {
+        sn = snprintf(status_txt, sizeof(status_txt),
+            "Name:\ttear-host\n"
+            "State:\tR (running)\n"
+            "Tgid:\t%d\n"
+            "Pid:\t%d\n"
+            "PPid:\t%d\n"
+            "VmPeak:\t   65536 kB\n"
+            "VmSize:\t   65536 kB\n"
+            "VmHWM:\t   16384 kB\n"
+            "VmRSS:\t   16384 kB\n"
+            "Threads:\t1\n",
+            (int)vp, (int)tid, (int)vpp);
+    }
+    return make_det_memfd("tear_status", status_txt, (size_t)sn);
+}
+
+static int make_vleaf_fd(vleaf_t leaf, pid_t tid, pid_t vp, pid_t vpp, bool *matched) {
+    *matched = true;
+    switch (leaf) {
+        case VLEAF_STAT: return make_proc_stat_file(tid, vp, vpp);
+        case VLEAF_STATUS: return make_proc_status_file(tid, vp, vpp, true);
+        case VLEAF_STATM: return make_proc_statm_file();
+        case VLEAF_COMM: return make_proc_comm_file();
+        case VLEAF_ENVIRON: return make_filtered_environ_memfd();
+        default: *matched = false; return 0;
+    }
+}
+
+static int virtual_proc_stat_path(int dirfd, const char *pathname, int flags,
+                                  char *raw_out, size_t raw_cap) {
+    bool follow = !(flags & AT_SYMLINK_NOFOLLOW);
+    vpath_t vp;
+    int r = resolve_vproc_path(dirfd, pathname, follow, &vp);
+    if (r < 0) return r;
+    if (r == 0) return 0;
+    if (vp.kind == VP_SELF_LINK || vp.kind == VP_THREAD_SELF_LINK) {
+        if (strlen(vp.raw) >= raw_cap) return -ENAMETOOLONG;
+        strcpy(raw_out, vp.raw);
+        return 1;
+    }
+    if (!vp.raw[0]) return -ENOENT;
+    if (strlen(vp.raw) >= raw_cap) return -ENAMETOOLONG;
+    strcpy(raw_out, vp.raw);
+    return 1;
+}
+
+static int virtual_proc_canonical(int dirfd, const char *pathname, int flags,
+                                  char *out, size_t out_cap) {
+    if (!pathname) return 0;
+    bool follow = !(flags & AT_SYMLINK_NOFOLLOW);
+    vpath_t vp;
+    int r = resolve_vproc_path(dirfd, pathname, follow, &vp);
+    if (r < 0) return r;
+    if (r == 0 || vp.kind == VP_NONE || !vp.canon[0]) return 0;
+    if (strlen(vp.canon) >= out_cap) return -ENAMETOOLONG;
+    strcpy(out, vp.canon);
+    return 1;
+}
+
+static int virtual_proc_open(int dfd, const char *pathname, int flags, mode_t mode, int *out_fd) {
+    bool follow = !(flags & O_NOFOLLOW);
+    vpath_t vp;
+    int r = resolve_vproc_path(dfd, pathname, follow, &vp);
+    if (r < 0) return r;
+    if (r == 0) return 0;
+    if (vp.kind == VP_SELF_LINK || vp.kind == VP_THREAD_SELF_LINK) return -ELOOP;
+    pid_t vp_id = current_vpid();
+    pid_t vpp = current_vppid();
+    uint32_t gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    if (vp.kind == VP_PROC_DIR || vp.kind == VP_TASK_ROOT || vp.kind == VP_TASK_DIR) {
+        if (vp.kind == VP_TASK_DIR && !virtual_tid_is_known(vp.tid)) return -ENOENT;
+        long fd = tear_raw_syscall6(SYS_openat, AT_FDCWD, (long)vp.raw, flags, mode, 0, 0);
+        if (fd >= 0) {
+            virtual_fd_kind_t vk = vp.kind == VP_PROC_DIR ? VFD_PROC_DIR :
+                                   vp.kind == VP_TASK_ROOT ? VFD_TASK_ROOT : VFD_TASK_DIR;
+            if (!vfd_write((int)fd, vk, vp.tid, gen, vp.canon)) {
+                tear_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+                fd = -ENOMEM;
+            }
+        }
+        *out_fd = (int)fd;
+        return 1;
+    }
+    if (vp.kind == VP_TASK_LEAF || vp.kind == VP_PROC_LEAF) {
+        if (flags & O_DIRECTORY) return -ENOTDIR;
+        pid_t tid = vp.kind == VP_TASK_LEAF ? vp.tid : vp_id;
+        bool matched = false;
+        int fd = make_vleaf_fd(vp.leaf, tid, vp_id, vpp, &matched);
+        if (!matched) return -ENOENT;
+        if (fd >= 0 && !vfd_write(fd, VFD_LEAF, vp.tid, gen, vp.canon)) {
+            tear_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+            fd = -ENOMEM;
+        }
+        *out_fd = fd;
+        return 1;
+    }
+    return -ENOENT;
+}
+
 static int intercept_special_open(int dfd, const char *pathname, int flags, mode_t mode) {
     if (is_passthrough()) {
         return (int)tear_raw_syscall6(SYS_openat, dfd, (long)pathname, flags, mode, 0, 0);
     }
     if (!pathname) return -2; // pass through
+    {
+        int vfd = -1;
+        int vr = virtual_proc_open(dfd, pathname, flags, mode, &vfd);
+        if (vr < 0) return vr;
+        if (vr > 0) return vfd;
+    }
     if (strcmp(pathname, "/dev/urandom") == 0 || strcmp(pathname, "/dev/random") == 0) {
         // 64 KiB memfd for raw SYS_read callers (like SQLite), PLUS set_randfd(fd) so libc read() streams unlimited bytes!
         uint8_t buf[16384];
@@ -2165,11 +3198,7 @@ static int intercept_special_open(int dfd, const char *pathname, int flags, mode
     }
     if (strcmp(pathname, "/proc/self/stat") == 0) {
         pid_t vp = current_vpid(), vpp = current_vppid();
-        char pstat[256];
-        int pn = snprintf(pstat, sizeof(pstat),
-            "%d (tear-host) R %d %d %d 0 -1 4194304 100 0 0 0 1 1 0 0 20 0 1 0 100 67108864 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-            (int)vp, (int)vpp, (int)vp, (int)vp);
-        return make_det_memfd("tear_pstat", pstat, (size_t)pn);
+        return make_proc_stat_file(vp, vp, vpp);
     }
     if (strcmp(pathname, "/proc/self/statm") == 0) {
         static const char statm[] = "16384 4096 1024 128 0 2048 0\n";
@@ -2209,11 +3238,7 @@ static int intercept_special_open(int dfd, const char *pathname, int flags, mode
         }
         if (slash && strcmp(slash, "/stat") == 0) {
             pid_t vp = current_vpid(), vpp = current_vppid();
-            char pstat[256];
-            int pn = snprintf(pstat, sizeof(pstat),
-                "%d (tear-host) R %d %d %d 0 -1 4194304 100 0 0 0 1 1 0 0 20 0 1 0 100 67108864 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                (int)vp, (int)vpp, (int)vp, (int)vp);
-            return make_det_memfd("tear_pstat", pstat, (size_t)pn);
+            return make_proc_stat_file(vp, vp, vpp);
         }
         if (slash && strcmp(slash, "/statm") == 0) {
             static const char statm[] = "16384 4096 1024 128 0 2048 0\n";
@@ -2274,6 +3299,24 @@ static int intercept_special_open(int dfd, const char *pathname, int flags, mode
         return make_det_memfd("tear_resolv", resolv, (size_t)rn);
     }
 
+    if (strncmp(pathname, "/proc/", 6) == 0 && pathname[6] >= '0' && pathname[6] <= '9') {
+        const char *p = pathname + 6;
+        const char *start = p;
+        while (*p >= '0' && *p <= '9') p++;
+        pid_t num = 0;
+        if (parse_pid_digits(start, (size_t)(p - start), &num) &&
+            num == current_vpid() && (*p == '\0' || *p == '/')) {
+            char mapped[PATH_MAX];
+            int mn = *p == '\0'
+                ? snprintf(mapped, sizeof(mapped), "/proc/self/.")
+                : snprintf(mapped, sizeof(mapped), "/proc/self%s", p);
+            if (mn > 0 && (size_t)mn < sizeof(mapped)) {
+                long fd = tear_raw_syscall6(SYS_openat, AT_FDCWD, (long)mapped, flags, mode, 0, 0);
+                return (int)fd;
+            }
+        }
+    }
+
     // Normal openat + write tracking: check prior existence for O_CREAT without O_EXCL so
     // plain O_RDWR ("r+") or O_CREAT on an existing file never mutates untouched timestamps.
     bool existed_before = false;
@@ -2285,6 +3328,7 @@ static int intercept_special_open(int dfd, const char *pathname, int flags, mode
     }
     long fd = tear_raw_syscall6(SYS_openat, dfd, (long)pathname, flags, mode, 0, 0);
     if (fd >= 0) {
+        vfd_clear((int)fd);
         int acc = flags & O_ACCMODE;
         bool is_shm_open = (g_shm_path_saved[0] != '\0' && strcmp(pathname, g_shm_path_saved) == 0);
         set_shmfd((int)fd, is_shm_open && acc != O_RDONLY);
@@ -3859,18 +4903,26 @@ static void ensure_futex_seccomp_tsync(void) {
 // ---------------- Virtual PID / Identity Helpers ----------------
 static tear_spin_t g_vpid_lk = 0;
 
+static void set_vtid_tls(pid_t real_tid, pid_t vtid) {
+    if (!g_shm || real_tid <= 0 || vtid <= 0) return;
+    tls_vtid = vtid;
+    tls_vtid_real_tid = real_tid;
+    tls_vtid_gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+}
+
 static void ensure_vpid(void) {
     pid_t real_pid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
     if (__builtin_expect(real_pid == __atomic_load_n(&g_cached_real_pid, __ATOMIC_ACQUIRE), 1)) return;
     if (tls_pending_fork_vpid != 0) {
         pid_t real_ppid = (pid_t)tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
         pid_t pvp = lookup_pid_map(real_ppid);
-        g_vpid_lk = 0;
+        reset_fork_child_locks();
         g_is_root_proc = false;
         g_my_vpid = tls_pending_fork_vpid;
         g_my_vppid = (pvp != 0) ? pvp : (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED);
         register_pid_map(real_pid, g_my_vpid);
         __atomic_store_n(&g_cached_real_pid, real_pid, __ATOMIC_RELEASE);
+        set_vtid_tls(real_pid, g_my_vpid);
         return;
     }
     spin_lock(&g_vpid_lk);
@@ -3920,6 +4972,8 @@ static void ensure_vpid(void) {
     }
     register_pid_map(real_pid, g_my_vpid);
     __atomic_store_n(&g_cached_real_pid, real_pid, __ATOMIC_RELEASE);
+    pid_t real_tid = (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (real_tid == real_pid) set_vtid_tls(real_pid, g_my_vpid);
     spin_unlock(&g_vpid_lk);
 }
 
@@ -3937,6 +4991,377 @@ static pid_t current_vppid(void) {
         return (pid_t)__atomic_load_n(&g_shm->vppid, __ATOMIC_RELAXED);
     }
     return g_my_vppid;
+}
+
+typedef struct {
+    uint32_t real_tgid;
+    uint32_t real_tid;
+    uint32_t virt_tid;
+    uint32_t gen;
+} vtid_snap_t;
+
+static bool vtid_slot_snapshot(int i, uint32_t *seq_out, vtid_snap_t *out) {
+    tracked_vtid_t *e = &g_tracked_vtids[i];
+    uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s1 == 0 || (s1 & 1u)) return false;
+    uint64_t meta = __atomic_load_n(&e->meta, __ATOMIC_RELAXED);
+    uint64_t data = __atomic_load_n(&e->data, __ATOMIC_RELAXED);
+    uint32_t s2 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (s1 != s2) return false;
+    out->real_tgid = (uint32_t)(meta >> 32);
+    out->real_tid = (uint32_t)meta;
+    out->gen = (uint32_t)(data >> 32);
+    out->virt_tid = (uint32_t)data;
+    if (seq_out) *seq_out = s1;
+    return out->real_tgid != 0 && out->real_tid != 0 && out->virt_tid != 0;
+}
+
+static bool vtid_slot_claim_seq(int i, uint32_t expected) {
+    tracked_vtid_t *e = &g_tracked_vtids[i];
+    return __atomic_compare_exchange_n(&e->seq, &expected, expected + 1u, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void vtid_slot_finish_write(int i, uint32_t seq_before, const vtid_snap_t *v) {
+    tracked_vtid_t *e = &g_tracked_vtids[i];
+    uint64_t meta = ((uint64_t)v->real_tgid << 32) | (uint64_t)v->real_tid;
+    uint64_t data = ((uint64_t)v->gen << 32) | (uint64_t)v->virt_tid;
+    __atomic_store_n(&e->meta, meta, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->data, data, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, seq_before + 2u, __ATOMIC_RELEASE);
+}
+
+static void vtid_slot_clear_claimed(int i, uint32_t seq_before) {
+    tracked_vtid_t *e = &g_tracked_vtids[i];
+    __atomic_store_n(&e->meta, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->data, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, seq_before + 2u, __ATOMIC_RELEASE);
+}
+
+static bool vtid_slot_clear_if_seq(int i, uint32_t expected) {
+    if (!vtid_slot_claim_seq(i, expected)) return false;
+    vtid_slot_clear_claimed(i, expected);
+    return true;
+}
+
+static bool vtid_slot_claim_empty(int i, uint32_t *seq_before) {
+    tracked_vtid_t *e = &g_tracked_vtids[i];
+    for (;;) {
+        uint32_t s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u) continue;
+        uint64_t meta = __atomic_load_n(&e->meta, __ATOMIC_RELAXED);
+        uint64_t data = __atomic_load_n(&e->data, __ATOMIC_RELAXED);
+        uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (s0 != s1) continue;
+        if (meta != 0 || data != 0) return false;
+        uint32_t expected = s0;
+        if (__atomic_compare_exchange_n(&e->seq, &expected, s0 + 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (seq_before) *seq_before = s0;
+            return true;
+        }
+    }
+}
+
+static bool real_thread_is_live(pid_t real_tgid, pid_t real_tid) {
+    if (real_tgid <= 0 || real_tid <= 0) return false;
+    long r = tear_raw_syscall6(SYS_tgkill, real_tgid, real_tid, 0, 0, 0, 0);
+    return r == 0 || r == -EPERM;
+}
+
+static bool vtid_table_contains_live(uint32_t real_tgid, uint32_t gen, uint32_t virt_tid) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq = 0;
+            vtid_snap_t s;
+            if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+            if (s.real_tgid != real_tgid || s.gen != gen || s.virt_tid != virt_tid) continue;
+            if (real_thread_is_live((pid_t)s.real_tgid, (pid_t)s.real_tid)) return true;
+            (void)vtid_slot_clear_if_seq(i, seq);
+        }
+    }
+    return false;
+}
+
+static void vtid_clear_duplicates(const vtid_snap_t *want, int keep_i) {
+    for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+        if (i == keep_i) continue;
+        uint32_t seq = 0;
+        vtid_snap_t s;
+        if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+        if (s.real_tgid != want->real_tgid || s.real_tid != want->real_tid ||
+            s.gen != want->gen || s.virt_tid == want->virt_tid) continue;
+        (void)vtid_slot_clear_if_seq(i, seq);
+    }
+}
+
+static bool vtid_map_store(pid_t real_tgid, pid_t real_tid, pid_t virt_tid, uint32_t gen) {
+    if (real_tgid <= 0 || real_tid <= 0 || virt_tid <= 0) return false;
+    vtid_snap_t want = {
+        .real_tgid = (uint32_t)real_tgid,
+        .real_tid = (uint32_t)real_tid,
+        .virt_tid = (uint32_t)virt_tid,
+        .gen = gen,
+    };
+    for (int pass = 0; pass < 4; pass++) {
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq = 0;
+            vtid_snap_t s;
+            if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+            if (s.real_tgid != want.real_tgid || s.real_tid != want.real_tid ||
+                s.gen != want.gen) continue;
+            if (s.virt_tid == want.virt_tid) {
+                vtid_clear_duplicates(&want, i);
+                return true;
+            }
+            if (vtid_slot_claim_seq(i, seq)) {
+                vtid_slot_finish_write(i, seq, &want);
+                vtid_clear_duplicates(&want, i);
+                return true;
+            }
+        }
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq = 0;
+            vtid_snap_t s;
+            if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+            if (s.real_tgid == want.real_tgid && s.gen == want.gen) continue;
+            if (vtid_slot_claim_seq(i, seq)) {
+                vtid_slot_finish_write(i, seq, &want);
+                return true;
+            }
+        }
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq_before = 0;
+            if (!vtid_slot_claim_empty(i, &seq_before)) continue;
+            vtid_slot_finish_write(i, seq_before, &want);
+            return true;
+        }
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq = 0;
+            vtid_snap_t s;
+            if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+            if (s.real_tgid != want.real_tgid || s.gen != want.gen) continue;
+            if (real_thread_is_live((pid_t)s.real_tgid, (pid_t)s.real_tid)) continue;
+            if (vtid_slot_claim_seq(i, seq)) {
+                vtid_slot_finish_write(i, seq, &want);
+                vtid_clear_duplicates(&want, i);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static pid_t vtid_to_real_tid(pid_t vtid) {
+    if (vtid <= 0 || is_passthrough() || !g_shm) return 0;
+    pid_t real_tgid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    if (vtid == current_vpid()) return real_tgid;
+    uint32_t gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq = 0;
+            vtid_snap_t s;
+            if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+            if (s.real_tgid != (uint32_t)real_tgid || s.gen != gen ||
+                s.virt_tid != (uint32_t)vtid) continue;
+            if (real_thread_is_live((pid_t)s.real_tgid, (pid_t)s.real_tid)) {
+                return (pid_t)s.real_tid;
+            }
+            (void)vtid_slot_clear_if_seq(i, seq);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static bool virtual_tid_is_known(pid_t tid) {
+    if (tid <= 0 || is_passthrough() || !g_shm) return false;
+    if (tid == current_vpid()) return true;
+    return vtid_to_real_tid(tid) != 0;
+}
+
+static bool vfd_task_dir_stale(int fd) {
+    if (is_passthrough()) return false;
+    virtual_fd_kind_t kind = VFD_NONE;
+    pid_t tid = 0;
+    uint32_t gen = 0;
+    if (!vfd_read(fd, &kind, &tid, &gen, NULL, 0) || kind != VFD_TASK_DIR) return false;
+    if (gen != __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE)) return true;
+    return !virtual_tid_is_known(tid);
+}
+
+static size_t vtid_table_live_for_process(uint32_t *out, size_t cap) {
+    if (is_passthrough() || !g_shm) return 0;
+    pid_t real_tgid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    uint32_t gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    size_t n = 0;
+    for (int i = 0; i < MAX_TRACKED_VTIDS && n < cap; i++) {
+        uint32_t seq = 0;
+        vtid_snap_t s;
+        if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+        if (s.real_tgid != (uint32_t)real_tgid || s.gen != gen) continue;
+        if (!real_thread_is_live((pid_t)s.real_tgid, (pid_t)s.real_tid)) {
+            (void)vtid_slot_clear_if_seq(i, seq);
+            continue;
+        }
+        bool dup = false;
+        for (size_t k = 0; k < n; k++) {
+            if (out[k] == s.virt_tid) { dup = true; break; }
+        }
+        if (!dup) out[n++] = s.virt_tid;
+    }
+    return n;
+}
+
+static void vtid_thread_exit_cleanup(void) {
+    if (is_passthrough() || !g_shm) return;
+    pid_t real_tgid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    pid_t real_tid = (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    bool inherited_tls = (tls_vtid_real_tid != 0 && tls_vtid_real_tid != real_tid);
+    if (!inherited_tls) {
+        tls_vtid = 0;
+        tls_vtid_real_tid = 0;
+        tls_vtid_gen = 0;
+    }
+    if (real_tgid <= 0 || real_tid <= 0 || real_tid == real_tgid) return;
+    uint32_t gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+        uint32_t seq = 0;
+        vtid_snap_t s;
+        if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+        if (s.real_tgid == (uint32_t)real_tgid && s.real_tid == (uint32_t)real_tid &&
+            s.gen == gen) {
+            (void)vtid_slot_clear_if_seq(i, seq);
+        }
+    }
+}
+
+static bool vtid_candidate_is_vpid(pid_t cand, pid_t vp) {
+    if (!g_shm || cand <= 0) return true;
+    if (cand == vp) return true;
+    if (cand == (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED)) return true;
+    if (cand == (pid_t)__atomic_load_n(&g_shm->vpid_alloc, __ATOMIC_RELAXED)) return true;
+    if (cand == (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0)) return true;
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.virt_pid != 0 && (pid_t)u.e.virt_pid == cand) return true;
+    }
+    return false;
+}
+
+static void release_virtual_tid(pid_t v, uint32_t gen) {
+    if (v <= 0 || (uint64_t)v < TEAR_VTID_BASE || (uint64_t)v > TEAR_VTID_MAX) return;
+    uint64_t next = ((uint64_t)v >= TEAR_VTID_MAX) ? TEAR_VTID_BASE : ((uint64_t)v + 1u);
+    uint64_t cur = __atomic_load_n(&g_shm->vtid_alloc, __ATOMIC_RELAXED);
+    if (cur == next) {
+        uint64_t expected = cur;
+        (void)__atomic_compare_exchange_n(&g_shm->vtid_alloc, &expected, (uint64_t)v,
+                                          false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+        uint32_t seq = 0;
+        vtid_snap_t s;
+        if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+        if (s.gen == gen && s.virt_tid == (uint32_t)v) {
+            (void)vtid_slot_clear_if_seq(i, seq);
+        }
+    }
+}
+
+static pid_t allocate_virtual_tid(pid_t vp, uint32_t gen) {
+    pid_t real_tgid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    for (int tries = 0; tries < 4096; tries++) {
+        uint64_t cur = __atomic_load_n(&g_shm->vtid_alloc, __ATOMIC_RELAXED);
+        uint64_t cand = (cur < TEAR_VTID_BASE || cur > TEAR_VTID_MAX) ? TEAR_VTID_BASE : cur;
+        uint64_t next = (cand >= TEAR_VTID_MAX) ? TEAR_VTID_BASE : cand + 1u;
+        uint64_t expected = cur;
+        if (!__atomic_compare_exchange_n(&g_shm->vtid_alloc, &expected, next, false,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            continue;
+        }
+        if (vtid_candidate_is_vpid((pid_t)cand, vp)) continue;
+        if (vtid_table_contains_live((uint32_t)real_tgid, gen, (uint32_t)cand)) continue;
+        return (pid_t)cand;
+    }
+    for (uint64_t cand = TEAR_VTID_BASE; cand <= TEAR_VTID_MAX; cand++) {
+        if (vtid_candidate_is_vpid((pid_t)cand, vp)) continue;
+        if (!vtid_table_contains_live((uint32_t)real_tgid, gen, (uint32_t)cand)) {
+            return (pid_t)cand;
+        }
+    }
+    return 0;
+}
+
+static pid_t vtid_find_existing_for_thread(pid_t real_tgid, pid_t real_tid, uint32_t gen) {
+    if (real_tgid <= 0 || real_tid <= 0) return 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq = 0;
+            vtid_snap_t s;
+            if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+            if (s.real_tgid != (uint32_t)real_tgid || s.real_tid != (uint32_t)real_tid ||
+                s.gen != gen) continue;
+            if (real_thread_is_live((pid_t)s.real_tgid, (pid_t)s.real_tid)) {
+                return (pid_t)s.virt_tid;
+            }
+            (void)vtid_slot_clear_if_seq(i, seq);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static pid_t current_vtid(void) {
+    if (__builtin_expect(is_passthrough(), 0)) {
+        return (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    }
+    uint32_t gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    pid_t real_tid = (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (__builtin_expect(tls_vtid != 0 && tls_vtid_gen == gen &&
+                         tls_vtid_real_tid == real_tid, 1)) {
+        return tls_vtid;
+    }
+    if (tls_is_main && tls_vtid_real_tid == real_tid) {
+        pid_t vp = g_is_root_proc
+            ? (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED)
+            : g_my_vpid;
+        if (vp > 0) {
+            tls_vtid = vp;
+            tls_vtid_gen = gen;
+            return vp;
+        }
+    }
+    pid_t real_pid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    if (real_tid > 0 && real_tid == real_pid) {
+        pid_t vp = current_vpid();
+        if (vp > 0) {
+            tls_vtid = vp;
+            tls_vtid_real_tid = real_tid;
+            tls_vtid_gen = gen;
+        }
+        return vp;
+    }
+    pid_t vp = current_vpid();
+    bool inherited_tls = (tls_vtid_real_tid != 0 && tls_vtid_real_tid != real_tid);
+    pid_t existing = vtid_find_existing_for_thread(real_pid, real_tid, gen);
+    if (existing > 0) {
+        if (!inherited_tls) {
+            tls_vtid = existing;
+            tls_vtid_real_tid = real_tid;
+            tls_vtid_gen = gen;
+        }
+        return existing;
+    }
+    pid_t v = allocate_virtual_tid(vp, gen);
+    if (v <= 0) return 0;
+    if (!inherited_tls) {
+        tls_vtid = v;
+        tls_vtid_real_tid = real_tid;
+        tls_vtid_gen = gen;
+    }
+    (void)vtid_map_store(real_pid, real_tid, v, gen);
+    return v;
 }
 
 static pid_t translate_vpid_to_real(pid_t pid) {
@@ -4107,7 +5532,7 @@ static long det_sched_getattr(pid_t pid, tear_sched_attr_t *attr, unsigned int s
     if (page_size == 0) page_size = 4096;
     if (flags != 0 || !attr || size < 48 || (unsigned long)size > page_size) return -EINVAL;
     if (pid < 0) return -EINVAL;
-    if (pid != 0 && !is_known_virtual_pid(pid)) return -ESRCH;
+    if (pid != 0 && !is_known_virtual_pid(pid) && !virtual_tid_is_known(pid)) return -ESRCH;
     tear_sched_attr_t a;
     memset(&a, 0, sizeof(a));
     a.size = size < sizeof(a) ? size : (uint32_t)sizeof(a);
@@ -4147,6 +5572,175 @@ static long det_pidfd_open(pid_t pid, unsigned int flags) {
     pid_t real_pid = 0;
     if (!det_resolve_pid(pid, &virt_pid, &real_pid) || real_pid <= 0) return -ESRCH;
     return tear_raw_syscall6(SYS_pidfd_open, real_pid, flags, 0, 0, 0, 0);
+}
+
+static bool real_pid_alive_raw(pid_t pid) {
+    if (pid <= 0) return false;
+    return tear_raw_syscall6(SYS_kill, pid, 0, 0, 0, 0, 0) != -ESRCH;
+}
+
+static pid_t resolve_task_handle(pid_t pid, bool allow_real) {
+    if (pid == 0) return 0;
+    if (pid < 0) return -ESRCH;
+    if (is_passthrough()) return pid;
+    pid_t real_tgid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    pid_t my_vp = current_vpid();
+    if (pid == my_vp) return real_tgid;
+    pid_t raw_tid = (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (allow_real && (pid == real_tgid || pid == raw_tid)) return pid;
+    uint32_t gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    if (allow_real) {
+        for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+            uint32_t seq = 0;
+            vtid_snap_t s;
+            if (!vtid_slot_snapshot(i, &seq, &s)) continue;
+            if (s.real_tgid == (uint32_t)real_tgid && s.gen == gen &&
+                s.real_tid == (uint32_t)pid &&
+                real_thread_is_live((pid_t)s.real_tgid, (pid_t)s.real_tid)) {
+                return pid;
+            }
+        }
+        for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+            tear_pid_map_u64_t u;
+            u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+            if (u.e.real_pid == (uint32_t)pid && real_pid_alive_raw(pid)) return pid;
+        }
+    }
+    pid_t vt = vtid_to_real_tid(pid);
+    if (vt > 0) return vt;
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.virt_pid == (uint32_t)pid && u.e.real_pid != 0 &&
+            real_pid_alive_raw((pid_t)u.e.real_pid)) {
+            return (pid_t)u.e.real_pid;
+        }
+    }
+    if (!allow_real) return -ESRCH;
+    if (tear_raw_syscall6(SYS_tgkill, real_tgid, pid, 0, 0, 0, 0) == 0) return pid;
+    return -ESRCH;
+}
+
+static pid_t resolve_process_handle(pid_t pid, bool allow_real) {
+    if (pid == 0) return 0;
+    if (pid < 0) return -ESRCH;
+    if (is_passthrough()) return pid;
+    pid_t real_tgid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    if (pid == current_vpid()) return real_tgid;
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.virt_pid == (uint32_t)pid && u.e.real_pid != 0 &&
+            real_pid_alive_raw((pid_t)u.e.real_pid)) {
+            return (pid_t)u.e.real_pid;
+        }
+    }
+    if (!allow_real) return -ESRCH;
+    if (pid == real_tgid) return pid;
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.real_pid == (uint32_t)pid && real_pid_alive_raw(pid)) return pid;
+    }
+    return -ESRCH;
+}
+
+static long det_kill(pid_t pid, int sig) {
+    if (is_passthrough()) return tear_raw_syscall6(SYS_kill, pid, sig, 0, 0, 0, 0);
+    if (pid > 0) {
+        pid_t rp = resolve_process_handle(pid, true);
+        if (rp < 0) rp = resolve_task_handle(pid, true);
+        if (rp < 0) return rp;
+        pid = rp;
+    } else if (pid < 0) {
+        pid = translate_vpid_to_real(pid);
+    }
+    return tear_raw_syscall6(SYS_kill, pid, sig, 0, 0, 0, 0);
+}
+
+static long resolve_tgkill_pair(pid_t tgid, pid_t tid, pid_t *real_tgid, pid_t *real_tid) {
+    if (is_passthrough() || tgid <= 0 || tid <= 0) {
+        *real_tgid = tgid;
+        *real_tid = tid;
+        return 0;
+    }
+    pid_t rtg = resolve_process_handle(tgid, true);
+    if (rtg < 0) return rtg;
+    pid_t rti = resolve_task_handle(tid, true);
+    if (rti < 0) return rti;
+    *real_tgid = rtg;
+    *real_tid = rti;
+    return 0;
+}
+
+static long resolve_priority_who(int which, pid_t who, pid_t *out) {
+    if (is_passthrough()) { *out = who; return 0; }
+    if (which == PRIO_PROCESS) {
+        if (who == 0) { *out = 0; return 0; }
+        pid_t r = resolve_task_handle(who, true);
+        if (r < 0) return r;
+        *out = r;
+        return 0;
+    }
+    if (which == PRIO_PGRP) {
+        if (who == 0) { *out = 0; return 0; }
+        if ((pid_t)who == virtual_root_vpid()) {
+            long g = tear_raw_syscall6(SYS_getpgid, 0, 0, 0, 0, 0, 0);
+            if (g < 0) return g;
+            *out = (pid_t)g;
+            return 0;
+        }
+        return -ESRCH;
+    }
+    *out = who;
+    return 0;
+}
+
+static long resolve_ioprio_who(int which, pid_t who, pid_t *out) {
+    if (is_passthrough()) { *out = who; return 0; }
+    if (which == 1 /* IOPRIO_WHO_PROCESS */) {
+        if (who == 0) { *out = 0; return 0; }
+        pid_t r = resolve_task_handle(who, true);
+        if (r < 0) return r;
+        *out = r;
+        return 0;
+    }
+    if (which == 2 /* IOPRIO_WHO_PGRP */) {
+        if (who == 0) { *out = 0; return 0; }
+        if ((pid_t)who == virtual_root_vpid()) {
+            long g = tear_raw_syscall6(SYS_getpgid, 0, 0, 0, 0, 0, 0);
+            if (g < 0) return g;
+            *out = (pid_t)g;
+            return 0;
+        }
+        return -ESRCH;
+    }
+    *out = who;
+    return 0;
+}
+
+static pid_t resolve_sched_pid(pid_t pid) {
+    if (pid < 0) return -EINVAL;
+    return resolve_task_handle(pid, true);
+}
+
+static long do_sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask) {
+    pid_t rp = resolve_sched_pid(pid);
+    if (rp < 0) return rp;
+    if (!is_passthrough() && g_spoof_1cpu && mask && cpusetsize >= 8) {
+        sigjmp_buf jb;
+        sigjmp_buf *volatile prev_guard = tls_fault_guard;
+        tls_fault_guard = &jb;
+        if (_setjmp(jb) != 0) {
+            tls_fault_guard = prev_guard;
+            return -EFAULT;
+        }
+        memset(mask, 0, cpusetsize);
+        ((unsigned char *)mask)[0] = 1;
+        tls_fault_guard = prev_guard;
+        return 8;
+    }
+    return tear_raw_syscall6(SYS_sched_getaffinity, rp, (long)cpusetsize, (long)mask, 0, 0, 0);
 }
 
 // ---------------- Safe FUTEX_WAIT_BITSET Virtual Abstime Conversion ----------------
@@ -4403,16 +5997,9 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
             break;
         }
 
-        case SYS_sched_getaffinity: {
-            if (g_spoof_1cpu && a3 && a2 >= 8) {
-                memset((void *)a3, 0, (size_t)a2);
-                ((unsigned char *)a3)[0] = 1;
-                ret = 8;
-            } else {
-                ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
-            }
+        case SYS_sched_getaffinity:
+            ret = do_sched_getaffinity((pid_t)a1, (size_t)a2, (cpu_set_t *)a3);
             break;
-        }
 
         case SYS_getcpu: {
             if (a1) *(unsigned *)a1 = 0;
@@ -4585,33 +6172,123 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                 spin_unlock(&g_vtfd_lk);
             }
             close_dir_slot(fd);
+            vfd_clear(fd);
             ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
             break;
         }
-
-        case SYS_statx:
+#ifdef SYS_exit
+        case SYS_exit:
+            vtid_thread_exit_cleanup();
             ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
-            if (ret == 0 && a5) apply_det_statx((int)a1, (const char *)a2, (int)a3, (struct statx *)a5);
             break;
+#endif
+#ifdef SYS_dup
+        case SYS_dup: {
+            ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+            if (ret >= 0) {
+                close_dir_slot((int)ret);
+                vfd_copy_fd((int)a1, (int)ret);
+            }
+            break;
+        }
+#endif
+#ifdef SYS_dup2
+        case SYS_dup2: {
+            ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+            if (ret >= 0 && (int)a1 != (int)a2) {
+                close_dir_slot((int)a2);
+                vfd_copy_fd((int)a1, (int)a2);
+            }
+            break;
+        }
+#endif
+#ifdef SYS_dup3
+        case SYS_dup3: {
+            ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+            if (ret >= 0) {
+                close_dir_slot((int)a2);
+                vfd_copy_fd((int)a1, (int)a2);
+            }
+            break;
+        }
+#endif
+#ifdef SYS_fcntl
+        case SYS_fcntl: {
+            ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+            if (ret >= 0 && ((int)a2 == F_DUPFD
+#ifdef F_DUPFD_CLOEXEC
+                              || (int)a2 == F_DUPFD_CLOEXEC
+#endif
+                              )) {
+                close_dir_slot((int)ret);
+                vfd_copy_fd((int)a1, (int)ret);
+            }
+            break;
+        }
+#endif
+#ifdef SYS_close_range
+        case SYS_close_range: {
+            ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+            if (ret == 0 && ((int)a3 & 4) == 0) {
+                vfd_clear_range((unsigned int)a1, (unsigned int)a2);
+                close_dir_slots_in_range((unsigned int)a1, (unsigned int)a2);
+            }
+            break;
+        }
+#endif
+
+        case SYS_statx: {
+            char mapped[PATH_MAX];
+            const char *pth = (const char *)a2;
+            int mp = virtual_proc_stat_path((int)a1, pth, (int)a3, mapped, sizeof(mapped));
+            if (mp < 0) { ret = mp; break; }
+            long path_arg = mp > 0 ? (long)mapped : a2;
+            ret = tear_raw_syscall6(nr, a1, path_arg, a3, a4, a5, a6);
+            if (ret == 0 && a5) apply_det_statx((int)a1, pth, (int)a3, (struct statx *)a5);
+            break;
+        }
 
 #ifdef SYS_stat
-        case SYS_stat:
-            ret = tear_raw_syscall6(SYS_newfstatat, AT_FDCWD, a1, a2, 0, 0, 0);
-            if (ret == 0 && a2) apply_det_stat(AT_FDCWD, (const char *)a1, 0, (struct stat *)a2);
+        case SYS_stat: {
+            char mapped[PATH_MAX];
+            const char *pth = (const char *)a1;
+            int mp = virtual_proc_stat_path(AT_FDCWD, pth, 0, mapped, sizeof(mapped));
+            if (mp < 0) { ret = mp; break; }
+            long path_arg = mp > 0 ? (long)mapped : a1;
+            ret = tear_raw_syscall6(SYS_newfstatat, AT_FDCWD, path_arg, a2, 0, 0, 0);
+            if (ret == 0 && a2) apply_det_stat(AT_FDCWD, pth, 0, (struct stat *)a2);
             break;
+        }
 #endif
 #ifdef SYS_lstat
-        case SYS_lstat:
-            ret = tear_raw_syscall6(SYS_newfstatat, AT_FDCWD, a1, a2, AT_SYMLINK_NOFOLLOW, 0, 0);
-            if (ret == 0 && a2) apply_det_stat(AT_FDCWD, (const char *)a1, AT_SYMLINK_NOFOLLOW, (struct stat *)a2);
+        case SYS_lstat: {
+            char mapped[PATH_MAX];
+            const char *pth = (const char *)a1;
+            int mp = virtual_proc_stat_path(AT_FDCWD, pth, AT_SYMLINK_NOFOLLOW, mapped, sizeof(mapped));
+            if (mp < 0) { ret = mp; break; }
+            long path_arg = mp > 0 ? (long)mapped : a1;
+            ret = tear_raw_syscall6(SYS_newfstatat, AT_FDCWD, path_arg, a2, AT_SYMLINK_NOFOLLOW, 0, 0);
+            if (ret == 0 && a2) apply_det_stat(AT_FDCWD, pth, AT_SYMLINK_NOFOLLOW, (struct stat *)a2);
             break;
+        }
 #endif
-        case SYS_newfstatat:
-            ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
-            if (ret == 0 && a3) apply_det_stat((int)a1, (const char *)a2, (int)a4, (struct stat *)a3);
+        case SYS_newfstatat: {
+            if ((a4 & AT_EMPTY_PATH) && (int)a1 >= 0 && vfd_task_dir_stale((int)a1)) {
+                ret = -ENOENT;
+                break;
+            }
+            char mapped[PATH_MAX];
+            const char *pth = (const char *)a2;
+            int mp = virtual_proc_stat_path((int)a1, pth, (int)a4, mapped, sizeof(mapped));
+            if (mp < 0) { ret = mp; break; }
+            long path_arg = mp > 0 ? (long)mapped : a2;
+            ret = tear_raw_syscall6(nr, a1, path_arg, a3, a4, a5, a6);
+            if (ret == 0 && a3) apply_det_stat((int)a1, pth, (int)a4, (struct stat *)a3);
             break;
+        }
 
         case SYS_fstat:
+            if (vfd_task_dir_stale((int)a1)) { ret = -ENOENT; break; }
             ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
             if (ret == 0 && a2) apply_det_stat((int)a1, NULL, AT_EMPTY_PATH, (struct stat *)a2);
             break;
@@ -5098,6 +6775,12 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
             if (is_passthrough()) { ret = tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0); break; }
             ret = current_vpid();
             break;
+#ifdef SYS_gettid
+        case SYS_gettid:
+            if (is_passthrough()) { ret = tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0); break; }
+            ret = current_vtid();
+            break;
+#endif
         case SYS_getppid:
             if (is_passthrough()) { ret = tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0); break; }
             ret = current_vppid();
@@ -5117,54 +6800,195 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
             ret = det_sched_getattr((pid_t)a1, (tear_sched_attr_t *)a2, (unsigned int)a3, (unsigned int)a4);
             break;
 #endif
+#ifdef SYS_sched_setattr
+        case SYS_sched_setattr: {
+            pid_t rp = resolve_sched_pid((pid_t)a1);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_sched_setaffinity
+        case SYS_sched_setaffinity: {
+            pid_t rp = resolve_sched_pid((pid_t)a1);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_sched_setparam
+        case SYS_sched_setparam: {
+            pid_t rp = resolve_sched_pid((pid_t)a1);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_sched_getparam
+        case SYS_sched_getparam: {
+            pid_t rp = resolve_sched_pid((pid_t)a1);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_sched_setscheduler
+        case SYS_sched_setscheduler: {
+            pid_t rp = resolve_sched_pid((pid_t)a1);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_sched_getscheduler
+        case SYS_sched_getscheduler: {
+            pid_t rp = resolve_sched_pid((pid_t)a1);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_sched_rr_get_interval
+        case SYS_sched_rr_get_interval: {
+            pid_t rp = resolve_sched_pid((pid_t)a1);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_getpriority
+        case SYS_getpriority: {
+            pid_t rwho = 0;
+            long pr = resolve_priority_who((int)a1, (pid_t)a2, &rwho);
+            if (pr < 0) ret = pr;
+            else ret = tear_raw_syscall6(nr, a1, rwho, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_setpriority
+        case SYS_setpriority: {
+            pid_t rwho = 0;
+            long pr = resolve_priority_who((int)a1, (pid_t)a2, &rwho);
+            if (pr < 0) ret = pr;
+            else ret = tear_raw_syscall6(nr, a1, rwho, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_ioprio_get
+        case SYS_ioprio_get: {
+            pid_t rwho = 0;
+            long ir = resolve_ioprio_who((int)a1, (pid_t)a2, &rwho);
+            if (ir < 0) ret = ir;
+            else ret = tear_raw_syscall6(nr, a1, rwho, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_ioprio_set
+        case SYS_ioprio_set: {
+            pid_t rwho = 0;
+            long ir = resolve_ioprio_who((int)a1, (pid_t)a2, &rwho);
+            if (ir < 0) ret = ir;
+            else ret = tear_raw_syscall6(nr, a1, rwho, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_process_vm_readv
+        case SYS_process_vm_readv: {
+            pid_t rp = resolve_task_handle((pid_t)a1, true);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_process_vm_writev
+        case SYS_process_vm_writev: {
+            pid_t rp = resolve_task_handle((pid_t)a1, true);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_migrate_pages
+        case SYS_migrate_pages: {
+            pid_t rp = resolve_task_handle((pid_t)a1, true);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_move_pages
+        case SYS_move_pages: {
+            pid_t rp = resolve_task_handle((pid_t)a1, true);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_prlimit64
+        case SYS_prlimit64: {
+            pid_t rp = resolve_task_handle((pid_t)a1, true);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_get_robust_list
+        case SYS_get_robust_list: {
+            pid_t rp = resolve_task_handle((pid_t)a1, true);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_kcmp
+        case SYS_kcmp: {
+            pid_t rp1 = resolve_task_handle((pid_t)a1, true);
+            if (rp1 < 0) { ret = rp1; break; }
+            pid_t rp2 = resolve_task_handle((pid_t)a2, true);
+            if (rp2 < 0) { ret = rp2; break; }
+            ret = tear_raw_syscall6(nr, rp1, rp2, a3, a4, a5, a6);
+            break;
+        }
+#endif
+#ifdef SYS_rt_sigqueueinfo
+        case SYS_rt_sigqueueinfo: {
+            pid_t rp = resolve_task_handle((pid_t)a1, true);
+            if (rp < 0) ret = rp;
+            else ret = tear_raw_syscall6(nr, rp, a2, a3, a4, a5, a6);
+            break;
+        }
+#endif
 #ifdef SYS_pidfd_open
         case SYS_pidfd_open:
             ret = det_pidfd_open((pid_t)a1, (unsigned int)a2);
             break;
 #endif
         case SYS_kill:
-            ret = tear_raw_syscall6(SYS_kill, translate_vpid_to_real((pid_t)a1), a2, 0, 0, 0, 0);
+            ret = det_kill((pid_t)a1, (int)a2);
             break;
         case SYS_tgkill: {
-            pid_t tgid = (pid_t)a1;
-            pid_t tid = (pid_t)a2;
-            if (tgid > 0) {
-                pid_t real_tgid = translate_vpid_to_real(tgid);
-                if (tid == tgid && real_tgid != tgid) tid = real_tgid;
-                tgid = real_tgid;
-            }
-            ret = tear_raw_syscall6(SYS_tgkill, tgid, tid, a3, 0, 0, 0);
+            pid_t rtg = 0, rti = 0;
+            long tr = resolve_tgkill_pair((pid_t)a1, (pid_t)a2, &rtg, &rti);
+            if (tr < 0) ret = tr;
+            else ret = tear_raw_syscall6(SYS_tgkill, rtg, rti, a3, 0, 0, 0);
             break;
         }
         case SYS_tkill: {
             pid_t tid = (pid_t)a1;
             if (tid > 0 && !is_passthrough()) {
-                pid_t my_vp = current_vpid();
-                if (tid == my_vp) {
-                    // Only translate if no live non-main worker thread in our process owns real tid == my_vp
-                    long my_rp = g_cached_real_pid > 0
-                        ? g_cached_real_pid
-                        : tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-                    if (tear_raw_syscall6(SYS_tgkill, my_rp, tid, 0, 0, 0, 0) == -ESRCH) {
-                        tid = (pid_t)my_rp;
-                    }
-                } else {
-                    tid = translate_vpid_to_real(tid);
-                }
+                pid_t rt = resolve_task_handle(tid, true);
+                if (rt < 0) { ret = rt; break; }
+                tid = rt;
             }
             ret = tear_raw_syscall6(SYS_tkill, tid, a2, 0, 0, 0, 0);
             break;
         }
 #ifdef SYS_rt_tgsigqueueinfo
         case SYS_rt_tgsigqueueinfo: {
-            pid_t tgid = (pid_t)a1;
-            pid_t tid = (pid_t)a2;
-            if (tgid > 0) {
-                pid_t real_tgid = translate_vpid_to_real(tgid);
-                if (tid == tgid && real_tgid != tgid) tid = real_tgid;
-                tgid = real_tgid;
-            }
-            ret = tear_raw_syscall6(SYS_rt_tgsigqueueinfo, tgid, tid, a3, a4, 0, 0);
+            pid_t rtg = 0, rti = 0;
+            long tr = resolve_tgkill_pair((pid_t)a1, (pid_t)a2, &rtg, &rti);
+            if (tr < 0) ret = tr;
+            else ret = tear_raw_syscall6(SYS_rt_tgsigqueueinfo, rtg, rti, a3, a4, 0, 0);
             break;
         }
 #endif
@@ -5191,12 +7015,13 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                 register_pid_map((pid_t)ret, assigned_vpid);
             } else if (ret == 0) {
                 pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-                g_vpid_lk = 0;
+                reset_fork_child_locks();
                 g_is_root_proc = false;
                 g_my_vpid = assigned_vpid;
                 g_my_vppid = parent_vpid;
                 register_pid_map(my_rp, assigned_vpid);
                 __atomic_store_n(&g_cached_real_pid, my_rp, __ATOMIC_RELEASE);
+                set_vtid_tls(my_rp, assigned_vpid);
             }
             break;
         }
@@ -5312,6 +7137,8 @@ typedef struct {
     void *(*fn)(void *);
     void *arg;
     uint64_t rng_tag;
+    pid_t vtid;
+    uint32_t vtid_gen;
 } thread_wrap_t;
 
 // Track main-thread pthread_create child ordinals per start_routine module RVA so JS Worker
@@ -5323,6 +7150,21 @@ typedef struct {
 } pthread_rva_slot_t;
 static pthread_rva_slot_t g_pthread_rva_table[MAX_PTHREAD_RVA_SLOTS];
 static tear_spin_t g_pthread_rva_lk = 0;
+
+static void reset_fork_child_locks(void) {
+    g_vpid_lk = 0;
+    g_dir_lk = 0;
+    g_inode_lk = 0;
+    g_vtfd_lk = 0;
+    g_swift_vt_lk = 0;
+    g_pthread_rva_lk = 0;
+    vfd_fork_reset_odd();
+    for (int i = 0; i < MAX_TRACKED_VTIDS; i++) {
+        __atomic_store_n(&g_tracked_vtids[i].meta, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tracked_vtids[i].data, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tracked_vtids[i].seq, 0, __ATOMIC_RELEASE);
+    }
+}
 
 static uint64_t alloc_main_child_rng_tag(void *(*start_routine)(void *)) {
     Dl_info di;
@@ -5350,19 +7192,36 @@ static uint64_t alloc_main_child_rng_tag(void *(*start_routine)(void *)) {
     return tag ? tag : 1ULL;
 }
 
+static void tear_thread_cleanup_handler(void *arg) {
+    (void)arg;
+    vtid_thread_exit_cleanup();
+}
+
 static void *tear_thread_entry(void *p) {
     thread_wrap_t *w = (thread_wrap_t *)p;
     void *(*fn)(void *) = w->fn;
     void *arg = w->arg;
-    tls_thread_rng_tag = w->rng_tag;
+    uint64_t rng_tag = w->rng_tag;
+    pid_t vtid = w->vtid;
+    uint32_t vtid_gen = w->vtid_gen;
+    free(w);
+    tls_thread_rng_tag = rng_tag;
     tls_bg_rng_gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
     tls_bg_rng_counter = 0;
     tls_bg_priv_counter = 0;
-    free(w);
+    pid_t real_tgid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    pid_t real_tid = (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    tls_vtid = vtid;
+    tls_vtid_real_tid = real_tid;
+    tls_vtid_gen = vtid_gen;
+    if (vtid > 0) (void)vtid_map_store(real_tgid, real_tid, vtid, vtid_gen);
 #if defined(__x86_64__)
     if (g_tsc_trap) tear_raw_syscall6(SYS_prctl, PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0, 0);
 #endif
-    void *res = fn(arg);
+    void *res = NULL;
+    pthread_cleanup_push(tear_thread_cleanup_handler, NULL);
+    res = fn(arg);
+    pthread_cleanup_pop(1);
     mark_thread_settled();
     return res;
 }
@@ -5379,13 +7238,21 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
         if (g_bun_pool_gate) __atomic_sub_fetch(&g_unsettled_threads, 1, __ATOMIC_SEQ_CST);
         return EAGAIN;
     }
+    pid_t vtid = 0;
+    uint32_t vtid_gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    if (!is_passthrough() && g_shm) {
+        vtid = allocate_virtual_tid(current_vpid(), vtid_gen);
+    }
     w->fn = start_routine;
     w->arg = arg;
     w->rng_tag = tls_is_main
         ? alloc_main_child_rng_tag(start_routine)
         : (0x8000000000000000ULL | (uint64_t)__atomic_add_fetch(&g_bg_rng_tid_seq, 1, __ATOMIC_SEQ_CST));
+    w->vtid = vtid;
+    w->vtid_gen = vtid_gen;
     int rc = real_pc(thread, attr, tear_thread_entry, w);
     if (rc != 0) {
+        if (vtid > 0) release_virtual_tid(vtid, vtid_gen);
         free(w);
         if (g_bun_pool_gate) __atomic_sub_fetch(&g_unsettled_threads, 1, __ATOMIC_SEQ_CST);
     }
@@ -5536,6 +7403,24 @@ static void install_seccomp_trap(void) {
     ADD_SC(SYS_pwrite64);
     ADD_SC(SYS_ftruncate);
     ADD_SC(SYS_close);
+#ifdef SYS_exit
+    ADD_SC(SYS_exit);
+#endif
+#ifdef SYS_dup
+    ADD_SC(SYS_dup);
+#endif
+#ifdef SYS_dup2
+    ADD_SC(SYS_dup2);
+#endif
+#ifdef SYS_dup3
+    ADD_SC(SYS_dup3);
+#endif
+#ifdef SYS_fcntl
+    ADD_SC(SYS_fcntl);
+#endif
+#ifdef SYS_close_range
+    ADD_SC(SYS_close_range);
+#endif
     ADD_SC(SYS_statx);
 #ifdef SYS_stat
     ADD_SC(SYS_stat);
@@ -5623,6 +7508,9 @@ static void install_seccomp_trap(void) {
     ADD_SC(SYS_execveat);
 #endif
     ADD_SC(SYS_getpid);
+#ifdef SYS_gettid
+    ADD_SC(SYS_gettid);
+#endif
     ADD_SC(SYS_getppid);
 #ifdef SYS_getsid
     ADD_SC(SYS_getsid);
@@ -5632,6 +7520,63 @@ static void install_seccomp_trap(void) {
 #endif
 #ifdef SYS_sched_getattr
     ADD_SC(SYS_sched_getattr);
+#endif
+#ifdef SYS_sched_setattr
+    ADD_SC(SYS_sched_setattr);
+#endif
+#ifdef SYS_sched_setaffinity
+    ADD_SC(SYS_sched_setaffinity);
+#endif
+#ifdef SYS_sched_setparam
+    ADD_SC(SYS_sched_setparam);
+#endif
+#ifdef SYS_sched_getparam
+    ADD_SC(SYS_sched_getparam);
+#endif
+#ifdef SYS_sched_setscheduler
+    ADD_SC(SYS_sched_setscheduler);
+#endif
+#ifdef SYS_sched_getscheduler
+    ADD_SC(SYS_sched_getscheduler);
+#endif
+#ifdef SYS_sched_rr_get_interval
+    ADD_SC(SYS_sched_rr_get_interval);
+#endif
+#ifdef SYS_getpriority
+    ADD_SC(SYS_getpriority);
+#endif
+#ifdef SYS_setpriority
+    ADD_SC(SYS_setpriority);
+#endif
+#ifdef SYS_ioprio_get
+    ADD_SC(SYS_ioprio_get);
+#endif
+#ifdef SYS_ioprio_set
+    ADD_SC(SYS_ioprio_set);
+#endif
+#ifdef SYS_process_vm_readv
+    ADD_SC(SYS_process_vm_readv);
+#endif
+#ifdef SYS_process_vm_writev
+    ADD_SC(SYS_process_vm_writev);
+#endif
+#ifdef SYS_migrate_pages
+    ADD_SC(SYS_migrate_pages);
+#endif
+#ifdef SYS_move_pages
+    ADD_SC(SYS_move_pages);
+#endif
+#ifdef SYS_prlimit64
+    ADD_SC(SYS_prlimit64);
+#endif
+#ifdef SYS_get_robust_list
+    ADD_SC(SYS_get_robust_list);
+#endif
+#ifdef SYS_kcmp
+    ADD_SC(SYS_kcmp);
+#endif
+#ifdef SYS_rt_sigqueueinfo
+    ADD_SC(SYS_rt_sigqueueinfo);
 #endif
 #ifdef SYS_pidfd_open
     ADD_SC(SYS_pidfd_open);
@@ -5815,6 +7760,13 @@ pid_t getpid(void) {
     return current_vpid();
 }
 
+pid_t gettid(void) {
+    if (__builtin_expect(is_passthrough(), 0)) {
+        return (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    }
+    return current_vtid();
+}
+
 pid_t getppid(void) {
     if (__builtin_expect(is_passthrough(), 0)) {
         return (pid_t)tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
@@ -5834,15 +7786,16 @@ pid_t getpgid(pid_t pid) {
     return (pid_t)r;
 }
 
-// glibc 2.44 <sched.h> declares sched_getattr with struct sched_attr *.
-// Declaring the tag here is compatible in both worlds: where the header
-// already defined the struct this is a redundant forward declaration, and
-// where it did not (older glibc) the tag stays incomplete and this wrapper
-// never dereferences it as struct sched_attr. The layout that is actually
-// filled is the private tear_sched_attr_t above, reached by a cast through
-// void *, so no header-provided layout is assumed. _GNU_SOURCE is defined
-// at the top of this file before <sched.h>, which is what makes the glibc
-// declaration visible there.
+// glibc 2.44 <sched.h> declares sched_getattr and sched_setattr with
+// struct sched_attr * (non-const) parameters. Declaring the tag here is
+// compatible in both worlds: where the header already defined the struct
+// this is a redundant forward declaration, and where it did not (older
+// glibc) the tag stays incomplete and these wrappers never dereference it
+// as struct sched_attr. The layout that is actually filled is the private
+// tear_sched_attr_t above, reached by a cast through void *, so no
+// header-provided layout is assumed. _GNU_SOURCE is defined at the top of
+// this file before <sched.h>, which is what makes the glibc declarations
+// visible there.
 struct sched_attr;
 
 int sched_getattr(pid_t pid, struct sched_attr *attr, unsigned int size, unsigned int flags) {
@@ -5858,22 +7811,97 @@ int pidfd_open(pid_t pid, unsigned int flags) {
 }
 
 int kill(pid_t pid, int sig) {
-    long r = tear_raw_syscall6(SYS_kill, translate_vpid_to_real(pid), sig, 0, 0, 0, 0);
+    long r = det_kill(pid, sig);
     if (r < 0) { errno = (int)(-r); return -1; }
     return 0;
 }
 
 int tgkill(int tgid, int tid, int sig) {
-    pid_t real_tgid = (pid_t)tgid;
-    pid_t real_tid = (pid_t)tid;
-    if (real_tgid > 0) {
-        pid_t tr = translate_vpid_to_real(real_tgid);
-        if (real_tid == real_tgid && tr != real_tgid) real_tid = tr;
-        real_tgid = tr;
-    }
+    pid_t real_tgid = 0, real_tid = 0;
+    long tr = resolve_tgkill_pair((pid_t)tgid, (pid_t)tid, &real_tgid, &real_tid);
+    if (tr < 0) { errno = (int)(-tr); return -1; }
     long r = tear_raw_syscall6(SYS_tgkill, real_tgid, real_tid, sig, 0, 0, 0);
     if (r < 0) { errno = (int)(-r); return -1; }
     return 0;
+}
+
+int tkill(int tid, int sig) {
+    pid_t real_tid = (pid_t)tid;
+    if (real_tid > 0 && !is_passthrough()) {
+        long tr = resolve_task_handle(real_tid, true);
+        if (tr < 0) { errno = (int)(-tr); return -1; }
+        real_tid = (pid_t)tr;
+    }
+    long r = tear_raw_syscall6(SYS_tkill, real_tid, sig, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, siginfo_t *uinfo) {
+    pid_t real_tgid = 0, real_tid = 0;
+    long tr = resolve_tgkill_pair(tgid, tid, &real_tgid, &real_tid);
+    if (tr < 0) { errno = (int)(-tr); return -1; }
+    long r = tear_raw_syscall6(SYS_rt_tgsigqueueinfo, real_tgid, real_tid, sig, (long)uinfo, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int getpriority(__priority_which_t which, id_t who) {
+    pid_t rwho = 0;
+    long pr = resolve_priority_who((int)which, (pid_t)who, &rwho);
+    if (pr < 0) { errno = (int)(-pr); return -1; }
+    long r = tear_raw_syscall6(SYS_getpriority, (long)which, (long)rwho, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (int)r;
+}
+
+int setpriority(__priority_which_t which, id_t who, int prio) {
+    pid_t rwho = 0;
+    long pr = resolve_priority_who((int)which, (pid_t)who, &rwho);
+    if (pr < 0) { errno = (int)(-pr); return -1; }
+    long r = tear_raw_syscall6(SYS_setpriority, (long)which, (long)rwho, prio, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int ioprio_get(int which, int who) {
+    pid_t rwho = 0;
+    long ir = resolve_ioprio_who(which, (pid_t)who, &rwho);
+    if (ir < 0) { errno = (int)(-ir); return -1; }
+    long r = tear_raw_syscall6(SYS_ioprio_get, which, (long)rwho, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (int)r;
+}
+
+int ioprio_set(int which, int who, int ioprio) {
+    pid_t rwho = 0;
+    long ir = resolve_ioprio_who(which, (pid_t)who, &rwho);
+    if (ir < 0) { errno = (int)(-ir); return -1; }
+    long r = tear_raw_syscall6(SYS_ioprio_set, which, (long)rwho, ioprio, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+ssize_t process_vm_readv(pid_t pid, const struct iovec *local_iov, unsigned long liovcnt,
+                         const struct iovec *remote_iov, unsigned long riovcnt,
+                         unsigned long flags) {
+    long rp = resolve_task_handle(pid, true);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_process_vm_readv, rp, (long)local_iov, (long)liovcnt,
+                               (long)remote_iov, (long)riovcnt, (long)flags);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (ssize_t)r;
+}
+
+ssize_t process_vm_writev(pid_t pid, const struct iovec *local_iov, unsigned long liovcnt,
+                          const struct iovec *remote_iov, unsigned long riovcnt,
+                          unsigned long flags) {
+    long rp = resolve_task_handle(pid, true);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_process_vm_writev, rp, (long)local_iov, (long)liovcnt,
+                               (long)remote_iov, (long)riovcnt, (long)flags);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (ssize_t)r;
 }
 
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
@@ -5943,12 +7971,13 @@ pid_t fork(void) {
         register_pid_map(r, assigned_vpid);
     } else if (r == 0) {
         pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-        g_vpid_lk = 0;
+        reset_fork_child_locks();
         g_is_root_proc = false;
         g_my_vpid = assigned_vpid;
         g_my_vppid = parent_vpid;
         register_pid_map(my_rp, assigned_vpid);
         __atomic_store_n(&g_cached_real_pid, my_rp, __ATOMIC_RELEASE);
+        set_vtid_tls(my_rp, assigned_vpid);
     }
     errno = saved_err;
     return r;
@@ -5970,12 +7999,13 @@ pid_t _Fork(void) {
         register_pid_map(r, assigned_vpid);
     } else if (r == 0) {
         pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-        g_vpid_lk = 0;
+        reset_fork_child_locks();
         g_is_root_proc = false;
         g_my_vpid = assigned_vpid;
         g_my_vppid = parent_vpid;
         register_pid_map(my_rp, assigned_vpid);
         __atomic_store_n(&g_cached_real_pid, my_rp, __ATOMIC_RELEASE);
+        set_vtid_tls(my_rp, assigned_vpid);
     }
     errno = saved_err;
     return r;
@@ -6296,14 +8326,65 @@ int gethostname(char *name, size_t len) {
 }
 
 int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask) {
-    static int (*real_sga)(pid_t, size_t, cpu_set_t *);
-    if (!real_sga) real_sga = (int (*)(pid_t, size_t, cpu_set_t *))dlsym(RTLD_NEXT, "sched_getaffinity");
-    if (g_spoof_1cpu && mask && cpusetsize >= sizeof(cpu_set_t)) {
-        CPU_ZERO(mask);
-        CPU_SET(0, mask);
-        return 0;
-    }
-    return real_sga(pid, cpusetsize, mask);
+    long r = do_sched_getaffinity(pid, cpusetsize, mask);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t *mask) {
+    long rp = resolve_sched_pid(pid);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_sched_setaffinity, rp, (long)cpusetsize, (long)mask, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int sched_getscheduler(pid_t pid) {
+    long rp = resolve_sched_pid(pid);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_sched_getscheduler, rp, 0, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (int)r;
+}
+
+int sched_setscheduler(pid_t pid, int policy, const struct sched_param *param) {
+    long rp = resolve_sched_pid(pid);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_sched_setscheduler, rp, policy, (long)param, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int sched_getparam(pid_t pid, struct sched_param *param) {
+    long rp = resolve_sched_pid(pid);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_sched_getparam, rp, (long)param, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int sched_setparam(pid_t pid, const struct sched_param *param) {
+    long rp = resolve_sched_pid(pid);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_sched_setparam, rp, (long)param, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int sched_rr_get_interval(pid_t pid, struct timespec *interval) {
+    long rp = resolve_sched_pid(pid);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_sched_rr_get_interval, rp, (long)interval, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int sched_setattr(pid_t pid, struct sched_attr *attr, unsigned int flags) {
+    long rp = resolve_sched_pid(pid);
+    if (rp < 0) { errno = (int)(-rp); return -1; }
+    long r = tear_raw_syscall6(SYS_sched_setattr, rp, (long)attr, flags, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
 }
 
 long sysconf(int name) {
@@ -6315,12 +8396,47 @@ long sysconf(int name) {
     return real_sc(name);
 }
 
+static bool copy_path_fault_safe(const char *src, char *dst, size_t cap,
+                                 bool allow_null_empty, int *err_out) {
+    if (!src) {
+        if (allow_null_empty) { dst[0] = '\0'; return true; }
+        *err_out = EFAULT;
+        return false;
+    }
+    ensure_segv_guard_handler();
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        *err_out = EFAULT;
+        return false;
+    }
+    size_t i = 0;
+    for (;;) {
+        if (i >= cap) {
+            tls_fault_guard = prev_guard;
+            *err_out = ENAMETOOLONG;
+            return false;
+        }
+        char c = src[i];
+        dst[i] = c;
+        if (c == '\0') break;
+        i++;
+    }
+    tls_fault_guard = prev_guard;
+    return true;
+}
+
 int open(const char *pathname, int flags, ...) {
     mode_t mode = 0;
     if (flags & (O_CREAT | O_TMPFILE)) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
     }
-    int r = intercept_special_open(AT_FDCWD, pathname, flags, mode);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), false, &cerr)) { errno = cerr; return -1; }
+    int r = intercept_special_open(AT_FDCWD, pbuf, flags, mode);
     if (r < 0) { errno = -r; return -1; }
     return r;
 }
@@ -6330,7 +8446,10 @@ int open64(const char *pathname, int flags, ...) {
     if (flags & (O_CREAT | O_TMPFILE)) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
     }
-    int r = intercept_special_open(AT_FDCWD, pathname, flags, mode);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), false, &cerr)) { errno = cerr; return -1; }
+    int r = intercept_special_open(AT_FDCWD, pbuf, flags, mode);
     if (r < 0) { errno = -r; return -1; }
     return r;
 }
@@ -6340,7 +8459,10 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     if (flags & (O_CREAT | O_TMPFILE)) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
     }
-    int r = intercept_special_open(dirfd, pathname, flags, mode);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), false, &cerr)) { errno = cerr; return -1; }
+    int r = intercept_special_open(dirfd, pbuf, flags, mode);
     if (r < 0) { errno = -r; return -1; }
     return r;
 }
@@ -6485,27 +8607,50 @@ int ftruncate64(int fd, off64_t length) {
 }
 
 int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *statxbuf) {
-    long r = tear_raw_syscall6(SYS_statx, dirfd, (long)pathname, flags, mask, (long)statxbuf, 0);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    bool allow_null = (flags & AT_EMPTY_PATH) != 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), allow_null, &cerr)) { errno = cerr; return -1; }
+    char mapped[PATH_MAX];
+    int mp = virtual_proc_stat_path(dirfd, pbuf, flags, mapped, sizeof(mapped));
+    if (mp < 0) { errno = -mp; return -1; }
+    const char *path_arg = mp > 0 ? mapped : pbuf;
+    long r = tear_raw_syscall6(SYS_statx, dirfd, (long)path_arg, flags, mask, (long)statxbuf, 0);
     if (r < 0) { errno = (int)(-r); return -1; }
-    if (statxbuf) apply_det_statx(dirfd, pathname, flags, statxbuf);
+    if (statxbuf) apply_det_statx(dirfd, pbuf, flags, statxbuf);
     return 0;
 }
 
 int stat(const char *pathname, struct stat *statbuf) {
-    long r = tear_raw_syscall6(SYS_newfstatat, AT_FDCWD, (long)pathname, (long)statbuf, 0, 0, 0);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), false, &cerr)) { errno = cerr; return -1; }
+    char mapped[PATH_MAX];
+    int mp = virtual_proc_stat_path(AT_FDCWD, pbuf, 0, mapped, sizeof(mapped));
+    if (mp < 0) { errno = -mp; return -1; }
+    const char *path_arg = mp > 0 ? mapped : pbuf;
+    long r = tear_raw_syscall6(SYS_newfstatat, AT_FDCWD, (long)path_arg, (long)statbuf, 0, 0, 0);
     if (r < 0) { errno = (int)(-r); return -1; }
-    if (statbuf) apply_det_stat(AT_FDCWD, pathname, 0, statbuf);
+    if (statbuf) apply_det_stat(AT_FDCWD, pbuf, 0, statbuf);
     return 0;
 }
 
 int lstat(const char *pathname, struct stat *statbuf) {
-    long r = tear_raw_syscall6(SYS_newfstatat, AT_FDCWD, (long)pathname, (long)statbuf, AT_SYMLINK_NOFOLLOW, 0, 0);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), false, &cerr)) { errno = cerr; return -1; }
+    char mapped[PATH_MAX];
+    int mp = virtual_proc_stat_path(AT_FDCWD, pbuf, AT_SYMLINK_NOFOLLOW, mapped, sizeof(mapped));
+    if (mp < 0) { errno = -mp; return -1; }
+    const char *path_arg = mp > 0 ? mapped : pbuf;
+    long r = tear_raw_syscall6(SYS_newfstatat, AT_FDCWD, (long)path_arg, (long)statbuf, AT_SYMLINK_NOFOLLOW, 0, 0);
     if (r < 0) { errno = (int)(-r); return -1; }
-    if (statbuf) apply_det_stat(AT_FDCWD, pathname, AT_SYMLINK_NOFOLLOW, statbuf);
+    if (statbuf) apply_det_stat(AT_FDCWD, pbuf, AT_SYMLINK_NOFOLLOW, statbuf);
     return 0;
 }
 
 int fstat(int fd, struct stat *statbuf) {
+    if (vfd_task_dir_stale(fd)) { errno = ENOENT; return -1; }
     long r = tear_raw_syscall6(SYS_fstat, fd, (long)statbuf, 0, 0, 0, 0);
     if (r < 0) { errno = (int)(-r); return -1; }
     if (statbuf) apply_det_stat(fd, NULL, AT_EMPTY_PATH, statbuf);
@@ -6513,9 +8658,21 @@ int fstat(int fd, struct stat *statbuf) {
 }
 
 int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
-    long r = tear_raw_syscall6(SYS_newfstatat, dirfd, (long)pathname, (long)statbuf, flags, 0, 0);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    bool allow_null = (flags & AT_EMPTY_PATH) != 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), allow_null, &cerr)) { errno = cerr; return -1; }
+    if (allow_null && pbuf[0] == '\0' && dirfd >= 0 && vfd_task_dir_stale(dirfd)) {
+        errno = ENOENT;
+        return -1;
+    }
+    char mapped[PATH_MAX];
+    int mp = virtual_proc_stat_path(dirfd, pbuf, flags, mapped, sizeof(mapped));
+    if (mp < 0) { errno = -mp; return -1; }
+    const char *path_arg = mp > 0 ? mapped : pbuf;
+    long r = tear_raw_syscall6(SYS_newfstatat, dirfd, (long)path_arg, (long)statbuf, flags, 0, 0);
     if (r < 0) { errno = (int)(-r); return -1; }
-    if (statbuf) apply_det_stat(dirfd, pathname, flags, statbuf);
+    if (statbuf) apply_det_stat(dirfd, pbuf, flags, statbuf);
     return 0;
 }
 
@@ -6548,15 +8705,136 @@ int fstatfs64(int fd, struct statfs64 *buf) {
 }
 
 ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
-    long r = handle_readlinkat(AT_FDCWD, pathname, buf, bufsiz);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), false, &cerr)) { errno = cerr; return -1; }
+    long r = handle_readlinkat(AT_FDCWD, pbuf, buf, bufsiz);
     if (r < 0) { errno = (int)(-r); return -1; }
     return (ssize_t)r;
 }
 
 ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
-    long r = handle_readlinkat(dirfd, pathname, buf, bufsiz);
+    char pbuf[PATH_MAX];
+    int cerr = 0;
+    if (!copy_path_fault_safe(pathname, pbuf, sizeof(pbuf), false, &cerr)) { errno = cerr; return -1; }
+    long r = handle_readlinkat(dirfd, pbuf, buf, bufsiz);
     if (r < 0) { errno = (int)(-r); return -1; }
     return (ssize_t)r;
+}
+
+int close(int fd) {
+    if (is_dirtyfd(fd)) record_fd_close(fd);
+    set_dirtyfd(fd, false);
+    set_writefd(fd, false);
+    set_shmfd(fd, false);
+    set_randfd(fd, false);
+    if (fd >= 0 && fd < MAX_VTIMERFDS) {
+        spin_lock(&g_vtfd_lk);
+        g_vtfd[fd].active = false;
+        spin_unlock(&g_vtfd_lk);
+    }
+    close_dir_slot(fd);
+    vfd_clear(fd);
+    long r = tear_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
+}
+
+int dup(int oldfd) {
+    long r = tear_raw_syscall6(SYS_dup, oldfd, 0, 0, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    close_dir_slot((int)r);
+    vfd_copy_fd(oldfd, (int)r);
+    return (int)r;
+}
+
+int dup2(int oldfd, int newfd) {
+    if (oldfd == newfd) {
+        long vr = tear_raw_syscall6(SYS_fcntl, oldfd, F_GETFD, 0, 0, 0, 0);
+        if (vr < 0) { errno = (int)(-vr); return -1; }
+        return newfd;
+    }
+#ifdef SYS_dup3
+    long r = tear_raw_syscall6(SYS_dup3, oldfd, newfd, 0, 0, 0, 0);
+#else
+    long r = tear_raw_syscall6(SYS_dup2, oldfd, newfd, 0, 0, 0, 0);
+#endif
+    if (r < 0) { errno = (int)(-r); return -1; }
+    close_dir_slot(newfd);
+    vfd_copy_fd(oldfd, newfd);
+    return (int)r;
+}
+
+int dup3(int oldfd, int newfd, int flags) {
+#ifdef SYS_dup3
+    long r = tear_raw_syscall6(SYS_dup3, oldfd, newfd, flags, 0, 0, 0);
+#else
+    long r = tear_raw_syscall6(SYS_dup2, oldfd, newfd, 0, 0, 0, 0);
+    (void)flags;
+#endif
+    if (r < 0) { errno = (int)(-r); return -1; }
+    close_dir_slot(newfd);
+    vfd_copy_fd(oldfd, newfd);
+    return (int)r;
+}
+
+int fcntl(int fd, int cmd, ...) {
+    bool takes_arg = true;
+    switch (cmd) {
+        case F_GETFD:
+        case F_GETFL:
+        case F_GETOWN:
+        case F_GETSIG:
+        case F_GETLEASE:
+            takes_arg = false;
+            break;
+#ifdef F_GETPIPE_SZ
+        case F_GETPIPE_SZ:
+            takes_arg = false;
+            break;
+#endif
+#ifdef F_GET_SEALS
+        case F_GET_SEALS:
+            takes_arg = false;
+            break;
+#endif
+        default:
+            break;
+    }
+    long arg = 0;
+    if (takes_arg) {
+        va_list ap;
+        va_start(ap, cmd);
+        arg = va_arg(ap, long);
+        va_end(ap);
+    }
+    long r = tear_raw_syscall6(SYS_fcntl, fd, cmd, arg, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    if (cmd == F_DUPFD
+#ifdef F_DUPFD_CLOEXEC
+        || cmd == F_DUPFD_CLOEXEC
+#endif
+    ) {
+        close_dir_slot((int)r);
+        vfd_copy_fd(fd, (int)r);
+    }
+    return (int)r;
+}
+
+int close_range(unsigned int first, unsigned int last, int flags) {
+#ifdef SYS_close_range
+    long r = tear_raw_syscall6(SYS_close_range, (long)first, (long)last, flags, 0, 0, 0);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    if ((flags & 4) == 0) {
+        vfd_clear_range(first, last);
+        close_dir_slots_in_range(first, last);
+    }
+    return 0;
+#else
+    (void)first; (void)last; (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
 }
 
 int unlink(const char *pathname) {
@@ -7030,6 +9308,7 @@ static void tear_det_init(void) {
         sigemptyset(&sa.sa_mask);
         real_sa(SIGSYS, &sa, NULL);
         g_sigsys_installed = 1;
+        ensure_segv_guard_handler();
         return;
     }
 
@@ -7170,6 +9449,7 @@ static void tear_det_init(void) {
         }
     }
 #endif
+    ensure_segv_guard_handler();
 
     patch_vdso();
 #if defined(__x86_64__)

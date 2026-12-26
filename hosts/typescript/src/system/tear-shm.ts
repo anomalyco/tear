@@ -45,6 +45,9 @@ export const TEAR_DEFAULT_EPOCH_NS = 1_767_225_600_000_000_000n;
 /** Default trial seed from `crates/tear-det/c/tear_shm.h`. */
 export const TEAR_DEFAULT_SEED = 0x9e3779b97f4a7c15n;
 
+/** Lowest virtual TID allocated by the Linux shim (`TEAR_VTID_BASE` in `tear_shm.h`). */
+export const TEAR_VTID_BASE = 0x40000000n;
+
 /** Page size (bytes) of a `TEAR_SHM` backing file. */
 export const TEAR_SHM_PAGE_SIZE = 4096;
 
@@ -449,7 +452,7 @@ export function initTearShmFile(path: string, opts: InitTearShmOptions = {}): vo
   page.writeBigUInt64LE(BigInt.asUintN(64, vpid), TEAR_SHM_OFFSETS.vpid);
   page.writeBigUInt64LE(BigInt.asUintN(64, vppid), TEAR_SHM_OFFSETS.vppid);
   page.writeBigUInt64LE(BigInt.asUintN(64, vpid + 1n), TEAR_SHM_OFFSETS.vpid_alloc);
-  page.writeBigUInt64LE(1n, TEAR_SHM_OFFSETS.vtid_alloc);
+  page.writeBigUInt64LE(TEAR_VTID_BASE, TEAR_SHM_OFFSETS.vtid_alloc);
   page.writeUInt32LE(netStrict >>> 0, TEAR_SHM_OFFSETS.net_strict);
   page.writeUInt32LE(0, TEAR_SHM_OFFSETS.allow_loopback_ports_len);
 
