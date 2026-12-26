@@ -1641,7 +1641,6 @@ struct ParsedHttpReply {
 #[derive(Clone, Debug)]
 enum ParsedHttpBody {
     Empty,
-    Json(Value),
     Text(String),
     Bytes(Vec<u8>),
 }
@@ -1660,14 +1659,10 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
     let status: u16 = parts.next()?.parse().ok()?;
 
     let mut headers = Vec::new();
-    let mut is_json_ct = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let name = k.trim().to_ascii_lowercase();
             let val = v.trim().to_owned();
-            if name == "content-type" && val.to_ascii_lowercase().contains("application/json") {
-                is_json_ct = true;
-            }
             if matches!(name.as_str(), "content-length" | "connection") {
                 continue;
             }
@@ -1675,17 +1670,10 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
         }
     }
 
+    // Preserve the recorded bytes even for JSON. A JS object literal would
+    // round large integers and lose the original formatting on replay.
     let body = if body_bytes.is_empty() {
         ParsedHttpBody::Empty
-    } else if is_json_ct {
-        if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
-            headers.retain(|(k, _)| k != "content-type");
-            ParsedHttpBody::Json(v)
-        } else if let Ok(s) = std::str::from_utf8(body_bytes) {
-            ParsedHttpBody::Text(s.to_owned())
-        } else {
-            ParsedHttpBody::Bytes(body_bytes.to_vec())
-        }
     } else if let Ok(s) = std::str::from_utf8(body_bytes) {
         ParsedHttpBody::Text(s.to_owned())
     } else {
@@ -1723,7 +1711,6 @@ fn format_standin_reply_fields(reply: &ParsedHttpReply) -> String {
     }
     match &reply.body {
         ParsedHttpBody::Empty => {}
-        ParsedHttpBody::Json(v) => fields.push(format!("json: {}", format_ts_value(v))),
         ParsedHttpBody::Text(s) => fields.push(format!(
             "body: {}",
             serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
@@ -2368,12 +2355,21 @@ mod tests {
         let raw = b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Req: abc\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
         let parsed = parse_http_response(raw).expect("valid HTTP/1.1");
         assert_eq!(parsed.status, 201);
-        assert_eq!(parsed.headers, vec![("x-req".to_owned(), "abc".to_owned())]);
         assert_eq!(
             format_standin_reply_fields(&parsed),
-            r#"{ status: 201, headers: { "x-req": "abc" }, json: { ok: true } }"#
+            r#"{ status: 201, headers: { "content-type": "application/json", "x-req": "abc" }, body: "{\"ok\":true}" }"#
         );
-        assert!(matches!(parsed.body, ParsedHttpBody::Json(ref v) if v["ok"] == true));
+    }
+
+    #[test]
+    fn preserves_recorded_json_without_reserializing_it() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json; v=2\r\n\r\n\
+                    { \"id\": 12345678901234567890 }\n";
+        let parsed = parse_http_response(raw).unwrap();
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/json; v=2" }, body: "{ \"id\": 12345678901234567890 }\n" }"#
+        );
     }
 
     #[test]
@@ -2482,7 +2478,10 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("await h.act({ llm: { call: \"llm#1\", part: { kind: \"respond\", bytes: [1] } } }, { deliver: () => req_llm_1.reply({ status: 200, json: { charged: true } }) });"),
+            code.contains(concat!(
+                r#"await h.act({ llm: { call: "llm#1", part: { kind: "respond", bytes: [1] } } }, "#,
+                r#"{ deliver: () => req_llm_1.reply({ status: 200, headers: { "content-type": "application/json" }, body: "{\"charged\":true}" }) });"#,
+            )),
             "{code}"
         );
         assert!(
