@@ -22,16 +22,18 @@ describe("openSystem() host preloads", () => {
     });
   }
 
-  for (const [kind, exports] of [
-    ["an ESM-only", { import: "./esm.mjs" }],
-    ["a dual", { import: "./esm.mjs", require: "./cjs.cjs" }],
+  for (const [kind, name, exports] of [
+    ["an ESM-only package", "tracer", { import: "./esm.mjs" }],
+    ["a dual package", "tracer", { import: "./esm.mjs", require: "./cjs.cjs" }],
+    // tear has its own `mysql2`, which must not replace the project's.
+    ["a package that tear also has", "mysql2", { import: "./esm.mjs" }],
   ] as const) {
-    test(`loads the ESM entry of ${kind} package`, async () => {
+    test(`loads the ESM entry of ${kind}`, async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tear-preload-test-"));
       try {
-        const pkg = path.join(dir, "node_modules", "tracer");
+        const pkg = path.join(dir, "node_modules", name);
         fs.mkdirSync(pkg, { recursive: true });
-        fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "tracer", exports }));
+        fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name, exports }));
         fs.writeFileSync(path.join(pkg, "esm.mjs"), 'process.env["TEAR_PRELOAD_MARKER"] = "esm";\n');
         fs.writeFileSync(path.join(pkg, "cjs.cjs"), 'process.env["TEAR_PRELOAD_MARKER"] = "cjs";\n');
         const system = path.join(dir, "tracer.system.ts");
@@ -42,7 +44,7 @@ import { js } from ${sourceUrl("hosts/typescript/src/js/index.ts")};
 import { builtins } from ${sourceUrl("hosts/typescript/src/builtins/index.ts")};
 
 const app = js<{ marker: string | null }>({
-  preload: ["tracer"],
+  preload: ["${name}"],
   runtime: builtins(),
   start: () => ({ marker: process.env["TEAR_PRELOAD_MARKER"] ?? null }),
   observe: (a) => a,

@@ -453,10 +453,19 @@ function resolveHostPreload(p: string, absFile: string): string {
     // Any other code, such as ERR_PACKAGE_PATH_NOT_EXPORTED, means the package is there.
     if ((err as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") return p;
   }
+  // Bun's createRequire also reports an import-only package as not found, so ask it as an import.
+  const bun = (globalThis as { Bun?: { resolveSync(id: string, from: string): string } }).Bun;
+  if (bun !== undefined) {
+    try {
+      bun.resolveSync(p, path.dirname(absFile));
+      return p;
+    } catch {
+      // Not found from the system file either way.
+    }
+  }
   try {
     return createRequire(import.meta.url).resolve(p);
   } catch {
-    // Bun also reports an import-only package as not found. The host can still load it.
     return p;
   }
 }
