@@ -141,7 +141,7 @@ pub struct SecondaryFailure<V> {
 #[derive(Clone, Debug)]
 pub struct RunFailure<V> {
     pub kind: FailureKind,
-    /// The pinned example it's about (one that failed, or an expected failure that passed).
+    /// The index of the pinned example this failure is about, if any.
     pub example: Option<usize>,
     /// `AssertionFailed`, `Defect`, a health check's name, `UsageError`, `InvalidReplayToken`, ...
     pub label: String,
@@ -501,6 +501,11 @@ async fn phases<D: Driver>(
                     "xfail_example passed unexpectedly".to_owned(),
                     seed,
                 );
+                f.example = Some(i);
+                return Err(f);
+            }
+            Outcome::Rejected if xfail => {
+                let mut f = usage(format!("assume rejected example #{} (xfail)", i + 1), seed);
                 f.example = Some(i);
                 return Err(f);
             }

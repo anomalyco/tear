@@ -19,9 +19,12 @@ const fake = Object.create((globalThis as { Temporal: { ZonedDateTime: { prototy
 const app = effectHost({
   engine: "bun",
   layer: (tear) => tear.runtime,
-  act: () => (globalThis as { Temporal: { PlainDate: { from(s: string): { toZonedDateTime(z: unknown): unknown } } } }).Temporal.PlainDate.from(
-    "2020-01-01",
-  ).toZonedDateTime(fake),
+  act: () =>
+    Effect.sync(() =>
+      (globalThis as { Temporal: { PlainDate: { from(s: string): { toZonedDateTime(z: unknown): unknown } } } }).Temporal.PlainDate.from(
+        "2020-01-01",
+      ).toZonedDateTime(fake),
+    ),
   observe: () => Effect.succeed({}),
 });
 

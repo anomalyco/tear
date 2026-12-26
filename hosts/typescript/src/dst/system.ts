@@ -120,8 +120,12 @@ export interface DstSystemSession {
   observe<Snap = Record<string, unknown>>(): Promise<Snap>;
   observe<Snap = unknown>(node: string): Promise<Snap>;
   nowNs(): bigint;
-  /** Checks the test's pending-send policy at the end of a successful replay. */
-  checkPending(): void;
+  /**
+   * Fails if a send never got its reply and the test doesn't allow that. With `atEnd: false` a
+   * reply can still be on its way: it fails only if no open call, held message or timer could bring
+   * one.
+   */
+  checkPending(opts?: { readonly atEnd?: boolean }): void;
   close(): Promise<void>;
 }
 
@@ -1599,9 +1603,11 @@ class SystemSessionImpl implements DstSystemSession {
     return this.sw.nowNs;
   }
 
-  checkPending(): void {
+  checkPending(opts?: { readonly atEnd?: boolean }): void {
     this.ensureOpen();
-    if (this.test?.allowPending) return;
+    if (opts?.atEnd === false) {
+      if (this.sw.openCalls().length > 0 || this.sw.holdsMessages() || this.sw.earliestTimer() !== null) return;
+    } else if (this.test?.allowPending) return;
     const first = this.pendingSends.values().next().value;
     if (!first) return;
     const { host, action, step } = first.sent;
@@ -1656,7 +1662,7 @@ function bindSystemSession(session: SystemSessionImpl): DstSystemSession {
     observe: ((node?: string) =>
       node === undefined ? session.observe() : session.observe(node)) as DstSystemSession["observe"],
     nowNs: () => session.nowNs(),
-    checkPending: () => session.checkPending(),
+    checkPending: (opts) => session.checkPending(opts),
     close: () => session.close(),
   };
 }

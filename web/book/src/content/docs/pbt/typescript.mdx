@@ -189,7 +189,7 @@ Integer ranges are inclusive: `gen.int(0, 3)` (or `gen.int({ min: 0, max: 3 })`)
 
 A `minLength` above a collection's default cap raises the cap, so `gen.array(g, { minLength: 40 })` needs no `maxLength` (the defaults are 32 for `array`, `set`, `map` and `stringOf`, and 64 for `string` and `bytes`). `gen.stringOf` counts its bounds in units, not characters. An explicit `maxLength` below `minLength` still throws.
 
-Counterexample reports read domain values as you'd expect: Dates print as ISO strings (`Invalid Date` when invalid), URLs as `URL("…")`, RegExps as `/source/flags`, Errors as `Name: message`, and every TypedArray or `DataView` element by element. `gen.set` and `gen.map` compare them by value, so distinct Dates and URLs are not treated as duplicates.
+Counterexample reports read domain values as you'd expect: Dates print as ISO strings (`Invalid Date` when invalid), URLs as `URL("…")`, RegExps as `/source/flags`, Errors as `Name: message`, and every TypedArray or `DataView` element by element. `gen.set` and `gen.map` compare them by value, so distinct Dates and URLs are not treated as duplicates. They also compare plain objects, arrays, `Set`s, `Map`s and `ArrayBuffer`s by value, and any other object, function or symbol by reference.
 
 Every generator also has `.map(fn)`, `.filter(pred)` and `.flatMap(fn)`:
 
@@ -230,7 +230,7 @@ The context `cx`, passed after the generated values, has four methods. Each is a
 | `cx.target(score, label?)` | Asks tear to search for inputs that maximize `score` after the random phase. |
 | `cx.fail(message)` | Fails the case with a message. |
 
-Pin cases you always want to run with `.example(args)`. They run first, before random cases. `.xfailExample(args)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`.
+Pin cases you always want to run with `.example(args)`. They run first, before random cases. `.xfailExample(args)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`. If `assume` rejects it, the test fails with a `UsageError`, because the case was never checked.
 
 ```ts title="percent.test.ts"
 import { expect } from "bun:test";

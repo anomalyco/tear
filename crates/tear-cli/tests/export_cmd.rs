@@ -2110,3 +2110,99 @@ fn valid_and_legacy_recordings_still_export_and_pin() {
     assert_eq!(pinned["recordingVerdict"], "pass", "{pinned}");
     assert_eq!(pinned["pin"]["kind"], "property", "{pinned}");
 }
+
+#[test]
+fn a_test_exported_from_a_known_bug_passes_until_it_is_fixed() {
+    let project = Project::new();
+    let guard = "if (action.op === \"Risky\" && app.bug === \"known-flaky\")";
+    let when = |cond: &str| {
+        let edited = fixtures::MASKS.replace(guard, cond);
+        assert_ne!(edited, fixtures::MASKS);
+        edited
+    };
+    let buggy = when("if (action.op === \"Risky\")");
+    project.install("masks.tear.ts", &buggy);
+    let rep = json(
+        &project.tear(&["test", "masks.tear.ts", "--runs", "1", "--seed", "0"]),
+        0,
+    );
+    assert_eq!(rep["maskedBugs"]["known-flaky"], 1, "{rep}");
+    let token = rep["lastReplayToken"].as_str().unwrap();
+    let export = [
+        "export",
+        "masks.tear.ts",
+        "--replay",
+        token,
+        "--out",
+        "known.test.ts",
+    ];
+    let meta = json(&project.tear(&export), 0);
+    assert_eq!(meta["reproducedFailure"], false, "{meta}");
+    let code = meta["code"].as_str().unwrap();
+    assert_valid_ts(code);
+    assert_strict_ts(code);
+
+    let early = when("if (true)");
+    let other = buggy.replace("knownBug(\"known-flaky\"", "knownBug(\"other\"");
+    for (source, exit, message) in [
+        (buggy.as_str(), 0, ""),
+        (
+            fixtures::MASKS,
+            1,
+            "known bug known-flaky no longer happens here",
+        ),
+        (early.as_str(), 1, "known bug: known-flaky (TICKET-1)"),
+        (other.as_str(), 1, "known bug: other (TICKET-1)"),
+    ] {
+        project.install("masks.tear.ts", source);
+        let run = project.bun("known.test.ts");
+        assert_eq!(run.status.code(), Some(exit), "{}", said(&run));
+        assert!(said(&run).contains(message), "{}", said(&run));
+    }
+
+    // A failure after the bug still counts, as in `tear test`.
+    let unclosed = buggy.replace(
+        "observe: (app)",
+        "close: () => { throw new Error(\"close failed\"); },\n  observe: (app)",
+    );
+    assert_ne!(unclosed, buggy);
+    project.install("masks.tear.ts", &unclosed);
+    json(
+        &project.tear(&["test", "masks.tear.ts", "--runs", "1", "--seed", "0"]),
+        1,
+    );
+    let meta = json(&project.tear(&export), 0);
+    assert_eq!(meta["reproducedFailure"], true, "{meta}");
+    let run = project.bun("known.test.ts");
+    assert_eq!(run.status.code(), Some(1), "{}", said(&run));
+    assert!(said(&run).contains("close failed"), "{}", said(&run));
+
+    // An exported test never calls choices(), and boot has no step to expect the bug in.
+    let choices = "choices: () => [";
+    let open = "open: (ctx) => (";
+    for (from, to) in [
+        (
+            choices,
+            "choices: (w) => w.step === 1 ? knownBug(\"unreachable\") : [",
+        ),
+        (
+            choices,
+            "choices: (w) => w.step === 2 ? knownBug(\"unreachable\") : [",
+        ),
+        (
+            open,
+            "open: (ctx) => ctx.bug === undefined ? knownBug(\"unreachable\") : (",
+        ),
+    ] {
+        let edited = fixtures::MASKS.replace(from, to);
+        assert_ne!(edited, fixtures::MASKS);
+        project.install("masks.tear.ts", &edited);
+        let out = project.tear_human(&export);
+        assert_eq!(out.status.code(), Some(3), "{to}: {}", said(&out));
+        assert!(
+            said(&out).contains("cannot export known bug unreachable"),
+            "{to}: {}",
+            said(&out)
+        );
+    }
+}

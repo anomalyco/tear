@@ -2593,6 +2593,44 @@ fn effect_host_rejects_clock_read_in_fake_zoned_date_time_argument() {
     assert_eq!(r["failure"]["kind"]["kind"], "unhookedTime", "{r}");
 }
 
+/// Date newTarget, real ZonedDateTime zone getter, and patched brand getters must not hide clock reads.
+#[test]
+fn effect_host_rejects_clock_read_in_second_review_escape_probes() {
+    let p = node_project();
+    for file in [
+        "node/effect-intl-escape-date-newtarget.system.ts",
+        "node/effect-intl-escape-zdt-zone-getter.system.ts",
+        "node/effect-intl-escape-brand-patch.system.ts",
+        "node/effect-intl-escape-primitive-options.system.ts",
+        "node/effect-intl-escape-primitive-rtf-options.system.ts",
+        "node/effect-intl-escape-wrong-duration.system.ts",
+        "node/effect-intl-escape-wrong-plaintime.system.ts",
+        "node/effect-intl-escape-equals-bag.system.ts",
+        "node/effect-intl-escape-hebrew-era.system.ts",
+    ] {
+        let (code, r) = tear(p.path(), &["test", file, "--runs", "1"]);
+        assert_ne!(code, 0, "{file}: {r}");
+        assert_eq!(r["status"], "fail", "{file}: {r}");
+        assert_eq!(r["failure"]["kind"]["kind"], "unhookedTime", "{file}: {r}");
+    }
+}
+
+/// Patched WeakMap/Array primordials are not invoked inside authorization.
+#[test]
+fn effect_host_intl_ignores_patched_depth_counter_primordials() {
+    let p = node_project();
+    let (code, r) = tear(
+        p.path(),
+        &[
+            "test",
+            "node/effect-intl-patch-safe.system.ts",
+            "--runs",
+            "1",
+        ],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+}
+
 /// On macOS, a TEAR_NODE that is a `#!/bin/sh` script loses DYLD_INSERT_LIBRARIES (SIP drops it
 /// through /bin/sh), so its host would run on the real clock: the open fails, naming the cause.
 /// The node binary itself loads the shim and the same system passes --twice; TEAR_DET=0, the way

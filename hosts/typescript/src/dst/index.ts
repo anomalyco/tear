@@ -32,7 +32,7 @@ import {
   tearShm,
 } from "../system/tear-shm.ts";
 import { raw } from "../system/raw.ts";
-import { type Host, type Test, TestFailure } from "../test.ts";
+import { type Host, isTestFailure, type Test, TestFailure } from "../test.ts";
 import type { OpenCall } from "../system/protocol.ts";
 import { type VirtualTrialClock, virtualTrialClock } from "../virtual-clock.ts";
 import { type ActOptions, type DstTestSession, type OpenTestOptions, openTest as openTestWithController } from "./host.ts";
@@ -155,6 +155,8 @@ export interface DstHandle {
   pendingTimerCount(): number;
   configure(opts: ConfigureDstOptions): void;
   withSchedule<T>(schedule: Schedule, fn: () => Promise<T> | T): Promise<T>;
+  /** Passes while `fn` throws `knownBug(name)`: a test exported from a run that hit one expects it. */
+  expectKnownBug(name: string, fn: () => unknown): Promise<void>;
   openSqlite(dbPath?: string): unknown;
   allowLoopbackPort(port: number): () => void;
   standin(name: string, spec?: StandinSpec): Promise<DstStandin>;
@@ -900,6 +902,16 @@ function requireController(): DstController {
   return existing;
 }
 
+async function expectKnownBug(name: string, fn: () => unknown): Promise<void> {
+  try {
+    await fn();
+  } catch (error) {
+    if (isTestFailure(error) && error.failure.knownBug === true && error.failure.name === name) return;
+    throw error;
+  }
+  throw new Error(`known bug ${name} no longer happens here: if it's fixed, remove its knownBug() call and export this test again`);
+}
+
 /** Unified public DST handle for tests and `tear export` compiled repros. */
 export const dst: DstHandle = {
   get seed(): bigint {
@@ -918,6 +930,7 @@ export const dst: DstHandle = {
   pendingTimerCount: () => requireController().pendingTimerCount(),
   configure: (opts: ConfigureDstOptions) => requireController().configure(opts),
   withSchedule: <T>(schedule: Schedule, fn: () => Promise<T> | T) => requireController().withSchedule(schedule, fn),
+  expectKnownBug,
   openSqlite: (dbPath?: string) => requireController().openSqlite(dbPath),
   allowLoopbackPort: (port: number) => requireController().allowLoopbackPort(port),
   standin: (name: string, spec?: StandinSpec) => requireController().standin(name, spec),

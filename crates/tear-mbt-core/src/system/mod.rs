@@ -522,6 +522,8 @@ pub struct SystemTrialReport {
     pub masked: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    /// The step a masked known bug ended; None if none did, or if it fired at boot.
+    pub masked_step: Option<usize>,
     pub turns: usize,
 }
 
@@ -583,6 +585,7 @@ fn replay_with<'a>(
             trace: out.trace,
             masked: out.masked,
             masked_issues: out.masked_issues,
+            masked_step: out.masked_step,
             turns: out.turns,
         }
     }))

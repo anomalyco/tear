@@ -6,7 +6,7 @@ use crate::file_safety::{atomic_write, resolve_path_identity};
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -786,6 +786,37 @@ pub(crate) fn boundary_choices_refusal(origin: &str) -> CliError {
     ))
 }
 
+/// The known bug that ended a replay of `steps` steps, if one did. An exported test can't expect
+/// one from boot, which has no step, or from `choices()`, which it never calls.
+pub(crate) fn exported_known_bug(
+    masked: &BTreeMap<tear_mbt_core::test::Name, usize>,
+    step: Option<usize>,
+    steps: usize,
+) -> CliResult<Option<&str>> {
+    let Some(name) = masked.keys().next() else {
+        return Ok(None);
+    };
+    if step.is_some_and(|s| s + 1 == steps) {
+        return Ok(Some(name));
+    }
+    Err(CliError::new(format!(
+        "cannot export known bug {name}: it fires at boot or in choices(), not in a step an exported test runs; replay the token with tear test --replay instead"
+    )))
+}
+
+/// Makes the step rendered from `start` on expect the known bug that ends it.
+pub(crate) fn expect_known_bug(out: &mut String, start: usize, name: &str) {
+    let step = out.split_off(start);
+    out.push_str(&format!(
+        "    await dst.expectKnownBug({}, async () => {{\n",
+        Value::from(name)
+    ));
+    for line in step.lines() {
+        out.push_str(&format!("  {line}\n"));
+    }
+    out.push_str("    });\n");
+}
+
 pub(crate) fn generate_export(
     opts: &ExportOpts,
     out_path: Option<&Path>,
@@ -876,6 +907,8 @@ fn generate_single_host_export(
         .map_err(|e| CliError::new(format!("invalid --replay token: {e}")))?
         .report;
 
+    let known_bug =
+        exported_known_bug(&report.masked_bugs, report.masked_step, report.steps.len())?;
     let reproduced_failure = report.failure.is_some();
     let origin = report
         .failure
@@ -887,6 +920,7 @@ fn generate_single_host_export(
                 f.origin.operator.clone()
             }
         })
+        .or_else(|| known_bug.map(|name| format!("known-bug:{name}")))
         .unwrap_or_else(|| "pass".to_owned());
     // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
     if let Some(failure) = &report.failure {
@@ -937,6 +971,7 @@ fn generate_single_host_export(
         declared_services: &declared_services,
         steps,
         service_steps,
+        known_bug,
     })?;
 
     Ok(ExportGenerated {
@@ -1835,6 +1870,8 @@ struct SingleHostRenderInput<'a> {
     declared_services: &'a [String],
     steps: &'a [GuidedStep],
     service_steps: &'a [ServiceStepRecord],
+    /// The known bug that ends the last step.
+    known_bug: Option<&'a str>,
 }
 
 fn step_decisions(step: &GuidedStep) -> Vec<ReplayDecision> {
@@ -1984,6 +2021,7 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     let mut cursor = 0usize;
     for (idx, step) in input.steps.iter().enumerate() {
         refuse_database_order(idx, step)?;
+        let start = out.len();
         let decisions = step_decisions(step);
         let indent = if decisions.is_empty() {
             "    "
@@ -2010,6 +2048,9 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
 
         if !decisions.is_empty() {
             out.push_str("    });\n");
+        }
+        if let Some(name) = input.known_bug.filter(|_| idx + 1 == input.steps.len()) {
+            expect_known_bug(&mut out, start, name);
         }
     }
     out.push_str("  } finally {\n");
@@ -2259,6 +2300,7 @@ mod tests {
             declared_services: &["llm".to_owned()],
             steps,
             service_steps: records,
+            known_bug: None,
         })
     }
 
@@ -2572,6 +2614,7 @@ mod tests {
             declared_services: &[],
             steps: &[s0],
             service_steps: &[],
+            known_bug: None,
         })
         .expect("render bun single-host test");
         assert!(

@@ -34,6 +34,7 @@ import { basename } from "node:path";
 import { SystemFailure } from "./contract.ts";
 import { nodeLoader, setDeterministicRuntimeActive, syncBuiltinESMExports } from "./runtime-state.ts";
 import { raw, stashInternal } from "./raw.ts";
+import { installIntlWatchHooks, rawReflectApply, rawWeakMapDelete, rawWeakMapGet, rawWeakMapSet } from "./intl-watch.ts";
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
@@ -50,34 +51,6 @@ import {
 } from "./fs-watch.ts";
 
 export { withoutGate };
-
-const rawReflectApply = Reflect.apply;
-const rawReflectConstruct = Reflect.construct;
-const rawReflectSet = Reflect.set;
-const rawReflectDefineProperty = Reflect.defineProperty;
-const rawReflectDeleteProperty = Reflect.deleteProperty;
-const rawObjectSetPrototypeOf = Object.setPrototypeOf;
-const rawObjectCreate = Object.create;
-const isWin32 = process.platform === "win32";
-const rawIntlLocaleToString = (() => {
-  try {
-    const locale = (Intl as unknown as { Locale?: { prototype?: object } }).Locale;
-    const proto = locale?.prototype;
-    if (proto === undefined) return undefined;
-    const desc = Object.getOwnPropertyDescriptor(proto, "toString");
-    const fn = desc?.get ?? desc?.value;
-    return typeof fn === "function" ? (fn as (this: unknown) => unknown) : undefined;
-  } catch {
-    return undefined;
-  }
-})();
-
-const rawApply = (fn: AnyFn, thisArg: unknown, args: unknown[]) => rawReflectApply(fn, thisArg, args);
-
-const setFnMeta = (fn: AnyFn, name: string, length: number) => {
-  rawReflectDefineProperty(fn, "name", { value: name, configurable: true });
-  rawReflectDefineProperty(fn, "length", { value: length, configurable: true });
-};
 
 /** The async spawn APIs a platform may route through the switch (`js({ spawn })`). */
 export type SpawnApi = "Bun.spawn" | "node:child_process spawn" | "node:child_process exec" | "node:child_process execFile";
@@ -124,7 +97,7 @@ export interface TimeHandler {
   /** Where `performance.now()`, `process.hrtime` and `Bun.nanoseconds()` count from. */
   readonly originNs: bigint;
   /** Registers a virtual timer; `delayMs <= 0` is due now (drained within the turn). */
-  timer(kind: TimerKind, fn: () => void, delayMs: number, repeat: boolean): TearTimerHandle;
+  timer(kind: TimerKind, fn: () => void, delayMs: number, repeat: boolean, queue?: object | null): TearTimerHandle;
   /** Clears a timer by numeric id; `false` if it isn't one of this handler's. */
   clear(handle: unknown): boolean;
   random(): number;
@@ -486,7 +459,7 @@ export function unwrapped<T>(fn: T): T {
 // ---------------------------------------------------------------------------------------------
 // Escapes
 
-const HOOK_FILES = /(?:[\\/](?:src|dist[\\/]host)[\\/](?:system[\\/]hooks|builtins[\\/](?:runtime|async-boundary|globals)|effect[\\/]system[\\/]escape-watch|js[\\/](?:ws|node-http|xhr|intercept|spawn))\.[cm]?[jt]s|(?:runners[\\/](?:jest|vitest)|@tear[\\/](?:jest-runner|vitest-pool))[\\/]src[\\/](?:environment|preload|setup|dst-bridge)\.[cm]?[jt]s|[\\/]dist[\\/]runners[\\/](?:bun|jest|vitest)[\\/](?:environment|preload|setup|dst-bridge|worker-preload|pool|index|runner)\.[cm]?[jt]s)/;
+const HOOK_FILES = /(?:[\\/](?:src|dist[\\/]host)[\\/](?:system[\\/](?:hooks|intl-watch)|builtins[\\/](?:runtime|async-boundary|globals)|effect[\\/]system[\\/]escape-watch|js[\\/](?:ws|node-http|xhr|intercept|spawn))\.[cm]?[jt]s|(?:runners[\\/](?:jest|vitest)|@tear[\\/](?:jest-runner|vitest-pool))[\\/]src[\\/](?:environment|preload|setup|dst-bridge)\.[cm]?[jt]s|[\\/]dist[\\/]runners[\\/](?:bun|jest|vitest)[\\/](?:environment|preload|setup|dst-bridge|worker-preload|pool|index|runner)\.[cm]?[jt]s)/;
 
 /**
  * The first stack frame outside tear's hooks and the runtime's own code (Node's `node:internal`
@@ -617,14 +590,45 @@ function clampTimeoutMs(delay: unknown): number {
   const ms = Number(delay);
   if (!Number.isFinite(ms)) return ms > 0 ? 1 : 0;
   if (ms <= 0) return 0;
-  if (ms > TIMEOUT_MAX_MS) return 1;
+  // Like Node and Bun, a delay below 1 ms is 1 ms. 0 stays 0: it drains within the turn.
+  if (ms < 1 || ms > TIMEOUT_MAX_MS) return 1;
   return ms;
 }
 
+/** The id a clear function was given: a number, or exactly its decimal string (`"5"`, never `" 5"` or `"5.0"`). */
+function timerIdOf(handle: unknown): number | null {
+  if (typeof handle === "number") return handle;
+  return typeof handle === "string" && String(Number(handle)) === handle ? Number(handle) : null;
+}
+
 const authorizedNativeDepth = {
-  clock: new WeakMap<object, { depth: number; before: { realtimeClock: bigint; rand: bigint } }>(),
-  rand: new WeakMap<object, { depth: number; before: { realtimeClock: bigint; rand: bigint } }>(),
+  clock: new WeakMap<object, { before: { realtimeClock: bigint; rand: bigint } }>(),
+  rand: new WeakMap<object, { before: { realtimeClock: bigint; rand: bigint } }>(),
 };
+
+function withAuthorizedKind<T>(
+  kind: "clock" | "rand",
+  c: TimeHandler,
+  shm: NonNullable<ReturnType<typeof tearShm>>,
+  fn: () => T,
+): T {
+  const map = authorizedNativeDepth[kind];
+  if (rawReflectApply(rawWeakMapGet, map, [c]) !== undefined) return fn();
+  const state = { before: shm.readWatchCounters() };
+  rawReflectApply(rawWeakMapSet, map, [c, state]);
+  try {
+    return fn();
+  } finally {
+    rawReflectApply(rawWeakMapDelete, map, [c]);
+    const after = shm.readWatchCounters();
+    if (kind === "clock" && after.realtimeClock > state.before.realtimeClock) {
+      c.authorizedRealtimeClock!(after.realtimeClock - state.before.realtimeClock);
+    }
+    if (kind === "rand" && after.rand > state.before.rand) {
+      c.authorizedRand!(after.rand - state.before.rand);
+    }
+  }
+}
 
 /** Authorizes internal Ring-1 CLOCK_REALTIME and/or RNG reads during clean operations (Intl init, SQLite open) in pure effect() watch mode. */
 function withAuthorizedNative<T>(opts: { clock?: boolean; rand?: boolean }, fn: () => T): T {
@@ -635,326 +639,12 @@ function withAuthorizedNative<T>(opts: { clock?: boolean; rand?: boolean }, fn: 
   if (!wantClock && !wantRand) return fn();
   const shm = tearShm();
   if (shm === null) return fn();
-  const exits: (() => void)[] = [];
-  const enter = (kind: "clock" | "rand") => {
-    const map = authorizedNativeDepth[kind];
-    const existing = map.get(c);
-    if (existing !== undefined) {
-      existing.depth++;
-      exits.push(() => {
-        existing.depth--;
-        if (existing.depth === 0) {
-          map.delete(c);
-          const after = shm.readWatchCounters();
-          if (kind === "clock" && after.realtimeClock > existing.before.realtimeClock) {
-            c.authorizedRealtimeClock!(after.realtimeClock - existing.before.realtimeClock);
-          }
-          if (kind === "rand" && after.rand > existing.before.rand) {
-            c.authorizedRand!(after.rand - existing.before.rand);
-          }
-        }
-      });
-      return;
-    }
-    const state = { depth: 1, before: shm.readWatchCounters() };
-    map.set(c, state);
-    exits.push(() => {
-      state.depth--;
-      if (state.depth === 0) {
-        map.delete(c);
-        const after = shm.readWatchCounters();
-        if (kind === "clock" && after.realtimeClock > state.before.realtimeClock) {
-          c.authorizedRealtimeClock!(after.realtimeClock - state.before.realtimeClock);
-        }
-        if (kind === "rand" && after.rand > state.before.rand) {
-          c.authorizedRand!(after.rand - state.before.rand);
-        }
-      }
-    });
-  };
-  if (wantClock) enter("clock");
-  if (wantRand) enter("rand");
-  try {
-    return fn();
-  } finally {
-    for (let i = exits.length - 1; i >= 0; i--) exits[i]!();
+  if (wantClock && wantRand) {
+    return withAuthorizedKind("clock", c, shm, () => withAuthorizedKind("rand", c, shm, fn));
   }
-}
-
-/** Abstract ToString without `String`'s Symbol exception, so symbols throw as the spec does. */
-function toStr(value: unknown): string {
-  return `${value as string}`;
-}
-
-function isObjectLike(value: unknown): value is Record<string, unknown> {
-  return value !== null && (typeof value === "object" || typeof value === "function");
-}
-
-function dateCtorArg(value: unknown): unknown {
-  if (!isObjectLike(value)) return value;
-  if (value instanceof raw.Date) return raw.Date.prototype.getTime.call(value);
-  const exotic = (value as Record<PropertyKey, unknown>)[Symbol.toPrimitive];
-  if (exotic !== undefined && exotic !== null) {
-    if (typeof exotic !== "function") throw new TypeError("Symbol.toPrimitive is not a function");
-    const result = rawReflectApply(exotic, value, ["default"]);
-    if (isObjectLike(result)) throw new TypeError("Cannot convert object to primitive value");
-    return result;
-  }
-  const valueOf = value.valueOf;
-  if (typeof valueOf === "function") {
-    const result = rawReflectApply(valueOf, value, []);
-    if (!isObjectLike(result)) return result;
-  }
-  const toString = value.toString;
-  if (typeof toString === "function") {
-    const result = rawReflectApply(toString, value, []);
-    if (!isObjectLike(result)) return result;
-  }
-  throw new TypeError("Cannot convert object to primitive value");
-}
-
-type OptionKind = "string" | "number" | "boolean" | "stringOrNumber";
-
-function snapshotIntlOptions(opt: unknown, spec: Record<string, OptionKind>): unknown {
-  if (opt === undefined) return undefined;
-  if (!isObjectLike(opt)) return opt;
-  const copy = rawObjectCreate(null) as Record<string, unknown>;
-  for (const k of Object.keys(spec)) {
-    const v = opt[k];
-    if (v === undefined) continue;
-    const kind = spec[k];
-    copy[k] =
-      kind === "string"
-        ? toStr(v)
-        : kind === "number"
-          ? +(v as number)
-          : kind === "stringOrNumber"
-            ? typeof v === "number"
-              ? v
-              : toStr(v)
-            : Boolean(v);
-  }
-  return copy;
-}
-
-function snapshotLocales(locales: unknown): unknown {
-  if (locales === undefined || typeof locales === "string") return locales;
-  if (locales === null) return null;
-  if (!isObjectLike(locales)) return [];
-  if (rawIntlLocaleToString !== undefined) {
-    try {
-      const tag = rawReflectApply(rawIntlLocaleToString, locales, []);
-      if (typeof tag === "string") return tag;
-    } catch {
-      // Not an Intl.Locale.
-    }
-  }
-  const element = (v: unknown): string => {
-    if (typeof v === "string" || isObjectLike(v)) {
-      if (isObjectLike(v) && rawIntlLocaleToString !== undefined) {
-        try {
-          const tag = rawReflectApply(rawIntlLocaleToString, v, []);
-          if (typeof tag === "string") return tag;
-        } catch {
-          // Not an Intl.Locale.
-        }
-      }
-      return toStr(v);
-    }
-    throw new TypeError("Locale must be a string or an object");
-  };
-  const out: string[] = [];
-  if (Array.isArray(locales)) {
-    for (let i = 0; i < locales.length; i++) if (i in locales) out.push(element(locales[i]));
-    return out;
-  }
-  const rawLen = locales["length"];
-  let len = 0;
-  if (rawLen !== undefined && rawLen !== null) {
-    const n = +rawLen;
-    if (Number.isFinite(n) && n > 0) len = Math.min(Math.floor(n), 2 ** 32 - 1);
-  }
-  for (let i = 0; i < len; i++) if (i in locales) out.push(element(locales[i]));
-  return out;
-}
-
-/** Snapshots user-supplied Intl locales/options before entering withAuthorizedNative so sneaky getters cannot hide native calls. */
-function snapshotIntlArgs(args: unknown[]): unknown[] {
-  const out: unknown[] = [];
-  if (args.length >= 1) out.push(snapshotLocales(args[0]));
-  if (args.length >= 2) out.push(snapshotIntlOptions(args[1], DTF_OPTIONS));
-  return out;
-}
-
-function snapshotIntlCtorArgs(args: unknown[], spec: Record<string, OptionKind>): unknown[] {
-  const out: unknown[] = [];
-  if (args.length >= 1) out.push(snapshotLocales(args[0]));
-  if (args.length >= 2) out.push(snapshotIntlOptions(args[1], spec));
-  return out;
-}
-
-const DTF_OPTIONS: Record<string, OptionKind> = {
-  localeMatcher: "string",
-  calendar: "string",
-  numberingSystem: "string",
-  hour12: "boolean",
-  hourCycle: "string",
-  timeZone: "string",
-  weekday: "string",
-  era: "string",
-  year: "string",
-  month: "string",
-  day: "string",
-  dayPeriod: "string",
-  hour: "string",
-  minute: "string",
-  second: "string",
-  fractionalSecondDigits: "number",
-  timeZoneName: "string",
-  formatMatcher: "string",
-  dateStyle: "string",
-  timeStyle: "string",
-};
-const RTF_OPTIONS: Record<string, OptionKind> = {
-  localeMatcher: "string",
-  numeric: "string",
-  style: "string",
-  numberingSystem: "string",
-};
-const DN_OPTIONS: Record<string, OptionKind> = {
-  localeMatcher: "string",
-  style: "string",
-  type: "string",
-  fallback: "string",
-  languageDisplay: "string",
-};
-const DF_OPTIONS: Record<string, OptionKind> = {
-  localeMatcher: "string",
-  numberingSystem: "string",
-  style: "string",
-  fractionalDigits: "number",
-  years: "string",
-  yearsDisplay: "string",
-  months: "string",
-  monthsDisplay: "string",
-  weeks: "string",
-  weeksDisplay: "string",
-  days: "string",
-  daysDisplay: "string",
-  hours: "string",
-  hoursDisplay: "string",
-  minutes: "string",
-  minutesDisplay: "string",
-  seconds: "string",
-  secondsDisplay: "string",
-  milliseconds: "string",
-  millisecondsDisplay: "string",
-  microseconds: "string",
-  microsecondsDisplay: "string",
-  nanoseconds: "string",
-  nanosecondsDisplay: "string",
-};
-const ZONED_OPTIONS: Record<string, OptionKind> = {
-  disambiguation: "string",
-  offset: "string",
-  overflow: "string",
-};
-const ZDT_TOSTRING_OPTIONS: Record<string, OptionKind> = {
-  calendarName: "string",
-  fractionalSecondDigits: "stringOrNumber",
-  roundingMode: "string",
-  smallestUnit: "string",
-  roundingIncrement: "number",
-  offset: "string",
-};
-const TRANSITION_OPTIONS: Record<string, OptionKind> = {
-  direction: "string",
-};
-const INSTANT_TOSTRING_OPTIONS: Record<string, OptionKind> = {
-  timeZone: "string",
-  fractionalSecondDigits: "stringOrNumber",
-  roundingMode: "string",
-  smallestUnit: "string",
-  roundingIncrement: "number",
-};
-
-function snapshotDurationLike(value: unknown): unknown {
-  if (!isObjectLike(value)) return value;
-  const copy = rawObjectCreate(null) as Record<string, unknown>;
-  for (const k of [
-    "years",
-    "months",
-    "weeks",
-    "days",
-    "hours",
-    "minutes",
-    "seconds",
-    "milliseconds",
-    "microseconds",
-    "nanoseconds",
-  ]) {
-    const v = value[k];
-    if (v !== undefined) copy[k] = typeof v === "number" ? v : +(v as number);
-  }
-  return copy;
-}
-
-const TEMPORAL_BAG_FIELDS = [
-  "epochNanoseconds",
-  "calendar",
-  "timeZone",
-  "offset",
-  "era",
-  "eraYear",
-  "monthCode",
-  "plainTime",
-  "year",
-  "month",
-  "day",
-  "hour",
-  "minute",
-  "second",
-  "millisecond",
-  "microsecond",
-  "nanosecond",
-] as const;
-
-function snapshotTemporalLike(
-  value: unknown,
-  isZonedDateTime?: (value: unknown) => boolean,
-  fields: readonly string[] = TEMPORAL_BAG_FIELDS,
-): unknown {
-  if (!isObjectLike(value)) return value;
-  if (isZonedDateTime !== undefined && isZonedDateTime(value)) return value;
-  const copy = rawObjectCreate(null) as Record<string, unknown>;
-  for (const k of fields) {
-    const v = value[k];
-    if (v === undefined) continue;
-    if (k === "timeZone") {
-      copy[k] = isZonedDateTime !== undefined && isZonedDateTime(v) ? v : toStr(v);
-    } else if (k === "plainTime") {
-      if (typeof v === "string") copy[k] = v;
-      else if (isObjectLike(v)) {
-        const bag = rawObjectCreate(null) as Record<string, unknown>;
-        let any = false;
-        for (const f of ["hour", "minute", "second", "millisecond", "microsecond", "nanosecond"]) {
-          const fv = v[f];
-          if (fv !== undefined) {
-            bag[f] = +(fv as number);
-            any = true;
-          }
-        }
-        copy[k] = any ? bag : toStr(v);
-      } else copy[k] = v;
-    } else if (k === "calendar" || k === "offset" || k === "era" || k === "monthCode") {
-      copy[k] = toStr(v);
-    } else if (k === "epochNanoseconds") {
-      copy[k] = typeof v === "bigint" ? v : BigInt(v as never);
-    } else {
-      copy[k] = +(v as number);
-    }
-  }
-  return copy;
+  return wantClock
+    ? withAuthorizedKind("clock", c, shm, fn)
+    : withAuthorizedKind("rand", c, shm, fn);
 }
 
 type AnyFn = (...args: unknown[]) => unknown;
@@ -1252,543 +942,15 @@ function install(s: HookState): Saved[] {
   const h = () => currentTimeHandler();
 
   // --- Time: Date, performance, hrtime.
-  // When Ring 1 (TEAR_SHM_PATH) is active, Ring 1 owns ambient clock physics natively; in patch
-  // mode these pass straight through to native C/VDSO hooks. Thin watch traps stay for pure effect()
-  // stack traces, and in-process fallback remains for standalone unit tests without Ring 1.
-  const RawDate = raw.Date;
-  raw.warmDate();
-  const rawDateUTC = RawDate.UTC.bind(RawDate);
-  const rawDateParse = RawDate.parse.bind(RawDate);
-  // On Windows, V8's Time::Now() caches GetSystemTimeAsFileTime() for 60s of QPC time,
-  // so mid-test wall-clock epoch jumps (e.g. dst.configure({ epochMs })) without a QPC jump
-  // return stale wall time from RawDate/raw.dateNow()/Intl; read c.nowNs() directly on win32.
-  const useNativeDate = () => isRing1Active() && process.platform !== "win32";
-  const TearDate = function Date(this: unknown, ...args: unknown[]): unknown {
-    const c = h();
-    if (new.target === undefined) {
-      if (c === null) return RawDate();
-      watched(c, "unhooked-time", "Date()");
-      if (useNativeDate()) return RawDate();
-      return new RawDate(msOf(c.nowNs())).toString();
-    }
-    const targetCtor = (new.target as unknown) === (TearDate as unknown) ? RawDate : new.target;
-    if (args.length === 0 && c !== null) {
-      watched(c, "unhooked-time", "new Date()");
-      if (useNativeDate()) return rawReflectConstruct(RawDate, [], targetCtor);
-      return rawReflectConstruct(RawDate, [msOf(c.nowNs())], targetCtor);
-    }
-    let safeArgs = args;
-    if (args.length === 1) safeArgs = [dateCtorArg(args[0])];
-    else if (args.length > 1) {
-      safeArgs = args.slice();
-      const count = Math.min(args.length, 7);
-      for (let i = 0; i < count; i++) safeArgs[i] = +(args[i] as number);
-    }
-    return withAuthorizedNative({ clock: true }, () => rawReflectConstruct(RawDate, safeArgs, targetCtor));
-  } as unknown as DateConstructor;
-  // Do NOT setPrototypeOf(TearDate, RawDate) and replace RawDate.prototype.constructor so
-  // Object.getPrototypeOf(Date) and Date.prototype.constructor cannot bypass virtual time or watch.
-  Object.defineProperty(TearDate, "prototype", { value: RawDate.prototype, writable: false });
-  Object.defineProperty(TearDate, "name", { value: "Date" });
-  Object.defineProperty(TearDate, "now", {
-    value: function now(): number {
-      const c = h();
-      if (c === null) return raw.dateNow();
-      watched(c, "unhooked-time", "Date.now()");
-      if (useNativeDate()) return raw.dateNow();
-      return msOf(c.nowNs());
-    },
-    writable: true,
-    configurable: true,
+  installIntlWatchHooks({
+    saved,
+    set,
+    replaceGetter,
+    h,
+    watched,
+    withAuthorizedNative,
+    msOf,
   });
-  Object.defineProperty(TearDate, "UTC", { value: rawDateUTC, writable: true, configurable: true });
-  const tearDateParse = function parse(this: unknown, ...args: unknown[]) {
-    const s = args.length === 0 ? undefined : toStr(args[0]);
-    return withAuthorizedNative({ clock: true }, () => (rawDateParse as AnyFn)(s));
-  };
-  setFnMeta(tearDateParse as AnyFn, "parse", 1);
-  Object.defineProperty(TearDate, "parse", {
-    value: tearDateParse,
-    writable: true,
-    configurable: true,
-  });
-  set(RawDate.prototype, "constructor", TearDate);
-  set(globalThis, "Date", TearDate);
-
-  const rawDateGetTime = RawDate.prototype.getTime;
-  const dateSetterCounts: Record<string, number> = {
-    setHours: 4,
-    setMinutes: 3,
-    setSeconds: 2,
-    setMilliseconds: 1,
-    setFullYear: 3,
-    setMonth: 2,
-    setDate: 1,
-    setYear: 1,
-  };
-  for (const method of [
-    "getHours",
-    "getMinutes",
-    "getSeconds",
-    "getMilliseconds",
-    "getTimezoneOffset",
-    "getFullYear",
-    "getMonth",
-    "getDate",
-    "getDay",
-    "setHours",
-    "setMinutes",
-    "setSeconds",
-    "setMilliseconds",
-    "setFullYear",
-    "setMonth",
-    "setDate",
-    "toString",
-    "toDateString",
-    "toTimeString",
-  ] as const) {
-    const orig = RawDate.prototype[method];
-    if (typeof orig !== "function") continue;
-    const setterCount = dateSetterCounts[method];
-    const wrapped = function (this: Date, ...args: unknown[]) {
-      let safeArgs = args;
-      if (setterCount !== undefined) {
-        rawApply(rawDateGetTime, this, []);
-        safeArgs = args.slice();
-        const count = Math.min(args.length, setterCount);
-        for (let i = 0; i < count; i++) safeArgs[i] = +(args[i] as number);
-      }
-      return withAuthorizedNative({ clock: true }, () => rawApply(orig as AnyFn, this, safeArgs));
-    };
-    setFnMeta(wrapped as AnyFn, method, (orig as AnyFn).length);
-    set(RawDate.prototype, method, wrapped);
-  }
-  const rawDateProto = RawDate.prototype as unknown as Record<string, unknown>;
-  for (const method of ["getYear", "setYear"] as const) {
-    const orig = rawDateProto[method];
-    if (typeof orig !== "function") continue;
-    const setterCount = dateSetterCounts[method];
-    const wrapped = function (this: Date, ...args: unknown[]) {
-      let safeArgs = args;
-      if (setterCount !== undefined) {
-        rawApply(rawDateGetTime, this, []);
-        safeArgs = args.slice();
-        const count = Math.min(args.length, setterCount);
-        for (let i = 0; i < count; i++) safeArgs[i] = +(args[i] as number);
-      }
-      return withAuthorizedNative({ clock: true }, () => rawApply(orig as AnyFn, this, safeArgs));
-    };
-    setFnMeta(wrapped as AnyFn, method, (orig as AnyFn).length);
-    set(rawDateProto, method, wrapped);
-  }
-  for (const localeMethod of ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"] as const) {
-    const origLocale = RawDate.prototype[localeMethod];
-    if (typeof origLocale !== "function") continue;
-    const wrapped = function (this: Date, ...args: unknown[]) {
-      const safeArgs = snapshotIntlArgs(args);
-      return withAuthorizedNative({ clock: true }, () => rawApply(origLocale as AnyFn, this, safeArgs));
-    };
-    setFnMeta(wrapped as AnyFn, localeMethod, (origLocale as AnyFn).length);
-    set(RawDate.prototype, localeMethod, wrapped);
-  }
-
-  // Watch-only traps for Intl.DateTimeFormat no-arg format() / formatToParts() and Temporal.Now (T10, T11, T81),
-  // plus Cluster #9 authorization of internal ICU CLOCK_REALTIME reads on construction and explicit-date formatting.
-  // Coerce user date/options arguments BEFORE entering withAuthorizedNative so valueOf()/getters cannot sneak native calls.
-  if (typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function") {
-    const RawDTF = Intl.DateTimeFormat;
-    const coerceDateArg = (date: Date | number): number => (date instanceof RawDate ? RawDate.prototype.getTime.call(date) : Number(date));
-    const TearDTF = function DateTimeFormat(this: unknown, ...args: unknown[]): Intl.DateTimeFormat {
-      const safeArgs = snapshotIntlArgs(args);
-      const target = new.target;
-      if (target === undefined) {
-        return withAuthorizedNative({ clock: true }, () => rawReflectApply(RawDTF as unknown as AnyFn, undefined, safeArgs)) as Intl.DateTimeFormat;
-      }
-      const proto = (target as { prototype?: unknown }).prototype;
-      const instance = withAuthorizedNative({ clock: true }, () => rawReflectConstruct(RawDTF as unknown as AnyFn, safeArgs));
-      if (target !== TearDTF && (typeof proto === "object" || typeof proto === "function") && proto !== null) {
-        rawObjectSetPrototypeOf(instance as object, proto as object);
-      }
-      return instance as Intl.DateTimeFormat;
-    } as unknown as typeof Intl.DateTimeFormat;
-    setFnMeta(TearDTF as unknown as AnyFn, "DateTimeFormat", (RawDTF as unknown as AnyFn).length);
-    for (const key of Object.getOwnPropertyNames(RawDTF)) {
-      if (key === "length" || key === "name" || key === "prototype") continue;
-      const desc = Object.getOwnPropertyDescriptor(RawDTF, key);
-      if (desc !== undefined) rawReflectDefineProperty(TearDTF, key, desc);
-    }
-    const rawDtfProto = RawDTF.prototype as object;
-    rawReflectDefineProperty(TearDTF, "prototype", { value: rawDtfProto, writable: false });
-    set(rawDtfProto, "constructor", TearDTF);
-    set(Intl, "DateTimeFormat", TearDTF);
-    const intlFormatDesc = Object.getOwnPropertyDescriptor(RawDTF.prototype, "format");
-    if (intlFormatDesc?.get !== undefined) {
-      const rawFormatGetter = intlFormatDesc.get;
-      replaceGetter(saved, RawDTF.prototype, "format", function (this: Intl.DateTimeFormat) {
-        const bound = rawFormatGetter.call(this) as (date?: Date | number) => string;
-        return function format(date?: Date | number): string {
-          if (date === undefined) {
-            const c = h();
-            watched(c, "unhooked-time", "Intl.DateTimeFormat.format()");
-            if (c !== null && !useNativeDate()) {
-              return withAuthorizedNative({ clock: true }, () => bound(msOf(c.nowNs())));
-            }
-            return bound(undefined);
-          }
-          const coerced = coerceDateArg(date);
-          return withAuthorizedNative({ clock: true }, () => bound(coerced));
-        };
-      });
-    }
-    const rawFormatToParts = RawDTF.prototype.formatToParts;
-    if (typeof rawFormatToParts === "function") {
-      set(RawDTF.prototype, "formatToParts", function formatToParts(this: Intl.DateTimeFormat, date?: Date | number) {
-        if (date === undefined) {
-          const c = h();
-          watched(c, "unhooked-time", "Intl.DateTimeFormat.formatToParts()");
-          if (c !== null && !useNativeDate()) {
-            return withAuthorizedNative({ clock: true }, () => rawFormatToParts.call(this, msOf(c.nowNs())));
-          }
-          return rawFormatToParts.call(this, undefined);
-        }
-        const coerced = coerceDateArg(date);
-        return withAuthorizedNative({ clock: true }, () => rawFormatToParts.call(this, coerced));
-      });
-    }
-    const rawFormatRange = (RawDTF.prototype as unknown as Record<string, unknown>)["formatRange"];
-    if (typeof rawFormatRange === "function") {
-      set(RawDTF.prototype, "formatRange", function formatRange(this: Intl.DateTimeFormat, start: Date | number, end: Date | number) {
-        const s = coerceDateArg(start);
-        const e = coerceDateArg(end);
-        return withAuthorizedNative({ clock: true }, () => (rawFormatRange as AnyFn).call(this, s, e));
-      });
-    }
-    const rawFormatRangeToParts = (RawDTF.prototype as unknown as Record<string, unknown>)["formatRangeToParts"];
-    if (typeof rawFormatRangeToParts === "function") {
-      set(RawDTF.prototype, "formatRangeToParts", function formatRangeToParts(this: Intl.DateTimeFormat, start: Date | number, end: Date | number) {
-        const s = coerceDateArg(start);
-        const e = coerceDateArg(end);
-        return withAuthorizedNative({ clock: true }, () => (rawFormatRangeToParts as AnyFn).call(this, s, e));
-      });
-    }
-  }
-  const intl = (typeof Intl !== "undefined" ? Intl : undefined) as unknown as Record<string, unknown> | undefined;
-  const wrapIntlConstructor = (
-    name: string,
-    snapshot: (args: unknown[]) => unknown[],
-    requiresNew: boolean,
-  ): AnyFn | null => {
-    const raw = intl?.[name];
-    if (intl === undefined || typeof raw !== "function") return null;
-    const Tear = function (this: unknown, ...args: unknown[]) {
-      const target = new.target;
-      if (target === undefined) {
-        if (requiresNew) return rawReflectApply(raw as AnyFn, undefined, []);
-        const safeArgs = snapshot(args);
-        return withAuthorizedNative({ clock: true }, () => rawReflectApply(raw as AnyFn, undefined, safeArgs));
-      }
-      const safeArgs = snapshot(args);
-      const proto = (target as { prototype?: unknown }).prototype;
-      const instance = withAuthorizedNative({ clock: true }, () => rawReflectConstruct(raw as AnyFn, safeArgs));
-      if (target !== Tear && (typeof proto === "object" || typeof proto === "function") && proto !== null) {
-        rawObjectSetPrototypeOf(instance as object, proto as object);
-      }
-      return instance;
-    } as unknown as AnyFn;
-    setFnMeta(Tear, name, (raw as AnyFn).length);
-    for (const key of Object.getOwnPropertyNames(raw as object)) {
-      if (key === "length" || key === "name" || key === "prototype") continue;
-      const desc = Object.getOwnPropertyDescriptor(raw as object, key);
-      if (desc !== undefined) rawReflectDefineProperty(Tear, key, desc);
-    }
-    const rawProto = (raw as AnyFn).prototype as object;
-    rawReflectDefineProperty(Tear, "prototype", { value: rawProto, writable: false });
-    if (isObjectLike(rawProto)) set(rawProto, "constructor", Tear);
-    set(intl, name, Tear);
-    return raw as AnyFn;
-  };
-  const wrapIntlMethod = (proto: object, name: string, coerce: (args: unknown[]) => unknown[]) => {
-    const desc = Object.getOwnPropertyDescriptor(proto, name);
-    if (desc === undefined) return;
-    if (desc.get !== undefined) {
-      const rawGetter = desc.get;
-      replaceGetter(saved, proto, name, function (this: unknown) {
-        const bound = rawReflectApply(rawGetter, this, []) as AnyFn;
-        const wrapped = function (this: unknown, ...args: unknown[]) {
-          const safeArgs = coerce(args);
-          return withAuthorizedNative({ clock: true }, () => rawReflectApply(bound, undefined, safeArgs));
-        };
-        setFnMeta(wrapped as AnyFn, name, (bound as AnyFn).length);
-        return wrapped;
-      });
-      return;
-    }
-    const raw = desc.value;
-    if (typeof raw !== "function") return;
-    const wrapped = function (this: unknown, ...args: unknown[]) {
-      const safeArgs = coerce(args);
-      return withAuthorizedNative({ clock: true }, () => rawReflectApply(raw as AnyFn, this, safeArgs));
-    };
-    setFnMeta(wrapped as AnyFn, name, (raw as AnyFn).length);
-    set(proto, name, wrapped);
-  };
-  const RawRTF = wrapIntlConstructor("RelativeTimeFormat", (args) => snapshotIntlCtorArgs(args, RTF_OPTIONS), true);
-  if (RawRTF !== null) {
-    const proto = RawRTF.prototype as object;
-    const coerce = (args: unknown[]) => [+(args[0] as number), toStr(args[1])];
-    wrapIntlMethod(proto, "format", coerce);
-    wrapIntlMethod(proto, "formatToParts", coerce);
-  }
-  const RawDN = wrapIntlConstructor("DisplayNames", (args) => snapshotIntlCtorArgs(args, DN_OPTIONS), true);
-  if (RawDN !== null) {
-    const proto = RawDN.prototype as object;
-    wrapIntlMethod(proto, "of", (args) => [toStr(args[0])]);
-  }
-  const RawDF = wrapIntlConstructor("DurationFormat", (args) => snapshotIntlCtorArgs(args, DF_OPTIONS), true);
-  if (RawDF !== null) {
-    const proto = RawDF.prototype as object;
-    const snapshotDuration = (args: unknown[]) => [snapshotDurationLike(args[0])];
-    wrapIntlMethod(proto, "format", snapshotDuration);
-    wrapIntlMethod(proto, "formatToParts", snapshotDuration);
-  }
-  const temporalObj = g["Temporal"] as
-    | {
-        Now?: Record<string, unknown>;
-        Instant?: {
-          fromEpochNanoseconds?: (ns: bigint) => {
-            toZonedDateTimeISO: (tz: unknown) => {
-              toPlainDateTime: () => unknown;
-              toPlainDate: () => unknown;
-              toPlainTime: () => unknown;
-            };
-          };
-        };
-      }
-    | undefined;
-  const temporalNow = temporalObj?.Now;
-  if (temporalNow !== undefined) {
-    const origTzId = temporalNow["timeZoneId"];
-    if (typeof origTzId === "function") {
-      set(temporalNow, "timeZoneId", function (this: unknown) {
-        const c = h();
-        if (c !== null && c.mode === "patch") return "UTC";
-        return (origTzId as AnyFn).call(temporalNow);
-      });
-    }
-    for (const key of ["instant", "zonedDateTimeISO", "plainDateTimeISO", "plainDateISO", "plainTimeISO"] as const) {
-      const orig = temporalNow[key];
-      if (typeof orig !== "function") continue;
-      set(temporalNow, key, function (this: unknown, ...args: unknown[]) {
-        const c = h();
-        watched(c, "unhooked-time", `Temporal.Now.${key}()`);
-        if (c !== null && c.mode === "patch" && typeof temporalObj?.Instant?.fromEpochNanoseconds === "function") {
-          const inst = temporalObj.Instant.fromEpochNanoseconds(c.nowNs());
-          if (key === "instant") return inst;
-          const tz = args[0] !== undefined ? args[0] : "UTC";
-          const zdt = inst.toZonedDateTimeISO(tz);
-          if (key === "zonedDateTimeISO") return zdt;
-          if (key === "plainDateTimeISO") return zdt.toPlainDateTime();
-          if (key === "plainDateISO") return zdt.toPlainDate();
-          return zdt.toPlainTime();
-        }
-        return (orig as AnyFn).apply(temporalNow, args);
-      });
-    }
-  }
-  const temporalAny = temporalObj as unknown as Record<string, unknown> | undefined;
-  const temporalProto = (ctorName: string) =>
-    (temporalAny?.[ctorName] as { prototype?: Record<string, unknown> } | undefined)?.prototype;
-  const wrapTemporalMethod = (
-    holder: Record<string, unknown> | undefined,
-    methodName: string,
-    snapshot: (args: unknown[]) => unknown[],
-  ) => {
-    if (holder === undefined) return;
-    const raw = holder[methodName];
-    if (typeof raw !== "function") return;
-    const wrapped = function (this: unknown, ...args: unknown[]) {
-      const safeArgs = snapshot(args);
-      return withAuthorizedNative({ clock: true }, () => rawApply(raw as AnyFn, this, safeArgs));
-    };
-    setFnMeta(wrapped as AnyFn, methodName, (raw as AnyFn).length);
-    set(holder, methodName, wrapped);
-  };
-  const wrapTemporalGetters = (proto: Record<string, unknown> | undefined) => {
-    if (proto === undefined) return;
-    for (const name of Object.getOwnPropertyNames(proto)) {
-      const desc = Object.getOwnPropertyDescriptor(proto, name);
-      if (desc?.get === undefined) continue;
-      const rawGetter = desc.get;
-      replaceGetter(saved, proto, name, function (this: unknown) {
-        return withAuthorizedNative({ clock: true }, () => rawReflectApply(rawGetter, this, []));
-      });
-    }
-  };
-  const ZonedDateTime = temporalAny?.["ZonedDateTime"] as
-    | (Record<string, unknown> & { prototype?: Record<string, unknown> })
-    | undefined;
-  const zdtEpochGetter = (() => {
-    const proto = ZonedDateTime?.prototype;
-    if (proto === undefined) return undefined;
-    return Object.getOwnPropertyDescriptor(proto, "epochNanoseconds")?.get;
-  })();
-  const isZonedDateTime = (value: unknown): boolean => {
-    if (zdtEpochGetter === undefined || !isObjectLike(value)) return false;
-    try {
-      rawReflectApply(zdtEpochGetter, value, []);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const snapshotKnownOptionsArg = (spec: Record<string, OptionKind>) => (args: unknown[]) =>
-    args.length === 0 ? [] : [snapshotIntlOptions(args[0], spec)];
-  const snapshotTemporalItem = (args: unknown[], optionsSpec: Record<string, OptionKind>) => {
-    const out = args.slice();
-    if (args.length >= 1) out[0] = snapshotTemporalLike(args[0], isZonedDateTime);
-    if (args.length >= 2) out[1] = snapshotIntlOptions(args[1], optionsSpec);
-    return out;
-  };
-  const snapshotSingleItem = (args: unknown[]) => (args.length === 0 ? [] : [snapshotTemporalLike(args[0], isZonedDateTime)]);
-  const snapshotDurationArg = (args: unknown[]) => {
-    const out = args.slice();
-    if (args.length >= 1) out[0] = snapshotDurationLike(args[0]);
-    return out;
-  };
-  const snapshotDurationWithOptions = (args: unknown[], spec: Record<string, OptionKind>) => {
-    const out = snapshotDurationArg(args);
-    if (args.length >= 2) out[1] = snapshotIntlOptions(args[1], spec);
-    return out;
-  };
-  const snapshotPlainTimeValue = (value: unknown): unknown => {
-    if (typeof value === "string" || value === undefined) return value;
-    if (!isObjectLike(value)) return value;
-    const bag = rawObjectCreate(null) as Record<string, unknown>;
-    let any = false;
-    for (const f of ["hour", "minute", "second", "millisecond", "microsecond", "nanosecond"]) {
-      const fv = value[f];
-      if (fv !== undefined) {
-        bag[f] = +(fv as number);
-        any = true;
-      }
-    }
-    return any ? bag : toStr(value);
-  };
-  const snapshotSinglePlainTime = (args: unknown[]) => (args.length === 0 ? [] : [snapshotPlainTimeValue(args[0])]);
-  const snapshotWithFields = (args: unknown[]) => {
-    const out = snapshotTemporalLike(args[0] === undefined ? undefined : args[0], isZonedDateTime);
-    const result: unknown[] = [out];
-    if (args.length >= 2) result.push(snapshotIntlOptions(args[1], ZONED_OPTIONS));
-    return result;
-  };
-  const snapshotUntilOptions = { ...ZONED_OPTIONS, largestUnit: "string", smallestUnit: "string", roundingIncrement: "number", roundingMode: "string" } as Record<string, OptionKind>;
-  const snapshotRoundOptions = { smallestUnit: "string", roundingIncrement: "number", roundingMode: "string" } as Record<string, OptionKind>;
-  const brandGetter = (ctorName: string, prop: string) => {
-    const proto = temporalProto(ctorName);
-    return proto === undefined ? undefined : Object.getOwnPropertyDescriptor(proto, prop)?.get;
-  };
-  const makeBrand = (getter: (() => unknown) | undefined) => (value: unknown): boolean => {
-    if (getter === undefined || !isObjectLike(value)) return false;
-    try {
-      rawReflectApply(getter, value, []);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const isPlainDate = makeBrand(brandGetter("PlainDate", "calendarId"));
-  const isPlainDateTime = makeBrand(brandGetter("PlainDateTime", "calendarId"));
-  const snapshotRelativeTo = (value: unknown): unknown => {
-    if (typeof value === "string" || value === undefined || !isObjectLike(value)) return value;
-    if (isZonedDateTime(value) || isPlainDate(value) || isPlainDateTime(value)) return value;
-    const bag = snapshotTemporalLike(value, isZonedDateTime);
-    return isObjectLike(bag) && Object.keys(bag).length > 0 ? bag : toStr(value);
-  };
-  const snapshotTotalOptions = (args: unknown[]) => {
-    if (args.length === 0) return [];
-    const opt = args[0];
-    if (opt === undefined) return [undefined];
-    if (!isObjectLike(opt)) return [opt];
-    const copy = rawObjectCreate(null) as Record<string, unknown>;
-    const unit = opt["unit"];
-    if (unit !== undefined) copy["unit"] = toStr(unit);
-    const relativeTo = opt["relativeTo"];
-    if (relativeTo !== undefined) copy["relativeTo"] = snapshotRelativeTo(relativeTo);
-    return [copy];
-  };
-  const snapshotPlainDateZoned = (args: unknown[]) => {
-    const out = args.slice();
-    if (args.length >= 1) out[0] = snapshotTemporalLike(args[0], isZonedDateTime, ["timeZone", "plainTime"]);
-    if (args.length >= 2) out[1] = snapshotIntlOptions(args[1], ZONED_OPTIONS);
-    return out;
-  };
-  const overflowOption = { overflow: "string" } as Record<string, OptionKind>;
-  wrapTemporalMethod(temporalProto("Instant"), "toZonedDateTimeISO", (args) => snapshotTemporalItem(args, ZONED_OPTIONS));
-  wrapTemporalMethod(temporalProto("PlainDateTime"), "toZonedDateTime", (args) => snapshotTemporalItem(args, ZONED_OPTIONS));
-  wrapTemporalMethod(temporalProto("PlainDate"), "toZonedDateTime", snapshotPlainDateZoned);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toString", snapshotKnownOptionsArg(ZDT_TOSTRING_OPTIONS));
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toJSON", () => []);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toLocaleString", snapshotIntlArgs);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "withTimeZone", snapshotSingleItem);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "withPlainTime", snapshotSinglePlainTime);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "add", (args) => snapshotDurationWithOptions(args, overflowOption));
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "subtract", (args) => snapshotDurationWithOptions(args, overflowOption));
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "until", (args) => snapshotTemporalItem(args, snapshotUntilOptions));
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "since", (args) => snapshotTemporalItem(args, snapshotUntilOptions));
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "equals", snapshotSingleItem);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "round", snapshotKnownOptionsArg(snapshotRoundOptions));
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "startOfDay", () => []);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toPlainDateTime", () => []);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toPlainDate", () => []);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toPlainTime", () => []);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "toInstant", () => []);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "with", snapshotWithFields);
-  wrapTemporalMethod(temporalProto("ZonedDateTime"), "getTimeZoneTransition", (args) => {
-    if (args.length === 0) return [];
-    const first = args[0];
-    return [typeof first === "string" || first === undefined ? first : snapshotIntlOptions(first, TRANSITION_OPTIONS)];
-  });
-  wrapTemporalGetters(temporalProto("ZonedDateTime"));
-  wrapTemporalMethod(ZonedDateTime, "from", (args) => snapshotTemporalItem(args, ZONED_OPTIONS));
-  wrapTemporalMethod(ZonedDateTime, "compare", (args) => {
-    const out = args.slice();
-    for (let i = 0; i < Math.min(2, out.length); i++) out[i] = snapshotTemporalLike(out[i], isZonedDateTime);
-    return out;
-  });
-  wrapTemporalMethod(temporalProto("Instant"), "toString", snapshotKnownOptionsArg(INSTANT_TOSTRING_OPTIONS));
-  wrapTemporalMethod(temporalProto("Instant"), "toLocaleString", snapshotIntlArgs);
-  wrapTemporalMethod(temporalProto("Duration"), "total", snapshotTotalOptions);
-
-  const rawEnv = process.env;
-  const isTzKey = (prop: PropertyKey) =>
-    prop === "TZ" || (isWin32 && typeof prop === "string" && prop.toLowerCase() === "tz");
-  const envProxy = new Proxy(rawEnv, {
-    set(target, prop, value) {
-      if (isTzKey(prop)) {
-        const safeValue = toStr(value);
-        return withAuthorizedNative({ clock: true }, () => rawReflectSet(target, prop, safeValue, target));
-      }
-      return rawReflectSet(target, prop, value, target);
-    },
-    defineProperty(target, prop, descriptor) {
-      if (isTzKey(prop)) {
-        const safeDescriptor =
-          descriptor !== undefined && "value" in descriptor && descriptor.value !== undefined
-            ? { ...descriptor, value: toStr(descriptor.value) }
-            : descriptor;
-        return withAuthorizedNative({ clock: true }, () => rawReflectDefineProperty(target, prop, safeDescriptor));
-      }
-      return rawReflectDefineProperty(target, prop, descriptor);
-    },
-    deleteProperty(target, prop) {
-      if (isTzKey(prop)) {
-        return withAuthorizedNative({ clock: true }, () => rawReflectDeleteProperty(target, prop));
-      }
-      return rawReflectDeleteProperty(target, prop);
-    },
-  });
-  set(process, "env", envProxy);
-  syncBuiltinESMExports();
 
   set(performance, "now", function now(): number {
     const c = h();
@@ -1908,7 +1070,8 @@ function install(s: HookState): Saved[] {
         return;
       }
       const c = h();
-      if (c !== null && c.mode === "patch" && typeof handle === "number" && c.clear(handle)) return;
+      const id = timerIdOf(handle);
+      if (c !== null && c.mode === "patch" && id !== null && c.clear(id)) return;
       rawClear?.(handle);
     };
   const globalSetTimeout = timer("setTimeout", "timeout", false, raw.setTimeout as unknown as AnyFn);
@@ -2325,7 +1488,7 @@ function install(s: HookState): Saved[] {
             w.timer?.close();
             w.timer = null;
             woken++;
-            c.timer("immediate", () => w.resolve("ok"), 0, false);
+            c.timer("immediate", () => w.resolve("ok"), 0, false, null);
           }
         }
         return woken + rawNotify(typedArray as Int32Array, index, count);
@@ -2438,7 +1601,8 @@ function install(s: HookState): Saved[] {
         watched(c, "unhooked-time", "Bun.sleep()");
         const delay = ms instanceof raw.Date ? ms.getTime() - msOf(c.nowNs()) : Number(ms);
         return new Promise<void>((resolve) => {
-          c.timer("sleep", resolve, clampTimeoutMs(delay), false);
+          // Unlike setTimeout, Bun.sleep drops the fraction, so below 1 ms is 0; the runtime clamps the rest.
+          c.timer("sleep", resolve, Math.trunc(delay), false);
         });
       });
     }
@@ -2944,6 +2108,7 @@ function makeMessageChannel(h: () => TimeHandler | null): typeof MessageChannel 
         },
         0,
         false,
+        this,
       );
       this.pendingTimers.add(handle);
       if (!this.refd) handle.unref?.();
@@ -3978,7 +3143,7 @@ function wrapFs(fs: Mod): void {
 /** `node:crypto`'s randomness: watched or served from the node's stream. */
 function wrapCrypto(nodeCrypto: Mod): void {
   const h = () => currentTimeHandler();
-  const later = (c: TimeHandler, fn: () => void) => c.timer("immediate", fn, 0, false);
+  const later = (c: TimeHandler, fn: () => void) => c.timer("immediate", fn, 0, false, null);
   const serve = (api: string): TimeHandler | null => {
     const c = h();
     watched(c, "unhooked-time", `node:crypto ${api}()`);
@@ -4167,14 +3332,14 @@ function wrapCrypto(nodeCrypto: Mod): void {
             const kp = trySynthKeyPair(c, args[0], args.length >= 3 ? args[1] : undefined);
             if (kp !== null) {
               const self = this;
-              c.timer("immediate", () => cb.call(self, null, kp.publicKey, kp.privateKey), 0, false);
+              c.timer("immediate", () => cb.call(self, null, kp.publicKey, kp.privateKey), 0, false, null);
               return undefined;
             }
           } else if (name === "generateKey" && cb !== null) {
             const k = trySynthSecretKey(c, args[0], args[1]);
             if (k !== null) {
               const self = this;
-              c.timer("immediate", () => cb.call(self, null, k), 0, false);
+              c.timer("immediate", () => cb.call(self, null, k), 0, false, null);
               return undefined;
             }
           }
@@ -4182,7 +3347,7 @@ function wrapCrypto(nodeCrypto: Mod): void {
           if (drbgErr !== null) {
             if (cb !== null) {
               const self = this;
-              c.timer("immediate", () => cb.call(self, drbgErr), 0, false);
+              c.timer("immediate", () => cb.call(self, drbgErr), 0, false, null);
               return undefined;
             }
             throw drbgErr;
@@ -4453,7 +3618,8 @@ function wrapTimers(timers: Mod): void {
         return;
       }
       const c = h();
-      if (c !== null && c.mode === "patch" && typeof handle === "number" && c.clear(handle)) return;
+      const id = timerIdOf(handle);
+      if (c !== null && c.mode === "patch" && id !== null && c.clear(id)) return;
       rawClear?.(handle);
     };
   const origSetTimeout = timers["setTimeout"] as AnyFn | undefined;
@@ -4547,7 +3713,7 @@ function wrapTimersPromises(tp: Mod): void {
       if (c === null) return origInterval(delay, value, options);
       watched(c, "unhooked-time", "node:timers/promises setInterval()");
       const ms = Number(delay ?? 1);
-      const period = Number.isFinite(ms) && ms > 0 ? ms : 1;
+      const period = Number.isFinite(ms) && ms >= 1 ? ms : 1;
       const signal = options?.signal;
       return (async function* () {
         if (signal?.aborted) throw makeTimerAbortError(signal);
@@ -4610,8 +3776,7 @@ function wrapTimersPromises(tp: Mod): void {
         const c = h();
         if (c === null) return origWait.call(sched, delay, options);
         watched(c, "unhooked-time", "node:timers/promises scheduler.wait()");
-        const ms = Number(delay ?? 0);
-        return virtualTimerPromise(c, "timeout", Number.isFinite(ms) ? ms : 0, undefined, options);
+        return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), undefined, options);
       };
     }
     const origYield = sched["yield"] as AnyFn | undefined;

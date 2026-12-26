@@ -194,7 +194,7 @@ This is the real output of the example above against a queue whose `claimNext` a
 - **Determinism**: no wall clock, `Math.random` or real network in test code.
 - **The working directory is the test file's folder**, not where you ran `tear test`: a `*.tear.ts` test, and a `*.system.ts` driver and its hosts, run there. Build paths with `fileURLToPath(new URL("../migrations", import.meta.url))`, not `"./migrations"`.
 - **Pending sends** at trial end fail as `pending-act:<host>:<tag>` unless `allowPending: true`.
-- **Known, filed bugs**: `knownBug("name", { issue: "TICKET-1" })` ends the trial quietly (`--masks run` reports it), so runs keep exploring past it.
+- **Known, filed bugs**: `knownBug("name", { issue: "TICKET-1" })` ends the trial quietly (`--masks run` reports it), so runs keep exploring past it. A test exported from such a run passes until the bug is fixed.
 
 ## CLI essentials
 
