@@ -11,7 +11,6 @@ import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -39,6 +38,7 @@ import {
   initTearShmFile,
   openTearShm,
 } from "../system/tear-shm.ts";
+import { onLines } from "../channel.ts";
 import { type Choice } from "../gen.ts";
 import { passthroughEnv } from "./host-env.ts";
 import { actionTag, type EnvPort, freezeState, type HostPort, type Sent, type ServicePort, TestFailure, validateState } from "../test.ts";
@@ -559,8 +559,7 @@ class ChildHostTransport implements HostTransport {
       this.stderrTail = (this.stderrTail + s).slice(-STDERR_TAIL_LIMIT);
     });
 
-    const rl = createInterface({ input, crlfDelay: Infinity });
-    rl.on("line", (line) => {
+    const stopReading = onLines(input, (line) => {
       if (line.length === 0) return;
       try {
         const assembled = this.reassembler.pushLine(line);
@@ -580,13 +579,13 @@ class ChildHostTransport implements HostTransport {
       this.exited = `host process exited (code=${String(code)}, signal=${String(signal)})${
         this.stderrTail.trim() ? `: ${this.stderrTail.trim()}` : ""
       }`;
-      rl.close();
+      stopReading();
       this.failAll(new Error(this.exited));
     };
     child.once("exit", onExit);
     child.once("error", (err) => {
       this.exited = err.message;
-      rl.close();
+      stopReading();
       this.failAll(err);
     });
   }

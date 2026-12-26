@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { PassThrough, Readable } from "node:stream";
+import { onLines, readLines } from "../src/channel.ts";
 import { ProtocolError, type Test, host, serveTestsOn } from "../src/index.ts";
 import {
   FrameReassembler,
@@ -274,6 +276,46 @@ describe("T28 ChunkEnvelope (>1 MiB frame chunking)", () => {
 });
 
 describe("strict protocol framing boundaries", () => {
+  test("only a newline ends a line, wherever the input is cut", async () => {
+    const input = Buffer.from("é\u2028😀\u2029x\ry\r\n\nlast");
+    for (const size of [1, 2, 3, input.length]) {
+      const cuts: Buffer[] = [];
+      for (let at = 0; at < input.length; at += size) cuts.push(input.subarray(at, at + size));
+      const stream = Readable.from(cuts);
+      const lines: string[] = [];
+      onLines(stream, (line) => lines.push(line));
+      await new Promise((resolve) => stream.once("end", resolve));
+      expect(lines).toEqual(["é\u2028😀\u2029x\ry", "", "last"]);
+    }
+  });
+
+  test("no line arrives after reading stops, not even an unfinished one", async () => {
+    const stream = new PassThrough();
+    const lines: string[] = [];
+    const stop = onLines(stream, (line) => lines.push(line));
+    stream.write("a\nb");
+    await new Promise((resolve) => setImmediate(resolve));
+    stop();
+    stream.end("c\nd\n");
+    stream.resume();
+    await new Promise((resolve) => stream.once("end", resolve));
+    expect(lines).toEqual(["a"]);
+  });
+
+  test("the iterator pauses a full queue and resumes as it drains", async () => {
+    const stream = new PassThrough();
+    const reader = readLines(stream);
+    const burst = Array.from({ length: 1025 }, (_, i) => String(i));
+    stream.write(burst.join("\n") + "\n");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(stream.isPaused()).toBe(true);
+
+    stream.end("last\n");
+    const received: string[] = [];
+    for await (const line of reader.lines) received.push(line);
+    expect(received).toEqual([...burst, "last"]);
+  });
+
   const nestedArray = (depth: number): string => "[".repeat(depth) + "0" + "]".repeat(depth);
   const actFrameWithRawAction = (rawAction: string): string =>
     '{"v":4,"id":1,"op":"act","node":"app","nowNs":"0","action":' + rawAction + ',"schedules":{}}';

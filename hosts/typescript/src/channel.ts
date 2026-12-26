@@ -4,8 +4,8 @@
  */
 import { createConnection, Socket } from "node:net";
 import { createReadStream, writeSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { SYSTEM_PROTOCOL_VERSION } from "./system/protocol.ts";
 import { raw } from "./system/raw.ts";
 import { thrownMessage } from "./system/thrown.ts";
@@ -19,6 +19,76 @@ function errorMessage(err: unknown): string {
     // Unreadable: thrownMessage says what it can.
   }
   return thrownMessage(err);
+}
+
+/**
+ * Calls `onLine` with each line of `input` until the returned function is called. Only `\n` ends a
+ * line, and a `\r` before it is dropped: `node:readline` also ends lines at U+2028 and U+2029, which
+ * JSON strings may hold unescaped.
+ */
+export function onLines(input: Readable, onLine: (line: string) => void): () => void {
+  const decoder = new StringDecoder("utf8");
+  let rest = "";
+  const onData = (chunk: Buffer | string) => {
+    const parts = decoder.write(chunk).split("\n");
+    parts[0] = rest + parts[0]!;
+    rest = parts.pop()!;
+    for (const line of parts) onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
+  };
+  const onEnd = () => {
+    if (rest !== "") onLine(rest);
+  };
+  input.on("data", onData);
+  input.once("end", onEnd);
+  return () => {
+    input.off("data", onData);
+    input.off("end", onEnd);
+    input.pause();
+  };
+}
+
+// Match readline's backpressure threshold. A chunk already delivered may exceed it.
+const LINE_HIGH_WATER_MARK = 1024;
+
+/** `input`'s lines in order, until it ends, fails or `close` is called. */
+export function readLines(input: Readable): { lines: AsyncIterable<string>; close(): void } {
+  const queue: string[] = [];
+  let wake = () => {};
+  let ended = false;
+  let failure: Error | undefined;
+  const stop = onLines(input, (line) => {
+    queue.push(line);
+    if (queue.length === LINE_HIGH_WATER_MARK) input.pause();
+    wake();
+  });
+  const close = () => {
+    if (ended) return;
+    ended = true;
+    stop();
+    wake();
+  };
+  input.once("end", close);
+  input.once("close", close);
+  input.on("error", (err: Error) => {
+    if (ended) return;
+    failure = err;
+    close();
+  });
+  async function* lines(): AsyncGenerator<string> {
+    for (;;) {
+      while (queue.length > 0) {
+        const line = queue.shift()!;
+        if (!ended && queue.length === LINE_HIGH_WATER_MARK - 1) input.resume();
+        yield line;
+      }
+      if (failure) throw failure;
+      if (ended) return;
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+    }
+  }
+  return { lines: lines(), close };
 }
 
 /** A connection to tear's socket after the hello: its lines, a frame sink, and `close`. */
@@ -104,14 +174,14 @@ export async function dial(
   const hello: Record<string, unknown> = { v: SYSTEM_PROTOCOL_VERSION, hello: "host", name };
   if (token) hello["token"] = token;
   socket.write(JSON.stringify(hello) + "\n");
-  const rl = createInterface({ input: socket, crlfDelay: Infinity });
+  const reader = readLines(socket);
   return {
-    lines: rl,
+    lines: reader.lines,
     write: (frame) => {
       socket.write(frame);
     },
     close: () => {
-      rl.close();
+      reader.close();
       socket.end();
     },
   };
@@ -184,14 +254,14 @@ export async function openChannel(): Promise<Channel> {
         inputStream = createReadStream("", { fd: input });
       }
     }
-    const rl = createInterface({ input: inputStream, crlfDelay: Infinity });
-    lines = rl;
+    const reader = readLines(inputStream);
+    lines = reader.lines;
     write = (frame) => {
       writeAll(output, frame);
     };
     done = () => {
       releaseKeepAlive();
-      rl.close();
+      reader.close();
       inputStream.destroy();
     };
   } else if (channelAddr) {
@@ -286,12 +356,12 @@ export async function openChannel(): Promise<Channel> {
     write = conn.write;
     done = conn.close;
   } else {
-    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    lines = rl;
+    const reader = readLines(process.stdin);
+    lines = reader.lines;
     write = (frame) => {
       writeAll(1, frame);
     };
-    done = () => rl.close();
+    done = reader.close;
   }
   return { lines, write, done };
 }

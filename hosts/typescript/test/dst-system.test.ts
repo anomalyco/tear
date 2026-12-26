@@ -1367,3 +1367,16 @@ describe("openSystem() host environment", () => {
     }
   });
 });
+
+describe("openSystem() frames", () => {
+  test("a string holding U+2028 and U+2029 reaches the host and comes back whole", async () => {
+    const text = "a\u2028b\u2029c";
+    const sys = await openSystem(path.join(import.meta.dir, "fixtures/echo.system.ts"), { seed: 1n });
+    try {
+      expect(await sys.act<string>("app", text)).toBe(text);
+      expect(await sys.observe<string>("app")).toBe(text);
+    } finally {
+      await sys.close();
+    }
+  });
+});
