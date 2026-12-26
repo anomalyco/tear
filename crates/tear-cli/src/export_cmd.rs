@@ -1680,7 +1680,7 @@ fn replayable_json(headers: &[(String, String)], body: &[u8]) -> Option<Value> {
     (stable_in_js(&value) && serde_json::to_vec(&value).ok()? == body).then_some(value)
 }
 
-/// Parses a raw HTTP/1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
+/// Parses a raw HTTP/1.0 or 1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
 /// headers, and body for the dst stand-in's reply spec.
 fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
     let sep = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
@@ -1689,20 +1689,35 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
 
     let mut lines = head.split("\r\n");
     let status_line = lines.next()?;
-    let mut parts = status_line.split_whitespace();
-    let _http_ver = parts.next()?;
-    let status: u16 = parts.next()?.parse().ok()?;
+    if status_line.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut parts = status_line.split(' ');
+    let http_ver = parts.next()?;
+    if !matches!(http_ver, "HTTP/1.0" | "HTTP/1.1") {
+        return None;
+    }
+    let status_token = parts.next()?;
+    if status_token.len() != 3 || !status_token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let status: u16 = status_token.parse().ok()?;
+    if !(100..=599).contains(&status) {
+        return None;
+    }
 
     let mut headers = Vec::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let name = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if matches!(name.as_str(), "content-length" | "connection") {
-                continue;
-            }
-            headers.push((name, val));
+        if line.contains(['\r', '\n']) {
+            return None;
         }
+        let (k, v) = line.split_once(':')?;
+        let name = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_owned();
+        if matches!(name.as_str(), "content-length" | "connection") {
+            continue;
+        }
+        headers.push((name, val));
     }
 
     let body = if body_bytes.is_empty() {
@@ -2190,11 +2205,12 @@ fn render_service_step(
     ));
     let answer = match &record.part {
         ReplyPart::Respond { bytes } => {
-            let parsed = parse_http_response(bytes).unwrap_or(ParsedHttpReply {
-                status: 200,
-                headers: Vec::new(),
-                body: ParsedHttpBody::Empty,
-            });
+            let parsed = parse_http_response(bytes).ok_or_else(|| {
+                CliError::new(format!(
+                    "step {idx} has a malformed service reply on service {route:?} ({} bytes, not a valid HTTP response), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead",
+                    bytes.len()
+                ))
+            })?;
             format!("reply({})", format_standin_reply_fields(&parsed))
         }
         ReplyPart::Cut => "abort()".to_owned(),
@@ -2426,6 +2442,49 @@ mod tests {
     }
 
     #[test]
+    fn accepts_http_1_0_and_1_1_status_codes() {
+        for (raw, expected_status) in [
+            (&b"HTTP/1.0 100 Continue\r\n\r\n"[..], 100),
+            (&b"HTTP/1.1 200\r\n\r\n"[..], 200),
+            (&b"HTTP/1.1 200 OK\r\n\r\n"[..], 200),
+            (&b"HTTP/1.1 599 Odd\r\n\r\n"[..], 599),
+        ] {
+            let parsed = parse_http_response(raw)
+                .unwrap_or_else(|| panic!("should accept {:?}", String::from_utf8_lossy(raw)));
+            assert_eq!(parsed.status, expected_status);
+            assert!(parsed.headers.is_empty());
+            assert!(matches!(parsed.body, ParsedHttpBody::Empty));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_http_responses() {
+        let malformed: &[&[u8]] = &[
+            b"not an HTTP response",
+            b"HTTP/1.1 200 OK\r\n",
+            b"NOTHTTP 200 OK\r\n\r\n",
+            b"HTTP/1.1 99 Low\r\n\r\n",
+            b"HTTP/1.1 600 Odd\r\n\r\n",
+            b"HTTP/1.1 0 Zero\r\n\r\n",
+            b"HTTP/1.1 +200 OK\r\n\r\n",
+            b"HTTP/1.1 0200 OK\r\n\r\n",
+            b" HTTP/1.1 200 OK\r\n\r\n",
+            b"HTTP/1.1\t200 OK\r\n\r\n",
+            b"HTTP/1.1  200 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\nX-Test: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nBrokenHeader\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Test: 1\nY-Test: 2\r\n\r\n",
+        ];
+        for raw in malformed {
+            assert!(
+                parse_http_response(raw).is_none(),
+                "should reject {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
     fn groups_repeated_standin_headers_in_wire_order() {
         let raw = b"HTTP/1.1 200 OK\r\n\
                     X-Trace: first\r\n\
@@ -2594,6 +2653,61 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn rejects_malformed_service_reply() {
+        let part = json!({ "kind": "respond", "text": "not an HTTP response" });
+        let s0 = step(
+            0,
+            TraceStep::Action(json!({ "llm": { "call": "llm#1", "part": part } })),
+        );
+        let records = vec![record(
+            "llm",
+            "llm#1",
+            "POST",
+            "/v1/chat",
+            ReplyPart::Respond {
+                bytes: b"not an HTTP response".to_vec(),
+            },
+        )];
+        let mut plan_reserved: HashSet<&str> = HashSet::new();
+        plan_reserved.insert("h");
+        let plan = build_service_plan(
+            &["llm".to_owned()],
+            &records,
+            std::slice::from_ref(&s0),
+            &plan_reserved,
+        );
+        let mut out = String::new();
+        let mut vars = HashSet::new();
+        let action = json!({ "llm": { "call": "llm#1", "part": part } });
+        let err = render_service_step(
+            &mut out,
+            "h",
+            "    ",
+            0,
+            &action,
+            "llm",
+            &records[0],
+            &plan,
+            &mut vars,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains(
+                "step 0 has a malformed service reply on service \"llm\" (20 bytes, not a valid HTTP response)"
+            ),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("replay the token with tear test --replay instead"),
+            "{}",
+            err.message
+        );
+        assert!(!out.contains("status: 200"), "{out}");
     }
 
     #[test]
