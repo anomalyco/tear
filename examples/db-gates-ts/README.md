@@ -72,12 +72,34 @@ carry the `db:app` deviations that made both reads happen first. The printed tok
 `--twice` compares every exchange of two replays:
 
 ```sh
-tear test examples/db-gates-ts/bank.tear.ts --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZBUMBQAADAAAAAgECAAADAAEGZGI6YXBwAQIBAQITYzE6IFVQREFURSBhY2NvdW50cwljMjogQkVHSU5sZV29 --twice
+tear test examples/db-gates-ts/bank.tear.ts --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMBQAADAAAAAgECAAADAAEGZGI6YXBwAQIBAQITYzE6IFVQREFURSBhY2NvdW50cwljMjogQkVHSU5sZV29 --twice
 #   FAIL test bank-db-gates replay — reproduced the failure (1 steps)
 #     ...
 #     steps:
 #       1. [bank({"amount":60,"op":"withdraw"}) | bank({"amount":60,"op":"withdraw"})]
 ```
+
+### Replay the race in a Bun test
+
+From the repository root, set `TOKEN` to the replay token above. Use a local MySQL instance
+with `TEAR_MYSQL_URL` pointing to `127.0.0.1`, as in the setup above.
+
+```sh
+tear export examples/db-gates-ts/bank.tear.ts --plant-bug --include-bug --replay "$TOKEN" --runner bun --out examples/db-gates-ts/bank.dst.test.ts
+```
+
+The runner isolates network connections. In the generated test, just after `dst.configure(...)`,
+allow the port of your local test database for this test:
+
+```ts
+const url = new URL(process.env["TEAR_MYSQL_URL"]!);
+dst.allowLoopbackPort(Number(url.port || "3306"));
+```
+
+Run `bun test --preload ./runners/bun/src/preload.ts ./examples/db-gates-ts/bank.dst.test.ts`.
+The `h.withDbSchedule(...).round(...)` call makes both withdrawals read 100 before either
+debits. Check that the failure says `alice holds -20`. Remove the `bug` option from `openTest`
+to run the same step against the locking bank. It should pass.
 
 ### The fixed bank
 

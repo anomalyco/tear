@@ -664,7 +664,7 @@ fn pin_refuses_a_boundary_choices_failure_and_leaves_the_pins_file_unchanged() {
 }
 
 #[test]
-fn export_and_pin_refuse_a_recorded_database_order_and_write_nothing() {
+fn export_and_pin_replay_the_database_order_that_caused_an_overdraft() {
     let project = Project::new();
     project.install("db-order.tear.ts", fixtures::DB_ORDER);
     let token = capture_token_for(
@@ -672,41 +672,46 @@ fn export_and_pin_refuse_a_recorded_database_order_and_write_nothing() {
         "db-order.tear.ts",
         &["--schedule", "random", "--runs", "200", "--seed", "1"],
     );
-    let refusal = "step 0 depends on a recorded database order (db:app)";
-
-    let out_file = project.path().join("db-order.dst.test.ts");
-    let out = project.tear_human(&[
-        "export",
-        "db-order.tear.ts",
-        "--replay",
-        &token,
-        "--out",
-        out_file.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
-    assert!(said(&out).contains(refusal), "{}", said(&out));
-    assert!(
-        !out_file.exists(),
-        "export wrote {} on the refusal path",
-        out_file.display()
+    let check = |file: &str| {
+        let code = std::fs::read_to_string(project.path().join(file)).unwrap();
+        assert_valid_ts(&code);
+        assert!(
+            code.contains("h.withDbSchedule(") && code.contains(").round("),
+            "{code}"
+        );
+        let run = project.bun(file);
+        assert_eq!(run.status.code(), Some(1), "{}", said(&run));
+        assert!(said(&run).contains("no-overdraft"), "{}", said(&run));
+    };
+    json(
+        &project.tear(&[
+            "export",
+            "db-order.tear.ts",
+            "--replay",
+            &token,
+            "--out",
+            "db.dst.test.ts",
+        ]),
+        0,
     );
+    check("db.dst.test.ts");
 
-    let pins = "{\"version\":1,\"runner\":\"vitest\",\"outDir\":\"regressions\",\"pins\":[]}\n";
-    let pins_path = project.write("tear.pins.json", pins);
-    let out = project.tear_human(&[
-        "pin",
-        "db-order.tear.ts",
-        &token,
-        "--pins",
-        "tear.pins.json",
-    ]);
-    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
-    assert!(said(&out).contains(refusal), "{}", said(&out));
-    assert_eq!(
-        std::fs::read_to_string(&pins_path).unwrap(),
-        pins,
-        "the pins file changed on the refusal path"
+    json(
+        &project.tear(&[
+            "pin",
+            "db-order.tear.ts",
+            &token,
+            "--pins",
+            "tear.pins.json",
+            "--id",
+            "overdraft",
+            "--out-dir",
+            "regressions",
+        ]),
+        0,
     );
+    json(&project.tear(&["export", "--pins", "tear.pins.json"]), 0);
+    check("regressions/overdraft.dst.test.ts");
 }
 
 #[test]
