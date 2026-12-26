@@ -1702,17 +1702,23 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
 fn format_standin_reply_fields(reply: &ParsedHttpReply) -> String {
     let mut fields = vec![format!("status: {}", reply.status)];
     if !reply.headers.is_empty() {
-        let hdrs: Vec<String> = reply
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "{}: {}",
-                    format_ts_key(k),
-                    serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
-                )
-            })
-            .collect();
+        let mut grouped: HashMap<&str, Vec<String>> = HashMap::new();
+        for (name, value) in &reply.headers {
+            let quoted = serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
+            grouped.entry(name).or_default().push(quoted);
+        }
+        // Keep the first occurrence of each name and the wire order of its values.
+        // In particular, Set-Cookie lines cannot be joined with a comma.
+        let mut hdrs = Vec::with_capacity(grouped.len());
+        for (name, _) in &reply.headers {
+            if let Some(values) = grouped.remove(name.as_str()) {
+                let key = format_ts_key(name);
+                hdrs.push(match values.as_slice() {
+                    [one] => format!("{key}: {one}"),
+                    many => format!("{key}: [{}]", many.join(", ")),
+                });
+            }
+        }
         fields.push(format!("headers: {{ {} }}", hdrs.join(", ")));
     }
     match &reply.body {
@@ -2363,7 +2369,30 @@ mod tests {
         let parsed = parse_http_response(raw).expect("valid HTTP/1.1");
         assert_eq!(parsed.status, 201);
         assert_eq!(parsed.headers, vec![("x-req".to_owned(), "abc".to_owned())]);
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 201, headers: { "x-req": "abc" }, json: { ok: true } }"#
+        );
         assert!(matches!(parsed.body, ParsedHttpBody::Json(ref v) if v["ok"] == true));
+    }
+
+    #[test]
+    fn groups_repeated_standin_headers_in_wire_order() {
+        let raw = b"HTTP/1.1 200 OK\r\n\
+                    X-Trace: first\r\n\
+                    Set-Cookie: sid=1; Path=/\r\n\
+                    X-Once: only\r\n\
+                    set-cookie: csrf=2\r\n\
+                    SET-COOKIE: sid=3\r\n\
+                    X-TRACE: second\r\n\r\n";
+        let parsed = parse_http_response(raw).unwrap();
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            concat!(
+                r#"{ status: 200, headers: { "x-trace": ["first", "second"], "#,
+                r#""set-cookie": ["sid=1; Path=/", "csrf=2", "sid=3"], "x-once": "only" } }"#,
+            )
+        );
     }
 
     #[test]
