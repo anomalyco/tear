@@ -1,7 +1,8 @@
 /**
  * A pure `effectHost` declares the preloads that wrap the built-in modules: started with them, an
- * app's static `node:crypto`, `node:net` and `node:child_process` imports are watched, so using
- * them fails the request as an escape instead of reaching the OS.
+ * app's static `node:crypto`, `node:net` and `node:child_process` imports are watched, and so are
+ * Bun's `undici` and `node-fetch`, so using them fails the request as an escape instead of reaching
+ * the OS.
  */
 import { describe, expect, test } from "bun:test";
 import { dirname, join } from "node:path";
@@ -59,7 +60,7 @@ describe("a pure effectHost started with its own preloads", () => {
     expect(host(effect({ patchBuiltins: true })).preload).toEqual(["@tear/host/preload", "@tear/host/preload-builtins"]);
   });
 
-  test("static node:crypto, node:net and node:child_process imports are watched: each use fails as an escape", async () => {
+  test("static node:crypto, node:net and node:child_process imports, undici and node-fetch are watched: each use fails as an escape", async () => {
     const preload = effectHost({ layer: (tear) => tear.runtime, observe: () => Effect.succeed(null) }).preload ?? [];
     const act = (api: string): SystemRequest => ({ op: "act", node: "solo", nowNs: T, action: { api }, schedules: {} });
     const { replies, stderr, code } = await hostProcess(preload, join(import.meta.dir, "fixtures", "esm-builtins-node.ts"), [
@@ -67,13 +68,17 @@ describe("a pure effectHost started with its own preloads", () => {
       act("uuid"),
       act("net"),
       act("spawn"),
+      act("undici"),
+      act("node-fetch"),
       { op: "close" },
     ]);
     expect(replies[0]?.ok).toBe(true);
-    expect({ uuid: outcome(replies[1]), net: outcome(replies[2]), spawn: outcome(replies[3]) }).toEqual({
+    expect({ uuid: outcome(replies[1]), net: outcome(replies[2]), spawn: outcome(replies[3]), undici: outcome(replies[4]), nodeFetch: outcome(replies[5]) }).toEqual({
       uuid: "unhooked-time",
       net: "unhooked-traffic",
       spawn: "unhooked-traffic",
+      undici: "unhooked-traffic",
+      nodeFetch: "unhooked-traffic",
     });
     expect(stderr).toBe("");
     expect(code).toBe(0);

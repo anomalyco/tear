@@ -103,6 +103,8 @@ While a node runs, its traffic goes to tear:
 
 A request to an address that isn't in `urls`, or to one `links` doesn't allow, fails as `unhooked-traffic` too. So do DNS lookups (`node:dns`, its `Resolver`s, `Bun.dns`) and Bun's native clients (`Bun.SQL`/`Bun.sql`/`Bun.postgres`, `Bun.RedisClient`/`Bun.redis`, `Bun.S3Client`/`Bun.s3`).
 
+On Bun, network requests through `undici` or `node-fetch` also fail, even to a peer. Bun supplies its own versions of these packages, which bypass the global `fetch`. Use the global `fetch` for routed requests. On Node.js, `node-fetch` goes through the hooked `node:http` and can reach a peer; `undici` is reported at `node:net`.
+
 **Between turns** (after a reply, before tear's next request to the node), the app's code can still run: a leaked callback, a late `import()`. Any traffic it starts there (`fetch`, `XMLHttpRequest`, `WebSocket`, `node:http(s)`, `node:net`, `node:tls`, `node:dns`, `node:dgram`, `Bun.connect`, `Bun.udpSocket`, `Worker`, …) never reaches the real network: it fails at once as `unhooked-traffic` (`outbound fetch to … while no turn is active`), and the node's next `act`, `turn` or `settle` fails with it, even if the app swallowed the error. Writes to one connection in one turn are merged into one `chunk`, and an open stream with nothing new doesn't keep the node from being quiet.
 
 <Aside type="caution">

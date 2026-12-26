@@ -4069,6 +4069,53 @@ export function wrapWs(m: Mod): void {
 }
 
 /**
+ * Bun's `undici` and `node-fetch` call native fetch and WebSocket past the patched globals.
+ * The npm versions on Node already go through the wrapped `node:net` and `node:http`.
+ */
+function wrapBunFetchPackages(require: ReturnType<typeof createRequire>): void {
+  const guard = (api: string, original: AnyFn): AnyFn =>
+    keepProps(function (this: unknown, ...args: unknown[]) {
+      const [input] = args;
+      const url = input instanceof Request ? input.url : String(input);
+      // Older Bun can treat a noncanonical scheme spelling as a host name.
+      if (!url.startsWith("data:") && !url.startsWith("blob:")) {
+        const c = currentTimeHandler();
+        // A clock: "virtual" local host can reach a stand-in over real HTTP, just like fetch.
+        if (currentNetTarget() === null && c?.mode === "patch" && c.fetch === undefined) {
+          refuseOffTurn(c, api, url);
+        } else {
+          blocked(api, url);
+        }
+      }
+      const result = original.apply(this, args) as Promise<unknown>;
+      return hasRing1TrafficPolicy() ? result : trackLocalIo(result);
+    }, original);
+
+  const undici = require("undici") as Mod;
+  for (const name of ["fetch", "request"]) undici[name] = guard(`undici ${name}`, undici[name] as AnyFn);
+  const RawWebSocket = undici["WebSocket"] as AnyFn & (new (...args: unknown[]) => object);
+  const GuardedWebSocket = keepProps(function (this: unknown, ...args: unknown[]) {
+    blocked("undici WebSocket", String(args[0]));
+    if (new.target === undefined) return RawWebSocket.apply(this, args);
+    return Reflect.construct(RawWebSocket, args, new.target);
+  }, RawWebSocket);
+  Object.defineProperty(GuardedWebSocket, "prototype", { value: RawWebSocket.prototype, writable: false });
+  // Bun 1.4's is a subclass of the global, with its own prototype and inherited constants. Later it's the
+  // global itself, whose `constructor` the table replaces and restores.
+  if (RawWebSocket.prototype !== globalThis.WebSocket.prototype) {
+    keepProps(GuardedWebSocket, globalThis.WebSocket as unknown as AnyFn);
+    setModuleProp(RawWebSocket.prototype as Mod, "constructor", GuardedWebSocket);
+  }
+  undici["WebSocket"] = GuardedWebSocket;
+
+  const original = require("node-fetch") as AnyFn & Mod;
+  const nodeFetch = guard("node-fetch", original) as AnyFn & Mod;
+  // ESM reads the properties on the original module; require returns the callable export.
+  for (const module of [original, nodeFetch]) module["default"] = module["fetch"] = nodeFetch;
+  require.cache["node-fetch"] = { exports: nodeFetch } as unknown as NodeJS.Module;
+}
+
+/**
  * Finding #5: Auto-loads `sqlite3_tearsqlite_init` from `libtear_det` on `bun:sqlite` and
  * `node:sqlite` DBs when Ring 1 is active so SQLite `random()` / `randomblob()` read `TEAR_SHM`
  * per call (and bump `cnt_main_rand` in pure `effect()` watch mode).
@@ -4290,6 +4337,7 @@ export function wrapBuiltins(): void {
   } catch {
     // No `ws` here (Node without the package): nothing to wrap.
   }
+  if (isBunRuntime) wrapBunFetchPackages(require);
   // Node: the app's `ws` loads as `tear:ws` (see `node-loader.mjs`). Without a `js()` host in the
   // process (`effectHost()`), the installed package is wrapped here; `@tear/host/js` replaces this
   // with its own, which falls back to tear's shim.

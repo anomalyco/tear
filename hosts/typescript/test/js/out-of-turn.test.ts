@@ -21,6 +21,8 @@ const WAYS: Record<string, () => Promise<unknown>> = {
   "node:http request": async () => (await import("node:http")).request("http://llm.tear.test/v1/chat").end(),
   WebSocket: async () => new WebSocket("ws://server.tear.test/ws"),
   "Bun.connect": async () => Bun.connect({ hostname: "llm.tear.test", port: 80, socket: { data() {} } }),
+  "undici fetch": async () => (await import("undici" as string)).fetch("http://127.0.0.1:1/"),
+  "node-fetch": async () => (await import("node-fetch" as string)).default("http://127.0.0.1:1/"),
 };
 
 interface App {
