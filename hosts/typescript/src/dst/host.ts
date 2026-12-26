@@ -37,6 +37,8 @@ export interface DstTestSession<A = unknown, S = undefined> {
   act(action: A, opts?: ActOptions): Promise<unknown>;
   /** Runs a concurrent step's actions in one tick, settles and checks; replies in action order. */
   round(actions: readonly A[]): Promise<unknown[]>;
+  /** Bind a database schedule to an action or round without changing other steps' order. */
+  withDbSchedule(schedule: Schedule): Pick<DstTestSession<A, S>, "act" | "round">;
   /** Settles, observes and runs the test's check. */
   check(): Promise<void>;
   /** Settles, observes and returns the test's snapshot (one host's, or every host's by name). */
@@ -210,10 +212,12 @@ export async function openTest<A = unknown, S = undefined, H extends HostMap = H
     if (closed) throw new Error("openTest: session is already closed");
   };
 
-  const scheduleFor = (calls: number): Schedule | undefined => {
-    const base = opts.schedule ?? controller.schedule;
-    return scheduleWithCalls(base, calls);
-  };
+  const stepOptions = (db: Schedule | undefined, calls: number) => ({
+    nowNs: controller.nowNs(),
+    schedule: scheduleWithCalls(opts.schedule ?? controller.schedule, calls),
+    db: scheduleWithCalls(db, calls),
+    calls: controller._openCalls(),
+  });
 
   try {
     await local.open();
@@ -223,10 +227,10 @@ export async function openTest<A = unknown, S = undefined, H extends HostMap = H
   }
   unregisterCleanup = controller._registerCleanup(() => close());
 
-  return {
+  const steps = (db?: Schedule) => ({
     async act(action: A, { deliver }: ActOptions = {}): Promise<unknown> {
       ensureOpen();
-      const out = await local.act([action], { nowNs: controller.nowNs(), schedule: scheduleFor(1), calls: controller._openCalls() });
+      const out = await local.act([action], stepOptions(db, 1));
       if (deliver !== undefined) await deliver();
       await local.settleAndObserve(controller.nowNs(), controller._openCalls());
       await local.reply(controller._openCalls(), controller.nowNs());
@@ -237,12 +241,17 @@ export async function openTest<A = unknown, S = undefined, H extends HostMap = H
     async round(actions: readonly A[]): Promise<unknown[]> {
       ensureOpen();
       if (actions.length === 0) return [];
-      const out = await local.act(actions, { nowNs: controller.nowNs(), schedule: scheduleFor(actions.length), calls: controller._openCalls() });
+      const out = await local.act(actions, stepOptions(db, actions.length));
       await local.settleAndObserve(controller.nowNs(), controller._openCalls());
       await local.reply(controller._openCalls(), controller.nowNs());
       await local.check(controller._openCalls(), controller.nowNs());
       return [...out.results];
     },
+  });
+
+  return {
+    ...steps(),
+    withDbSchedule: steps,
 
     async check(): Promise<void> {
       ensureOpen();

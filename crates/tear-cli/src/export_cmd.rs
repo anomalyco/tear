@@ -11,8 +11,8 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use tear_mbt_core::guided::{GuidedFailureKind, GuidedStep};
-use tear_mbt_core::schedule::{decisions_from_log, ReplayDecision};
-use tear_mbt_core::tape::{decode_token, Tape};
+use tear_mbt_core::schedule::decisions_from_log;
+use tear_mbt_core::tape::{decode_token, Tape, DB_STREAM, HOST_STREAM};
 use tear_mbt_core::tape_walk::TraceStep;
 use tear_mbt_core::test::{route_of, ReplyPart, TestInfo};
 use tear_run::test::BatchConfig;
@@ -1903,24 +1903,17 @@ struct SingleHostRenderInput<'a> {
     known_bug: Option<&'a str>,
 }
 
-fn step_decisions(step: &GuidedStep) -> Vec<ReplayDecision> {
-    step.schedules
-        .get(tear_mbt_core::tape::HOST_STREAM)
-        .map(decisions_from_log)
-        .unwrap_or_default()
-}
-
-/// `openTest` takes one schedule per step, the host's own. Without the database order the exported
-/// test can pass with the bug still there, so a step that needs one is refused.
-fn refuse_database_order(idx: usize, step: &GuidedStep) -> CliResult<()> {
-    let stream = tear_mbt_core::tape::DB_STREAM;
-    let recorded = step.schedules.get(stream).map(decisions_from_log);
-    if recorded.is_none_or(|decisions| decisions.is_empty()) {
-        return Ok(());
+fn step_schedule(step: &GuidedStep, stream: &str) -> CliResult<Option<String>> {
+    let Some(log) = step.schedules.get(stream) else {
+        return Ok(None);
+    };
+    let decisions = decisions_from_log(log);
+    if decisions.is_empty() {
+        return Ok(None);
     }
-    Err(CliError::new(format!(
-        "step {idx} depends on a recorded database order ({stream}), which an exported test cannot replay yet, so it could pass with the bug still there; replay the token with tear test --replay instead"
-    )))
+    let replay = serde_json::to_value(decisions)
+        .map_err(|err| CliError::new(format!("cannot export {stream} schedule: {err}")))?;
+    Ok(Some(format!("{{ replay: {} }}", format_ts_value(&replay))))
 }
 
 fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
@@ -2049,19 +2042,15 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     let mut used_call_vars: HashSet<String> = HashSet::new();
     let mut cursor = 0usize;
     for (idx, step) in input.steps.iter().enumerate() {
-        refuse_database_order(idx, step)?;
         let start = out.len();
-        let decisions = step_decisions(step);
-        let indent = if decisions.is_empty() {
-            "    "
-        } else {
-            let replay_val =
-                serde_json::to_value(&decisions).unwrap_or_else(|_| Value::Array(vec![]));
+        let runtime = step_schedule(step, HOST_STREAM)?;
+        let indent = if let Some(schedule) = &runtime {
             out.push_str(&format!(
-                "    await dst.withSchedule({{ replay: {} }}, async () => {{\n",
-                format_ts_value(&replay_val)
+                "    await dst.withSchedule({schedule}, async () => {{\n"
             ));
             "      "
+        } else {
+            "    "
         };
 
         render_step(
@@ -2075,7 +2064,7 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
             &mut cursor,
         )?;
 
-        if !decisions.is_empty() {
+        if runtime.is_some() {
             out.push_str("    });\n");
         }
         if let Some(name) = input.known_bug.filter(|_| idx + 1 == input.steps.len()) {
@@ -2104,10 +2093,13 @@ fn render_step(
     used_call_vars: &mut HashSet<String>,
     cursor: &mut usize,
 ) -> CliResult<()> {
+    let db = step_schedule(step, DB_STREAM)?;
+    let scheduled = db.map(|schedule| format!("h.withDbSchedule({schedule})"));
+    let host = scheduled.as_deref().unwrap_or("h");
     match &step.step {
         TraceStep::Round { round } => {
             out.push_str(&format!(
-                "{indent}await h.round({}); // step {idx}\n",
+                "{indent}await {host}.round({}); // step {idx}\n",
                 format_ts_value(&Value::Array(round.clone()))
             ));
         }
@@ -2142,6 +2134,7 @@ fn render_step(
                     }
                     render_service_step(
                         out,
+                        host,
                         indent,
                         idx,
                         action,
@@ -2154,7 +2147,7 @@ fn render_step(
                 }
             }
             out.push_str(&format!(
-                "{indent}await h.act({}); // step {idx}\n",
+                "{indent}await {host}.act({}); // step {idx}\n",
                 format_ts_value(action)
             ));
         }
@@ -2165,6 +2158,7 @@ fn render_step(
 #[allow(clippy::too_many_arguments)]
 fn render_service_step(
     out: &mut String,
+    host: &str,
     indent: &str,
     idx: usize,
     action: &Value,
@@ -2216,7 +2210,7 @@ fn render_service_step(
     };
     // As in `tear test`, the act runs first, with the request still open.
     out.push_str(&format!(
-        "{indent}await h.act({}, {{ deliver: () => {var}.{answer} }});\n",
+        "{indent}await {host}.act({}, {{ deliver: () => {var}.{answer} }});\n",
         format_ts_value(action)
     ));
     Ok(())
@@ -2585,6 +2579,7 @@ mod tests {
             json!({ "llm": { "call": "llm#1", "part": { "kind": "send", "bytes": [1] } } });
         let err = render_service_step(
             &mut out,
+            "h",
             "    ",
             0,
             &action,
@@ -2602,7 +2597,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_recorded_database_order_but_not_the_default_one() {
+    fn keeps_database_decisions_separate_from_the_runtime_schedule() {
         let with_pick = |pick| {
             let mut s = step(1, TraceStep::Action(json!({ "op": "Withdraw" })));
             s.schedules.insert(
@@ -2619,13 +2614,16 @@ mod tests {
             [step(0, TraceStep::Action(json!({ "op": "Open" }))), s]
         };
 
-        let err = try_render(&with_pick(1), &[]).unwrap_err();
-        assert!(
-            err.message
-                .contains("step 1 depends on a recorded database order (db:app)"),
-            "{}",
-            err.message
-        );
+        let mut steps = with_pick(1);
+        let mut runtime = steps[1].schedules[tear_mbt_core::tape::DB_STREAM].clone();
+        runtime.decisions[0].runnable = vec!["a".into(), "b".into()];
+        steps[1]
+            .schedules
+            .insert(tear_mbt_core::tape::HOST_STREAM.to_owned(), runtime);
+        let code = try_render(&steps, &[]).unwrap();
+        assert!(code.contains(r#"await dst.withSchedule({ replay: [{ at: 0, pick: 1, among: ["a", "b"], nth: 1 }] }"#), "{code}");
+        assert!(code.contains(r#"await h.withDbSchedule({ replay: [{ at: 0, pick: 1, among: ["w1", "w2"], nth: 1 }] }).act({ op: "Withdraw" });"#), "{code}");
+        assert!(code.contains(r#"await h.act({ op: "Open" });"#), "{code}");
         let code = try_render(&with_pick(0), &[]).expect("the default order exports");
         assert!(
             code.contains("await h.act({ op: \"Withdraw\" }); // step 1"),
