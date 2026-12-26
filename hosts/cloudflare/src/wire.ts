@@ -172,9 +172,21 @@ export class Wire {
     return n;
   }
 
-  /** Inbound connections not closed yet (awaiting a response or streaming one). */
+  /** Inbound connections not closed yet (awaiting a response, streaming one, or handled). */
   get serving(): number {
     return this.inbound.size;
+  }
+
+  /** Inbound connections whose handler hasn't answered yet (not an open response stream). */
+  get unanswered(): string[] {
+    const conns: string[] = [];
+    for (const inb of this.inbound.values()) if (inb.state === "handling") conns.push(inb.conn);
+    return conns;
+  }
+
+  /** Outbound WebSockets this node holds whose peer accepted them and that haven't closed. */
+  get openSockets(): number {
+    return this.sockets.size;
   }
 
   /** Response body pumps that yielded at the turn's budget and are waiting for a later turn. */

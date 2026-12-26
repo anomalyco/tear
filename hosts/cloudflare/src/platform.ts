@@ -211,6 +211,13 @@ export interface CloudflareOptions {
    */
   readonly outputGate?: boolean;
   /**
+   * The HTTP adapter check, on by default: `unansweredAtQuiet` fails observe when an inbound
+   * request or Worker fetch action is still unanswered at quiet and the node waits on nothing tear
+   * could deliver (turn it off for long polls answered by another node's traffic). `false` turns
+   * this check off; the separate output-gate check stays controlled by `outputGate`.
+   */
+  readonly checks?: false | { readonly unansweredAtQuiet?: boolean };
+  /**
    * fsync every storage write (SQLite `synchronous = full`). Off by default: a write still
    * survives a host restart, and an fsync per write would cost more than the rest of a step.
    */
@@ -326,6 +333,8 @@ interface Trial {
   workerNextId: number;
   /** Invocations of the Worker in flight (requests, actions, queue batches). */
   inflight: number;
+  /** Worker fetch actions whose handler hasn't returned a Response yet. */
+  readonly pendingFetches: Set<{ readonly label: string }>;
   readonly waitUntil: Set<Promise<unknown>>;
   /** The platform already chose whether to cut the Worker's background work since its last invocation. */
   cutAsked: boolean;
@@ -576,6 +585,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       workerKick: false,
       workerNextId: 1,
       inflight: 0,
+      pendingFetches: new Set(),
       waitUntil: new Set(),
       cutAsked: false,
       restartEpoch,
@@ -724,11 +734,15 @@ export class CloudflarePlatform implements PlatformAdapter {
     t.worker.markInbound(request);
     let finished: { value: unknown } | null = null;
     await this.isolate(t, "worker");
+    const pendingId = t.acts + 1;
+    const pending: { readonly label: string } = { label: `${node}/act-${pendingId}` };
+    t.pendingFetches.add(pending);
     this.begin(t);
     let ran: Ran<Response>;
     try {
       ran = await t.runtime.run(this.workerNode, () => this.workerFetch(t, request), t.clock.nowNs());
     } catch (err) {
+      t.pendingFetches.delete(pending);
       if (err instanceof SystemFailure) {
         this.end(t);
         throw err;
@@ -736,7 +750,10 @@ export class CloudflarePlatform implements PlatformAdapter {
       // Like the client-request path: a handler that threw is a 500 answer, not a failed act.
       ran = { done: false, result: Promise.reject(err) };
     }
-    const settled = (ran.done ? Promise.resolve(ran.value) : ran.result)
+    const handlerResult = ran.done ? Promise.resolve(ran.value) : ran.result;
+    if (ran.done) t.pendingFetches.delete(pending);
+    else handlerResult.then(() => t.pendingFetches.delete(pending), () => t.pendingFetches.delete(pending));
+    const settled = handlerResult
       .then(async (res) => {
         if (!(res instanceof Response)) return { status: 500, body: "the fetch handler didn't return a Response" };
         const text = await res.text();
@@ -757,12 +774,22 @@ export class CloudflarePlatform implements PlatformAdapter {
       (value) => (finished = { value }),
       () => {},
     );
-    await this.settleNode(t, this.workerNode);
-    t.worker.flush();
-    this.raiseFailures(t);
-    if (finished !== null) return { kind: "done", result: (finished as { value: unknown }).value };
-    t.acts += 1;
-    return { kind: "pending", id: `${node}/act-${t.acts}`, settled };
+    try {
+      await this.settleNode(t, this.workerNode);
+      t.worker.flush();
+      this.raiseFailures(t);
+    } catch (err) {
+      // The action failed after its handler started: if it is still pending, keep its id reserved
+      // so a later observe can name it and a later pending action cannot reuse the label.
+      if (t.pendingFetches.has(pending) && t.acts < pendingId) t.acts = pendingId;
+      throw err;
+    }
+    if (finished !== null) {
+      t.pendingFetches.delete(pending);
+      return { kind: "done", result: (finished as { value: unknown }).value };
+    }
+    if (t.acts < pendingId) t.acts = pendingId;
+    return { kind: "pending", id: pending.label, settled };
   }
 
   async deliver(node: string, item: WireMessage | "timers", schedule: Schedule | undefined): Promise<void> {
@@ -841,7 +868,8 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   async observe(node: string): Promise<unknown> {
     const t = this.live();
-    if (node !== this.workerNode) this.doNode(t, node);
+    const d = node === this.workerNode ? null : this.doNode(t, node);
+    this.checkUnanswered(t, node, d);
     const cf: CloudflareObserver = {
       storageFile: (n) => this.storageFile(n),
       kv: (binding) => {
@@ -878,6 +906,44 @@ export class CloudflarePlatform implements PlatformAdapter {
     return d === undefined || this.doQuiet(d);
   }
 
+  /**
+   * At observe (after quiet): a node with an inbound request or Worker fetch action still
+   * unanswered while it waits on nothing tear could deliver will never answer it. An open
+   * response stream or check-disabled run isn't flagged; a Worker fetch action is tracked as
+   * `worker/act-N`.
+   */
+  private checkUnanswered(t: Trial, node: string, d: DoNode | null): void {
+    const wire = d === null ? t.worker : d.wire;
+    const waiting = wire.unanswered;
+    if (d === null) {
+      for (const fetch of t.pendingFetches) waiting.push(fetch.label);
+    }
+    if (waiting.length === 0) return;
+    const checks = this.opts.checks;
+    if (checks === false || checks?.unansweredAtQuiet === false) return;
+    if (this.waitingOnDeliverable(t, node, d)) return;
+    throw new SystemFailure(
+      "defect",
+      `http check unanswered-at-quiet on ${node}: ${waiting.join(", ")} still unanswered at quiet, and the server waits on nothing tear could deliver`,
+    );
+  }
+
+  /**
+   * Whether the node still waits on something tear could deliver (a timer, peer, stream or gate).
+   * Queued Durable Object events behind a closed gate are not such a wait: the gate opens only
+   * once its active work finishes, which the timer, peer, stream and storage checks cover.
+   */
+  private waitingOnDeliverable(t: Trial, node: string, d: DoNode | null): boolean {
+    const wire = d === null ? t.worker : d.wire;
+    if (wire.busy || wire.waiting > 0 || wire.streaming > 0 || wire.openSockets > 0) return true;
+    if (t.runtime.quiet(node).nextTimerNs !== null) return true;
+    // Platform timers include DO alarms, delayed queues, KV expiries, and the due-now timer a
+    // paused response stream pump reports.
+    if (this.nextTimerNs(node) !== null) return true;
+    if (d === null) return t.workerIo.length > 0 || t.wsLinks.size > 0;
+    return d.ops.length > 0 || d.io.length > 0 || d.pendingCalls.size > 0 || d.sockets.size > 0;
+  }
+
   nextTimerNs(node: string): bigint | null {
     const t = this.trial;
     if (t === null) return null;
@@ -904,9 +970,12 @@ export class CloudflarePlatform implements PlatformAdapter {
   evict(node: string): void {
     const t = this.live();
     if (node === this.workerNode) {
+      const closed = this.dropWorkerLinks(t, "evicted");
       t.worker.close(true);
       t.worker = this.newWire(t, node);
+      for (const conn of closed) t.worker.markClosed(conn);
       t.workerEnv = this.makeEnv(t, node, () => t.worker);
+      t.pendingFetches.clear();
       return;
     }
     this.reset(t, this.doNode(t, node), "evicted");
@@ -933,16 +1002,33 @@ export class CloudflarePlatform implements PlatformAdapter {
     } else {
       // The Worker's live work goes with its isolate: open connections are reset, fibers and
       // timers purged, waitUntil work dropped. The next invocation loads a fresh copy of the module.
+      const closed = this.dropWorkerLinks(t, "isolate reset");
       t.worker.close(true, "isolate reset");
       t.worker = this.newWire(t, this.workerNode);
+      for (const conn of closed) t.worker.markClosed(conn);
       t.workerEnv = this.makeEnv(t, this.workerNode, () => t.worker);
       t.workerIo = [];
+      t.pendingFetches.clear();
       t.waitUntil.clear();
       t.inflight = 0;
       t.cutAsked = false;
       t.runtime.purge?.(this.workerNode);
     }
     t.events.push({ node: this.workerNode, name: "isolate.reset", tNs: t.clock.nowNs(), data: isolate });
+  }
+
+  /**
+   * Drops the Worker's proxied WebSocket links on eviction or isolate reset: resets every link
+   * on both sides and returns the connection names to mark closed on the replacement wire.
+   */
+  private dropWorkerLinks(t: Trial, reason: string): string[] {
+    const closed: string[] = [];
+    for (const [conn, link] of t.wsLinks) {
+      closed.push(conn, link.conn);
+      t.out.push({ conn: link.conn, from: this.workerNode, to: link.peer, kind: "reset", reason });
+    }
+    t.wsLinks.clear();
+    return closed;
   }
 
   /**
@@ -1029,6 +1115,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     this.trial = null;
     if (t === null) return;
     t.worker?.close(false);
+    t.pendingFetches.clear();
     for (const d of t.dos.values()) {
       d.generation += 1;
       d.wire.close(false);
