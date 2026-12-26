@@ -1,0 +1,9 @@
+// Tear's ledger example, in Blood.
+Package {
+    name: "ledger"
+    src: "."
+    entry: "ledger.main"
+    // What `tear` calls in C.
+    ffi: Ffi { symbols: ["unsetenv"] }
+    deps: [Dep { name: "tear", source: .Path { path: "../../../../hosts/blood" }, allow_ffi: true }]
+}

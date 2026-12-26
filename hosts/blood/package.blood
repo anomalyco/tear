@@ -1,0 +1,2 @@
+// A Tear host: protocol v4 over the channel Tear gives the process.
+Package { name: "tear", src: ".", ffi: Ffi { symbols: ["unsetenv"] } }

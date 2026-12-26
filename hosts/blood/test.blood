@@ -1,0 +1,180 @@
+namespace tear;
+
+/// What `describe` says about the test.
+pub struct Info {
+    pub id: str
+    pub description: str
+    pub max_steps: u64
+    /// The bug `--plant-bug` plants; `--bug-name` may name any other the app knows.
+    pub bug: Option<str>
+    pub host: str
+    /// The most actions Tear may run together in one step, 2 or more. `None`: one at a time.
+    pub concurrency: Option<u64> = .None
+}
+
+/// What `open` gives the test.
+pub struct Ctx {
+    pub seed: u64
+    pub bug: Option<str>
+    pub data_dir: str
+}
+
+/// What a hook sees of the running trial.
+pub struct World {
+    pub seed: u64
+    pub bug: Option<str>
+    pub step: u64
+    pub now_ns: u64
+    /// How many actions the step has: 1, or a round's size. In `reply` it is the size of the
+    /// step the action was sent in.
+    pub acts: u64
+    /// The events of the current step.
+    pub events: Vec<Event>
+    pub reported: u64
+}
+
+/// Records a history entry for this step; `data` is raw JSON.
+pub fn World.emit_raw(mut w: World, name: str, data: str) fails { Failure } {
+    let raw = try { checked(data)? } catch { Bad { message } => fail Failure.assert("emit", message) }
+    w.events.push(Event { name: name.clone(), data: if raw == "null" { .None } else { .Some(raw) } })
+}
+
+pub fn World.emit<T: std.Json>(mut w: World, name: str, data: T) fails { Failure } {
+    w.emit_raw(name, std.json.encode(data))?
+}
+
+/// Whether this step emitted an event of that name.
+pub fn World.has_event(w: World, name: str) -> bool {
+    for e in w.events {
+        if e.name == name { return true }
+    }
+    false
+}
+
+pub enum Draw {
+    Exact { action: str },
+    Generated { name: str, gen: Gen },
+}
+
+/// One action Tear may pick.
+pub struct Choice {
+    pub draw: Draw
+    pub weighting: u64
+}
+
+pub fn Choice.exact<T: std.Json>(action: T) -> Choice {
+    Choice { draw: Draw.Exact { action: std.json.encode(action) }, weighting: 1 }
+}
+
+pub fn Choice.generated(name: str, gen: Gen) -> Choice {
+    Choice { draw: Draw.Generated { name: name.clone(), gen: gen.clone() }, weighting: 1 }
+}
+
+pub fn Choice.weight(move c: Choice, weight: u64) -> Choice {
+    c.weighting = weight
+    c
+}
+
+fn Choice.json(c: Choice) -> str fails { Failure } {
+    let weight = c.weighting
+    if weight < 1 { fail Failure.assert("choices", "a choice's weight must be at least 1") }
+    let out = "{"
+    if weight != 1 { out.push("\"weight\":$weight,") }
+    match c.draw {
+        .Exact { action } => {
+            out.push("\"action\":")
+            out.push(try { checked(action)? } catch { Bad { message } => fail Failure.assert("choices", message) })
+        },
+        .Generated { name, gen } => {
+            if name.len() == 0 { fail Failure.assert("choices", "a generated choice needs a name") }
+            out.push("\"name\":")
+            out.push(quote(name))
+            out.push(",\"gen\":")
+            out.push(gen.json()?)
+        },
+    }
+    out.push("}")
+    out
+}
+
+/// The `result` of a `choices` reply.
+pub fn choices_json(choices: Vec<Choice>) -> str fails { Failure } {
+    let out = "{\"choices\":["
+    for i in 0..choices.len() {
+        if i > 0 { out.push(",") }
+        out.push(choices[i].json()?)
+    }
+    out.push("]}")
+    out
+}
+
+/// The `result` of a `describe` reply.
+pub fn describe_json(info: Info) -> str {
+    let id = quote(info.id)
+    let description = quote(info.description)
+    let max_steps = info.max_steps
+    let out = "{\"tests\":[{\"id\":$id".clone()
+    if info.description.len() > 0 { out.push(",\"description\":$description") }
+    out.push(",\"maxSteps\":$max_steps")
+    match info.bug {
+        .Some(bug) => {
+            out.push(",\"bug\":")
+            out.push(quote(bug))
+        },
+        .None => {},
+    }
+    let host = quote(info.host)
+    out.push(",\"hosts\":[$host]")
+    match info.concurrency {
+        .Some(n) => { out.push(",\"concurrency\":$n") },
+        .None => {},
+    }
+    out.push("}]}")
+    out
+}
+
+/// A test of one app: a layer you write, which holds the trial's state and may do I/O.
+/// Actions, replies, snapshots and state cross as JSON text; `decode` reads an action.
+pub service Test {
+    fn info() -> Info;
+    /// A fresh trial, with the bug in `ctx` planted. It must reset whatever the last trial left.
+    fn open(ctx: Ctx) fails { Failure };
+    /// What Tear may do next. It must not change the app.
+    fn choices() -> Vec<Choice> fails { Failure };
+    /// Performs one action and returns the app's reply.
+    fn act(mut w: World, action: str) -> str fails { Failure };
+    /// Performs the actions of a step that has two or more, returning their replies in the same
+    /// order. Only a test that declares `concurrency` gets one. The default runs them one at a
+    /// time, stopping at the first failure; `parallel_round` runs them together. A failure
+    /// is reported for every action of the round.
+    fn round(mut w: World, actions: Vec<str>) -> Vec<str> fails { Failure } {
+        let replies: Vec<str> = []
+        for a in actions { replies.push(Test.act(mut w, a)?) }
+        replies
+    }
+    /// Judges the reply `act` returned, once the step is quiet.
+    fn reply(mut w: World, action: str, reply: str) fails { Failure } {}
+    /// Checks invariants after `open` and after every step.
+    fn check(w: World) fails { Failure } {}
+    /// What the app looks like, recorded after each step.
+    fn snapshot() -> str fails { Failure } { "null" }
+    /// The test's own state, shown with each step.
+    fn state() -> Option<str> { .None }
+    /// Ends every trial that `open` began, even one that failed, and runs when Tear hangs up.
+    fn close() {}
+}
+
+/// Reads an action Tear sent back.
+pub fn decode<T: std.Json>(action: str) -> T fails { Failure } {
+    try { std.json.decode<T>(action)? } catch { std.json.Bad { .. } => fail Failure.assert("act", "invalid action: $action") }
+}
+
+/// The variant name of an action or reply, for failure names.
+pub fn tag_of(raw: str) -> Option<str> {
+    let b = std.bytes.of_str(raw)
+    try {
+        let fields = members(b.view_of())?
+        let out: Option<str> = if fields.len() == 1 { .Some(fields[0].key.clone()) } else { .None }
+        out
+    } catch { Bad { .. } => .None }
+}

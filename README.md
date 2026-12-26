@@ -130,6 +130,10 @@ tear test --host my-test/build/install/my-test/bin/my-test --plant-bug
 tear test --listen 127.0.0.1:9000              # then start the host with TEAR_SOCKET=127.0.0.1:9000
 ```
 
+### Blood
+
+[`hosts/blood`](hosts/blood) is a small helper for tests in [Blood](https://github.com/anomalyco/blood): one test over one app, with concurrent rounds. It isn't published and `tear init` doesn't know it: you depend on it through git, and its README has the install line, an example and what it doesn't do.
+
 ### iOS and Android
 
 An app inside a simulator, emulator or phone can't be started by tear, and it inherits none of tear's descriptors. Its host **dials in** instead: tear listens on loopback TCP (`--listen 127.0.0.1:<port>`), the app connects and says hello, and the trial runs as it does anywhere else.

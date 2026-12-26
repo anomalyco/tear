@@ -1,0 +1,104 @@
+namespace tear;
+
+fn json_of(gen: Gen) -> str {
+    try { gen.json()? } catch { Failure { message, .. } => "error: $message" }
+}
+
+test "generators are written as Tear reads them" {
+    assert json_of(g.int(1, 50)) == "{\"kind\":\"int\",\"min\":1,\"max\":50}"
+    assert json_of(g.object([field("n", g.boolean())])) == "{\"kind\":\"object\",\"fields\":{\"n\":{\"kind\":\"bool\"}}}"
+    assert json_of(g.array(g.string("ascii")).max_len(3)) == "{\"kind\":\"array\",\"of\":{\"kind\":\"string\",\"charset\":\"ascii\"},\"maxLen\":3}"
+    assert json_of(g.int(2, 1)).starts_with("error: ")
+    assert json_of(g.boolean().min_len(1)).starts_with("error: ")
+}
+
+test "choices carry weights only when they are not 1" {
+    let out = try {
+        choices_json([Choice.exact(1u64).weight(2), Choice.generated("flip", g.boolean())])?
+    } catch { Failure { message, .. } => message }
+    assert out == "{\"choices\":[{\"weight\":2,\"action\":1},{\"name\":\"flip\",\"gen\":{\"kind\":\"bool\"}}]}"
+}
+
+test "the random generator is SplitMix64, as tear_host::HostRng" {
+    let r = Rng.new(0)
+    assert r.next_u64() == 0xe220a8397b1dcdaf
+    assert r.next_u64() == 0x6e789e6aa1b965f4
+    assert r.next_range(1) == 0
+    assert r.next_range(10) < 10
+}
+
+fn channel(fds: Option<str>, addr: Option<str>, socket: Option<str>) -> str {
+    try {
+        match choose(fds, addr, socket)? {
+            .Fds { input, output } => "fds $input $output",
+            .Tcp { six, port, hello } => "tcp $six $port $hello",
+            .Unix { path } => "unix $path",
+            .Stdio => "stdio",
+        }
+    } catch { Bad { .. } => "error" }
+}
+
+test "the channel is chosen in the documented order" {
+    let none: Option<str> = .None
+    assert channel(.Some("3,4"), .Some("127.0.0.1:1"), none) == "fds 3 4"
+    assert channel(none, .Some("127.0.0.1:81"), .Some("/tmp/s")) == "tcp false 81 false"
+    assert channel(none, none, .Some("tcp://[::1]:81")) == "tcp true 81 true"
+    assert channel(none, none, .Some("localhost:81")) == "tcp false 81 true"
+    assert channel(none, none, .Some("/tmp/s")) == "unix /tmp/s"
+    assert channel(none, none, .Some(" tcp://127.0.0.1:81/ ")) == "tcp false 81 true"
+    assert channel(none, none, .Some("LocalHost:81/")) == "tcp false 81 true"
+    assert channel(none, none, none) == "stdio"
+    assert channel(.Some("3"), none, none) == "error"
+    assert channel(none, .Some("10.0.0.1:81"), none) == "error"
+}
+
+test "the hello is written as tear_protocol::wire::Hello" {
+    assert hello("main", .None) == "{\"v\":4,\"hello\":\"host\",\"name\":\"main\"}\n"
+    assert hello("api", .Some("t")) == "{\"v\":4,\"hello\":\"host\",\"name\":\"api\",\"token\":\"t\"}\n"
+}
+
+test "a test that describes itself badly is refused" {
+    let good = Info { id: "a", description: "", max_steps: 1, bug: .None, host: "h" }
+    assert info_refusal(good).is_none()
+    assert info_refusal(Info { id: "", description: "", max_steps: 1, bug: .None, host: "h" }).is_some()
+    assert info_refusal(Info { id: "a", description: "", max_steps: 0, bug: .None, host: "h" }).is_some()
+    assert info_refusal(Info { id: "a", description: "", max_steps: 1, bug: .Some(""), host: "h" }).is_some()
+    assert info_refusal(Info { id: "a", description: "", max_steps: 1, bug: .None, host: "" }).is_some()
+    assert info_refusal(Info { id: "a", description: "", max_steps: 1, bug: .None, host: "h", concurrency: .Some(1) }).is_some()
+}
+
+test "expect_eq compares values, not the order of keys" {
+    assert same_json("{\"a\":1,\"b\":[{\"c\":2,\"d\":\"\\u0041\"}]}", "{\"b\":[{\"d\":\"A\",\"c\":2}],\"a\":1}")
+    assert !same_json("[1,2]", "[2,1]")
+    assert !same_json("{\"a\":1}", "{\"a\":2}")
+    assert !same_json("{\"a\":1}", "{\"a\":1,\"b\":2}")
+    let one = Map<str, u64>.new()
+    let _ = one.insert("x", 1u64)
+    let _ = one.insert("y", 2u64)
+    let two = Map<str, u64>.new()
+    let _ = two.insert("y", 2u64)
+    let _ = two.insert("x", 1u64)
+    let same = try {
+        expect_eq("maps", one, two)?
+        true
+    } catch { Failure { .. } => false }
+    assert same
+}
+
+fn refuses(observed: Vec<f64>, expected: Vec<f64>) -> bool {
+    try {
+        expect_eq("floats", observed, expected)?
+        false
+    } catch { Failure { .. } => true }
+}
+
+test "expect_eq refuses NaN and infinity, which are written as null" {
+    let zero = 0.0
+    let nan = zero / zero
+    let inf = 1.0 / zero
+    assert refuses([nan], [inf])
+    assert refuses([inf], [inf])
+    assert !refuses([1.0], [1.0])
+    assert holds_null("[1,null]")
+    assert !holds_null("{\"null\":\"a \\\"null\\\" note\",\"b\":true}")
+}

@@ -1,0 +1,71 @@
+namespace tear;
+
+fn small() -> Limits {
+    Limits { max_frame: 200, max_total: 4096 }
+}
+
+/// The whole frame the lines make, or why they were refused.
+fn joined(lines: Vec<str>) -> str {
+    let r = Reassembler.new()
+    try {
+        let out = ""
+        for line in lines {
+            let b = std.bytes.of_str(line)
+            match r.push(b.view_of(), small())? {
+                .Some(frame) => { out.push(frame) },
+                .None => {},
+            }
+        }
+        out
+    } catch {
+        Bad { message } => message
+    }
+}
+
+fn chunk(seq: u64, total: u64, data: str) -> str {
+    "{\"v\":4,\"chunk\":{\"id\":\"1\",\"seq\":$seq,\"total\":$total,\"data\":\"$data\"}}\n"
+}
+
+test "a big frame is split and put back together, even through a UTF-8 character" {
+    let text = "{\"s\":\""
+    for i in 0..200 { text.push("é") }
+    text.push("\"}\n")
+    let b = std.bytes.of_str(text)
+    let lines = split(b.view_of(), 1, small())
+    assert lines.len() > 2
+    assert joined(lines) == text
+}
+
+test "a small frame passes unchanged" {
+    let b = std.bytes.of_str("{\"v\":4,\"id\":1,\"op\":\"close\"}\n")
+    let lines = split(b.view_of(), 1, small())
+    assert lines.len() == 1
+    assert joined(lines) == "{\"v\":4,\"id\":1,\"op\":\"close\"}\n"
+}
+
+test "corrupt chunks fail loudly" {
+    assert joined([chunk(0, 2, "eyI="), chunk(0, 2, "eyI=")]).contains("duplicate seq 0")
+    assert joined([chunk(2, 2, "eyI=")]).contains("out of range")
+    assert joined([chunk(0, 2, "!!!!")]).contains("invalid base64")
+    assert joined([chunk(0, 2, "")]).contains("empty payload")
+    assert joined([chunk(0, 2, "eyI="), chunk(1, 3, "eyI=")]).contains("changed mid-frame")
+}
+
+/// What `finish` says after these lines.
+fn ended(lines: Vec<str>) -> str {
+    let r = Reassembler.new()
+    try {
+        for line in lines {
+            let b = std.bytes.of_str(line)
+            let _ = r.push(b.view_of(), small())?
+        }
+        r.finish()?
+        "clean"
+    } catch { Bad { message } => message }
+}
+
+test "input that ends part way through a chunked frame is an error" {
+    assert ended([chunk(0, 2, "eyI=")]).contains("middle of a chunked frame")
+    assert ended([chunk(0, 1, "eyI=")]) == "clean"
+    assert ended([]) == "clean"
+}
