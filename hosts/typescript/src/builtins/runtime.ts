@@ -460,7 +460,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   private readonly generations = new Map<string, number>();
   private current: NodeRuntime | null = null;
   private readonly quietRounds: number;
-  private readonly maxRounds: number;
+  readonly maxRounds: number;
   readonly ambientPump: boolean;
   /**
    * Every installed runtime listens; only the one whose node is running records the rejection,
@@ -797,9 +797,10 @@ export class BuiltinsRuntime implements RuntimeAdapter {
    * (`onFire(dueNs)` hears each before it runs, so the trial's clock can follow), and lets what
    * each one starts finish before the next. A drain running meanwhile waits for it. Resolves with
    * how many timers fired (0 ms timers they set included); rejects with the error of a timer
-   * that threw, or once more than `maxTimers` fired, leaving later timers unfired.
+   * that threw, or once more than `maxTimers` fired, leaving later timers unfired. Ring 1's clock
+   * ends at `endNs` when `target` is one step of a longer move.
    */
-  async advance(node: string, target: bigint, opts: { onFire?: (dueNs: bigint) => void; maxTimers?: number } = {}): Promise<number> {
+  async advance(node: string, target: bigint, opts: { onFire?: (dueNs: bigint) => void; maxTimers?: number; endNs?: bigint } = {}): Promise<number> {
     if (!this.installed) throw new Error("builtins(): the runtime isn't installed");
     const n = this.node(node);
     const budget = { fired: 0, max: opts.maxTimers ?? Infinity };
@@ -828,7 +829,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     } finally {
       n.failures = outer;
       n.cursorNs = previous;
-      tearShm()?.writeRealtimeNs(previous ?? target);
+      tearShm()?.writeRealtimeNs(previous ?? opts.endNs ?? target);
       n.endMove();
     }
   }
