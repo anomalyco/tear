@@ -2786,6 +2786,27 @@ fn node_app_modules_load_afresh_every_trial_unless_kept() {
     );
 }
 
+/// A js() host's globals don't carry into the next trial: a failure in the second trial of a warm
+/// host is the app's own, and its token fails again in a fresh process.
+#[test]
+fn a_failure_in_a_later_js_trial_replays() {
+    let p = project_with("systems-trial-state");
+    let leak = "chat/leak.system.ts";
+    let (code, r) = tear(p.path(), &["test", leak, "--seed", "7", "--runs", "2"]);
+    assert_eq!(
+        (code, r["failure"]["runIndex"].as_u64()),
+        (1, Some(1)),
+        "{r}"
+    );
+    let token = r["failure"]["replayToken"].as_str().unwrap();
+    let (code, r) = tear(p.path(), &["test", leak, "--replay", token]);
+    assert_eq!(
+        (code, r["reproducedFailure"].as_bool()),
+        (1, Some(true)),
+        "{r}"
+    );
+}
+
 /// Effect v4 on Node (js({ engine: "node", runtime: effect({ patchBuiltins: true }) })): its
 /// fibers, plain timers, clock and randomness the same in both runs of --twice.
 #[test]

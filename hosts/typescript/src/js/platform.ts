@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { type ActOutcome, type PlatformAdapter, type Ran, type RuntimeAdapter, SystemFailure, type VirtualClock } from "../system/contract.ts";
-import { importApp } from "../system/preload.ts";
+import { importApp, installPreloadHooks, registeredPreloadHooks } from "../system/preload.ts";
 import { nodeLoader } from "../system/runtime-state.ts";
 import { raw, rawMacrotask } from "../system/raw.ts";
 import { isRing1Active } from "../system/tear-shm.ts";
@@ -23,6 +23,7 @@ import { type SpawnApi, currentNetTarget, trackLocalIo, withNetTarget, wrapWs } 
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
 import { type BunRoute, bunRoutes, matchRoute, withCookies } from "./bun-routes.ts";
 import { webFetch } from "./web-fetch.ts";
+import { acquireProcessState, releaseProcessState } from "../system/process-state.ts";
 import { type HttpPort, TearHttpServer, clientRequest } from "./node-http.ts";
 import { builtins } from "../builtins/runtime.ts";
 import {
@@ -471,13 +472,14 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.trial += 1;
     this.exitedPids.clear();
     this.routes = Object.entries(req.urls).map(([name, url]) => ({ name, base: new URL(url) }));
+    const { main, start } = this.options;
+    const keep = this.options.keepModules === true;
     installIntercept(this);
     for (const [k, v] of Object.entries(this.options.env?.(this.ctx) ?? {})) {
       this.savedEnv.push([k, process.env[k]]);
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    const { main, start } = this.options;
     if (main === undefined && start === undefined) throw new Error("js() needs main or start");
     const trial = this.trial;
     this.moduleBaseline = new Set(Object.keys(moduleCache));
@@ -489,6 +491,13 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     }
     await this.request(async () => {
       const ran = await this.run(async () => {
+        if (!keep) {
+          // Hooks patch the process once; take the snapshot after them, using pre-env values.
+          if (main !== undefined || registeredPreloadHooks().length > 0) await installPreloadHooks();
+          if (this.opened !== req) return;
+          acquireProcessState(this, this.savedEnv);
+          this.savedEnv = [];
+        }
         const mod = main === undefined ? undefined : await importApp(mainPath(main), { track: false });
         const app = start === undefined ? (mod as App) : await start(this.ctx, mod);
         if (this.trial !== trial) return;
@@ -720,10 +729,16 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   private teardown(): void {
+    let failure: unknown;
     // First, while the hooks still clear the processes' virtual timers.
     for (const p of [...this.processes.values()]) p.drop();
     this.processes.clear();
     this.exitedPids.clear();
+    try {
+      releaseProcessState(this);
+    } catch (err) {
+      failure = err;
+    }
     uninstallIntercept(this);
     for (const [k, v] of this.savedEnv.reverse()) {
       if (v === undefined) delete process.env[k];
@@ -767,6 +782,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.routes = [];
     if (this.options.node === undefined) this.node = null;
     (this.runtime as { uninstall?: () => void }).uninstall?.();
+    if (failure !== undefined) throw failure;
   }
 
   /**
