@@ -31,8 +31,6 @@ interface TemporalBrandGetters {
   plainDateCalendar?: (this: unknown) => unknown;
   plainDateTimeCalendar?: (this: unknown) => unknown;
   plainTimeHour?: (this: unknown) => unknown;
-  plainYearMonthYear?: (this: unknown) => unknown;
-  plainMonthDayCode?: (this: unknown) => unknown;
   zdtCalendar?: (this: unknown) => unknown;
   plainYearMonthCalendar?: (this: unknown) => unknown;
   plainMonthDayCalendar?: (this: unknown) => unknown;
@@ -58,7 +56,6 @@ function captureIntlWatchIntrinsics() {
   const rawObjectDefineProperty = Object.defineProperty;
   const rawObjectKeys = Object.keys;
   const rawArrayIsArray = Array.isArray;
-  const rawArrayPush = Array.prototype.push;
   const rawProcessEnv = process.env;
   const rawProxy = Proxy;
   const rawBigInt = BigInt;
@@ -67,6 +64,7 @@ function captureIntlWatchIntrinsics() {
   const rawMathFloor = Math.floor;
   const rawMathMin = Math.min;
   const rawStringToLowerCase = String.prototype.toLowerCase;
+  const rawSymbolToPrimitive = Symbol.toPrimitive;
   const rawProcess = process;
   const rawPlatform = process.platform;
   const rawDate = raw.Date;
@@ -159,8 +157,6 @@ function captureIntlWatchIntrinsics() {
       out.plainDateCalendar = getter("PlainDate", "calendarId");
       out.plainDateTimeCalendar = getter("PlainDateTime", "calendarId");
       out.plainTimeHour = getter("PlainTime", "hour");
-      out.plainYearMonthYear = getter("PlainYearMonth", "year");
-      out.plainMonthDayCode = getter("PlainMonthDay", "monthCode");
       out.zdtCalendar = getter("ZonedDateTime", "calendarId");
       out.plainYearMonthCalendar = getter("PlainYearMonth", "calendarId");
       out.plainMonthDayCalendar = getter("PlainMonthDay", "calendarId");
@@ -180,8 +176,8 @@ function captureIntlWatchIntrinsics() {
     ["PlainDate", rawTemporalBrand.plainDateCalendar],
     ["PlainDateTime", rawTemporalBrand.plainDateTimeCalendar],
     ["PlainTime", rawTemporalBrand.plainTimeHour],
-    ["PlainYearMonth", rawTemporalBrand.plainYearMonthYear],
-    ["PlainMonthDay", rawTemporalBrand.plainMonthDayCode],
+    ["PlainYearMonth", rawTemporalBrand.plainYearMonthCalendar],
+    ["PlainMonthDay", rawTemporalBrand.plainMonthDayCalendar],
     ["Duration", rawTemporalBrand.durationYears],
   ] as const) {
     const proto = rawTemporal?.ctors[ctorName]?.proto;
@@ -222,7 +218,6 @@ function captureIntlWatchIntrinsics() {
     rawObjectDefineProperty,
     rawObjectKeys,
     rawArrayIsArray,
-    rawArrayPush,
     rawProcessEnv,
     rawProxy,
     rawBigInt,
@@ -231,6 +226,7 @@ function captureIntlWatchIntrinsics() {
     rawMathFloor,
     rawMathMin,
     rawStringToLowerCase,
+    rawSymbolToPrimitive,
     rawProcess,
     rawPlatform,
     rawDate,
@@ -271,7 +267,6 @@ const {
   rawObjectDefineProperty,
   rawObjectKeys,
   rawArrayIsArray,
-  rawArrayPush,
   rawProcessEnv,
   rawProxy,
   rawBigInt,
@@ -280,6 +275,7 @@ const {
   rawMathFloor,
   rawMathMin,
   rawStringToLowerCase,
+  rawSymbolToPrimitive,
   rawProcess,
   rawPlatform,
   rawDate,
@@ -336,6 +332,92 @@ function isObjectLike(value: unknown): value is Record<string, unknown> {
   return value !== null && (typeof value === "object" || typeof value === "function");
 }
 
+function temporalStringField(value: unknown, name: string): string {
+  if (typeof value === "string") return value;
+  if (!isObjectLike(value)) throw new TypeError(`${name} must be a string`);
+  const exotic = (value as Record<PropertyKey, unknown>)[rawSymbolToPrimitive];
+  let primitive: unknown;
+  if (exotic !== undefined && exotic !== null) {
+    if (typeof exotic !== "function") throw new TypeError("Symbol.toPrimitive is not a function");
+    primitive = rawReflectApply(exotic, value, ["string"]);
+  } else {
+    let gotPrimitive = false;
+    const toString = (value as Record<string, unknown>)["toString"];
+    if (typeof toString === "function") {
+      primitive = rawReflectApply(toString, value, []);
+      gotPrimitive = true;
+    }
+    if (!gotPrimitive || isObjectLike(primitive)) {
+      const valueOf = (value as Record<string, unknown>)["valueOf"];
+      if (typeof valueOf === "function") {
+        primitive = rawReflectApply(valueOf, value, []);
+        gotPrimitive = true;
+      }
+    }
+    if (!gotPrimitive || isObjectLike(primitive)) throw new TypeError("Cannot convert object to primitive value");
+  }
+  if (typeof primitive === "string") return primitive;
+  throw new TypeError(`${name} must be a string`);
+}
+
+function temporalUnitOption(value: unknown, allowAuto: boolean): string {
+  const unit = toStr(value);
+  if (allowAuto && unit === "auto") return unit;
+  switch (unit) {
+    case "year":
+    case "years":
+    case "month":
+    case "months":
+    case "week":
+    case "weeks":
+    case "day":
+    case "days":
+    case "hour":
+    case "hours":
+    case "minute":
+    case "minutes":
+    case "second":
+    case "seconds":
+    case "millisecond":
+    case "milliseconds":
+    case "microsecond":
+    case "microseconds":
+    case "nanosecond":
+    case "nanoseconds":
+      return unit;
+    default:
+      throw new RangeError("invalid Temporal unit");
+  }
+}
+
+function temporalRoundingModeOption(value: unknown): string {
+  const mode = toStr(value);
+  switch (mode) {
+    case "ceil":
+    case "floor":
+    case "expand":
+    case "trunc":
+    case "halfCeil":
+    case "halfFloor":
+    case "halfExpand":
+    case "halfTrunc":
+    case "halfEven":
+      return mode;
+    default:
+      throw new RangeError("invalid roundingMode");
+  }
+}
+
+function temporalRoundingIncrementOption(value: unknown): number {
+  const increment = +(value as number);
+  if (!rawNumberIsFinite(increment)) throw new RangeError("roundingIncrement must be finite");
+  const truncated = increment < 0 ? -rawMathFloor(-increment) : rawMathFloor(increment);
+  if (truncated < 1 || truncated > 1000000000) {
+    throw new RangeError("roundingIncrement must be in the range 1 to 1e9");
+  }
+  return increment;
+}
+
 function hasTemporalBrand(value: unknown, getter: ((this: unknown) => unknown) | undefined): boolean {
   if (getter === undefined || !isObjectLike(value)) return false;
   try {
@@ -363,19 +445,6 @@ function temporalTimeZoneOption(value: unknown): string {
     return temporalZoneIdOf(value) ?? toStr(value);
   }
   throw new TypeError("Time zone must be a string or ZonedDateTime");
-}
-
-function timeZoneValueOf(value: unknown): string {
-  if (hasTemporalBrand(value, rawTemporalBrand.zdtEpoch)) {
-    const own = (value as Record<string, unknown>)["timeZone"];
-    if (own !== undefined) {
-      if (typeof own === "string") return own;
-      if (hasTemporalBrand(own, rawTemporalBrand.zdtEpoch)) return temporalZoneIdOf(own) ?? toStr(own);
-      throw new TypeError("Time zone must be a string or ZonedDateTime");
-    }
-    return temporalZoneIdOf(value) ?? toStr(value);
-  }
-  return toStr(value);
 }
 
 function isBrandedPlainTime(value: unknown): boolean {
@@ -426,7 +495,7 @@ function dateCtorArg(value: unknown): unknown {
   } catch {
     // Not a real Date (an object inheriting Date.prototype), so use ToPrimitive below.
   }
-  const exotic = (value as Record<PropertyKey, unknown>)[Symbol.toPrimitive];
+  const exotic = (value as Record<PropertyKey, unknown>)[rawSymbolToPrimitive];
   if (exotic !== undefined && exotic !== null) {
     if (typeof exotic !== "function") throw new TypeError("Symbol.toPrimitive is not a function");
     const result = rawReflectApply(exotic, value, ["default"]);
@@ -507,7 +576,8 @@ function snapshotLocales(locales: unknown): unknown {
   };
   const out: string[] = newArgList() as string[];
   if (isArray(locales)) {
-    for (let i = 0; i < locales.length; i++) if (i in locales) argListPush(out, element(locales[i]));
+    const len = locales.length;
+    for (let i = 0; i < len; i++) if (i in locales) argListPush(out, element(locales[i]));
     return out;
   }
   const rawLen = locales["length"];
@@ -642,7 +712,10 @@ const INSTANT_TOSTRING_OPTIONS: Record<string, OptionKind> = {
   timeZone: "timeZoneLike",
 };
 
-function snapshotDurationLike(value: unknown): unknown {
+function snapshotDurationLike(
+  value: unknown,
+  validateField?: (field: string, value: number) => void,
+): unknown {
   if (!isObjectLike(value)) return value;
   if (isBrandedDuration(value)) return value;
   const copy = rawObjectCreate(null) as Record<string, unknown>;
@@ -661,7 +734,11 @@ function snapshotDurationLike(value: unknown): unknown {
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
     const v = value[k];
-    if (v !== undefined) copy[k] = typeof v === "number" ? v : +(v as number);
+    if (v !== undefined) {
+      const n = typeof v === "number" ? v : +(v as number);
+      if (validateField !== undefined) validateField(k, n);
+      copy[k] = n;
+    }
   }
   return copy;
 }
@@ -721,6 +798,7 @@ function snapshotTemporalLike(
   isZonedDateTime?: (value: unknown) => boolean,
   fields: readonly string[] = TEMPORAL_BAG_FIELDS,
   effectiveCalendar?: string,
+  validateField?: (field: string, value: unknown) => void,
 ): unknown {
   if (!isObjectLike(value)) return value;
   if (isZonedDateTime !== undefined && isZonedDateTime(value)) return value;
@@ -730,7 +808,11 @@ function snapshotTemporalLike(
     const k = fields[fi]!;
     if (k === "era" || k === "eraYear") {
       const calendar = resolvedCalendar ?? effectiveCalendar;
-      if (calendar === undefined || calendar === "iso8601") continue;
+      const normalized =
+        calendar === undefined
+          ? undefined
+          : (rawReflectApply(rawStringToLowerCase, calendar, []) as string);
+      if (normalized === undefined || normalized === "iso8601") continue;
     }
     const v = value[k];
     if (v === undefined) continue;
@@ -741,13 +823,16 @@ function snapshotTemporalLike(
     } else if (k === "calendar") {
       resolvedCalendar = strictCalendarValue(v);
       copy[k] = resolvedCalendar;
-    } else if (k === "offset" || k === "era" || k === "monthCode") {
+    } else if (k === "offset" || k === "monthCode") {
+      copy[k] = temporalStringField(v, k);
+    } else if (k === "era") {
       copy[k] = toStr(v);
     } else if (k === "epochNanoseconds") {
       copy[k] = typeof v === "bigint" ? v : rawBigInt(v as never);
     } else {
       copy[k] = +(v as number);
     }
+    if (validateField !== undefined) validateField(k, copy[k]);
   }
   return copy;
 }
@@ -777,6 +862,33 @@ interface IntlWatchContext {
 export function installIntlWatchHooks(ctx: IntlWatchContext): void {
   const { saved, set, replaceGetter, h, watched, withAuthorizedNative, msOf } = ctx;
   const g = globalThis as unknown as Record<string, unknown>;
+  const durationCtorInfo = rawTemporal?.ctors["Duration"];
+  const rawDurationCtor = durationCtorInfo?.ctor;
+  const rawDurationFrom = durationCtorInfo?.statics["from"]?.value;
+  const rawDurationCompare = durationCtorInfo?.statics["compare"]?.value;
+  const rawInstantCtor = rawTemporal?.ctors["Instant"]?.ctor;
+  const rawInstantFrom = rawTemporal?.ctors["Instant"]?.statics["from"]?.value;
+  const rawPlainDateCtor = rawTemporal?.ctors["PlainDate"]?.ctor;
+  let rawDurationZero: unknown;
+  if (rawDurationCtor !== undefined) {
+    try {
+      rawDurationZero = rawReflectConstruct(rawDurationCtor, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    } catch {
+      rawDurationZero = undefined;
+    }
+  }
+  const validateDurationField = (field: string, value: number): void => {
+    if (!rawNumberIsFinite(value) || rawMathFloor(value) !== value) {
+      throw new RangeError(`${field} must be a finite integer`);
+    }
+  };
+  const validateDurationArgument = (value: unknown): void => {
+    if (isBrandedDuration(value)) return;
+    if (typeof rawDurationFrom !== "function" || rawDurationCtor === undefined) return;
+    withAuthorizedNative({ clock: true }, () => {
+      rawReflectApply(rawDurationFrom as AnyFn, rawDurationCtor, [value]);
+    });
+  };
   // --- Time: Date, performance, hrtime.
   // When Ring 1 (TEAR_SHM_PATH) is active, Ring 1 owns ambient clock physics natively; in patch
   // mode these pass straight through to native C/VDSO hooks. Thin watch traps stay for pure effect()
@@ -795,7 +907,6 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
       if (useNativeDate()) return RawDate();
       return rawReflectConstruct(RawDate, [msOf(c.nowNs())]).toString();
     }
-    const target = new.target;
     let safeArgs = args;
     let noArgVirtual = false;
     if (args.length === 0 && c !== null) {
@@ -1124,7 +1235,7 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
   }
   const RawDF = wrapIntlConstructor("DurationFormat", (args) => snapshotIntlCtorArgs(args, DF_OPTIONS), true);
   if (RawDF !== null) {
-    const snapshotDuration = (args: unknown[]) => [snapshotDurationLike(args[0])];
+    const snapshotDuration = (args: unknown[]) => [snapshotDurationLike(args[0], validateDurationField)];
     wrapIntlMethod(RawDF.proto, "format", snapshotDuration);
     wrapIntlMethod(RawDF.proto, "formatToParts", snapshotDuration);
   }
@@ -1217,12 +1328,14 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
     const brandGetter = rawReflectApply(rawWeakMapGet, rawTemporalBrandByProto, [holder]) as
       | ((this: unknown) => unknown)
       | undefined;
-    const wrapped = function (this: unknown, ...args: unknown[]) {
-      if (brandGetter !== undefined) rawReflectApply(brandGetter, this, []);
-      const safeArgs = snapshot(args, this);
-      return withAuthorizedNative({ clock: true }, () => rawApply(raw as AnyFn, this, safeArgs));
-    };
-    setFnMeta(wrapped as AnyFn, methodName, (raw as AnyFn).length);
+    const wrapped = {
+      [methodName](this: unknown, ...args: unknown[]) {
+        if (brandGetter !== undefined) rawReflectApply(brandGetter, this, []);
+        const safeArgs = snapshot(args, this);
+        return withAuthorizedNative({ clock: true }, () => rawApply(raw as AnyFn, this, safeArgs));
+      },
+    }[methodName] as AnyFn;
+    setFnMeta(wrapped, methodName, (raw as AnyFn).length);
     set(holder, methodName, wrapped);
   };
   const wrapTemporalGetters = (proto: Record<string, unknown> | undefined) => {
@@ -1249,8 +1362,8 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
   const isZonedDateTime = (value: unknown): boolean => hasTemporalBrand(value, rawTemporalBrand.zdtEpoch);
   const isPlainDate = (value: unknown): boolean => hasTemporalBrand(value, rawTemporalBrand.plainDateCalendar);
   const isPlainDateTime = (value: unknown): boolean => hasTemporalBrand(value, rawTemporalBrand.plainDateTimeCalendar);
-  const isPlainYearMonth = (value: unknown): boolean => hasTemporalBrand(value, rawTemporalBrand.plainYearMonthYear);
-  const isPlainMonthDay = (value: unknown): boolean => hasTemporalBrand(value, rawTemporalBrand.plainMonthDayCode);
+  const isPlainYearMonth = (value: unknown): boolean => hasTemporalBrand(value, rawTemporalBrand.plainYearMonthCalendar);
+  const isPlainMonthDay = (value: unknown): boolean => hasTemporalBrand(value, rawTemporalBrand.plainMonthDayCalendar);
   const snapshotKnownOptionsArg = (spec: Record<string, OptionKind>) => (args: unknown[]) =>
     args.length === 0 ? [] : [snapshotIntlOptions(args[0], spec)];
   const snapshotSingleTimeZone = (args: unknown[]) => {
@@ -1327,10 +1440,114 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
     smallestUnit: "string",
   } as Record<string, OptionKind>;
   const snapshotRoundOptions = { roundingIncrement: "number", roundingMode: "string", smallestUnit: "string" } as Record<string, OptionKind>;
+  const validateTimeZoneIdentifier = (zone: string): void => {
+    const instantCtor = rawTemporal?.ctors["Instant"];
+    const fromEpoch = instantCtor?.statics["fromEpochNanoseconds"]?.value;
+    const instantProto = instantCtor?.proto;
+    const descriptors =
+      instantProto === undefined
+        ? undefined
+        : (rawReflectApply(rawWeakMapGet, rawTemporalMemberDescriptors, [instantProto]) as
+            | Record<string, PropertyDescriptor>
+            | undefined);
+    const toZonedDateTimeISO = descriptors?.["toZonedDateTimeISO"]?.value;
+    if (typeof fromEpoch !== "function" || typeof toZonedDateTimeISO !== "function" || instantCtor === undefined) return;
+    withAuthorizedNative({ clock: true }, () => {
+      const instant = rawReflectApply(fromEpoch as AnyFn, instantCtor.ctor, [0n]);
+      rawReflectApply(toZonedDateTimeISO as AnyFn, instant, [zone]);
+    });
+  };
+  const validateRelativeToField = (field: string, value: unknown): void => {
+    if (field === "calendar") {
+      if (rawPlainDateCtor !== undefined) {
+        withAuthorizedNative({ clock: true }, () => {
+          rawReflectConstruct(rawPlainDateCtor, [2020, 1, 1, value]);
+        });
+      }
+      return;
+    }
+    if (field === "timeZone") {
+      validateTimeZoneIdentifier(value as string);
+      return;
+    }
+    if (field === "offset") {
+      const offset = value as string;
+      const sign = offset[0];
+      if (sign !== "+" && sign !== "-") throw new RangeError("invalid UTC offset");
+      if (typeof rawInstantFrom === "function" && rawInstantCtor !== undefined) {
+        withAuthorizedNative({ clock: true }, () => {
+          rawReflectApply(rawInstantFrom as AnyFn, rawInstantCtor, [`2020-01-01T00:00:00${offset}`]);
+        });
+      }
+      return;
+    }
+    if (field === "monthCode") {
+      const code = value as string;
+      const len = code.length;
+      const d1 = code[1];
+      const d2 = code[2];
+      const hasLeapSuffix = len === 4 && code[3] === "L";
+      if (
+        code[0] !== "M" ||
+        (len !== 3 && !hasLeapSuffix) ||
+        d1 === undefined ||
+        d2 === undefined ||
+        d1 < "0" ||
+        d1 > "9" ||
+        d2 < "0" ||
+        d2 > "9" ||
+        (len === 3 && d1 === "0" && d2 === "0")
+      ) {
+        throw new RangeError("Invalid monthCode");
+      }
+      return;
+    }
+    if (
+      field === "day" ||
+      field === "month" ||
+      field === "hour" ||
+      field === "microsecond" ||
+      field === "millisecond" ||
+      field === "minute" ||
+      field === "nanosecond" ||
+      field === "second" ||
+      field === "year" ||
+      field === "eraYear"
+    ) {
+      const n = value as number;
+      if (!rawNumberIsFinite(n)) throw new RangeError(`${field} must be a finite integer`);
+      if (field === "day" || field === "month") {
+        const truncated = n < 0 ? -rawMathFloor(-n) : rawMathFloor(n);
+        if (truncated < 1) throw new RangeError(`${field} must be a positive finite integer`);
+      }
+    }
+  };
   const snapshotRelativeTo = (value: unknown): unknown => {
     if (typeof value === "string" || value === undefined || !isObjectLike(value)) return value;
     if (isZonedDateTime(value) || isPlainDate(value) || isPlainDateTime(value)) return value;
-    return snapshotTemporalLike(value, isZonedDateTime);
+    return snapshotTemporalLike(value, isZonedDateTime, TEMPORAL_BAG_FIELDS, undefined, validateRelativeToField);
+  };
+  const snapshotRelativeToOptions = (opt: unknown): unknown => {
+    if (opt === undefined || !isObjectLike(opt)) return opt;
+    const copy = rawObjectCreate(null) as Record<string, unknown>;
+    const relativeTo = opt["relativeTo"];
+    if (relativeTo !== undefined) copy["relativeTo"] = snapshotRelativeTo(relativeTo);
+    return copy;
+  };
+  const validateRelativeTo = (value: unknown): void => {
+    if (
+      value === undefined ||
+      typeof rawDurationCompare !== "function" ||
+      rawDurationCtor === undefined ||
+      rawDurationZero === undefined
+    ) {
+      return;
+    }
+    const options = rawObjectCreate(null) as Record<string, unknown>;
+    options["relativeTo"] = value;
+    withAuthorizedNative({ clock: true }, () => {
+      rawReflectApply(rawDurationCompare as AnyFn, rawDurationCtor, [rawDurationZero, rawDurationZero, options]);
+    });
   };
   const snapshotTotalOptions = (args: unknown[]) => {
     if (args.length === 0) return [];
@@ -1339,21 +1556,81 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
     if (!isObjectLike(opt)) return [opt];
     const copy = rawObjectCreate(null) as Record<string, unknown>;
     const relativeTo = opt["relativeTo"];
-    if (relativeTo !== undefined) copy["relativeTo"] = snapshotRelativeTo(relativeTo);
+    if (relativeTo !== undefined) {
+      const relative = snapshotRelativeTo(relativeTo);
+      validateRelativeTo(relative);
+      copy["relativeTo"] = relative;
+    }
     const unit = opt["unit"];
     if (unit !== undefined) copy["unit"] = toStr(unit);
     return [copy];
+  };
+  const snapshotDurationRoundOptions = (args: unknown[]) => {
+    if (args.length === 0) return [];
+    const opt = args[0];
+    if (opt === undefined || !isObjectLike(opt)) return [opt];
+    const copy = rawObjectCreate(null) as Record<string, unknown>;
+    const keys = ["largestUnit", "relativeTo", "roundingIncrement", "roundingMode", "smallestUnit"] as const;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      const value = opt[key];
+      if (value === undefined) continue;
+      if (key === "largestUnit") copy[key] = temporalUnitOption(value, true);
+      else if (key === "relativeTo") {
+        const relativeTo = snapshotRelativeTo(value);
+        validateRelativeTo(relativeTo);
+        copy[key] = relativeTo;
+      } else if (key === "roundingIncrement") copy[key] = temporalRoundingIncrementOption(value);
+      else if (key === "roundingMode") copy[key] = temporalRoundingModeOption(value);
+      else copy[key] = temporalUnitOption(value, false);
+    }
+    return [copy];
+  };
+  const snapshotDurationCompare = (args: unknown[]) => {
+    const out = newArgList();
+    if (args.length >= 1) {
+      const first = snapshotDurationLike(args[0], validateDurationField);
+      validateDurationArgument(first);
+      argListPush(out, first);
+    }
+    if (args.length >= 2) {
+      const second = snapshotDurationLike(args[1], validateDurationField);
+      validateDurationArgument(second);
+      argListPush(out, second);
+    }
+    if (args.length >= 3) argListPush(out, snapshotRelativeToOptions(args[2]));
+    return out;
   };
   const snapshotPlainDateZoned = (args: unknown[]) => {
     if (args.length === 0) return [];
     const first = args[0];
     const out = newArgList();
-    argListPush(
-      out,
-      isZonedDateTime(first)
-        ? timeZoneValueOf(first)
-        : snapshotTemporalLike(first, isZonedDateTime, ["timeZone", "plainTime"]),
-    );
+    if (isZonedDateTime(first)) {
+      const ownZone = (first as Record<string, unknown>)["timeZone"];
+      if (ownZone === undefined) {
+        argListPush(out, temporalZoneIdOf(first) ?? toStr(first));
+      } else {
+        const zone = temporalTimeZoneOption(ownZone);
+        validateTimeZoneIdentifier(zone);
+        const bag = rawObjectCreate(null) as Record<string, unknown>;
+        bag["timeZone"] = zone;
+        const plainTime = (first as Record<string, unknown>)["plainTime"];
+        if (plainTime !== undefined) bag["plainTime"] = snapshotPlainTimeValue(plainTime);
+        argListPush(out, bag);
+      }
+    } else if (isObjectLike(first)) {
+      const ownZone = (first as Record<string, unknown>)["timeZone"];
+      if (ownZone === undefined) throw new TypeError("time zone is required");
+      const zone = temporalTimeZoneOption(ownZone);
+      validateTimeZoneIdentifier(zone);
+      const bag = rawObjectCreate(null) as Record<string, unknown>;
+      bag["timeZone"] = zone;
+      const plainTime = (first as Record<string, unknown>)["plainTime"];
+      if (plainTime !== undefined) bag["plainTime"] = snapshotPlainTimeValue(plainTime);
+      argListPush(out, bag);
+    } else {
+      argListPush(out, first);
+    }
     return out;
   };
   const overflowOption = { overflow: "string" } as Record<string, OptionKind>;
@@ -1394,6 +1671,18 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
   wrapTemporalMethod(temporalProto("Instant"), "toString", snapshotKnownOptionsArg(INSTANT_TOSTRING_OPTIONS));
   wrapTemporalMethod(temporalProto("Instant"), "toLocaleString", snapshotIntlArgs);
   wrapTemporalMethod(temporalProto("Duration"), "total", snapshotTotalOptions);
+  wrapTemporalMethod(temporalProto("Duration"), "round", snapshotDurationRoundOptions);
+  const DurationCtor = rawTemporal?.ctors["Duration"]?.ctor as
+    | (Record<string, unknown> & { prototype?: Record<string, unknown> })
+    | undefined;
+  wrapTemporalMethod(DurationCtor, "compare", snapshotDurationCompare);
+  wrapTemporalMethod(temporalProto("Duration"), "toLocaleString", (args) =>
+    snapshotIntlCtorArgs(args, DF_OPTIONS),
+  );
+  const plainLocaleCtors = ["PlainDate", "PlainDateTime", "PlainTime", "PlainYearMonth", "PlainMonthDay"] as const;
+  for (let ci = 0; ci < plainLocaleCtors.length; ci++) {
+    wrapTemporalMethod(temporalProto(plainLocaleCtors[ci]!), "toLocaleString", snapshotIntlArgs);
+  }
 
   const rawEnv = rawProcessEnv;
   const isTzKey = (prop: PropertyKey) =>

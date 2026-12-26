@@ -2607,6 +2607,14 @@ fn effect_host_rejects_clock_read_in_second_review_escape_probes() {
         "node/effect-intl-escape-wrong-plaintime.system.ts",
         "node/effect-intl-escape-equals-bag.system.ts",
         "node/effect-intl-escape-hebrew-era.system.ts",
+        "node/effect-intl-escape-duration-round-options.system.ts",
+        "node/effect-intl-escape-duration-compare-relativeTo.system.ts",
+        "node/effect-intl-escape-plain-locale-options.system.ts",
+        "node/effect-intl-escape-zdt-plaintime-getter.system.ts",
+        "node/effect-intl-escape-duration-locale-options.system.ts",
+        "node/effect-intl-escape-duration-relativeTo-bag.system.ts",
+        "node/effect-intl-escape-duration-compare-bag.system.ts",
+        "node/effect-intl-escape-duration-compare-bag-second.system.ts",
     ] {
         let (code, r) = tear(p.path(), &["test", file, "--runs", "1"]);
         assert_ne!(code, 0, "{file}: {r}");
