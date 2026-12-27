@@ -154,6 +154,8 @@ export interface AdapterFailureContext {
   readonly describePath?: string;
   /** The runner cannot distinguish multiple registrations sharing this failure identity. */
   readonly ambiguousScope?: boolean;
+  /** A legacy entry lacks the scope needed to tell sibling registrations apart. */
+  readonly sharesLegacyScope?: () => boolean;
   /** The runner could not report the current test's describe path, even if one exists. */
   readonly describePathUnavailable?: boolean;
 }

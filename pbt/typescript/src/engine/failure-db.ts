@@ -170,23 +170,24 @@ function withFailureLock<T>(path: string, work: () => T): T {
   mkdirSync(dirname(path), { recursive: true });
   const lock = path + ".lock";
   const host = createHash("sha256").update(hostname()).digest("hex");
-  const marker = host + "-" + process.pid + "-" + randomBytes(8).toString("hex");
-  const staged = lock + "-" + marker;
+  const nonce = randomBytes(8).toString("hex");
+  const marker = host.slice(0, 16) + "-" + process.pid + "-" + nonce;
+  // The staging name need not repeat the test ID or the marker it contains.
+  const staged = join(dirname(lock), ".lock-" + process.pid + "-" + nonce);
   mkdirSync(staged);
   const sleep = new Int32Array(new SharedArrayBuffer(4));
   let acquired = false;
   try {
     writeFileSync(join(staged, marker), "");
     // Bound waiting even if the PID belongs to another machine or has been reused.
-    for (let attempt = 0; attempt < 500; attempt++) {
+    for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
       try {
         renameSync(staged, lock);
         acquired = true;
         break;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM" && code !== "EACCES") throw err;
-        // Windows can report EPERM/EACCES for an existing destination directory.
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && !isSharingViolation(code)) throw err;
       }
       // The owner may have released the lock since rename failed; retry in that case.
       reapFailureLock(lock, host);
@@ -197,14 +198,33 @@ function withFailureLock<T>(path: string, work: () => T): T {
   } finally {
     if (acquired) {
       try {
-        unlinkSync(join(lock, marker));
-        removeEmptyLock(lock);
+        // A transient failure to release our own marker must not strand a live-PID lock.
+        retrySharingViolation(() => unlinkSync(join(lock, marker)), sleep);
+        retrySharingViolation(() => removeEmptyLock(lock), sleep);
       } catch (err) {
         warnIo("release saved-failure lock at", lock, err);
       }
     } else {
       // Only our uniquely named staging directory can be removed recursively.
-      rmSync(staged, { recursive: true, force: true });
+      rmSync(staged, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
+    }
+  }
+}
+
+const LOCK_ATTEMPTS = 500;
+
+function isSharingViolation(code: string | undefined): boolean {
+  return code === "EBUSY" || code === "EPERM" || code === "EACCES";
+}
+
+function retrySharingViolation(work: () => void, sleep: Int32Array<SharedArrayBuffer>): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      work();
+      return;
+    } catch (err) {
+      if (attempt >= LOCK_ATTEMPTS || !isSharingViolation((err as NodeJS.ErrnoException).code)) throw err;
+      Atomics.wait(sleep, 0, 0, 10);
     }
   }
 }
@@ -219,7 +239,8 @@ function reapFailureLock(lock: string, host: string): void {
     if (names.length !== 1) return;
     const marker = names[0]!;
     const match = /^([0-9a-f]+)-(\d+)-[0-9a-f]{16}$/.exec(marker);
-    if (match === null || match[1] !== host) return;
+    // Also recognize a crashed writer from the original full-host-hash format.
+    if (match === null || (match[1] !== host.slice(0, 16) && match[1] !== host)) return;
     const pid = Number(match[2]);
     if (!Number.isSafeInteger(pid) || pid <= 0) return;
     try {
@@ -231,8 +252,10 @@ function reapFailureLock(lock: string, host: string): void {
     unlinkSync(join(lock, marker));
     removeEmptyLock(lock);
   } catch (err) {
-    // Another worker may have removed this exact dead owner's marker already.
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    // Another worker removed the exact marker, or Windows is temporarily holding a handle.
+    // Return to the bounded acquire loop; the next attempt inspects the current owner anew.
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && !isSharingViolation(code)) throw err;
   }
 }
 

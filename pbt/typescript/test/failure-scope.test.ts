@@ -446,9 +446,40 @@ describe("legacy saved failures remain readable (#290)", () => {
 
   test("a legacy entry without a file that now passes is removed with a warning", async () => {
     legacy(null);
+    const saved = entries()[0]!;
     await adapter("a.test.ts").add(passes(), 1n)();
     expect(entries()).toEqual([]);
-    expect(warnings.some((w) => w.includes("legacy") && w.includes(name))).toBe(true);
+    const warning = warnings.find((w) => w.includes("removed legacy") && w.includes(name));
+    expect(warning).toContain(saved.token);
+    expect(warning).toContain(JSON.stringify(saved.origin));
+  });
+
+  test("a passing Bun sibling cannot discard a legacy witness from its file before its owner runs", () => {
+    const value = legacy("a.test.ts");
+    const path = new FailureFile(name, dir).path!;
+    const before = readFileSync(path, "utf8");
+    const fixture = join(dir, "a.test.ts");
+    writeFileSync(fixture, [
+      'import { describe } from "bun:test";',
+      'import { writeFileSync } from "node:fs";',
+      'import { gen, property } from ' + JSON.stringify(join(pkg, "src/index.ts")) + ';',
+      'import { propTest } from ' + JSON.stringify(join(pkg, "src/adapters/bun/index.ts")) + ';',
+      'const opts = { seed: 1n, maxRuns: 1, maxShrinkTrials: 0, targetSteps: 0, failureDir: ".", env: {} };',
+      'const n = gen.int({ min: 0, max: 1000000 });',
+      'describe("encoder", () => propTest(' + JSON.stringify(name) + ', opts, property(n, () => { writeFileSync("encoder.ran", ""); })));',
+      'describe("parser", () => propTest(' + JSON.stringify(name) + ', opts, property(n, v => {',
+      '  if (v === ' + value + ') throw Error("saved bug");',
+      '})));',
+    ].join("\n"));
+    const run = (...args: string[]) =>
+      spawnSync(process.execPath, ["test", "./a.test.ts", ...args], { cwd: dir, encoding: "utf8" });
+    const passing = run("-t=^encoder");
+    expect(passing.status, passing.stderr).toBe(0);
+    expect(existsSync(join(dir, "encoder.ran"))).toBe(true);
+    expect(existsSync(path) && readFileSync(path, "utf8")).toBe(before);
+    const all = run();
+    expect(all.status, all.stderr).toBe(1);
+    expect(all.stderr + all.stdout).toContain("saved bug");
   });
 
   test("a new failure in another file preserves a legacy entry that names its file", async () => {
@@ -633,6 +664,7 @@ describe("Bun registrations without a discoverable describe path (#290)", () => 
       try {
         const failures = join(root, "failures");
         const value = join(root, "value.txt");
+        const passingRun = join(root, "passing-run.txt");
         const source = [
           'import { describe } from "bun:test";',
           'import { writeFileSync } from "node:fs";',
@@ -641,7 +673,7 @@ describe("Bun registrations without a discoverable describe path (#290)", () => 
           'const mode = process.env.SCOPE_MODE;',
           'const opts = { seed: mode === "initial" ? 14n : 1n, maxRuns: 1, maxShrinkTrials: 0, targetSteps: 0, failureDir: ' + JSON.stringify(failures) + ' };',
           'const n = gen.int({ min: 0, max: 1000000 });',
-          'const good = property(n, () => {});',
+          'const good = property(n, () => writeFileSync(' + JSON.stringify(passingRun) + ', mode));',
           'const bad = property(n, (v) => {',
           '  if (mode === "initial") writeFileSync(' + JSON.stringify(value) + ', String(v));',
           '  if (mode === "initial" || (mode === "replay" && v === Number(process.env.SCOPE_VALUE))) throw Error("rare witness");',
@@ -670,7 +702,7 @@ describe("Bun registrations without a discoverable describe path (#290)", () => 
         // Filter only the passing sibling: an excluded registration still owns its saved failure.
         const filtered = run("replay", saved, "^passing suite");
         expect(filtered.status, filtered.output).toBe(0);
-        expect(filtered.output).toContain("(pass) passing suite");
+        expect(readFileSync(passingRun, "utf8")).toBe("replay");
         expect(store.load()).toHaveLength(1);
         for (let i = 0; i < 2; i++) {
           const replay = run("replay", saved);

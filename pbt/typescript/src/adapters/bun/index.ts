@@ -65,16 +65,20 @@ export function createBunPropTest(
       if (group === undefined) registrations.set(key, (group = []));
       group.push(registration);
       return (running) => {
-        if (typeof currentTestName() === "string") return {};
-        const runningIdentity = registrationIdentity(running);
-        const testId = opts.testId ?? runningIdentity.testId ?? name;
-        const file = opts.testFile ?? runningIdentity.testFile;
-        const testFile = file === undefined ? key : normalizeIdentityFile(file);
-        const ambiguousScope = group.some((other) =>
-          other !== registration && (other.testId === undefined || other.testId === testId) &&
-          (other.testFile === undefined || other.testFile === testFile)
-        );
-        return { describePathUnavailable: true, ambiguousScope };
+        const sharesLegacyScope = () => {
+          const runningIdentity = registrationIdentity(running);
+          const testId = opts.testId ?? runningIdentity.testId ?? name;
+          const file = opts.testFile ?? runningIdentity.testFile;
+          const testFile = file === undefined ? key : normalizeIdentityFile(file);
+          return group.some((other) =>
+            other !== registration && (other.testId === undefined || other.testId === testId) &&
+            (other.testFile === undefined || other.testFile === testFile)
+          );
+        };
+        // Only consult sibling registrations on modern Bun if a legacy entry needs attribution.
+        return typeof currentTestName() === "string"
+          ? { sharesLegacyScope }
+          : { describePathUnavailable: true, ambiguousScope: sharesLegacyScope() };
       };
     },
   );

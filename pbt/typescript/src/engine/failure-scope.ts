@@ -11,6 +11,8 @@ export interface FailureRunContext {
   readonly testFile?: string;
   readonly describePath?: string;
   readonly ambiguousScope?: boolean;
+  /** Sibling registrations may match an old entry that has no describe path. */
+  readonly sharesLegacyScope?: () => boolean;
   readonly describePathUnavailable?: boolean;
 }
 
@@ -156,6 +158,10 @@ export class ScopedFailureFile {
     return file === null || file === this.scope.testFile;
   }
 
+  private canRemove(e: FailureDbEntry): boolean {
+    return this.owns(e) && !(e.testFile === undefined && this.context?.sharesLegacyScope?.());
+  }
+
   /** A newer runner saved a known describe path which this older runner cannot identify. */
   private unattributable(e: FailureDbEntry): boolean {
     return this.context?.describePathUnavailable === true &&
@@ -199,7 +205,7 @@ export class ScopedFailureFile {
       });
     }
     // A passing replay proves nothing about another indistinguishable registration.
-    if (updates.length === 0 && (this.context?.ambiguousScope || remaining.every((e) => !this.owns(e)))) {
+    if (updates.length === 0 && (this.context?.ambiguousScope || remaining.every((e) => !this.canRemove(e)))) {
       return this.file.path;
     }
     const removed: FailureDbEntry[] = [];
@@ -217,7 +223,7 @@ export class ScopedFailureFile {
       }
       const observed = [...remaining];
       const kept = latest.filter((e) => {
-        if (!this.owns(e)) return true;
+        if (!this.canRemove(e)) return true;
         const index = observed.findIndex((old) => entryKey(old) === entryKey(e));
         if (index < 0) return true;
         observed.splice(index, 1);
@@ -258,7 +264,7 @@ export class ScopedFailureFile {
           e.testId +
           "' from " +
           String(this.file.path) +
-          ": it no longer fails",
+          ": it no longer fails; origin=" + JSON.stringify(e.origin) + "; token=" + e.token,
       );
     }
     this.removedLegacy = [];
