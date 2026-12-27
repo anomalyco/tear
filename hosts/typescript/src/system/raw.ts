@@ -201,10 +201,19 @@ function stash(): RawPrimitives {
 export const raw: RawPrimitives = stash();
 
 /** One macrotask turn on the raw primitives (`setImmediate`, else a zero `setTimeout`). */
-export function rawMacrotask(): Promise<void> {
-  return new Promise<void>((resolve) => {
-    if (raw.setImmediate !== undefined) raw.setImmediate(resolve);
-    else raw.setTimeout(resolve, 0);
+export function rawMacrotask(): Promise<void>;
+export function rawMacrotask<T>(run: () => T): Promise<T>;
+export function rawMacrotask<T>(run?: () => T): Promise<T | void> {
+  return new Promise<T | void>((resolve, reject) => {
+    const turn = run === undefined ? resolve : () => {
+      try {
+        resolve(run());
+      } catch (error) {
+        reject(error);
+      }
+    };
+    if (raw.setImmediate !== undefined) raw.setImmediate(turn);
+    else raw.setTimeout(turn, 0);
   });
 }
 

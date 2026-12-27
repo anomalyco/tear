@@ -647,21 +647,11 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     n.draining++;
     try {
       for (let i = 0; i < this.maxRounds; i++) {
-        await rawMacrotask();
+        const fired = await this.pollDue(n, 0, false, budget);
         if (n.failures.length > 0) return;
+        if (fired) continue;
         if (n.asyncGate.hasReadyOps()) {
           await n.asyncGate.stepNext();
-          continue;
-        }
-        const t = n.due(n.nowNs());
-        if (t !== null) {
-          if (budget !== undefined) {
-            if (budget.fired >= budget.max) {
-              throw new Error(`builtins(): node ${n.name} fired ${budget.fired} timers and still has more due`);
-            }
-            budget.fired++;
-          }
-          n.fire(t);
           continue;
         }
         if (n.local.size > 0) {
@@ -724,6 +714,25 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     }
   }
 
+  private async pollDue(n: NodeRuntime, fromId: number, skipAdvancing: boolean, budget?: { fired: number; max: number }): Promise<boolean> {
+    const t = await rawMacrotask(() => {
+      if ((skipAdvancing && n.advancing > 0) || n.failures.length > 0 || n.asyncGate.hasReadyOps()) return null;
+      const t = n.due(n.nowNs(), fromId);
+      if (t === null) return null;
+      if (budget !== undefined) {
+        if (budget.fired >= budget.max) throw new Error(`builtins(): node ${n.name} fired ${budget.fired} timers and still has more due`);
+        budget.fired++;
+      }
+      // An immediate runs inside the native turn. After await, promises queued by its callback
+      // would drain ahead of process.nextTick; adding another setImmediate would add a poll.
+      if (t.kind === "immediate") n.fire(t);
+      return t;
+    });
+    if (t === null) return false;
+    if (t.kind !== "immediate") n.fire(t);
+    return true;
+  }
+
   private async drainLoop(n: NodeRuntime, fromId = 0): Promise<void> {
     let empty = 0;
     for (let i = 0; i < this.maxRounds; ) {
@@ -733,19 +742,17 @@ export class BuiltinsRuntime implements RuntimeAdapter {
         empty = 0;
         await n.movesDone();
       }
-      await rawMacrotask();
+      const fired = await this.pollDue(n, fromId, true);
       if (n.advancing > 0) continue;
       i++;
       if (n.failures.length > 0) return;
+      if (fired) {
+        empty = 0;
+        continue;
+      }
       if (n.asyncGate.hasReadyOps()) {
         empty = 0;
         await n.asyncGate.stepNext();
-        continue;
-      }
-      const t = n.due(n.nowNs(), fromId);
-      if (t !== null) {
-        empty = 0;
-        n.fire(t);
         continue;
       }
       if (n.local.size > 0) {
