@@ -23,7 +23,7 @@ import { type SpawnApi, currentNetTarget, trackLocalIo, withNetTarget, wrapWs } 
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
 import { type BunRoute, bunRoutes, matchRoute, withCookies } from "./bun-routes.ts";
 import { webFetch } from "./web-fetch.ts";
-import { type HttpPort, TearHttpServer, clientRequest } from "./node-http.ts";
+import { type HttpPort, TearHttpServer, clientRequest, incoming } from "./node-http.ts";
 import { builtins } from "../builtins/runtime.ts";
 import {
   type BunWebSocketHandlers,
@@ -1359,20 +1359,27 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     };
     const httpUrl = m.url.replace(/^ws(s?):/, "http$1:");
     const key = Buffer.from(m.conn.padEnd(16, "=").slice(0, 16)).toString("base64");
+    const parsedUrl = new URL(httpUrl);
     const headers: Record<string, string> = {
       upgrade: "websocket",
       connection: "Upgrade",
       "sec-websocket-version": "13",
       "sec-websocket-key": key,
-      host: new URL(httpUrl).host,
+      host: parsedUrl.host,
     };
     if (m.protocols.length > 0) headers["sec-websocket-protocol"] = m.protocols.join(", ");
-    const abort = new AbortController();
-    const req = new Request(httpUrl, { method: "GET", headers, signal: abort.signal });
-    const shim = this.wsShimServers.find((w) => w.accepts(new URL(httpUrl)));
+    const shim = this.wsShimServers.find((w) => w.accepts(parsedUrl));
     if (shim !== undefined) {
       const check = shim.ownCheck();
       if (check !== null) throw this.refuseCheck(check);
+      const req = incoming({
+        method: "GET",
+        url: parsedUrl.pathname + parsedUrl.search,
+        headers: new Headers(headers),
+      });
+      (req.socket as { encrypted: boolean }).encrypted = parsedUrl.protocol === "https:";
+      req.complete = true;
+      req.push(null);
       await this.run(() => {
         const { handlers, bind } = wsServerHandlers();
         const ws = new TearServerWebSocket(this.wsPort, m.conn, m.from, undefined, handlers, this.topics, shim.pick(m.protocols, req));
@@ -1382,6 +1389,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       });
       return;
     }
+    const abort = new AbortController();
+    const req = new Request(httpUrl, { method: "GET", headers, signal: abort.signal });
     const handler = this.handler;
     if (handler === null || handler.kind !== "bun" || handler.options.websocket === undefined) {
       refuse(`${node} serves no WebSockets`);

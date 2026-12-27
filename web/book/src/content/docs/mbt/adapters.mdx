@@ -107,6 +107,8 @@ A request to an address that isn't in `urls`, or to one `links` doesn't allow, f
 
 <Aside type="caution">
 A default import of `ws` (`import WebSocket from "ws"`) is the module object itself and can't be wrapped: use its named `WebSocket` export or the global. Likewise `Bun.fetch` is read-only on `Bun` and can't be hooked: call the global `fetch`.
+
+The global `WebSocket` defaults to `binaryType = "blob"` on Node and `"nodebuffer"` on Bun. The `ws` stand-in defaults to `"nodebuffer"` on both engines and supports `addEventListener`, `removeEventListener`, and `onopen`, `onmessage`, `onerror`, and `onclose` alongside EventEmitter listeners. Its `WebSocketServer` passes a Node-style request to `connection` and `handleProtocols`, with a path and query in `req.url`, plain headers, and a simulated socket address. `Bun.serve` still receives a web `Request`.
 </Aside>
 
 ### Subprocesses (`spawn`)

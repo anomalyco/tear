@@ -10,6 +10,7 @@
  */
 import { EventEmitter } from "node:events";
 import { SystemFailure } from "../system/contract.ts";
+import { isBunRuntime } from "../system/hooks.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
 
 /** What the sockets need from the platform. */
@@ -26,8 +27,17 @@ export const CLOSING = 2;
 export const CLOSED = 3;
 
 const CONTROL: unique symbol = Symbol("tear.ws.control");
+const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
+const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
 
 type Frame = string | ArrayBufferLike | ArrayBufferView;
+type WsDomEventType = "open" | "message" | "error" | "close";
+type WsDomListener = ((ev: Event) => unknown) | { handleEvent(ev: Event): unknown };
+interface WsEventWrapper {
+  (...args: unknown[]): void;
+  readonly [WS_LISTENER]: WsDomListener;
+  readonly [WS_FOR_ATTR]: boolean;
+}
 
 function bodyBuffer(body: Body | undefined): Buffer {
   if (body === undefined) return Buffer.alloc(0);
@@ -72,6 +82,61 @@ function closeEvent(code: number, reason: string, wasClean: boolean): Event {
   return Object.assign(new Event("close"), { code, reason, wasClean });
 }
 
+function errorEvent(error: unknown): Event {
+  const message = error instanceof Error ? error.message : String(error);
+  const E = (globalThis as { ErrorEvent?: typeof ErrorEvent }).ErrorEvent;
+  if (E !== undefined) return new E("error", { error, message });
+  return Object.assign(new Event("error"), { error, message });
+}
+
+function withTarget(ev: Event, target: object): Event {
+  Object.defineProperty(ev, "target", { value: target, configurable: true });
+  return ev;
+}
+
+function callDomListener(listener: WsDomListener, target: WsSocket, ev: Event): void {
+  if (typeof listener === "function") listener.call(target, ev);
+  else if (typeof listener.handleEvent === "function") listener.handleEvent(ev);
+}
+
+function domEventFor(type: WsDomEventType, args: unknown[]): Event {
+  switch (type) {
+    case "open":
+      return new Event("open");
+    case "message": {
+      const [data, isBinary] = args;
+      const value =
+        isBinary || typeof data === "string"
+          ? data
+          : Buffer.isBuffer(data)
+            ? data.toString("utf8")
+            : data instanceof ArrayBuffer || data instanceof SharedArrayBuffer
+              ? Buffer.from(data).toString("utf8")
+              : ArrayBuffer.isView(data)
+                ? Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8")
+                : String(data);
+      return new MessageEvent("message", { data: value });
+    }
+    case "error":
+      return errorEvent(args[0]);
+    case "close": {
+      const [code, reason] = args;
+      const c = typeof code === "number" ? code : 1005;
+      const r =
+        reason === undefined || reason === null
+          ? ""
+          : Buffer.isBuffer(reason)
+            ? reason.toString("utf8")
+            : String(reason);
+      return closeEvent(c, r, c !== 1006);
+    }
+  }
+}
+
+function isWsDomEventType(type: string): type is WsDomEventType {
+  return type === "open" || type === "message" || type === "error" || type === "close";
+}
+
 function validCloseCode(code: number | undefined): void {
   if (code === undefined) return;
   if (code !== 1000 && (code < 3000 || code > 4999)) {
@@ -93,7 +158,7 @@ export class TearClientWebSocket extends EventTarget {
   protocol = "";
   readonly extensions = "";
   readonly bufferedAmount = 0;
-  binaryType: "nodebuffer" | "arraybuffer" | "blob" = "nodebuffer";
+  binaryType: "nodebuffer" | "arraybuffer" | "blob" = isBunRuntime ? "nodebuffer" : "blob";
   onopen: ((ev: Event) => unknown) | null = null;
   onmessage: ((ev: MessageEvent) => unknown) | null = null;
   onerror: ((ev: Event) => unknown) | null = null;
@@ -511,8 +576,63 @@ export class WsSocket extends EventEmitter {
     return this.inner.readyState;
   }
 
+  get onopen(): ((ev: Event) => unknown) | null {
+    return this.getOn("open") as ((ev: Event) => unknown) | null;
+  }
+
+  set onopen(fn: ((ev: Event) => unknown) | null) {
+    this.setOn("open", fn);
+  }
+
+  get onmessage(): ((ev: MessageEvent) => unknown) | null {
+    return this.getOn("message") as ((ev: MessageEvent) => unknown) | null;
+  }
+
+  set onmessage(fn: ((ev: MessageEvent) => unknown) | null) {
+    this.setOn("message", fn);
+  }
+
+  get onerror(): ((ev: Event) => unknown) | null {
+    return this.getOn("error") as ((ev: Event) => unknown) | null;
+  }
+
+  set onerror(fn: ((ev: Event) => unknown) | null) {
+    this.setOn("error", fn);
+  }
+
+  get onclose(): ((ev: Event) => unknown) | null {
+    return this.getOn("close") as ((ev: Event) => unknown) | null;
+  }
+
+  set onclose(fn: ((ev: Event) => unknown) | null) {
+    this.setOn("close", fn);
+  }
+
+  addEventListener(
+    type: string,
+    listener: WsDomListener | null | undefined,
+    options?: boolean | { once?: boolean },
+  ): void {
+    if (!isWsDomEventType(type)) return;
+    if (listener === null || listener === undefined) return;
+    if (typeof listener !== "function" && typeof listener !== "object") return;
+    const once = typeof options === "object" && options !== null && options.once === true;
+    this.addDomListener(type, listener, once, false);
+  }
+
+  removeEventListener(type: string, listener: WsDomListener | null | undefined): void {
+    for (const w of this.listeners(type)) {
+      const wrapped = w as Partial<WsEventWrapper>;
+      if (wrapped[WS_LISTENER] === listener && !wrapped[WS_FOR_ATTR]) {
+        this.removeListener(type, w as (...args: unknown[]) => void);
+        return;
+      }
+    }
+  }
+
   send(data: Frame, opts?: unknown, cb?: (err?: Error) => void): void {
     const done = typeof opts === "function" ? (opts as (err?: Error) => void) : cb;
+    if (!this.checkSendState(done)) return;
     const binary = typeof opts === "object" && opts !== null ? (opts as { binary?: boolean }).binary : undefined;
     let frame: Frame = data;
     if (binary === false && typeof data !== "string") {
@@ -544,6 +664,50 @@ export class WsSocket extends EventEmitter {
     this.sendControl("ws-pong", data, mask, cb);
   }
 
+  private getOn(type: WsDomEventType): WsDomListener | null {
+    for (const w of this.listeners(type)) {
+      const wrapped = w as Partial<WsEventWrapper>;
+      if (wrapped[WS_FOR_ATTR] && wrapped[WS_LISTENER] !== undefined) return wrapped[WS_LISTENER];
+    }
+    return null;
+  }
+
+  private setOn(type: WsDomEventType, fn: unknown): void {
+    for (const w of this.listeners(type)) {
+      if ((w as Partial<WsEventWrapper>)[WS_FOR_ATTR]) this.removeListener(type, w as (...args: unknown[]) => void);
+    }
+    if (typeof fn === "function") this.addDomListener(type, fn as WsDomListener, false, true);
+  }
+
+  private addDomListener(type: WsDomEventType, listener: WsDomListener, once: boolean, forAttr: boolean): void {
+    if (!forAttr) {
+      for (const w of this.listeners(type)) {
+        const wrapped = w as Partial<WsEventWrapper>;
+        if (wrapped[WS_LISTENER] === listener && !wrapped[WS_FOR_ATTR]) return;
+      }
+    }
+    const wrapper = Object.assign(
+      (...args: unknown[]) => {
+        callDomListener(listener, this, withTarget(domEventFor(type, args), this));
+      },
+      { [WS_LISTENER]: listener, [WS_FOR_ATTR]: forAttr },
+    ) as WsEventWrapper;
+    if (once) this.once(type, wrapper);
+    else this.on(type, wrapper);
+  }
+
+  private checkSendState(done?: (err?: Error) => void): boolean {
+    if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+    if (this.readyState !== OPEN) {
+      if (done !== undefined) {
+        const state = this.readyState === CLOSING ? "readyState 2 (CLOSING)" : "readyState 3 (CLOSED)";
+        queueMicrotask(() => done(new Error(`WebSocket is not open: ${state}`)));
+      }
+      return false;
+    }
+    return true;
+  }
+
   private sendControl(
     kind: "ws-ping" | "ws-pong",
     data?: unknown,
@@ -557,14 +721,7 @@ export class WsSocket extends EventEmitter {
           ? (mask as (err?: Error) => void)
           : cb;
     if (typeof data === "function") data = undefined;
-    if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
-    if (this.readyState !== OPEN) {
-      if (done !== undefined) {
-        const state = this.readyState === CLOSING ? "readyState 2 (CLOSING)" : "readyState 3 (CLOSED)";
-        queueMicrotask(() => done(new Error(`WebSocket is not open: ${state}`)));
-      }
-      return;
-    }
+    if (!this.checkSendState(done)) return;
     const body = controlBody(data);
     if (this.inner[CONTROL] !== undefined) this.inner[CONTROL](kind, body);
     else if (kind === "ws-ping") this.inner.ping?.(data);
