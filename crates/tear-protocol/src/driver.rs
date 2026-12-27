@@ -555,7 +555,7 @@ impl DriverReply {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DriverReplyWire {
     v: u32,
@@ -583,6 +583,24 @@ struct DriverReplyWire {
     labels: Vec<Label>,
 }
 
+/// [`DriverReplyWire`] as [`encode_driver_reply`] writes it, borrowing the reply's fields: same
+/// fields, same order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DriverReplyWireRef<'a> {
+    v: u32,
+    id: u64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a ReplyError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "<[Label]>::is_empty")]
+    labels: &'a [Label],
+}
+
 /// Encodes a driver reply as one line (with its newline).
 pub fn encode_driver_reply(reply: &DriverReply) -> Result<Vec<u8>, ProtocolError> {
     check_id(reply.id)?;
@@ -595,20 +613,20 @@ pub fn encode_driver_reply(reply: &DriverReply) -> Result<Vec<u8>, ProtocolError
     }
     let (ok, result, error) = match &reply.outcome {
         DriverReplyOutcome::Plain => (true, None, None),
-        DriverReplyOutcome::Result(r) => (true, Some(r.clone()), None),
+        DriverReplyOutcome::Result(r) => (true, Some(&**r), None),
         DriverReplyOutcome::Failed(e) => {
             check_reply_error(e)?;
-            (false, None, Some(e.clone()))
+            (false, None, Some(e))
         }
     };
-    let w = DriverReplyWire {
+    let w = DriverReplyWireRef {
         v: PROTOCOL_VERSION,
         id: reply.id,
         ok,
         result,
         error,
-        state: reply.state.clone(),
-        labels: reply.labels.clone(),
+        state: reply.state.as_deref(),
+        labels: &reply.labels,
     };
     let mut line = serde_json::to_vec(&w).map_err(|e| malformed(e.to_string()))?;
     line.push(b'\n');
