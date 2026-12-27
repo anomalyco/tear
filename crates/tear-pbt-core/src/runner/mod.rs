@@ -966,6 +966,17 @@ mod attr_defaults_tests {
         assert_eq!(prop.profile.target_steps, 3);
         assert_eq!(prop.profile.max_shrink_trials, 7);
     }
+
+    #[test]
+    fn the_test_filter_names_a_raw_identifier_as_libtest_does() {
+        assert_eq!(derive_test_id("it_one", "r#match"), "r#match");
+        assert_eq!(derive_test_id("app::tests", "r#match"), "tests::r#match");
+        assert_eq!(derive_test_id("app::r#async", "inner"), "r#async::inner");
+        assert_eq!(
+            derive_test_id("app::tests", "round_trip"),
+            "tests::round_trip"
+        );
+    }
 }
 
 #[cfg(test)]

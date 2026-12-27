@@ -1,0 +1,128 @@
+import { afterEach, expect, test } from "bun:test";
+import { Window } from "happy-dom";
+
+const html = await Bun.file(new URL("../src/viewer.html", import.meta.url)).text();
+let w: Window;
+afterEach(async () => { await w.happyDOM.close(); });
+
+async function player(manifest: object, frames = {}) {
+  w = new Window({ settings: { enableJavaScriptEvaluation: true, disableJavaScriptFileLoading: true } });
+  const doc = w.document;
+  const data = JSON.stringify({ manifest, frames }).replaceAll("<", "\\u003c");
+  doc.write(html.replace("/*TEAR_RECORDING_DATA*/null", () => data));
+  doc.close();
+  await w.happyDOM.waitUntilComplete();
+  return doc;
+}
+
+test("boot-only recordings show their messages and Trace", async () => {
+  const doc = await player({
+    epochNs: "1767225600000000000",
+    steps: [],
+    boot: {
+      exchanges: [
+        { from: "a", to: "b", kind: "message", state: "delivered", seq: 1 },
+        { from: "b", to: "a", kind: "message", state: "delivered", seq: 2, preview: "BOOT<&" },
+      ],
+    },
+  });
+  expect(doc.body.dataset.view).toBe("split");
+  expect(doc.body.classList.contains("blank")).toBe(false);
+  expect(doc.body.classList.contains("noseq")).toBe(false);
+  const track = doc.getElementById("track")!;
+  expect(track.getAttribute("aria-valuemax")).toBe("1");
+  expect(track.getAttribute("aria-valuetext")).toBe("Boot");
+  expect(doc.getElementById("clock")!.textContent).toBe("+00:00.000");
+  const on = doc.querySelectorAll(".seq .row.on");
+  expect(on.length).toBe(1);
+  expect(on[0].getAttribute("data-step")).toBe("-1");
+  expect(on[0].querySelector(".n")).toBeNull();
+  expect(doc.querySelectorAll(".seq .row.failed, #bar .failed").length).toBe(0);
+  const msgs = doc.querySelectorAll(".seq .m");
+  expect(msgs.length).toBe(2);
+  const ys = [...msgs].map((m) => m.querySelector(".lbl")!.getAttribute("y"));
+  expect(new Set(ys).size).toBe(2);
+  expect([...msgs].map((m) => m.querySelector("title")!.textContent).join("\n")).toContain("BOOT<&");
+  expect(doc.querySelector("#tabs button.on")!.getAttribute("data-t")).toBe("run");
+  doc.querySelector("#tabs button[data-t='trace']")!.dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+  const detail = doc.getElementById("detail")!.textContent!;
+  expect(detail).toContain("a → b");
+  expect(detail).toContain("b → a");
+});
+
+for (const [manifest, step] of [
+  [{ hosts: ["app"], steps: [{ index: 0, timers: { worker: 2 } }] }, "0"],
+  [{ steps: [], boot: { timers: { worker: 2 } } }, "-1"],
+] as const) {
+  test("timer-only recordings show their Sequence markers", async () => {
+    const doc = await player(manifest);
+    expect(doc.body.classList.contains("noseq")).toBe(false);
+    expect(doc.querySelectorAll(".seq .row").length).toBe(1);
+    expect([...doc.querySelectorAll("#lanesin span")].map((s) => s.textContent)).toContain("worker");
+    const tms = doc.querySelectorAll(".seq .tm");
+    expect(tms.length).toBe(1);
+    expect(tms[0].getAttribute("data-step")).toBe(step);
+    expect(tms[0].querySelector("title")!.textContent).toBe("worker: timers fired 2×");
+    expect(doc.querySelector("#tabs button[data-t='trace']")).toBeNull();
+  });
+}
+
+test("boot traffic into a framed step holds Boot and joins the held flight", async () => {
+  const doc = await player(
+    {
+      epochNs: "1767225600000000000",
+      hosts: ["a", "b"],
+      steps: [
+        {
+          index: 0,
+          label: "app/go",
+          action: { app: { kind: "go" } },
+          tStartNs: "1000",
+          tEndNs: "2000",
+          exchanges: [{ from: "a", to: "b", kind: "message", state: "released", seq: 9, sentStep: -1 }],
+        },
+      ],
+      boot: {
+        exchanges: [
+          { from: "a", to: "b", kind: "message", state: "delivered", seq: 1 },
+          { from: "a", to: "b", kind: "message", state: "held", seq: 9 },
+        ],
+      },
+      artifacts: [{ kind: "frame-series", path: "frames/a.jsonl", host: "a" }],
+    },
+    {
+      "frames/a.jsonl": [
+        { seq: 1, tNs: "1000", file: "data:,", w: 10, h: 10 },
+        { seq: 2, tNs: "2000", file: "data:,", w: 10, h: 10 },
+      ],
+    },
+  );
+  expect(doc.getElementById("track")!.getAttribute("aria-valuemax")).toBe("3");
+  expect(doc.getElementById("framepos")!.textContent).toBe("Frame 1 / 2");
+  expect(doc.querySelectorAll(".seq .m").length).toBe(2);
+  const band = (row: Element) => {
+    const r = row.querySelector(".band")!;
+    return [Number(r.getAttribute("y")), Number(r.getAttribute("height"))];
+  };
+  const [bootY, bootH] = band(doc.querySelector(".seq .row[data-step='-1']")!);
+  const [stepY, stepH] = band(doc.querySelector(".seq .row[data-step='0']")!);
+  const held = /M[\d.]+ ([\d.]+)L[\d.]+ ([\d.]+)/.exec(doc.querySelector(".seq .m[data-step='0'] .msg")!.getAttribute("d")!)!;
+  const y1 = Number(held[1]), y2 = Number(held[2]);
+  expect(y1).toBeGreaterThan(bootY);
+  expect(y1).toBeLessThan(bootY + bootH);
+  expect(y2).toBeGreaterThan(stepY);
+  expect(y2).toBeLessThan(stepY + stepH);
+  expect(doc.querySelector(".seq .row.on")!.getAttribute("data-step")).toBe("-1");
+  expect(doc.querySelector("#steps li.active")!.getAttribute("data-i")).toBe("-1");
+  doc.dispatchEvent(new w.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  expect(doc.querySelector(".seq .row.on")!.getAttribute("data-step")).toBe("0");
+  expect(doc.querySelector("#steps li.active")!.getAttribute("data-i")).toBe("0");
+  expect((doc.querySelector(".seq .ph") as HTMLElement).style.transform).toBe("translateY(" + (stepY + stepH - 0.5) + "px)");
+  doc.querySelector("#tabs button[data-t='trace']")!.dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+  doc.querySelector(".seq .m[data-step='-1'] .hit")!.dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+  expect(doc.querySelector(".seq .row.on")!.getAttribute("data-step")).toBe("-1");
+  expect(doc.getElementById("detail")!.textContent).toContain("In flight");
+  doc.querySelector(".seq .m[data-step='0'] .hit")!.dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+  expect(doc.querySelector(".seq .row.on")!.getAttribute("data-step")).toBe("0");
+  expect(doc.getElementById("detail")!.textContent).not.toContain("In flight");
+});

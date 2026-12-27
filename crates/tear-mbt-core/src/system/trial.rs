@@ -71,6 +71,8 @@ pub(crate) struct TrialOut {
     pub masked: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    /// The step a masked known bug ended; None if none did, or if it fired at boot.
+    pub masked_step: Option<usize>,
     pub turns: usize,
     pub trace: Vec<Value>,
     pub unmatched: Vec<(usize, usize, Vec<ReplayDecision>)>,
@@ -149,6 +151,7 @@ pub(crate) struct Trial<'a> {
     failure: Option<SystemFailureKind>,
     masked: BTreeMap<Name, usize>,
     masked_issues: BTreeMap<Name, String>,
+    masked_step: Option<usize>,
     stop_batch: bool,
     capture_export: bool,
     capture_trace: bool,
@@ -508,6 +511,7 @@ impl<'a> Trial<'a> {
                 step: self.step,
                 phase: phase.to_owned(),
                 message: format!("the driver link broke: {message}"),
+                stack: None,
             })
         })
     }
@@ -613,6 +617,7 @@ impl<'a> Trial<'a> {
                 self.stop_batch = true;
             }
             self.masked_clean = true;
+            self.masked_step = step;
             return None;
         }
         let info = failure_info(phase, default_name, &failure);
@@ -652,14 +657,15 @@ impl<'a> Trial<'a> {
         if let Some(failure) = reply.failure() {
             return self.classify(phase, default_name, step, failure.clone());
         }
-        let message = match &reply.outcome {
-            DriverReplyOutcome::Failed(e) => e.message.clone(),
-            _ => "the driver failed without saying why".to_owned(),
+        let (message, stack) = match &reply.outcome {
+            DriverReplyOutcome::Failed(e) => (e.message.clone(), e.stack.clone()),
+            _ => ("the driver failed without saying why".to_owned(), None),
         };
         Some(SystemFailureKind::Error {
             step,
             phase: phase.to_owned(),
             message,
+            stack,
         })
     }
 
@@ -784,6 +790,7 @@ impl<'a> Trial<'a> {
                 step: Some(index),
                 phase: "choices".to_owned(),
                 message: "the driver's choices reply has no result".to_owned(),
+                stack: None,
             })
         })?;
         decode_choices_result(raw).map(|r| r.choices).map_err(|e| {
@@ -791,6 +798,7 @@ impl<'a> Trial<'a> {
                 step: Some(index),
                 phase: "choices".to_owned(),
                 message: e.to_string(),
+                stack: None,
             })
         })
     }
@@ -860,6 +868,7 @@ impl<'a> Trial<'a> {
                 step: Some(index),
                 phase: "act".to_owned(),
                 message: "the driver's act reply has no result".to_owned(),
+                stack: None,
             })
         })?;
         let commands = decode_act_result(raw)
@@ -868,6 +877,7 @@ impl<'a> Trial<'a> {
                     step: Some(index),
                     phase: "act".to_owned(),
                     message: e.to_string(),
+                    stack: None,
                 })
             })?
             .commands;
@@ -1024,6 +1034,7 @@ impl<'a> Trial<'a> {
                         step: Some(index),
                         phase: "act".to_owned(),
                         message: format!("invalid send action: {e}"),
+                        stack: None,
                     })
                 })?;
                 self.run_send(host, action, id.clone(), index).await?;
@@ -1039,6 +1050,7 @@ impl<'a> Trial<'a> {
                         step: Some(index),
                         phase: "act".to_owned(),
                         message: format!("invalid reply part: {e}"),
+                        stack: None,
                     })
                 })?;
                 self.run_service(service, call, &part).map(Some)
@@ -1049,6 +1061,7 @@ impl<'a> Trial<'a> {
                         step: Some(index),
                         phase: "act".to_owned(),
                         message: format!("invalid env action: {e}"),
+                        stack: None,
                     })
                 })?;
                 self.run_env(&inner, tag).await?;
@@ -1121,6 +1134,7 @@ impl<'a> Trial<'a> {
                 step: self.step,
                 phase: "act".to_owned(),
                 message: format!("a send to {host}: no such host"),
+                stack: None,
             })),
             _ => Err(Box::new(SystemFailureKind::Error {
                 step: self.step,
@@ -1129,6 +1143,7 @@ impl<'a> Trial<'a> {
                     "a send to {host}: the host has {} nodes; address one by its own name",
                     nodes.len()
                 ),
+                stack: None,
             })),
         }
     }
@@ -1144,6 +1159,7 @@ impl<'a> Trial<'a> {
                 step: self.step,
                 phase: "act".to_owned(),
                 message: format!("invalid reply part: {e}"),
+                stack: None,
             })
         })?;
         let Some(state) = self
@@ -1155,6 +1171,7 @@ impl<'a> Trial<'a> {
                 step: self.step,
                 phase: "act".to_owned(),
                 message: format!("no open call {call}"),
+                stack: None,
             }));
         };
         // A reply may only be delivered through the service the call was opened on.
@@ -1166,6 +1183,7 @@ impl<'a> Trial<'a> {
                     "call {call} belongs to service {}, not {service}",
                     state.service
                 ),
+                stack: None,
             }));
         }
         // Count at delivery time: previous deliveries cannot tell us which other calls are
@@ -1196,6 +1214,7 @@ impl<'a> Trial<'a> {
                 step: self.step,
                 phase: "act".to_owned(),
                 message,
+                stack: None,
             })
         })?;
         if part.finishes() {
@@ -1240,6 +1259,7 @@ impl<'a> Trial<'a> {
                 step: Some(step),
                 phase: "act".to_owned(),
                 message: format!("invalid env action {inner}"),
+                stack: None,
             })
         };
         if self.capture_trace {
@@ -1468,6 +1488,7 @@ fn drawable_choices(
             step,
             phase: "choices".to_owned(),
             message,
+            stack: None,
         })
 }
 
@@ -1490,11 +1511,13 @@ impl<'a> Trial<'a> {
         seed: u64,
         capture: Capture,
     ) -> Self {
+        let mut fabric = Fabric::new(sys);
+        fabric.trace = capture.trace.then(Vec::new);
         Self {
             rc,
             port,
             seed,
-            fabric: Fabric::new(sys),
+            fabric,
             switch: StreamScheduler::default(),
             streams: BTreeMap::new(),
             recorded: None,
@@ -1516,6 +1539,7 @@ impl<'a> Trial<'a> {
             failure: None,
             masked: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             stop_batch: false,
             capture_export: capture.export,
             capture_trace: capture.trace,
@@ -1691,9 +1715,11 @@ pub(crate) async fn run_trial(
                     i + 1,
                     peers
                 ),
+                stack: None,
             }),
             masked: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             turns: 0,
             trace: Vec::new(),
             unmatched: Vec::new(),
@@ -1772,6 +1798,7 @@ pub(crate) async fn run_trial(
                         step: Some(index),
                         phase: "choices".to_owned(),
                         message,
+                        stack: None,
                     });
                     // A stale replay keeps the recorded tape as its token: frames holds only
                     // what this trial applied, so encoding it would drop the part that did not
@@ -1814,6 +1841,7 @@ pub(crate) async fn run_trial(
                     step: Some(index),
                     phase: "step".to_owned(),
                     message: "a system runs single actions, not rounds".to_owned(),
+                    stack: None,
                 });
                 break;
             }
@@ -1964,6 +1992,7 @@ pub(crate) async fn run_trial(
         failure: trial.failure,
         masked: trial.masked,
         masked_issues: trial.masked_issues,
+        masked_step: trial.masked_step,
         turns: trial.total_turns,
         trace: trial.fabric.trace.take().unwrap_or_default(),
         unmatched: trial.unmatched,
@@ -2362,6 +2391,7 @@ async fn run_stepper(
                         step: Some(index),
                         phase: "choices".to_owned(),
                         message,
+                        stack: None,
                     }),
                     replay_token: token,
                 }),
@@ -2406,6 +2436,7 @@ async fn run_stepper(
                             step: Some(index),
                             phase: "step".to_owned(),
                             message: "a system runs single actions, not rounds".to_owned(),
+                            stack: None,
                         }),
                         replay_token: token,
                     }),

@@ -127,6 +127,10 @@ fn examples_and_the_book_import_only_published_package_names() {
                 file.strip_prefix(&root).unwrap().display(),
                 index + 1
             );
+            // The quickstart shows the import `tear init` writes in a checkout (`init_templates.rs`).
+            if spec == "@tear/mbt" && file.ends_with("start/quickstart.mdx") {
+                continue;
+            }
             if spec.starts_with("@tear/") || spec == "@tear" {
                 errors.push(format!(
                     "{at}: imports internal \"{spec}\", not a name @anomaly/tear publishes"

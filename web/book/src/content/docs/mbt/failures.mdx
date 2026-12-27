@@ -191,7 +191,7 @@ FAIL test rare-path-triaged-ts (examples/rare-path-ts/rare-path-triaged.tear.ts)
 
 A known bug that carries an issue (`knownBug(name, { issue: "TICKET-1" })`, `known_bug(name).with_issue`) prints it by its count: `masked: abort_drops_commit x2 (TICKET-1) (known bugs hit and skipped; --masks run fails on them)`.
 
-`--masks run` is how you keep a known bug as a live target while you work on it; the default gives a suite that can stay green while the bug is open.
+`--masks run` is how you keep a known bug as a live target while you work on it; the default gives a suite that can stay green while the bug is open. So does a test [exported](/tear-docs/mbt/dst-runners/) from a run that ended on one, until the bug is fixed.
 
 ## Replay and shrinking
 

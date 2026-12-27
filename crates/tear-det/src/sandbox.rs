@@ -2,20 +2,21 @@
 
 use std::process::Command;
 
-/// Printed by the pre-exec hook when `unshare()` is denied: the hook runs before `exec`, where
-/// formatting can't allocate, so it's one static string naming the option each entry point takes.
+/// Printed by the pre-exec hook when `unshare()` or subsequent namespace setup is denied: the hook
+/// runs before `exec`, where formatting can't allocate, so it's one static string naming the option
+/// each entry point takes.
 #[cfg(target_os = "linux")]
-pub(crate) const NAMESPACE_DENIED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() was denied; namespace isolation is unavailable here (container seccomp profile or missing CAP_SYS_ADMIN/user namespaces); skip it with --no-namespaces (tear test, tear det exec) or TEAR_NO_NAMESPACES=1 (tear test)\n";
+pub(crate) const NAMESPACE_DENIED_HOOK_MESSAGE: &[u8] = b"tear-det: namespace isolation was denied (unshare() or namespace setup returned EPERM: container seccomp profile, Ubuntu AppArmor apparmor_restrict_unprivileged_userns, or missing CAP_SYS_ADMIN/user namespaces); skip it with --no-namespaces (tear test, tear det exec) or TEAR_NO_NAMESPACES=1 (tear test)\n";
 
-/// Printed by the pre-exec hook when `unshare()` fails for any reason other than a denial:
-/// an exhausted namespace quota (`ENOSPC`), say, is not a seccomp or privilege problem.
+/// Printed by the pre-exec hook when `unshare()` or namespace setup fails for any reason other than
+/// a denial: an exhausted namespace quota (`ENOSPC`), say, is not a seccomp or privilege problem.
 #[cfg(target_os = "linux")]
-pub(crate) const NAMESPACE_FAILED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() failed to isolate namespaces; skip it with --no-namespaces (tear test, tear det exec) or TEAR_NO_NAMESPACES=1 (tear test)\n";
+pub(crate) const NAMESPACE_FAILED_HOOK_MESSAGE: &[u8] = b"tear-det: unshare() or namespace setup failed to isolate namespaces; skip it with --no-namespaces (tear test, tear det exec) or TEAR_NO_NAMESPACES=1 (tear test)\n";
 
-/// Guidance appended under a failed spawn when a sandboxed `unshare()` is denied.
+/// Guidance appended under a failed spawn when sandbox namespace isolation is denied.
 #[cfg(target_os = "linux")]
 const NAMESPACE_DENIED_HINT: &str = concat!(
-    "  note: tear's deterministic sandbox called unshare() to isolate namespaces, and the kernel denied it (EPERM): the container's seccomp profile (RuntimeDefault denies unshare() without CAP_SYS_ADMIN) or disabled user namespaces are the usual causes\n",
+    "  note: tear's deterministic sandbox called unshare() to isolate and configure namespaces, and the kernel denied it (EPERM): a container seccomp profile (RuntimeDefault denies unshare() without CAP_SYS_ADMIN), Ubuntu's AppArmor user-namespace restriction (kernel.apparmor_restrict_unprivileged_userns=1), or disabled user namespaces are the usual causes\n",
     "  help: pass --no-namespaces (or set TEAR_NO_NAMESPACES=1) to keep Ring-1 determinism and skip only unshare(); set TEAR_DET=0 to run with Ring-2 determinism only -- no namespace isolation, no ASLR disabling and no Ring-1 native shim (deterministic clock, entropy, stat/readdir ordering); TZ, LC_ALL, OPENSSL_* and the Bun/Node flags stay on",
 );
 
@@ -73,26 +74,35 @@ pub fn try_apply_in_current_process(cfg: &SandboxConfig) -> std::io::Result<()> 
             }
             if rc != 0 {
                 let err = first_err.unwrap_or_else(std::io::Error::last_os_error);
-                let msg = namespace_hook_message(&err);
-                let _ = libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len());
-                return Err(err);
+                return Err(fail_namespace(err));
             }
             if used_userns {
-                write_proc_raw(b"/proc/self/setgroups\0", b"deny");
+                // Best-effort: older kernels lack `/proc/self/setgroups`, and restricted userns
+                // setups (e.g. Ubuntu AppArmor) may return EACCES here before EPERM on uid/gid_map.
+                let _ = write_proc_raw(b"/proc/self/setgroups\0", b"deny");
                 let mut buf = [0u8; 48];
                 let len = fmt_id_map(uid, &mut buf);
-                write_proc_raw(b"/proc/self/uid_map\0", &buf[..len]);
+                if let Err(err) = write_proc_raw(b"/proc/self/uid_map\0", &buf[..len]) {
+                    return Err(fail_namespace(err));
+                }
                 let len = fmt_id_map(gid, &mut buf);
-                write_proc_raw(b"/proc/self/gid_map\0", &buf[..len]);
+                if let Err(err) = write_proc_raw(b"/proc/self/gid_map\0", &buf[..len]) {
+                    return Err(fail_namespace(err));
+                }
             }
-            if cfg.isolate_uts && !cfg.hostname.is_empty() {
-                let _ = libc::sethostname(
+            if cfg.isolate_uts
+                && !cfg.hostname.is_empty()
+                && libc::sethostname(
                     cfg.hostname.as_ptr().cast::<libc::c_char>(),
                     cfg.hostname.len(),
-                );
+                ) != 0
+            {
+                return Err(fail_namespace(std::io::Error::last_os_error()));
             }
             if cfg.isolate_network && cfg.bring_up_loopback {
-                bring_up_loopback_raw();
+                if let Err(err) = bring_up_loopback_raw() {
+                    return Err(fail_namespace(err));
+                }
             }
         }
     }
@@ -166,15 +176,36 @@ fn namespace_hook_message(err: &std::io::Error) -> &'static [u8] {
     }
 }
 
+/// Writes the static namespace diagnostic to stderr and returns `err` unchanged.
+/// Async-signal-safe: performs only a raw `write(2, ...)` syscall with no allocations.
 #[cfg(target_os = "linux")]
-unsafe fn write_proc_raw(path_nul: &[u8], data: &[u8]) {
+unsafe fn fail_namespace(err: std::io::Error) -> std::io::Error {
+    let msg = namespace_hook_message(&err);
+    let _ = libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len());
+    err
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn write_proc_raw(path_nul: &[u8], data: &[u8]) -> std::io::Result<()> {
     let fd = libc::open(
         path_nul.as_ptr().cast::<libc::c_char>(),
         libc::O_WRONLY | libc::O_CLOEXEC,
     );
-    if fd >= 0 {
-        let _ = libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len());
-        libc::close(fd);
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rc = libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len());
+    let err = if rc < 0 {
+        Some(std::io::Error::last_os_error())
+    } else if (rc as usize) != data.len() {
+        Some(std::io::Error::from_raw_os_error(libc::EIO))
+    } else {
+        None
+    };
+    libc::close(fd);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -281,21 +312,142 @@ mod tests {
             msg.contains("TEAR_NO_NAMESPACES=1") && msg.contains("tear test"),
             "{msg}"
         );
+        assert!(
+            msg.contains("apparmor_restrict_unprivileged_userns"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn write_proc_raw_propagates_open_failure() {
+        let err = unsafe { write_proc_raw(b"/proc/self/tear_nonexistent_map\0", b"1\n") }
+            .expect_err("missing proc path should return Err");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn namespace_sandbox_never_silently_leaves_loopback_down() {
+        const CHILD_ENV: &str = "TEAR_TEST_SANDBOX_CHILD_PROBE";
+        const EXPECTED_HOST: &str = "tear-node";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Probe this child's own network and UTS namespaces (not host sysfs):
+            // 1. ioctl(SIOCGIFFLAGS) on lo must report IFF_UP.
+            let flags = unsafe {
+                let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                assert!(
+                    s >= 0,
+                    "socket() failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut ifr: libc::ifreq = std::mem::zeroed();
+                ifr.ifr_name[0] = b'l' as libc::c_char;
+                ifr.ifr_name[1] = b'o' as libc::c_char;
+                let rc = libc::ioctl(s, libc::SIOCGIFFLAGS, &mut ifr);
+                let err = std::io::Error::last_os_error();
+                libc::close(s);
+                assert_eq!(rc, 0, "SIOCGIFFLAGS on lo failed: {err}");
+                ifr.ifr_ifru.ifru_flags as i32
+            };
+            assert_ne!(
+                flags & libc::IFF_UP,
+                0,
+                "sandbox succeeded but child's lo interface is DOWN (flags=0x{flags:x})"
+            );
+
+            // 2. A real 127.0.0.1 bind + connect must succeed inside the child's netns.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("bind 127.0.0.1:0 inside child netns");
+            let addr = listener.local_addr().expect("listener local_addr");
+            let _stream = std::net::TcpStream::connect(addr)
+                .expect("connect to 127.0.0.1 inside child netns");
+
+            // 3. UTS hostname must have been set to EXPECTED_HOST.
+            let hostname = unsafe {
+                let mut buf = [0u8; 256];
+                let rc = libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len());
+                assert_eq!(
+                    rc,
+                    0,
+                    "gethostname failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                String::from_utf8_lossy(&buf[..nul]).into_owned()
+            };
+            assert_eq!(
+                hostname, EXPECTED_HOST,
+                "sandbox succeeded without setting UTS hostname"
+            );
+            return;
+        }
+
+        let cfg = SandboxConfig {
+            isolate_network: true,
+            bring_up_loopback: true,
+            isolate_uts: true,
+            hostname: EXPECTED_HOST.to_owned(),
+            ..SandboxConfig::default()
+        };
+        let exe = std::env::current_exe().expect("current test binary path");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "sandbox::tests::namespace_sandbox_never_silently_leaves_loopback_down",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1");
+        apply_to_command(&mut cmd, &cfg);
+        match cmd.output() {
+            Ok(out) => {
+                assert!(
+                    out.status.success(),
+                    "child namespace probe failed:
+stdout:
+{}
+stderr:
+{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM),
+                    "expected EPERM when kernel restricts namespace setup, got {err:?}"
+                );
+                assert!(
+                    namespace_denied_hint(&err, &cfg).is_some(),
+                    "EPERM from namespace setup must trigger namespace_denied_hint"
+                );
+            }
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn bring_up_loopback_raw() {
+unsafe fn bring_up_loopback_raw() -> std::io::Result<()> {
     let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
     if s < 0 {
-        return;
+        return Err(std::io::Error::last_os_error());
     }
     let mut ifr: libc::ifreq = std::mem::zeroed();
     ifr.ifr_name[0] = b'l' as libc::c_char;
     ifr.ifr_name[1] = b'o' as libc::c_char;
-    if libc::ioctl(s, libc::SIOCGIFFLAGS, &mut ifr) == 0 {
+    let err = if libc::ioctl(s, libc::SIOCGIFFLAGS, &mut ifr) != 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
         ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        let _ = libc::ioctl(s, libc::SIOCSIFFLAGS, &ifr);
-    }
+        if libc::ioctl(s, libc::SIOCSIFFLAGS, &ifr) != 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        }
+    };
     libc::close(s);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }

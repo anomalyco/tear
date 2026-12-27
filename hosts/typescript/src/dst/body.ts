@@ -16,7 +16,7 @@ export function decodeOpenCallBody(contentType: string, bytes: Uint8Array): unkn
   if (bytes.length === 0) return null;
   let text: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return { bytes: Buffer.from(bytes).toString("base64") };
   }

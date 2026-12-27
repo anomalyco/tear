@@ -6,7 +6,7 @@ use crate::file_safety::{atomic_write, resolve_path_identity};
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -786,6 +786,37 @@ pub(crate) fn boundary_choices_refusal(origin: &str) -> CliError {
     ))
 }
 
+/// The known bug that ended a replay of `steps` steps, if one did. An exported test can't expect
+/// one from boot, which has no step, or from `choices()`, which it never calls.
+pub(crate) fn exported_known_bug(
+    masked: &BTreeMap<tear_mbt_core::test::Name, usize>,
+    step: Option<usize>,
+    steps: usize,
+) -> CliResult<Option<&str>> {
+    let Some(name) = masked.keys().next() else {
+        return Ok(None);
+    };
+    if step.is_some_and(|s| s + 1 == steps) {
+        return Ok(Some(name));
+    }
+    Err(CliError::new(format!(
+        "cannot export known bug {name}: it fires at boot or in choices(), not in a step an exported test runs; replay the token with tear test --replay instead"
+    )))
+}
+
+/// Makes the step rendered from `start` on expect the known bug that ends it.
+pub(crate) fn expect_known_bug(out: &mut String, start: usize, name: &str) {
+    let step = out.split_off(start);
+    out.push_str(&format!(
+        "    await dst.expectKnownBug({}, async () => {{\n",
+        Value::from(name)
+    ));
+    for line in step.lines() {
+        out.push_str(&format!("  {line}\n"));
+    }
+    out.push_str("    });\n");
+}
+
 pub(crate) fn generate_export(
     opts: &ExportOpts,
     out_path: Option<&Path>,
@@ -876,6 +907,8 @@ fn generate_single_host_export(
         .map_err(|e| CliError::new(format!("invalid --replay token: {e}")))?
         .report;
 
+    let known_bug =
+        exported_known_bug(&report.masked_bugs, report.masked_step, report.steps.len())?;
     let reproduced_failure = report.failure.is_some();
     let origin = report
         .failure
@@ -887,6 +920,7 @@ fn generate_single_host_export(
                 f.origin.operator.clone()
             }
         })
+        .or_else(|| known_bug.map(|name| format!("known-bug:{name}")))
         .unwrap_or_else(|| "pass".to_owned());
     // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
     if let Some(failure) = &report.failure {
@@ -937,6 +971,7 @@ fn generate_single_host_export(
         declared_services: &declared_services,
         steps,
         service_steps,
+        known_bug,
     })?;
 
     Ok(ExportGenerated {
@@ -1835,6 +1870,8 @@ struct SingleHostRenderInput<'a> {
     declared_services: &'a [String],
     steps: &'a [GuidedStep],
     service_steps: &'a [ServiceStepRecord],
+    /// The known bug that ends the last step.
+    known_bug: Option<&'a str>,
 }
 
 fn step_decisions(step: &GuidedStep) -> Vec<ReplayDecision> {
@@ -1842,6 +1879,19 @@ fn step_decisions(step: &GuidedStep) -> Vec<ReplayDecision> {
         .get(tear_mbt_core::tape::HOST_STREAM)
         .map(decisions_from_log)
         .unwrap_or_default()
+}
+
+/// `openTest` takes one schedule per step, the host's own. Without the database order the exported
+/// test can pass with the bug still there, so a step that needs one is refused.
+fn refuse_database_order(idx: usize, step: &GuidedStep) -> CliResult<()> {
+    let stream = tear_mbt_core::tape::DB_STREAM;
+    let recorded = step.schedules.get(stream).map(decisions_from_log);
+    if recorded.is_none_or(|decisions| decisions.is_empty()) {
+        return Ok(());
+    }
+    Err(CliError::new(format!(
+        "step {idx} depends on a recorded database order ({stream}), which an exported test cannot replay yet, so it could pass with the bug still there; replay the token with tear test --replay instead"
+    )))
 }
 
 fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
@@ -1970,6 +2020,8 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     let mut used_call_vars: HashSet<String> = HashSet::new();
     let mut cursor = 0usize;
     for (idx, step) in input.steps.iter().enumerate() {
+        refuse_database_order(idx, step)?;
+        let start = out.len();
         let decisions = step_decisions(step);
         let indent = if decisions.is_empty() {
             "    "
@@ -1996,6 +2048,9 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
 
         if !decisions.is_empty() {
             out.push_str("    });\n");
+        }
+        if let Some(name) = input.known_bug.filter(|_| idx + 1 == input.steps.len()) {
+            expect_known_bug(&mut out, start, name);
         }
     }
     out.push_str("  } finally {\n");
@@ -2110,21 +2165,16 @@ fn render_service_step(
     out.push_str(&format!(
         "{indent}const {var} = await {ident}.nextRequest();\n"
     ));
-    match &record.part {
+    let answer = match &record.part {
         ReplyPart::Respond { bytes } => {
             let parsed = parse_http_response(bytes).unwrap_or(ParsedHttpReply {
                 status: 200,
                 headers: Vec::new(),
                 body: ParsedHttpBody::Empty,
             });
-            out.push_str(&format!(
-                "{indent}{var}.reply({});\n",
-                format_standin_reply_fields(&parsed)
-            ));
+            format!("reply({})", format_standin_reply_fields(&parsed))
         }
-        ReplyPart::Cut => {
-            out.push_str(&format!("{indent}{var}.abort();\n"));
-        }
+        ReplyPart::Cut => "abort()".to_owned(),
         ReplyPart::Send { .. } | ReplyPart::End => {
             return Err(CliError::new(format!(
                 "step {idx} uses streamed service delivery ({}) on service {route:?}, which cannot be compiled into a static standin exchange",
@@ -2134,9 +2184,10 @@ fn render_service_step(
                 }
             )));
         }
-    }
+    };
+    // As in `tear test`, the act runs first, with the request still open.
     out.push_str(&format!(
-        "{indent}await h.act({});\n",
+        "{indent}await h.act({}, {{ deliver: () => {var}.{answer} }});\n",
         format_ts_value(action)
     ));
     Ok(())
@@ -2232,6 +2283,10 @@ mod tests {
     }
 
     fn render(steps: &[GuidedStep], records: &[ServiceStepRecord]) -> String {
+        try_render(steps, records).expect("render")
+    }
+
+    fn try_render(steps: &[GuidedStep], records: &[ServiceStepRecord]) -> CliResult<String> {
         render_test(&SingleHostRenderInput {
             runner: Runner::Vitest,
             rel_import: "../app.tear.ts",
@@ -2245,8 +2300,8 @@ mod tests {
             declared_services: &["llm".to_owned()],
             steps,
             service_steps: records,
+            known_bug: None,
         })
-        .expect("render")
     }
 
     #[test]
@@ -2398,11 +2453,7 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("req_llm_1.reply({ status: 200, json: { charged: true } });"),
-            "{code}"
-        );
-        assert!(
-            code.contains("await h.act({ llm: { call: \"llm#1\", part: { kind: \"respond\", bytes: [1] } } });"),
+            code.contains("await h.act({ llm: { call: \"llm#1\", part: { kind: \"respond\", bytes: [1] } } }, { deliver: () => req_llm_1.reply({ status: 200, json: { charged: true } }) });"),
             "{code}"
         );
         assert!(
@@ -2460,6 +2511,38 @@ mod tests {
             err.message.contains("cannot be compiled"),
             "{}",
             err.message
+        );
+    }
+
+    #[test]
+    fn rejects_a_recorded_database_order_but_not_the_default_one() {
+        let with_pick = |pick| {
+            let mut s = step(1, TraceStep::Action(json!({ "op": "Withdraw" })));
+            s.schedules.insert(
+                tear_mbt_core::tape::DB_STREAM.to_owned(),
+                ScheduleLog {
+                    decisions: vec![ScheduleDecision {
+                        pick,
+                        runnable: vec!["w1".to_owned(), "w2".to_owned()],
+                    }],
+                    labels: Default::default(),
+                    forced: 0,
+                },
+            );
+            [step(0, TraceStep::Action(json!({ "op": "Open" }))), s]
+        };
+
+        let err = try_render(&with_pick(1), &[]).unwrap_err();
+        assert!(
+            err.message
+                .contains("step 1 depends on a recorded database order (db:app)"),
+            "{}",
+            err.message
+        );
+        let code = try_render(&with_pick(0), &[]).expect("the default order exports");
+        assert!(
+            code.contains("await h.act({ op: \"Withdraw\" }); // step 1"),
+            "{code}"
         );
     }
 
@@ -2531,6 +2614,7 @@ mod tests {
             declared_services: &[],
             steps: &[s0],
             service_steps: &[],
+            known_bug: None,
         })
         .expect("render bun single-host test");
         assert!(

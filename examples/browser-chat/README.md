@@ -11,7 +11,8 @@ server under `js()` and `builtins()`. `app/` has no tear imports.
 | `hosts/server.ts` | `js({ main })` |
 | `hosts/web.ts` | `browser({ dir, url, act, observe })`: types into the page and clicks Send; reads the list |
 | `chat.system.ts` | `test({ hosts, links, ... })`: says `hi` or `yo`, then checks both nodes at quiet |
-| `test/browser-chat.test.ts` | The real `tear test`: pass `--twice`, the race found, shrunk and replayed, `--record` and `tear view` |
+| `wait-async.system.ts` | A second, one-page test: a worker polls with `Atomics.waitAsync` and a 50 ms timeout until the page notifies it; planted bug `wrong-cell` |
+| `test/browser-chat.test.ts` | The real `tear test`: pass `--twice`, the race found, shrunk and replayed, `--record` and `tear view`; the polling test passes and its bug is found |
 
 The test's optional state is the messages said, once each: `reply` appends each say when the
 page answers it, and `check` compares it with the bare snapshots both nodes report at quiet
@@ -40,6 +41,8 @@ tear test chat.system.ts --plant-bug --schedule pct --runs 20
 #        state: {"said":["hi"]}
 tear test chat.system.ts --plant-bug --schedule pct --runs 20 --record rec
 tear view rec --video chat.mp4                             # the page's screenshots, as a video
+tear test wait-async.system.ts --fixed --runs 3 --twice    # the worker wakes at +120 ms, the same twice
+tear test wait-async.system.ts --plant-bug                 # the wrong cell is notified, so it keeps timing out
 ```
 
 The failure shrinks to one step and one switch decision (the event before the POST's response),

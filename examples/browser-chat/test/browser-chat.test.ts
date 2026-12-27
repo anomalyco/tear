@@ -5,6 +5,7 @@
  * planted race is found with `--schedule pct`, shrinks to one switch decision (the event before
  * the POST's response), and replays the same twice; `--record` writes the page's screenshots,
  * which `tear view` summarizes and exports to an H.264 video; and no Chromium outlives a run.
+ * `wait-async.system.ts` runs too: its worker polls the same twice, and its planted bug is found.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -12,10 +13,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EPOCH_NS } from "@anomaly/tear/mbt";
 import chat from "../chat.system.ts";
+import {
+  chromiumInProfileRoot,
+  launchHeadlessChromium,
+  makeProfileRoot,
+  profileEnv,
+  type LaunchedBrowser,
+} from "./processes.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const scratch = mkdtempSync(join(tmpdir(), "tear-browser-chat-"));
-afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+const runProfileRoot = makeProfileRoot("tear-bc-");
+afterAll(() => {
+  rmSync(scratch, { recursive: true, force: true });
+  rmSync(runProfileRoot, { recursive: true, force: true });
+});
 
 /** The world a test's choices sees at boot, for the checks that only read snapshots. */
 function world(connected: boolean): Parameters<typeof chat.choices>[0] {
@@ -95,8 +107,13 @@ interface Report {
   recording?: { dir: string };
 }
 
-function tear(args: string[]): Report {
-  const r = Bun.spawnSync([TEAR!, "test", "chat.system.ts", ...args, "--json"], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+function tear(args: string[], file = "chat.system.ts"): Report {
+  const r = Bun.spawnSync([TEAR!, "test", file, ...args, "--json"], {
+    cwd: ROOT,
+    env: profileEnv(runProfileRoot),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const text = r.stdout.toString();
   try {
     return JSON.parse(text) as Report;
@@ -105,27 +122,14 @@ function tear(args: string[]): Report {
   }
 }
 
-/** Chromium headless-shell processes running on the machine right now. */
-function chromium(): Set<number> {
-  const out = Bun.spawnSync(["ps", "-eo", "pid=,args="], { stdout: "pipe" }).stdout.toString();
-  const pids = new Set<number>();
-  for (const line of out.split("\n")) {
-    const m = /^\s*(\d+)\s+(.*)$/.exec(line);
-    if (m !== null && /chrome-headless-shell|headless_shell/.test(m[2]!)) pids.add(Number(m[1]));
-  }
-  return pids;
-}
-
-const before = chromium();
-
-/** Chromium processes started since this file loaded that are still running (others' browsers aren't counted). */
-async function leftovers(): Promise<number[]> {
-  for (let i = 0; i < 100; i++) {
-    const left = [...chromium()].filter((p) => !before.has(p));
-    if (left.length === 0) return [];
+/** Chromium processes started by this test's `tear` runs that are still running (others' browsers aren't counted). */
+async function leftovers(waitMs = 5_000): Promise<number[]> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const left = chromiumInProfileRoot(runProfileRoot);
+    if (left.length === 0 || Date.now() >= deadline) return left;
     await Bun.sleep(50);
   }
-  return [...chromium()].filter((p) => !before.has(p));
 }
 
 describe.skipIf(TEAR === null)("the browser chat under the real tear test", () => {
@@ -200,6 +204,53 @@ describe.skipIf(TEAR === null)("the browser chat under the real tear test", () =
       expect(await leftovers()).toEqual([]);
     },
     300_000,
+  );
+
+  test(
+    "a worker polling with Atomics.waitAsync runs the same twice, and the notify on the wrong cell is found",
+    async () => {
+      const file = "wait-async.system.ts";
+      const fixed = tear(["--fixed", "--runs", "3", "--twice"], file);
+      expect(fixed.status).toBe("pass");
+      expect(fixed.twice?.same).toBe(true);
+      const found = tear(["--plant-bug"], file);
+      expect(found.status).toBe("fail");
+      expect(found.failure!.origin?.operator).toBe("assert:polled");
+      expect(found.failure!.steps[0]!.snapshot).toEqual({ web: ["timed-out +50", "timed-out +100", "timed-out +150", "timed-out +200"] });
+      expect(await leftovers()).toEqual([]);
+    },
+    300_000,
+  );
+
+  test(
+    "leftovers() reports a deliberately leaked marked Chromium and ignores an unrelated concurrent one",
+    async () => {
+      const unrelatedRoot = makeProfileRoot("tear-bc-other-");
+      let leaked: LaunchedBrowser | null = null;
+      let unrelated: LaunchedBrowser | null = null;
+      try {
+        leaked = await launchHeadlessChromium(runProfileRoot);
+        unrelated = await launchHeadlessChromium(unrelatedRoot);
+        const page = await leaked.newPage();
+        await page.setContent("<h1>leaked</h1>");
+        expect(await page.evaluate(() => 1 + 1)).toBe(2);
+
+        const found = await leftovers(250);
+        const unrelatedPids = chromiumInProfileRoot(unrelatedRoot);
+        expect(found.length).toBeGreaterThan(0);
+        expect(unrelatedPids.length).toBeGreaterThan(0);
+        expect(found.filter((pid) => unrelatedPids.includes(pid))).toEqual([]);
+
+        await leaked.close();
+        leaked = null;
+        expect(await leftovers()).toEqual([]);
+        expect(chromiumInProfileRoot(unrelatedRoot).length).toBeGreaterThan(0);
+      } finally {
+        await Promise.allSettled([leaked?.close(), unrelated?.close()]);
+        rmSync(unrelatedRoot, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   test("no Chromium process outlives the runs", async () => {

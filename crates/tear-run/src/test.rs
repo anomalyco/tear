@@ -1194,6 +1194,7 @@ mod tests {
             total_steps: 1,
             masked_bugs: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             failure: None,
             failures: Vec::new(),
             secondary_failures: Vec::new(),

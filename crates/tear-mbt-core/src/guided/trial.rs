@@ -19,6 +19,8 @@ pub(crate) struct TrialRun {
     pub masked_bugs: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    /// The step a masked known bug ended; None if none did, or if it fired at boot.
+    pub masked_step: Option<usize>,
     pub failure: Option<GuidedFailureKind>,
     pub stop_batch: bool,
     /// The test's state after open, and the host's snapshot at that quiet.
@@ -39,6 +41,7 @@ impl TrialRun {
             steps: Vec::new(),
             masked_bugs: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             failure: Some(kind),
             stop_batch: false,
             boot_state: None,
@@ -81,6 +84,7 @@ pub(crate) struct Masking {
     pub masked: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    pub masked_step: Option<usize>,
     /// The trials of the batch stop here (Masks::Stop).
     pub stop: bool,
     /// A known bug ended the current trial cleanly.
@@ -117,6 +121,7 @@ impl Masking {
                     step,
                     phase: phase.to_owned(),
                     message,
+                    stack: error.stack,
                 },
             });
         };
@@ -137,6 +142,7 @@ impl Masking {
             }
             self.stop = self.masks == Masks::Stop;
             self.masked_clean = true;
+            self.masked_step = step;
             return None;
         }
         let info = failure_info(phase, default_name, &failure);
@@ -172,6 +178,7 @@ impl Masking {
             step,
             phase: phase.to_owned(),
             message,
+            stack: None,
         }
     }
 }
@@ -193,6 +200,7 @@ pub(crate) fn select_test(
             Some(id) => format!("no test {id:?}"),
             None => "the host serves no tests".to_owned(),
         },
+        stack: None,
     })
 }
 
@@ -587,6 +595,7 @@ pub(crate) async fn run_single_trial(
                 step: None,
                 phase: "open".to_owned(),
                 message: "known bug".to_owned(),
+                stack: None,
             }));
             if masked_only {
                 run.failure = None;
@@ -727,6 +736,7 @@ pub(crate) async fn run_single_trial(
                                 step: Some(index),
                                 phase: "act".to_owned(),
                                 message: "known bug".to_owned(),
+                                stack: None,
                             },
                         ))
                     }
@@ -1054,6 +1064,7 @@ pub(crate) async fn run_single_trial(
         steps,
         masked_bugs: masking.masked,
         masked_issues: masking.masked_issues,
+        masked_step: masking.masked_step,
         failure,
         stop_batch: masking.stop,
         boot_state,
@@ -1082,6 +1093,7 @@ pub(crate) async fn perform_commands(
                     message: format!(
                         "a local host performs its own sends; it recorded a send to {host}"
                     ),
+                    stack: None,
                 });
             }
             Command::ServiceReply {
@@ -1094,6 +1106,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: format!("service {service} is not declared"),
+                        stack: None,
                     });
                 }
                 let part: ReplyPart =
@@ -1101,6 +1114,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: format!("invalid reply part for {call}: {e}"),
+                        stack: None,
                     })?;
                 port.service_reply(service, call, &part)
                     .await
@@ -1108,6 +1122,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message,
+                        stack: None,
                     })?;
             }
             Command::Env { action } => {
@@ -1116,6 +1131,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: format!("invalid environment command: {e}"),
+                        stack: None,
                     })?;
                 let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
                 if kind != "advance" {
@@ -1123,6 +1139,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: format!("a local host supports only env.advance, not env.{kind}"),
+                        stack: None,
                     });
                 }
                 let by_ns = crate::test::advance_delta_ns(&value).ok_or_else(|| {
@@ -1130,6 +1147,7 @@ pub(crate) async fn perform_commands(
                         step,
                         phase: "act".to_owned(),
                         message: "env.advance needs a non-negative 'by' in ms or ns".to_owned(),
+                        stack: None,
                     }
                 })?;
                 let idle =
@@ -1139,6 +1157,7 @@ pub(crate) async fn perform_commands(
                             step,
                             phase: "act".to_owned(),
                             message,
+                            stack: None,
                         })?;
                 session.now_ns = session.now_ns.saturating_add(by_ns);
                 if let Some(now) = idle.now_ns {

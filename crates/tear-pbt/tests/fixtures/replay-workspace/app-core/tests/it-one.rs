@@ -11,6 +11,13 @@ fn round_trip(_cx: &mut PropCx, x: u8) {
     assert!(!planted || x < 10, "planted bug: {x} >= 10");
 }
 
+/// A raw identifier: libtest names this test `r#match`, so the replay filter keeps the `r#`.
+#[tear_pbt::test(seed = 1)]
+fn r#match(x: u8) {
+    let planted = std::env::var("TEAR_REPLAY_FIXTURE_BUG").is_ok();
+    assert!(!planted || x < 10, "planted bug: {x} >= 10");
+}
+
 /// A builder in a plain `#[test]`: it learns only its package when it runs.
 #[test]
 fn plain_round_trip() {

@@ -276,10 +276,32 @@ function num(t: TomlTable, key: string, fallback: number): number {
   return typeof v === "number" ? v : fallback;
 }
 
-/** Reads a parsed wrangler file; relative paths resolve against `dir`. */
-export function wranglerConfig(toml: TomlTable, dir: string): WranglerConfig {
-  const main = toml["main"];
-  if (typeof main !== "string") throw new TomlError("needs main = \"<entry module>\"", 1);
+export interface WranglerOptions {
+  /**
+   * The Worker's entry module, instead of (or overriding) the file's `main`. Relative paths
+   * resolve against the file's directory, like `main` in the file. Must be a non-empty string.
+   */
+  readonly main?: string;
+}
+
+function mainEntry(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+/** The first binding name that appears more than once, if any. */
+export function duplicateBindingName(names: readonly string[]): string | null {
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) return name;
+    seen.add(name);
+  }
+  return null;
+}
+
+/** Reads a parsed wrangler file; relative paths resolve against `dir`, and `options.main` supplies or overrides its `main`. */
+export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOptions = {}): WranglerConfig {
+  const main = options.main === undefined ? mainEntry(toml["main"]) : mainEntry(options.main);
+  if (main === null) throw new TomlError("needs main = \"<entry module>\"", 1);
   const dos = toml["durable_objects"];
   const raw = typeof dos === "object" && !Array.isArray(dos) ? (dos["bindings"] ?? []) : [];
   if (!Array.isArray(raw)) throw new TomlError("durable_objects.bindings must be an array", 1);
@@ -348,8 +370,8 @@ export function wranglerConfig(toml: TomlTable, dir: string): WranglerConfig {
     ...queueProducers.map((b) => b.binding),
     ...services.map((b) => b.binding),
   ];
-  const dup = names.find((n, i) => names.indexOf(n) !== i);
-  if (dup !== undefined) throw new TomlError(`binding ${dup} is declared twice`, 1);
+  const dup = duplicateBindingName(names);
+  if (dup !== null) throw new TomlError(`binding ${dup} is declared twice`, 1);
   return {
     name: typeof toml["name"] === "string" ? toml["name"] : null,
     main: resolve(dir, main),
@@ -365,7 +387,7 @@ export function wranglerConfig(toml: TomlTable, dir: string): WranglerConfig {
   };
 }
 
-/** Loads `wrangler.toml` from `path`. */
-export function loadWrangler(path: string): WranglerConfig {
-  return wranglerConfig(parseToml(readFileSync(path, "utf8")), dirname(resolve(path)));
+/** Loads `wrangler.toml` from `path`; `options.main` supplies or overrides its `main`. */
+export function loadWrangler(path: string, options?: WranglerOptions): WranglerConfig {
+  return wranglerConfig(parseToml(readFileSync(path, "utf8")), dirname(resolve(path)), options);
 }

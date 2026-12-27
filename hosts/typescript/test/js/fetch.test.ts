@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { js } from "../../src/js/index.ts";
+import { bodyOf, bytesOf } from "../../src/js/body.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import { drive, failed, json, msg, ok } from "./helpers.ts";
 
@@ -163,5 +164,14 @@ describe("js(): fetch to a peer becomes a switch message", () => {
     expect(r.error.kind).toBe("unhooked-traffic");
     expect(r.error.message).toContain("fetch to GET https://example.com/api");
     expect(r.out).toEqual([]);
+  });
+});
+
+describe("js(): message bodies", () => {
+  test("a leading UTF-8 BOM is kept byte for byte", () => {
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]);
+    const body = bodyOf(bom);
+    expect(body).toEqual({ text: "\uFEFFa" });
+    expect([...bytesOf(body)]).toEqual([...bom]);
   });
 });

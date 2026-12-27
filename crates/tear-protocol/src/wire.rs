@@ -3442,6 +3442,93 @@ mod tests {
         );
         assert!(decode_reply(bad.as_bytes(), Limits::default()).is_err());
     }
+
+    #[test]
+    fn unknown_fields_in_schedules_and_decision_logs_are_refused() {
+        // Every stream, and every object a schedule or a decision log is made of: an extra key is
+        // a malformed frame, as it is in the rest of the frame and in the TypeScript, Swift and
+        // Kotlin decoders. The same frame without it decodes.
+        let act = |schedule: &str| {
+            format!(
+                r#"{{"v":4,"id":1,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{schedule}}}"#
+            )
+        };
+        let reply = |decisions: &str| {
+            format!(
+                r#"{{"v":4,"id":1,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{{}},"events":[],"done":[],"decisions":{decisions},"nodes":[]}}"#
+            )
+        };
+        let empty = r#"{"decisions":[],"forced":0}"#;
+        for stream in ["platform", "runtime", "db"] {
+            for (good, bad) in [
+                (
+                    r#"{"strategy":"pct","seed":"9","depth":3}"#,
+                    r#"{"strategy":"pct","seed":"9","dpeth":3}"#,
+                ),
+                (
+                    r#"{"strategy":"random","seed":"9"}"#,
+                    r#"{"strategy":"random","seed":"9","replay":[]}"#,
+                ),
+                (
+                    r#"{"replay":[{"at":0,"pick":1}],"calls":2}"#,
+                    r#"{"replay":[{"at":0,"pick":1}],"calls":2,"seed":"9"}"#,
+                ),
+                (
+                    r#"{"replay":[{"at":0,"pick":1,"among":["a","b"],"nth":1}]}"#,
+                    r#"{"replay":[{"at":0,"pick":1,"among":["a","b"],"nth":1,"label":"a"}]}"#,
+                ),
+            ] {
+                let good = act(&format!(r#"{{"{stream}":{good}}}"#));
+                decode_request(good.as_bytes(), Limits::default())
+                    .unwrap_or_else(|e| panic!("{good}: {e}"));
+                let bad = act(&format!(r#"{{"{stream}":{bad}}}"#));
+                assert!(
+                    decode_request(bad.as_bytes(), Limits::default()).is_err(),
+                    "{bad}"
+                );
+                // A turn carries the same schedules.
+                let turn = bad
+                    .replace(r#""op":"act""#, r#""op":"turn""#)
+                    .replace(r#""action":null"#, r#""timers":true"#);
+                assert!(
+                    decode_request(turn.as_bytes(), Limits::default()).is_err(),
+                    "{turn}"
+                );
+                let turn = good
+                    .replace(r#""op":"act""#, r#""op":"turn""#)
+                    .replace(r#""action":null"#, r#""timers":true"#);
+                decode_request(turn.as_bytes(), Limits::default())
+                    .unwrap_or_else(|e| panic!("{turn}: {e}"));
+            }
+            for (good, bad, field) in [
+                (
+                    r#"{"decisions":[{"pick":1,"runnable":["1","2"]}],"labels":{"1":"a"},"forced":0}"#,
+                    r#"{"decisions":[{"pick":1,"runnable":["1","2"]}],"lables":{"1":"a"},"forced":0}"#,
+                    "lables",
+                ),
+                (
+                    r#"{"decisions":[{"pick":1,"runnable":["1","2"]}],"forced":0}"#,
+                    r#"{"decisions":[{"pick":1,"runnable":["1","2"],"label":"b"}],"forced":0}"#,
+                    "label",
+                ),
+            ] {
+                let logs = |log: &str| match stream {
+                    "platform" => format!(r#"{{"platform":{log},"runtime":{empty}}}"#),
+                    "runtime" => format!(r#"{{"platform":{empty},"runtime":{log}}}"#),
+                    _ => format!(r#"{{"platform":{empty},"runtime":{empty},"db":{log}}}"#),
+                };
+                let good = reply(&logs(good));
+                decode_reply(good.as_bytes(), Limits::default())
+                    .unwrap_or_else(|e| panic!("{good}: {e}"));
+                let bad = reply(&logs(bad));
+                let err = decode_reply(bad.as_bytes(), Limits::default())
+                    .expect_err(&bad)
+                    .to_string();
+                assert!(err.contains(field), "{bad}: {err}");
+            }
+        }
+    }
+
     #[test]
     fn requests_the_typescript_host_would_refuse_are_refused() {
         let zero = Request::Turn {

@@ -4,19 +4,25 @@ import {
   type DefaultTestCommand,
   type HostTestFn,
   type PropTestFn,
+  type ReplayContext,
   type RunnableProperty,
   type RunnablePropertyInput,
   createPropTest,
+  replayCommandPath,
+  expectTestFile,
+  shellQuote,
   testNameFilteredCommand,
 } from "../shared.ts";
 
 let importedJestTest: HostTestFn | null = null;
+let importedJestExpect: unknown = null;
 try {
   const jestModuleName: string = "@jest/globals";
-  const mod = (await import(jestModuleName)) as { test?: unknown };
+  const mod = (await import(jestModuleName)) as { test?: unknown; expect?: unknown };
   if (typeof mod?.test === "function") {
     importedJestTest = mod.test as HostTestFn;
   }
+  importedJestExpect = mod?.expect ?? null;
 } catch {
   // @jest/globals not active; falls back to Jest's injected global test/it or createJestPropTest
 }
@@ -31,10 +37,56 @@ function resolveDefaultJestTest(): HostTestFn {
   );
 }
 
-export function createJestPropTest(customTest?: HostTestFn): PropTestFn {
+/**
+ * The `NODE_OPTIONS` the failing Jest run used, so the replay command can repeat it. Normal
+ * Jest runs need `--experimental-vm-modules` for ESM; it may arrive in `NODE_OPTIONS` or as a
+ * Node flag in `process.execArgv`.
+ */
+function jestNodeOptions(): string | undefined {
+  const fromEnv = process.env.NODE_OPTIONS?.trim() ?? "";
+  const fromExecArgv = process.execArgv.some(
+    (arg) => arg === "--experimental-vm-modules" || arg.startsWith("--experimental-vm-modules="),
+  )
+    ? "--experimental-vm-modules"
+    : "";
+  if (fromEnv === "") return fromExecArgv || undefined;
+  if (fromExecArgv !== "" && !fromEnv.split(/\s+/).includes("--experimental-vm-modules")) {
+    return fromEnv + " " + fromExecArgv;
+  }
+  return fromEnv;
+}
+
+function shellEnvAssignment(name: string, value: string): string {
+  return (
+    name +
+    "=" +
+    (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : shellQuote(value))
+  );
+}
+
+function jestTestFile(): string | undefined {
+  return expectTestFile(importedJestExpect ?? (globalThis as Record<string, unknown>).expect);
+}
+
+export function createJestPropTest(
+  customTest?: HostTestFn,
+  resolveTestFile: () => string | undefined = jestTestFile,
+): PropTestFn {
   return createPropTest(
     () => customTest ?? resolveDefaultJestTest(),
-    (name) => testNameFilteredCommand("npx jest", name),
+    (name: string, ctx: ReplayContext) => {
+      const nodeOptions = jestNodeOptions();
+      const command = testNameFilteredCommand(
+        ctx.testFile === undefined
+          ? "npx jest"
+          : "npx jest --runTestsByPath " + replayCommandPath(ctx.testFile),
+        name,
+      );
+      return nodeOptions === undefined
+        ? command
+        : shellEnvAssignment("NODE_OPTIONS", nodeOptions) + " " + command;
+    },
+    resolveTestFile,
   );
 }
 

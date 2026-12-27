@@ -156,6 +156,29 @@ describe("EffectHostScheduler drains pending I/O before every choice (SF4)", () 
   });
 });
 
+describe("EffectHostScheduler waits for I/O with no fiber runnable", () => {
+  test("a read that starts just after the last one settled is waited for too", async () => {
+    // How many microtasks after the first read the second one starts.
+    for (let gap = 0; gap < 32; gap++) {
+      const sched = new EffectHostScheduler();
+      sched.begin(undefined);
+      const read = () => {
+        const done = new Promise<void>((resolve) => raw.setImmediate!(resolve));
+        sched.trackLocalIo(done, "read");
+        return done;
+      };
+      const twice = async () => {
+        await read();
+        for (let i = 0; i < gap; i++) await Promise.resolve();
+        await read();
+        return "read twice";
+      };
+      expect(await sched.run(Effect.promise(twice)).catch(String), `gap ${gap}`).toBe("read twice");
+      sched.teardown();
+    }
+  });
+});
+
 describe("EffectHostScheduler under a system: autoAdvance off, catchUp, purge", () => {
   const fresh = () => {
     const sched = new EffectHostScheduler({ autoAdvance: false, runtime: { absoluteNs: true } });

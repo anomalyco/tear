@@ -156,3 +156,30 @@ describe("counterexample printing (§12.2)", () => {
     expect(DEFAULT_MAX_VALUE_CHARS).toBe(10_000);
   });
 });
+
+describe("thrown values without a string message", () => {
+  const checkFails = (thrown: unknown): PropertyFailureError => {
+    const prop = property(gen.constant(7), () => {
+      throw thrown;
+    });
+    const err = failure(() => prop.check({ seed: 123n, maxRuns: 1, failureDir: "none", env: {} }));
+    expect(err.message).toContain("Minimal counterexample:\n    7\n");
+    expect(err.message).toContain("PBT_REPLAY=tpbt2_");
+    return err;
+  };
+
+  test("a null-prototype object still reports the failure", () => {
+    const err = checkFails(Object.assign(Object.create(null), { code: 1 }));
+    expect(err.message).toContain("Error:   { code: 1 }");
+  });
+
+  test("an Error with an undefined message still reports the failure", () => {
+    const err = checkFails(Object.assign(new Error("x"), { message: undefined }));
+    expect(err.message).toContain("Error:   Error\n");
+  });
+
+  test("a value that can't be printed still reports the failure", () => {
+    const err = checkFails(Object.assign(new Error("x"), { message: Symbol("m") }));
+    expect(err.message).toContain("Error:   [unprintable]");
+  });
+});

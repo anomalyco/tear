@@ -1,7 +1,8 @@
 /**
  * An app that charges through a stand-in service, and the planted bug that ignores the answer.
  * A test drives it locally; its export must run the stand-in request, answer it, and still call
- * the test's act for the service step.
+ * the test's act for the service step. As in `tear test`, that act runs before the answer: it
+ * still finds the call open, and check doesn't.
  */
 
 import { assert, choice, host, reply, test, type Choice, type ReplyPart } from "@tear/mbt";
@@ -68,6 +69,7 @@ export default test<Act, undefined, { charge: typeof chargeHost }>({
 
   act(w, action) {
     if ("llm" in action) {
+      assert(w.calls.some((call) => call.id === action.llm.call), "act-sees-call", action.llm.call + " isn't open");
       w.services.llm.reply(action.llm.call, action.llm.part);
       return;
     }
@@ -77,5 +79,6 @@ export default test<Act, undefined, { charge: typeof chargeHost }>({
   check(w) {
     if (w.apps.charge.reply === "") return;
     assert(w.apps.charge.reply === "ok", "charge-answer", "the app recorded " + w.apps.charge.reply);
+    assert(w.calls.length === 0, "answered-call", "still open: " + w.calls.map((call) => call.id).join());
   },
 });

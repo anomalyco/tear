@@ -23,7 +23,7 @@ fn session<'a, T, F>(
     run: F,
 ) -> PlainSession<'a, T, Answered<F>> {
     PlainSession {
-        seen: HashSet::from([tape.atoms.clone()]),
+        seen: HashSet::from([atoms_digest(&tape.atoms)]),
         best_tape: tape,
         best_value: value,
         target_origin: origin,
@@ -142,4 +142,66 @@ fn assert_swap_keeps_its_snapshot(shared: bool) {
     assert_eq!(session.trials, 2);
     drop(session);
     assert_eq!(tried, [(vec![5, 6], vec![8, 7]), (vec![5, 6], vec![7, 8])]);
+}
+
+#[test]
+fn seen_covers_candidates_and_their_effective_tapes() {
+    let tape = |value| atoms(&[(value, 10)]);
+    let origin = FailureOrigin::new("property", "assert", "target");
+    let other = FailureOrigin::new("property", "assert", "other");
+    let mut tried = Vec::new();
+    let mut session = session(
+        PlainTape::new(tape(9), vec![]),
+        (),
+        &origin,
+        |candidate: &PlainTape| {
+            tried.push(candidate.atoms.clone());
+            let effective_tape = PlainTape::new(tape(candidate.atoms[0].value - 1), vec![]);
+            if tried.len() == 1 {
+                CandidateOutcome::NonFailing { effective_tape }
+            } else {
+                CandidateOutcome::Failed {
+                    origin: other.clone(),
+                    effective_tape,
+                    value: (),
+                }
+            }
+        },
+    );
+    for value in [7, 7, 6, 4, 4, 3] {
+        assert!(!ready(session.try_atoms(tape(value))));
+    }
+    assert_eq!(
+        (session.trials, session.duplicates, session.stalls),
+        (2, 4, 2)
+    );
+    drop(session);
+    assert_eq!(tried, [tape(7), tape(4)]);
+}
+
+#[test]
+fn atoms_digest_distinguishes_short_tapes() {
+    let mut choices = Vec::new();
+    for width in 0..=3 {
+        for value in 0..3 {
+            for shrink_toward in 0..3 {
+                choices.extend(ChoiceAtom::try_new(value, width, shrink_toward));
+            }
+        }
+    }
+    let mut tapes = vec![Vec::new()];
+    let mut start = 0;
+    for _ in 0..3 {
+        let end = tapes.len();
+        for i in start..end {
+            for &atom in &choices {
+                let mut longer = tapes[i].clone();
+                longer.push(atom);
+                tapes.push(longer);
+            }
+        }
+        start = end;
+    }
+    let digests: HashSet<_> = tapes.iter().map(|tape| atoms_digest(tape)).collect();
+    assert_eq!(digests.len(), tapes.len());
 }

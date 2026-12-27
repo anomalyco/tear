@@ -74,6 +74,15 @@ export interface StandinControllerBridge {
   _registerCleanup(fn: () => Promise<void> | void): () => void;
 }
 
+/** Each request's response, to tell whether it's still open. */
+const RESPONSES = new WeakMap<RecordedStandinRequest, http.ServerResponse>();
+
+/** Whether the app still waits for the rest of a request's answer. */
+export function isOpenRequest(request: RecordedStandinRequest): boolean {
+  const res = RESPONSES.get(request);
+  return res !== undefined && !res.writableEnded && !res.destroyed;
+}
+
 function readRequestBody(req: http.IncomingMessage): Promise<Uint8Array> {
   return new Promise<Uint8Array>((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -246,13 +255,9 @@ export async function createStandin(
       void readRequestBody(req).then(
         (rawBody) => {
           const body = new TextDecoder().decode(rawBody);
-          requests.push({
-            method,
-            path: reqPath,
-            headers,
-            body,
-            rawBody,
-          });
+          const recorded: RecordedStandinRequest = { method, path: reqPath, headers, body, rawBody };
+          requests.push(recorded);
+          RESPONSES.set(recorded, res);
           if (closed) {
             abortResponse(res);
             return;
@@ -291,6 +296,7 @@ export async function createStandin(
           rawBody,
         };
         requests.push(recorded);
+        RESPONSES.set(recorded, res);
 
         if (closed) {
           if (!res.destroyed) res.destroy();

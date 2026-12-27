@@ -283,6 +283,13 @@ describe("js({ spawn }): Bun.spawn through the switch", () => {
     expect(json(bin.out)).toEqual([spawnRequest("client/1", { cmd: ["xxd"], stdinBytes: Buffer.from([0xff, 0x00, 0xfe]).toString("base64") })]);
   });
 
+  test("a stdin starting with a UTF-8 BOM keeps its bytes", async () => {
+    const h = await opened();
+    const bom = [0xef, 0xbb, 0xbf, 0x61];
+    const sent = ok(await h.act({ kind: "bun-run", cmd: ["cat"], input: { bytes: bom } }));
+    expect(json(sent.out)).toEqual([spawnRequest("client/0", { cmd: ["cat"], stdin: "\uFEFFa" })]);
+  });
+
   test("a Blob as stdin is read before the request goes out", async () => {
     const h = await opened();
     const sent = ok(await h.act({ kind: "bun-run", cmd: ["wc"], input: { blob: "from a blob" } }));

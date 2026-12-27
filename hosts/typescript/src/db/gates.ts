@@ -13,7 +13,7 @@
  * another connection instead of hanging. Ids and labels come from the connection a statement
  * belongs to, never from the order statements arrived in.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
+import { tearStorage } from "../builtins/async-boundary.ts";
 import type { HostScheduler, SchedulerSettle } from "../index.ts";
 import type { Schedule, ScheduleLog } from "../protocol.ts";
 import { StepScheduler, type SchedulerProgress, type StepSchedulerOptions } from "../schedule.ts";
@@ -22,6 +22,9 @@ import { mysqlDialect } from "./mysql/sql.ts";
 import type { ConnectionOptions, GatedConnection, LockProbe, LockSnapshot, SqlDialect, StatementHandle, Submission } from "./types.ts";
 
 export { summarizeSql } from "./mysql/sql.ts";
+
+/** The task the code is in, for each `DbGates` that has one. */
+const taskContext = tearStorage<ReadonlyMap<DbGatesCore, string>>("DbGates.task");
 
 /** Pseudo-connections (one per task name or gate name) number from here, clear of server connections. */
 const PSEUDO_INDEX_BASE = 100_000;
@@ -198,7 +201,6 @@ export class DbGatesCore implements HostScheduler {
   private readonly lockSettleMs: number;
   private readonly quietWindowMs: number;
   private readonly clock: GatesClock;
-  private readonly taskContext = new AsyncLocalStorage<string>();
   private readonly stallListeners = new Set<(outcome: SchedulerSettle | null) => void>();
   private readonly conns: ConnState[] = [];
   private readonly tracks = new Set<TrackedIo>();
@@ -282,7 +284,7 @@ export class DbGatesCore implements HostScheduler {
   reached(name: string): Promise<void> {
     if (this.tornDown) return Promise.reject(new Error(TEARDOWN_MESSAGE));
     if (this.aborted) return Promise.reject(new Error(ABORT_MESSAGE));
-    const task = this.taskContext.getStore();
+    const task = this.currentTask();
     const conn = this.pseudoConn(task === undefined ? `gate:${name}` : `task:${task}`);
     const seq = ++conn.seq;
     const item: GatedItem = {
@@ -316,7 +318,11 @@ export class DbGatesCore implements HostScheduler {
 
   /** Runs `fn` with `name` as its task: statements and gates it reaches carry the name in their label. */
   task<T>(name: string, fn: () => T): T {
-    return this.taskContext.run(name, fn);
+    return taskContext.run(new Map(taskContext.getStore()).set(this, name), fn);
+  }
+
+  private currentTask(): string | undefined {
+    return taskContext.getStore()?.get(this);
   }
 
   /** Tracks I/O the gates must wait for before any choice point (a connection handshake). */
@@ -564,7 +570,7 @@ export class DbGatesCore implements HostScheduler {
   private submit(conn: ConnState, submission: Submission): StatementHandle {
     const gatedSeq = submission.gated ? conn.seq + 1 : 0;
     if (submission.gated) conn.seq = gatedSeq;
-    const task = this.taskContext.getStore();
+    const task = this.currentTask();
     const summary = submission.sql === undefined ? "command" : this.dialect.summarizeSql(submission.sql);
     const item: GatedItem = {
       kind: "statement",

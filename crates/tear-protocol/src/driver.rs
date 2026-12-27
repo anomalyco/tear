@@ -195,7 +195,7 @@ struct DriverRequestWire {
 }
 
 /// Every message kind the host protocol carries.
-const MESSAGE_KINDS: [&str; 12] = [
+const MESSAGE_KINDS: [&str; 14] = [
     "request",
     "response",
     "chunk",
@@ -204,6 +204,8 @@ const MESSAGE_KINDS: [&str; 12] = [
     "ws-open",
     "ws-accept",
     "ws-message",
+    "ws-ping",
+    "ws-pong",
     "ws-close",
     "call",
     "call-return",

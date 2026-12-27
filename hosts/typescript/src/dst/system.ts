@@ -16,6 +16,7 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   FrameReassembler,
+  type CollectLabel,
   type Command,
   type Delivery,
   type EnvAction,
@@ -24,6 +25,7 @@ import {
   type SystemEvent,
   type SystemReply,
   type SystemRequest,
+  collectInto,
   decodeSystemReply,
   encodeChunkedFrame,
   encodeSystemRequest,
@@ -53,6 +55,10 @@ import {
 const MS_NS = 1_000_000n;
 const DEFAULT_TURN_LIMIT = 10_000;
 const STDERR_TAIL_LIMIT = 4096;
+
+/** `ms` in ns, rounded like the engine: whole ms exactly, a fraction to the nearest ns. `null` if it isn't a duration. */
+const msToNs = (ms: number): bigint | null =>
+  Number.isFinite(ms) && ms >= 0 ? (Number.isInteger(ms) ? BigInt(ms) * MS_NS : BigInt(Math.round(ms * 1e6))) : null;
 
 export interface OpenSystemOptions {
   /** 64-bit trial seed (matches `tpbt1_` token seed). */
@@ -114,8 +120,12 @@ export interface DstSystemSession {
   observe<Snap = Record<string, unknown>>(): Promise<Snap>;
   observe<Snap = unknown>(node: string): Promise<Snap>;
   nowNs(): bigint;
-  /** Checks the test's pending-send policy at the end of a successful replay. */
-  checkPending(): void;
+  /**
+   * Fails if a send never got its reply and the test doesn't allow that. With `atEnd: false` a
+   * reply can still be on its way: it fails only if no open call, held message or timer could bring
+   * one.
+   */
+  checkPending(opts?: { readonly atEnd?: boolean }): void;
   close(): Promise<void>;
 }
 
@@ -141,6 +151,7 @@ interface SystemHostDecl {
 export interface DstWorld<S = unknown> {
   state: S;
   readonly step: number;
+  readonly seed: bigint;
   readonly snapshots: Record<string, unknown>;
   readonly calls: readonly OpenCall[];
   readonly events: readonly SystemEvent[];
@@ -155,6 +166,12 @@ export interface DstWorld<S = unknown> {
   emit(name: string, data?: unknown): void;
 }
 
+/** What `check` sees: the world plus `collect`. */
+export interface DstCheckWorld<S = unknown> extends DstWorld<S> {
+  /** Checks a label as `tear test` does, then drops it: a replay has no statistics to add it to. */
+  collect(tag: string, category?: string): void;
+}
+
 /** A system or component test: the choices for the next step, the acts and replies, and the rules. */
 export interface DstSystemTest<S = unknown, A = unknown> {
   id: string;
@@ -166,7 +183,7 @@ export interface DstSystemTest<S = unknown, A = unknown> {
   choices?(world: DstWorld<S>): readonly Choice<unknown>[];
   act?(world: DstWorld<S>, action: A): void | Promise<void>;
   reply?(world: DstWorld<S>, sent: Sent, reply: unknown): void | Promise<void>;
-  check?(world: DstWorld<S>): void | Promise<void>;
+  check?(world: DstCheckWorld<S>): void | Promise<void>;
 }
 
 interface SystemDecl {
@@ -425,6 +442,38 @@ function resolveNodeLoader(absFile: string): string {
   }
 }
 
+/**
+ * A host's preload as written, for the host to resolve. The exception is a package specifier
+ * that isn't found from the system file (`@tear/host/preload` in a project that only has
+ * `@anomaly/tear`): that one resolves from `@tear/host` itself.
+ */
+function resolveHostPreload(p: string, absFile: string): string {
+  // Relative paths, absolute paths and URLs are never rewritten.
+  if (p.startsWith(".") || path.isAbsolute(p) || p.includes(":")) return p;
+  try {
+    createRequire(absFile).resolve(p);
+    return p;
+  } catch (err) {
+    // Any other code, such as ERR_PACKAGE_PATH_NOT_EXPORTED, means the package is there.
+    if ((err as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") return p;
+  }
+  // Bun's createRequire also reports an import-only package as not found, so ask it as an import.
+  const bun = (globalThis as { Bun?: { resolveSync(id: string, from: string): string } }).Bun;
+  if (bun !== undefined) {
+    try {
+      bun.resolveSync(p, path.dirname(absFile));
+      return p;
+    } catch {
+      // Not found from the system file either way.
+    }
+  }
+  try {
+    return createRequire(import.meta.url).resolve(p);
+  } catch {
+    return p;
+  }
+}
+
 function hostDeclOf(name: string, host: SystemHostLike, absFile: string): SystemHostDecl {
   if (typeof host !== "object" || host === null) {
     throw new Error(`openSystem(${absFile}): host "${name}" must be a SystemHost`);
@@ -437,7 +486,7 @@ function hostDeclOf(name: string, host: SystemHostLike, absFile: string): System
     ...(engine === "node" ? { nodeLoader: resolveNodeLoader(absFile) } : {}),
     nodes: hostNodesOf(name, host),
     dynamic: [...(host.dynamic ?? [])],
-    preload,
+    preload: preload.map((p) => resolveHostPreload(p, absFile)),
     ...(host.maxTrials === undefined ? {} : { maxTrials: host.maxTrials }),
     ...(host.keepModules === undefined ? {} : { keepModules: host.keepModules }),
     ...(host.ring2Only === undefined ? {} : { ring2Only: host.ring2Only }),
@@ -923,13 +972,14 @@ class SystemSessionImpl implements DstSystemSession {
   private readonly unregisterCleanup: () => void;
   private readonly test: DstSystemTest<any, any> | undefined;
   private readonly hasState: boolean;
-  private readonly worldView: DstWorld<any>;
+  private readonly worldView: DstCheckWorld<any>;
 
   private nextReqId = 1;
   private stepIndex = 0;
   private readonly pendingSends = new Map<number, { readonly sent: Sent; readonly node: string; readonly deferred: Deferred<unknown> }>();
   private driverState: unknown;
   private checking = false;
+  private checkLabels: CollectLabel[] = [];
   private stepEvents: SystemEvent[] = [];
   private stepReplies: { sent: Sent; reply: unknown }[] = [];
   private lastSnapshots: Record<string, unknown> = {};
@@ -1031,7 +1081,7 @@ class SystemSessionImpl implements DstSystemSession {
     return snap;
   }
 
-  private buildWorld(): DstWorld<any> {
+  private buildWorld(): DstCheckWorld<any> {
     const session = this;
     const hosts: Record<string, HostPort> = {};
     for (const name of this.hosts.keys()) {
@@ -1060,6 +1110,7 @@ class SystemSessionImpl implements DstSystemSession {
       get step() {
         return session.stepIndex;
       },
+      seed: this.seed,
       get snapshots() {
         return session.lastSnapshots;
       },
@@ -1108,6 +1159,11 @@ class SystemSessionImpl implements DstSystemSession {
         if (typeof name !== "string" || name.length === 0) throw new Error("emit needs a non-empty event name");
         const event: SystemEvent = { node: "test", name, tNs: session.sw.nowNs };
         session.stepEvents.push(data === undefined ? event : { ...event, data });
+      },
+      collect(tag: string, category?: string): void {
+        collectInto(session.checking ? session.checkLabels : null, tag, category, (message) => {
+          throw new Error(message);
+        });
       },
     };
   }
@@ -1283,7 +1339,8 @@ class SystemSessionImpl implements DstSystemSession {
         const goneNodes = new Set<string>([...host.decl.nodes, ...created]);
         for (const n of host.decl.nodes) this.sw.cut(n, undefined, true);
         this.interruptPending((n) => goneNodes.has(n), 'host "' + hostName + '" was restarted');
-        const hostSeed = deriveHostSeed(this.seed, hostName, this.stepIndex);
+        // `beginStep` has already counted this step; the engine derives the seed from its 0-based index.
+        const hostSeed = deriveHostSeed(this.seed, hostName, this.stepIndex - 1);
         host.restarts += 1;
         const vpid = 10_000n + ((host.baseVpid - 10_000n + BigInt(host.restarts)) % 50_000n);
         if (host.respawn) {
@@ -1318,7 +1375,7 @@ class SystemSessionImpl implements DstSystemSession {
         if (typeof by !== "object" || by === null) throw new Error("env.advance needs a duration");
         const byObj = by as { ms?: unknown; ns?: unknown };
         const deltaNs =
-          typeof byObj.ns === "bigint" ? byObj.ns : typeof byObj.ns === "number" ? BigInt(Math.round(byObj.ns)) : typeof byObj.ms === "number" ? BigInt(Math.round(byObj.ms)) * MS_NS : null;
+          typeof byObj.ns === "bigint" ? byObj.ns : typeof byObj.ns === "number" ? BigInt(Math.round(byObj.ns)) : typeof byObj.ms === "number" ? msToNs(byObj.ms) : null;
         if (deltaNs === null || deltaNs < 0n) throw new RangeError("advance: needs a non-negative duration");
         const target = this.sw.nowNs + deltaNs;
         const deltaMs = Number(deltaNs / MS_NS);
@@ -1360,6 +1417,7 @@ class SystemSessionImpl implements DstSystemSession {
     const previous = this.driverState;
     if (this.hasState) this.driverState = freezeState(validateState(previous));
     this.checking = true;
+    this.checkLabels = [];
     try {
       await this.test.check(this.worldView);
     } finally {
@@ -1577,9 +1635,11 @@ class SystemSessionImpl implements DstSystemSession {
     return this.sw.nowNs;
   }
 
-  checkPending(): void {
+  checkPending(opts?: { readonly atEnd?: boolean }): void {
     this.ensureOpen();
-    if (this.test?.allowPending) return;
+    if (opts?.atEnd === false) {
+      if (this.sw.openCalls().length > 0 || this.sw.holdsMessages() || this.sw.earliestTimer() !== null) return;
+    } else if (this.test?.allowPending) return;
     const first = this.pendingSends.values().next().value;
     if (!first) return;
     const { host, action, step } = first.sent;
@@ -1634,7 +1694,7 @@ function bindSystemSession(session: SystemSessionImpl): DstSystemSession {
     observe: ((node?: string) =>
       node === undefined ? session.observe() : session.observe(node)) as DstSystemSession["observe"],
     nowNs: () => session.nowNs(),
-    checkPending: () => session.checkPending(),
+    checkPending: (opts) => session.checkPending(opts),
     close: () => session.close(),
   };
 }

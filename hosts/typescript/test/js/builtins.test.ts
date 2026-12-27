@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { js } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
+import { DbGates } from "../../src/db/gates.ts";
 import { raw } from "../../src/system/index.ts";
-import { MS, T, drive, ok } from "./helpers.ts";
+import { MS, T, drive, failed, ok } from "./helpers.ts";
 
 type Probe = { kind: string; [k: string]: unknown };
 
@@ -180,6 +182,90 @@ describe("builtins(): the virtual clock", () => {
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["aborted", "TimeoutError", Number(T / MS) + 50]]);
   });
 
+  for (const from of ["global", "node:timers"]) {
+    test(`${from} setTimeout, setInterval and setImmediate callbacks run in the async context they were set in`, async () => {
+      const store = new AsyncLocalStorage<string>();
+      const seen: Record<string, unknown[]> = { timeout: [], refreshed: [], interval: [], immediate: [], nextTick: [] };
+      const h = (current = drive(
+        js<null, string>({
+          runtime: builtins(),
+          start: () => null,
+          act: () => {
+            // Looked up now: Bun froze an import of `node:timers` before tear wrapped it.
+            const timers = from === "global" ? globalThis : process.getBuiltinModule("node:timers");
+            store.run("set", () => {
+              const t = timers.setTimeout(function (this: unknown, arg: string) {
+                seen["timeout"]!.push(store.getStore(), arg, this === t);
+                process.nextTick(() => seen["nextTick"]!.push(store.getStore()));
+              }, 5, "arg");
+              const i = timers.setInterval(() => {
+                seen["interval"]!.push(store.getStore());
+                // Changes this tick's context only.
+                store.enterWith("left behind");
+                if (seen["interval"]!.length === 2) timers.clearInterval(i);
+              }, 5);
+              timers.setImmediate(() => seen["immediate"]!.push(store.getStore()));
+            });
+            const r = store.run("set", () => timers.setTimeout(() => seen["refreshed"]!.push(store.getStore()), 5));
+            store.run("refresh", () => r.refresh());
+            timers.setTimeout(() => (seen["none"] = [store.getStore()]), 5);
+          },
+        }),
+        "app",
+      ));
+      ok(await h.open());
+      ok(await h.act("arm"));
+      ok(await h.timers(T + 5n * MS));
+      ok(await h.timers(T + 10n * MS));
+      expect(seen).toEqual({
+        timeout: ["set", "arg", true],
+        refreshed: ["set"],
+        interval: ["set", "set"],
+        immediate: ["set"],
+        nextTick: ["set"],
+        none: [undefined],
+      });
+    });
+  }
+
+  test("a timer set inside gates.task() keeps the app's stores but not the task, so saved decisions still replay", async () => {
+    const store = new AsyncLocalStorage<string>();
+    const gates = new DbGates({ pollMs: 1, ioDeadlineMs: 1_000, deadlockGraceMs: 30 });
+    // Labels as recorded from a timer: naming the task in them would miss this deviation.
+    gates.begin({ replay: [{ at: 0, pick: 1, among: ["c1: BEGIN", "c2: BEGIN", "gate:ready"], nth: 1 }] });
+    const probe = { snapshot: async () => ({ waiting: new Set<string>(), edges: [] }), interrupt: async () => {}, close: () => {} };
+    const conns = ["1", "2"].map((id) => gates.connection({ serverId: () => id, probe }));
+    const seen: unknown[] = [];
+    const h = (current = drive(
+      js<null, string>({
+        runtime: builtins(),
+        start: () => null,
+        act: () =>
+          store.run("app", () =>
+            gates.task("txn", () => {
+              setTimeout(() => {
+                seen.push(store.getStore());
+                for (const conn of conns) {
+                  const handle = conn.submit({ sql: "BEGIN", gated: true, send: () => queueMicrotask(() => handle.done()), fail: () => {} });
+                }
+                void gates.reached("ready");
+              }, 5);
+            }),
+          ),
+      }),
+      "app",
+    ));
+    ok(await h.open());
+    ok(await h.act("arm"));
+    ok(await h.timers(T + 5n * MS));
+    await gates.settle();
+    const events = gates.takeEvents();
+    gates.teardown();
+    expect(seen).toEqual(["app"]);
+    expect(events.filter((e) => e.name === "db.release").map((e) => e.data.label)).toEqual(["c2: BEGIN", "gate:ready", "c1: BEGIN"]);
+    expect(events.find((e) => e.name === "db.gate")?.data.conn).toBe("gate:ready");
+  });
+
   test("a timer callback that throws fails the request as a defect", async () => {
     const h = start();
     ok(await h.open());
@@ -197,6 +283,128 @@ describe("builtins(): the virtual clock", () => {
     current = null;
     expect({ Date, setTimeout, random: Math.random, now: performance.now, uuid: crypto.randomUUID, sleep: Bun.sleep }).toEqual(before);
     expect(Math.abs(Date.now() - raw.dateNow())).toBeLessThan(1000);
+  });
+});
+
+describe("builtins(): MessageChannel", () => {
+  let current: ReturnType<typeof drive> | null = null;
+  afterEach(async () => {
+    await current?.close();
+    current = null;
+  });
+
+  /** Runs `body` as one action of a node, with a fresh channel and a log of what `port2` heard. */
+  const inNode = async (body: (c: MessageChannel, got: unknown[], turn: () => Promise<void>) => unknown) => {
+    const h = (current = drive(
+      js<null, null>({
+        runtime: builtins(),
+        start: () => null,
+        act: async () => {
+          const got: unknown[] = [];
+          await body(new MessageChannel(), got, () => new Promise((r) => setTimeout(r, 0)));
+          return got;
+        },
+      }),
+      "app",
+    ));
+    ok(await h.open());
+    return h.act(null);
+  };
+
+  test("messages posted before the port has a listener wait for one, in order", async () => {
+    const starts: Record<string, (port: MessagePort, hear: (e: Event) => void) => void> = {
+      onmessage: (port, hear) => (port.onmessage = hear),
+      addEventListener: (port, hear) => port.addEventListener("message", hear),
+      "addEventListener and start()": (port, hear) => {
+        port.addEventListener("message", hear);
+        port.start();
+      },
+    };
+    for (const [name, listen] of Object.entries(starts)) {
+      const r = await inNode(async ({ port1, port2 }, got, turn) => {
+        port1.postMessage(1);
+        port1.postMessage(2);
+        port1.close();
+        await turn();
+        listen(port2, (e) => got.push((e as MessageEvent).data));
+        got.push("listening");
+        await turn();
+      });
+      expect(ok(r).result, name).toEqual(["listening", 1, 2]);
+      await current!.close();
+    }
+  });
+
+  test("a message keeps the place it was posted at when its listener comes later in the turn", async () => {
+    const r = await inNode(async ({ port1, port2 }, got, turn) => {
+      port1.postMessage(1);
+      setImmediate(() => got.push("immediate"));
+      port2.onmessage = (e) => got.push(e.data);
+      await turn();
+    });
+    expect(ok(r).result).toEqual([1, "immediate"]);
+  });
+
+  test("a port whose listener went away queues again, a message on its way included", async () => {
+    const r = await inNode(async ({ port1, port2 }, got, turn) => {
+      port2.addEventListener("message", (e) => got.push(["once", e.data]), { once: true });
+      port1.postMessage(1);
+      port1.postMessage(2);
+      await turn();
+      port2.onmessage = (e) => got.push(["a", e.data]);
+      await turn();
+      port1.postMessage(3);
+      port2.onmessage = null;
+      port1.postMessage(4);
+      await turn();
+      port2.onmessage = (e) => got.push(["b", e.data]);
+      await turn();
+    });
+    expect(ok(r).result).toEqual([["once", 1], ["a", 2], ["b", 3], ["b", 4]]);
+  });
+
+  test("a closed port drops its queue, and a message nobody listens for leaves the node quiet", async () => {
+    const r = await inNode(async ({ port1, port2 }, got, turn) => {
+      new MessageChannel().port1.postMessage("unheard");
+      port1.postMessage(1);
+      port2.close();
+      port2.onmessage = (e) => got.push(e.data);
+      await turn();
+    });
+    expect(ok(r).result).toEqual([]);
+    expect(ok(r).nextTimerNs).toBeNull();
+  });
+
+  test("a transfer list, as an array or in options, detaches the sender's buffer, even on a closed port", async () => {
+    const r = await inNode(async ({ port1, port2 }, got, turn) => {
+      port2.onmessage = (e) => got.push(["heard", e.data.byteLength]);
+      const [copied, array, options, late] = [1, 2, 3, 4].map((n) => new ArrayBuffer(n)) as [ArrayBuffer, ArrayBuffer, ArrayBuffer, ArrayBuffer];
+      port1.postMessage(copied);
+      port1.postMessage(array, [array]);
+      port1.postMessage(options, { transfer: [options] });
+      // Ignored, as in both engines.
+      port1.postMessage(copied, (() => {}) as unknown as ArrayBuffer[]);
+      await turn();
+      port1.close();
+      port1.postMessage(late, [late]);
+      got.push([copied, array, options, late].map((b) => b.byteLength));
+    });
+    expect(ok(r).result).toEqual([["heard", 1], ["heard", 2], ["heard", 3], ["heard", 1], [1, 0, 0, 0]]);
+  });
+
+  test("transferring a port fails the node, even when the app catches the error", async () => {
+    for (const options of [(p: MessagePort) => [p], (p: MessagePort) => ({ transfer: new Set([p]) as unknown as MessagePort[] })]) {
+      const r = failed(
+        await inNode(({ port1 }) => {
+          try {
+            port1.postMessage(null, options(new MessageChannel().port1) as MessagePort[]);
+          } catch {}
+        }),
+      );
+      expect(r.error.kind).toBe("unhooked-traffic");
+      expect(r.error.message).toContain("MessagePort.postMessage() to a transferred MessagePort");
+      await current!.close();
+    }
   });
 });
 

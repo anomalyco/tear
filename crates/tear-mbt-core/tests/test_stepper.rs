@@ -523,6 +523,7 @@ fn a_stepper_replay_with_an_unmatched_labelled_deviation_is_stale() {
         step,
         phase,
         message,
+        ..
     } = failure
     else {
         panic!("expected a stale-token error, got {failure:?}");

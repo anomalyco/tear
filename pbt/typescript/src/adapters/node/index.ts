@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { test as nodeTest } from "node:test";
 import {
   type AdapterTestOptions,
@@ -34,15 +35,19 @@ export interface NodeTestFn {
 }
 
 /**
- * How the replay command finds the test again. Node hands a `--test` child the file it runs
- * (`process.argv[1]`) and the options it inherited (`process.execArgv`), so the command can name
- * both; without them it names the runner alone, which may find no test at all (and pass).
+ * How the replay command finds the test again. The `node:test` context carries the failing
+ * test's `filePath`; without it, a single entry script is the only file the command can name
+ * safely. The process's options decide what the file needs to load.
  */
 export interface NodeReplayInfo {
-  /** The test file, defaulting to the entry script of a `node --test` child process. */
+  /** The test file, defaulting to `node:test`'s file path or a single entry script. */
   readonly testFile?: () => string | undefined;
   /** The node options to repeat, defaulting to the child's `process.execArgv`. */
   readonly execArgv?: () => readonly string[];
+}
+
+interface NodeTestContext {
+  readonly filePath?: unknown;
 }
 
 const nodeTestFn = nodeTest as unknown as NodeTestFn;
@@ -97,25 +102,48 @@ export function nodeReplayCommand(
 ): string {
   const parts = ["node"];
   for (const flag of nodeLoadingFlags(info.execArgv ?? [])) parts.push(flag);
-  parts.push("--test", "--test-name-pattern", shellQuote(escapeRegExp(testName) + "$"));
+  parts.push(
+    "--test",
+    "--test-name-pattern=" + shellQuote(escapeRegExp(testName) + "$"),
+  );
   if (info.testFile !== undefined) parts.push(replayCommandPath(info.testFile));
   return parts.join(" ");
 }
 
-/** The file a `node --test` child process is running, when this is one. */
+/** The file the current Node process is running, when it has exactly one file argument. */
 function nodeTestFile(): string | undefined {
-  if (process.env.NODE_TEST_CONTEXT === undefined) return undefined;
-  const entry = process.argv[1];
-  return entry === undefined || entry === "" ? undefined : entry;
+  const args = process.argv.slice(1);
+  if (args.length !== 1) return undefined;
+  const entry = args[0];
+  if (entry === undefined || entry === "") return undefined;
+  try {
+    return statSync(entry).isFile() ? entry : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-function nodeHostTest(rawTest: NodeTestFn = nodeTestFn): HostTestFn {
+function nodeContextFile(t: NodeTestContext | undefined): string | undefined {
+  const filePath = t?.filePath;
+  return typeof filePath === "string" && filePath !== "" ? filePath : undefined;
+}
+
+function nodeHostTest(
+  rawTest: NodeTestFn = nodeTestFn,
+  onFile?: (file: string | undefined) => void,
+): HostTestFn {
   const register = (
     registrar: NodeTestFn,
     name: string,
     fn: () => Promise<void>,
     timeout?: number,
-  ): unknown => (timeout === undefined ? registrar(name, fn) : registrar(name, { timeout }, fn));
+  ): unknown => {
+    const run = (t?: NodeTestContext): Promise<void> => {
+      onFile?.(nodeContextFile(t));
+      return fn();
+    };
+    return timeout === undefined ? registrar(name, run) : registrar(name, { timeout }, run);
+  };
 
   const host: HostTestFn = (name, fn, timeout) => register(rawTest, name, fn, timeout);
   const skip = rawTest.skip;
@@ -135,10 +163,16 @@ export function createNodePropTest(
   customTest: NodeTestFn = nodeTestFn,
   replay: NodeReplayInfo = {},
 ): PropTestFn {
-  const testFile = replay.testFile ?? nodeTestFile;
+  let contextFile: string | undefined;
+  const configuredFile = replay.testFile;
+  const testFile = () =>
+    configuredFile !== undefined ? configuredFile() : (contextFile ?? nodeTestFile());
   const execArgv = replay.execArgv ?? (() => process.execArgv);
   return createPropTest(
-    () => nodeHostTest(customTest),
+    () =>
+      nodeHostTest(customTest, (file) => {
+        contextFile = file;
+      }),
     (name: string) =>
       nodeReplayCommand(name, { testFile: testFile(), execArgv: execArgv() }),
   );

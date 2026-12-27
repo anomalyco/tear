@@ -157,6 +157,14 @@ describe("Public API, environment variables, async properties & failure DB lifec
     expect(report.coverage[0]).toMatchObject({ label: "a", minPercent: 50, status: "met" });
   });
 
+  test("assume rejecting an xfailExample fails the run", () => {
+    const options = { seed: 1n, maxRuns: 2, failureDir: "none", env: {} };
+    const prop = property(gen.int(0, 5), (n) => assume(n < 100));
+
+    expect(() => prop.xfailExample([100]).check(options)).toThrow("assume rejected example #1");
+    expect(prop.example([100]).check(options)).toMatchObject({ status: "passed", runs: 2, rejected: 0 });
+  });
+
   test("a fulfilled promise from another realm cannot satisfy an xfail example", async () => {
     const resolved: Promise<void> = runInNewContext("Promise.resolve()");
     const options = { seed: 1n, maxRuns: 2, failureDir: "none", env: {} };

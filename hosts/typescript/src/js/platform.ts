@@ -17,9 +17,12 @@ import { type HeaderMap, type Message, type NodeInfo, type Schedule, type Schedu
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
 import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
 import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
+import { markFetchReset } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
 import { type SpawnApi, currentNetTarget, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
+import { type BunRoute, bunRoutes, matchRoute, withCookies } from "./bun-routes.ts";
+import { webFetch } from "./web-fetch.ts";
 import { type HttpPort, TearHttpServer, clientRequest } from "./node-http.ts";
 import { builtins } from "../builtins/runtime.ts";
 import {
@@ -167,6 +170,8 @@ type Slot = () => Message[];
 interface ClientConn {
   readonly conn: string;
   readonly to: string;
+  /** Whether it's a `HEAD` request: its response has no body, whatever the server sent. */
+  readonly head: boolean;
   state: "waiting" | "streaming" | "closed";
   /** Whether the request went out (its body was read): only then does an abort send a reset. */
   sent(): boolean;
@@ -198,12 +203,20 @@ interface ServeOptions {
   fetch?: (this: unknown, req: Request, server: unknown) => Response | Promise<Response>;
   error?: (this: unknown, err: unknown) => Response | Promise<Response>;
   websocket?: BunWebSocketHandlers;
-  routes?: unknown;
+  routes?: object;
+}
+
+/** A captured `Bun.serve`. */
+interface BunHandler {
+  readonly kind: "bun";
+  readonly options: ServeOptions;
+  readonly routes: readonly BunRoute[];
+  readonly server: object;
 }
 
 /** The node's inbound side: a captured `Bun.serve`, or a listening `node:http` server. */
 type Handler =
-  | { readonly kind: "bun"; readonly options: ServeOptions; readonly server: object }
+  | BunHandler
   | { readonly kind: "node"; readonly server: TearHttpServer };
 
 /** A `ws-open` being handled by the fetch handler, until it upgrades or answers. */
@@ -327,7 +340,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       fail: (err) => this.lateFailures.push(err),
     };
     this.httpPort = {
-      fetch: (input, init) => this.fetch(input, init),
+      fetch: (input, init) => this.fetch(input, init, false),
       routes: (url) => this.route(url) !== undefined,
       escape: (api, destination) => this.escape(api, destination),
       listen: (server) => this.captureNodeServer(server),
@@ -335,6 +348,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         if (this.handler?.kind === "node" && this.handler.server === server) this.handler = null;
       },
       check: (id, detail) => this.checkFailed(id as HttpCheck, detail),
+      fail: (err) => this.lateFailures.push(err),
     };
     const service = options.spawn;
     if (service !== undefined) this.spawn = (api, args, destination) => this.spawnVia(service, api, args, destination);
@@ -820,7 +834,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     return err;
   }
 
-  fetch(input: Request | string | URL, init: RequestInit | undefined): Promise<Response> {
+  /** `web` is the global `fetch`; without it, the peer's answer comes back as it was sent. */
+  fetch(input: Request | string | URL, init: RequestInit | undefined, web = true): Promise<Response> {
     let req: Request;
     try {
       req = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
@@ -831,9 +846,17 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     if (req.url.startsWith("data:") || req.url.startsWith("blob:")) {
       return trackLocalIo(raw.fetch(req));
     }
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const blob = init?.body instanceof Blob ? init.body : null;
+    if (!web) return this.exchange(req, signal, blob);
+    const decompress = (init as { decompress?: boolean } | undefined)?.decompress !== false || process.versions["bun"] === undefined;
+    return webFetch(req, decompress, (hop, onBody) => this.exchange(hop, signal, hop === req ? blob : null, onBody));
+  }
+
+  /** One request and its response. `blob` is the request's body, if it was given one. */
+  private exchange(req: Request, signal: AbortSignal | undefined, blob: Blob | null, onBody?: (body: Uint8Array | null) => void): Promise<Response> {
     const route = this.route(req.url);
     if (route === undefined) return Promise.reject(this.escape("fetch", `${req.method} ${req.url}`));
-    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     if (signal?.aborted) return Promise.reject(signal.reason);
     const node = this.nodeName();
     const conn = `${node}/${this.nextConn++}`;
@@ -842,6 +865,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.outbox.push(() => (entry.msg === null ? [] : [entry.msg]));
     const headers = headerMapOf(req.headers);
     const finish = (body: Uint8Array | null) => {
+      onBody?.(body);
       entry.msg = {
         conn,
         from: node,
@@ -855,7 +879,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     };
     let c!: ClientConn;
     const response = new Promise<Response>((resolve, reject) => {
-      c = { conn, to: route.name, state: "waiting", resolve, reject, sent: () => entry.msg !== null };
+      c = { conn, to: route.name, head: req.method === "HEAD", state: "waiting", resolve, reject, sent: () => entry.msg !== null };
     });
     this.clientConns.set(conn, c);
     if (signal !== undefined && signal !== null) {
@@ -872,7 +896,6 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       // A `Blob` body (`Bun.file`) is read natively, past the patched readers: it's the node's
       // local I/O, which the runtime waits for. A stream body stays untracked, so one that never
       // ends fails the request instead of holding the node.
-      const blob = init?.body instanceof Blob ? init.body : null;
       (blob === null ? req.arrayBuffer() : trackLocalIo(Blob.prototype.arrayBuffer.call(blob))).then(
         (b) => {
           this.bodies.delete(pending);
@@ -911,7 +934,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const port: SpawnPort = {
       url,
       pid: () => this.nextPid++,
-      fetch: (input, init) => this.fetch(input, init),
+      fetch: (input, init) => this.fetch(input, init, false),
       fail: (err) => this.lateFailures.push(err),
       track: (p) => {
         this.processes.set(p.pid, p);
@@ -951,10 +974,28 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     });
   }
 
+  /** What `Bun.serve(next)` sets, or `reload(next)`, which keeps the `old` routes and `fetch` it doesn't replace. */
+  private bunHandler(next: ServeOptions, server: object, old?: BunHandler): BunHandler {
+    const options = old === undefined ? next : { ...old.options, ...next, fetch: next.fetch ?? old.options.fetch };
+    const routes =
+      old !== undefined && next.routes === undefined
+        ? old.routes
+        : bunRoutes(next.routes ?? {}, (path) =>
+            this.escape("Bun.serve routes", `${this.nodeName()}'s ${path} (only a Response, a handler or false is hooked: handle this path in fetch instead)`),
+          );
+    if (typeof options.fetch !== "function" && routes.every((r) => r.answer === false)) throw new TypeError("Bun.serve() needs either routes or a fetch handler");
+    return { kind: "bun", options, routes, server };
+  }
+
+  /** The app's answer to `req`: from the route that matches, as in Bun, else from `fetch`. */
+  private answer({ options, routes, server }: BunHandler, req: Request): unknown {
+    const handler = matchRoute(routes, req) || options.fetch;
+    return handler ? handler.call(server, req, server) : new Response(null, { status: 404 });
+  }
+
   captureServe(options: unknown): unknown {
     const node = this.nodeName();
     const o = (options ?? {}) as ServeOptions;
-    if (typeof o.fetch !== "function") throw this.escape("Bun.serve routes", `${node}'s routes without a fetch handler (not hooked)`);
     if (this.handler !== null) throw new Error(`js(): node ${node} called Bun.serve twice`);
     const base = new URL(this.opened?.urls[node] ?? `http://${node}.tear.test`);
     const self = this;
@@ -973,9 +1014,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         return Promise.resolve();
       },
       reload(next: ServeOptions) {
-        if (self.handler?.server === server && typeof next.fetch === "function") {
-          self.handler = { kind: "bun", options: { ...(self.handler as { options: ServeOptions }).options, ...next }, server };
-        }
+        if (self.handler?.server === server) self.handler = current = self.bunHandler(next, server, current);
         return server;
       },
       requestIP: () => null,
@@ -995,12 +1034,17 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       subscriberCount: (topic: string) => self.topics.count(topic),
       ref() {},
       unref() {},
-      fetch: (req: Request) => o.fetch!.call(server, req, server),
+      fetch(req: Request) {
+        const { fetch } = current.options;
+        if (!fetch) throw new Error("fetch() requires the server to have a fetch handler");
+        return fetch.call(server, req, server);
+      },
       [Symbol.dispose]() {
         void server.stop();
       },
     };
-    this.handler = { kind: "bun", options: o, server };
+    let current = this.bunHandler(o, server);
+    this.handler = current;
     return server;
   }
 
@@ -1041,11 +1085,16 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   captureWsServer(server: WsServer): void {
+    if (server.options.verifyClient) throw this.refuseCheck("verifyClient");
     this.wsShimServers.push(server);
   }
 
   releaseWsServer(server: WsServer): void {
     this.wsShimServers = this.wsShimServers.filter((s) => s !== server);
+  }
+
+  refuseCheck(check: string): SystemFailure {
+    return this.escape("ws WebSocketServer", `${this.nodeName()}'s ${check} (not hooked: it would never check a client)`);
   }
 
   // -------------------------------------------------------------------------------------------
@@ -1193,7 +1242,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     switch (m.kind) {
       case "response": {
         const init = { status: m.status, headers: webHeaders(m.headers) };
-        if ("stream" in m) {
+        const empty = c.head || NULL_BODY.has(m.status);
+        if ("stream" in m && !empty) {
           c.state = "streaming";
           const stream = new ReadableStream<Uint8Array>({
             start: (controller) => {
@@ -1210,7 +1260,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         } else {
           c.state = "closed";
           c.detach?.();
-          c.resolve(new Response(NULL_BODY.has(m.status) ? null : bytesOf(m.body), init));
+          c.resolve(new Response("stream" in m || empty ? null : bytesOf(m.body), init));
         }
         return;
       }
@@ -1225,7 +1275,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         }
         return;
       case "reset": {
-        const err = new TypeError(`fetch failed: ${c.to} reset the connection (${m.reason})`);
+        const err = markFetchReset(new TypeError(`fetch failed: ${c.to} reset the connection (${m.reason})`));
         const was = c.state;
         c.state = "closed";
         c.detach?.();
@@ -1276,19 +1326,20 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const ran = await this.run(async () => {
       let res: unknown;
       if (handler.kind === "node") {
-        try {
-          res = await handler.server.handle(m.conn, req);
-        } catch (err) {
-          res = new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 });
-        }
+        res = await handler.server.handle(m.conn, req);
       } else {
         const { options, server } = handler;
         try {
-          res = await options.fetch!.call(server, req, server);
+          res = await this.answer(handler, req);
         } catch (err) {
-          res = options.error !== undefined ? await Promise.resolve(options.error.call(server, err)).catch(() => undefined) : undefined;
-          if (!(res instanceof Response)) res = new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 });
+          try {
+            res = await options.error?.call(server, err);
+          } catch {
+            // Answered below, as without `error`.
+          }
+          if (!(res instanceof Response)) return this.respond(s, new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 }));
         }
+        if (res instanceof Response) res = withCookies(req, res);
       }
       this.respond(s, res);
     });
@@ -1297,7 +1348,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   /**
    * A `ws-open` from a peer: a `ws` `WebSocketServer` takes it if one listens on its path, else
-   * `Bun.serve`'s fetch handler gets it as an upgrade request; `server.upgrade()` accepts it
+   * `Bun.serve`'s route or fetch handler gets it as an upgrade request; `server.upgrade()` accepts it
    * (`ws-accept`, then the `open` handler), and any other answer refuses it (a `reset`).
    */
   private async inboundWs(m: Extract<WireMessage, { kind: "ws-open" }>): Promise<void> {
@@ -1320,6 +1371,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const req = new Request(httpUrl, { method: "GET", headers, signal: abort.signal });
     const shim = this.wsShimServers.find((w) => w.accepts(new URL(httpUrl)));
     if (shim !== undefined) {
+      const check = shim.ownCheck();
+      if (check !== null) throw this.refuseCheck(check);
       await this.run(() => {
         const { handlers, bind } = wsServerHandlers();
         const ws = new TearServerWebSocket(this.wsPort, m.conn, m.from, undefined, handlers, this.topics, shim.pick(m.protocols, req));
@@ -1334,14 +1387,14 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       refuse(`${node} serves no WebSockets`);
       return;
     }
-    const { options, server } = handler;
+    const { options } = handler;
     const pending: PendingUpgrade = { conn: m.conn, from: m.from, protocols: m.protocols, upgraded: null, cancelled: false, abort };
     this.upgrades.set(req, pending);
     this.pendingUpgrades.set(m.conn, pending);
     const ran = await this.run(async () => {
       let res: unknown;
       try {
-        res = await options.fetch!.call(server, req, server);
+        res = await this.answer(handler, req);
       } catch (err) {
         res = err;
       } finally {

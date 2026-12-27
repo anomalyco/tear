@@ -739,6 +739,11 @@ export class ReplaySwitch {
     return this.held.some((h) => globMatch(h.from, from) && globMatch(h.to, to));
   }
 
+  /** Whether a held link keeps a message waiting. */
+  holdsMessages(): boolean {
+    return [...this.queues.values()].some((q) => q.length > 0 && this.isHeld(q[0]!.msg.from, q[0]!.msg.to));
+  }
+
   hold(from: string, to: string): void {
     if (!this.held.some((h) => h.from === from && h.to === to)) {
       this.held.push({ from, to });

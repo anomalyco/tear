@@ -4,14 +4,29 @@ import {
   type DefaultTestCommand,
   type HostTestFn,
   type PropTestFn,
+  type ReplayContext,
   type RunnableProperty,
   type RunnablePropertyInput,
   createPropTest,
+  replayCommandPath,
   testNameFilteredCommand,
 } from "../shared.ts";
 
-export function createBunPropTest(customTest: HostTestFn = bunTest as unknown as HostTestFn): PropTestFn {
-  return createPropTest(() => customTest, (name) => testNameFilteredCommand("bun test", name));
+export function createBunPropTest(
+  customTest: HostTestFn = bunTest as unknown as HostTestFn,
+  // `bun test` sets `Bun.main` to each test file as it runs it.
+  resolveTestFile: () => string | undefined = () => Bun.main,
+): PropTestFn {
+  return createPropTest(
+    () => customTest,
+    (name: string, ctx: ReplayContext) =>
+      testNameFilteredCommand(
+        // Without `./`, Bun takes the path as a filter that other files can match too.
+        ctx.testFile === undefined ? "bun test" : "bun test " + replayCommandPath(ctx.testFile, true),
+        name,
+      ),
+    resolveTestFile,
+  );
 }
 
 export const propTest: PropTestFn = createBunPropTest();

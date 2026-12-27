@@ -1,0 +1,213 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { browser, closeSharedBrowser } from "../src/index.ts";
+import { EPOCH, MS, harness, ok } from "./helpers.ts";
+
+afterAll(() => closeSharedBrowser());
+
+const TIMERS = `<!doctype html><body><script>
+const sink = window.opener || window.parent;
+if (sink === window) window.log = [];
+const say = (label) => sink.log.push(label + "@" + (Date.now() - 1767225600000));
+const timeout = (label, ms) => { setTimeout(() => say(label), ms); };
+const asyncTimeout = (label, ms) => {
+  setTimeout(async () => {
+    for (let i = 0; i < 100; i++) await null;
+    say(label);
+  }, ms);
+};
+const interval = (label, ms) => { const id = setInterval(() => { clearInterval(id); say(label); }, ms); };
+const task = (label, ms) => { void scheduler.postTask(() => say(label), { delay: ms }); };
+</script>`;
+
+const RELOAD = "reload the page";
+const OPEN_NAVIGATION_FIXTURE = "open navigation fixture";
+const NAVIGATION = `<script>
+window.log = JSON.parse(sessionStorage.getItem("timerLog") || "[]");
+log.push(location.pathname);
+sessionStorage.setItem("timerLog", JSON.stringify(log));
+</script>`;
+
+const host = browser<void, string, string[]>({
+  files: {
+    "index.html": TIMERS,
+    "child.html": TIMERS,
+    "before.html": TIMERS + NAVIGATION,
+    "after.html": TIMERS + NAVIGATION,
+    "response.txt": "ok",
+    "w.js": "onmessage = ({ data: [label, ms] }) => { setTimeout(() => postMessage(label), ms); };",
+  },
+  start: async (page) => {
+    await page.route("**/no-content", (route) => route.fulfill({ status: 204 }));
+  },
+  act: async (page, code) => {
+    if (code === RELOAD) await page.reload();
+    else if (code === OPEN_NAVIGATION_FIXTURE) await page.goto(new URL("/before.html", page.url()).href);
+    else await page.evaluate((c) => (0, eval)(c) as unknown, code);
+  },
+  observe: (page) => page.evaluate(() => (globalThis as unknown as { log: string[] }).log),
+});
+
+async function fire(older: string, newer: string, acts: number, setup: readonly string[] = []) {
+  const h = harness(host);
+  await h.open();
+  try {
+    for (const code of setup) ok(await h.act(code));
+    ok(await h.act(older));
+    await h.timers(EPOCH + 9n * MS);
+    // Each act pulses Chromium without advancing tear's clock. The older timers
+    // can reach their native deadline and be held before the newer ones do.
+    for (let i = 0; i < acts; i++) ok(await h.act("0"));
+    ok(await h.act(newer));
+    const r = await h.timers(EPOCH + 20n * MS);
+    return { log: await h.observe<string[]>(), nextTimerNs: r.nextTimerNs };
+  } finally {
+    await h.close();
+  }
+}
+
+async function expectPairs(pairs: readonly (readonly [older: string, newer: string])[], acts: number, setup?: readonly string[]) {
+  // Give each pair its own deadline so the test checks the tie without depending on
+  // how Chromium orders different timer APIs at the same deadline.
+  const older = pairs.map(([timer], i) => `${timer}("older ${i}", ${10 + i});`).join(" ");
+  const newer = pairs.map(([, timer], i) => `${timer}("newer ${i}", ${1 + i});`).join(" ");
+  expect(await fire(older, newer, acts, setup)).toEqual({
+    log: pairs.flatMap((_, i) => [`older ${i}@${10 + i}`, `newer ${i}@${10 + i}`]),
+    nextTimerNs: null,
+  });
+}
+
+describe("timers due in the same millisecond", () => {
+  for (const acts of [2, 40]) {
+    test(`timeouts, intervals and delayed tasks keep their order ${acts} acts apart`, async () => {
+      await expectPairs([
+        ["timeout", "timeout"],
+        ["timeout", "interval"],
+        ["interval", "timeout"],
+        ["interval", "interval"],
+        ["timeout", "task"],
+        ["task", "timeout"],
+        ["task", "task"],
+      ], acts);
+    }, 60_000);
+
+    test(`a timer's microtasks run before the next timer ${acts} acts apart`, async () => {
+      await expectPairs([["asyncTimeout", "timeout"]], acts);
+    }, 60_000);
+  }
+
+  test("page, frame and worker timers keep their order 40 acts apart", async () => {
+    await expectPairs([
+      ["timeout", "inFrame"],
+      ["inFrame", "timeout"],
+      ["inOther", "inFrame"],
+      ["timeout", "inWorker"],
+      ["inWorker", "timeout"],
+    ], 40, [
+      `Promise.all(["inFrame", "inOther"].map((name) => new Promise((resolve) => {
+        const frame = document.createElement("iframe");
+        frame.src = "/child.html";
+        frame.onload = () => { window[name] = frame.contentWindow.eval("timeout"); resolve(); };
+        document.body.append(frame);
+      })))`,
+      `const worker = new Worker("/w.js");
+      worker.onmessage = (e) => say(e.data);
+      window.inWorker = (label, ms) => worker.postMessage([label, ms]);`,
+    ]);
+  }, 150_000);
+
+  test("popup and opener timers keep their order 40 acts apart", async () => {
+    await expectPairs([["inPopup", "timeout"], ["timeout", "inPopup"]], 40, [
+      `new Promise((resolve) => {
+        const popup = window.open("/child.html");
+        popup.addEventListener("load", () => { window.inPopup = popup.eval("timeout"); resolve(); }, { once: true });
+      })`,
+    ]);
+  }, 150_000);
+
+  test("timers of a popup and its worker stay ahead of their reloaded opener's newer ones", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(`window.open("/child.html").addEventListener("load", (e) => e.currentTarget.eval(\`
+        timeout("older popup", 10);
+        const worker = new Worker("/w.js");
+        worker.onmessage = (e) => say(e.data);
+        worker.postMessage(["older worker", 11]);
+      \`), { once: true })`));
+      await h.timers(EPOCH + 9n * MS);
+      ok(await h.act(RELOAD));
+      ok(await h.act(`timeout("newer 0", 1); timeout("newer 1", 2);`));
+      const r = await h.timers(EPOCH + 20n * MS);
+      expect({ log: await h.observe<string[]>(), nextTimerNs: r.nextTimerNs }).toEqual({
+        log: ["older popup@10", "newer 0@10", "older worker@11", "newer 1@11"],
+        nextTimerNs: null,
+      });
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("older timers can clear and abort newer timers due at the same time", async () => {
+    const result = await fire(`
+      window.controller = new AbortController();
+      setTimeout(async () => { await null; clearTimeout(window.timeoutId); say("cleared timeout"); }, 10);
+      setTimeout(() => { clearInterval(window.intervalId); say("cleared interval"); }, 11);
+      setTimeout(() => { window.controller.abort(); say("aborted task"); }, 12);
+    `, `
+      window.timeoutId = setTimeout(() => say("stray timeout"), 1);
+      window.intervalId = setInterval(() => say("stray interval"), 2);
+      void scheduler.postTask(() => say("stray task"), { delay: 3, signal: window.controller.signal }).catch((e) => say(e.name));
+    `, 40);
+    expect(result).toEqual({
+      log: ["cleared timeout@10", "cleared interval@11", "aborted task@12", "AbortError@12"],
+      nextTimerNs: null,
+    });
+  }, 60_000);
+
+  for (const [navigate, destination] of [
+    ['location.href = "/after.html"', "/after.html"],
+    ["location.reload()", "/before.html"],
+  ] as const) {
+    test(`${navigate} leaves later held callbacks in the old document`, async () => {
+      for (const count of [50, 200, 200]) {
+        const result = await fire(`
+          const record = (entry) => {
+            const entries = JSON.parse(sessionStorage.getItem("timerLog"));
+            entries.push(entry);
+            sessionStorage.setItem("timerLog", JSON.stringify(entries));
+          };
+          setTimeout(async () => {
+            record("first");
+            for (let i = 0; i < 100; i++) await null;
+            ${navigate};
+          }, 10);
+          for (let i = 1; i < ${count}; i++) setTimeout(() => record("stray " + i), 10);
+        `, "0", 40, [OPEN_NAVIGATION_FIXTURE]);
+        expect(result).toEqual({ log: ["/before.html", "first", destination], nextTimerNs: null });
+      }
+    }, 60_000);
+  }
+
+  test("held callbacks resume when a navigation does not replace the document", async () => {
+    const result = await fire(`
+      setTimeout(() => { say("first"); location.href = "/no-content"; }, 10);
+      timeout("second", 10);
+      timeout("third", 10);
+    `, "0", 40);
+    expect(result).toEqual({ log: ["first@10", "second@10", "third@10"], nextTimerNs: null });
+  }, 60_000);
+
+  test("a native fetch started by a held callback completes after the batch", async () => {
+    const expected = Array.from({ length: 200 }, (_, i) => `timer ${i}`);
+    for (let run = 0; run < 3; run++) {
+      const result = await fire(`
+        setTimeout(() => {
+          log.push("timer 0");
+          void fetch("/response.txt").then((r) => r.text()).then((text) => log.push(text));
+        }, 10);
+        for (let i = 1; i < 200; i++) setTimeout(() => log.push("timer " + i), 10);
+      `, "0", 40);
+      expect(result).toEqual({ log: [...expected, "ok"], nextTimerNs: null });
+    }
+  }, 60_000);
+});

@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
 import { describe, expect, test } from "bun:test";
 import { ChoiceRng as SplitMix64, MASK64 } from "../src/core/prng.ts";
-import { ChoiceSource } from "../src/engine/source.ts";
+import { ChoiceSource, FilterRejectedError } from "../src/engine/source.ts";
 import { PlainTape } from "../src/engine/tape.ts";
 import {
   type CharsetName,
@@ -13,12 +14,31 @@ import {
 } from "../src/gen/char-table.ts";
 import { ChoiceAtom, SpanKind } from "../src/engine/atom.ts";
 import { PropertyFailureError } from "../src/engine/report.ts";
-import { canonicalValueKey } from "../src/gen/collections.ts";
+import { canonicalValueKey as keyInDraw } from "../src/gen/collections.ts";
 import { gen } from "../src/gen/combinators.ts";
 import { DBL_MAX, ExpBuckets, bitsToFloat64, float64ToBits } from "../src/gen/float64.ts";
 import { type Gen } from "../src/gen/gen-core.ts";
 import { property } from "../src/property.ts";
 import { sample } from "../src/sample.ts";
+
+const refIds = new Map<unknown, number>();
+/** Keys every value as if one draw had made them all. */
+const canonicalValueKey = (val: unknown) => keyInDraw(val, refIds);
+
+/** Draws two required collection elements, forcing each element's choice index on a replay tape. */
+function drawTwoByIndex<T>(g: Gen<T>, first: bigint, second: bigint): T {
+  const atoms = [first, second].flatMap((i) => [new ChoiceAtom(0n, 1n, 0n), new ChoiceAtom(i, 2n, 0n)]);
+  return g.draw(ChoiceSource.forReplay(new PlainTape(atoms, [])));
+}
+
+/** Two of these differ only in a private field, which Object.keys doesn't see. */
+class Id {
+  readonly kind = "id";
+  #n: number;
+  constructor(n: number) {
+    this.#n = n;
+  }
+}
 
 describe("Normative char_table equivalence", () => {
   test("matches pbt/spec/data/char_table.json segments and totals", () => {
@@ -287,6 +307,20 @@ describe("Core generators & combinators", () => {
     expect(mapGen.draw(ChoiceSource.forReplay(src2.output))).toEqual(mVal);
   });
 
+  test("gen.set and gen.map compare class instances and symbols by reference", () => {
+    const a = new Id(1);
+    const b = new Id(2);
+    const two = { minLength: 2, maxLength: 2 };
+
+    const ids = drawTwoByIndex(gen.set(gen.constantFrom(a, b), two), 0n, 1n);
+    expect(ids.size).toBe(2);
+
+    const x = Symbol("x");
+    const y = Symbol("x");
+    const bySymbol = drawTwoByIndex(gen.map(gen.constantFrom(x, y), gen.constant(0), two), 0n, 1n);
+    expect(bySymbol.size).toBe(2);
+  });
+
   test("gen.record defines every field as an own enumerable property, including __proto__", () => {
     const shape = {
       ["__proto__"]: gen.constant("polluted"),
@@ -334,6 +368,22 @@ describe("gen.uniqueArray and gen.dictionary", () => {
       expect(new Set(objs.map((o) => o.id)).size).toBe(objs.length);
       expect(byKey.draw(ChoiceSource.forReplay(src2.output))).toEqual(objs);
     }
+  });
+
+  test("gen.uniqueArray compares ArrayBuffers by their bytes", () => {
+    const bytes = (xs: number[]) => new Uint8Array(xs).buffer;
+    const two = { minLength: 2, maxLength: 2 };
+    // Without padding, both would be "123" in hex.
+    const a = bytes([1, 35]);
+    const b = bytes([18, 3]);
+    const same = bytes([1, 35]);
+
+    const kept = drawTwoByIndex(gen.uniqueArray(gen.constantFrom(a, b), two), 0n, 1n);
+    expect(kept.map((buffer) => [...new Uint8Array(buffer)])).toEqual([[1, 35], [18, 3]]);
+
+    expect(() => drawTwoByIndex(gen.uniqueArray(gen.constantFrom(a, same), two), 0n, 1n)).toThrow(
+      FilterRejectedError,
+    );
   });
 
   test("gen.dictionary builds open-keyed objects and replays deterministically", () => {
@@ -736,6 +786,50 @@ describe("gen.date and gen.url", () => {
     expect(canonicalValueKey(new DataView(Uint8Array.from([1]).buffer))).not.toBe(
       canonicalValueKey(new DataView(Uint8Array.from([2]).buffer)),
     );
+  });
+
+  test("canonicalValueKey compares plain objects by value and other values by reference", () => {
+    const a = new Id(1);
+    const b = new Id(1);
+    expect(canonicalValueKey(a)).toBe(canonicalValueKey(a));
+    expect(canonicalValueKey(a)).not.toBe(canonicalValueKey(b));
+
+    const f1 = (x: number) => x + 1;
+    const f2 = (x: number) => x + 1;
+    expect(String(f1)).toBe(String(f2));
+    expect(canonicalValueKey(f1)).toBe(canonicalValueKey(f1));
+    expect(canonicalValueKey(f1)).not.toBe(canonicalValueKey(f2));
+
+    expect(canonicalValueKey({ a: 1, b: [2, { c: 3 }] })).toBe(
+      canonicalValueKey({ b: [2, { c: 3 }], a: 1 }),
+    );
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, {
+      a: 1,
+      b: [2],
+    });
+    const vmLiteral: unknown = runInNewContext("({ a: 1, b: [2] })");
+    const vmBuffer: unknown = runInNewContext("new ArrayBuffer(1)");
+    expect(canonicalValueKey(vmBuffer)).toBe(canonicalValueKey(new ArrayBuffer(1)));
+    class NoCopy extends ArrayBuffer {
+      static override get [Symbol.species](): never {
+        throw new Error("compared by copying");
+      }
+    }
+    expect(canonicalValueKey(new NoCopy(1))).toBe(canonicalValueKey(new ArrayBuffer(1)));
+    const detached = new ArrayBuffer(1);
+    structuredClone(detached, { transfer: [detached] });
+    expect(canonicalValueKey(detached)).toBe(canonicalValueKey(detached));
+    expect(canonicalValueKey({ a: 1, [Symbol.toStringTag]: "ArrayBuffer" })).toBe(canonicalValueKey({ a: 1 }));
+    expect(canonicalValueKey({ a: 1, b: [2] })).toBe(canonicalValueKey(nullProto));
+    expect(canonicalValueKey(nullProto)).toBe(canonicalValueKey(vmLiteral));
+
+    expect(canonicalValueKey({ id: a })).toBe(canonicalValueKey({ id: a }));
+    expect(canonicalValueKey({ id: a })).not.toBe(canonicalValueKey({ id: b }));
+
+    expect(canonicalValueKey(Symbol.for("tear-canonical-value-key"))).toBe(
+      canonicalValueKey(Symbol.for("tear-canonical-value-key")),
+    );
+    expect(canonicalValueKey(Symbol("x"))).not.toBe(canonicalValueKey(Symbol("x")));
   });
 
   test("gen.set and gen.map keep distinct Dates and URLs", () => {

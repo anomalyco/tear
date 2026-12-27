@@ -21,7 +21,10 @@ import {
   TEAR_SHM_OFFSETS,
   openTearShm,
   resetTearShmCache,
+  tearShm,
 } from "../src/system/index.ts";
+import { host, serveTestsOn } from "../src/index.ts";
+import { T0, act, close, fromLines, open, replies } from "./wire.ts";
 
 const T = TEAR_EPOCH_NS;
 const SEC = 1_000_000_000n;
@@ -117,6 +120,40 @@ describe("Phase 2A Effect Fixes (T06, T55, T81) & TEAR_SHM Watch", () => {
     const c2 = await d.handle(5, { op: "close" });
     expect(c2.ok).toBe(true);
     expect(finalized).toEqual([]);
+  });
+
+  test("a virtual clock move across two hosts only moves Ring 1's clock forward, to its target", async () => {
+    const shmPath = makeShmFile();
+    process.env["TEAR_SHM_PATH"] = shmPath;
+    resetTearShmCache();
+    const writes: bigint[] = [];
+    const shm = tearShm()!;
+    const write = shm.writeRealtimeNs.bind(shm);
+    shm.writeRealtimeNs = (ns) => {
+      writes.push(ns);
+      write(ns);
+    };
+    const moved: bigint[][] = [];
+    const app = (delays: number[]) =>
+      host<null, string, null>({
+        clock: "virtual",
+        open: () => {
+          for (const d of delays) setTimeout(() => {}, d);
+          return null;
+        },
+        async act(_app, _action, ctx) {
+          const from = writes.length;
+          await ctx.clock!.advanceMs(20);
+          moved.push(writes.slice(from).map((ns) => (ns - T0) / 1_000_000n));
+          return null;
+        },
+      });
+    const t = { kind: "tear-test", id: "shm-move", hosts: { a: app([5, 15]), b: app([10]) }, choices: () => [], act: (w: any, a: string) => w.hosts.a.send(a) };
+    const frames: string[] = [];
+    await serveTestsOn([t as never], fromLines([open(1), act(2, "go"), close(3)]), (f) => frames.push(f));
+    expect(replies(frames).map((r) => r.ok)).toEqual([true, true, true]);
+    expect(moved.map((m) => [...new Set(m)])).toEqual([[5n, 10n, 15n, 20n]]);
+    expect(moved[0]).toEqual([...moved[0]!].sort((x, y) => Number(x - y)));
   });
 
   test("TEAR_SHM helper reads/writes exact tear_shm.h offsets and pure effect() catches cnt_main_realtime_clock / cnt_main_rand deltas", async () => {
@@ -326,5 +363,25 @@ console.log(JSON.stringify({
       { date: t0Ms + 2000, origin: t0Ms },
       { date: t0Ms + 3000, origin: t0Ms },
     ]);
+  });
+
+  test("raw.warmDate() does not call app-patched Date.prototype.valueOf or Symbol.toPrimitive", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tear-warm-date-"));
+    dirs.push(dir);
+    const probe = join(dir, "probe.ts");
+    writeFileSync(
+      probe,
+      `
+import { raw } from ${JSON.stringify(join(import.meta.dir, "../src/system/raw.ts"))};
+let calls = 0;
+Object.defineProperty(Date.prototype, "valueOf", { value: () => { calls += 1; return 0; }, configurable: true, writable: true });
+Object.defineProperty(Date.prototype, Symbol.toPrimitive, { value: () => { calls += 1; return 0; }, configurable: true, writable: true });
+raw.warmDate();
+console.log(JSON.stringify({ calls }));
+`,
+    );
+    const proc = Bun.spawnSync([process.execPath, probe], { stdout: "pipe", stderr: "pipe" });
+    expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+    expect(JSON.parse(proc.stdout.toString().trim())).toEqual({ calls: 0 });
   });
 });

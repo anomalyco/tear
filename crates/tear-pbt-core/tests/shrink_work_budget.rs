@@ -1,9 +1,35 @@
-//! Shrink work budget: duplicate-heavy tapes must not cause unbounded candidate work.
+//! Work and memory bounds for the plain shrinker.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use tear_pbt_core::shrink::{shrink_plain, CandidateOutcome, ShrinkConfig};
 use tear_pbt_core::{ChoiceAtom, FailureOrigin, PlainTape, Span, SpanKind};
+
+thread_local! {
+    // Other tests in this binary can allocate on their own threads.
+    static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct LiveBytesAllocator;
+
+// SAFETY: Each operation forwards the original pointer, layout and size to System.
+// The counter uses a const-initialized Cell and never allocates or panics on overflow.
+unsafe impl GlobalAlloc for LiveBytesAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = LIVE_BYTES.try_with(|live| live.set(live.get().wrapping_add(layout.size())));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = LIVE_BYTES.try_with(|live| live.set(live.get().wrapping_sub(layout.size())));
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: LiveBytesAllocator = LiveBytesAllocator;
 
 fn constant_collection(n: usize) -> PlainTape {
     let atom = ChoiceAtom::new(7, 10, 7);
@@ -176,4 +202,43 @@ fn duplicate_budget_stops_a_session_before_the_trial_cap() {
     assert_eq!(res.duplicates, 40);
     assert_eq!(res.trials, 1);
     assert!(res.trials < 4);
+}
+
+#[test]
+fn seen_candidates_do_not_retain_their_tapes() {
+    let n = 1_000;
+    let origin = FailureOrigin::new("prop", "assert", "fail");
+    let other = FailureOrigin::new("prop", "assert", "other");
+    let cfg = ShrinkConfig::default();
+    let mut live = Vec::with_capacity(cfg.max_trials);
+    let res = shrink_plain(
+        PlainTape::new(vec![ChoiceAtom::new(1_000, 0, 0); n], Vec::new()),
+        (),
+        &origin,
+        cfg,
+        |cand| {
+            live.push(LIVE_BYTES.get());
+            // Each effective tape is distinct from every proposed candidate.
+            let mut effective_tape = cand.clone();
+            effective_tape.atoms.push(ChoiceAtom::new(0, 1, 0));
+            if live.len().is_multiple_of(2) {
+                CandidateOutcome::NonFailing { effective_tape }
+            } else {
+                CandidateOutcome::Failed {
+                    origin: other.clone(),
+                    effective_tape,
+                    value: (),
+                }
+            }
+        },
+    );
+    assert_eq!(res.trials, 200);
+    // Start after the first secondary bug has been harvested.
+    let growth = live[res.trials - 1].saturating_sub(live[1]);
+    let tape_bytes = n * std::mem::size_of::<ChoiceAtom>();
+    assert!(
+        growth < tape_bytes,
+        "{} candidates of {tape_bytes} bytes left {growth} more bytes live",
+        res.trials
+    );
 }

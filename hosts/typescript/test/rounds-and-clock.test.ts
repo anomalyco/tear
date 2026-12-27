@@ -98,6 +98,30 @@ describe('clock: "virtual"', () => {
     expect(got[4]!.nowNs).toBe(T0 + 300_000_000_000n);
   });
 
+  test("relative moves queued in one act start at the previous endpoint", async () => {
+    const fired: number[] = [];
+    const app = host<VirtualHostClock, string, null>({
+      clock: "virtual",
+      open: (ctx) => ctx.clock!,
+      async act(clock) {
+        setTimeout(() => fired.push(clock.nowMs() - MS0), 11);
+        await Promise.all([clock.advanceMs(5), clock.advanceMs(7)]);
+        return null;
+      },
+    });
+    const spec: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "queued-moves",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) { w.hosts.app.send(action); },
+    };
+    const got = await run([spec], [open(1), act(2, "go"), settle(3), close(4)]);
+    expect(got[1]!.ok).toBe(true);
+    expect(got[1]!.nowNs).toBe(T0 + 12_000_000n);
+    expect(fired).toEqual([11]);
+  });
+
   test("0 ms timers and setImmediate drain within a request", async () => {
     const seen: string[] = [];
     const t = virtual({
@@ -290,6 +314,79 @@ describe('clock: "virtual"', () => {
     const failed = got.filter((r) => r.id === 2 || r.id === 3).map(outcome).filter((o) => typeof o === "object" && o !== null && "error" in o);
     expect(failed.length).toBeGreaterThan(0);
     for (const failure of failed) expect(failure).toMatchObject({ error: { kind: "defect", message: "nobody handled this" } });
+  });
+});
+
+const hostsWithTimers = async (timers: Record<string, (fire: (label: string) => void) => void>) => {
+  const fired: string[] = [];
+  const hosts = Object.fromEntries(
+    Object.entries(timers).map(([name, arm]) => [
+      name,
+      host<null, string, null>({
+        clock: "virtual",
+        open: () => {
+          arm((label) => fired.push(label + " at " + (Date.now() - MS0)));
+          return null;
+        },
+        act: () => null,
+      }),
+    ]),
+  );
+  const t: Test<string, undefined, typeof hosts> = {
+    kind: "tear-test",
+    id: "shared-clock",
+    hosts,
+    choices: () => [],
+    act(w) {
+      w.env.advance(20);
+    },
+  };
+  const got = await run([t], [open(1), act(2, "go"), close(3)]);
+  expect(got.map((r) => r.ok)).toEqual([true, true, true]);
+  return fired;
+};
+
+describe('clock: "virtual" on several hosts', () => {
+  test("env.advance fires the hosts' timers in due order, equal ones in host order", async () => {
+    const fired = await hostsWithTimers({
+      a: (fire) => {
+        setTimeout(() => fire("a5"), 5);
+        setTimeout(() => fire("a15"), 15);
+      },
+      b: (fire) => {
+        setTimeout(() => fire("b10"), 10);
+        setTimeout(() => fire("b15"), 15);
+      },
+    });
+    expect(fired).toEqual(["a5 at 5", "b10 at 10", "a15 at 15", "b15 at 15"]);
+  });
+
+  test("env.advance fires a timer a timer set before the other host's later ones", async () => {
+    const fired = await hostsWithTimers({
+      a: (fire) => {
+        setTimeout(() => fire("a12"), 12);
+      },
+      b: (fire) => {
+        setTimeout(() => {
+          fire("b4");
+          setTimeout(() => fire("b8"), 4);
+          setTimeout(() => fire("b16"), 12);
+        }, 4);
+      },
+    });
+    expect(fired).toEqual(["b4 at 4", "b8 at 8", "a12 at 12", "b16 at 16"]);
+  });
+
+  test("a timer set inside a host's timer belongs to that host", async () => {
+    const fired = await hostsWithTimers({
+      a: (fire) => {
+        setTimeout(() => setTimeout(() => fire("a10"), 5), 5);
+      },
+      b: (fire) => {
+        setTimeout(() => fire("b10"), 10);
+      },
+    });
+    expect(fired).toEqual(["a10 at 10", "b10 at 10"]);
   });
 });
 

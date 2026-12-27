@@ -4,9 +4,12 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::parse::Parser;
 use syn::spanned::Spanned;
-use syn::{Error, FnArg, ItemFn, LitBool, LitInt, LitStr, Pat, PatType, Result, Type};
+use syn::{
+    AttrStyle, Attribute, Error, FnArg, ItemFn, LitBool, LitInt, LitStr, Pat, PatType, Result, Type,
+};
 
 struct TestAttrArgs {
     profile: Option<LitStr>,
@@ -110,9 +113,14 @@ fn build_attr_defaults_expr(cfg: &TestAttrArgs, fn_name: &syn::Ident) -> TokenSt
     let filter_expr = quote! {
         ::tear_pbt::runner::derive_test_id(::core::module_path!(), ::core::stringify!(#fn_name))
     };
+    // The test id names the failure file and the replay token's identity, and leaves out a raw
+    // identifier's `r#`; the filter keeps it, as libtest names the test.
+    let unraw_name = fn_name.unraw().to_string();
     let test_id = match &cfg.id {
         Some(id_lit) => quote!(::core::option::Option::Some(::std::string::String::from(#id_lit))),
-        None => quote!(::core::option::Option::Some(#filter_expr)),
+        None => quote!(::core::option::Option::Some(
+            ::tear_pbt::runner::derive_test_id(::core::module_path!(), #unraw_name)
+        )),
     };
     let prof = match &cfg.profile {
         Some(p) => quote!(::core::option::Option::Some(::std::string::String::from(#p))),
@@ -199,7 +207,12 @@ pub fn expand_test_attr(attr: TokenStream, func: ItemFn) -> Result<TokenStream> 
     let defs_expr = build_attr_defaults_expr(&cfg, fn_name_for_defs);
 
     let vis = &func.vis;
-    let attrs = &func.attrs;
+    // syn keeps a body's inner attributes (`#![allow(...)]`) in `func.attrs`; they go back at the
+    // top of the generated function's body, where an inner attribute is allowed.
+    let (inner_attrs, attrs): (Vec<&Attribute>, Vec<&Attribute>) = func
+        .attrs
+        .iter()
+        .partition(|a| matches!(a.style, AttrStyle::Inner(_)));
     let fn_name = &func.sig.ident;
     let ret = &func.sig.output;
     let block = &func.block;
@@ -250,6 +263,7 @@ pub fn expand_test_attr(attr: TokenStream, func: ItemFn) -> Result<TokenStream> 
             #[::core::prelude::v1::test]
             #(#attrs)*
             #vis fn #fn_name() #ret {
+                #(#inner_attrs)*
                 ::tear_pbt::runner::with_attr_defaults(#defs_expr, || {
                     #body
                 })
@@ -301,6 +315,7 @@ pub fn expand_test_attr(attr: TokenStream, func: ItemFn) -> Result<TokenStream> 
         #[::core::prelude::v1::test]
         #(#attrs)*
         #vis fn #fn_name() {
+            #(#inner_attrs)*
             ::tear_pbt::runner::with_attr_defaults(#defs_expr, || {
                 ::tear_pbt::property(#gen_expr, |#cx_binding: &mut ::tear_pbt::PropCx<'_>, #arg_sig| #ret {
                     #(#destructure)*
@@ -400,6 +415,64 @@ mod tests {
                 .expect_err("signature must be rejected")
                 .to_string();
             assert!(err.contains(expected), "{src}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_raw_identifier_keeps_its_r_hash_in_the_filter_but_not_in_the_test_id() {
+        let func: ItemFn = syn::parse_str("fn r#match(x: u8) {}").expect("valid fn");
+        let expanded = expand_test_attr(TokenStream::new(), func)
+            .expect("expands")
+            .to_string();
+        // Each field's expression runs up to the next field.
+        let between = |from: &str, to: &str| {
+            let start = expanded
+                .find(from)
+                .unwrap_or_else(|| panic!("no {from} in: {expanded}"));
+            let len = expanded[start..].find(to).expect("the next field");
+            expanded[start..start + len].to_owned()
+        };
+        // libtest names the test `r#match`, so `cargo test r#match -- --exact` runs it.
+        assert!(
+            between("test_filter :", "package :").contains("stringify ! (r#match)"),
+            "{expanded}"
+        );
+        // The test id names the failure file and the token's identity, as before: `match`.
+        assert!(
+            between("test_id :", "test_filter :").contains("\"match\""),
+            "{expanded}"
+        );
+    }
+
+    #[test]
+    fn keeps_a_body_inner_attribute_inside_the_generated_function() {
+        for src in [
+            "fn with_args(x: u8) { #![allow(unused_variables)] let y = x; }",
+            "fn with_cx(cx: &mut PropCx<'_>, x: u8) { #![allow(unused_variables)] let y = x; }",
+            "async fn with_async(x: u8) { #![allow(unused_variables)] let y = x; }",
+            "fn without_args() { #![allow(unused_variables)] let y = 1; }",
+        ] {
+            let func: ItemFn = syn::parse_str(src).expect("valid fn");
+            let expanded = expand_test_attr(TokenStream::new(), func).expect("expands");
+            // An inner attribute emitted among the outer ones doesn't parse as a function.
+            let generated: ItemFn = syn::parse2(expanded.clone())
+                .unwrap_or_else(|e| panic!("{src}: the expansion must parse ({e}): {expanded}"));
+            let inner: Vec<String> = generated
+                .attrs
+                .iter()
+                .filter(|a| matches!(a.style, syn::AttrStyle::Inner(_)))
+                .map(|a| {
+                    a.path()
+                        .get_ident()
+                        .map(ToString::to_string)
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(
+                inner,
+                ["allow"],
+                "{src}: the body's inner attribute is kept: {expanded}"
+            );
         }
     }
 }

@@ -42,4 +42,11 @@ describe("decodeOpenCallBody", () => {
     expect(decodeOpenCallBody(JSON_TYPE, bytes("not json"))).toBe("not json");
     expect(decodeOpenCallBody(JSON_TYPE, bytes("pong ☃"))).toBe("pong ☃");
   });
+
+  test("a leading UTF-8 BOM stays in text and makes JSON its UTF-8 string, as Rust does", () => {
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]);
+    expect(decodeOpenCallBody("text/plain", bom)).toBe("\uFEFFa");
+    const json = new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('{"a":1}')]);
+    expect(decodeOpenCallBody(JSON_TYPE, json)).toBe('\uFEFF{"a":1}');
+  });
 });
