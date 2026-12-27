@@ -3604,9 +3604,16 @@ function virtualTimerPromise(
   value: unknown,
   options?: { signal?: AbortSignal; ref?: boolean },
 ): Promise<unknown> {
+  let validated: ReturnType<typeof promiseTimerOptions>;
+  try {
+    validated = promiseTimerOptions(options);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  const { signal, ref } = validated;
+  // Reading the abort state can throw synchronously, before the timer promise exists.
+  if (signal?.aborted) return Promise.reject(makeTimerAbortError(signal));
   return new Promise((resolve, reject) => {
-    const { signal, ref } = promiseTimerOptions(options);
-    if (signal?.aborted) throw makeTimerAbortError(signal);
     let settled = false;
     const onAbort = () => {
       if (settled) return;

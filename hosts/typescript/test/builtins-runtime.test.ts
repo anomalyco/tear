@@ -158,6 +158,7 @@ for (const [name, runtime] of [
           [null, "options"], [[], "options"], [1, "options"],
           [{ signal: null, ref: 7 }, "options.signal"], [{ signal: "no" }, "options.signal"],
           [{ signal: AbortSignal.abort(), ref: 0 }, "options.ref"], [{ ref: null }, "options.ref"],
+          [{ signal: AbortSignal.prototype, ref: 0 }, "options.ref"],
         ];
         await rt.run("a", () => {
           // Use the public entry points: the custom promisify hooks do not share the native function.
@@ -185,6 +186,23 @@ for (const [name, runtime] of [
       } finally {
         rt.uninstall();
       }
+    });
+
+    test("promise timers throw synchronously when reading the abort state throws", async () => {
+      const error = new Error("signal getter");
+      expect(await play((log) => {
+        for (const signal of [
+          { get aborted(): boolean { throw error; } },
+          { aborted: true, get reason(): unknown { throw error; } },
+        ]) {
+          try {
+            void timersPromises.setTimeout(5, null, { signal: signal as AbortSignal })
+              .catch(() => log("rejected"));
+          } catch (caught) {
+            log(caught === error ? "threw original error" : "threw different error");
+          }
+        }
+      })).toEqual(["0: threw original error", "0: threw original error"]);
     });
 
     test("promise timers preserve valid signals and clean up a failed listener registration", async () => {
