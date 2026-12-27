@@ -10,6 +10,15 @@ export function isFetchReset(err: unknown): boolean {
   return typeof err === "object" && err !== null && resets.has(err);
 }
 
+/** The shape of undici's error for a peer that closes its connection. */
+class SocketError extends Error {
+  readonly code = "UND_ERR_SOCKET";
+  constructor() {
+    super("other side closed");
+    this.name = "SocketError";
+  }
+}
+
 /**
  * The error a switch `fetch` fails with when its peer resets the connection: tear's message, with
  * the code the engine's own `fetch` gives for a lost connection (undici puts it on `cause`, Bun on
@@ -17,6 +26,6 @@ export function isFetchReset(err: unknown): boolean {
  */
 export function fetchResetError(message: string, engine: "bun" | "node"): TypeError {
   if (engine === "bun") return markFetchReset(Object.assign(new TypeError(message), { code: "ECONNRESET" }));
-  const cause = Object.assign(new Error("other side closed"), { name: "SocketError", code: "UND_ERR_SOCKET" });
+  const cause = new SocketError();
   return markFetchReset(new TypeError(message, { cause }));
 }

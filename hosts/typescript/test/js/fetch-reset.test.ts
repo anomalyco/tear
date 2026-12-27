@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { NODE, T, URLS, msg, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
 
 const FETCH_RESET = join(import.meta.dir, "fixtures", "fetch-reset.ts");
-for (const [engine, bin, spawn] of [["node", NODE, spawnNodeHost], ["bun", process.execPath, spawnHost]] as const) {
+for (const [engine, bin, spawn] of [["node", NODE, spawnNodeHost], ["bun", "bun", spawnHost]] as const) {
   test(`${engine}: a fetch whose peer resets the connection fails with the engine's error code (#314)`, async () => {
     const native = JSON.parse(execFileSync(bin, [FETCH_RESET, "native"], { encoding: "utf8" }));
     const h = spawn(FETCH_RESET);

@@ -5,7 +5,7 @@
 const shape = (e: any) => ({
   name: e?.name,
   code: e?.code ?? null,
-  cause: e?.cause === undefined ? null : { name: e.cause.name, code: e.cause.code ?? null, message: e.cause.message },
+  cause: e?.cause === undefined ? null : { name: e.cause.name, constructorName: e.cause.constructor.name, code: e.cause.code ?? null, message: e.cause.message },
 });
 
 function arm(base: string, seen: Record<string, unknown>): void {
