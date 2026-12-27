@@ -9,6 +9,7 @@
  * `bufferedAmount` is always 0.
  */
 import { EventEmitter } from "node:events";
+import type { incoming } from "./node-http.ts";
 import { SystemFailure } from "../system/contract.ts";
 import { isBunRuntime } from "../system/hooks.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
@@ -734,7 +735,8 @@ export class WsSocket extends EventEmitter {
 export interface WsServerHost {
   captureWsServer(server: WsServer): void;
   releaseWsServer(server: WsServer): void;
-  /** The failure of a node whose app decides who connects in `check`, which never runs here. */
+  handleWsUpgrade(server: WsServer, args: unknown[]): void;
+  /** The failure of a node whose app uses a connection check that cannot run here. */
   refuseCheck(check: string): Error;
 }
 
@@ -768,10 +770,53 @@ export class WsServer extends EventEmitter {
 
   /** The app's own say in who connects, if it has one. The server would accept without asking it. */
   ownCheck(): string | null {
-    if (this.options.verifyClient) return "verifyClient";
+    if (this.options.verifyClient && typeof this.options.verifyClient !== "function") return "verifyClient";
     for (const name of ["shouldHandle", "handleUpgrade"]) if (Object.hasOwn(this, name)) return `own ${name}()`;
     const server = this.options.server;
     return this.options.noServer || (server instanceof EventEmitter && server.listenerCount("upgrade") > 0) ? "upgrade listener" : null;
+  }
+
+  /** Ask the app before creating a socket. Like ws, a two-argument verifier uses its callback. */
+  verify(req: ReturnType<typeof incoming>, decide: (accepted: boolean, status?: number) => void, fail: (err: unknown) => void): void {
+    const verify = this.options.verifyClient;
+    if (!verify) return decide(true);
+    if (typeof verify !== "function") throw this.host!.refuseCheck("verifyClient");
+    const info = {
+      origin: (req.headers as Record<string, unknown>).origin,
+      secure: Boolean((req.socket as { encrypted?: boolean; authorized?: boolean }).encrypted || (req.socket as { authorized?: boolean }).authorized),
+      req,
+    };
+    const thenable = (value: unknown): value is PromiseLike<unknown> =>
+      value !== null && (typeof value === "object" || typeof value === "function") && typeof (value as PromiseLike<unknown>).then === "function";
+    if (verify.length !== 2) {
+      const accepted = verify.call(this.options, info);
+      if (thenable(accepted)) {
+        Promise.resolve(accepted).catch(() => {});
+        throw this.host!.refuseCheck("verifyClient returning a promise (use the callback form)");
+      }
+      return decide(Boolean(accepted));
+    }
+    // A synchronous callback cannot publish an acceptance before the verifier itself returns.
+    // Also consume a returned promise's rejection (async callbacks are common).
+    let returned = false;
+    let result: { accepted: boolean; status?: number } | undefined;
+    const flush = () => {
+      if (returned && result !== undefined) decide(result.accepted, result.status);
+    };
+    const out = verify.call(this.options, info, (accepted: unknown, status?: number) => {
+      if (result !== undefined) return;
+      result = { accepted: Boolean(accepted), status };
+      if (returned) {
+        try {
+          flush();
+        } catch (err) {
+          fail(err);
+        }
+      }
+    });
+    if (thenable(out)) Promise.resolve(out).catch(fail);
+    returned = true;
+    flush();
   }
 
   /** The protocol the server picks from the client's offer. */
@@ -783,11 +828,13 @@ export class WsServer extends EventEmitter {
   }
 
   /** An accepted connection: wraps it and emits `connection`. */
-  connected(ws: TearServerWebSocket, req: unknown): WsSocket {
+  connected(ws: TearServerWebSocket, req: unknown, callback?: (socket: WsSocket, req: unknown) => void, bind?: (socket: WsSocket) => void): WsSocket {
     const socket = new WsSocket({ server: ws });
     this.clients.add(socket);
     socket.on("close", () => this.clients.delete(socket));
-    this.emit("connection", socket, req);
+    bind?.(socket);
+    if (callback === undefined) this.emit("connection", socket, req);
+    else callback(socket, req);
     return socket;
   }
 
@@ -803,8 +850,8 @@ export class WsServer extends EventEmitter {
     });
   }
 
-  handleUpgrade(): void {
-    throw this.host!.refuseCheck("handleUpgrade()");
+  handleUpgrade(...args: unknown[]): void {
+    this.host!.handleWsUpgrade(this, args);
   }
 }
 

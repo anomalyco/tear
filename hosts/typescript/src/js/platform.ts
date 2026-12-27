@@ -25,6 +25,7 @@ import { type BunRoute, bunRoutes, matchRoute, withCookies } from "./bun-routes.
 import { webFetch } from "./web-fetch.ts";
 import { type HttpPort, TearHttpServer, clientRequest, incoming } from "./node-http.ts";
 import { builtins } from "../builtins/runtime.ts";
+import { nodeUpgrade } from "./node-upgrade.ts";
 import {
   type BunWebSocketHandlers,
   type WsPort,
@@ -291,8 +292,10 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   private readonly upgrades = new WeakMap<Request, PendingUpgrade>();
   /** Upgrades the fetch handler hasn't answered yet, by connection. */
   private readonly pendingUpgrades = new Map<string, PendingUpgrade>();
+  private readonly pendingWsChecks = new Map<string, { server: WsServer; refuse: (reason: string) => void; cancel: (silent?: boolean) => void }>();
   private topics = new Topics();
   private wsShimServers: WsServer[] = [];
+  private manualUpgrade: { upgrade: ReturnType<typeof nodeUpgrade>; accept: (selected: ReturnType<ReturnType<typeof nodeUpgrade>["choose"]>) => void } | null = null;
   /** Connections this node closed: messages crossing the close are dropped. */
   private readonly closedConns = new Set<string>();
   private checkFailures: SystemFailure[] = [];
@@ -615,6 +618,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       } else if (item.kind === "ws-open") {
         await this.cancelUpgrade(item.conn);
         await this.inboundWs(item);
+      } else if ((item.kind === "reset" || item.kind === "ws-close") && this.pendingWsChecks.has(item.conn)) {
+        this.closedConns.add(item.conn);
+        await this.cancelUpgrade(item.conn);
       } else if (item.kind === "reset" && this.pendingUpgrades.has(item.conn)) {
         // The peer went away (a restart's cut) while the fetch handler was deciding: drop its answer.
         await this.cancelUpgrade(item.conn);
@@ -739,6 +745,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     // Silently: the app's code doesn't run once the trial is over, so no abort listener either.
     for (const p of this.pendingUpgrades.values()) p.cancelled = true;
     this.pendingUpgrades.clear();
+    for (const pending of this.pendingWsChecks.values()) pending.cancel(true);
+    this.pendingWsChecks.clear();
+    this.manualUpgrade = null;
     this.topics = new Topics();
     this.wsShimServers = [];
     this.closedConns.clear();
@@ -1085,12 +1094,23 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   captureWsServer(server: WsServer): void {
-    if (server.options.verifyClient) throw this.refuseCheck("verifyClient");
+    if (server.options.verifyClient && typeof server.options.verifyClient !== "function") throw this.refuseCheck("verifyClient");
     this.wsShimServers.push(server);
   }
 
   releaseWsServer(server: WsServer): void {
     this.wsShimServers = this.wsShimServers.filter((s) => s !== server);
+    for (const [conn, pending] of this.pendingWsChecks) {
+      if (pending.server !== server) continue;
+      this.pendingWsChecks.delete(conn);
+      pending.refuse(`${this.nodeName()} closed during verification`);
+    }
+  }
+
+  handleWsUpgrade(server: WsServer, args: unknown[]): void {
+    if (this.manualUpgrade === null) throw this.refuseCheck("handleUpgrade() outside an active noServer upgrade");
+    if (!server.options.noServer || !this.wsShimServers.includes(server)) this.manualUpgrade.upgrade.invalidate("handleUpgrade() on an unavailable noServer WebSocketServer");
+    this.manualUpgrade.accept(this.manualUpgrade.upgrade.choose(server, args));
   }
 
   refuseCheck(check: string): SystemFailure {
@@ -1368,7 +1388,89 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       host: parsedUrl.host,
     };
     if (m.protocols.length > 0) headers["sec-websocket-protocol"] = m.protocols.join(", ");
-    const shim = this.wsShimServers.find((w) => w.accepts(parsedUrl));
+    const handlerForUpgrade = this.handler;
+    if (handlerForUpgrade?.kind === "node" && handlerForUpgrade.server.listenerCount("upgrade") > 0) {
+      const server = handlerForUpgrade.server;
+      // An attached ws server would upgrade automatically alongside the app's listener.
+      // Until ordering and collisions are faithfully modeled, refuse that combination.
+      if (this.wsShimServers.some((w) => !w.options.noServer) || server.listenerCount("upgrade") !== 1)
+        throw this.refuseCheck("upgrade listener");
+      // The request and raw socket share a lifetime (destroying the incoming request denies the upgrade).
+      let upgrade: ReturnType<typeof nodeUpgrade>;
+      const req = incoming({ method: "GET", url: parsedUrl.pathname + parsedUrl.search, headers: new Headers(headers) }, () => { if (!req.readableEnded || !req.complete) upgrade.socket.destroy(); });
+      req.complete = true;
+      req.push(null);
+      upgrade = nodeUpgrade(req, server.module === "node:https", (check) => this.refuseCheck(check));
+      await this.run(() => {
+        let answered = false;
+        const accept = (selected: ReturnType<typeof upgrade.choose>) => {
+          if (!selected.server.accepts(parsedUrl)) {
+            upgrade.close();
+            answered = true;
+            refuse(`${node} refused the upgrade`);
+            return;
+          }
+          const check = selected.server.ownCheck();
+          if (check !== null && check !== "upgrade listener") {
+            upgrade.close();
+            throw this.refuseCheck(check);
+          }
+          this.completeWsHandshake(selected.server, m, req, (reason) => {
+            answered = true;
+            refuse(reason);
+            upgrade.close();
+          }, (ws, bind) => {
+            answered = true;
+            selected.server.connected(ws, req, (socket, request) => {
+              socket.on("close", () => upgrade.close());
+              selected.callback(socket, request);
+            }, (socket) => bind(ws, socket));
+          }, upgrade);
+        };
+        this.manualUpgrade = { upgrade, accept };
+        try {
+          // rawListeners preserves EventEmitter's once wrapper and its return value.
+          if (server.listeners("upgrade")[0]?.constructor.name === "AsyncFunction") throw this.refuseCheck("asynchronous upgrade listener");
+          const returned = server.rawListeners("upgrade")[0]!.call(server, req, upgrade.socket, upgrade.head);
+          if (returned !== null && typeof returned === "object" && typeof (returned as { then?: unknown }).then === "function") {
+            Promise.resolve(returned).catch(() => {});
+            throw this.refuseCheck("asynchronous upgrade listener");
+          }
+        } catch (err) {
+          this.manualUpgrade = null;
+          const pending = this.pendingWsChecks.get(m.conn);
+          if (pending !== undefined) {
+            this.pendingWsChecks.delete(m.conn);
+            this.closedConns.add(m.conn);
+            pending.cancel();
+          } else if (answered && upgrade.handedOff()) {
+            // A listener can fail after a synchronous callback already opened the socket.
+            const ws = this.wsServers.get(m.conn);
+            try {
+              ws?.terminate();
+            } finally {
+              this.wsServers.delete(m.conn);
+              this.closedConns.add(m.conn);
+              upgrade.close();
+            }
+          } else if (!upgrade.handedOff()) upgrade.close();
+          throw err;
+        } finally {
+          this.manualUpgrade = null;
+        }
+        if (!upgrade.handedOff() && !answered) {
+          const rejected = upgrade.explicitlyRejected();
+          // A noServer listener which simply returns might still authenticate later via a callback.
+          // Do not turn an unsupported asynchronous handshake into a successful denial.
+          const deferred = !rejected && this.wsShimServers.some((w) => w.options.noServer);
+          upgrade.close();
+          if (deferred) throw this.refuseCheck("upgrade listener did not synchronously hand off or reject the request");
+          refuse(`${node} ${upgrade.reason()}`);
+        }
+      });
+      return;
+    }
+    const shim = this.wsShimServers.find((w) => !w.options.noServer && w.accepts(parsedUrl));
     if (shim !== undefined) {
       const check = shim.ownCheck();
       if (check !== null) throw this.refuseCheck(check);
@@ -1380,13 +1482,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       (req.socket as { encrypted: boolean }).encrypted = parsedUrl.protocol === "https:";
       req.complete = true;
       req.push(null);
-      await this.run(() => {
-        const { handlers, bind } = wsServerHandlers();
-        const ws = new TearServerWebSocket(this.wsPort, m.conn, m.from, undefined, handlers, this.topics, shim.pick(m.protocols, req));
-        this.wsServers.set(m.conn, ws);
-        this.send({ conn: m.conn, from: node, to: m.from, kind: "ws-accept", protocol: ws.protocol });
-        bind(ws, shim.connected(ws, req));
-      });
+      await this.run(() => this.completeWsHandshake(shim, m, req, refuse));
       return;
     }
     const abort = new AbortController();
@@ -1425,11 +1521,114 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     if (!ran.done) ran.result.catch(() => {});
   }
 
+  /** A ws handshake's pending verdict is bound to this attempt and server, not just its conn name. */
+  private completeWsHandshake(
+    shim: WsServer,
+    m: Extract<WireMessage, { kind: "ws-open" }>,
+    req: ReturnType<typeof incoming>,
+    refuse: (reason: string) => void,
+    connected: (ws: TearServerWebSocket, bind: ReturnType<typeof wsServerHandlers>["bind"]) => void = (ws, bind) => { shim.connected(ws, req, undefined, (socket) => bind(ws, socket)); },
+    manual?: ReturnType<typeof nodeUpgrade>,
+  ): void {
+    const cancel = (silent = false) => manual?.close(silent);
+    const pending = { server: shim, refuse, cancel };
+    this.pendingWsChecks.set(m.conn, pending);
+    const active = () => this.pendingWsChecks.get(m.conn) === pending;
+    const trial = this.trial;
+    let completed = false;
+    const fail = (err: unknown) => {
+      if (active()) {
+        this.pendingWsChecks.delete(m.conn);
+        this.closedConns.add(m.conn);
+        try {
+          cancel();
+        } catch (closeError) {
+          this.wsPort.fail(closeError);
+        }
+      } else if (!completed || this.trial !== trial || this.opened === null) {
+        return;
+      }
+      this.wsPort.fail(err);
+    };
+    const reject = () => {
+      if (!active()) return;
+      this.pendingWsChecks.delete(m.conn);
+      refuse(`${this.nodeName()} closed during verification`);
+    };
+    if (manual !== undefined) {
+      manual.onReject(reject);
+    } else {
+      const socket = req.socket as { destroy(...args: unknown[]): unknown; destroyed?: boolean };
+      const destroy = socket.destroy;
+      socket.destroy = (...args) => {
+        if (active()) {
+          socket.destroyed = true;
+          reject();
+        }
+        return destroy.apply(socket, args);
+      };
+      const destroyReq = req.destroy;
+      req.destroy = (err) => {
+        if (!req.readableEnded || !req.complete) socket.destroy();
+        return destroyReq.call(req, err);
+      };
+    }
+    try {
+      shim.verify(req, (accepted, status) => {
+        if (!active()) return;
+        try {
+          if (!accepted) {
+            completed = true;
+            this.pendingWsChecks.delete(m.conn);
+            refuse(`${this.nodeName()} refused the upgrade (${status ?? 401})`);
+            return;
+          }
+          if (manual !== undefined && !manual.canAccept()) throw this.refuseCheck("handleUpgrade() after an unsupported socket operation");
+          const protocol = shim.pick(m.protocols, req);
+          // A protocol picker can itself close the server.
+          if (!active()) return;
+          if (manual !== undefined) {
+            if (protocol !== null && !m.protocols.includes(protocol)) throw this.refuseCheck("handleProtocols() chose an unoffered protocol");
+            manual.markAccepted();
+          }
+          const { handlers, bind } = wsServerHandlers();
+          const ws = new TearServerWebSocket(this.wsPort, m.conn, m.from, undefined, handlers, this.topics, protocol);
+          completed = true;
+          this.pendingWsChecks.delete(m.conn);
+          this.wsServers.set(m.conn, ws);
+          this.send({ conn: m.conn, from: this.nodeName(), to: m.from, kind: "ws-accept", protocol: ws.protocol });
+          try {
+            connected(ws, bind);
+          } finally {
+            if (ws.closed) {
+              this.wsServers.delete(m.conn);
+              this.closedConns.add(m.conn);
+            }
+          }
+        } catch (err) {
+          // A handler may throw after acceptance, which must still fail the node.
+          if (active()) fail(err);
+          else this.wsPort.fail(err);
+        }
+      }, fail);
+    } catch (err) {
+      if (active()) fail(err);
+      else throw err;
+    }
+  }
+
   /**
    * Cancels the upgrade pending on `conn`, if any. Its request's `signal` aborts on the node, so
    * the app's abort listeners run (and what they start drains) like any other app code.
    */
   private async cancelUpgrade(conn: string): Promise<void> {
+    const wsCheck = this.pendingWsChecks.get(conn);
+    if (wsCheck !== undefined) {
+      this.pendingWsChecks.delete(conn);
+      this.closedConns.add(conn);
+      const ran = await this.run(() => wsCheck.cancel());
+      if (!ran.done) ran.result.catch(() => {});
+    }
     const pending = this.pendingUpgrades.get(conn);
     if (pending === undefined) return;
     this.pendingUpgrades.delete(conn);
