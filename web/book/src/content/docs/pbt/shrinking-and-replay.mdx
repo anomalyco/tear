@@ -125,6 +125,8 @@ How it changes:
 
 The file name comes from the sanitized test id, so different ids can share a file: `suite::case` and `suite_case` both become `suite_case.jsonl`. A test only replays and prunes entries whose `testId` is its own, so tests that share a file leave each other's failures alone.
 
+In TypeScript, a saved failure also records the test file and, where the runner exposes it, the `describe` path. Two properties with the same name in different files or `describe` blocks therefore keep separate failures in the same `<test-id>.jsonl` file. Standalone properties use the `testFile` option when you pass it. If two properties still share the same key, tear warns about the duplicate. Older entries without these fields are still replayed: an entry whose token names a file belongs to that file, and one without a file is replayed by properties with the same name. If an older entry fails again, tear saves it under the current property; if it passes, tear removes it and prints a warning.
+
 Set `PBT_FAILURE_DIR=<dir>` to move it, or `PBT_FAILURE_DIR=none` (or the `failureDir` option) to turn it off, for example in throwaway CI jobs.
 
 <Aside type="note">

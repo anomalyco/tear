@@ -113,6 +113,8 @@ export class FailureFile {
         token: e.token,
         flaky: e.flaky,
         recordedAt: e.recordedAt,
+        ...(e.testFile === undefined ? {} : { testFile: e.testFile }),
+        ...(e.describePath === undefined ? {} : { describePath: e.describePath }),
       }),
     );
     const tmpPath = this.path + ".tmp-" + String(process.pid) + "-" + randomBytes(6).toString("hex");

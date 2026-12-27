@@ -10,6 +10,7 @@ import {
 import { copyShared } from "./copy.ts";
 import { type CoverageResult, validateCoverage } from "./coverage.ts";
 import { FailureFile, resolveFailureDir } from "./failure-db.ts";
+import { type FailureRunContext, ScopedFailureFile } from "./failure-scope.ts";
 import {
   type PropertyOptions,
   type ResolvedRunConfig,
@@ -35,6 +36,8 @@ export interface PlainPropertySpec<Args extends unknown[]> {
   readonly fn: (...all: [...Args, PropContext]) => unknown;
   readonly examples: readonly PinnedExample<Args>[];
   readonly baseOptions: PropertyOptions;
+  readonly failureOwner?: object;
+  readonly failureContext?: FailureRunContext;
 }
 
 type CallResult =
@@ -93,7 +96,7 @@ const NO_WORDS = new BigUint64Array(0);
  */
 class PropertyDriver<Args extends unknown[]> {
   private readonly run: CoreRun;
-  private readonly file: FailureFile;
+  private readonly file: ScopedFailureFile;
   /** Failing trials' arguments, choices (none for an example) and errors; the core refers to them by index. */
   private readonly kept: { readonly args: Args; readonly src: ChoiceSource | null; readonly error: unknown }[] = [];
   /** This run's copies of the constants it draws. */
@@ -108,7 +111,13 @@ class PropertyDriver<Args extends unknown[]> {
   constructor(spec: PlainPropertySpec<Args>, cfg: ResolvedRunConfig, coverage: [string, number][]) {
     this.spec = spec;
     this.cfg = cfg;
-    this.file = new FailureFile(cfg.testId, resolveFailureDir(cfg.failureDir, cfg.envFailureDir));
+    this.file = new ScopedFailureFile(
+      new FailureFile(cfg.testId, resolveFailureDir(cfg.failureDir, cfg.envFailureDir)),
+      cfg.testId,
+      cfg.testFile,
+      spec.failureContext,
+      spec.failureOwner ?? spec,
+    );
     this.run = new CoreRun({
       testId: cfg.testId,
       testFile: cfg.testFile,
@@ -260,6 +269,7 @@ class PropertyDriver<Args extends unknown[]> {
   }
 
   private finish(result: CoreResult): PropertyReport {
+    this.file.finish(result.failure === null);
     const coverage = result.coverage as CoverageResult[];
     const report: PropertyReport = {
       status: "passed",

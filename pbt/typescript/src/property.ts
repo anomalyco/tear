@@ -1,4 +1,5 @@
 import { type PropContext } from "./engine/context.ts";
+import { type FailureRunContext } from "./engine/failure-scope.ts";
 import { validateCoverage } from "./engine/coverage.ts";
 import { type PropertyOptions, definedPropertyOptions } from "./engine/profile.ts";
 import { type PropertyReport } from "./engine/run-report.ts";
@@ -19,6 +20,18 @@ export function withOptionDefaults<Args extends unknown[], Ret>(
   defaults: PropertyOptions,
 ): Property<Args, Ret> {
   return prop[optionDefaultsSymbol](defaults);
+}
+
+/** Internal hook: run a property registered by a test-runner adapter. */
+const adapterRunSymbol: unique symbol = Symbol("tear.pbt.adapterRun");
+
+/** @internal */
+export function runAdapterProperty<Args extends unknown[], Ret>(
+  prop: Property<Args, Ret>,
+  context: FailureRunContext,
+  opts?: PropertyOptions,
+): Promise<PropertyReport> {
+  return prop[adapterRunSymbol](context, opts);
 }
 
 export class Property<Args extends unknown[], Ret = void> {
@@ -131,6 +144,7 @@ export class Property<Args extends unknown[], Ret = void> {
         fn: this.fn,
         examples: this.examples,
         baseOptions: this.baseOptions,
+        failureOwner: this,
       },
       opts,
     ) as Ret extends PromiseLike<unknown> ? Promise<PropertyReport> : PropertyReport;
@@ -146,6 +160,25 @@ export class Property<Args extends unknown[], Ret = void> {
         fn: this.fn,
         examples: this.examples,
         baseOptions: this.baseOptions,
+        failureOwner: this,
+      },
+      opts,
+    );
+  }
+
+  /** @internal */
+  async [adapterRunSymbol](
+    context: FailureRunContext,
+    opts?: PropertyOptions,
+  ): Promise<PropertyReport> {
+    return await executePlainPropertyAsync(
+      {
+        gens: this.gens,
+        fn: this.fn,
+        examples: this.examples,
+        baseOptions: this.baseOptions,
+        failureOwner: context.owner,
+        failureContext: context,
       },
       opts,
     );

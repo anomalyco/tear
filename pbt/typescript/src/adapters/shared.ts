@@ -1,7 +1,7 @@
 import path from "node:path";
 import { UsageError } from "../engine/context.ts";
 import { type PropertyOptions } from "../engine/profile.ts";
-import { Property, withOptionDefaults } from "../property.ts";
+import { Property, runAdapterProperty, withOptionDefaults } from "../property.ts";
 
 export type RunnableProperty = Property<any, any>;
 export type RunnablePropertyInput = RunnableProperty | (() => RunnableProperty);
@@ -148,6 +148,12 @@ function parsePropTestArgs(
   );
 }
 
+/** What a runner knows about the running test for its saved failures. */
+export interface AdapterFailureContext {
+  readonly testFile?: string;
+  readonly describePath?: string;
+}
+
 /**
  * Builds a §12-compliant propTest registrar around any host framework's test() function.
  * Executes all 5 phases (Examples -> Failure DB -> Seeded Exploration -> Targeting -> Shrinking)
@@ -157,12 +163,14 @@ export function createPropTest(
   resolveHostTest: () => HostTestFn,
   defaultTestCommand: DefaultTestCommand,
   resolveTestFile?: () => string | undefined,
+  resolveFailureContext?: (name: string) => AdapterFailureContext,
 ): PropTestFn {
   const makeRunner = (
     name: string,
     opts: AdapterTestOptions,
     propInput: RunnablePropertyInput,
   ): (() => Promise<void>) => {
+    const registration = {};
     return async () => {
       // Resolved inside the test, where the runner knows its test file (Vitest's and Jest's
       // expect state and node:test's TestContext only exist there).
@@ -187,7 +195,12 @@ export function createPropTest(
         title: name,
         testCommand: command,
       };
-      await withOptionDefaults(prop, runnerDefaults).run(propOpts);
+      const failureContext = resolveFailureContext?.(name);
+      await runAdapterProperty(
+        withOptionDefaults(prop, runnerDefaults),
+        { owner: registration, ...failureContext },
+        propOpts,
+      );
     };
   };
 

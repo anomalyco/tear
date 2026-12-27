@@ -13,6 +13,10 @@ export interface FailureDbEntry {
   readonly token: string;
   readonly flaky: boolean;
   readonly recordedAt: string;
+  /** The normalized test file that saved the failure; absent on legacy entries. */
+  readonly testFile?: string | null;
+  /** The describe path of the property, when the runner exposes one. */
+  readonly describePath?: string;
 }
 
 export const HEALTH_CHECKS: readonly HealthCheckCode[] = [

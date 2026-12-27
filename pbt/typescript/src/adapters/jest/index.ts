@@ -1,4 +1,5 @@
 import { UsageError } from "../../engine/context.ts";
+import { expectDescribePath } from "../../engine/failure-scope.ts";
 import {
   type AdapterTestOptions,
   type DefaultTestCommand,
@@ -87,6 +88,14 @@ export function createJestPropTest(
         : shellEnvAssignment("NODE_OPTIONS", nodeOptions) + " " + command;
     },
     resolveTestFile,
+    (name: string) => {
+      const describePath = expectDescribePath(
+        importedJestExpect ?? (globalThis as Record<string, unknown>).expect,
+        name,
+        " ",
+      );
+      return describePath === undefined ? {} : { describePath };
+    },
   );
 }
 

@@ -23,6 +23,8 @@ Inspired by Hypothesis's example database and `proptest-regressions`:
      "recordedAt": "2026-11-17T20:00:00Z"
    }
    ```
+   TypeScript MAY also write `testFile` (a normalized path, or `null` when unknown) and `describePath`. These fields further distinguish entries with the same `testId`; entries without `testFile` are legacy entries and remain readable.
+
 4. **Add / Update / Prune Rules:**
    - **Shared files.** A store MAY hand a run every entry in the file, including other test ids'. A run MUST only replay, make stale, replace and prune entries whose `testId` is its own; another test id's entries are kept byte-for-byte, in the same file, even when the run fails or passes. `merge_entries` matches entries by `testId` **and** `origin`; `prune_entries` removes only the run's own passing tokens. After every write the file is re-sorted by `origin`, then `testId`.
    - **On failure (after Phase 5 shrinking):** Upsert one entry per distinct `FailureOrigin` (§6.4). If an entry for the same `origin` already exists, replace its `token` iff the new shrunk tape is shortlex-simpler, or the origin is **stale**: Phase 2 replayed that entry in this run (it passed, was rejected, no longer fit the generator, no longer decoded, or failed again). An entry Phase 2 replayed that now fails with a *different* origin makes its own origin stale, not the new one, so it never overwrites another origin's simpler witness. A flaky failure (§6.5) always replaces its origin's entry. Write via temp-file + atomic rename *([D30](../DECISIONS.md#d30))*.

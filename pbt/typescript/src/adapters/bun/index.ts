@@ -1,4 +1,5 @@
-import { test as bunTest } from "bun:test";
+import { expect as bunExpect, test as bunTest } from "bun:test";
+import { expectDescribePath } from "../../engine/failure-scope.ts";
 import {
   type AdapterTestOptions,
   type DefaultTestCommand,
@@ -26,6 +27,10 @@ export function createBunPropTest(
         name,
       ),
     resolveTestFile,
+    (name: string) => {
+      const describePath = expectDescribePath(bunExpect, name, " ");
+      return describePath === undefined ? {} : { describePath };
+    },
   );
 }
 
