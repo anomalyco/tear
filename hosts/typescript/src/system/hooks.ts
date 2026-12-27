@@ -3589,8 +3589,16 @@ function promiseTimerOptions(options: { signal?: AbortSignal; ref?: boolean } = 
   }
   const signal = options.signal;
   let ref = bunInterval ? options.ref : undefined;
-  if (signal !== undefined && (signal === null || typeof signal !== "object" || !("aborted" in signal))) {
-    return invalid(bunInterval
+  if (signal !== undefined) {
+    let valid: boolean;
+    try {
+      // Validation may invoke a Proxy's has trap. Bun captures that error in the rejected
+      // iterator, unlike errors reading options.signal/ref, which escape the call itself.
+      valid = signal !== null && typeof signal === "object" && "aborted" in signal;
+    } catch (error) {
+      return { error };
+    }
+    if (!valid) return invalid(bunInterval
       ? '"options.signal" property must be of type AbortSignal'
       : '"options.signal" property must be an instance of AbortSignal', signal);
   }
@@ -3603,7 +3611,9 @@ function promiseTimerOptions(options: { signal?: AbortSignal; ref?: boolean } = 
 function rejectedPromiseInterval(error: () => unknown) {
   return {
     [Symbol.asyncIterator]() { return this; },
-    async next() { throw error(); },
+    // Evaluate the error before Promise.reject: Bun's pre-aborted iterator throws directly
+    // from next() if reading signal.reason throws.
+    next() { return Promise.reject(error()); },
   };
 }
 

@@ -384,6 +384,59 @@ for (const [name, runtime] of [
       }
     });
 
+    test("promise intervals distinguish throwing next() from rejection and guard proxy validation", async () => {
+      const marker = new Error("signal access failed");
+      const factories = [
+        (read: () => void) => ({ signal: { aborted: true, get reason(): unknown { read(); throw marker; } } }),
+        (read: () => void) => ({
+          signal: new Proxy({ aborted: false }, {
+            has() { read(); throw marker; },
+          }),
+        }),
+      ];
+      async function probe(make: typeof factories[number]): Promise<string[]> {
+        const events: string[] = [];
+        let iterator: ReturnType<typeof timersPromises.setInterval>;
+        try {
+          iterator = timersPromises.setInterval(5, undefined, make(() => events.push("read")) as never);
+          events.push("created", typeof iterator.return, typeof iterator.throw);
+        } catch (error) {
+          events.push(error === marker ? "creation threw" : "wrong creation throw");
+          return events;
+        }
+        for (let i = 0; i < 2; i++) {
+          let pending: ReturnType<typeof iterator.next>;
+          try {
+            pending = iterator.next();
+            events.push("returned promise");
+          } catch (error) {
+            events.push(error === marker ? "next threw" : "wrong next throw");
+            continue;
+          }
+          try {
+            events.push(`done: ${(await pending).done}`);
+          } catch (error) {
+            events.push(error === marker ? "next rejected" : "wrong next rejection");
+          }
+        }
+        return events;
+      }
+      const native = await Promise.all(factories.map(probe));
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const seen: string[][] = [];
+        await rt.run("a", () => {
+          factories.forEach((make, i) => { void probe(make).then((out) => { seen[i] = out; }); });
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(seen).toEqual(native);
+      } finally {
+        rt.uninstall();
+      }
+    });
+
     test("promise intervals clear their timer even if removing the abort listener throws", async () => {
       const marker = new Error("cleanup failed");
       const rt = runtime();
