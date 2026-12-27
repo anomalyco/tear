@@ -1459,10 +1459,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
           this.manualUpgrade = null;
         }
         if (!upgrade.handedOff() && !answered) {
-          const rejected = upgrade.explicitlyRejected();
           // A noServer listener which simply returns might still authenticate later via a callback.
           // Do not turn an unsupported asynchronous handshake into a successful denial.
-          const deferred = !rejected && this.wsShimServers.some((w) => w.options.noServer);
+          const deferred = upgrade.awaitingHandoff() && this.wsShimServers.some((w) => w.options.noServer);
           upgrade.close();
           if (deferred) throw this.refuseCheck("upgrade listener did not synchronously hand off or reject the request");
           refuse(`${node} ${upgrade.reason()}`);
@@ -1479,7 +1478,11 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         url: parsedUrl.pathname + parsedUrl.search,
         headers: new Headers(headers),
       });
-      (req.socket as { encrypted: boolean }).encrypted = parsedUrl.protocol === "https:";
+      // An attached node server supplies the transport, not the client's URL.
+      // With only a simulated ws port there is no underlying HTTP server.
+      (req.socket as { encrypted: boolean }).encrypted = shim.options.server instanceof TearHttpServer
+        ? shim.options.server.module === "node:https"
+        : parsedUrl.protocol === "https:";
       req.complete = true;
       req.push(null);
       await this.run(() => this.completeWsHandshake(shim, m, req, refuse));
@@ -1580,17 +1583,15 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
           if (!accepted) {
             completed = true;
             this.pendingWsChecks.delete(m.conn);
-            refuse(`${this.nodeName()} refused the upgrade (${status ?? 401})`);
+            refuse(`${this.nodeName()} refused the upgrade (${status || 401})`);
             return;
           }
           if (manual !== undefined && !manual.canAccept()) throw this.refuseCheck("handleUpgrade() after an unsupported socket operation");
           const protocol = shim.pick(m.protocols, req);
           // A protocol picker can itself close the server.
           if (!active()) return;
-          if (manual !== undefined) {
-            if (protocol !== null && !m.protocols.includes(protocol)) throw this.refuseCheck("handleProtocols() chose an unoffered protocol");
-            manual.markAccepted();
-          }
+          if (protocol !== null && !m.protocols.includes(protocol)) throw this.refuseCheck("handleProtocols() chose an unoffered protocol");
+          manual?.markAccepted();
           const { handlers, bind } = wsServerHandlers();
           const ws = new TearServerWebSocket(this.wsPort, m.conn, m.from, undefined, handlers, this.topics, protocol);
           completed = true;
@@ -1606,12 +1607,20 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
             }
           }
         } catch (err) {
+          // verify routes deferred errors to fail; synchronous ones unwind handleUpgrade.
+          if (active()) throw err;
           // A handler may throw after acceptance, which must still fail the node.
-          if (active()) fail(err);
-          else this.wsPort.fail(err);
+          this.wsPort.fail(err);
         }
       }, fail);
     } catch (err) {
+      if (manual !== undefined && active()) {
+        // Drop late verdicts, but let the listener catch the error and reject the socket itself.
+        this.pendingWsChecks.delete(m.conn);
+        this.closedConns.add(m.conn);
+        manual.verificationFailed();
+        throw err;
+      }
       if (active()) fail(err);
       else throw err;
     }

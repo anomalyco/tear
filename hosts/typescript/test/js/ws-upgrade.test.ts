@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import http from "node:http";
+import https from "node:https";
 import { js } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import { WsServer, WsSocket } from "../../src/js/ws.ts";
@@ -124,6 +125,31 @@ test("a noServer without any upgrade listener never gets a connection", async ()
   expect(ok(await h.act({})).result).toEqual({ clients: 0, seen: [] });
 });
 
+test("an upgrade listener can return the socket from destroy()", async () => {
+  const h = setup((server) => server.on("upgrade", (_req, socket) => socket.destroy()));
+  ok(await h.open());
+  expect(json(ok(await h.deliver(open("client/1", "/chat"))).out)).toMatchObject([{ kind: "reset" }]);
+  expect(ok(await h.act({})).result).toEqual({ clients: 0, seen: [] });
+});
+
+test("an upgrade listener can return the socket from on() after handoff", async () => {
+  const h = setup((server, wss, seen) => server.on("upgrade", (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, () => seen.push("upgraded"));
+    return socket.on("close", () => seen.push("closed"));
+  }));
+  ok(await h.open());
+  expect(json(ok(await h.deliver(open("client/1", "/chat"))).out)).toMatchObject([{ kind: "ws-accept" }]);
+  ok(await h.deliver({ conn: "client/1", from: "client", to: "server", kind: "ws-close", code: 1000, reason: "" }));
+  expect(ok(await h.act({})).result).toEqual({ clients: 0, seen: ["upgraded", "closed"] });
+});
+
+test("verifyClient can return the destroyed request socket without failing the node", async () => {
+  const h = setup(handoff, (info: Info) => info.req.socket.destroy());
+  ok(await h.open());
+  expect(json(ok(await h.deliver(open("client/1", "/chat"))).out)).toMatchObject([{ kind: "reset" }]);
+  expect(ok(await h.act({})).result).toEqual({ clients: 0, seen: ["upgrade", "raw-close", "after"] });
+});
+
 test("Bun's imported ws server and HTTP upgrade listener authenticate an application token", async () => {
   const spec = "ws";
   const mod = (await import(spec)) as unknown as { WebSocketServer: typeof WsServer };
@@ -134,7 +160,7 @@ test("Bun's imported ws server and HTTP upgrade listener authenticate an applica
       wss.on("connection", (ws: WsSocket) => ws.send("fictional private feed"));
       const server = http.createServer().listen(8080);
       server.on("upgrade", (req, socket, head) => {
-        if (req.url !== "/?token=demo") return void socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+        if (req.url !== "/?token=demo") return socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
         wss.handleUpgrade(req, socket, head, (ws: WsSocket) => wss.emit("connection", ws, req));
       });
       return wss;
@@ -248,3 +274,98 @@ test("a listener returning a promise after inline handoff still fails and closes
   expect(json(result.out)).toMatchObject([{ kind: "ws-accept" }, { kind: "reset" }]);
   expect(ok(await h.act({})).result).toEqual({ clients: 0, seen: [] });
 });
+
+for (const caught of [false, true]) {
+  test(`a manual verifier throw unwinds handleUpgrade (${caught ? "caught" : "uncaught"})`, async () => {
+    const error = new Error("manual verify failed");
+    const events: string[] = [];
+    let late: Done | undefined;
+    const h = setup((server, wss) => server.on("upgrade", (req, socket, head) => {
+      socket.on("close", () => events.push("close"));
+      try {
+        wss.handleUpgrade(req, socket, head, () => events.push("accept"));
+        events.push("after");
+      } catch (err) {
+        expect(err).toBe(error);
+        if (!caught) throw err;
+        events.push("caught");
+      }
+    }), (_info: Info, done: Done) => { late = done; throw error; });
+    ok(await h.open());
+    const reply = await h.deliver(open("client/1", "/chat"));
+    if (caught) {
+      expect(json(ok(reply).out)).toMatchObject([{ kind: "reset" }]);
+    } else {
+      expect(failed(reply).error.message).toContain(error.message);
+      expect(json(reply.out)).toEqual([]);
+    }
+    expect(events).toEqual(caught ? ["caught", "close"] : ["close"]);
+    late!(true);
+    expect(ok(await h.act({})).result).toMatchObject({ clients: 0 });
+    expect(events).not.toContain("accept");
+  });
+}
+
+test("a listener can send a rejection after catching a verifier throw", async () => {
+  const seen: string[] = [];
+  const error = new Error("verifier unavailable");
+  const h = setup((server, wss) => server.on("upgrade", (req, socket, head) => {
+    socket.on("close", () => seen.push("close"));
+    try {
+      wss.handleUpgrade(req, socket, head, () => seen.push("accept"));
+    } catch (err) {
+      expect(err).toBe(error);
+      seen.push("caught");
+      socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+    }
+  }), () => { throw error; });
+  ok(await h.open());
+  expect(json(ok(await h.deliver(open("client/1", "/chat"))).out)).toMatchObject([
+    { kind: "reset", reason: "server refused the upgrade (503)" },
+  ]);
+  expect(seen).toEqual(["caught", "close"]);
+  expect(ok(await h.act({})).result).toMatchObject({ clients: 0 });
+});
+
+for (const manual of [true, false]) {
+  const mode = manual ? "noServer" : "attached";
+  const serving = (secure: boolean, options: ConstructorParameters<typeof WsServer>[0]) => {
+    const h = drive(js({
+      runtime: builtins(),
+      start: () => {
+        const server = (secure ? https.createServer() : http.createServer()).listen(8080);
+        const wss = new WsServer({ ...(manual ? { noServer: true } : { server }), ...options });
+        if (manual) server.on("upgrade", (req, socket, head) => wss.handleUpgrade(req, socket, head, () => {}));
+        return wss;
+      },
+      act: wss => wss.clients.size,
+    }), "server");
+    hosts.push(h);
+    return h;
+  };
+  test(`${mode} refuses an unoffered subprotocol without opening a socket`, async () => {
+    const h = serving(false, { handleProtocols: () => "unoffered" });
+    ok(await h.open());
+    const reply = failed(await h.deliver(open("client/1", "/")));
+    expect(reply.error.message).toContain("unoffered protocol");
+    expect(json(reply.out)).toEqual([]);
+    expect(ok(await h.act({})).result).toBe(0);
+  });
+  test(`${mode} uses 401 for a zero rejection status`, async () => {
+    const h = serving(false, { verifyClient: (_info: Info, done: Done) => done(false, 0) });
+    ok(await h.open());
+    expect(json(ok(await h.deliver(open("client/1", "/"))).out)).toMatchObject([
+      {kind: "reset", reason: "server refused the upgrade (401)"},
+    ]);
+  });
+  for (const secure of [true, false]) {
+    test(`${mode} exposes the ${secure ? "HTTPS" : "HTTP"} server transport even when the request URL differs`, async () => {
+      const seen: boolean[] = [];
+      const h = serving(secure, { verifyClient: (info: Info) => { seen.push(info.secure); return true; } });
+      ok(await h.open());
+      const result = ok(await h.deliver({ ...open("client/1", "/"), url: (secure ? "ws:" : "wss:") + "//server.tear.test/" }));
+      expect(json(result.out)).toMatchObject([{kind: "ws-accept"}]);
+      expect(seen).toEqual([secure]);
+    });
+  }
+}

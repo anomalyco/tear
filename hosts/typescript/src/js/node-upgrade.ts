@@ -8,7 +8,7 @@ export type UpgradeCallback = (socket: WsSocket, req: unknown) => void;
 /** The raw transport is not simulated: only a rejection or a hand-off to ws is supported.
  * Unknown operations fail the node, even if the app catches the thrown error. */
 export function nodeUpgrade(req: UpgradeRequest, encrypted: boolean, refuse: (check: string) => Error) {
-  let phase: "waiting" | "rejected" | "pending" | "handed-off" = "waiting";
+  let phase: "waiting" | "rejected" | "pending" | "failed" | "handed-off" = "waiting";
   let onReject: (() => void) | undefined;
 
   let invalid = false;
@@ -31,7 +31,7 @@ export function nodeUpgrade(req: UpgradeRequest, encrypted: boolean, refuse: (ch
   };
   const write = (data: unknown, ...args: unknown[]) => {
     if (args.length > 0) fail("raw upgrade socket write() with extra arguments");
-    if (phase !== "waiting") fail("raw upgrade socket write()");
+    if (phase !== "waiting" && phase !== "failed") fail("raw upgrade socket write()");
     const match = /^(?:HTTP\/1\.[01]) ([45]\d\d) [^\r\n]*\r\n(?:[^\r\n]*\r\n)*\r\n$/.exec(typeof data === "string" ? data : Buffer.isBuffer(data) ? data.toString("utf8") : "");
     if (match === null) fail("raw upgrade socket write() (only a complete HTTP rejection head is supported)");
     status = Number(match![1]);
@@ -61,6 +61,7 @@ export function nodeUpgrade(req: UpgradeRequest, encrypted: boolean, refuse: (ch
   };
   const socket = new Proxy(methods, {
     get(target, key, receiver) {
+      if (key === "then") return undefined;
       if (Object.hasOwn(target, key)) return Reflect.get(target, key, receiver);
       return fail(`raw upgrade socket ${String(key)}`);
     },
@@ -84,7 +85,11 @@ export function nodeUpgrade(req: UpgradeRequest, encrypted: boolean, refuse: (ch
       return { server, callback: args[3] as UpgradeCallback };
     },
     handedOff: () => phase === "pending" || phase === "handed-off",
-    explicitlyRejected: () => phase === "rejected",
+    awaitingHandoff: () => phase === "waiting",
+    verificationFailed() {
+      phase = "failed";
+      onReject = undefined;
+    },
     canAccept: () => !invalid && phase === "pending",
     onReject(callback: () => void) { onReject = callback; },
     markAccepted() {
