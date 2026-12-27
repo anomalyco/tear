@@ -316,6 +316,103 @@ for (const [name, runtime] of [
   });
 }
 
+describe("builtins(): timer failure drains and round limits", () => {
+  function afterSix(callback: () => void) {
+    let chain = Promise.resolve();
+    for (let i = 0; i < 6; i++) chain = chain.then(() => {});
+    void chain.then(callback);
+  }
+
+  test("a throwing timer still lets an act rejection take precedence", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const timerError = new Error("timer throw");
+    const actError = new Error("act rejected");
+    rt.install(1n, clock);
+    try {
+      await expect(rt.run("a", () => new Promise<void>((_, reject) => {
+        setTimeout(() => {
+          afterSix(() => reject(actError));
+          throw timerError;
+        }, 0);
+      }), T0)).rejects.toBe(actError);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("a throwing timer flushes its queued promise chain before run rejects", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const error = new Error("timer throw");
+    let finished = false;
+    rt.install(1n, clock);
+    try {
+      await expect(rt.run("a", () => {
+        setTimeout(() => {
+          afterSix(() => { finished = true; });
+          throw error;
+        }, 0);
+      }, T0)).rejects.toBe(error);
+      expect(finished).toBe(true);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("advance flushes promises queued by a throwing nested timer at its due time", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const error = new Error("nested timer throw");
+    const dates: number[] = [];
+    rt.install(1n, clock);
+    try {
+      let start = 0;
+      await rt.run("a", () => {
+        start = Date.now();
+        setTimeout(() => {
+          setTimeout(() => {
+            afterSix(() => dates.push(Date.now() - start));
+            throw error;
+          }, 0);
+        }, 5);
+      }, T0);
+      await expect(rt.advance("a", T0 + 5n * MS)).rejects.toBe(error);
+      expect(dates).toEqual([5]);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("immediates that start clock moves still count toward maxRounds", async () => {
+    const rt = builtins({ maxRounds: 10 });
+    const clock = createVirtualClock(T0);
+    let fired = 0;
+    let stopped = false;
+    const moves: Promise<void>[] = [];
+    let handle: ReturnType<typeof setImmediate> | undefined;
+    rt.install(1n, clock);
+    try {
+      function loop() {
+        if (stopped) return;
+        fired++;
+        moves.push(rt.serialize("a", async () => {
+          await rt.advance("a", T0);
+          // Bound this even if the round limit regresses: the test must fail, not hang.
+          if (!stopped && fired < 20) handle = setImmediate(loop);
+        }));
+      }
+      await expect(rt.run("a", () => { handle = setImmediate(loop); }, T0)).rejects.toThrow("didn't go quiet after 10 rounds");
+      expect(fired).toBe(10);
+    } finally {
+      stopped = true;
+      await Promise.all(moves);
+      if (handle !== undefined) clearImmediate(handle);
+      rt.uninstall();
+    }
+  });
+});
+
 describe("builtins() under --schedule: ports and immediates", () => {
   const SEEDS = 100n;
   const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);

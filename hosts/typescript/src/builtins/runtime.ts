@@ -648,8 +648,8 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     try {
       for (let i = 0; i < this.maxRounds; i++) {
         const fired = await this.pollDue(n, 0, false, budget);
-        if (n.failures.length > 0) return;
         if (fired) continue;
+        if (n.failures.length > 0) return;
         if (n.asyncGate.hasReadyOps()) {
           await n.asyncGate.stepNext();
           continue;
@@ -743,13 +743,13 @@ export class BuiltinsRuntime implements RuntimeAdapter {
         await n.movesDone();
       }
       const fired = await this.pollDue(n, fromId, true);
-      if (n.advancing > 0) continue;
+      if (!fired && n.advancing > 0) continue;
       i++;
-      if (n.failures.length > 0) return;
       if (fired) {
         empty = 0;
         continue;
       }
+      if (n.failures.length > 0) return;
       if (n.asyncGate.hasReadyOps()) {
         empty = 0;
         await n.asyncGate.stepNext();
