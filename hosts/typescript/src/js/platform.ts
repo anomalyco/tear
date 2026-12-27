@@ -17,7 +17,7 @@ import { type HeaderMap, type Message, type NodeInfo, type Schedule, type Schedu
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
 import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
 import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
-import { markFetchReset } from "./http-reset.ts";
+import { fetchResetError } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
 import { type SpawnApi, currentNetTarget, isBunRuntime, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
@@ -1278,7 +1278,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         }
         return;
       case "reset": {
-        const err = markFetchReset(new TypeError(`fetch failed: ${c.to} reset the connection (${m.reason})`));
+        const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
+        const err = fetchResetError(`fetch failed: ${c.to} reset the connection (${m.reason})`, engine);
         const was = c.state;
         c.state = "closed";
         c.detach?.();
