@@ -146,21 +146,29 @@ public struct FailureDatabase: Sendable {
     }
 
     public func loadEntries(testId: String) -> [FailureDBEntry] {
-        guard let url = fileURL(for: testId),
-              let content = try? Data(contentsOf: url) else {
+        guard let url = fileURL(for: testId) else {
+            return []
+        }
+        return Self.savedLines(at: url).map(\.entry)
+    }
+
+    /// The file's entries, each with the JSON line it was read from. A line can hold fields
+    /// `FailureDBEntry` doesn't know, such as the `testFile` a TypeScript run saves.
+    private static func savedLines(at url: URL) -> [(entry: FailureDBEntry, json: Data)] {
+        guard let content = try? Data(contentsOf: url) else {
             return []
         }
         let decoder = JSONDecoder()
-        var entries: [FailureDBEntry] = []
+        var lines: [(entry: FailureDBEntry, json: Data)] = []
         // Split JSONL bytes before decoding: CRLF is a single Swift Character, and an
         // incomplete UTF-8 sequence in one row must not invalidate other saved failures.
         for line in content.split(separator: 0x0A) {
             if let entry = try? decoder.decode(FailureDBEntry.self, from: line),
                entry.v == 1 {
-                entries.append(entry)
+                lines.append((entry, line.last == 0x0D ? line.dropLast() : line))
             }
         }
-        return entries
+        return lines
     }
 
     /// Replaces the saved entries for `testId` (none: removes the file); returns the file, or
@@ -179,11 +187,20 @@ public struct FailureDatabase: Sendable {
             return targetURL
         }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try writeSortedEntries(entries, to: targetURL, in: dir)
+        // Other tests' entries go back as the lines they were read from (§8.1.4).
+        let others = Self.savedLines(at: targetURL).filter { !utf8Equal($0.entry.testId, testId) }
+        try writeSortedEntries(entries, keeping: others, to: targetURL, in: dir)
         return targetURL
     }
 
-    private func writeSortedEntries(_ entries: [FailureDBEntry], to targetURL: URL, in dir: URL) throws {
+    /// Writes `entries` in origin order. An entry that `others` holds is written as its line there.
+    private func writeSortedEntries(
+        _ entries: [FailureDBEntry],
+        keeping others: [(entry: FailureDBEntry, json: Data)],
+        to targetURL: URL,
+        in dir: URL
+    ) throws {
+        var others = others
         let sorted = entries.sorted {
             if $0.origin != $1.origin { return $0.origin < $1.origin }
             return $0.testId.utf8.lexicographicallyPrecedes($1.testId.utf8)
@@ -192,8 +209,11 @@ public struct FailureDatabase: Sendable {
         encoder.outputFormatting = [.sortedKeys]
         var lines = Data()
         for e in sorted {
-            let row = try encoder.encode(e)
-            lines.append(row)
+            if let i = others.firstIndex(where: { utf8Equal($0.entry.testId, e.testId) && $0.entry == e }) {
+                lines.append(others.remove(at: i).json)
+            } else {
+                lines.append(try encoder.encode(e))
+            }
             lines.append(0x0A)
         }
         let tmpURL = dir.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(UUID().uuidString)")

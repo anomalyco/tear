@@ -113,6 +113,33 @@ struct TokenAndFailureDBTests {
         #expect(stored.map(\.origin) == [sameOrigin, sameOrigin, laterOrigin])
     }
 
+    @Test("rewriting a shared file keeps other tests' lines as they are (§8.1.4)")
+    func failureDatabaseKeepsForeignLines() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tear-pbt-db-foreign-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let db = FailureDatabase(directory: tempDir)
+        let token = try encodeToken(seed: 1, plainTape: PlainTape(atoms: [ChoiceAtom(value: 2, width: 20)]))
+        // What TypeScript saves for one test id in two files, with fields a FailureDBEntry doesn't have.
+        let foreign = ["a.test.ts", "b.test.ts"].map { file in
+            #"{"v":1,"testId":"suite_case","testFile":"\#(file)","describePath":["suite"],"origin":{"property":"default","operator":"assertion","verdict":"assertionFailed"},"token":"\#(token)","flaky":false,"recordedAt":""}"#
+        }
+        let mine = "suite::case"
+        let url = try #require(db.fileURL(for: mine))
+        let saved = { try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init) }
+        try Data((foreign.joined(separator: "\r\n") + "\r\n").utf8).write(to: url)
+
+        let entry = FailureDBEntry(testId: mine, origin: FailureOrigin(), token: token, recordedAt: "")
+        try db.save(testId: mine, entries: [entry] + db.loadEntries(testId: mine))
+        #expect(try saved().count == 3)
+        #expect(try Array(saved().dropFirst()) == foreign)
+        #expect(db.loadEntries(testId: mine).first == entry)
+
+        try db.save(testId: mine, entries: db.loadEntries(testId: mine).filter { $0.testId != mine })
+        #expect(try saved() == foreign)
+    }
+
     @Test("FailureOrigin identity and order are UTF-8 bytes, not Unicode canonical equivalence (§8.1.3)")
     func failureOriginUsesUTF8Bytes() {
         let composed = FailureOrigin(property: "\u{00E9}", operatorPath: "op", verdict: "v")
