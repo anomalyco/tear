@@ -1638,6 +1638,13 @@ struct ParsedHttpReply {
     body: ParsedHttpBody,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParseHttpReplyError {
+    Malformed,
+    UnsupportedTransferEncoding(String),
+    UnsupportedTrailers(Vec<String>),
+}
+
 #[derive(Clone, Debug)]
 enum ParsedHttpBody {
     Empty,
@@ -1682,46 +1689,51 @@ fn replayable_json(headers: &[(String, String)], body: &[u8]) -> Option<Value> {
 
 /// Parses a raw HTTP/1.0 or 1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
 /// headers, and body for the dst stand-in's reply spec. A chunked body is decoded and its
-/// Transfer-Encoding header dropped; unsupported or ambiguous encodings and malformed chunk
-/// framing are rejected.
-fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
-    let sep = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&bytes[..sep]).ok()?;
+/// Transfer-Encoding header dropped; unsupported encodings, non-empty trailers, and malformed
+/// chunk framing are rejected.
+fn parse_http_response(bytes: &[u8]) -> Result<ParsedHttpReply, ParseHttpReplyError> {
+    let sep = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(ParseHttpReplyError::Malformed)?;
+    let head = std::str::from_utf8(&bytes[..sep]).map_err(|_| ParseHttpReplyError::Malformed)?;
     let body_bytes = &bytes[sep + 4..];
 
     let mut lines = head.split("\r\n");
-    let status_line = lines.next()?;
+    let status_line = lines.next().ok_or(ParseHttpReplyError::Malformed)?;
     if status_line.contains(['\r', '\n']) {
-        return None;
+        return Err(ParseHttpReplyError::Malformed);
     }
     let mut parts = status_line.split(' ');
-    let http_ver = parts.next()?;
+    let http_ver = parts.next().ok_or(ParseHttpReplyError::Malformed)?;
     if !matches!(http_ver, "HTTP/1.0" | "HTTP/1.1") {
-        return None;
+        return Err(ParseHttpReplyError::Malformed);
     }
-    let status_token = parts.next()?;
+    let status_token = parts.next().ok_or(ParseHttpReplyError::Malformed)?;
     if status_token.len() != 3 || !status_token.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Err(ParseHttpReplyError::Malformed);
     }
-    let status: u16 = status_token.parse().ok()?;
+    let status: u16 = status_token
+        .parse()
+        .map_err(|_| ParseHttpReplyError::Malformed)?;
     if !(100..=599).contains(&status) {
-        return None;
+        return Err(ParseHttpReplyError::Malformed);
     }
 
     let mut headers = Vec::new();
     let mut transfer_codings: Vec<String> = Vec::new();
     for line in lines {
         if line.contains(['\r', '\n']) {
-            return None;
+            return Err(ParseHttpReplyError::Malformed);
         }
-        let (k, v) = line.split_once(':')?;
+        let (k, v) = line.split_once(':').ok_or(ParseHttpReplyError::Malformed)?;
         let name = k.trim().to_ascii_lowercase();
         let val = v.trim().to_owned();
         if name == "transfer-encoding" {
             for token in val.split(',') {
                 let token = token.trim();
                 if token.is_empty() {
-                    return None;
+                    return Err(ParseHttpReplyError::Malformed);
                 }
                 transfer_codings.push(token.to_ascii_lowercase());
             }
@@ -1735,8 +1747,20 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
 
     let decoded_body = match transfer_codings.as_slice() {
         [] => None,
-        [one] if one == "chunked" => Some(decode_chunked_body(body_bytes)?),
-        _ => return None,
+        [one] if one == "chunked" => {
+            headers.retain(|(name, _)| name != "trailer");
+            match decode_chunked_body(body_bytes).ok_or(ParseHttpReplyError::Malformed)? {
+                DecodedChunkedBody::Body(body) => Some(body),
+                DecodedChunkedBody::Trailers(names) => {
+                    return Err(ParseHttpReplyError::UnsupportedTrailers(names))
+                }
+            }
+        }
+        codings => {
+            return Err(ParseHttpReplyError::UnsupportedTransferEncoding(
+                codings.join(", "),
+            ))
+        }
     };
     let body_bytes = decoded_body.as_deref().unwrap_or(body_bytes);
 
@@ -1750,45 +1774,75 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
         ParsedHttpBody::Bytes(body_bytes.to_vec())
     };
 
-    Some(ParsedHttpReply {
+    Ok(ParsedHttpReply {
         status,
         headers,
         body,
     })
 }
 
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn has_bare_cr_lf(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b == b'\r' || b == b'\n')
+}
+
+enum DecodedChunkedBody {
+    Body(Vec<u8>),
+    Trailers(Vec<String>),
+}
+
 /// Decodes an HTTP/1.1 chunked body: hex size lines (with optional `;` extensions), CRLF after
-/// each chunk payload, and either an explicit terminating zero chunk with optional trailer lines
-/// or EOF at a chunk boundary (the native transport appends the terminator to Respond parts).
-/// An explicit terminator requires the final empty line and no trailing bytes.
-fn decode_chunked_body(buf: &[u8]) -> Option<Vec<u8>> {
+/// each chunk payload, and either an explicit terminating zero chunk or EOF at a chunk boundary
+/// (the native transport appends the terminator to Respond parts). Explicit trailers are validated
+/// and reported; an explicit terminator requires the final empty line and no trailing bytes.
+fn decode_chunked_body(buf: &[u8]) -> Option<DecodedChunkedBody> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
         if pos == buf.len() {
-            return Some(out);
+            return Some(DecodedChunkedBody::Body(out));
         }
         let rest = &buf[pos..];
         let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
-        let hex = rest[..line_end].split(|&b| b == b';').next().unwrap_or(&[]);
+        let line = &rest[..line_end];
+        if has_bare_cr_lf(line) {
+            return None;
+        }
+        let hex = line.split(|&b| b == b';').next().unwrap_or(&[]);
         if hex.is_empty() || !hex.iter().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let size = usize::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
         pos += line_end + 2;
         if size == 0 {
+            let mut trailers = Vec::new();
             loop {
                 let tail = &buf[pos..];
                 let trailer_end = tail.windows(2).position(|w| w == b"\r\n")?;
                 let line = &tail[..trailer_end];
-                pos += trailer_end + 2;
-                if line.is_empty() {
-                    return (pos == buf.len()).then_some(out);
-                }
-                let colon = line.iter().position(|&b| b == b':')?;
-                if colon == 0 {
+                if has_bare_cr_lf(line) {
                     return None;
                 }
+                pos += trailer_end + 2;
+                if line.is_empty() {
+                    if pos != buf.len() {
+                        return None;
+                    }
+                    return Some(if trailers.is_empty() {
+                        DecodedChunkedBody::Body(out)
+                    } else {
+                        DecodedChunkedBody::Trailers(trailers)
+                    });
+                }
+                let colon = line.iter().position(|&b| b == b':')?;
+                let name = &line[..colon];
+                if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
+                    return None;
+                }
+                trailers.push(std::str::from_utf8(name).ok()?.to_owned());
             }
         }
         let data_end = pos.checked_add(size)?;
@@ -2278,11 +2332,21 @@ fn render_service_step(
     ));
     let answer = match &record.part {
         ReplyPart::Respond { bytes } => {
-            let parsed = parse_http_response(bytes).ok_or_else(|| {
-                CliError::new(format!(
-                    "step {idx} has a malformed service reply on service {route:?} ({} bytes, not a valid HTTP response), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead",
-                    bytes.len()
-                ))
+            let parsed = parse_http_response(bytes).map_err(|err| {
+                let message = match err {
+                    ParseHttpReplyError::Malformed => format!(
+                        "step {idx} has a malformed service reply on service {route:?} ({} bytes, not a valid HTTP response), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead",
+                        bytes.len()
+                    ),
+                    ParseHttpReplyError::UnsupportedTransferEncoding(codings) => format!(
+                        "step {idx} has a service reply on service {route:?} that uses unsupported Transfer-Encoding ({codings}), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead"
+                    ),
+                    ParseHttpReplyError::UnsupportedTrailers(names) => format!(
+                        "step {idx} has a service reply on service {route:?} with non-empty chunked trailers ({}), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead",
+                        names.join(", ")
+                    ),
+                };
+                CliError::new(message)
             })?;
             format!("reply({})", format_standin_reply_fields(&parsed))
         }
@@ -2523,7 +2587,7 @@ mod tests {
             (&b"HTTP/1.1 599 Odd\r\n\r\n"[..], 599),
         ] {
             let parsed = parse_http_response(raw)
-                .unwrap_or_else(|| panic!("should accept {:?}", String::from_utf8_lossy(raw)));
+                .unwrap_or_else(|_| panic!("should accept {:?}", String::from_utf8_lossy(raw)));
             assert_eq!(parsed.status, expected_status);
             assert!(parsed.headers.is_empty());
             assert!(matches!(parsed.body, ParsedHttpBody::Empty));
@@ -2550,7 +2614,7 @@ mod tests {
         ];
         for raw in malformed {
             assert!(
-                parse_http_response(raw).is_none(),
+                parse_http_response(raw).is_err(),
                 "should reject {:?}",
                 String::from_utf8_lossy(raw)
             );
@@ -2558,14 +2622,14 @@ mod tests {
     }
 
     #[test]
-    fn decodes_chunked_http_response_preserves_body_and_drops_framing_header() {
+    fn decodes_chunked_http_response_preserves_body_and_drops_chunked_headers() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                     Transfer-Encoding: Chunked\r\n\
+                    Trailer: X-Trailer\r\n\
                     X-Trace: one\r\n\r\n\
                     A;ext=1\r\n{\"ok\":true\r\n\
                     1\r\n}\r\n\
-                    0\r\n\
-                    X-Trailer: yes\r\n\r\n";
+                    0\r\n\r\n";
         let parsed = parse_http_response(raw).expect("valid chunked HTTP/1.1");
         assert_eq!(
             format_standin_reply_fields(&parsed),
@@ -2621,7 +2685,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_or_unsupported_chunked_responses() {
+    fn rejects_malformed_chunked_responses() {
         let malformed: &[&[u8]] = &[
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n",
@@ -2636,19 +2700,60 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x3\r\nabc\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffffffff\r\nabc\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\n0\n\n",
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabc",
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=1\nb=2\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=1\rb=2\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: yes\nX-Other: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n : 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n   : 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\t: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer : yes\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n3\r\nabc\r\n0\r\n\r\n",
         ];
         for raw in malformed {
             assert!(
-                parse_http_response(raw).is_none(),
+                parse_http_response(raw).is_err(),
                 "should reject {:?}",
                 String::from_utf8_lossy(raw)
             );
         }
+    }
+
+    #[test]
+    fn rejects_unsupported_transfer_encoding_with_named_codings() {
+        for (raw, expected) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabc"[..],
+                "gzip",
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+                "gzip, chunked",
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+                "chunked, gzip",
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+                "chunked, chunked",
+            ),
+        ] {
+            assert_eq!(
+                parse_http_response(raw).unwrap_err(),
+                ParseHttpReplyError::UnsupportedTransferEncoding(expected.to_owned()),
+                "{:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_empty_chunked_trailers() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: yes\r\n\r\n";
+        assert_eq!(
+            parse_http_response(raw).unwrap_err(),
+            ParseHttpReplyError::UnsupportedTrailers(vec!["X-Trailer".to_owned()])
+        );
     }
 
     #[test]
@@ -2883,6 +2988,79 @@ mod tests {
             err.message
         );
         assert!(!out.contains("status: 200"), "{out}");
+    }
+
+    fn respond_step_error(bytes: &[u8]) -> String {
+        let part = json!({ "kind": "respond", "bytes": bytes });
+        let s0 = step(
+            0,
+            TraceStep::Action(json!({ "llm": { "call": "llm#1", "part": part } })),
+        );
+        let records = vec![record(
+            "llm",
+            "llm#1",
+            "POST",
+            "/v1/chat",
+            ReplyPart::Respond {
+                bytes: bytes.to_vec(),
+            },
+        )];
+        let mut plan_reserved: HashSet<&str> = HashSet::new();
+        plan_reserved.insert("h");
+        let plan = build_service_plan(
+            &["llm".to_owned()],
+            &records,
+            std::slice::from_ref(&s0),
+            &plan_reserved,
+        );
+        let mut out = String::new();
+        let mut vars = HashSet::new();
+        let action = json!({ "llm": { "call": "llm#1", "part": part } });
+        render_service_step(
+            &mut out,
+            "    ",
+            0,
+            &action,
+            "llm",
+            &records[0],
+            &plan,
+            &mut vars,
+        )
+        .unwrap_err()
+        .message
+    }
+
+    #[test]
+    fn rejects_unsupported_transfer_encoding_and_trailers_with_specific_messages() {
+        let encoding = respond_step_error(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        );
+        assert!(
+            encoding.contains(
+                "step 0 has a service reply on service \"llm\" that uses unsupported Transfer-Encoding (gzip, chunked)"
+            ),
+            "{encoding}"
+        );
+        assert!(!encoding.contains("malformed"), "{encoding}");
+        assert!(
+            encoding.contains("replay the token with tear test --replay instead"),
+            "{encoding}"
+        );
+
+        let trailers = respond_step_error(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: yes\r\n\r\n",
+        );
+        assert!(
+            trailers.contains(
+                "step 0 has a service reply on service \"llm\" with non-empty chunked trailers (X-Trailer)"
+            ),
+            "{trailers}"
+        );
+        assert!(!trailers.contains("malformed"), "{trailers}");
+        assert!(
+            trailers.contains("replay the token with tear test --replay instead"),
+            "{trailers}"
+        );
     }
 
     #[test]
