@@ -108,6 +108,11 @@ bash web/book/scripts/check-docs.sh
 
 ```sh title="4b. Host helpers, the ledger hosts and TypeScript tests"
 bun run typecheck:host-ts && bun run test:host-ts && bun run test:ledger-ts
+# Database gates: set TEAR_MYSQL_URL to a MySQL 8 test database URL.
+bun run typecheck:db-gates-ts && bun run test:db-gates-ts
+# MySQL proxy: set TEAR_MYSQLD to the mysqld 8.4.3+ binary.
+# For the Oracle tarball, add its lib directory to LD_LIBRARY_PATH.
+bun run typecheck:mysql-host-ts && bun run test:mysql-host-ts
 swift test -j 2 --package-path hosts/swift
 swift test -j 2 --package-path examples/ledger/hosts/swift
 
