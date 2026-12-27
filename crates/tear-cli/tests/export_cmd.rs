@@ -537,6 +537,136 @@ fn export_refuses_a_malformed_service_reply_and_writes_no_file() {
 }
 
 #[test]
+fn export_decodes_a_chunked_service_reply_and_the_app_gets_the_recorded_body() {
+    let project = Project::new();
+    let chunked_reply = r#"{ kind: "respond", text: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Keep: yes\r\n\r\n4\r\n{\"ok\r\n7\r\n\":true}\r\n0\r\n\r\n" }"#;
+    let chunked = fixtures::SERVICE_EXPORT.replace("reply.json(200, { ok: true })", chunked_reply);
+    assert_ne!(chunked, fixtures::SERVICE_EXPORT);
+    project.install("service.tear.ts", &chunked);
+    let token = capture_token_for(
+        &project,
+        "service.tear.ts",
+        &["--plant-bug", "--runs", "20"],
+    );
+
+    let fixed = json(
+        &project.tear(&[
+            "export",
+            "service.tear.ts",
+            "--replay",
+            &token,
+            "--out",
+            "service.fixed.test.ts",
+        ]),
+        0,
+    );
+    let code = fixed["code"].as_str().unwrap();
+    assert_valid_ts(code);
+    assert!(
+        code.contains(r#"headers: { "content-type": "application/json", "x-keep": "yes" }"#),
+        "{code}"
+    );
+    assert!(!code.contains("transfer-encoding"), "{code}");
+    assert!(!code.contains("connection"), "{code}");
+    assert!(code.contains(r#"json: { ok: true }"#), "{code}");
+    let run = project.bun("service.fixed.test.ts");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "the fixed app gets the decoded chunked body: {}",
+        said(&run)
+    );
+}
+
+#[test]
+fn export_accepts_terminatorless_chunked_service_reply_from_native_transport() {
+    let project = Project::new();
+    let chunked_reply = r#"{ kind: "respond", text: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Keep: yes\r\n\r\n4;ext=1\r\n{\"ok\r\n7\r\n\":true}\r\n" }"#;
+    let chunked = fixtures::SERVICE_EXPORT.replace("reply.json(200, { ok: true })", chunked_reply);
+    assert_ne!(chunked, fixtures::SERVICE_EXPORT);
+    project.install("service.tear.ts", &chunked);
+    let token = capture_token_for(
+        &project,
+        "service.tear.ts",
+        &["--plant-bug", "--runs", "20"],
+    );
+
+    let fixed = json(
+        &project.tear(&[
+            "export",
+            "service.tear.ts",
+            "--replay",
+            &token,
+            "--out",
+            "service.terminatorless.test.ts",
+        ]),
+        0,
+    );
+    let code = fixed["code"].as_str().unwrap();
+    assert_valid_ts(code);
+    assert!(
+        code.contains(r#"headers: { "content-type": "application/json", "x-keep": "yes" }"#),
+        "{code}"
+    );
+    assert!(!code.contains("transfer-encoding"), "{code}");
+    assert!(code.contains(r#"json: { ok: true }"#), "{code}");
+    let run = project.bun("service.terminatorless.test.ts");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "the fixed app gets the decoded chunked body: {}",
+        said(&run)
+    );
+}
+
+#[test]
+fn export_refuses_a_malformed_chunked_service_reply_and_writes_no_file() {
+    let project = Project::new();
+    let malformed_reply = r#"{ kind: "respond", text: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"ok\"" }"#;
+    let malformed =
+        fixtures::SERVICE_EXPORT.replace("reply.json(200, { ok: true })", malformed_reply);
+    assert_ne!(malformed, fixtures::SERVICE_EXPORT);
+    let malformed = malformed.replace(
+        "    app.done = app.response.then(async (res) => {\n      app.responded = true;\n      const body = JSON.parse(await res.text()) as { ok?: boolean };\n      app.reply = app.bug || body.ok !== true ? \"declined\" : \"ok\";\n      app.busy = false;\n    });",
+        "    app.done = app.response\n      .then(async (res) => {\n        app.responded = true;\n        const body = JSON.parse(await res.text()) as { ok?: boolean };\n        app.reply = app.bug || body.ok !== true ? \"declined\" : \"ok\";\n        app.busy = false;\n      })\n      .catch(() => {\n        app.responded = true;\n        app.reply = \"malformed\";\n        app.busy = false;\n      });",
+    );
+    assert!(malformed.contains("app.reply = \"malformed\""));
+    project.install("service.tear.ts", &malformed);
+    let token = capture_token_for(
+        &project,
+        "service.tear.ts",
+        &["--plant-bug", "--runs", "20"],
+    );
+
+    let out_file = project.path().join("service.malformed.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "service.tear.ts",
+        "--plant-bug",
+        "--replay",
+        &token,
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("step 1 has a malformed service reply on service \"llm\""),
+        "{text}"
+    );
+    assert!(text.contains("not a valid HTTP response"), "{text}");
+    assert!(
+        text.contains("replay the token with tear test --replay instead"),
+        "{text}"
+    );
+    assert!(
+        !out_file.exists(),
+        "export wrote {} on the refusal path",
+        out_file.display()
+    );
+}
+
+#[test]
 fn an_export_draws_the_same_random_values_for_a_host_not_named_app() {
     let project = Project::new();
     project.install("jitter.tear.ts", fixtures::JITTER);

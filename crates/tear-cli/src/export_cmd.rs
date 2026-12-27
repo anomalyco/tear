@@ -1681,7 +1681,9 @@ fn replayable_json(headers: &[(String, String)], body: &[u8]) -> Option<Value> {
 }
 
 /// Parses a raw HTTP/1.0 or 1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
-/// headers, and body for the dst stand-in's reply spec.
+/// headers, and body for the dst stand-in's reply spec. A chunked body is decoded and its
+/// Transfer-Encoding header dropped; unsupported or ambiguous encodings and malformed chunk
+/// framing are rejected.
 fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
     let sep = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&bytes[..sep]).ok()?;
@@ -1707,6 +1709,7 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
     }
 
     let mut headers = Vec::new();
+    let mut transfer_codings: Vec<String> = Vec::new();
     for line in lines {
         if line.contains(['\r', '\n']) {
             return None;
@@ -1714,11 +1717,28 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
         let (k, v) = line.split_once(':')?;
         let name = k.trim().to_ascii_lowercase();
         let val = v.trim().to_owned();
+        if name == "transfer-encoding" {
+            for token in val.split(',') {
+                let token = token.trim();
+                if token.is_empty() {
+                    return None;
+                }
+                transfer_codings.push(token.to_ascii_lowercase());
+            }
+            continue;
+        }
         if matches!(name.as_str(), "content-length" | "connection") {
             continue;
         }
         headers.push((name, val));
     }
+
+    let decoded_body = match transfer_codings.as_slice() {
+        [] => None,
+        [one] if one == "chunked" => Some(decode_chunked_body(body_bytes)?),
+        _ => return None,
+    };
+    let body_bytes = decoded_body.as_deref().unwrap_or(body_bytes);
 
     let body = if body_bytes.is_empty() {
         ParsedHttpBody::Empty
@@ -1735,6 +1755,53 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
         headers,
         body,
     })
+}
+
+/// Decodes an HTTP/1.1 chunked body: hex size lines (with optional `;` extensions), CRLF after
+/// each chunk payload, and either an explicit terminating zero chunk with optional trailer lines
+/// or EOF at a chunk boundary (the native transport appends the terminator to Respond parts).
+/// An explicit terminator requires the final empty line and no trailing bytes.
+fn decode_chunked_body(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos == buf.len() {
+            return Some(out);
+        }
+        let rest = &buf[pos..];
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let hex = rest[..line_end].split(|&b| b == b';').next().unwrap_or(&[]);
+        if hex.is_empty() || !hex.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let size = usize::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+        pos += line_end + 2;
+        if size == 0 {
+            loop {
+                let tail = &buf[pos..];
+                let trailer_end = tail.windows(2).position(|w| w == b"\r\n")?;
+                let line = &tail[..trailer_end];
+                pos += trailer_end + 2;
+                if line.is_empty() {
+                    return (pos == buf.len()).then_some(out);
+                }
+                let colon = line.iter().position(|&b| b == b':')?;
+                if colon == 0 {
+                    return None;
+                }
+            }
+        }
+        let data_end = pos.checked_add(size)?;
+        let next = data_end.checked_add(2)?;
+        if buf.len() < next {
+            return None;
+        }
+        if &buf[data_end..next] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&buf[pos..data_end]);
+        pos = next;
+    }
 }
 
 fn format_standin_reply_fields(reply: &ParsedHttpReply) -> String {
@@ -2488,6 +2555,110 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+    }
+
+    #[test]
+    fn decodes_chunked_http_response_preserves_body_and_drops_framing_header() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                    Transfer-Encoding: Chunked\r\n\
+                    X-Trace: one\r\n\r\n\
+                    A;ext=1\r\n{\"ok\":true\r\n\
+                    1\r\n}\r\n\
+                    0\r\n\
+                    X-Trailer: yes\r\n\r\n";
+        let parsed = parse_http_response(raw).expect("valid chunked HTTP/1.1");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/json", "x-trace": "one" }, json: { ok: true } }"#
+        );
+    }
+
+    #[test]
+    fn chunked_with_content_length_drops_both_framing_headers() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\nConnection: keep-alive\r\nX-Keep: yes\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        let parsed = parse_http_response(raw).expect("chunked reply with content-length");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "x-keep": "yes" }, body: "abc" }"#
+        );
+    }
+
+    #[test]
+    fn decodes_empty_and_binary_chunked_bodies_exactly() {
+        let empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n0\r\n\r\n";
+        let parsed = parse_http_response(empty).expect("empty chunked body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/octet-stream" } }"#
+        );
+
+        let binary = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n\
+                       2\r\n\x00\xff\r\n\
+                       1\r\n\x01\r\n\
+                       0\r\n\r\n";
+        let parsed = parse_http_response(binary).expect("binary chunked body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([0, 255, 1]) }"#
+        );
+    }
+
+    #[test]
+    fn accepts_chunked_eof_at_a_chunk_boundary_and_empty_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n3\r\nabc\r\n";
+        let parsed = parse_http_response(raw).expect("terminator-less chunked body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "text/plain" }, body: "abc" }"#
+        );
+
+        let empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n";
+        let parsed = parse_http_response(empty).expect("empty terminator-less chunked body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/octet-stream" } }"#
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_unsupported_chunked_responses() {
+        let malformed: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot a header\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\njunk",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffffffff\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\n0\n\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        ];
+        for raw in malformed {
+            assert!(
+                parse_http_response(raw).is_none(),
+                "should reject {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_chunk_like_text_when_no_transfer_encoding_is_declared() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let parsed = parse_http_response(raw).expect("plain text body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "text/plain" }, body: "5\r\nhello\r\n0\r\n\r\n" }"#
+        );
     }
 
     #[test]
