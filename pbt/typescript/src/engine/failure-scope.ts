@@ -1,4 +1,5 @@
 import { decodeToken } from "../core/token.ts";
+import { core, u64 } from "../core/wasm.ts";
 import { type FailureDbEntry } from "../core/run.ts";
 import { type FailureFile } from "./failure-db.ts";
 import { normalizeIdentityFile } from "./identity.ts";
@@ -9,6 +10,8 @@ export interface FailureRunContext {
   /** Fallback file for adapters that don't put the file in replay tokens (node:test). */
   readonly testFile?: string;
   readonly describePath?: string;
+  readonly ambiguousScope?: boolean;
+  readonly describePathUnavailable?: boolean;
 }
 
 interface FailureScope {
@@ -29,6 +32,37 @@ function baseKey(e: FailureDbEntry): string {
     e.flaky,
     e.recordedAt,
   ]);
+}
+
+function entryKey(e: FailureDbEntry): string {
+  return JSON.stringify([baseKey(e), e.testFile === undefined ? [] : [e.testFile], e.describePath ?? null]);
+}
+
+/** Only used when another process added a same-origin scoped entry after our core's load.
+ * Compare the decoded tape's atom count and the core's own per-atom simplicity ranks (§6.1). */
+function simplerToken(newToken: string, oldToken: string): boolean {
+  if (newToken === oldToken) return false;
+  let newer;
+  try {
+    newer = decodeToken(newToken).tape.atoms;
+  } catch {
+    return false;
+  }
+  let older;
+  try {
+    older = decodeToken(oldToken).tape.atoms;
+  } catch {
+    return true;
+  }
+  if (newer.length !== older.length) return newer.length < older.length;
+  for (let i = 0; i < newer.length; i++) {
+    const a = newer[i]!;
+    const b = older[i]!;
+    const x = u64(core.rank_of(a.value, a.width, a.shrinkToward));
+    const y = u64(core.rank_of(b.value, b.width, b.shrinkToward));
+    if (x !== y) return x < y;
+  }
+  return false;
 }
 
 function legacyFile(e: FailureDbEntry): string | null {
@@ -74,9 +108,9 @@ export function expectDescribePath(
 export class ScopedFailureFile {
   private readonly scope: FailureScope;
   private readonly key: string;
-  private hidden: FailureDbEntry[] = [];
   private visible: FailureDbEntry[] = [];
   private checkedDuplicate = false;
+  private warnedUnattributableScope = false;
   private removedLegacy: FailureDbEntry[] = [];
 
   private readonly file: FailureFile;
@@ -122,39 +156,95 @@ export class ScopedFailureFile {
     return file === null || file === this.scope.testFile;
   }
 
+  /** A newer runner saved a known describe path which this older runner cannot identify. */
+  private unattributable(e: FailureDbEntry): boolean {
+    return this.context?.describePathUnavailable === true &&
+      this.scope.describePath === undefined && this.scope.testFile !== null &&
+      e.testId === this.testId && e.testFile === this.scope.testFile && e.describePath !== undefined;
+  }
+
   load(): FailureDbEntry[] | null {
     const all = this.file.load();
     if (all === null) return null;
     this.warnOnDuplicate();
-    this.hidden = [];
-    this.visible = [];
-    for (const e of all) {
-      if (this.owns(e)) this.visible.push(e);
-      else this.hidden.push(e);
+    this.visible = all.filter((e) => this.owns(e) || this.unattributable(e));
+    if (!this.warnedUnattributableScope && this.visible.some((e) => this.unattributable(e))) {
+      this.warnedUnattributableScope = true;
+      console.warn(
+        "tear: this runner cannot identify the describe path of '" + this.testId + "' in " +
+        this.scope.testFile + "; saved failures from known describe paths are replayed and retained.",
+      );
     }
     return [...this.visible];
   }
 
   save(entries: readonly FailureDbEntry[]): string | null {
+    // Work out the core's delta relative to the snapshot it received. Unchanged entries are
+    // no-ops: another worker may have pruned them, so writing the whole snapshot resurrects them.
     const remaining = [...this.visible];
-    const mine = entries.map((e): FailureDbEntry => {
+    const updates: FailureDbEntry[] = [];
+    for (const e of entries) {
       const key = baseKey(e);
       const index = remaining.findIndex((old) => baseKey(old) === key);
       if (index >= 0) {
-        const old = remaining.splice(index, 1)[0]!;
-        return old;
+        remaining.splice(index, 1);
+        continue;
       }
-      return {
+      updates.push({
         ...e,
         testFile: this.scope.testFile,
         ...(this.scope.describePath === undefined
           ? {}
           : { describePath: this.scope.describePath }),
-      };
+      });
+    }
+    // A passing replay proves nothing about another indistinguishable registration.
+    if (updates.length === 0 && (this.context?.ambiguousScope || remaining.every((e) => !this.owns(e)))) {
+      return this.file.path;
+    }
+    const removed: FailureDbEntry[] = [];
+    const saved = this.file.update((latest) => {
+      if (this.context?.ambiguousScope) {
+        for (const e of updates) {
+          const duplicate = latest.some((old) =>
+            (this.owns(old) || this.unattributable(old)) && old.origin.property === e.origin.property &&
+            old.origin.operator === e.origin.operator && old.origin.verdict === e.origin.verdict &&
+            old.token === e.token && old.flaky === e.flaky
+          );
+          if (!duplicate) latest.push(e);
+        }
+        return latest;
+      }
+      const observed = [...remaining];
+      const kept = latest.filter((e) => {
+        if (!this.owns(e)) return true;
+        const index = observed.findIndex((old) => entryKey(old) === entryKey(e));
+        if (index < 0) return true;
+        observed.splice(index, 1);
+        removed.push(e);
+        return false;
+      });
+      for (const e of updates) {
+        // The old runner can replay a known-scoped witness, but cannot claim or replace it.
+        // An identical witness already persisted under that path does not need an unscoped copy.
+        if (kept.some((old) => this.unattributable(old) && old.origin.property === e.origin.property &&
+          old.origin.operator === e.origin.operator && old.origin.verdict === e.origin.verdict &&
+          old.token === e.token && old.flaky === e.flaky)) continue;
+        // A concurrent new witness for the same scoped origin was not replayed by this run.
+        // Keep the simpler tape, as the core does for non-stale origins, or replace if flaky.
+        const index = kept.findIndex((old) =>
+          old.testFile !== undefined && this.owns(old) &&
+          old.origin.property === e.origin.property &&
+          old.origin.operator === e.origin.operator &&
+          old.origin.verdict === e.origin.verdict
+        );
+        if (index < 0) kept.push(e);
+        else if (e.flaky || simplerToken(e.token, kept[index]!.token)) kept[index] = e;
+      }
+      return kept;
     });
-    const saved = this.file.save([...this.hidden, ...mine]);
     if (saved !== null) {
-      this.removedLegacy.push(...remaining.filter((e) => e.testFile === undefined));
+      this.removedLegacy.push(...removed.filter((e) => e.testFile === undefined));
     }
     return saved;
   }
@@ -179,6 +269,17 @@ export class ScopedFailureFile {
     this.checkedDuplicate = true;
     const owner = this.context?.owner ?? this.owner;
     const first = seen.get(this.key);
+    if (this.context?.ambiguousScope) {
+      // Registration metadata detects ambiguity before the first execution, not only after
+      // seeing a different owner at runtime.
+      if (first === owner) return;
+      if (first === undefined) seen.set(this.key, owner);
+      console.warn(
+        "tear: duplicate property '" + this.testId + "' in " + String(this.scope.testFile) +
+        "; this runner cannot distinguish the registrations. Saved failures are retained until you rename a property or use a distinct testId.",
+      );
+      return;
+    }
     if (first === undefined) {
       seen.set(this.key, owner);
       return;

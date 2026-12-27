@@ -1,5 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Writer } from "../core/codec.ts";
 import { type FailureDbEntry } from "../core/run.ts";
@@ -60,26 +61,26 @@ export class FailureFile {
    */
   load(): FailureDbEntry[] | null {
     if (this.path === null) return null;
-    let text: string;
     try {
-      text = readFileSync(this.path, "utf8");
+      return readEntries(this.path);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") warnIo("read saved failures from", this.path, err);
+      warnIo("read saved failures from", this.path, err);
       return [];
     }
-    const entries: FailureDbEntry[] = [];
-    for (const raw of text.split("\n")) {
-      const line = raw.trim();
-      if (!line) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (isEntry(parsed)) entries.push(parsed);
+  }
+
+  /**
+   * Reads and updates one shared file under a short, interprocess lock. Unlike load(), a read
+   * error here stops the update: a failed read must never be treated as an empty database.
+   */
+  update(change: (entries: FailureDbEntry[]) => readonly FailureDbEntry[]): string | null {
+    if (this.path === null) return null;
+    try {
+      return withFailureLock(this.path, () => this.save(change(readEntries(this.path!))));
+    } catch (err) {
+      warnIo("update saved failures at", this.path, err);
+      return null;
     }
-    return entries;
   }
 
   /**
@@ -103,7 +104,8 @@ export class FailureFile {
       return this.path;
     }
     const sorted = [...entries].sort(
-      (a, b) => compareOrigin(a.origin, b.origin) || compareText(a.testId, b.testId),
+      (a, b) => compareOrigin(a.origin, b.origin) || compareText(a.testId, b.testId) ||
+        compareScope(a.testFile, b.testFile) || compareScope(a.describePath, b.describePath),
     );
     const lines = sorted.map((e) =>
       JSON.stringify({
@@ -133,6 +135,123 @@ export class FailureFile {
     }
     return this.path;
   }
+}
+
+/** ENOENT is the only read error that means an empty database. */
+function readEntries(path: string): FailureDbEntry[] {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const entries: FailureDbEntry[] = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (isEntry(parsed)) entries.push(parsed);
+  }
+  return entries;
+}
+
+/**
+ * Install a nonempty owner directory atomically. An exact owner marker can be removed when its
+ * process is confirmed dead on this machine; an empty directory can be removed, but a new owner's
+ * nonempty replacement cannot. Never steal a lock on elapsed time alone.
+ */
+function withFailureLock<T>(path: string, work: () => T): T {
+  mkdirSync(dirname(path), { recursive: true });
+  const lock = path + ".lock";
+  const host = createHash("sha256").update(hostname()).digest("hex");
+  const marker = host + "-" + process.pid + "-" + randomBytes(8).toString("hex");
+  const staged = lock + "-" + marker;
+  mkdirSync(staged);
+  const sleep = new Int32Array(new SharedArrayBuffer(4));
+  let acquired = false;
+  try {
+    writeFileSync(join(staged, marker), "");
+    // Bound waiting even if the PID belongs to another machine or has been reused.
+    for (let attempt = 0; attempt < 500; attempt++) {
+      try {
+        renameSync(staged, lock);
+        acquired = true;
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM" && code !== "EACCES") throw err;
+        // Windows can report EPERM/EACCES for an existing destination directory.
+      }
+      // The owner may have released the lock since rename failed; retry in that case.
+      reapFailureLock(lock, host);
+      Atomics.wait(sleep, 0, 0, 10);
+    }
+    if (!acquired) throw new Error("timed out waiting for lock " + lock + " (another worker may be saving failures)");
+    return work();
+  } finally {
+    if (acquired) {
+      try {
+        unlinkSync(join(lock, marker));
+        removeEmptyLock(lock);
+      } catch (err) {
+        warnIo("release saved-failure lock at", lock, err);
+      }
+    } else {
+      // Only our uniquely named staging directory can be removed recursively.
+      rmSync(staged, { recursive: true, force: true });
+    }
+  }
+}
+
+function reapFailureLock(lock: string, host: string): void {
+  try {
+    const names = readdirSync(lock);
+    if (names.length === 0) {
+      removeEmptyLock(lock);
+      return;
+    }
+    if (names.length !== 1) return;
+    const marker = names[0]!;
+    const match = /^([0-9a-f]+)-(\d+)-[0-9a-f]{16}$/.exec(marker);
+    if (match === null || match[1] !== host) return;
+    const pid = Number(match[2]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return;
+    try {
+      process.kill(pid, 0);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ESRCH") return;
+    }
+    unlinkSync(join(lock, marker));
+    removeEmptyLock(lock);
+  } catch (err) {
+    // Another worker may have removed this exact dead owner's marker already.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
+
+function removeEmptyLock(lock: string): void {
+  try {
+    rmdirSync(lock);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw err;
+    // A contender can already have installed its nonempty owner directory.
+  }
+}
+
+/** Legacy scope sorts before an explicitly unknown file, then strings in UTF-8 order. */
+function compareScope(a: string | null | undefined, b: string | null | undefined): number {
+  if (a === b) return 0;
+  if (a === undefined || b === undefined) return a === undefined ? -1 : 1;
+  if (a === null || b === null) return a === null ? -1 : 1;
+  return compareText(a, b);
 }
 
 /** The §8.1.3 line order: origin's property, operator and verdict, then test id, in UTF-8 byte order. */
@@ -180,6 +299,8 @@ function isEntry(v: unknown): v is FailureDbEntry {
     typeof e.token === "string" &&
     typeof e.flaky === "boolean" &&
     typeof e.recordedAt === "string" &&
+    (e.testFile === undefined || e.testFile === null || typeof e.testFile === "string") &&
+    (e.describePath === undefined || typeof e.describePath === "string") &&
     typeof o === "object" &&
     o !== null &&
     typeof o.property === "string" &&

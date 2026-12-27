@@ -34,6 +34,13 @@ export function runAdapterProperty<Args extends unknown[], Ret>(
   return prop[adapterRunSymbol](context, opts);
 }
 
+/** Internal adapter helper: reads registration-time identity without evaluating a lazy property. */
+const registrationIdentitySymbol: unique symbol = Symbol("tear.pbt.registrationIdentity");
+
+export function registrationIdentity(prop: Property<any, any>): Pick<PropertyOptions, "testId" | "testFile"> {
+  return prop[registrationIdentitySymbol]();
+}
+
 export class Property<Args extends unknown[], Ret = void> {
   private readonly gens: readonly Gen<unknown>[];
   private readonly fn: (...all: [...Args, PropContext]) => Ret;
@@ -50,6 +57,11 @@ export class Property<Args extends unknown[], Ret = void> {
     this.fn = fn;
     this.examples = examples;
     this.baseOptions = baseOptions;
+  }
+
+  /** @internal */
+  [registrationIdentitySymbol](): Pick<PropertyOptions, "testId" | "testFile"> {
+    return { testId: this.baseOptions.testId, testFile: this.baseOptions.testFile };
   }
 
   /**

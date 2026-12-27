@@ -152,6 +152,10 @@ function parsePropTestArgs(
 export interface AdapterFailureContext {
   readonly testFile?: string;
   readonly describePath?: string;
+  /** The runner cannot distinguish multiple registrations sharing this failure identity. */
+  readonly ambiguousScope?: boolean;
+  /** The runner could not report the current test's describe path, even if one exists. */
+  readonly describePathUnavailable?: boolean;
 }
 
 /**
@@ -164,6 +168,11 @@ export function createPropTest(
   defaultTestCommand: DefaultTestCommand,
   resolveTestFile?: () => string | undefined,
   resolveFailureContext?: (name: string) => AdapterFailureContext,
+  registerFailureContext?: (
+    name: string,
+    opts: AdapterTestOptions,
+    prop: RunnablePropertyInput,
+  ) => (prop: RunnableProperty) => AdapterFailureContext,
 ): PropTestFn {
   const makeRunner = (
     name: string,
@@ -171,6 +180,7 @@ export function createPropTest(
     propInput: RunnablePropertyInput,
   ): (() => Promise<void>) => {
     const registration = {};
+    const registeredContext = registerFailureContext?.(name, opts, propInput);
     return async () => {
       // Resolved inside the test, where the runner knows its test file (Vitest's and Jest's
       // expect state and node:test's TestContext only exist there).
@@ -198,7 +208,7 @@ export function createPropTest(
       const failureContext = resolveFailureContext?.(name);
       await runAdapterProperty(
         withOptionDefaults(prop, runnerDefaults),
-        { owner: registration, ...failureContext },
+        { owner: registration, ...failureContext, ...registeredContext?.(prop) },
         propOpts,
       );
     };
