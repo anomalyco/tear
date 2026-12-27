@@ -148,6 +148,78 @@ for (const [name, runtime] of [
       ).toEqual([...calls.flatMap((name) => invalid.map(() => `0: ${name}: true ERR_INVALID_ARG_TYPE`)), "5: valid"]);
     });
 
+    test("promise timers reject invalid options in the calling turn without leaving a timer", async () => {
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const errors: string[] = [];
+        const options: [unknown, string][] = [
+          [null, "options"], [[], "options"], [1, "options"],
+          [{ signal: null, ref: 7 }, "options.signal"], [{ signal: "no" }, "options.signal"],
+          [{ signal: AbortSignal.abort(), ref: 0 }, "options.ref"], [{ ref: null }, "options.ref"],
+        ];
+        await rt.run("a", () => {
+          // Use the public entry points: the custom promisify hooks do not share the native function.
+          const calls = [
+            (o: never) => timersPromises.setTimeout(5, null, o),
+            (o: never) => timersPromises.setImmediate(null, o),
+            (o: never) => timersPromises.scheduler.wait(5, o),
+            (o: never) => promisify(nodeTimers.setTimeout)(5, null, o),
+            (o: never) => promisify(nodeTimers.setImmediate)(null, o),
+            (o: never) => promisify(setTimeout)(5, null, o),
+            (o: never) => promisify(setImmediate)(null, o),
+          ];
+          for (const call of calls) {
+            for (const [value, property] of options) {
+              void call(value as never).catch((error: NodeJS.ErrnoException) => {
+                if (error instanceof TypeError && error.code === "ERR_INVALID_ARG_TYPE" && error.message.includes(`"${property}"`)) {
+                  errors.push(property);
+                }
+              });
+            }
+          }
+        }, T0);
+        expect(errors).toEqual(Array.from({ length: 7 }, () => options.map(([, key]) => key)).flat());
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("promise timers preserve valid signals and clean up a failed listener registration", async () => {
+      const error = new Error("registration failed");
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const seen: unknown[] = [];
+        await rt.run("a", () => {
+          const signal = {
+            aborted: false,
+            addEventListener() { throw error; },
+            removeEventListener() { throw new Error("never attached"); },
+          };
+          void timersPromises.setTimeout(5, null, { signal: signal as unknown as AbortSignal }).catch((e) => seen.push(e));
+        }, T0);
+        expect(seen).toEqual([error]);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+      } finally {
+        rt.uninstall();
+      }
+      const target = Object.assign(new EventTarget(), { aborted: false });
+      expect(await play((log) => {
+        void timersPromises.setTimeout(2, "fired", { signal: target as AbortSignal }).then(log);
+      })).toEqual(["2: fired"]);
+      // Broken signal cleanup rejects the promise, not the turn that fires the timeout.
+      const badCleanup = { aborted: false, addEventListener() {}, removeEventListener() { throw error; } };
+      expect(await play((log) => {
+        void timersPromises.setTimeout(2, null, { signal: badCleanup as unknown as AbortSignal })
+          .catch((e) => log(e === error ? "cleanup" : "wrong error"));
+        setTimeout(() => log("next"), 3);
+      })).toEqual(["2: cleanup", "3: next"]);
+    });
+
     test("refresh() starts a timer that fired again, from its callback too, and never a cleared one", async () => {
       expect(
         await play((log) => {

@@ -3579,6 +3579,23 @@ function virtualTimeoutPromise(
   return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
 }
 
+/** Validate in Node's order, before a timer can enter the virtual queue. */
+function promiseTimerOptions(options: { signal?: AbortSignal; ref?: boolean } = {}) {
+  const invalid = (what: string, value: unknown): never => {
+    throw Object.assign(new TypeError(`The ${what}. Received ${describeArg(value)}`), { code: "ERR_INVALID_ARG_TYPE" });
+  };
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    invalid('"options" argument must be of type object', options);
+  }
+  const signal = options.signal;
+  if (signal !== undefined && (signal === null || typeof signal !== "object" || !("aborted" in signal))) {
+    invalid('"options.signal" property must be an instance of AbortSignal', signal);
+  }
+  const ref = options.ref;
+  if (ref !== undefined && typeof ref !== "boolean") invalid('"options.ref" property must be of type boolean', ref);
+  return { signal, ref };
+}
+
 /** Helper for `node:timers/promises` `setTimeout` / `setImmediate` / `scheduler.wait`. */
 function virtualTimerPromise(
   c: TimeHandler,
@@ -3587,9 +3604,9 @@ function virtualTimerPromise(
   value: unknown,
   options?: { signal?: AbortSignal; ref?: boolean },
 ): Promise<unknown> {
-  const signal = options?.signal;
-  if (signal?.aborted) return Promise.reject(makeTimerAbortError(signal));
   return new Promise((resolve, reject) => {
+    const { signal, ref } = promiseTimerOptions(options);
+    if (signal?.aborted) throw makeTimerAbortError(signal);
     let settled = false;
     const onAbort = () => {
       if (settled) return;
@@ -3602,14 +3619,25 @@ function virtualTimerPromise(
       () => {
         if (settled) return;
         settled = true;
-        signal?.removeEventListener("abort", onAbort);
+        try {
+          signal?.removeEventListener("abort", onAbort);
+        } catch (error) {
+          reject(error);
+          return;
+        }
         resolve(value);
       },
       delayMs,
       false,
     );
-    if (options?.ref === false) handle.unref?.();
-    signal?.addEventListener("abort", onAbort, { once: true });
+    if (ref === false) handle.unref?.();
+    try {
+      signal?.addEventListener("abort", onAbort, { once: true });
+    } catch (error) {
+      settled = true;
+      handle.close();
+      throw error;
+    }
   });
 }
 
