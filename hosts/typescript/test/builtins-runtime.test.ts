@@ -238,6 +238,48 @@ for (const [name, runtime] of [
       })).toEqual(["2: cleanup", "3: next"]);
     });
 
+    test("promise intervals reject non-number delays on the first next(), without arming a timer", async () => {
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const bad = ["2", null, true, 2n, Symbol("delay"), { valueOf() { throw new Error("coerced"); } }];
+        const errors: string[] = [];
+        await rt.run("a", () => {
+          for (const delay of bad) {
+            const it = timersPromises.setInterval(delay as unknown as number);
+            void it.next().then(
+              () => errors.push("resolved"),
+              (e: unknown) => errors.push(`${e instanceof TypeError} ${(e as NodeJS.ErrnoException).code}`),
+            );
+          }
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(errors).toEqual(bad.map(() => "true ERR_INVALID_ARG_TYPE"));
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("a rejected promise interval keeps the engine's iterator contract", async () => {
+      const delay = Symbol("delay") as unknown as number;
+      async function probe(write: (s: string) => void) {
+        const fresh = timersPromises.setInterval(delay);
+        write(fresh.return ? `closed: ${(await fresh.return(undefined)).done}` : "no return()");
+        const aborted = timersPromises.setInterval(delay, undefined, { signal: AbortSignal.abort() });
+        for (let i = 0; i < 2; i++) {
+          try {
+            write(`done: ${(await aborted.next()).done}`);
+          } catch (e) {
+            write(String((e as NodeJS.ErrnoException).code));
+          }
+        }
+      }
+      const native: string[] = [];
+      await probe((s) => native.push(s));
+      expect(await play((log) => { void probe(log).catch((e: Error) => log(e.message)); })).toEqual(native.map((s) => `0: ${s}`));
+    });
+
     test("refresh() starts a timer that fired again, from its callback too, and never a cleared one", async () => {
       expect(
         await play((log) => {

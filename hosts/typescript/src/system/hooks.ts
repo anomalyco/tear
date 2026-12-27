@@ -3763,7 +3763,9 @@ function wrapTimersPromises(tp: Mod): void {
       const c = h();
       if (c === null) return origInterval(delay, value, options);
       watched(c, "unhooked-time", "node:timers/promises setInterval()");
-      const ms = Number(delay ?? 1);
+      // Invalid delays never arm a native timer. Node and Bun return different rejecting iterators.
+      if (delay !== undefined && typeof delay !== "number") return origInterval(delay, value, options);
+      const ms = delay ?? 1;
       const period = Number.isFinite(ms) && ms >= 1 ? ms : 1;
       const signal = options?.signal;
       return (async function* () {
