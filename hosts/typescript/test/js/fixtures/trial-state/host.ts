@@ -28,6 +28,8 @@ const host = js<typeof import("./app.ts"), never>({
   ...(mode === "keep" ? { keepModules: true, start: () => import(main.href) } : { main }),
   env: () => ({ FROM_ENV_OPTION: "yes" }),
   observe: (app) => {
+    // After a slow hook the app is still loading.
+    if (app === undefined) return null;
     const seen = { ...app.snapshot(), reusedListeners: process.listenerCount("tear-reused") };
     // As a recorder does that finishes and is used again.
     removeTearListener("tear-reused", reused);

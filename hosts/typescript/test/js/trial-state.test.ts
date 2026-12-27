@@ -18,7 +18,9 @@ for (const [engine, spawn] of [["Bun", spawnHost], ["Node", spawnNodeHost]] as c
         ok(await h.send({ op: "open", seed: 1n, nowNs: T, nodes: [node], urls: URLS, dataDir, bug: null, restart: false }));
         // Past the slow hook's timer.
         ok(await h.send({ op: "turn", node, nowNs: T + 2000n * MS, timers: true, schedules: {} }));
-        const seen = ok(await h.send({ op: "settle", node, nowNs: T + 2000n * MS })).result;
+        let seen: unknown;
+        do seen = ok(await h.send({ op: "settle", node, nowNs: T + 2000n * MS })).result;
+        while (seen === null);
         ok(await h.send({ op: "close" }));
         return seen;
       };
