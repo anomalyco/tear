@@ -1083,7 +1083,7 @@ function install(s: HookState): Saved[] {
         return custom ? custom(delay, value, options) : new Promise((r) => raw.setTimeout(() => r(value), delay));
       }
       watched(c, "unhooked-time", "setTimeout()");
-      return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
+      return virtualTimeoutPromise(c, delay, value, options);
     },
     configurable: true,
     writable: true,
@@ -3563,6 +3563,22 @@ function makeTimerAbortError(signal: AbortSignal): Error {
   return err;
 }
 
+/** Promise timeouts reject invalid input rather than coercing it like the callback timers. */
+function virtualTimeoutPromise(
+  c: TimeHandler,
+  delay: unknown,
+  value: unknown,
+  options?: { signal?: AbortSignal; ref?: boolean },
+): Promise<unknown> {
+  if (delay !== undefined && typeof delay !== "number") {
+    return Promise.reject(Object.assign(
+      new TypeError(`The "delay" argument must be of type number. Received ${describeArg(delay)}`),
+      { code: "ERR_INVALID_ARG_TYPE" },
+    ));
+  }
+  return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
+}
+
 /** Helper for `node:timers/promises` `setTimeout` / `setImmediate` / `scheduler.wait`. */
 function virtualTimerPromise(
   c: TimeHandler,
@@ -3639,7 +3655,7 @@ function wrapTimers(timers: Mod): void {
           return custom ? custom(delay, value, options) : new Promise((r) => origSetTimeout(() => r(value), delay));
         }
         watched(c, "unhooked-time", "node:timers setTimeout()");
-        return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
+        return virtualTimeoutPromise(c, delay, value, options);
       },
       configurable: true,
       writable: true,
@@ -3694,7 +3710,7 @@ function wrapTimersPromises(tp: Mod): void {
       const c = h();
       if (c === null) return origTimeout(delay, value, options);
       watched(c, "unhooked-time", "node:timers/promises setTimeout()");
-      return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
+      return virtualTimeoutPromise(c, delay, value, options);
     };
   }
   const origImmediate = tp["setImmediate"] as AnyFn | undefined;
@@ -3776,7 +3792,7 @@ function wrapTimersPromises(tp: Mod): void {
         const c = h();
         if (c === null) return origWait.call(sched, delay, options);
         watched(c, "unhooked-time", "node:timers/promises scheduler.wait()");
-        return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), undefined, options);
+        return virtualTimeoutPromise(c, delay, undefined, options);
       };
     }
     const origYield = sched["yield"] as AnyFn | undefined;

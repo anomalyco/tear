@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTimers from "node:timers";
 import timersPromises from "node:timers/promises";
+import { promisify } from "node:util";
 import { builtins } from "../src/builtins/index.ts";
 import { effect } from "../src/effect/system/index.ts";
 import { createVirtualClock } from "../src/system/contract.ts";
@@ -123,6 +124,28 @@ for (const [name, runtime] of [
           setTimeout(() => log("0"), 0);
         }),
       ).toEqual(["0: sleep 0.5", "0: 0", "1: 1", "1: 0.5", "1: wait 0.5", "1: interval 0.5", "2: sleep 2.5"]);
+    });
+
+    test("promise timeouts reject non-numeric delays before scheduling (#327)", async () => {
+      const calls = ["timeout", "scheduler", "node promisify", "global promisify"];
+      const invalid = ["abc", "5", null, true];
+      expect(
+        await play((log) => {
+          const timeout = (name: string, fn: (delay: number) => Promise<unknown>) => {
+            for (const delay of invalid) {
+              void fn(delay as unknown as number).then(
+                () => log(`${name}: resolved`),
+                (error: unknown) => log(`${name}: ${error instanceof TypeError} ${(error as { code?: string }).code}`),
+              );
+            }
+          };
+          timeout("timeout", timersPromises.setTimeout);
+          timeout("scheduler", (delay) => timersPromises.scheduler.wait(delay));
+          timeout("node promisify", promisify(nodeTimers.setTimeout));
+          timeout("global promisify", promisify(setTimeout));
+          void timersPromises.setTimeout(5).then(() => log("valid"));
+        }),
+      ).toEqual([...calls.flatMap((name) => invalid.map(() => `0: ${name}: true ERR_INVALID_ARG_TYPE`)), "5: valid"]);
     });
 
     test("refresh() starts a timer that fired again, from its callback too, and never a cleared one", async () => {
