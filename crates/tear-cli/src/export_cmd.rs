@@ -1646,7 +1646,41 @@ enum ParsedHttpBody {
     Bytes(Vec<u8>),
 }
 
-/// Parses a raw HTTP/1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
+// JSON.stringify emits array-index keys first, in numeric order. Compact
+// serde_json output alone doesn't catch {"10":1,"2":2} changing order.
+fn stable_in_js(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_i64().is_some_and(|i| i.unsigned_abs() < (1 << 53)),
+        Value::Array(items) => items.iter().all(stable_in_js),
+        Value::Object(fields) => {
+            let mut last = 0;
+            fields.iter().all(|(key, value)| {
+                let index = key
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|i| i.to_string() == *key)
+                    .unwrap_or(u32::MAX);
+                let ordered = index >= last;
+                last = index;
+                ordered && stable_in_js(value)
+            })
+        }
+        _ => true,
+    }
+}
+
+// Use the editable json: form only when the stand-in will send identical bytes.
+fn replayable_json(headers: &[(String, String)], body: &[u8]) -> Option<Value> {
+    if !headers.iter().any(|(name, value)| {
+        name == "content-type" && value.eq_ignore_ascii_case("application/json")
+    }) {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    (stable_in_js(&value) && serde_json::to_vec(&value).ok()? == body).then_some(value)
+}
+
+/// Parses a raw HTTP/1.0 or 1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
 /// headers, and body for the dst stand-in's reply spec.
 fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
     let sep = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
@@ -1655,37 +1689,41 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
 
     let mut lines = head.split("\r\n");
     let status_line = lines.next()?;
-    let mut parts = status_line.split_whitespace();
-    let _http_ver = parts.next()?;
-    let status: u16 = parts.next()?.parse().ok()?;
+    if status_line.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut parts = status_line.split(' ');
+    let http_ver = parts.next()?;
+    if !matches!(http_ver, "HTTP/1.0" | "HTTP/1.1") {
+        return None;
+    }
+    let status_token = parts.next()?;
+    if status_token.len() != 3 || !status_token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let status: u16 = status_token.parse().ok()?;
+    if !(100..=599).contains(&status) {
+        return None;
+    }
 
     let mut headers = Vec::new();
-    let mut is_json_ct = false;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let name = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if name == "content-type" && val.to_ascii_lowercase().contains("application/json") {
-                is_json_ct = true;
-            }
-            if matches!(name.as_str(), "content-length" | "connection") {
-                continue;
-            }
-            headers.push((name, val));
+        if line.contains(['\r', '\n']) {
+            return None;
         }
+        let (k, v) = line.split_once(':')?;
+        let name = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_owned();
+        if matches!(name.as_str(), "content-length" | "connection") {
+            continue;
+        }
+        headers.push((name, val));
     }
 
     let body = if body_bytes.is_empty() {
         ParsedHttpBody::Empty
-    } else if is_json_ct {
-        if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
-            headers.retain(|(k, _)| k != "content-type");
-            ParsedHttpBody::Json(v)
-        } else if let Ok(s) = std::str::from_utf8(body_bytes) {
-            ParsedHttpBody::Text(s.to_owned())
-        } else {
-            ParsedHttpBody::Bytes(body_bytes.to_vec())
-        }
+    } else if let Some(value) = replayable_json(&headers, body_bytes) {
+        ParsedHttpBody::Json(value)
     } else if let Ok(s) = std::str::from_utf8(body_bytes) {
         ParsedHttpBody::Text(s.to_owned())
     } else {
@@ -1702,17 +1740,23 @@ fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
 fn format_standin_reply_fields(reply: &ParsedHttpReply) -> String {
     let mut fields = vec![format!("status: {}", reply.status)];
     if !reply.headers.is_empty() {
-        let hdrs: Vec<String> = reply
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "{}: {}",
-                    format_ts_key(k),
-                    serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
-                )
-            })
-            .collect();
+        let mut grouped: HashMap<&str, Vec<String>> = HashMap::new();
+        for (name, value) in &reply.headers {
+            let quoted = serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
+            grouped.entry(name).or_default().push(quoted);
+        }
+        // Keep the first occurrence of each name and the wire order of its values.
+        // In particular, Set-Cookie lines cannot be joined with a comma.
+        let mut hdrs = Vec::with_capacity(grouped.len());
+        for (name, _) in &reply.headers {
+            if let Some(values) = grouped.remove(name.as_str()) {
+                let key = format_ts_key(name);
+                hdrs.push(match values.as_slice() {
+                    [one] => format!("{key}: {one}"),
+                    many => format!("{key}: [{}]", many.join(", ")),
+                });
+            }
+        }
         fields.push(format!("headers: {{ {} }}", hdrs.join(", ")));
     }
     match &reply.body {
@@ -2167,11 +2211,12 @@ fn render_service_step(
     ));
     let answer = match &record.part {
         ReplyPart::Respond { bytes } => {
-            let parsed = parse_http_response(bytes).unwrap_or(ParsedHttpReply {
-                status: 200,
-                headers: Vec::new(),
-                body: ParsedHttpBody::Empty,
-            });
+            let parsed = parse_http_response(bytes).ok_or_else(|| {
+                CliError::new(format!(
+                    "step {idx} has a malformed service reply on service {route:?} ({} bytes, not a valid HTTP response), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead",
+                    bytes.len()
+                ))
+            })?;
             format!("reply({})", format_standin_reply_fields(&parsed))
         }
         ReplyPart::Cut => "abort()".to_owned(),
@@ -2362,8 +2407,106 @@ mod tests {
         let raw = b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Req: abc\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
         let parsed = parse_http_response(raw).expect("valid HTTP/1.1");
         assert_eq!(parsed.status, 201);
-        assert_eq!(parsed.headers, vec![("x-req".to_owned(), "abc".to_owned())]);
-        assert!(matches!(parsed.body, ParsedHttpBody::Json(ref v) if v["ok"] == true));
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 201, headers: { "content-type": "application/json", "x-req": "abc" }, json: { ok: true } }"#
+        );
+    }
+
+    #[test]
+    fn preserves_recorded_json_without_reserializing_it() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json; v=2\r\n\r\n\
+                    { \"id\": 12345678901234567890 }\n";
+        let parsed = parse_http_response(raw).unwrap();
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/json; v=2" }, body: "{ \"id\": 12345678901234567890 }\n" }"#
+        );
+    }
+
+    #[test]
+    fn uses_readable_json_only_for_exact_replays() {
+        let fields = |body: &str| {
+            let raw = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+            format_standin_reply_fields(&parse_http_response(raw.as_bytes()).unwrap())
+        };
+        assert!(fields(r#"{"ids":[-9007199254740991,9007199254740991]}"#)
+            .contains("json: { ids: [-9007199254740991, 9007199254740991] }"));
+        for body in [
+            r#"{"id":12345678901234567890}"#,
+            r#"{"ids":[-9007199254740992]}"#,
+            r#"{"ids":[9007199254740992]}"#,
+            r#"{"ratio":1.5}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{ "a":1 }"#,
+            r#"{"a":"\u0062"}"#,
+            r#"{"10":1,"2":2}"#,
+        ] {
+            let quoted = serde_json::to_string(body).unwrap();
+            assert!(fields(body).contains(&format!("body: {quoted}")), "{body}");
+        }
+    }
+
+    #[test]
+    fn accepts_http_1_0_and_1_1_status_codes() {
+        for (raw, expected_status) in [
+            (&b"HTTP/1.0 100 Continue\r\n\r\n"[..], 100),
+            (&b"HTTP/1.1 200\r\n\r\n"[..], 200),
+            (&b"HTTP/1.1 200 OK\r\n\r\n"[..], 200),
+            (&b"HTTP/1.1 599 Odd\r\n\r\n"[..], 599),
+        ] {
+            let parsed = parse_http_response(raw)
+                .unwrap_or_else(|| panic!("should accept {:?}", String::from_utf8_lossy(raw)));
+            assert_eq!(parsed.status, expected_status);
+            assert!(parsed.headers.is_empty());
+            assert!(matches!(parsed.body, ParsedHttpBody::Empty));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_http_responses() {
+        let malformed: &[&[u8]] = &[
+            b"not an HTTP response",
+            b"HTTP/1.1 200 OK\r\n",
+            b"NOTHTTP 200 OK\r\n\r\n",
+            b"HTTP/1.1 99 Low\r\n\r\n",
+            b"HTTP/1.1 600 Odd\r\n\r\n",
+            b"HTTP/1.1 0 Zero\r\n\r\n",
+            b"HTTP/1.1 +200 OK\r\n\r\n",
+            b"HTTP/1.1 0200 OK\r\n\r\n",
+            b" HTTP/1.1 200 OK\r\n\r\n",
+            b"HTTP/1.1\t200 OK\r\n\r\n",
+            b"HTTP/1.1  200 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\nX-Test: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nBrokenHeader\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Test: 1\nY-Test: 2\r\n\r\n",
+        ];
+        for raw in malformed {
+            assert!(
+                parse_http_response(raw).is_none(),
+                "should reject {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn groups_repeated_standin_headers_in_wire_order() {
+        let raw = b"HTTP/1.1 200 OK\r\n\
+                    X-Trace: first\r\n\
+                    Set-Cookie: sid=1; Path=/\r\n\
+                    X-Once: only\r\n\
+                    set-cookie: csrf=2\r\n\
+                    SET-COOKIE: sid=3\r\n\
+                    X-TRACE: second\r\n\r\n";
+        let parsed = parse_http_response(raw).unwrap();
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            concat!(
+                r#"{ status: 200, headers: { "x-trace": ["first", "second"], "#,
+                r#""set-cookie": ["sid=1; Path=/", "csrf=2", "sid=3"], "x-once": "only" } }"#,
+            )
+        );
     }
 
     #[test]
@@ -2453,7 +2596,10 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("await h.act({ llm: { call: \"llm#1\", part: { kind: \"respond\", bytes: [1] } } }, { deliver: () => req_llm_1.reply({ status: 200, json: { charged: true } }) });"),
+            code.contains(concat!(
+                r#"await h.act({ llm: { call: "llm#1", part: { kind: "respond", bytes: [1] } } }, "#,
+                r#"{ deliver: () => req_llm_1.reply({ status: 200, headers: { "content-type": "application/json" }, json: { charged: true } }) });"#,
+            )),
             "{code}"
         );
         assert!(
@@ -2512,6 +2658,60 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn rejects_malformed_service_reply() {
+        let part = json!({ "kind": "respond", "text": "not an HTTP response" });
+        let s0 = step(
+            0,
+            TraceStep::Action(json!({ "llm": { "call": "llm#1", "part": part } })),
+        );
+        let records = vec![record(
+            "llm",
+            "llm#1",
+            "POST",
+            "/v1/chat",
+            ReplyPart::Respond {
+                bytes: b"not an HTTP response".to_vec(),
+            },
+        )];
+        let mut plan_reserved: HashSet<&str> = HashSet::new();
+        plan_reserved.insert("h");
+        let plan = build_service_plan(
+            &["llm".to_owned()],
+            &records,
+            std::slice::from_ref(&s0),
+            &plan_reserved,
+        );
+        let mut out = String::new();
+        let mut vars = HashSet::new();
+        let action = json!({ "llm": { "call": "llm#1", "part": part } });
+        let err = render_service_step(
+            &mut out,
+            "    ",
+            0,
+            &action,
+            "llm",
+            &records[0],
+            &plan,
+            &mut vars,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains(
+                "step 0 has a malformed service reply on service \"llm\" (20 bytes, not a valid HTTP response)"
+            ),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("replay the token with tear test --replay instead"),
+            "{}",
+            err.message
+        );
+        assert!(!out.contains("status: 200"), "{out}");
     }
 
     #[test]

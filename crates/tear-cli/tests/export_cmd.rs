@@ -442,7 +442,7 @@ fn a_service_step_exports_as_act_and_runs() {
     assert_valid_ts(code);
     assert!(code.contains("await h.act({ llm: {"), "{code}");
     assert!(
-        code.contains("{ deliver: () => req_llm_1.reply({ status: 200, json: { ok: true } }) });"),
+        code.contains(r#"{ deliver: () => req_llm_1.reply({ status: 200, headers: { "content-type": "application/json" }, json: { ok: true } }) });"#),
         "{code}"
     );
     assert!(!code.contains("await h.after("), "{code}");
@@ -484,6 +484,55 @@ fn a_service_step_exports_as_act_and_runs() {
         Some(0),
         "the fixed app passes: {}",
         said(&run)
+    );
+}
+
+#[test]
+fn export_refuses_a_malformed_service_reply_and_writes_no_file() {
+    let project = Project::new();
+    let malformed = fixtures::SERVICE_EXPORT.replace(
+        "reply.json(200, { ok: true })",
+        r#"{ kind: "respond", text: "not an HTTP response" }"#,
+    );
+    assert_ne!(malformed, fixtures::SERVICE_EXPORT);
+    assert!(malformed.contains(r#"{ kind: "respond", text: "not an HTTP response" }"#));
+    let malformed = malformed.replace(
+        "    app.done = app.response.then(async (res) => {\n      app.responded = true;\n      const body = JSON.parse(await res.text()) as { ok?: boolean };\n      app.reply = app.bug || body.ok !== true ? \"declined\" : \"ok\";\n      app.busy = false;\n    });",
+        "    app.done = app.response\n      .then(async (res) => {\n        app.responded = true;\n        const body = JSON.parse(await res.text()) as { ok?: boolean };\n        app.reply = app.bug || body.ok !== true ? \"declined\" : \"ok\";\n        app.busy = false;\n      })\n      .catch(() => {\n        app.responded = true;\n        app.reply = \"malformed\";\n        app.busy = false;\n      });",
+    );
+    assert!(malformed.contains("app.reply = \"malformed\""));
+    project.install("service.tear.ts", &malformed);
+    let token = capture_token_for(
+        &project,
+        "service.tear.ts",
+        &["--plant-bug", "--runs", "20"],
+    );
+
+    let out_file = project.path().join("service.malformed.test.ts");
+    let out = project.tear_human(&[
+        "export",
+        "service.tear.ts",
+        "--plant-bug",
+        "--replay",
+        &token,
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let text = said(&out);
+    assert!(
+        text.contains("step 1 has a malformed service reply on service \"llm\""),
+        "{text}"
+    );
+    assert!(text.contains("not a valid HTTP response"), "{text}");
+    assert!(
+        text.contains("replay the token with tear test --replay instead"),
+        "{text}"
+    );
+    assert!(
+        !out_file.exists(),
+        "export wrote {} on the refusal path",
+        out_file.display()
     );
 }
 
