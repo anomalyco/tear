@@ -767,7 +767,7 @@ impl<'a> Trial<'a> {
         snapshots: &Map<String, Value>,
     ) -> Result<Vec<tear_protocol::ChoiceWire>, Fail> {
         let index = self.step.map_or(0, |s| s + 1);
-        let world = self.world(index + 1, snapshots, &self.events.clone());
+        let world = self.world(index + 1, snapshots, &self.events);
         let reply = self
             .ask_driver("choices", SystemNeed::DriverChoices { world })
             .await
@@ -891,7 +891,7 @@ impl<'a> Trial<'a> {
         self.settle().await?;
         let snapshots = self.observe().await?;
         self.last_snapshot = Some(Value::Object(snapshots.clone()));
-        let world = self.world(index + 1, &snapshots, &self.events.clone());
+        let world = self.world(index + 1, &snapshots, &self.events);
         let completions = std::mem::take(&mut self.completions);
         let mut reply = None;
         for (sent, value) in completions {
@@ -1601,7 +1601,7 @@ impl<'a> Trial<'a> {
             return Ok(snapshots);
         }
         self.driver_state = raw_value(&opened.state);
-        let world = self.world(0, &snapshots, &self.events.clone());
+        let world = self.world(0, &snapshots, &self.events);
         let checked = self
             .ask_driver("check", SystemNeed::DriverCheck { world })
             .await?;
