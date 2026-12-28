@@ -122,13 +122,16 @@ struct TokenAndFailureDBTests {
         let db = FailureDatabase(directory: tempDir)
         let token = try encodeToken(seed: 1, plainTape: PlainTape(atoms: [ChoiceAtom(value: 2, width: 20)]))
         // What TypeScript saves for one test id in two files, with fields a FailureDBEntry doesn't have.
-        let foreign = ["a.test.ts", "b.test.ts"].map { file in
+        let line = { (file: String) in
             #"{"v":1,"testId":"suite_case","testFile":"\#(file)","describePath":["suite"],"origin":{"property":"default","operator":"assertion","verdict":"assertionFailed"},"token":"\#(token)","flaky":false,"recordedAt":""}"#
         }
+        // A git checkout on Windows can end lines in CRLF, and an edited file can be indented.
+        let foreign = [line("a.test.ts") + "\r", "  " + line("b.test.ts") + "\t\r"]
         let mine = "suite::case"
         let url = try #require(db.fileURL(for: mine))
-        let saved = { try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init) }
-        try Data((foreign.joined(separator: "\r\n") + "\r\n").utf8).write(to: url)
+        // Split bytes, not Characters: CRLF is a single one.
+        let saved = { try Data(contentsOf: url).split(separator: 0x0A).map { String(decoding: $0, as: UTF8.self) } }
+        try Data(foreign.map { $0 + "\n" }.joined().utf8).write(to: url)
 
         let entry = FailureDBEntry(testId: mine, origin: FailureOrigin(), token: token, recordedAt: "")
         try db.save(testId: mine, entries: [entry] + db.loadEntries(testId: mine))

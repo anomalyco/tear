@@ -152,20 +152,20 @@ public struct FailureDatabase: Sendable {
         return Self.savedLines(at: url).map(\.entry)
     }
 
-    /// The file's entries, each with the JSON line it was read from. A line can hold fields
-    /// `FailureDBEntry` doesn't know, such as the `testFile` a TypeScript run saves.
-    private static func savedLines(at url: URL) -> [(entry: FailureDBEntry, json: Data)] {
+    /// The file's entries, each with the line it was read from, whitespace and `\r` included. A line
+    /// can hold fields `FailureDBEntry` doesn't know, such as the `testFile` a TypeScript run saves.
+    private static func savedLines(at url: URL) -> [(entry: FailureDBEntry, line: Data)] {
         guard let content = try? Data(contentsOf: url) else {
             return []
         }
         let decoder = JSONDecoder()
-        var lines: [(entry: FailureDBEntry, json: Data)] = []
+        var lines: [(entry: FailureDBEntry, line: Data)] = []
         // Split JSONL bytes before decoding: CRLF is a single Swift Character, and an
         // incomplete UTF-8 sequence in one row must not invalidate other saved failures.
         for line in content.split(separator: 0x0A) {
             if let entry = try? decoder.decode(FailureDBEntry.self, from: line),
                entry.v == 1 {
-                lines.append((entry, line.last == 0x0D ? line.dropLast() : line))
+                lines.append((entry, line))
             }
         }
         return lines
@@ -196,7 +196,7 @@ public struct FailureDatabase: Sendable {
     /// Writes `entries` in origin order. An entry that `others` holds is written as its line there.
     private func writeSortedEntries(
         _ entries: [FailureDBEntry],
-        keeping others: [(entry: FailureDBEntry, json: Data)],
+        keeping others: [(entry: FailureDBEntry, line: Data)],
         to targetURL: URL,
         in dir: URL
     ) throws {
@@ -210,7 +210,7 @@ public struct FailureDatabase: Sendable {
         var lines = Data()
         for e in sorted {
             if let i = others.firstIndex(where: { utf8Equal($0.entry.testId, e.testId) && $0.entry == e }) {
-                lines.append(others.remove(at: i).json)
+                lines.append(others.remove(at: i).line)
             } else {
                 lines.append(try encoder.encode(e))
             }
