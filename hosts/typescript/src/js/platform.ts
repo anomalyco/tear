@@ -989,8 +989,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   /** The app's answer to `req`: from the route that matches, as in Bun, else from `fetch`. */
-  private answer({ options, routes, server }: BunHandler, req: Request): unknown {
-    const handler = matchRoute(routes, req) || options.fetch;
+  private answer({ options, routes, server }: BunHandler, req: Request, upgrade = false): unknown {
+    const handler = matchRoute(routes, req, upgrade) || options.fetch;
     return handler ? handler.call(server, req, server) : new Response(null, { status: 404 });
   }
 
@@ -1410,7 +1410,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const ran = await this.run(async () => {
       let res: unknown;
       try {
-        res = await this.answer(handler, req);
+        res = await this.answer(handler, req, true);
       } catch (err) {
         res = err;
       } finally {
