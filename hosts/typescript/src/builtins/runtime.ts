@@ -629,8 +629,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
         }
         n.cursorNs = t.dueNs;
         tearShm()?.writeRealtimeNs(t.dueNs);
-        n.fire(t);
-        await this.settle(n);
+        await this.fireAndSettle(n, t);
         if (n.failures.length > 0) return;
       }
     } finally {
@@ -640,12 +639,14 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   }
 
   /**
-   * Lets every settled promise chain finish (and anything they schedule at once), local I/O
-   * included. With `budget`, counts the timers it fires and stops past its `max`.
+   * Fires `t`, then lets every settled promise chain finish (and anything they schedule at once),
+   * local I/O included. With `budget`, counts the timers it fires after `t` and stops past its `max`.
    */
-  private async settle(n: NodeRuntime, budget?: { fired: number; max: number }): Promise<void> {
+  private async fireAndSettle(n: NodeRuntime, t: Timer, budget?: { fired: number; max: number }): Promise<void> {
     n.draining++;
     try {
+      // In a native turn of its own, as in `pollDue`.
+      await rawMacrotask(() => n.fire(t));
       for (let i = 0; i < this.maxRounds; i++) {
         const fired = await this.pollDue(n, 0, false, budget);
         if (fired) continue;
@@ -715,22 +716,19 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   }
 
   private async pollDue(n: NodeRuntime, fromId: number, skipAdvancing: boolean, budget?: { fired: number; max: number }): Promise<boolean> {
-    const t = await rawMacrotask(() => {
-      if ((skipAdvancing && n.advancing > 0) || n.failures.length > 0 || n.asyncGate.hasReadyOps()) return null;
+    return rawMacrotask(() => {
+      if ((skipAdvancing && n.advancing > 0) || n.failures.length > 0 || n.asyncGate.hasReadyOps()) return false;
       const t = n.due(n.nowNs(), fromId);
-      if (t === null) return null;
+      if (t === null) return false;
       if (budget !== undefined) {
         if (budget.fired >= budget.max) throw new Error(`builtins(): node ${n.name} fired ${budget.fired} timers and still has more due`);
         budget.fired++;
       }
-      // An immediate runs inside the native turn. After await, promises queued by its callback
-      // would drain ahead of process.nextTick; adding another setImmediate would add a poll.
-      if (t.kind === "immediate") n.fire(t);
-      return t;
+      // The callback runs inside the native turn. After await, promises it queues would drain
+      // ahead of process.nextTick; adding another setImmediate would add a poll.
+      n.fire(t);
+      return true;
     });
-    if (t === null) return false;
-    if (t.kind !== "immediate") n.fire(t);
-    return true;
   }
 
   private async drainLoop(n: NodeRuntime, fromId = 0): Promise<void> {
@@ -832,8 +830,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
         tearShm()?.writeRealtimeNs(at);
         opts.onFire?.(at);
         budget.fired++;
-        n.fire(t);
-        await this.settle(n, budget);
+        await this.fireAndSettle(n, t, budget);
         if (n.failures.length > 0) throw n.failures[0];
       }
     } finally {

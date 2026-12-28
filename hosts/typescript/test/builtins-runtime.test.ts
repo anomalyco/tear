@@ -661,6 +661,29 @@ describe("builtins(): timer failure drains and round limits", () => {
     }
   });
 
+  test("a timer that a clock move or a later request fires runs its nextTicks before its promises", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const order: string[] = [];
+    const arm = (name: string, ms: number) =>
+      setTimeout(() => {
+        void Promise.resolve().then(() => order.push(`${name} promise`));
+        process.nextTick(() => order.push(`${name} tick`));
+      }, ms);
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => {
+        arm("moved", 5);
+        arm("late", 10);
+      }, T0);
+      expect(await rt.advance("a", T0 + 5n * MS)).toBe(1);
+      await rt.run("a", () => {}, T0 + 10n * MS);
+      expect(order).toEqual(["moved tick", "moved promise", "late tick", "late promise"]);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
   test("immediates that start clock moves still count toward maxRounds", async () => {
     const rt = builtins({ maxRounds: 10 });
     const clock = createVirtualClock(T0);

@@ -1,8 +1,23 @@
 const tick = process.nextTick;
-function arm(order: string[]): void {
+/** Ways to run a callback in a native turn of its own. */
+const LATER: Record<string, (fn: () => void) => void> = {
+  immediate: (fn) => void setImmediate(fn),
+  "timeout 0": (fn) => void setTimeout(fn, 0),
+  "timeout 10": (fn) => void setTimeout(fn, 10),
+  message: (fn) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      fn();
+    };
+    port2.postMessage(null);
+  },
+};
+function arm(order: string[], kind: string): void {
+  const later = LATER[kind]!;
   const canceled = setImmediate(() => order.push("canceled"));
   clearImmediate(canceled);
-  setImmediate(() => {
+  later(() => {
     order.push("first");
     void Promise.resolve().then(() => {
       order.push("promise");
@@ -18,9 +33,9 @@ function arm(order: string[]): void {
     let chain = Promise.resolve();
     for (let i = 0; i < 16; i++) chain = chain.then(() => {});
     void chain.then(() => tick(() => order.push("late tick")));
-    setImmediate(() => order.push("nested immediate"));
+    later(() => order.push("nested callback"));
   });
-  setImmediate(() => {
+  later(() => {
     order.push("second");
     tick(() => order.push("tick first"));
     void Promise.resolve().then(() => order.push("promise second"));
@@ -29,11 +44,11 @@ function arm(order: string[]): void {
 
 if (process.argv[2] === "native") {
   const order: string[] = [];
-  arm(order);
+  arm(order, process.argv[3]!);
   process.once("beforeExit", () => console.log(JSON.stringify(order)));
 } else {
   const { js } = await import("../../../src/js/index.ts");
-  await js<string[], null>({
+  await js<string[], string>({
     engine: process.versions.bun ? "bun" : "node",
     start: () => [],
     act: arm,
