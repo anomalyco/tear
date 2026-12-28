@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import http from "node:http";
 import { Readable } from "node:stream";
 import { js } from "../../src/js/index.ts";
-import { CLOSED, CLOSING, OPEN, TearBunClientWebSocket, TearClientWebSocket, type TearServerWebSocket, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
+import { CLOSED, CLOSING, OPEN, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import type { Message } from "../../src/system/index.ts";
 import type { WireMessage } from "../../src/system/protocol.ts";
@@ -167,24 +167,30 @@ describe("the client WebSocket", () => {
     ["Bun", TearBunClientWebSocket, [1001, 1003, 1007, 1008, 1011, 1014]],
   ] as const) {
     test(`close() takes the codes ${engine}'s global WebSocket takes`, () => {
-      const attempt = (code?: number, reason?: string): unknown => {
+      const attempt = (code?: unknown, reason?: unknown): unknown => {
         const out: Message[] = [];
         const port = { node: () => "client", send: (m: Message) => void out.push(m), fail: () => {} };
         const socket = new Client(port, "client/0", "server", "ws://server.tear.test/", [], "blob");
         socket.deliver({ ...ws.accept("client/0", "server", "client"), seq: 0n } as WireMessage);
         try {
-          socket.close(code, reason);
+          socket.close(code as number, reason as string);
         } catch (err) {
-          return [(err as DOMException).name, socket.readyState, out.length];
+          return [(err as Error).constructor.name, (err as Error).name, socket.readyState, out.length];
         }
         return out.slice(1).map((m) => (m.kind === "ws-close" ? [m.code, m.reason] : m.kind));
       };
       expect(attempt()).toEqual([[1005, ""]]);
       for (const code of [1000, 3000, 4999, ...extra]) expect(attempt(code, "x")).toEqual([[code, "x"]]);
       const refused = [999, 1004, 1005, 1006, 1015, 2999, 5000, ...(engine === "Node" ? [1001, 1008, 1011] : [])];
-      for (const code of refused) expect(attempt(code)).toEqual(["InvalidAccessError", OPEN, 1]);
+      for (const code of [...refused, NaN, null, "x", -1, 4999.5]) expect(attempt(code)).toEqual(["DOMException", "InvalidAccessError", OPEN, 1]);
+      // Codes are clamped to 16 bits, a half to the even side, and reasons are made strings.
+      for (const [code, sent] of [["1000", 1000], [1000.5, 1000], [2999.5, 3000], [4998.5, 4998]]) expect(attempt(code)).toEqual([[sent, ""]]);
+      if (engine === "Bun") for (const [code, sent] of [[1001.5, 1002], [3000.75, 3001]]) expect(attempt(code)).toEqual([[sent, ""]]);
+      expect(attempt(1000, 123)).toEqual([[1000, "123"]]);
+      expect(attempt(1000, null)).toEqual([[1000, "null"]]);
+      expect(attempt(undefined, "why")).toEqual([[1000, "why"]]);
       expect(attempt(1000, "é".repeat(61))).toEqual([[1000, "é".repeat(61)]]);
-      expect(attempt(1000, "é".repeat(62))).toEqual(["SyntaxError", OPEN, 1]);
+      expect(attempt(1000, "é".repeat(62))).toEqual([engine === "Node" ? "DOMException" : "SyntaxError", "SyntaxError", OPEN, 1]);
     });
   }
 
@@ -1675,6 +1681,8 @@ describe("the ws package, shimmed", () => {
         [[1001, "going away"], 1001, "going away"],
         [[1008], 1008, ""],
         [[1011], 1011, ""],
+        [[1000.5], 1000, ""],
+        [[1001.9, "x"], 1001, "x"],
         [[4999, "x".repeat(123)], 4999, "x".repeat(123)],
       ] as const) {
         ok(await h.open());
@@ -1696,6 +1704,32 @@ describe("the ws package, shimmed", () => {
         // Already closing: ws ignores the call before it looks at the code.
         const again = ok(await h.act({ args: [999] }));
         expect([again.result, again.out]).toEqual([CLOSING, []]);
+      }
+    });
+  }
+
+  // Before `close` fires, in the same turn.
+  for (const side of ["client", "server"] as const) {
+    test(`a ${side} socket that terminates drops what comes next, and says nothing once its trial ended`, async () => {
+      for (const next of ["close", "reset", "drop"] as const) {
+        const log: unknown[] = [];
+        const port = { node: () => side, send: () => {}, fail: (err: unknown) => void log.push(err) };
+        const peer = side === "client" ? "server" : "client";
+        let inner: TearBunClientWebSocket | TearServerWebSocket;
+        if (side === "client") {
+          inner = new TearBunClientWebSocket(port, "c/0", "server", "ws://server.tear.test/", [], "blob");
+          inner.deliver({ ...ws.accept("c/0", "server", "client"), seq: 0n } as WireMessage);
+          inner.onclose = (ev) => log.push([(ev as CloseEvent).code, (ev as CloseEvent).reason]);
+          inner.terminate();
+        } else {
+          inner = new TearServerWebSocket(port, "c/0", "client", null, { close: (_ws, code, reason) => log.push([code, reason]) }, new Topics(), null);
+          new WsSocket({ server: inner }).terminate();
+        }
+        if (next === "close") inner.deliver({ ...ws.close("c/0", peer, side, 1000, "bye"), seq: 1n } as WireMessage);
+        if (next === "reset") inner.deliver({ ...ws.reset("c/0", peer, side), seq: 1n } as WireMessage);
+        if (next === "drop") inner.drop();
+        await Promise.resolve();
+        expect(log).toEqual(next === "drop" ? [] : [[1006, ""]]);
       }
     });
   }
@@ -1738,6 +1772,14 @@ describe("the ws package, shimmed", () => {
       ["returned", CLOSING],
       ["close", 1006, CLOSED],
     ]);
+
+    // The client's close crosses it: `close` still fires once.
+    log.length = 0;
+    ok(await h.open());
+    ok(await h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/")));
+    ok(await h.act({ kind: "terminate" }));
+    expect(ok(await h.deliver(ws.close("c/0", "c", "server", 1000, "bye"))).out).toEqual([]);
+    expect(log).toEqual([["returned", CLOSING], ["close", 1006, CLOSED]]);
 
     // An error thrown in the handler still fails the step.
     ok(await h.open());

@@ -146,7 +146,16 @@ function isWsDomEventType(type: string): type is WsDomEventType {
 
 /** Whether a close frame may carry `code`: what Bun's client and the `ws` package accept. */
 function wireCloseCode(code: number): boolean {
-  return (code >= 1000 && code <= 1014 && (code < 1004 || code > 1006)) || (code >= 3000 && code <= 4999);
+  return (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999);
+}
+
+/** WebIDL's `[Clamp] unsigned short`, which `WebSocket.close()` applies to its code: a half rounds to even. */
+function clampU16(value: unknown): number {
+  const n = Math.min(Math.max(+(value as number), 0), 65535);
+  if (Number.isNaN(n)) return 0;
+  const low = Math.floor(n);
+  const up = n - low > 0.5 || (n - low === 0.5 && low % 2 === 1);
+  return up ? low + 1 : low;
 }
 
 /** The WebSocket API's client side, in-band: a `ws-open` on construction. */
@@ -199,11 +208,18 @@ export class TearClientWebSocket extends EventTarget {
   }
 
   close(code?: number, reason?: string): void {
-    if (code !== undefined) this.checkCloseCode(code);
-    if (reason !== undefined && Buffer.byteLength(reason) > 123) {
-      throw new DOMException("The close reason must not be greater than 123 UTF-8 bytes", "SyntaxError");
-    }
-    this[CLOSE](code, reason);
+    // The app may pass any value: the WebSocket API converts both.
+    const text = reason === undefined ? undefined : String(reason);
+    // A reason needs a code: without one, it goes out with 1000.
+    const wire = code !== undefined ? clampU16(code) : text ? 1000 : undefined;
+    if (wire !== undefined) this.checkCloseCode(wire);
+    const size = text === undefined ? 0 : Buffer.byteLength(text);
+    if (size > 123) throw this.longReason(size);
+    this[CLOSE](wire, text);
+  }
+
+  protected longReason(size: number): Error {
+    return new DOMException(`The close reason must not be greater than 123 UTF-8 bytes, got ${size}`, "SyntaxError");
   }
 
   protected checkCloseCode(code: number): void {
@@ -248,7 +264,7 @@ export class TearClientWebSocket extends EventTarget {
 
   /** A message from the server on this connection. */
   deliver(m: WireMessage): void {
-    if (this.readyState === CLOSED) return;
+    if (this.readyState === CLOSED || this[ABORTED]) return;
     switch (m.kind) {
       case "ws-accept":
         if (this.readyState !== CONNECTING) return;
@@ -309,6 +325,7 @@ export class TearClientWebSocket extends EventTarget {
     this.readyState = CLOSING;
     this.port.send({ conn: this.conn, from: node, to: this.to, kind: "reset", reason });
     queueMicrotask(() => {
+      if (this.readyState === CLOSED) return; // dropped: the trial ended
       this.readyState = CLOSED;
       if (connecting) this.fire(new Event("error"));
       this.fire(closeEvent(1006, "", false));
@@ -332,6 +349,11 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
     if (!wireCloseCode(code)) {
       throw new DOMException(`The close code must be in 1000-1014, except 1004-1006, or in 3000-4999, got ${code}`, "InvalidAccessError");
     }
+  }
+
+  /** Bun throws a plain `SyntaxError`, not a `DOMException`. */
+  protected override longReason(size: number): Error {
+    return new SyntaxError(`The close reason must not be greater than 123 UTF-8 bytes. Received ${size} bytes.`);
   }
 
   terminate(): void {
@@ -466,6 +488,7 @@ export class TearServerWebSocket<Data = unknown> {
     this.readyState = CLOSING;
     this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "reset", reason: "terminated" });
     queueMicrotask(() => {
+      if (this.readyState === CLOSED) return; // dropped: the trial ended
       this.readyState = CLOSED;
       try {
         this.finish(1006, "");
@@ -545,7 +568,7 @@ export class TearServerWebSocket<Data = unknown> {
 
   /** A message from the client on this connection: runs the app's handler. */
   deliver(m: WireMessage): unknown {
-    if (this.readyState === CLOSED) return undefined;
+    if (this.readyState === CLOSED || this[ABORTED]) return undefined;
     switch (m.kind) {
       case "ws-message":
         if (this.readyState !== OPEN) return undefined;
@@ -731,6 +754,7 @@ export class WsSocket extends EventEmitter {
       if (typeof code !== "number" || !wireCloseCode(code)) throw new TypeError("First argument must be a valid error code number");
       if (reason !== undefined) text = String(reason);
       if (Buffer.byteLength(text) > 123) throw new RangeError("The message must not be greater than 123 bytes");
+      code = Math.trunc(code); // ws writes it as a 16-bit integer
     }
     if (this.inner[CLOSE] !== undefined) this.inner[CLOSE](code, text);
     else this.inner.close(code, text);
