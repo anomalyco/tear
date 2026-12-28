@@ -3,9 +3,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import http from "node:http";
 import { Readable } from "node:stream";
 import { js } from "../../src/js/index.ts";
-import { type TearServerWebSocket, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
+import { CLOSED, CLOSING, OPEN, TearBunClientWebSocket, TearClientWebSocket, type TearServerWebSocket, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import type { Message } from "../../src/system/index.ts";
+import type { WireMessage } from "../../src/system/protocol.ts";
 import { wrapWs } from "../../src/system/hooks.ts";
 import { drive, failed, json, msg, ok } from "./helpers.ts";
 
@@ -159,6 +160,33 @@ describe("the client WebSocket", () => {
     expect(json(r.out)).toEqual([{ conn: "client/0", from: "client", to: "server", kind: "reset", reason: "aborted" }]);
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["error"], ["close", 1006, "", false, 3]]);
   });
+
+  // Node 24 takes 1000 and 3000-4999, Bun 1.4.4 every code a close frame may carry.
+  for (const [engine, Client, extra] of [
+    ["Node", TearClientWebSocket, []],
+    ["Bun", TearBunClientWebSocket, [1001, 1003, 1007, 1008, 1011, 1014]],
+  ] as const) {
+    test(`close() takes the codes ${engine}'s global WebSocket takes`, () => {
+      const attempt = (code?: number, reason?: string): unknown => {
+        const out: Message[] = [];
+        const port = { node: () => "client", send: (m: Message) => void out.push(m), fail: () => {} };
+        const socket = new Client(port, "client/0", "server", "ws://server.tear.test/", [], "blob");
+        socket.deliver({ ...ws.accept("client/0", "server", "client"), seq: 0n } as WireMessage);
+        try {
+          socket.close(code, reason);
+        } catch (err) {
+          return [(err as DOMException).name, socket.readyState, out.length];
+        }
+        return out.slice(1).map((m) => (m.kind === "ws-close" ? [m.code, m.reason] : m.kind));
+      };
+      expect(attempt()).toEqual([[1005, ""]]);
+      for (const code of [1000, 3000, 4999, ...extra]) expect(attempt(code, "x")).toEqual([[code, "x"]]);
+      const refused = [999, 1004, 1005, 1006, 1015, 2999, 5000, ...(engine === "Node" ? [1001, 1008, 1011] : [])];
+      for (const code of refused) expect(attempt(code)).toEqual(["InvalidAccessError", OPEN, 1]);
+      expect(attempt(1000, "é".repeat(61))).toEqual([[1000, "é".repeat(61)]]);
+      expect(attempt(1000, "é".repeat(62))).toEqual(["SyntaxError", OPEN, 1]);
+    });
+  }
 
   test("default binaryType matches Bun global WebSocket (nodebuffer)", async () => {
     const realSrv = Bun.serve({
@@ -1610,4 +1638,110 @@ describe("the ws package, shimmed", () => {
       ]);
     });
   }
+
+  // What ws 8.23.4 does over a real connection, on Node 24.
+  for (const side of ["client", "server"] as const) {
+    test(`a ${side} socket's close() takes ws's codes and refuses the rest, as ws does`, async () => {
+      const peer = side === "client" ? "server" : "client";
+      const conn = "client/0";
+      let sock: WsSocket | null = null;
+      const h = track(
+        drive(
+          js<null, { connect?: true; args?: [code?: unknown, reason?: string] }>({
+            runtime: builtins(),
+            start: () => {
+              if (side === "server") new WsServer({ port: 8080 }).on("connection", (s: WsSocket) => (sock = s));
+              return null;
+            },
+            act: (_app, a) => {
+              if (a.connect) {
+                sock = new WsSocket("ws://server.tear.test/feed");
+                return null;
+              }
+              try {
+                sock!.close(...(a.args as [number, string]));
+              } catch (err) {
+                return [(err as Error).constructor.name, (err as Error).message, sock!.readyState];
+              }
+              return sock!.readyState;
+            },
+          }),
+          side,
+        ),
+      );
+      for (const [args, code, reason] of [
+        [[], 1005, ""],
+        [[1000, "done"], 1000, "done"],
+        [[1001, "going away"], 1001, "going away"],
+        [[1008], 1008, ""],
+        [[1011], 1011, ""],
+        [[4999, "x".repeat(123)], 4999, "x".repeat(123)],
+      ] as const) {
+        ok(await h.open());
+        if (side === "client") {
+          ok(await h.act({ connect: true }));
+          ok(await h.deliver(ws.accept(conn, "server", "client")));
+        } else ok(await h.deliver(ws.open(conn, "client", "server", "ws://server.tear.test/")));
+        for (const bad of [999, 1004, 1005, 1006, 1015, 2999, 5000, "1000", null]) {
+          expect(ok(await h.act({ args: [bad] })).result).toEqual(["TypeError", "First argument must be a valid error code number", OPEN]);
+        }
+        expect(ok(await h.act({ args: [1000, "x".repeat(124)] })).result).toEqual([
+          "RangeError",
+          "The message must not be greater than 123 bytes",
+          OPEN,
+        ]);
+        const closed = ok(await h.act({ args: [...args] }));
+        expect(closed.result).toBe(CLOSING);
+        expect(json(closed.out)).toEqual([{ conn, from: side, to: peer, kind: "ws-close", code, reason }]);
+        // Already closing: ws ignores the call before it looks at the code.
+        const again = ok(await h.act({ args: [999] }));
+        expect([again.result, again.out]).toEqual([CLOSING, []]);
+      }
+    });
+  }
+
+  test("a server socket's terminate() stays CLOSING until close fires, once the caller returns, as ws does", async () => {
+    const log: unknown[] = [];
+    let sock: WsSocket | null = null;
+    const h = track(
+      drive(
+        js<null, { kind: string }>({
+          runtime: builtins(),
+          start: () => {
+            new WsServer({ port: 8080 }).on("connection", (s: WsSocket) => (sock = s));
+            return null;
+          },
+          act: (_app, a) => {
+            if (a.kind === "log") return log;
+            if (a.kind === "terminate") {
+              sock!.terminate();
+              sock!.terminate();
+              sock!.on("close", (code: number) => log.push(["close", code, sock!.readyState]));
+              log.push(["returned", sock!.readyState]);
+            } else {
+              sock!.on("close", () => {
+                throw new Error("the app's close handler failed");
+              });
+              sock!.terminate();
+            }
+            return null;
+          },
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    ok(await h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/")));
+    const cut = ok(await h.act({ kind: "terminate" }));
+    expect(json(cut.out)).toEqual([{ conn: "c/0", from: "server", to: "c", kind: "reset", reason: "terminated" }]);
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([
+      ["returned", CLOSING],
+      ["close", 1006, CLOSED],
+    ]);
+
+    // An error thrown in the handler still fails the step.
+    ok(await h.open());
+    ok(await h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/")));
+    expect(JSON.stringify(failed(await h.act({ kind: "throw" })))).toContain("the app's close handler failed");
+  });
 });
