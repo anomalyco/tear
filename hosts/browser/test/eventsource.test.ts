@@ -73,6 +73,18 @@ describe("EventSource", () => {
     ["text/event-stream; charset=latin1", false],
     ["text/event-stream-x", false],
     ["application/json; profile=text/event-stream", false],
+    ["text/event-stream; charset=", true],
+    ["text/event-stream; charset=; charset=latin1", false],
+    ['text/event-stream; charset=""; charset=latin1', true],
+    ['text/event-stream; foo="a; charset=latin1"', true],
+    [String.raw`text/event-stream; charset="utf\-8"`, true],
+    ["text/event-stream; charset = latin1", true],
+    ["text/event-stream; charset= latin1", false],
+    ['text/event-stream; charset=utf-8"', false],
+    ["text/event-stream; charset=utf-8 junk", false],
+    ["text/plain, text/event-stream", true],
+    ["text/event-stream, text/plain", false],
+    ["text/event-stream; charset=latin1, text/event-stream", false],
   ] as const) {
     test(`a response of ${contentType} is ${ok ? "read" : "refused"}`, async () => {
       expect(await stream(ok ? ["data: a\n\n"] : [], contentType)).toEqual(ok ? ["open", 'message "a" '] : ["error 2"]);

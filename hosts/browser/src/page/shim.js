@@ -2079,6 +2079,23 @@
   }
   W.XMLHttpRequest = TearXHR;
 
+  /** Whether Chromium takes a Content-Type for an event stream: the last type counts, with no charset or utf-8. */
+  function isEventStream(header) {
+    let type = "", charset = "";
+    // Cut at commas, then at semicolons, but not inside quotes.
+    for (const value of header.match(/(?:"(?:\\.|[^"\\])*(?:"|$)|[^,"])+/g) || []) {
+      const own = value.trim().split(/[ \t;(]/, 1)[0].toLowerCase(); let found;
+      if (!own.includes("/") || own === "*/*") continue;
+      for (const [, name, quoted, plain] of value.matchAll(/;[ \t]*([^;=]*)(?:=[ \t]*(?:"((?:\\.|[^"\\])*)(?:"[^;]*|$)|([^;]*)))?/g)) {
+        // The first charset counts. One with nothing after the `=` is no charset, but `""` is.
+        if (name.toLowerCase() === "charset" && found === undefined) found = quoted === undefined ? (plain || "").trim() || undefined : quoted.replace(/\\(.)/g, "$1").trim();
+      }
+      // The same type again keeps the charset it had.
+      charset = found === undefined && own === type ? charset : found || ""; type = own;
+    }
+    return type === "text/event-stream" && (charset === "" || charset.toLowerCase() === "utf-8");
+  }
+
   class TearEventSource extends EventTarget {
     constructor(url, opts) {
       super(); this.url = new RealURL(String(url), W.location.href).href; this.readyState = 0;
@@ -2103,10 +2120,8 @@
         deliver: (m) => {
           if (this.readyState === 2) return;
           if (m.kind === "response") {
-            const ct = (Array.isArray(m.headers) ? m.headers : Object.entries(m.headers || {})).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "";
-            const [mime, ...params] = String(ct).split(";");
-            const charset = params.map((p) => /^\s*charset\s*=\s*"?([^"\s]*)/i.exec(p)).find((c) => c !== null);
-            if (m.status !== 200 || mime.trim().toLowerCase() !== "text/event-stream" || (charset && charset[1].toLowerCase() !== "utf-8")) { this._fail(); return; }
+            const type = (Array.isArray(m.headers) ? m.headers : Object.entries(m.headers || {})).filter(([k]) => k.toLowerCase() === "content-type").map(([, v]) => v).join(", ");
+            if (m.status !== 200 || !isEventStream(type)) { this._fail(); return; }
             this.readyState = 1; fire(this, new Event("open"));
             if (m.body && (m.body.text || m.body.bytes)) this._feed(this._dec.decode(bytesOf(m.body), { stream: true }));
             if (!m.stream) this._reconnect();
