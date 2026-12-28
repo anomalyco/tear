@@ -836,8 +836,10 @@ describe("gen.date and gen.url", () => {
     const detached = new ArrayBuffer(1);
     structuredClone(detached, { transfer: [detached] });
     expect(canonicalValueKey(detached)).toBe(canonicalValueKey(detached));
-    const tagged = () => ({ a: 1, [Symbol.toStringTag]: "ArrayBuffer" });
-    expect(canonicalValueKey(tagged())).toBe(canonicalValueKey(tagged()));
+    const tagged = (a: number) => ({ a, [Symbol.toStringTag]: "ArrayBuffer" });
+    expect(canonicalValueKey(tagged(1))).toBe(canonicalValueKey(tagged(1)));
+    expect(canonicalValueKey(tagged(1))).not.toBe(canonicalValueKey(tagged(2)));
+    expect(canonicalValueKey(tagged(1))).not.toBe(canonicalValueKey(new ArrayBuffer(0)));
     expect(canonicalValueKey({ a: 1, b: [2] })).toBe(canonicalValueKey(nullProto));
     expect(canonicalValueKey(nullProto)).toBe(canonicalValueKey(vmLiteral));
 
