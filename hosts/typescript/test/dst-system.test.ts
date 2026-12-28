@@ -686,6 +686,12 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
     expect(appReceives(b)).toEqual(streamed(200, "\uFEFFabc"));
   });
 
+  test("a chunk size after a byte order mark is refused, as the fabric refuses it", () => {
+    const sw = openCall();
+    sw.replyService("llm", "llm#1", reply.sseHead());
+    expect(() => sw.replyService("llm", "llm#1", { kind: "send", text: "\uFEFF3\r\nabc\r\n" })).toThrow("bad chunk size");
+  });
+
   test("a chunk size is read as the fabric reads it: hex, an optional '+', and an extension after ';'", () => {
     const sw = openCall();
     sw.replyService("llm", "llm#1", reply.sseHead());

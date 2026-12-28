@@ -535,7 +535,7 @@ describe("Bun.serve's websocket handlers", () => {
 
   test("Bun.serve ping/pong handlers get data, and ping()/pong() send frames", async () => {
     const log: unknown[] = [];
-    let srvWs: { ping(data?: string | Buffer): number; pong(data?: string | Buffer): number } | null = null;
+    let srvWs: Record<"ping" | "pong", (data?: unknown) => number> | null = null;
     const h = track(
       drive(
         js<null, { kind: string }>({
@@ -548,7 +548,7 @@ describe("Bun.serve's websocket handlers", () => {
               },
               websocket: {
                 open(ws) {
-                  srvWs = ws;
+                  srvWs = ws as unknown as typeof srvWs;
                 },
                 ping(_ws, data) {
                   log.push(["ping", data.length]);
@@ -561,9 +561,23 @@ describe("Bun.serve's websocket handlers", () => {
             return null;
           },
           act: (_app, a) => {
-            if (a.kind === "ping") srvWs!.ping("nonce");
-            else if (a.kind === "pong") srvWs!.pong("reply");
+            if (a.kind === "ping") return srvWs!.ping("nonce");
+            else if (a.kind === "pong") return srvWs!.pong("reply");
             else if (a.kind === "log") return log.splice(0);
+            else if (a.kind === "sizes") {
+              const payloads = [undefined, null, "", "é", Buffer.alloc(4), new ArrayBuffer(5)];
+              return payloads.flatMap((data) => [srvWs!.ping(data), srvWs!.pong(data)]);
+            } else if (a.kind === "bad") {
+              return (["ping", "pong"] as const).flatMap((name) =>
+                [{}, 5, true, [1]].map((data) => {
+                  try {
+                    return srvWs![name](data);
+                  } catch (err) {
+                    return String(err);
+                  }
+                }),
+              );
+            }
             return null;
           },
         }),
@@ -600,6 +614,14 @@ describe("Bun.serve's websocket handlers", () => {
       },
     ]);
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["ping", 3], ["pong", 3]]);
+    expect([ping.result, pong.result]).toEqual([5, 5]);
+    expect(ok(await h.act({ kind: "sizes" })).result).toEqual([0, 0, 0, 0, 0, 0, 2, 2, 4, 4, 5, 5]);
+    const bad = ok(await h.act({ kind: "bad" }));
+    expect(bad.out).toEqual([]);
+    expect(bad.result).toEqual([
+      ...Array(4).fill("Error: ping expects a string, Blob, or BufferSource"),
+      ...Array(4).fill("Error: pong expects a string, Blob, or BufferSource"),
+    ]);
   });
 });
 
@@ -921,6 +943,16 @@ describe("the ws package, shimmed", () => {
                 return (err as Error).name;
               }
             }
+            if (a.kind === "ping-object") {
+              return [{}, true].map((data) => {
+                try {
+                  sock!.ping(data);
+                  return "no throw";
+                } catch (err) {
+                  return (err as Error).name;
+                }
+              });
+            }
             if (a.kind === "ping-closed") {
               sock!.ping((err?: Error) => log.push(["closed-ping", err instanceof Error]));
               sock!.pong((err?: Error) => log.push(["closed-pong", err instanceof Error]));
@@ -939,6 +971,9 @@ describe("the ws package, shimmed", () => {
     expect(ok(await h.act({ kind: "ping-early" })).result).toContain("CONNECTING");
     ok(await h.deliver(ws.accept("client/0", "server", "client")));
     expect(ok(await h.act({ kind: "ping-too-long" })).result).toBe("RangeError");
+    const object = ok(await h.act({ kind: "ping-object" }));
+    expect(object.out).toEqual([]);
+    expect(object.result).toEqual(["TypeError", "TypeError"]);
     const ping = ok(await h.act({ kind: "ping" }));
     expect(json(ping.out)).toEqual([
       {
@@ -1000,6 +1035,7 @@ describe("the ws package, shimmed", () => {
           },
           act: (_app, a) => {
             if (a.kind === "ping") sock!.ping("nonce");
+            else if (a.kind === "ping-number") sock!.ping(7);
             else if (a.kind === "pong") sock!.pong("reply");
             else if (a.kind === "log") return log.splice(0);
             return null;
@@ -1039,6 +1075,8 @@ describe("the ws package, shimmed", () => {
         body: { bytes: Buffer.from("reply").toString("base64") },
       },
     ]);
+    const number = ok(await h.act({ kind: "ping-number" }));
+    expect(json(number.out)).toMatchObject([{ kind: "ws-ping", body: { bytes: Buffer.from("7").toString("base64") } }]);
     ok(await h.deliver(ws.reset("c/0", "c", "server")));
     const closed = ok(await h.act({ kind: "ping" }));
     expect(json(closed.out)).toEqual([]);

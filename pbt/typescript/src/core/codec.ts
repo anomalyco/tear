@@ -5,7 +5,7 @@
  */
 
 const ENCODER = new TextEncoder();
-const DECODER = new TextDecoder();
+const DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export class Writer {
   private buf = new Uint8Array(256);

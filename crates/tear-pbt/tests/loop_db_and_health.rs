@@ -118,7 +118,8 @@ fn rewriting_a_shared_file_keeps_other_tests_lines_as_they_are() {
             entry(5).token
         )
     };
-    let others = [line("a.test.ts"), line("b.test.ts")];
+    // A git checkout on Windows can end lines in CRLF, and an edited file can be indented.
+    let others = [line("a.test.ts"), format!("  {}\t\r", line("b.test.ts"))];
 
     let fdir = temp_failure_dir("db-foreign-lines");
     std::fs::create_dir_all(&fdir).unwrap();
@@ -126,7 +127,8 @@ fn rewriting_a_shared_file_keeps_other_tests_lines_as_they_are() {
     std::fs::write(&path, format!("{}\n{}\n", others[0], others[1])).unwrap();
     let saved = || -> Vec<String> {
         let text = std::fs::read_to_string(&path).unwrap();
-        text.lines().map(str::to_owned).collect()
+        let text = text.strip_suffix('\n').expect("a final newline");
+        text.split('\n').map(str::to_owned).collect()
     };
     let own = |value: u64| serde_json::to_string(&entry(value)).unwrap();
 

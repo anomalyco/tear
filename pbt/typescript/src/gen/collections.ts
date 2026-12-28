@@ -28,6 +28,12 @@ export type RefIds = Map<unknown, number>;
 /** Throws on anything but an `ArrayBuffer`, whichever realm it is from. */
 const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!;
 
+/** A typed array's name, or `undefined` for a `DataView`, whichever realm it is from. */
+const typedArrayName = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+)!.get!;
+
 /** A literal, `Object.create(null)` or a `node:vm` realm's literal, but not a class instance. */
 function isPlainObject(val: object): boolean {
   const proto: unknown = Object.getPrototypeOf(val);
@@ -71,7 +77,7 @@ export function canonicalValueKey(val: unknown, ids: RefIds): string {
   if (val instanceof RegExp) return "re:" + JSON.stringify(val.source) + ":" + val.flags;
   if (val instanceof Error) return "err:" + JSON.stringify(val.name) + ":" + JSON.stringify(val.message);
   if (ArrayBuffer.isView(val)) {
-    if (val instanceof DataView) {
+    if (typedArrayName.call(val) === undefined) {
       const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
       return "dv:" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
     }
@@ -79,9 +85,11 @@ export function canonicalValueKey(val: unknown, ids: RefIds): string {
     return "ta:" + name + ":[" + Array.from(val as unknown as ArrayLike<unknown>, key).join(",") + "]";
   }
   if (t === "object" && isPlainObject(val as object)) {
-    const rec = val as Record<string, unknown>;
-    const keys = Object.keys(rec).sort();
-    return "obj:{" + keys.map((k) => JSON.stringify(k) + ":" + key(rec[k])).join(",") + "}";
+    const rec = val as Record<PropertyKey, unknown>;
+    const parts = Object.keys(rec).sort().map((k) => JSON.stringify(k) + ":" + key(rec[k]));
+    const symbols = Object.getOwnPropertySymbols(rec).filter((s) => Object.prototype.propertyIsEnumerable.call(rec, s));
+    parts.push(...symbols.map((s) => "[" + key(s) + "]:" + key(rec[s])).sort());
+    return "obj:{" + parts.join(",") + "}";
   }
   if (t === "object") {
     try {
