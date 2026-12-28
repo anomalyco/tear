@@ -2018,7 +2018,13 @@
     const charset = params.map((p) => /^\s*charset\s*=\s*"?([^"\s]+)/i.exec(p)).find((m) => m !== null);
     return { essence: /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/.test(essence) ? essence : none, charset: charset ? charset[1] : "" };
   };
-  const decoderOf = (charset) => { try { return new TextDecoder(charset); } catch { return new TextDecoder(); } };
+  // A byte order mark overrides the declared charset, as in Chromium.
+  const decoderOf = (charset, bytes) => {
+    const mark = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? "utf-8"
+      : bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+      : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : charset;
+    try { return new TextDecoder(mark); } catch { return new TextDecoder(); }
+  };
   /** The content type and size of a request body, as `[type, bytes]`; a type is only sent if the page set none. */
   const bodyInfo = (body) => {
     if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(body.toString()).length];
@@ -2112,7 +2118,8 @@
         const { essence, charset } = this._mime(), html = essence === "text/html";
         // Without a type, `responseXML` is for XML only.
         if (html ? this._type === "" : !/^(text|application)\/xml$|\+xml$/.test(essence)) return null;
-        const text = decoderOf(charset).decode(this._bytes());
+        const bytes = this._bytes();
+        const text = decoderOf(charset, bytes).decode(bytes);
         const as = html || ["text/xml", "application/xhtml+xml", "image/svg+xml"].includes(essence) ? essence : "application/xml";
         const doc = new DOMParser().parseFromString(text, as);
         this._memo = { doc: !html && doc.querySelector("parsererror") !== null ? null : doc };
@@ -2208,20 +2215,26 @@
       this._data(req, bytes);
       if (whole) this._end(req);
     }
+    _decode(ended, bytes) {
+      if (this._type !== "" && this._type !== "text") return;
+      if (this._dec === null) {
+        // Chromium waits for 3 bytes before decoding, so a mark split over chunks is seen.
+        if (!ended && this._loaded < 3) return;
+        bytes = this._bytes(); this._dec = decoderOf(this._mime().charset, bytes);
+      }
+      this._text += this._dec.decode(bytes, { stream: !ended });
+    }
     _data(req, bytes) {
       if (this._req !== req || bytes.length === 0) return;
       this._chunks.push(bytes); this._loaded += bytes.length; this.readyState = 3;
-      if (this._type === "" || this._type === "text") {
-        if (this._dec === null) this._dec = decoderOf(this._mime().charset);
-        this._text += this._dec.decode(bytes, { stream: true });
-      }
+      this._decode(false, bytes);
       this._state(3);
       if (this._req === req) this._progress("progress");
     }
     _end(req) {
       if (this._req !== req) return;
       this._drop(null);
-      if (this._dec !== null) this._text += this._dec.decode();
+      this._decode(true);
       this._state(4);
       if (this.readyState !== 4) return; // Aborted or opened again meanwhile.
       this._progress("load"); this._progress("loadend");

@@ -40,6 +40,8 @@ async function run(code: string, then: (h: Harness) => Promise<unknown> = async 
 
 const answer = (type: string, body: string, conn = "web/0") => (h: Harness) =>
   h.deliver({ conn, kind: "response", status: 200, headers: { "content-type": type, "content-length": String(Buffer.byteLength(body)) }, body: { text: body } });
+const raw = (type: string, bytes: number[], conn = "web/0") => (h: Harness) =>
+  h.deliver({ conn, kind: "response", status: 200, headers: { "content-type": type, "content-length": String(bytes.length) }, body: { bytes: Buffer.from(bytes).toString("base64") } });
 
 describe("response types", () => {
   const get = (type: string) => `const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.responseType = '${type}';
@@ -77,6 +79,44 @@ describe("response types", () => {
   });
 });
 
+describe("byte order marks", () => {
+  const TEXT = "const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.onload = () => log.push(x.responseText); x.send();";
+  const DOC = "const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.responseType = 'document'; x.onload = () => log.push(show(x.response)); x.send();";
+  const cases: [name: string, type: string, code: string, bytes: number[], expected: unknown[]][] = [
+    ["a UTF-8 mark overrides an iso-8859-1 text charset", "text/plain; charset=iso-8859-1", TEXT, [0xef, 0xbb, 0xbf, 0x68, 0x69], ["hi"]],
+    ["a UTF-8 mark overrides an iso-8859-1 document charset", "text/html; charset=iso-8859-1", DOC, [0xef, 0xbb, 0xbf, ...Buffer.from("<p>hi</p>")], ["document <html><head></head><body><p>hi</p></body></html>"]],
+    ["a UTF-16LE mark overrides the UTF-8 default", "text/plain", TEXT, [0xff, 0xfe, 0x68, 0x00, 0x69, 0x00], ["hi"]],
+    ["a UTF-16BE mark overrides the UTF-8 default", "text/plain", TEXT, [0xfe, 0xff, 0x00, 0x68, 0x00, 0x69], ["hi"]],
+  ];
+  for (const [name, type, code, bytes, expected] of cases) {
+    test(name, async () => {
+      expect(await run(code, raw(type, bytes))).toEqual(expected);
+    });
+  }
+
+  test("a mark split over chunks is read, and a shorter prefix is not a mark", async () => {
+    const code = "const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.onreadystatechange = () => log.push(x.readyState + ' ' + x.responseText); x.send();";
+    const stream = (chunks: number[][]) => async (h: Harness) => {
+      await h.deliver({ conn: "web/0", kind: "response", status: 200, headers: { "content-type": "text/plain; charset=iso-8859-1" }, stream: true });
+      for (const b of chunks) await h.deliver({ conn: "web/0", kind: "chunk", body: { bytes: Buffer.from(b).toString("base64") } });
+      await h.deliver({ conn: "web/0", kind: "end" });
+    };
+    expect(await run(code, stream([[0xef], [0xbb], [0xbf], [0x68]]))).toEqual(["2 ", "3 ", "3 ", "3 ", "3 h", "4 h"]);
+    expect(await run(code, stream([[0xef], [0xbb], [0x68]]))).toEqual(["2 ", "3 ", "3 ", "3 ï»h", "4 ï»h"]);
+  });
+
+  test("a body shorter than 3 bytes is decoded when it ends", async () => {
+    const code = "const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.onreadystatechange = () => log.push(x.readyState + ' ' + x.responseText); x.send();";
+    const cases: [type: string, bytes: number[], text: string][] = [
+      ["text/plain", [0x68], "h"],
+      ["text/plain; charset=iso-8859-1", [0xff], "ÿ"],
+    ];
+    for (const [type, bytes, text] of cases) {
+      expect(await run(code, raw(type, bytes))).toEqual(["2 ", "3 ", "4 " + text]);
+    }
+  });
+});
+
 describe("events and states", () => {
   test("a response fires every state and progress event, with its length", async () => {
     const code = "const x = new XMLHttpRequest(); trace(x); x.open('GET', S + '/p'); x.send(); log.push('sent');";
@@ -90,11 +130,11 @@ describe("events and states", () => {
     const code = "const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.onreadystatechange = () => log.push(x.readyState + ' ' + x.responseText); x.onprogress = (e) => log.push(e.loaded); x.send();";
     const log = await run(code, async (h) => {
       await h.deliver({ conn: "web/0", kind: "response", status: 200, headers: {}, stream: true });
-      await h.deliver({ conn: "web/0", kind: "chunk", body: { bytes: Buffer.from([0x61, 0xc3]).toString("base64") } });
+      await h.deliver({ conn: "web/0", kind: "chunk", body: { bytes: Buffer.from([0x61, 0x62, 0xc3]).toString("base64") } });
       await h.deliver({ conn: "web/0", kind: "chunk", body: { bytes: Buffer.from([0xa9]).toString("base64") } });
       await h.deliver({ conn: "web/0", kind: "end" });
     });
-    expect(log).toEqual(["2 ", "3 a", 2, "3 aé", 3, "4 aé"]);
+    expect(log).toEqual(["2 ", "3 ab", 3, "3 abé", 4, "4 abé"]);
   });
 
   test("abort() in flight fires abort and loadend, and resets the request", async () => {
