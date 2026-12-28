@@ -9,7 +9,7 @@ use crate::actions::TrialActions;
 use crate::guided::types::Masks;
 use crate::labels::CheckPoint;
 use crate::schedule::{
-    decisions_from_log, merge_log, points_with_floor, rebase, StreamScheduler, StreamStrategy,
+    decisions_from_log, points_with_floor, StepLog, StreamScheduler, StreamStrategy,
 };
 use crate::services::ObservedRequest;
 use crate::tape::{encode_token, StatefulHeader, StatefulTape, StepFrame, Tape};
@@ -22,7 +22,7 @@ use tear_pbt_core::{derive_subseed, SplitMix64};
 use tear_protocol::{
     decode_act_result, decode_choices_result, decode_open_call_body, Command, DriverReply,
     DriverReplyOutcome, Event, FailureWire, HeaderValue, Label, OpenCall, ReplayDecision, Schedule,
-    ScheduleLog, Sent, World,
+    Sent, World,
 };
 
 /// The most choice points each stream has made in a step, by stream and the step's action tag.
@@ -94,7 +94,7 @@ struct PendingSend {
 #[derive(Default)]
 struct NodeStream {
     requests: u32,
-    log: ScheduleLog,
+    log: StepLog,
 }
 
 /// One fake-service call the engine has seen and can address by id.
@@ -213,7 +213,7 @@ impl<'a> Trial<'a> {
                 Some(Schedule::default_order())
             } else if let Some(frame) = &self.recorded {
                 Some(Schedule::Replay {
-                    replay: rebase(frame.stream(&name), &rec.log),
+                    replay: rec.log.rebase(frame.stream(&name)),
                     calls: None,
                 })
             } else {
@@ -329,7 +329,7 @@ impl<'a> Trial<'a> {
             }
             let name = format!("{kind}:{node}");
             let rec = self.streams.entry(name).or_default();
-            merge_log(&mut rec.log, log, rec.requests.saturating_sub(1));
+            rec.log.merge(log, rec.requests.saturating_sub(1));
         }
         for d in &reply.done {
             if let Some(p) = self.pending.get(&d.id) {
@@ -708,8 +708,8 @@ impl<'a> Trial<'a> {
         let mut counts = vec![("switch".to_owned(), switch.decisions.len() as u32)];
         frame.set_stream("switch", decisions_from_log(&switch));
         for (name, rec) in &self.streams {
-            counts.push((name.clone(), rec.log.decisions.len() as u32));
-            frame.set_stream(name, decisions_from_log(&rec.log));
+            counts.push((name.clone(), rec.log.log().decisions.len() as u32));
+            frame.set_stream(name, decisions_from_log(rec.log.log()));
         }
         for (name, n) in counts.into_iter().filter(|(_, n)| *n > 0) {
             let most = self
@@ -767,7 +767,7 @@ impl<'a> Trial<'a> {
         snapshots: &Map<String, Value>,
     ) -> Result<Vec<tear_protocol::ChoiceWire>, Fail> {
         let index = self.step.map_or(0, |s| s + 1);
-        let world = self.world(index + 1, snapshots, &self.events.clone());
+        let world = self.world(index + 1, snapshots, &self.events);
         let reply = self
             .ask_driver("choices", SystemNeed::DriverChoices { world })
             .await
@@ -891,7 +891,7 @@ impl<'a> Trial<'a> {
         self.settle().await?;
         let snapshots = self.observe().await?;
         self.last_snapshot = Some(Value::Object(snapshots.clone()));
-        let world = self.world(index + 1, &snapshots, &self.events.clone());
+        let world = self.world(index + 1, &snapshots, &self.events);
         let completions = std::mem::take(&mut self.completions);
         let mut reply = None;
         for (sent, value) in completions {
@@ -1601,7 +1601,7 @@ impl<'a> Trial<'a> {
             return Ok(snapshots);
         }
         self.driver_state = raw_value(&opened.state);
-        let world = self.world(0, &snapshots, &self.events.clone());
+        let world = self.world(0, &snapshots, &self.events);
         let checked = self
             .ask_driver("check", SystemNeed::DriverCheck { world })
             .await?;

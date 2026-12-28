@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { createConnection } from "node:net";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import WebSocketDefault, { WebSocket as WsWebSocket, WebSocketServer } from "ws";
 
@@ -137,6 +138,112 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
         cjs: required === WebSocketDefault,
         cjsServer: required.WebSocketServer === WebSocketServer,
       };
+    },
+    "ws global": () => {
+      const g = new WebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/bin`);
+      const initialBinaryType = g.binaryType;
+      let earlyError = "";
+      try {
+        g.send("early");
+      } catch (err) {
+        earlyError = `${err instanceof DOMException}:${(err as DOMException).name}`;
+      }
+      g.addEventListener("message", async (ev) => {
+        const data = ev.data as unknown;
+        if (typeof data === "string") {
+          log.push(["text", data]);
+        } else if (data instanceof Blob) {
+          log.push(["blob", [...new Uint8Array(await data.arrayBuffer())]]);
+        } else if (data instanceof ArrayBuffer) {
+          log.push(["arraybuffer", [...new Uint8Array(data)]]);
+        } else if (Buffer.isBuffer(data)) {
+          log.push(["buffer", [...data]]);
+        } else {
+          log.push(["other", typeof data]);
+        }
+      });
+      return { initialBinaryType, earlyError, isWebSocket: g instanceof WebSocket };
+    },
+    "ws global mode": () => {
+      const gAb = new WebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/ab`);
+      gAb.binaryType = "arraybuffer";
+      const gBuf = new WebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/buf`);
+      gBuf.binaryType = "nodebuffer";
+      for (const [label, s] of [["ab", gAb], ["buf", gBuf]] as const) {
+        s.addEventListener("open", () => {
+          s.send("hi");
+          s.send(new Uint8Array([1, 2]).buffer);
+          s.send(new Uint8Array([9, 3, 4, 9]).subarray(1, 3));
+          try {
+            s.send(new Blob([new Uint8Array([5])]));
+          } catch (err) {
+            log.push([`${label}:blob-send`, (err as Error).name]);
+          }
+        });
+        s.addEventListener("message", (ev) => {
+          const data = ev.data as unknown;
+          if (data instanceof ArrayBuffer) log.push([`${label}:recv`, "arraybuffer", [...new Uint8Array(data)]]);
+          else if (Buffer.isBuffer(data)) log.push([`${label}:recv`, "buffer", [...data]]);
+          else log.push([`${label}:recv`, typeof data, data]);
+        });
+      }
+      return "opened";
+    },
+    "ws api": () => {
+      const sock = new WsWebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/api`) as unknown as WsWebSocket & {
+        binaryType: string;
+        addEventListener(type: string, fn: (ev: unknown) => void, opts?: { once?: boolean }): void;
+        removeEventListener(type: string, fn: (ev: unknown) => void): void;
+        onopen: ((ev: Event) => unknown) | null;
+        onmessage: ((ev: MessageEvent) => unknown) | null;
+        onclose: ((ev: CloseEvent) => unknown) | null;
+      };
+      let earlyError = "";
+      try {
+        sock.send("early");
+      } catch (err) {
+        earlyError = `${err instanceof DOMException}:${(err as Error).name}:${(err as Error).message}`;
+      }
+      const binaryType = sock.binaryType;
+      const removed = () => log.push(["removed"]);
+      sock.addEventListener("open", removed);
+      sock.removeEventListener("open", removed);
+      sock.addEventListener("open", (ev) => log.push(["ael:open", (ev as Event).type, ((ev as Event).target as unknown) === sock]));
+      sock.onopen = (ev) => log.push(["onopen", ev.type, (ev.target as unknown) === sock]);
+      sock.addEventListener("message", (ev) => {
+        const d = (ev as MessageEvent).data as unknown;
+        log.push(["ael:message", typeof d, Buffer.isBuffer(d), typeof d === "string" ? d : [...(d as Buffer)]]);
+      });
+      sock.on("message", (d: Buffer, isBinary: boolean) => {
+        log.push(["on:message", Buffer.isBuffer(d), isBinary, [...d]]);
+      });
+      sock.onmessage = (ev) => {
+        const d = ev.data as unknown;
+        log.push(["onmessage", typeof d, Buffer.isBuffer(d)]);
+      };
+      sock.onclose = (ev) => log.push(["onclose", ev.code, ev.reason, ev.wasClean]);
+      return { binaryType, earlyError };
+    },
+    "ws server": () => {
+      const wss = new WebSocketServer({ path: "/api" });
+      wss.on("connection", (socket: WsWebSocket & { onmessage: ((ev: MessageEvent) => unknown) | null }, req: { url?: string; headers: Record<string, string | undefined>; socket: { remoteAddress?: string; encrypted?: boolean }; connection: unknown; complete: boolean; httpVersion: string }) => {
+        log.push([
+          "req",
+          {
+            isReadable: req instanceof Readable,
+            isRequest: req instanceof Request,
+            url: req.url,
+            host: req.headers["host"],
+            remoteAddress: req.socket.remoteAddress,
+            encrypted: req.socket.encrypted,
+            connectionMatchesSocket: req.connection === req.socket,
+            complete: req.complete,
+            httpVersion: req.httpVersion,
+          },
+        ]);
+        socket.onmessage = (ev) => log.push(["srv:onmessage", typeof ev.data, ev.data]);
+      });
+      return "listening";
     },
     spawn: () => {
       const child = spawn("echo", ["hi"]);

@@ -153,7 +153,7 @@ impl DriverRequest {
 }
 
 /// A request on the wire, fields in the order the TypeScript driver writes them.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DriverRequestWire {
     v: u32,
@@ -192,6 +192,28 @@ struct DriverRequestWire {
         skip_serializing_if = "Option::is_none"
     )]
     reply: Option<Box<RawValue>>,
+}
+
+/// [`DriverRequestWire`] as [`encode_driver_request`] writes it, borrowing the request's world,
+/// actions, send and reply: same fields, same order.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DriverRequestWireRef<'a> {
+    v: u32,
+    id: u64,
+    op: &'a str,
+    #[serde(with = "opt_dec", skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bug: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    world: Option<&'a World>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions: Option<&'a [Box<RawValue>]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sent: Option<&'a Sent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<&'a RawValue>,
 }
 
 /// Every message kind the host protocol carries.
@@ -304,16 +326,11 @@ fn check_sent(sent: &Sent) -> Result<(), ProtocolError> {
 /// Encodes a driver request as one line (with its newline).
 pub fn encode_driver_request(id: u64, request: &DriverRequest) -> Result<Vec<u8>, ProtocolError> {
     check_id(id)?;
-    let mut w = DriverRequestWire {
+    let mut w = DriverRequestWireRef {
         v: PROTOCOL_VERSION,
         id,
-        op: request.op().to_owned(),
-        seed: None,
-        bug: None,
-        world: None,
-        actions: None,
-        sent: None,
-        reply: None,
+        op: request.op(),
+        ..DriverRequestWireRef::default()
     };
     match request {
         DriverRequest::Describe | DriverRequest::Close => {}
@@ -322,26 +339,26 @@ pub fn encode_driver_request(id: u64, request: &DriverRequest) -> Result<Vec<u8>
                 return Err(malformed("open request: 'bug' must not be empty"));
             }
             w.seed = Some(*seed);
-            w.bug = Some(bug.clone());
+            w.bug = Some(bug.as_deref());
         }
         DriverRequest::Choices { world } | DriverRequest::Check { world } => {
             check_world(world)?;
-            w.world = Some(world.clone());
+            w.world = Some(world);
         }
         DriverRequest::Act { world, actions } => {
             check_world(world)?;
             check_actions(actions)?;
-            w.world = Some(world.clone());
-            w.actions = Some(actions.clone());
+            w.world = Some(world);
+            w.actions = Some(actions);
         }
         DriverRequest::Reply { world, sent, reply } => {
             check_world(world)?;
             check_sent(sent)?;
             validate_raw_json(reply)
                 .map_err(|e| malformed(format!("reply request: reply: {e}")))?;
-            w.world = Some(world.clone());
-            w.sent = Some(sent.clone());
-            w.reply = Some(reply.clone());
+            w.world = Some(world);
+            w.sent = Some(sent);
+            w.reply = Some(reply);
         }
     }
     let mut line = serde_json::to_vec(&w).map_err(|e| malformed(e.to_string()))?;
@@ -390,11 +407,9 @@ pub fn decode_driver_request(
         }
         Ok(())
     };
-    let world = || -> Result<World, ProtocolError> {
-        let world = w
-            .world
-            .clone()
-            .ok_or_else(|| malformed(format!("{op} request: missing field 'world'")))?;
+    let world = |world: Option<World>| -> Result<World, ProtocolError> {
+        let world =
+            world.ok_or_else(|| malformed(format!("{op} request: missing field 'world'")))?;
         check_world(&world)?;
         Ok(world)
     };
@@ -407,7 +422,7 @@ pub fn decode_driver_request(
             only(&["seed", "bug"])?;
             need(w.seed.is_some(), "seed")?;
             need(w.bug.is_some(), "bug")?;
-            let bug = w.bug.clone().flatten();
+            let bug = w.bug.flatten();
             if bug.as_deref() == Some("") {
                 return Err(malformed("open request: 'bug' must not be empty"));
             }
@@ -418,21 +433,24 @@ pub fn decode_driver_request(
         }
         "choices" => {
             only(&["world"])?;
-            DriverRequest::Choices { world: world()? }
+            DriverRequest::Choices {
+                world: world(w.world)?,
+            }
         }
         "check" => {
             only(&["world"])?;
-            DriverRequest::Check { world: world()? }
+            DriverRequest::Check {
+                world: world(w.world)?,
+            }
         }
         "act" => {
             only(&["world", "actions"])?;
             let actions = w
                 .actions
-                .clone()
                 .ok_or_else(|| malformed("act request: missing field 'actions'"))?;
             check_actions(&actions)?;
             DriverRequest::Act {
-                world: world()?,
+                world: world(w.world)?,
                 actions,
             }
         }
@@ -440,17 +458,15 @@ pub fn decode_driver_request(
             only(&["world", "sent", "reply"])?;
             let sent = w
                 .sent
-                .clone()
                 .ok_or_else(|| malformed("reply request: missing field 'sent'"))?;
             check_sent(&sent)?;
             let reply = w
                 .reply
-                .clone()
                 .ok_or_else(|| malformed("reply request: missing field 'reply'"))?;
             validate_raw_json(&reply)
                 .map_err(|e| malformed(format!("reply request: reply: {e}")))?;
             DriverRequest::Reply {
-                world: world()?,
+                world: world(w.world)?,
                 sent,
                 reply,
             }
@@ -555,7 +571,7 @@ impl DriverReply {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DriverReplyWire {
     v: u32,
@@ -583,6 +599,24 @@ struct DriverReplyWire {
     labels: Vec<Label>,
 }
 
+/// [`DriverReplyWire`] as [`encode_driver_reply`] writes it, borrowing the reply's fields: same
+/// fields, same order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DriverReplyWireRef<'a> {
+    v: u32,
+    id: u64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a ReplyError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "<[Label]>::is_empty")]
+    labels: &'a [Label],
+}
+
 /// Encodes a driver reply as one line (with its newline).
 pub fn encode_driver_reply(reply: &DriverReply) -> Result<Vec<u8>, ProtocolError> {
     check_id(reply.id)?;
@@ -595,20 +629,20 @@ pub fn encode_driver_reply(reply: &DriverReply) -> Result<Vec<u8>, ProtocolError
     }
     let (ok, result, error) = match &reply.outcome {
         DriverReplyOutcome::Plain => (true, None, None),
-        DriverReplyOutcome::Result(r) => (true, Some(r.clone()), None),
+        DriverReplyOutcome::Result(r) => (true, Some(&**r), None),
         DriverReplyOutcome::Failed(e) => {
             check_reply_error(e)?;
-            (false, None, Some(e.clone()))
+            (false, None, Some(e))
         }
     };
-    let w = DriverReplyWire {
+    let w = DriverReplyWireRef {
         v: PROTOCOL_VERSION,
         id: reply.id,
         ok,
         result,
         error,
-        state: reply.state.clone(),
-        labels: reply.labels.clone(),
+        state: reply.state.as_deref(),
+        labels: &reply.labels,
     };
     let mut line = serde_json::to_vec(&w).map_err(|e| malformed(e.to_string()))?;
     line.push(b'\n');

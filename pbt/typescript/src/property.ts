@@ -1,4 +1,5 @@
 import { type PropContext } from "./engine/context.ts";
+import { type FailureRunContext } from "./engine/failure-scope.ts";
 import { validateCoverage } from "./engine/coverage.ts";
 import { type PropertyOptions, definedPropertyOptions } from "./engine/profile.ts";
 import { type PropertyReport } from "./engine/run-report.ts";
@@ -21,6 +22,25 @@ export function withOptionDefaults<Args extends unknown[], Ret>(
   return prop[optionDefaultsSymbol](defaults);
 }
 
+/** Internal hook: run a property registered by a test-runner adapter. */
+const adapterRunSymbol: unique symbol = Symbol("tear.pbt.adapterRun");
+
+/** @internal */
+export function runAdapterProperty<Args extends unknown[], Ret>(
+  prop: Property<Args, Ret>,
+  context: FailureRunContext,
+  opts?: PropertyOptions,
+): Promise<PropertyReport> {
+  return prop[adapterRunSymbol](context, opts);
+}
+
+/** Internal adapter helper: reads registration-time identity without evaluating a lazy property. */
+const registrationIdentitySymbol: unique symbol = Symbol("tear.pbt.registrationIdentity");
+
+export function registrationIdentity(prop: Property<any, any>): Pick<PropertyOptions, "testId" | "testFile"> {
+  return prop[registrationIdentitySymbol]();
+}
+
 export class Property<Args extends unknown[], Ret = void> {
   private readonly gens: readonly Gen<unknown>[];
   private readonly fn: (...all: [...Args, PropContext]) => Ret;
@@ -37,6 +57,11 @@ export class Property<Args extends unknown[], Ret = void> {
     this.fn = fn;
     this.examples = examples;
     this.baseOptions = baseOptions;
+  }
+
+  /** @internal */
+  [registrationIdentitySymbol](): Pick<PropertyOptions, "testId" | "testFile"> {
+    return { testId: this.baseOptions.testId, testFile: this.baseOptions.testFile };
   }
 
   /**
@@ -131,6 +156,7 @@ export class Property<Args extends unknown[], Ret = void> {
         fn: this.fn,
         examples: this.examples,
         baseOptions: this.baseOptions,
+        failureOwner: this,
       },
       opts,
     ) as Ret extends PromiseLike<unknown> ? Promise<PropertyReport> : PropertyReport;
@@ -146,6 +172,25 @@ export class Property<Args extends unknown[], Ret = void> {
         fn: this.fn,
         examples: this.examples,
         baseOptions: this.baseOptions,
+        failureOwner: this,
+      },
+      opts,
+    );
+  }
+
+  /** @internal */
+  async [adapterRunSymbol](
+    context: FailureRunContext,
+    opts?: PropertyOptions,
+  ): Promise<PropertyReport> {
+    return await executePlainPropertyAsync(
+      {
+        gens: this.gens,
+        fn: this.fn,
+        examples: this.examples,
+        baseOptions: this.baseOptions,
+        failureOwner: context.owner,
+        failureContext: context,
       },
       opts,
     );

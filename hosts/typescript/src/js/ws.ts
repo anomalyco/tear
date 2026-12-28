@@ -26,22 +26,43 @@ export const CLOSING = 2;
 export const CLOSED = 3;
 
 const CONTROL: unique symbol = Symbol("tear.ws.control");
+const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
+const CLOSE: unique symbol = Symbol("tear.ws.close");
+const ABORTED: unique symbol = Symbol("tear.ws.aborted");
+const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
+const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
 
 type Frame = string | ArrayBufferLike | ArrayBufferView;
+type WsDomEventType = "open" | "message" | "error" | "close";
+type WsDomListener = ((ev: Event) => unknown) | { handleEvent(ev: Event): unknown };
+interface WsEventWrapper {
+  (...args: unknown[]): void;
+  readonly [WS_LISTENER]: WsDomListener;
+  readonly [WS_FOR_ATTR]: boolean;
+}
 
 function bodyBuffer(body: Body | undefined): Buffer {
   if (body === undefined) return Buffer.alloc(0);
   return "text" in body ? Buffer.from(body.text, "utf-8") : Buffer.from(body.bytes, "base64");
 }
 
+function isBufferSource(data: unknown): data is ArrayBufferLike | ArrayBufferView {
+  return data instanceof ArrayBuffer || data instanceof SharedArrayBuffer || ArrayBuffer.isView(data);
+}
+
+/** The bytes `ws` sends for `data`: `Buffer.from` throws a TypeError for an object, where the WebSocket API stringifies it. */
+function wsBytes(data: unknown): Buffer {
+  if (typeof data === "number") data = String(data);
+  if (!data) return Buffer.alloc(0);
+  if (typeof data === "string") return Buffer.from(data, "utf8");
+  if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) return Buffer.from(data);
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  return Buffer.from(data as number[]);
+}
+
 function controlBody(data: unknown): Body | undefined {
   if (data === undefined || data === null) return undefined;
-  if (typeof data === "number") data = String(data);
-  let bytes: Buffer;
-  if (typeof data === "string") bytes = Buffer.from(data, "utf-8");
-  else if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) bytes = Buffer.from(data);
-  else if (ArrayBuffer.isView(data)) bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  else bytes = Buffer.from(String(data), "utf-8");
+  const bytes = wsBytes(data);
   if (bytes.length > 125) throw new RangeError("The data size must not be greater than 125 bytes");
   return { bytes: bytes.toString("base64") };
 }
@@ -53,6 +74,17 @@ export function frameBody(data: unknown): Body {
   if (ArrayBuffer.isView(data)) return { bytes: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64") };
   if (data instanceof Blob) throw new TypeError("tear: Blob frames aren't supported in-band; send a string or bytes");
   return { text: String(data) };
+}
+
+/** The frame `ws` sends for `send(data, opts)`. */
+function wsFrame(data: unknown, opts: object | null): Frame {
+  if (data instanceof Blob) return data as unknown as Frame; // refused by frameBody
+  const isText = typeof data === "string" || typeof data === "number";
+  // As in ws, a `binary` that is there counts by its truthiness, `undefined` included.
+  const { binary } = { binary: !isText as unknown, ...opts };
+  if (isText && !binary) return String(data);
+  const bytes = wsBytes(data);
+  return binary ? bytes : bytes.toString("utf8");
 }
 
 function frameSize(body: Body): number {
@@ -72,11 +104,73 @@ function closeEvent(code: number, reason: string, wasClean: boolean): Event {
   return Object.assign(new Event("close"), { code, reason, wasClean });
 }
 
-function validCloseCode(code: number | undefined): void {
-  if (code === undefined) return;
-  if (code !== 1000 && (code < 3000 || code > 4999)) {
-    throw new DOMException(`The close code must be 1000 or in 3000-4999, got ${code}`, "InvalidAccessError");
+function errorEvent(error: unknown): Event {
+  const message = (error as Partial<Error> | undefined)?.message ?? "";
+  const E = (globalThis as { ErrorEvent?: typeof ErrorEvent }).ErrorEvent;
+  if (E !== undefined) return new E("error", { error, message });
+  return Object.assign(new Event("error"), { error, message });
+}
+
+function withTarget(ev: Event, target: object): Event {
+  Object.defineProperty(ev, "target", { value: target, configurable: true });
+  return ev;
+}
+
+function callDomListener(listener: WsDomListener, target: WsSocket, ev: Event): void {
+  if (typeof listener === "function") listener.call(target, ev);
+  else if (typeof listener.handleEvent === "function") listener.handleEvent(ev);
+}
+
+function domEventFor(type: WsDomEventType, args: unknown[]): Event {
+  switch (type) {
+    case "open":
+      return new Event("open");
+    case "message": {
+      const [data, isBinary] = args;
+      const value =
+        isBinary || typeof data === "string"
+          ? data
+          : Buffer.isBuffer(data)
+            ? data.toString("utf8")
+            : data instanceof ArrayBuffer || data instanceof SharedArrayBuffer
+              ? Buffer.from(data).toString("utf8")
+              : ArrayBuffer.isView(data)
+                ? Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8")
+                : String(data);
+      return new MessageEvent("message", { data: value });
+    }
+    case "error":
+      return errorEvent(args[0]);
+    case "close": {
+      const [code, reason] = args;
+      const c = typeof code === "number" ? code : 1005;
+      const r =
+        reason === undefined || reason === null
+          ? ""
+          : Buffer.isBuffer(reason)
+            ? reason.toString("utf8")
+            : String(reason);
+      return closeEvent(c, r, c !== 1006);
+    }
   }
+}
+
+function isWsDomEventType(type: string): type is WsDomEventType {
+  return type === "open" || type === "message" || type === "error" || type === "close";
+}
+
+/** Whether a close frame may carry `code`: what Bun's client and the `ws` package accept. */
+function wireCloseCode(code: number): boolean {
+  return (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999);
+}
+
+/** WebIDL's `[Clamp] unsigned short`, which `WebSocket.close()` applies to its code: a half rounds to even. */
+function clampU16(value: unknown): number {
+  const n = Math.min(Math.max(+(value as number), 0), 65535);
+  if (Number.isNaN(n)) return 0;
+  const low = Math.floor(n);
+  const up = n - low > 0.5 || (n - low === 0.5 && low % 2 === 1);
+  return up ? low + 1 : low;
 }
 
 /** The WebSocket API's client side, in-band: a `ws-open` on construction. */
@@ -93,11 +187,12 @@ export class TearClientWebSocket extends EventTarget {
   protocol = "";
   readonly extensions = "";
   readonly bufferedAmount = 0;
-  binaryType: "nodebuffer" | "arraybuffer" | "blob" = "nodebuffer";
+  binaryType: "nodebuffer" | "arraybuffer" | "blob";
   onopen: ((ev: Event) => unknown) | null = null;
   onmessage: ((ev: MessageEvent) => unknown) | null = null;
   onerror: ((ev: Event) => unknown) | null = null;
   onclose: ((ev: Event) => unknown) | null = null;
+  [ABORTED] = false; // aborted by this side
 
   private readonly port: WsPort;
   readonly conn: string;
@@ -110,12 +205,14 @@ export class TearClientWebSocket extends EventTarget {
     to: string,
     url: string,
     protocols: readonly string[],
+    binaryType: TearClientWebSocket["binaryType"],
   ) {
     super();
     this.port = port;
     this.conn = conn;
     this.to = to;
     this.url = url;
+    this.binaryType = binaryType;
     port.send({ conn, from: port.node(), to, kind: "ws-open", url, protocols: [...protocols] });
   }
 
@@ -126,20 +223,41 @@ export class TearClientWebSocket extends EventTarget {
   }
 
   close(code?: number, reason?: string): void {
-    validCloseCode(code);
+    // The app may pass any value: the WebSocket API converts both.
+    const text = reason === undefined ? undefined : String(reason);
+    // A reason needs a code: without one, it goes out with 1000.
+    const wire = code !== undefined ? clampU16(code) : text ? 1000 : undefined;
+    if (wire !== undefined) this.checkCloseCode(wire);
+    const size = text === undefined ? 0 : Buffer.byteLength(text);
+    if (size > 123) throw this.longReason(size);
+    this[CLOSE](wire, text);
+  }
+
+  protected longReason(size: number): Error {
+    return new DOMException(`The close reason must not be greater than 123 UTF-8 bytes, got ${size}`, "SyntaxError");
+  }
+
+  protected checkCloseCode(code: number): void {
+    if (code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new DOMException(`The close code must be 1000 or in 3000-4999, got ${code}`, "InvalidAccessError");
+    }
+  }
+
+  /** `close()` without the WebSocket API's checks: the `ws` package has its own. */
+  [CLOSE](code?: number, reason?: string): void {
     if (this.readyState === CLOSING || this.readyState === CLOSED) return;
     const node = this.port.node();
     if (this.readyState === CONNECTING) {
-      this.readyState = CLOSED;
-      this.port.send({ conn: this.conn, from: node, to: this.to, kind: "reset", reason: "aborted" });
-      queueMicrotask(() => {
-        this.fire(new Event("error"));
-        this.fire(closeEvent(1006, "", false));
-      });
+      this.abort("aborted");
       return;
     }
     this.readyState = CLOSING;
     this.port.send({ conn: this.conn, from: node, to: this.to, kind: "ws-close", code: code ?? 1005, reason: reason ?? "" });
+  }
+
+  /** The `ws` package's `terminate()`. A symbol, because Node's global `WebSocket` has no such method. */
+  [TERMINATE](): void {
+    if (this.readyState !== CLOSED) this.abort("terminated");
   }
 
   [CONTROL](kind: "ws-ping" | "ws-pong", body?: Body): void {
@@ -161,7 +279,7 @@ export class TearClientWebSocket extends EventTarget {
 
   /** A message from the server on this connection. */
   deliver(m: WireMessage): void {
-    if (this.readyState === CLOSED) return;
+    if (this.readyState === CLOSED || this[ABORTED]) return;
     switch (m.kind) {
       case "ws-accept":
         if (this.readyState !== CONNECTING) return;
@@ -213,6 +331,22 @@ export class TearClientWebSocket extends EventTarget {
     this.readyState = CLOSED;
   }
 
+  /** Closes abnormally: the peer gets a reset, and the app sees 1006 once the caller returns. */
+  private abort(reason: string): void {
+    if (this[ABORTED]) return;
+    const node = this.port.node();
+    const connecting = this.readyState === CONNECTING;
+    this[ABORTED] = true;
+    this.readyState = CLOSING;
+    this.port.send({ conn: this.conn, from: node, to: this.to, kind: "reset", reason });
+    queueMicrotask(() => {
+      if (this.readyState === CLOSED) return; // dropped: the trial ended
+      this.readyState = CLOSED;
+      if (connecting) this.fire(new Event("error"));
+      this.fire(closeEvent(1006, "", false));
+    });
+  }
+
   private fire(ev: Event): void {
     const prop = (this as unknown as Record<string, unknown>)[`on${ev.type}`];
     try {
@@ -221,6 +355,24 @@ export class TearClientWebSocket extends EventTarget {
     } catch (err) {
       this.port.fail(err);
     }
+  }
+}
+
+/** Adds Bun's `terminate()` and the close codes Bun takes besides the WebSocket API's. */
+export class TearBunClientWebSocket extends TearClientWebSocket {
+  protected override checkCloseCode(code: number): void {
+    if (!wireCloseCode(code)) {
+      throw new DOMException(`The close code must be in 1000-1014, except 1004-1006, or in 3000-4999, got ${code}`, "InvalidAccessError");
+    }
+  }
+
+  /** Bun throws a plain `SyntaxError`, not a `DOMException`. */
+  protected override longReason(size: number): Error {
+    return new SyntaxError(`The close reason must not be greater than 123 UTF-8 bytes. Received ${size} bytes.`);
+  }
+
+  terminate(): void {
+    this[TERMINATE]();
   }
 }
 
@@ -277,6 +429,7 @@ export class TearServerWebSocket<Data = unknown> {
   readyState = OPEN;
   readonly remoteAddress = "127.0.0.1";
   binaryType: "nodebuffer" | "arraybuffer" | "uint8array" = "nodebuffer";
+  [ABORTED] = false; // terminated by the `ws` package's shim
 
   private readonly port: WsPort;
   readonly conn: string;
@@ -330,12 +483,34 @@ export class TearServerWebSocket<Data = unknown> {
     this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "ws-close", code: code ?? 1000, reason: reason ?? "" });
   }
 
+  /** The `ws` package's `close()`: without a code the frame is empty, which the peer reads as 1005. */
+  [CLOSE](code?: number, reason?: string): void {
+    this.close(code ?? 1005, reason);
+  }
+
   /** Closes abnormally: the client sees 1006. */
   terminate(): void {
     if (this.readyState === CLOSED) return;
     this.readyState = CLOSED;
     this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "reset", reason: "terminated" });
     this.finish(1006, "");
+  }
+
+  /** The `ws` package's `terminate()`: CLOSING until `close` fires, once the caller returns. */
+  [TERMINATE](): void {
+    if (this.readyState === CLOSED || this[ABORTED]) return;
+    this[ABORTED] = true;
+    this.readyState = CLOSING;
+    this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "reset", reason: "terminated" });
+    queueMicrotask(() => {
+      if (this.readyState === CLOSED) return; // dropped: the trial ended
+      this.readyState = CLOSED;
+      try {
+        this.finish(1006, "");
+      } catch (err) {
+        this.port.fail(err);
+      }
+    });
   }
 
   subscribe(topic: string): void {
@@ -371,30 +546,30 @@ export class TearServerWebSocket<Data = unknown> {
     return fn(this);
   }
 
-  ping(data?: string | Buffer): number {
-    if (this.readyState !== OPEN) return 0;
-    const body = controlBody(data);
-    this.port.send({
-      conn: this.conn,
-      from: this.port.node(),
-      to: this.peer,
-      kind: "ws-ping",
-      ...(body === undefined ? {} : { body }),
-    });
-    return 0;
+  /** Sends a ping; the payload bytes sent, or 0 once the socket is closing. */
+  ping(data?: string | ArrayBufferLike | ArrayBufferView): number {
+    return this.sendControl("ping", data);
   }
 
-  pong(data?: string | Buffer): number {
+  pong(data?: string | ArrayBufferLike | ArrayBufferView): number {
+    return this.sendControl("pong", data);
+  }
+
+  private sendControl(name: "ping" | "pong", data: unknown): number {
     if (this.readyState !== OPEN) return 0;
+    if (data instanceof Blob) throw new TypeError("tear: Blob frames aren't supported in-band; send a string or bytes");
+    if (data !== undefined && data !== null && typeof data !== "string" && !isBufferSource(data)) {
+      throw new Error(`${name} expects a string, Blob, or BufferSource`);
+    }
     const body = controlBody(data);
     this.port.send({
       conn: this.conn,
       from: this.port.node(),
       to: this.peer,
-      kind: "ws-pong",
+      kind: `ws-${name}`,
       ...(body === undefined ? {} : { body }),
     });
-    return 0;
+    return body === undefined ? 0 : frameSize(body);
   }
 
   getBufferedAmount(): number {
@@ -408,7 +583,7 @@ export class TearServerWebSocket<Data = unknown> {
 
   /** A message from the client on this connection: runs the app's handler. */
   deliver(m: WireMessage): unknown {
-    if (this.readyState === CLOSED) return undefined;
+    if (this.readyState === CLOSED || this[ABORTED]) return undefined;
     switch (m.kind) {
       case "ws-message":
         if (this.readyState !== OPEN) return undefined;
@@ -470,11 +645,13 @@ export class WsSocket extends EventEmitter {
     readyState: number;
     send(d: Frame): unknown;
     close(code?: number, reason?: string): void;
-    terminate?(): void;
     ping?(data?: unknown): unknown;
     pong?(data?: unknown): unknown;
     [CONTROL]?(kind: "ws-ping" | "ws-pong", body?: Body): void;
+    [CLOSE]?(code?: number, reason?: string): void;
+    [TERMINATE]?(): void;
   };
+  private closePending = false; // ws stays CLOSING until close fires
 
   constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[]) {
     super();
@@ -486,6 +663,7 @@ export class WsSocket extends EventEmitter {
     const client = new WS(String(address), protocols);
     this.inner = client;
     client.binaryType = "nodebuffer";
+    this.closePending = true;
     let opened = false;
     client.addEventListener("open", () => {
       opened = true;
@@ -497,10 +675,12 @@ export class WsSocket extends EventEmitter {
     });
     // Like ws: a failed handshake is an error; a dropped connection is only a close (1006).
     client.addEventListener("error", () => {
-      if (!opened) this.emit("error", new Error("WebSocket connection failed"));
+      if (opened) return;
+      this.emit("error", new Error(client[ABORTED] ? "WebSocket was closed before the connection was established" : "WebSocket connection failed"));
     });
     client.addEventListener("close", (ev) => {
       const e = ev as unknown as { code: number; reason: string };
+      this.closePending = false;
       this.emit("close", e.code, Buffer.from(e.reason));
     });
     client.addEventListener("ping", (ev) => this.emit("ping", (ev as MessageEvent).data));
@@ -508,31 +688,88 @@ export class WsSocket extends EventEmitter {
   }
 
   get readyState(): number {
-    return this.inner.readyState;
+    const state = this.inner.readyState;
+    return state === CLOSED && this.closePending ? CLOSING : state;
+  }
+
+  get onopen(): ((ev: Event) => unknown) | null {
+    return this.getOn("open") as ((ev: Event) => unknown) | null;
+  }
+
+  set onopen(fn: ((ev: Event) => unknown) | null) {
+    this.setOn("open", fn);
+  }
+
+  get onmessage(): ((ev: MessageEvent) => unknown) | null {
+    return this.getOn("message") as ((ev: MessageEvent) => unknown) | null;
+  }
+
+  set onmessage(fn: ((ev: MessageEvent) => unknown) | null) {
+    this.setOn("message", fn);
+  }
+
+  get onerror(): ((ev: Event) => unknown) | null {
+    return this.getOn("error") as ((ev: Event) => unknown) | null;
+  }
+
+  set onerror(fn: ((ev: Event) => unknown) | null) {
+    this.setOn("error", fn);
+  }
+
+  get onclose(): ((ev: Event) => unknown) | null {
+    return this.getOn("close") as ((ev: Event) => unknown) | null;
+  }
+
+  set onclose(fn: ((ev: Event) => unknown) | null) {
+    this.setOn("close", fn);
+  }
+
+  addEventListener(
+    type: string,
+    listener: WsDomListener | null | undefined,
+    options?: boolean | { once?: boolean },
+  ): void {
+    if (!isWsDomEventType(type)) return;
+    if (listener === null || listener === undefined) return;
+    if (typeof listener !== "function" && typeof listener !== "object") return;
+    const once = typeof options === "object" && Boolean(options?.once);
+    this.addDomListener(type, listener, once, false);
+  }
+
+  removeEventListener(type: string, listener: WsDomListener | null | undefined): void {
+    for (const w of this.listeners(type)) {
+      const wrapped = w as Partial<WsEventWrapper>;
+      if (wrapped[WS_LISTENER] === listener && !wrapped[WS_FOR_ATTR]) {
+        this.removeListener(type, w as (...args: unknown[]) => void);
+        return;
+      }
+    }
   }
 
   send(data: Frame, opts?: unknown, cb?: (err?: Error) => void): void {
     const done = typeof opts === "function" ? (opts as (err?: Error) => void) : cb;
-    const binary = typeof opts === "object" && opts !== null ? (opts as { binary?: boolean }).binary : undefined;
-    let frame: Frame = data;
-    if (binary === false && typeof data !== "string") {
-      const buf = ArrayBuffer.isView(data)
-        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-        : Buffer.from(data);
-      frame = buf.toString("utf8");
-    } else if (binary === true && typeof data === "string") {
-      frame = Buffer.from(data, "utf8");
-    }
+    this.refuseConnecting();
+    // ws converts the data before it looks whether the socket is still open, so bad data always throws.
+    const frame = wsFrame(data, typeof opts === "object" ? opts : null);
+    if (!this.checkSendState(done)) return;
     this.inner.send(frame);
     if (done !== undefined) queueMicrotask(() => done());
   }
 
   close(code?: number, reason?: string | Buffer): void {
-    this.inner.close(code, reason === undefined ? undefined : String(reason));
+    let text = "";
+    if (this.readyState === OPEN && code !== undefined) {
+      if (typeof code !== "number" || !wireCloseCode(code)) throw new TypeError("First argument must be a valid error code number");
+      if (reason !== undefined) text = String(reason);
+      if (Buffer.byteLength(text) > 123) throw new RangeError("The message must not be greater than 123 bytes");
+      code = Math.trunc(code); // ws writes it as a 16-bit integer
+    }
+    if (this.inner[CLOSE] !== undefined) this.inner[CLOSE](code, text);
+    else this.inner.close(code, text);
   }
 
   terminate(): void {
-    if (this.inner.terminate !== undefined) this.inner.terminate();
+    if (this.inner[TERMINATE] !== undefined) this.inner[TERMINATE]();
     else this.inner.close();
   }
 
@@ -542,6 +779,53 @@ export class WsSocket extends EventEmitter {
 
   pong(data?: unknown, mask?: unknown, cb?: (err?: Error) => void): void {
     this.sendControl("ws-pong", data, mask, cb);
+  }
+
+  private getOn(type: WsDomEventType): WsDomListener | null {
+    for (const w of this.listeners(type)) {
+      const wrapped = w as Partial<WsEventWrapper>;
+      if (wrapped[WS_FOR_ATTR] && wrapped[WS_LISTENER] !== undefined) return wrapped[WS_LISTENER];
+    }
+    return null;
+  }
+
+  private setOn(type: WsDomEventType, fn: unknown): void {
+    for (const w of this.listeners(type)) {
+      if ((w as Partial<WsEventWrapper>)[WS_FOR_ATTR]) this.removeListener(type, w as (...args: unknown[]) => void);
+    }
+    if (typeof fn === "function") this.addDomListener(type, fn as WsDomListener, false, true);
+  }
+
+  private addDomListener(type: WsDomEventType, listener: WsDomListener, once: boolean, forAttr: boolean): void {
+    if (!forAttr) {
+      for (const w of this.listeners(type)) {
+        const wrapped = w as Partial<WsEventWrapper>;
+        if (wrapped[WS_LISTENER] === listener && !wrapped[WS_FOR_ATTR]) return;
+      }
+    }
+    const wrapper = Object.assign(
+      (...args: unknown[]) => {
+        callDomListener(listener, this, withTarget(domEventFor(type, args), this));
+      },
+      { [WS_LISTENER]: listener, [WS_FOR_ATTR]: forAttr },
+    ) as WsEventWrapper;
+    if (once) this.once(type, wrapper);
+    else this.on(type, wrapper);
+  }
+
+  private refuseConnecting(): void {
+    if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+  }
+
+  private checkSendState(done?: (err?: Error) => void): boolean {
+    if (this.readyState !== OPEN) {
+      if (done !== undefined) {
+        const state = this.readyState === CLOSING ? "readyState 2 (CLOSING)" : "readyState 3 (CLOSED)";
+        queueMicrotask(() => done(new Error(`WebSocket is not open: ${state}`)));
+      }
+      return false;
+    }
+    return true;
   }
 
   private sendControl(
@@ -557,20 +841,23 @@ export class WsSocket extends EventEmitter {
           ? (mask as (err?: Error) => void)
           : cb;
     if (typeof data === "function") data = undefined;
-    if (this.readyState === CONNECTING) throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
-    if (this.readyState !== OPEN) {
-      if (done !== undefined) {
-        const state = this.readyState === CLOSING ? "readyState 2 (CLOSING)" : "readyState 3 (CLOSED)";
-        queueMicrotask(() => done(new Error(`WebSocket is not open: ${state}`)));
-      }
-      return;
-    }
+    this.refuseConnecting();
+    if (!(data instanceof Blob)) wsBytes(data); // throws for bad data on a closing socket too, as in send()
+    if (!this.checkSendState(done)) return;
     const body = controlBody(data);
     if (this.inner[CONTROL] !== undefined) this.inner[CONTROL](kind, body);
-    else if (kind === "ws-ping") this.inner.ping?.(data);
-    else this.inner.pong?.(data);
+    else {
+      const payload = body === undefined ? undefined : bodyBuffer(body);
+      if (kind === "ws-ping") this.inner.ping?.(payload);
+      else this.inner.pong?.(payload);
+    }
     if (done !== undefined) queueMicrotask(() => done());
   }
+}
+
+// ws 8 defines these enumerable; class accessors aren't.
+for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
+  Object.defineProperty(WsSocket.prototype, name, { enumerable: true });
 }
 
 /** What a `ws` `WebSocketServer` needs from the platform. */

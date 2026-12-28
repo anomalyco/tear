@@ -1,4 +1,5 @@
 import { UsageError } from "../../engine/context.ts";
+import { expectDescribePath } from "../../engine/failure-scope.ts";
 import {
   type AdapterTestOptions,
   type DefaultTestCommand,
@@ -64,6 +65,12 @@ function shellEnvAssignment(name: string, value: string): string {
   );
 }
 
+/**
+ * The file Jest is running, from its test state, available only inside a running test. Jest does
+ * not expose the CLI's `--config` or `--testMatch` flags to the worker, so a project that runs
+ * these tests under its own config or match pattern must pass `testCommand` to print those flags
+ * in the replay line.
+ */
 function jestTestFile(): string | undefined {
   return expectTestFile(importedJestExpect ?? (globalThis as Record<string, unknown>).expect);
 }
@@ -87,6 +94,14 @@ export function createJestPropTest(
         : shellEnvAssignment("NODE_OPTIONS", nodeOptions) + " " + command;
     },
     resolveTestFile,
+    (name: string) => {
+      const describePath = expectDescribePath(
+        importedJestExpect ?? (globalThis as Record<string, unknown>).expect,
+        name,
+        " ",
+      );
+      return describePath === undefined ? {} : { describePath };
+    },
   );
 }
 

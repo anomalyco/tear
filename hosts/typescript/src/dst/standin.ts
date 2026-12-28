@@ -254,7 +254,7 @@ export async function createStandin(
       });
       void readRequestBody(req).then(
         (rawBody) => {
-          const body = new TextDecoder().decode(rawBody);
+          const body = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rawBody);
           const recorded: RecordedStandinRequest = { method, path: reqPath, headers, body, rawBody };
           requests.push(recorded);
           RESPONSES.set(recorded, res);
@@ -287,7 +287,7 @@ export async function createStandin(
 
     void readRequestBody(req).then(
       (rawBody) => {
-        const body = new TextDecoder().decode(rawBody);
+        const body = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rawBody);
         const recorded: RecordedStandinRequest = {
           method,
           path: reqPath,

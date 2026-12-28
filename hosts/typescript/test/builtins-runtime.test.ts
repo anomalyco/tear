@@ -4,10 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTimers from "node:timers";
 import timersPromises from "node:timers/promises";
+import { promisify } from "node:util";
 import { builtins } from "../src/builtins/index.ts";
 import { effect } from "../src/effect/system/index.ts";
 import { createVirtualClock } from "../src/system/contract.ts";
 import { currentTimeHandler } from "../src/system/hooks.ts";
+import { virtualTrialClock } from "../src/virtual-clock.ts";
 import { T0 } from "./wire.ts";
 
 test("builtins(): a timer that fired another one inside it can still clear itself by id", async () => {
@@ -125,6 +127,395 @@ for (const [name, runtime] of [
       ).toEqual(["0: sleep 0.5", "0: 0", "1: 1", "1: 0.5", "1: wait 0.5", "1: interval 0.5", "2: sleep 2.5"]);
     });
 
+    test("promise timeouts reject non-numeric delays before scheduling (#327)", async () => {
+      const calls = ["timeout", "scheduler", "node promisify", "global promisify"];
+      const invalid = ["abc", "5", null, true];
+      expect(
+        await play((log) => {
+          const timeout = (name: string, fn: (delay: number) => Promise<unknown>) => {
+            for (const delay of invalid) {
+              void fn(delay as unknown as number).then(
+                () => log(`${name}: resolved`),
+                (error: unknown) => log(`${name}: ${error instanceof TypeError} ${(error as { code?: string }).code}`),
+              );
+            }
+          };
+          timeout("timeout", timersPromises.setTimeout);
+          timeout("scheduler", (delay) => timersPromises.scheduler.wait(delay));
+          timeout("node promisify", promisify(nodeTimers.setTimeout));
+          timeout("global promisify", promisify(setTimeout));
+          void timersPromises.setTimeout(5).then(() => log("valid"));
+        }),
+      ).toEqual([...calls.flatMap((name) => invalid.map(() => `0: ${name}: true ERR_INVALID_ARG_TYPE`)), "5: valid"]);
+    });
+
+    test("promise timers reject invalid options in the calling turn without leaving a timer", async () => {
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const errors: string[] = [];
+        const options: [unknown, string][] = [
+          [null, "options"], [[], "options"], [1, "options"],
+          [{ signal: null, ref: 7 }, "options.signal"], [{ signal: "no" }, "options.signal"],
+          [{ signal: AbortSignal.abort(), ref: 0 }, "options.ref"], [{ ref: null }, "options.ref"],
+          [{ signal: AbortSignal.prototype, ref: 0 }, "options.ref"],
+        ];
+        await rt.run("a", () => {
+          // Use the public entry points: the custom promisify hooks do not share the native function.
+          const calls = [
+            (o: never) => timersPromises.setTimeout(5, null, o),
+            (o: never) => timersPromises.setImmediate(null, o),
+            (o: never) => timersPromises.scheduler.wait(5, o),
+            (o: never) => promisify(nodeTimers.setTimeout)(5, null, o),
+            (o: never) => promisify(nodeTimers.setImmediate)(null, o),
+            (o: never) => promisify(setTimeout)(5, null, o),
+            (o: never) => promisify(setImmediate)(null, o),
+          ];
+          for (const call of calls) {
+            for (const [value, property] of options) {
+              void call(value as never).catch((error: NodeJS.ErrnoException) => {
+                if (error instanceof TypeError && error.code === "ERR_INVALID_ARG_TYPE" && error.message.includes(`"${property}"`)) {
+                  errors.push(property);
+                }
+              });
+            }
+          }
+        }, T0);
+        expect(errors).toEqual(Array.from({ length: 7 }, () => options.map(([, key]) => key)).flat());
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("promise timers throw synchronously when reading the abort state throws", async () => {
+      const error = new Error("signal getter");
+      expect(await play((log) => {
+        for (const signal of [
+          { get aborted(): boolean { throw error; } },
+          { aborted: true, get reason(): unknown { throw error; } },
+        ]) {
+          try {
+            void timersPromises.setTimeout(5, null, { signal: signal as AbortSignal })
+              .catch(() => log("rejected"));
+          } catch (caught) {
+            log(caught === error ? "threw original error" : "threw different error");
+          }
+        }
+      })).toEqual(["0: threw original error", "0: threw original error"]);
+    });
+
+    test("promise timers preserve valid signals and clean up a failed listener registration", async () => {
+      const error = new Error("registration failed");
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const seen: unknown[] = [];
+        await rt.run("a", () => {
+          const signal = {
+            aborted: false,
+            addEventListener() { throw error; },
+            removeEventListener() { throw new Error("never attached"); },
+          };
+          void timersPromises.setTimeout(5, null, { signal: signal as unknown as AbortSignal }).catch((e) => seen.push(e));
+        }, T0);
+        expect(seen).toEqual([error]);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+      } finally {
+        rt.uninstall();
+      }
+      const target = Object.assign(new EventTarget(), { aborted: false });
+      expect(await play((log) => {
+        void timersPromises.setTimeout(2, "fired", { signal: target as AbortSignal }).then(log);
+      })).toEqual(["2: fired"]);
+      // Broken signal cleanup rejects the promise, not the turn that fires the timeout.
+      const badCleanup = { aborted: false, addEventListener() {}, removeEventListener() { throw error; } };
+      expect(await play((log) => {
+        void timersPromises.setTimeout(2, null, { signal: badCleanup as unknown as AbortSignal })
+          .catch((e) => log(e === error ? "cleanup" : "wrong error"));
+        setTimeout(() => log("next"), 3);
+      })).toEqual(["2: cleanup", "3: next"]);
+    });
+
+    test("promise intervals reject non-number delays on the first next(), without arming a timer", async () => {
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const bad = ["2", null, true, 2n, Symbol("delay"), { valueOf() { throw new Error("coerced"); } }];
+        const errors: string[] = [];
+        await rt.run("a", () => {
+          for (const delay of bad) {
+            const it = timersPromises.setInterval(delay as unknown as number);
+            void it.next().then(
+              () => errors.push("resolved"),
+              (e: unknown) => errors.push(`${e instanceof TypeError} ${(e as NodeJS.ErrnoException).code}`),
+            );
+          }
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(errors).toEqual(bad.map(() => "true ERR_INVALID_ARG_TYPE"));
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("a rejected promise interval keeps the engine's iterator contract", async () => {
+      const delay = Symbol("delay") as unknown as number;
+      async function probe(write: (s: string) => void) {
+        const fresh = timersPromises.setInterval(delay);
+        write(fresh.return ? `closed: ${(await fresh.return(undefined)).done}` : "no return()");
+        const aborted = timersPromises.setInterval(delay, undefined, { signal: AbortSignal.abort() });
+        for (let i = 0; i < 2; i++) {
+          try {
+            write(`done: ${(await aborted.next()).done}`);
+          } catch (e) {
+            write(String((e as NodeJS.ErrnoException).code));
+          }
+        }
+      }
+      const native: string[] = [];
+      await probe((s) => native.push(s));
+      expect(await play((log) => { void probe(log).catch((e: Error) => log(e.message)); })).toEqual(native.map((s) => `0: ${s}`));
+    });
+
+    test("promise intervals reject invalid options without arming a timer", async () => {
+      const invalid = [5, undefined].flatMap((delay) => [
+        null, [], 1, "options", { signal: null, ref: 7 }, { signal: "no" },
+        { signal: {} }, { ref: 0 }, { signal: AbortSignal.abort(), ref: 0 },
+      ].map((options) => ({ delay, options })));
+      const probe = async ({ delay, options }: typeof invalid[number], errors: string[]) => {
+        const it = timersPromises.setInterval(delay, undefined, options as never);
+        errors.push(typeof it.return, typeof it.throw);
+        expect(it[Symbol.asyncIterator]()).toBe(it);
+        for (let i = 0; i < 2; i++) {
+          try {
+            errors.push(`done: ${(await it.next()).done}`);
+          } catch (error) {
+            const e = error as NodeJS.ErrnoException;
+            errors.push(`${e instanceof TypeError} ${e.code} ${e.message.match(/"[^"]+"/)?.[0]}`);
+          }
+        }
+      };
+      // These options cannot arm a native timer.
+      const native = await Promise.all(invalid.map(async (entry) => {
+        const errors: string[] = [];
+        await probe(entry, errors);
+        return errors;
+      }));
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const errors: string[][] = invalid.map(() => []);
+        await rt.run("a", () => {
+          invalid.forEach((options, i) => { void probe(options, errors[i]!); });
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(errors).toEqual(native);
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("promise intervals leave no timer when an abort listener cannot be registered", async () => {
+      const error = new Error("registration failed");
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const settled: unknown[] = [];
+        const signals = [
+          { aborted: false },
+          { aborted: false, addEventListener() { throw error; }, removeEventListener() {} },
+        ];
+        await rt.run("a", () => {
+          for (const signal of signals) {
+            const it = timersPromises.setInterval(5, undefined, { signal: signal as unknown as AbortSignal });
+            void it.next().then((value) => settled.push(value), (e) => settled.push(e));
+          }
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(settled).toHaveLength(signals.length);
+        expect(settled[0]).toBeInstanceOf(TypeError);
+        expect(settled[1]).toBe(error);
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("promise intervals preserve getter failures without leaving a timer", async () => {
+      const marker = new Error("getter failed");
+      const invalid = [
+        { get signal(): AbortSignal { throw marker; } },
+        { get ref(): boolean { throw marker; } },
+        { signal: "no", get ref(): boolean { throw marker; } },
+        { signal: { get aborted(): boolean { throw marker; } } },
+        { signal: { aborted: true, get reason(): unknown { throw marker; } } },
+      ];
+      async function probe(options: unknown): Promise<string> {
+        let iterator: ReturnType<typeof timersPromises.setInterval>;
+        try {
+          iterator = timersPromises.setInterval(5, undefined, options as never);
+        } catch (error) {
+          return error === marker ? "thrown" : "wrong throw";
+        }
+        try {
+          await iterator.next();
+          return "resolved";
+        } catch (error) {
+          return error === marker ? "rejected" : "wrong rejection";
+        }
+      }
+      const native = await Promise.all(invalid.map(probe));
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const seen: string[] = [];
+        await rt.run("a", () => {
+          invalid.forEach((options, i) => { void probe(options).then((out) => { seen[i] = out; }); });
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(seen).toEqual(native);
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("promise intervals distinguish throwing next() from rejection and guard proxy validation", async () => {
+      const marker = new Error("signal access failed");
+      const factories = [
+        (read: () => void) => ({ signal: { aborted: true, get reason(): unknown { read(); throw marker; } } }),
+        (read: () => void) => ({
+          signal: new Proxy({ aborted: false }, {
+            has() { read(); throw marker; },
+          }),
+        }),
+      ];
+      async function probe(make: typeof factories[number]): Promise<string[]> {
+        const events: string[] = [];
+        let iterator: ReturnType<typeof timersPromises.setInterval>;
+        try {
+          iterator = timersPromises.setInterval(5, undefined, make(() => events.push("read")) as never);
+          events.push("created", typeof iterator.return, typeof iterator.throw);
+        } catch (error) {
+          events.push(error === marker ? "creation threw" : "wrong creation throw");
+          return events;
+        }
+        for (let i = 0; i < 2; i++) {
+          let pending: ReturnType<typeof iterator.next>;
+          try {
+            pending = iterator.next();
+            events.push("returned promise");
+          } catch (error) {
+            events.push(error === marker ? "next threw" : "wrong next throw");
+            continue;
+          }
+          try {
+            events.push(`done: ${(await pending).done}`);
+          } catch (error) {
+            events.push(error === marker ? "next rejected" : "wrong next rejection");
+          }
+        }
+        return events;
+      }
+      const native = await Promise.all(factories.map(probe));
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const seen: string[][] = [];
+        await rt.run("a", () => {
+          factories.forEach((make, i) => { void probe(make).then((out) => { seen[i] = out; }); });
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(seen).toEqual(native);
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("promise intervals clear their timer even if removing the abort listener throws", async () => {
+      const marker = new Error("cleanup failed");
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      rt.install(1n, clock);
+      try {
+        const results: unknown[] = [];
+        const signal = { aborted: false, addEventListener() {}, removeEventListener() { throw marker; } };
+        await rt.run("a", () => {
+          const it = timersPromises.setInterval(5, "tick", { signal: signal as unknown as AbortSignal });
+          void it.next().then(async (value) => {
+            results.push(value);
+            await it.return!(undefined);
+          }).catch((error) => results.push(error));
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBe(T0 + 5n * MS);
+        clock.setNowNs(T0 + 5n * MS);
+        await rt.run("a", () => null, clock.nowNs());
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(results).toEqual([{ done: false, value: "tick" }, marker]);
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("promise intervals reject a throwing abort reason without leaking a timer", async () => {
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      const marker = new Error("abort reason getter failed");
+      const signal = Object.assign(new EventTarget(), { aborted: false });
+      Object.defineProperty(signal, "reason", { get() { throw marker; } });
+      rt.install(1n, clock);
+      try {
+        const errors: unknown[] = [];
+        await rt.run("a", () => {
+          const it = timersPromises.setInterval(5, "tick", { signal: signal as AbortSignal });
+          void it.next().then((v) => errors.push(v), (e) => errors.push(e));
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBe(T0 + 5n * MS);
+        await rt.run("a", () => {
+          signal.aborted = true;
+          signal.dispatchEvent(new Event("abort"));
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        expect(errors).toEqual([marker]);
+      } finally {
+        rt.uninstall();
+      }
+    });
+
+    test("promise intervals arm on next(), honor ref: false, and clear on abort", async () => {
+      const rt = runtime();
+      const clock = createVirtualClock(T0);
+      const ac = new AbortController();
+      rt.install(1n, clock);
+      try {
+        const seen: unknown[] = [];
+        const it = (await rt.run("a", () => timersPromises.setInterval(5, "tick", { signal: ac.signal, ref: false }), T0));
+        if (!it.done) throw new Error("interval creation did not finish");
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        await rt.run("a", () => {
+          void it.value.next().then((v) => seen.push(v), (e) => seen.push(e));
+        }, T0);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+        clock.setNowNs(T0 + 5n * MS);
+        await rt.run("a", () => null, clock.nowNs());
+        expect(seen).toEqual([{ done: false, value: "tick" }]);
+        await rt.run("a", () => {
+          void it.value.next().catch((error) => seen.push((error as NodeJS.ErrnoException).code));
+          ac.abort("stopped");
+        }, clock.nowNs());
+        expect(seen).toEqual([{ done: false, value: "tick" }, "ABORT_ERR"]);
+        expect(rt.quiet("a").nextTimerNs).toBeNull();
+      } finally {
+        rt.uninstall();
+      }
+    });
+
     test("refresh() starts a timer that fired again, from its callback too, and never a cleared one", async () => {
       expect(
         await play((log) => {
@@ -202,6 +593,209 @@ for (const [name, runtime] of [
     });
   });
 }
+
+describe("builtins(): timer failure drains and round limits", () => {
+  function afterSix(callback: () => void) {
+    let chain = Promise.resolve();
+    for (let i = 0; i < 6; i++) chain = chain.then(() => {});
+    void chain.then(callback);
+  }
+
+  test("a throwing timer still lets an act rejection take precedence", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const timerError = new Error("timer throw");
+    const actError = new Error("act rejected");
+    rt.install(1n, clock);
+    try {
+      await expect(rt.run("a", () => new Promise<void>((_, reject) => {
+        setTimeout(() => {
+          afterSix(() => reject(actError));
+          throw timerError;
+        }, 0);
+      }), T0)).rejects.toBe(actError);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("a throwing timer flushes its queued promise chain before run rejects", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const error = new Error("timer throw");
+    let finished = false;
+    rt.install(1n, clock);
+    try {
+      await expect(rt.run("a", () => {
+        setTimeout(() => {
+          afterSix(() => { finished = true; });
+          throw error;
+        }, 0);
+      }, T0)).rejects.toBe(error);
+      expect(finished).toBe(true);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("advance flushes promises queued by a throwing nested timer at its due time", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const error = new Error("nested timer throw");
+    const dates: number[] = [];
+    rt.install(1n, clock);
+    try {
+      let start = 0;
+      await rt.run("a", () => {
+        start = Date.now();
+        setTimeout(() => {
+          setTimeout(() => {
+            afterSix(() => dates.push(Date.now() - start));
+            throw error;
+          }, 0);
+        }, 5);
+      }, T0);
+      await expect(rt.advance("a", T0 + 5n * MS)).rejects.toBe(error);
+      expect(dates).toEqual([5]);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("a timer that a clock move or a later request fires runs its nextTicks before its promises", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const order: string[] = [];
+    const arm = (name: string, ms: number) =>
+      setTimeout(() => {
+        void Promise.resolve().then(() => order.push(`${name} promise`));
+        process.nextTick(() => order.push(`${name} tick`));
+      }, ms);
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => {
+        arm("moved", 5);
+        arm("late", 10);
+      }, T0);
+      expect(await rt.advance("a", T0 + 5n * MS)).toBe(1);
+      await rt.run("a", () => {}, T0 + 10n * MS);
+      expect(order).toEqual(["moved tick", "moved promise", "late tick", "late promise"]);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  // Each move starts next to a promise chain, which finishes before the timer it would fire.
+  const soon = async (then: () => void) => {
+    for (let i = 0; i < 20; i++) await null;
+    then();
+  };
+  const moves: [name: string, move: (rt: ReturnType<typeof builtins>, trial: ReturnType<typeof virtualTrialClock>) => Promise<unknown>, fired: unknown, seenAt: number][] = [
+    ["advance", (rt) => rt.advance("a", T0 + 10n * MS), 0, 4],
+    ["runAllTimers", (_rt, trial) => trial.handle.runAllTimers({ maxMs: 9 }), 0, 4],
+    ["a later request", (rt, trial) => (trial.clock.setNowNs(T0 + 10n * MS), rt.run("a", () => "ran", T0 + 10n * MS)), { done: true, value: "ran" }, 10],
+  ];
+  test("advanceToNextTimer goes to the timer that is next once queued microtasks have run", async () => {
+    for (const [change, moved, ran] of [
+      ["clear", null, []],
+      ["set", 1, ["t1 at 5"]],
+      ["refresh", 10, ["t10 at 14"]],
+    ] as const) {
+      const rt = builtins();
+      const trial = virtualTrialClock(rt, "a", T0);
+      const log: string[] = [];
+      const at = () => Date.now() - Number(T0 / MS);
+      rt.install(1n, trial.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await rt.run("a", () => void (id = setTimeout(() => log.push(`t10 at ${at()}`), 10)), T0);
+        await trial.handle.advanceMs(4);
+        void rt.run("a", () => soon(() => {
+          if (change === "clear") clearTimeout(id);
+          else if (change === "set") setTimeout(() => log.push(`t1 at ${at()}`), 1);
+          else id.refresh();
+        }), T0 + 4n * MS);
+        expect([change, await trial.handle.advanceToNextTimer(), log, trial.handle.nowMs() - Number(T0 / MS)]).toEqual([change, moved, [...ran], 4 + (moved ?? 0)]);
+      } finally {
+        rt.uninstall();
+      }
+    }
+  });
+
+  for (const [name, move, fired, seenAt] of moves) {
+    test(`a queued microtask can clear or refresh the timer that ${name} is about to fire`, async () => {
+      const rt = builtins();
+      const trial = virtualTrialClock(rt, "a", T0);
+      const log: string[] = [];
+      const at = () => Date.now() - Number(T0 / MS);
+      rt.install(1n, trial.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await rt.run("a", () => void (id = setTimeout(() => log.push(`cleared ran at ${at()}`), 10)), T0);
+        await rt.advance("a", T0 + 4n * MS);
+        trial.clock.setNowNs(T0 + 4n * MS);
+        void soon(() => clearTimeout(id));
+        expect(await move(rt, trial)).toEqual(fired);
+        expect(log).toEqual([]);
+        expect(rt.pendingTimers("a")).toEqual([]);
+        // Nothing ran, so the clock stays where it was before the move.
+        expect(trial.handle.nowMs() - Number(T0 / MS)).toBe(seenAt);
+      } finally {
+        rt.uninstall();
+      }
+
+      const again = builtins();
+      const second = virtualTrialClock(again, "a", T0);
+      again.install(1n, second.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await again.run("a", () => void (id = setTimeout(() => log.push(`ran at ${at()}`), 10)), T0);
+        // Due at 10, until the microtask refreshes it for another 10 ms from the time it reads.
+        await again.advance("a", T0 + 4n * MS);
+        second.clock.setNowNs(T0 + 4n * MS);
+        void soon(() => {
+          log.push(`microtask at ${at()}`);
+          id.refresh();
+        });
+        await move(again, second);
+        expect(log).toEqual([`microtask at ${seenAt}`]);
+        second.clock.setNowNs(T0 + 30n * MS);
+        await again.run("a", () => {}, T0 + 30n * MS);
+        expect(log.slice(1)).toEqual([`ran at ${seenAt + 10}`]);
+      } finally {
+        again.uninstall();
+      }
+    });
+  }
+
+  test("immediates that start clock moves still count toward maxRounds", async () => {
+    const rt = builtins({ maxRounds: 10 });
+    const clock = createVirtualClock(T0);
+    let fired = 0;
+    let stopped = false;
+    const moves: Promise<void>[] = [];
+    let handle: ReturnType<typeof setImmediate> | undefined;
+    rt.install(1n, clock);
+    try {
+      function loop() {
+        if (stopped) return;
+        fired++;
+        moves.push(rt.serialize("a", async () => {
+          await rt.advance("a", T0);
+          // Bound this even if the round limit regresses: the test must fail, not hang.
+          if (!stopped && fired < 20) handle = setImmediate(loop);
+        }));
+      }
+      await expect(rt.run("a", () => { handle = setImmediate(loop); }, T0)).rejects.toThrow("didn't go quiet after 10 rounds");
+      expect(fired).toBe(10);
+    } finally {
+      stopped = true;
+      await Promise.all(moves);
+      if (handle !== undefined) clearImmediate(handle);
+      rt.uninstall();
+    }
+  });
+});
 
 describe("builtins() under --schedule: ports and immediates", () => {
   const SEEDS = 100n;

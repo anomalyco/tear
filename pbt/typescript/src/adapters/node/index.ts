@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { statSync } from "node:fs";
+import { describePathOf } from "../../engine/failure-scope.ts";
 import { test as nodeTest } from "node:test";
 import {
   type AdapterTestOptions,
@@ -48,6 +50,7 @@ export interface NodeReplayInfo {
 
 interface NodeTestContext {
   readonly filePath?: unknown;
+  readonly fullName?: unknown;
 }
 
 const nodeTestFn = nodeTest as unknown as NodeTestFn;
@@ -131,6 +134,7 @@ function nodeContextFile(t: NodeTestContext | undefined): string | undefined {
 function nodeHostTest(
   rawTest: NodeTestFn = nodeTestFn,
   onFile?: (file: string | undefined) => void,
+  contexts?: AsyncLocalStorage<NodeTestContext | undefined>,
 ): HostTestFn {
   const register = (
     registrar: NodeTestFn,
@@ -140,7 +144,7 @@ function nodeHostTest(
   ): unknown => {
     const run = (t?: NodeTestContext): Promise<void> => {
       onFile?.(nodeContextFile(t));
-      return fn();
+      return contexts === undefined ? fn() : contexts.run(t, fn);
     };
     return timeout === undefined ? registrar(name, run) : registrar(name, { timeout }, run);
   };
@@ -164,17 +168,35 @@ export function createNodePropTest(
   replay: NodeReplayInfo = {},
 ): PropTestFn {
   let contextFile: string | undefined;
+  const contexts = new AsyncLocalStorage<NodeTestContext | undefined>();
   const configuredFile = replay.testFile;
   const testFile = () =>
     configuredFile !== undefined ? configuredFile() : (contextFile ?? nodeTestFile());
   const execArgv = replay.execArgv ?? (() => process.execArgv);
   return createPropTest(
     () =>
-      nodeHostTest(customTest, (file) => {
-        contextFile = file;
-      }),
+      nodeHostTest(
+        customTest,
+        (file) => {
+          contextFile = file;
+        },
+        contexts,
+      ),
     (name: string) =>
       nodeReplayCommand(name, { testFile: testFile(), execArgv: execArgv() }),
+    undefined,
+    (name: string) => {
+      const context = contexts.getStore();
+      const file =
+        configuredFile !== undefined
+          ? configuredFile()
+          : (nodeContextFile(context) ?? nodeTestFile());
+      const describePath = describePathOf(context?.fullName, name, " > ");
+      return {
+        ...(file === undefined ? {} : { testFile: file }),
+        ...(describePath === undefined ? {} : { describePath }),
+      };
+    },
   );
 }
 

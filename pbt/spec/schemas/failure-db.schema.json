@@ -58,6 +58,14 @@
     "recordedAt": {
       "type": "string",
       "format": "date-time"
+    },
+    "testFile": {
+      "type": ["string", "null"],
+      "description": "TypeScript: the test file that saved the failure, or null when no file was known. Absent on legacy entries."
+    },
+    "describePath": {
+      "type": "string",
+      "description": "TypeScript: the describe path of the property, when the runner exposes one."
     }
   }
 }

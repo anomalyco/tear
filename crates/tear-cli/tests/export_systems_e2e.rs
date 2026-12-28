@@ -49,6 +49,46 @@ fn export_answers_the_right_request_when_the_second_call_is_answered_first() {
     );
 }
 
+#[test]
+fn export_sends_a_json_reply_as_it_was_recorded() {
+    let project = Project::new();
+    project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
+    project.install(
+        "json.system.ts",
+        include_str!("fixtures/export-json/json.system.ts"),
+    );
+    let run = json(&project.tear(&["test", "json.system.ts", "--runs", "1"]), 1);
+    assert_eq!(
+        run["failure"]["origin"]["operator"], "assert:exact-reply",
+        "{run}"
+    );
+    let token = run["failure"]["replayToken"].as_str().unwrap();
+    let export = json(
+        &project.tear(&[
+            "export",
+            "json.system.ts",
+            "--replay",
+            token,
+            "--out",
+            "json.test.ts",
+        ]),
+        0,
+    );
+    let result = project.bun("json.test.ts");
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "{}\n{}",
+        export["code"],
+        said(&result)
+    );
+    assert!(
+        said(&result).contains("the app got the recorded reply"),
+        "{}",
+        said(&result)
+    );
+}
+
 fn capture_token(project: &Project) -> String {
     let rep = json(
         &project.tear(&["test", "explore.system.ts", "--plant-bug", "--runs", "30"]),

@@ -158,7 +158,7 @@ function parseArgs(module: Module, args: unknown[]): { url: string; opts: Reques
 }
 
 /** An `IncomingMessage`: a readable body with the head as properties. */
-function incoming(
+export function incoming(
   head: { statusCode?: number; statusMessage?: string; method?: string; url?: string; headers: Headers },
   onDestroy?: (err: Error | null) => void,
 ): Readable & Record<string, unknown> {

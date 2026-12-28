@@ -4,12 +4,15 @@ import {
   type PropContext,
   TrialContextImpl,
   UsageError,
+  causeOptions,
   errorMessageOf,
   extractFailureOrigin,
+  isInstance,
 } from "./context.ts";
 import { copyShared } from "./copy.ts";
 import { type CoverageResult, validateCoverage } from "./coverage.ts";
 import { FailureFile, resolveFailureDir } from "./failure-db.ts";
+import { type FailureRunContext, ScopedFailureFile } from "./failure-scope.ts";
 import {
   type PropertyOptions,
   type ResolvedRunConfig,
@@ -35,6 +38,8 @@ export interface PlainPropertySpec<Args extends unknown[]> {
   readonly fn: (...all: [...Args, PropContext]) => unknown;
   readonly examples: readonly PinnedExample<Args>[];
   readonly baseOptions: PropertyOptions;
+  readonly failureOwner?: object;
+  readonly failureContext?: FailureRunContext;
 }
 
 type CallResult =
@@ -68,12 +73,12 @@ function callProperty<Args extends unknown[]>(
         return Promise.resolve(ret).then(
           (): CallResult => ({ status: "pass" }),
           (error: unknown): CallResult =>
-            error instanceof FilterRejectedError ? { status: "rejected" } : { status: "failed", error },
+            isInstance(error, FilterRejectedError) ? { status: "rejected" } : { status: "failed", error },
         );
       }
       return { status: "pass" };
     } catch (error) {
-      return error instanceof FilterRejectedError ? { status: "rejected" } : { status: "failed", error };
+      return isInstance(error, FilterRejectedError) ? { status: "rejected" } : { status: "failed", error };
     }
   });
 }
@@ -93,7 +98,7 @@ const NO_WORDS = new BigUint64Array(0);
  */
 class PropertyDriver<Args extends unknown[]> {
   private readonly run: CoreRun;
-  private readonly file: FailureFile;
+  private readonly file: ScopedFailureFile;
   /** Failing trials' arguments, choices (none for an example) and errors; the core refers to them by index. */
   private readonly kept: { readonly args: Args; readonly src: ChoiceSource | null; readonly error: unknown }[] = [];
   /** This run's copies of the constants it draws. */
@@ -108,7 +113,13 @@ class PropertyDriver<Args extends unknown[]> {
   constructor(spec: PlainPropertySpec<Args>, cfg: ResolvedRunConfig, coverage: [string, number][]) {
     this.spec = spec;
     this.cfg = cfg;
-    this.file = new FailureFile(cfg.testId, resolveFailureDir(cfg.failureDir, cfg.envFailureDir));
+    this.file = new ScopedFailureFile(
+      new FailureFile(cfg.testId, resolveFailureDir(cfg.failureDir, cfg.envFailureDir)),
+      cfg.testId,
+      cfg.testFile,
+      spec.failureContext,
+      spec.failureOwner ?? spec,
+    );
     this.run = new CoreRun({
       testId: cfg.testId,
       testFile: cfg.testFile,
@@ -200,15 +211,15 @@ class PropertyDriver<Args extends unknown[]> {
       try {
         args = drawAllArgs<Args>(this.spec.gens, src);
       } catch (err) {
-        if (err instanceof FilterRejectedError) return this.report(src, null, { kind: "filtered" }, startedMs);
-        if (err instanceof OverrunAbortError) return this.report(src, null, { kind: "tooLarge" }, startedMs);
+        if (isInstance(err, FilterRejectedError)) return this.report(src, null, { kind: "filtered" }, startedMs);
+        if (isInstance(err, OverrunAbortError)) return this.report(src, null, { kind: "tooLarge" }, startedMs);
         // A confirmed failure is being shrunk: a candidate that can't be drawn isn't a simpler failure.
         if (this.drawnFailures > 1) return this.report(src, null, { kind: "filtered" }, startedMs);
         // Exploration and targeting draw from the seed; a saved or explicit replay doesn't.
         if (c.kind === "explore" || c.fallback !== null) {
           throw new Error(
             `Generator threw: ${errorMessageOf(err)}\n  Replay seed:      PBT_SEED=${this.cfg.seed} ${this.cfg.testCommand}`,
-            { cause: err },
+            causeOptions(err),
           );
         }
         throw err;
@@ -226,9 +237,9 @@ class PropertyDriver<Args extends unknown[]> {
       outcome = { kind: "passed" };
     } else if (res.status === "rejected") {
       outcome = { kind: "rejected" };
-    } else if (res.error instanceof UsageError) {
+    } else if (isInstance(res.error, UsageError)) {
       this.usageError = res.error;
-      outcome = { kind: "usage", message: res.error.message };
+      outcome = { kind: "usage", message: errorMessageOf(res.error) };
     } else {
       if (src !== null) this.drawnFailures += 1;
       const value = this.kept.push({ args, src, error: res.error }) - 1;
@@ -260,6 +271,7 @@ class PropertyDriver<Args extends unknown[]> {
   }
 
   private finish(result: CoreResult): PropertyReport {
+    this.file.finish(result.failure === null);
     const coverage = result.coverage as CoverageResult[];
     const report: PropertyReport = {
       status: "passed",

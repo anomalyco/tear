@@ -1,4 +1,5 @@
 import { UsageError } from "../../engine/context.ts";
+import { expectDescribePath } from "../../engine/failure-scope.ts";
 import {
   type AdapterTestOptions,
   type DefaultTestCommand,
@@ -60,6 +61,14 @@ export function createVitestPropTest(
         name,
       ),
     resolveTestFile,
+    (name: string) => {
+      const describePath = expectDescribePath(
+        importedVitestExpect ?? (globalThis as Record<string, unknown>).expect,
+        name,
+        " > ",
+      );
+      return describePath === undefined ? {} : { describePath };
+    },
   );
 }
 

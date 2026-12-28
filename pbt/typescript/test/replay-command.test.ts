@@ -128,6 +128,17 @@ describe("printed replay commands run the failing property", () => {
     expect(replay.output).not.toContain("Must use import to load ES Module");
   }, 30_000);
 
+  test("Jest reports a thrown value that can't be inspected, and runs the rest of the file", () => {
+    const args = ["jest", "--testMatch=**/jest-uninspectable.ts"];
+    const { status, output } = run("npx", args, { NODE_OPTIONS: "--experimental-vm-modules" });
+    expect(status).toBe(1);
+    expect(output).toContain("4 failed, 1 passed, 5 total");
+    expect(output.match(/Minimal counterexample:\n\s+7\n/g)).toHaveLength(3);
+    expect(printedReplays(output)).toHaveLength(3);
+    expect(output).toContain("Generator threw: ");
+    expect(output).toContain("PBT_SEED=1 ");
+  }, 30_000);
+
   test("a node:test name starting with a dash is passed with =", () => {
     const initial = run("node", ["--test", "node-leading-dash.ts"]);
     expect(initial.status).toBe(1);

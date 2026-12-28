@@ -122,6 +122,46 @@ describe('clock: "virtual"', () => {
     expect(fired).toEqual([11]);
   });
 
+  test("moves to the next timer count a timer that queued microtasks cleared or set", async () => {
+    const seen: unknown[] = [];
+    const app = host<VirtualHostClock, { set: boolean; all: boolean }, null>({
+      clock: "virtual",
+      open: (ctx) => ctx.clock!,
+      async act(clock, { set, all }) {
+        const from = clock.nowMs();
+        const log: string[] = [];
+        const t10 = setTimeout(() => log.push("t10"), 10);
+        void (async () => {
+          for (let i = 0; i < 20; i++) await null;
+          if (set) setTimeout(() => log.push("t1"), 1);
+          else clearTimeout(t10);
+        })();
+        const moved = all ? await clock.runAllTimers({ maxMs: 5 }) : await clock.advanceToNextTimer();
+        seen.push([moved, clock.nowMs() - from, log]);
+        clearTimeout(t10);
+        return null;
+      },
+    });
+    const spec: Test<{ set: boolean; all: boolean }, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "settled-moves",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) { w.hosts.app.send(action); },
+    };
+    const got = await run([spec], [
+      open(1),
+      act(2, { set: false, all: false }),
+      act(3, { set: false, all: true }),
+      act(4, { set: true, all: false }),
+      act(5, { set: true, all: true }),
+      settle(6),
+      close(7),
+    ]);
+    expect(got.slice(1, 5).map((r) => r.ok)).toEqual([true, true, true, true]);
+    expect(seen).toEqual([[null, 0, []], [0, 0, []], [1, 1, ["t1"]], [1, 1, ["t1"]]]);
+  });
+
   test("0 ms timers and setImmediate drain within a request", async () => {
     const seen: string[] = [];
     const t = virtual({

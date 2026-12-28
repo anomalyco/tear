@@ -38,6 +38,7 @@ import { installIntlWatchHooks, rawReflectApply, rawWeakMapDelete, rawWeakMapGet
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
+import { TearBunClientWebSocket, TearClientWebSocket } from "../js/ws.ts";
 import { captureContext, isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
 import {
   clearVirtualFsWatchers,
@@ -1083,7 +1084,7 @@ function install(s: HookState): Saved[] {
         return custom ? custom(delay, value, options) : new Promise((r) => raw.setTimeout(() => r(value), delay));
       }
       watched(c, "unhooked-time", "setTimeout()");
-      return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
+      return virtualTimeoutPromise(c, delay, value, options);
     },
     configurable: true,
     writable: true,
@@ -1803,6 +1804,17 @@ function install(s: HookState): Saved[] {
       return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], targetCtor);
     } as unknown as typeof WebSocket;
     Object.defineProperty(TearWebSocket, "prototype", { value: RawWebSocket.prototype, writable: false });
+    Object.defineProperty(TearWebSocket, Symbol.hasInstance, {
+      value(this: unknown, value: unknown): boolean {
+        if (Function.prototype[Symbol.hasInstance].call(this, value)) return true;
+        if (this !== TearWebSocket || typeof value !== "object" || value === null) return false;
+        if (value === TearBunClientWebSocket.prototype) return false;
+        for (let p = Object.getPrototypeOf(value); p !== null; p = Object.getPrototypeOf(p)) {
+          if (p === TearClientWebSocket.prototype) return true;
+        }
+        return false;
+      },
+    });
     set(RawWebSocket.prototype, "constructor", TearWebSocket);
     for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) {
       Object.defineProperty(TearWebSocket, k, { value: v, enumerable: true });
@@ -3563,6 +3575,60 @@ function makeTimerAbortError(signal: AbortSignal): Error {
   return err;
 }
 
+/** Promise timeouts reject invalid input rather than coercing it like the callback timers. */
+function virtualTimeoutPromise(
+  c: TimeHandler,
+  delay: unknown,
+  value: unknown,
+  options?: { signal?: AbortSignal; ref?: boolean },
+): Promise<unknown> {
+  if (delay !== undefined && typeof delay !== "number") {
+    return Promise.reject(Object.assign(
+      new TypeError(`The "delay" argument must be of type number. Received ${describeArg(delay)}`),
+      { code: "ERR_INVALID_ARG_TYPE" },
+    ));
+  }
+  return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
+}
+
+/** Validate before a timer can enter the virtual queue. Bun intervals read both properties eagerly. */
+function promiseTimerOptions(options: { signal?: AbortSignal; ref?: boolean } = {}, bunInterval = false) {
+  const invalid = (what: string, value: unknown) => {
+    return { error: Object.assign(new TypeError(`The ${what}. Received ${describeArg(value)}`), { code: "ERR_INVALID_ARG_TYPE" }) };
+  };
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    return invalid('"options" argument must be of type object', options);
+  }
+  const signal = options.signal;
+  let ref = bunInterval ? options.ref : undefined;
+  if (signal !== undefined) {
+    let valid: boolean;
+    try {
+      // Validation may invoke a Proxy's has trap. Bun captures that error in the rejected
+      // iterator, unlike errors reading options.signal/ref, which escape the call itself.
+      valid = signal !== null && typeof signal === "object" && "aborted" in signal;
+    } catch (error) {
+      return { error };
+    }
+    if (!valid) return invalid(bunInterval
+      ? '"options.signal" property must be of type AbortSignal'
+      : '"options.signal" property must be an instance of AbortSignal', signal);
+  }
+  if (!bunInterval) ref = options.ref;
+  if (ref !== undefined && typeof ref !== "boolean") return invalid('"options.ref" property must be of type boolean', ref);
+  return { signal, ref };
+}
+
+/** Bun's failed promise intervals have next(), but no return() or throw(); each next rejects. */
+function rejectedPromiseInterval(error: () => unknown) {
+  return {
+    [Symbol.asyncIterator]() { return this; },
+    // Evaluate the error before Promise.reject: Bun's pre-aborted iterator throws directly
+    // from next() if reading signal.reason throws.
+    next() { return Promise.reject(error()); },
+  };
+}
+
 /** Helper for `node:timers/promises` `setTimeout` / `setImmediate` / `scheduler.wait`. */
 function virtualTimerPromise(
   c: TimeHandler,
@@ -3571,7 +3637,15 @@ function virtualTimerPromise(
   value: unknown,
   options?: { signal?: AbortSignal; ref?: boolean },
 ): Promise<unknown> {
-  const signal = options?.signal;
+  let validated: ReturnType<typeof promiseTimerOptions>;
+  try {
+    validated = promiseTimerOptions(options);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  if ("error" in validated) return Promise.reject(validated.error);
+  const { signal, ref } = validated;
+  // Reading the abort state can throw synchronously, before the timer promise exists.
   if (signal?.aborted) return Promise.reject(makeTimerAbortError(signal));
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -3586,14 +3660,25 @@ function virtualTimerPromise(
       () => {
         if (settled) return;
         settled = true;
-        signal?.removeEventListener("abort", onAbort);
+        try {
+          signal?.removeEventListener("abort", onAbort);
+        } catch (error) {
+          reject(error);
+          return;
+        }
         resolve(value);
       },
       delayMs,
       false,
     );
-    if (options?.ref === false) handle.unref?.();
-    signal?.addEventListener("abort", onAbort, { once: true });
+    if (ref === false) handle.unref?.();
+    try {
+      signal?.addEventListener("abort", onAbort, { once: true });
+    } catch (error) {
+      settled = true;
+      handle.close();
+      throw error;
+    }
   });
 }
 
@@ -3639,7 +3724,7 @@ function wrapTimers(timers: Mod): void {
           return custom ? custom(delay, value, options) : new Promise((r) => origSetTimeout(() => r(value), delay));
         }
         watched(c, "unhooked-time", "node:timers setTimeout()");
-        return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
+        return virtualTimeoutPromise(c, delay, value, options);
       },
       configurable: true,
       writable: true,
@@ -3694,7 +3779,7 @@ function wrapTimersPromises(tp: Mod): void {
       const c = h();
       if (c === null) return origTimeout(delay, value, options);
       watched(c, "unhooked-time", "node:timers/promises setTimeout()");
-      return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), value, options);
+      return virtualTimeoutPromise(c, delay, value, options);
     };
   }
   const origImmediate = tp["setImmediate"] as AnyFn | undefined;
@@ -3712,19 +3797,40 @@ function wrapTimersPromises(tp: Mod): void {
       const c = h();
       if (c === null) return origInterval(delay, value, options);
       watched(c, "unhooked-time", "node:timers/promises setInterval()");
-      const ms = Number(delay ?? 1);
+      // Invalid delays never arm a native timer. Node and Bun return different rejecting iterators.
+      if (delay !== undefined && typeof delay !== "number") return origInterval(delay, value, options);
+      const ms = delay ?? 1;
       const period = Number.isFinite(ms) && ms >= 1 ? ms : 1;
-      const signal = options?.signal;
+      // Bun validates eagerly (and can throw from an option getter); Node validates on next().
+      const eager = isBunRuntime ? promiseTimerOptions(options, true) : undefined;
+      if (eager !== undefined && "error" in eager) {
+        const { error } = eager;
+        return rejectedPromiseInterval(() => error);
+      }
+      if (eager?.signal?.aborted) {
+        const { signal } = eager;
+        return rejectedPromiseInterval(() => makeTimerAbortError(signal));
+      }
       return (async function* () {
+        const validated = eager ?? promiseTimerOptions(options);
+        if ("error" in validated) throw validated.error;
+        const { signal, ref } = validated;
+        // Still check at the first next(): a signal can abort before the virtual timer is armed.
         if (signal?.aborted) throw makeTimerAbortError(signal);
         let ticks = 0;
         let waiter: { resolve: () => void; reject: (e: unknown) => void } | null = null;
         let aborted = false;
         let abortErr: unknown = null;
         const onAbort = () => {
+          if (aborted) return;
           aborted = true;
-          abortErr = makeTimerAbortError(signal!);
           handle.close();
+          // A signal's reason getter can throw; still reject a waiting next() and release its timer.
+          try {
+            abortErr = makeTimerAbortError(signal!);
+          } catch (error) {
+            abortErr = error;
+          }
           if (waiter !== null) {
             const w = waiter;
             waiter = null;
@@ -3745,11 +3851,9 @@ function wrapTimersPromises(tp: Mod): void {
           period,
           true,
         );
-        if (options?.ref === false && typeof (handle as { unref?: () => unknown }).unref === "function") {
-          (handle as { unref: () => unknown }).unref();
-        }
-        signal?.addEventListener("abort", onAbort, { once: true });
         try {
+          if (ref === false) handle.unref?.();
+          signal?.addEventListener("abort", onAbort, { once: true });
           for (;;) {
             if (aborted) throw abortErr;
             if (ticks > 0) {
@@ -3762,8 +3866,9 @@ function wrapTimersPromises(tp: Mod): void {
             yield value;
           }
         } finally {
-          signal?.removeEventListener("abort", onAbort);
+          // Cleanup must close the timer even if registration or removal throws.
           handle.close();
+          signal?.removeEventListener("abort", onAbort);
         }
       })();
     };
@@ -3776,7 +3881,7 @@ function wrapTimersPromises(tp: Mod): void {
         const c = h();
         if (c === null) return origWait.call(sched, delay, options);
         watched(c, "unhooked-time", "node:timers/promises scheduler.wait()");
-        return virtualTimerPromise(c, "timeout", clampTimeoutMs(delay ?? 0), undefined, options);
+        return virtualTimeoutPromise(c, delay, undefined, options);
       };
     }
     const origYield = sched["yield"] as AnyFn | undefined;

@@ -1930,6 +1930,11 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
     }
     return due;
   };
+  // Microtasks already queued run first: they may still set, clear or refresh a timer.
+  const settledNext = async (): Promise<bigint | null> => {
+    if (next() !== null) await rawMacrotask();
+    return next();
+  };
   const moveTo = async (target: bigint, maxTimers?: number): Promise<number> => {
     let fired = 0;
     const limit = maxTimers ?? Infinity;
@@ -1977,7 +1982,7 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
     },
     async advanceToNextTimer() {
       return runtime.serialize(nodes[0]!, async () => {
-        const due = next();
+        const due = await settledNext();
         if (due === null) return null;
         const from = clock.nowNs();
         await moveTo(due);
@@ -1991,8 +1996,7 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
       return runtime.serialize(nodes[0]!, async () => {
         const limit = maxMs === null ? null : clock.nowNs() + maxMs;
         let fired = 0;
-        for (;;) {
-          const due = next();
+        for (let due = await settledNext(); ; due = next()) {
           if (due === null || (limit !== null && due > limit)) return fired;
           if (fired >= maxTimers) throw new Error("clock.runAllTimers: fired " + maxTimers + " timers and still more pending (an interval never runs out; pass maxMs)");
           fired += await moveTo(due, maxTimers - fired);

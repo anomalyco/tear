@@ -7,6 +7,7 @@
 import { createVirtualClock, type VirtualClock } from "./system/contract.ts";
 import type { TimerKind } from "./system/hooks.ts";
 import type { BuiltinsRuntime } from "./builtins/runtime.ts";
+import { rawMacrotask } from "./system/raw.ts";
 
 export type { TimerKind };
 
@@ -61,6 +62,11 @@ export function virtualTrialClock(runtime: BuiltinsRuntime, node: string, startN
     for (const t of runtime.pendingTimers(node)) if (due === null || t.dueNs < due) due = t.dueNs;
     return due;
   };
+  /** The earliest due time once the microtasks already queued have run: they may still set, clear or refresh a timer. */
+  const settledNext = async (): Promise<bigint | null> => {
+    if (next() !== null) await rawMacrotask();
+    return next();
+  };
   const duration = (what: string, ms: number) => {
     if (!Number.isFinite(ms) || ms < 0) throw new RangeError(`${what}: ${ms} isn't a duration (a finite number of ms, 0 or more)`);
     const whole = Math.trunc(ms);
@@ -90,7 +96,7 @@ export function virtualTrialClock(runtime: BuiltinsRuntime, node: string, startN
     },
     async advanceToNextTimer() {
       return queued(async () => {
-        const due = next();
+        const due = await settledNext();
         if (due === null) return null;
         const from = clock.nowNs();
         await advanceTo(due);
@@ -104,8 +110,7 @@ export function virtualTrialClock(runtime: BuiltinsRuntime, node: string, startN
       return queued(async () => {
         const limit = maxMs === null ? null : clock.nowNs() + maxMs;
         let fired = 0;
-        for (;;) {
-          const due = next();
+        for (let due = await settledNext(); ; due = next()) {
           if (due === null || (limit !== null && due > limit)) return fired;
           if (fired >= maxTimers) {
             throw new Error(`clock.runAllTimers: fired ${maxTimers} timers and still more pending (an interval never runs out; pass maxMs)`);

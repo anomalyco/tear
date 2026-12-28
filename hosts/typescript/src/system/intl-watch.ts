@@ -428,6 +428,16 @@ function hasTemporalBrand(value: unknown, getter: ((this: unknown) => unknown) |
   }
 }
 
+/** Whether `calendarOf`, a type's native `calendarId` getter, says `value` is ISO; `false` if it refuses `value`. */
+function isIsoCalendar(value: unknown, calendarOf: ((this: unknown) => unknown) | undefined): boolean {
+  if (calendarOf === undefined) return false;
+  try {
+    return rawReflectApply(calendarOf, value, []) === "iso8601";
+  } catch {
+    return false;
+  }
+}
+
 function temporalZoneIdOf(value: unknown): string | undefined {
   const getter = rawTemporalBrand.zdtZoneId;
   if (getter === undefined || !isObjectLike(value)) return undefined;
@@ -1362,12 +1372,23 @@ export function installIntlWatchHooks(ctx: IntlWatchContext): void {
       | Record<string, PropertyDescriptor>
       | undefined;
     if (descriptors === undefined) return;
+    // A ZonedDateTime's fields need ICU for its zone. On the Plain* types only non-ISO date fields do, so
+    // the rest skip authorization, whose two counter reads dominate a loop over dates. If one of them
+    // ever read the clock, the watch would fail the turn.
+    const calendarOf = descriptors["timeZoneId"] === undefined ? descriptors["calendarId"]?.get : undefined;
+    const timeFields =
+      calendarOf === undefined
+        ? undefined
+        : (rawReflectApply(rawWeakMapGet, rawTemporalMemberDescriptors, [temporalProto("PlainTime")]) as
+            | Record<string, PropertyDescriptor>
+            | undefined);
     const names = objectKeys(descriptors);
     for (let ni = 0; ni < names.length; ni++) {
       const name = names[ni]!;
       const rawGetter = descriptors[name]?.get;
-      if (rawGetter === undefined) continue;
+      if (rawGetter === undefined || rawGetter === calendarOf || timeFields?.[name] !== undefined) continue;
       const wrappedGetter = function (this: unknown) {
+        if (h()?.mode !== "watch" || isIsoCalendar(this, calendarOf)) return rawReflectApply(rawGetter, this, []);
         return withAuthorizedNative({ clock: true }, () => rawReflectApply(rawGetter, this, []));
       };
       setFnMeta(wrappedGetter as AnyFn, `get ${name}`, 0);

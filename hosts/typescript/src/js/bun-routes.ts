@@ -32,10 +32,10 @@ export function bunRoutes(table: object, refuse: (path: string) => Error): BunRo
   const add = (parts: string[], method: string | null, answer: Answer, value: unknown, any = 0) => {
     // Part by part, a fixed one goes before a parameter, and that before `*`. Then a route for one
     // method goes before one for any, and a `Response` before `false`, before a handler. For HEAD,
-    // those two swap.
+    // those two swap, and a `Response` for one method ties with one for any.
     const path = parts.map((p) => (p.startsWith("*") ? 2 : p.startsWith(":") ? 1 : 0)).join("");
     const kind = value instanceof Response ? 0 : value === false ? 1 : 2;
-    routes.push({ parts, method, answer, rank: `${path} ${method === "HEAD" ? `${kind}${any}` : `${any}${kind}`}` });
+    routes.push({ parts, method, answer, rank: `${path} ${method === "HEAD" ? `${kind}${kind === 0 ? 0 : any}` : `${any}${kind}`}` });
   };
   for (const [path, value] of Object.entries(table) as [string, unknown][]) {
     if (value === undefined) continue;

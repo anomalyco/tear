@@ -188,6 +188,148 @@ describe("a js({ engine: \"node\" }) host process", () => {
     await h.exit();
   });
 
+  test("global WebSocket on Node defaults to blob (matching real Node) and supports arraybuffer/nodebuffer", async () => {
+    const native = Bun.spawnSync({
+      cmd: [
+        NODE,
+        "-e",
+        [
+          'const http = require("node:http");',
+          'const crypto = require("node:crypto");',
+          "const srv = http.createServer();",
+          'srv.on("upgrade", (req, sock) => {',
+          '  const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");',
+          '  sock.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n");',
+          "  sock.write(Buffer.from([0x82, 0x02, 7, 8]));",
+          "});",
+          'srv.listen(0, "127.0.0.1", () => {',
+          '  const ws = new WebSocket("ws://127.0.0.1:" + srv.address().port + "/bin");',
+          "  const initialBinaryType = ws.binaryType;",
+          '  let earlyError = "";',
+          '  try { ws.send("early"); } catch (err) { earlyError = `${err instanceof DOMException}:${err.name}`; }',
+          '  ws.addEventListener("message", async (ev) => {',
+          "    const isBlob = ev.data instanceof Blob;",
+          "    const bytes = isBlob ? [...new Uint8Array(await ev.data.arrayBuffer())] : [];",
+          "    console.log(JSON.stringify({ initialBinaryType, earlyError, isBlob, bytes }));",
+          "    process.exit(0);",
+          "  });",
+          "});",
+        ].join("\n"),
+      ],
+      timeout: 4_000,
+    });
+    if (!native.success) throw new Error(`Native Node WebSocket probe failed (${native.exitCode}): ${native.stderr.toString()}`);
+    const realNode = JSON.parse(native.stdout.toString()) as {
+      initialBinaryType: string;
+      earlyError: string;
+      isBlob: boolean;
+      bytes: number[];
+    };
+
+    expect(realNode).toEqual({
+      initialBinaryType: "blob",
+      earlyError: "true:InvalidStateError",
+      isBlob: true,
+      bytes: [7, 8],
+    });
+
+    const h = probes();
+    okay(await h.open());
+    const init = okay(await h.act({ probe: "ws global" }));
+    expect(init.result).toEqual({
+      initialBinaryType: realNode.initialBinaryType,
+      earlyError: realNode.earlyError,
+      isWebSocket: true,
+    });
+    const openMsg = init.out[0] as Message;
+    okay(await h.deliver({ conn: openMsg.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    okay(await h.deliver({ conn: openMsg.conn, from: "server", to: "solo", kind: "ws-message", body: { text: "hello" } }));
+    okay(await h.deliver({ conn: openMsg.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([7, 8]).toString("base64") } }));
+    expect(okay(await h.settle()).result).toEqual([
+      ["text", "hello"],
+      ["blob", [7, 8]],
+    ]);
+
+    const h2 = probes();
+    okay(await h2.open());
+    const m = okay(await h2.act({ probe: "ws global mode" }));
+    const [abOpen, bufOpen] = m.out as [Message, Message];
+    const abReply = okay(await h2.deliver({ conn: abOpen.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    const bufReply = okay(await h2.deliver({ conn: bufOpen.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    expect(json(abReply.out)).toEqual([
+      { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { text: "hi" } },
+      { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([1, 2]).toString("base64") } },
+      { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([3, 4]).toString("base64") } },
+    ]);
+    expect(bufReply.out).toHaveLength(3);
+    okay(await h2.deliver({ conn: abOpen.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([11, 12]).toString("base64") } }));
+    okay(await h2.deliver({ conn: bufOpen.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([13, 14]).toString("base64") } }));
+    expect(okay(await h2.settle()).result).toEqual([
+      ["ab:blob-send", "TypeError"],
+      ["buf:blob-send", "TypeError"],
+      ["ab:recv", "arraybuffer", [11, 12]],
+      ["buf:recv", "buffer", [13, 14]],
+    ]);
+
+    okay(await h.close());
+    okay(await h2.close());
+    await h.exit();
+    await h2.exit();
+  });
+
+  test("ws client and server API on Node match ws: DOM events, nodebuffer default, Error on early send, and IncomingMessage", async () => {
+    const h = probes();
+    okay(await h.open());
+    const init = okay(await h.act({ probe: "ws api" }));
+    expect(init.result).toEqual({
+      binaryType: "nodebuffer",
+      earlyError: "false:Error:WebSocket is not open: readyState 0 (CONNECTING)",
+    });
+    const conn = init.out[0]!.conn;
+    okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-message", body: { text: "hi" } }));
+    okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([9, 10]).toString("base64") } }));
+    okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-close", code: 1000, reason: "done" }));
+    expect(okay(await h.settle()).result).toEqual([
+      ["ael:open", "open", true],
+      ["onopen", "open", true],
+      ["ael:message", "string", false, "hi"],
+      ["on:message", true, false, [104, 105]],
+      ["onmessage", "string", false],
+      ["ael:message", "object", true, [9, 10]],
+      ["on:message", true, true, [9, 10]],
+      ["onmessage", "object", true],
+      ["onclose", 1000, "done", true],
+    ]);
+    okay(await h.close());
+    await h.exit();
+
+    const srv = probes();
+    okay(await srv.open());
+    okay(await srv.act({ probe: "ws server" }));
+    okay(await srv.deliver({ conn: "peer/0", from: "client", to: "solo", kind: "ws-open", url: "ws://solo.tear.test/api?token=xyz", protocols: [] }));
+    okay(await srv.deliver({ conn: "peer/0", from: "client", to: "solo", kind: "ws-message", body: { text: "hey" } }));
+    expect(okay(await srv.settle()).result).toEqual([
+      [
+        "req",
+        {
+          isReadable: true,
+          isRequest: false,
+          url: "/api?token=xyz",
+          host: "solo.tear.test",
+          remoteAddress: "127.0.0.1",
+          encrypted: false,
+          connectionMatchesSocket: true,
+          complete: true,
+          httpVersion: "1.1",
+        },
+      ],
+      ["srv:onmessage", "string", "hey"],
+    ]);
+    okay(await srv.close());
+    await srv.exit();
+  });
+
   test("node:child_process spawn goes to the spawn service through the switch", async () => {
     const h = probes();
     okay(await h.open());

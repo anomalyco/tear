@@ -1249,8 +1249,14 @@ fn parse_head(head: &[u8]) -> Result<(u16, Headers), String> {
         .filter(|s: &u16| (100..=599).contains(s))
         .ok_or_else(|| format!("bad status line {status_line:?}"))?;
     let mut headers = Headers::new();
-    for (k, v) in lines.filter_map(|l| l.split_once(':')) {
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+    for line in lines {
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| format!("header line {line:?} has no colon"))?;
+        if !is_header_name(k) {
+            return Err(format!("bad header name {k:?}"));
+        }
+        let (k, v) = (k.to_ascii_lowercase(), v.trim());
         match headers.get_mut(&k) {
             Some(values) => values.push(v),
             None => {
@@ -1259,6 +1265,15 @@ fn parse_head(head: &[u8]) -> Result<(u16, Headers), String> {
         }
     }
     Ok((status, headers))
+}
+
+/// Whether `name` can name a header (RFC 9110 `token`): not empty, no whitespace. `fetch` rejects a
+/// whole response over any other name.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 fn is_chunked(headers: &Headers) -> bool {
@@ -1280,7 +1295,16 @@ fn parse_response(bytes: &[u8]) -> Result<ParsedResponse, String> {
     let (status, headers) = parse_head(&bytes[..end])?;
     let mut rest = bytes[end + 4..].to_vec();
     let body = if is_chunked(&headers) {
-        dechunk(&mut rest)?.0
+        let (data, ended) = dechunk(&mut rest)?;
+        // Nothing follows a whole reply, so what's left is a cut-off chunk or bytes after the last.
+        if !rest.is_empty() {
+            return Err(if ended {
+                format!("{} bytes after the last chunk", rest.len())
+            } else {
+                format!("response ends inside a chunk ({} bytes left)", rest.len())
+            });
+        }
+        data
     } else {
         rest
     };
@@ -1750,6 +1774,53 @@ mod status_tests {
             b"HTTP/1.1 0 Zero",
         ] {
             assert!(parse_head(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// A header name `fetch` rejects is an error too, not a header with a repaired name.
+    #[test]
+    fn a_stand_in_reply_needs_valid_header_names() {
+        let (_, headers) = parse_head(b"HTTP/1.1 200 OK\r\nX-Id:  7 \r\nx.y!z:").unwrap();
+        assert_eq!(headers["x-id"].values(), ["7"]);
+        assert_eq!(headers["x.y!z"].values(), [""]);
+        for bad in ["X-Space : 1", " X-Fold: 1", "X Y: 1", ": 1", "X\u{e9}: 1"] {
+            let head = format!("HTTP/1.1 200 OK\r\n{bad}");
+            assert!(parse_head(head.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    /// A header line without a colon is an error too, not a header left out.
+    #[test]
+    fn a_stand_in_reply_needs_a_colon_in_every_header_line() {
+        for bad in ["BrokenHeader", "X-Id: 7\r\nBrokenHeader"] {
+            let head = format!("HTTP/1.1 200 OK\r\n{bad}");
+            assert!(parse_head(head.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A whole chunked reply that ends inside a chunk, or goes on after the last one, is an error,
+    /// not a shorter body. One may end after any whole chunk.
+    #[test]
+    fn a_whole_chunked_reply_holds_whole_chunks_only() {
+        let parse = |chunks: &str| {
+            let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}");
+            parse_response(raw.as_bytes()).map(|(_, _, body)| String::from_utf8(body).unwrap())
+        };
+        for whole in [
+            "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+            "3\r\nabc\r\n2\r\nde\r\n",
+            "5;x=1\r\nabcde\r\n0\r\nX-Sum: 1\r\n\r\n",
+        ] {
+            assert_eq!(parse(whole).unwrap(), "abcde", "{whole:?}");
+        }
+        for bad in [
+            "3\r\nabc\r\n5\r\nde",
+            "3\r\nabc\r\n5",
+            "3\r\nabc",
+            "3\r\nabc\r\n0\r\n",
+            "3\r\nabc\r\n0\r\n\r\njunk",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 }

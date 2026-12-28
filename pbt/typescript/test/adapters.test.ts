@@ -311,6 +311,17 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
     );
   });
 
+  test("replay command paths use forward slashes like the identity path", () => {
+    // Windows `path.relative` returns backslashes; the printed replay command must still carry a
+    // path a reader can copy across platforms, matching `normalizeIdentityFile` in engine/identity.ts.
+    expect(replayCommandPath("sub\\b.test.ts")).toBe("'sub/b.test.ts'");
+    expect(replayCommandPath("sub\\b.test.ts", true)).toBe("'./sub/b.test.ts'");
+    expect(replayCommandPath("-dash\\x.test.ts")).toBe("'./-dash/x.test.ts'");
+    const outside = path.resolve(process.cwd(), "..", "other\\b.test.ts");
+    expect(replayCommandPath(outside)).toBe("'" + outside.replace(/\\/g, "/") + "'");
+    expect(replayCommandPath("normal/path.test.ts")).toBe("'normal/path.test.ts'");
+  });
+
   test("replay filters escape line terminators and NUL, so the command stays one line", () => {
     for (const ch of ["\n", "\r", "\u2028", "\u2029", "\0"]) {
       const name = "line" + ch + "break" + ch;
