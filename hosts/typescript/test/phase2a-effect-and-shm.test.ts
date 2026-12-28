@@ -215,6 +215,81 @@ describe("Phase 2A Effect Fixes (T06, T55, T81) & TEAR_SHM Watch", () => {
     shm.close();
   });
 
+  test.skipIf(typeof (globalThis as { Temporal?: unknown }).Temporal === "undefined")(
+    "Temporal.Plain* fields that need no ICU work read no watch counters in a pure effect() turn",
+    async () => {
+    process.env["TEAR_SHM_PATH"] = makeShmFile();
+    resetTearShmCache();
+    const shm = tearShm()!;
+    const readWatchCounters = shm.readWatchCounters.bind(shm);
+    let reads = 0;
+    shm.readWatchCounters = () => {
+      reads++;
+      return readWatchCounters();
+    };
+    const Temporal = (globalThis as unknown as { Temporal: any }).Temporal;
+    const plain = (calendar: string): any[] => [
+      new Temporal.PlainDate(2020, 2, 3, calendar),
+      new Temporal.PlainDateTime(2020, 2, 3, 4, 5, 6, 7, 8, 9, calendar),
+      new Temporal.PlainYearMonth(2020, 2, calendar),
+      new Temporal.PlainMonthDay(2, 3, calendar),
+    ];
+    /** The fields that read the counters, so that what they do to the clock is authorized. */
+    const authorized = (values: any[]): string[] => {
+      const out: string[] = [];
+      for (const value of values) {
+        const proto = Object.getPrototypeOf(value);
+        for (const name of Object.getOwnPropertyNames(proto)) {
+          if (Object.getOwnPropertyDescriptor(proto, name)!.get === undefined) continue;
+          const before = reads;
+          void value[name];
+          if (reads > before) out.push(`${proto[Symbol.toStringTag]}.${name}`);
+        }
+      }
+      return out;
+    };
+    const wrongReceiver = (): string => {
+      try {
+        return String(Reflect.get(Temporal.PlainDate.prototype, "day", {}));
+      } catch (err) {
+        return String(err);
+      }
+    };
+    const native = wrongReceiver();
+    let iso: string[] = [];
+    let hebrew: string[] = [];
+    let zoned: string[] = [];
+    let hooked = "";
+    const app = effectHost({
+      name: "app",
+      runtime: effect(),
+      layer: (tear) => tear.runtime,
+      act: () =>
+        Effect.sync(() => {
+          iso = authorized(plain("iso8601"));
+          hebrew = authorized(plain("hebrew"));
+          zoned = authorized([new Temporal.ZonedDateTime(0n, "UTC")]);
+          hooked = wrongReceiver();
+        }),
+      observe: () => Effect.succeed("ok"),
+    });
+    const d = new SystemHostDispatcher(app.adapter, app.runtime);
+    await d.handle(1, { op: "open", seed: 1n, nowNs: T, nodes: ["app"], urls: {}, dataDir: "/tmp", bug: null, restart: false });
+    expect(await d.handle(2, { op: "act", node: "app", nowNs: T, action: "go", schedules: {} })).toMatchObject({ ok: true });
+    await d.handle(3, { op: "close" });
+    expect(iso).toEqual([]);
+    // Another calendar's date fields do go through ICU, which can read the clock.
+    expect(hebrew).toContain("Temporal.PlainDate.day");
+    expect(hebrew).toContain("Temporal.PlainDateTime.day");
+    expect(hebrew).toContain("Temporal.PlainYearMonth.monthCode");
+    expect(hebrew).toContain("Temporal.PlainMonthDay.monthCode");
+    expect(hebrew.filter((field) => /\.(calendarId|hour|minute|second|(milli|micro|nano)second)$/.test(field))).toEqual([]);
+    // So do an ISO ZonedDateTime's, for its zone: cold, even a UTC one reads the clock.
+    expect(zoned).toContain("Temporal.ZonedDateTime.day");
+    expect(zoned).toContain("Temporal.ZonedDateTime.hour");
+    expect(hooked).toBe(native);
+  });
+
   test("End-to-end under Ring-1 libtear_det.so (TEAR_DET=1): lockstep clock, SQLite watch trap, and zero rawMacrotask deadlock", async () => {
     // Locate compiled libtear_det.so from cargo target if present.
     const targetCandidates = [
