@@ -84,6 +84,12 @@ describe("replaying a token (PBT_REPLAY)", () => {
     expect(report.statistics).toEqual([{ category: "events", tag: "drawn", runs: 1, hits: 1 }]);
   });
 
+  test("a collected tag keeps a leading byte order mark", () => {
+    const prop = property(gen.constant(1), (_v, cx) => cx.collect("\uFEFFtag"));
+    const report = prop.check({ seed: 1n, maxRuns: 1, failureDir: "none", env: {} });
+    expect(report.statistics.map((s) => s.tag)).toEqual(["\uFEFFtag"]);
+  });
+
   test("a passing replay keeps its statistics", () => {
     const token = encodeToken(3n, new PlainTape([new ChoiceAtom(7n, 101n, 0n)]));
     const report = property(gen.int({ min: 0, max: 100 }), (x) => {
