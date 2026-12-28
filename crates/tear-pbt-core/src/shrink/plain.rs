@@ -133,10 +133,13 @@ impl<T, F: RunCandidate<T>> PlainSession<'_, T, F> {
         while col_changed && self.budget_ok() {
             col_changed = false;
             for (col, mut elems) in direct_collection_elems(&self.best_tape.spans) {
-                // A mandatory element starts with a width-1 slot marker. The late
-                // pass only revisits collections that have one.
+                // A mandatory element starts with a width-1 slot marker; an empty
+                // element has no atom of its own. The late pass only revisits
+                // collections that have a mandatory one.
                 let atoms = &self.best_tape.atoms;
-                let optional = |e: &Span| atoms.get(e.start as usize).is_none_or(|a| a.width != 1);
+                let optional = |e: &Span| {
+                    e.start >= e.end || atoms.get(e.start as usize).is_none_or(|a| a.width != 1)
+                };
                 if !mandatory {
                     elems.retain(optional);
                 } else if elems.iter().all(optional) {

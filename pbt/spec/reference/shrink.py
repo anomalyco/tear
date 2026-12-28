@@ -328,8 +328,13 @@ def shrink_plain(
         while col_changed and budget_ok():
             col_changed = False
             for col, elems in _direct_collection_elems(best_tape.spans):
-                # A mandatory element starts with a width-1 slot marker.
-                optional = [e for e in elems if e.start >= len(best_tape.atoms) or best_tape.atoms[e.start].width != 1]
+                # A mandatory element starts with a width-1 slot marker; an empty
+                # element has no atom of its own.
+                optional = [
+                    e
+                    for e in elems
+                    if e.start >= e.end or e.start >= len(best_tape.atoms) or best_tape.atoms[e.start].width != 1
+                ]
                 if not mandatory:
                     elems = optional
                 elif len(optional) == len(elems):

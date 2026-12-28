@@ -84,6 +84,34 @@ fn delete_restarts_with_the_replayed_collection_ranges() {
 }
 
 #[test]
+fn an_empty_element_is_deleted_early_not_late() {
+    // The element has no atom of its own; the width-1 atom at its start is somebody else's.
+    let tape = PlainTape::new(
+        atoms(&[(0, 1)]),
+        [SpanKind::Collection, SpanKind::Elem]
+            .map(|kind| Span {
+                kind,
+                start: 0,
+                end: 0,
+            })
+            .to_vec(),
+    );
+    let origin = FailureOrigin::new("property", "assert", "anchors");
+    for (mandatory, expected) in [(false, vec![atoms(&[(0, 2), (0, 1)])]), (true, vec![])] {
+        let mut tried = Vec::new();
+        let mut session = session(tape.clone(), (), &origin, |candidate: &PlainTape| {
+            tried.push(candidate.atoms.clone());
+            CandidateOutcome::NonFailing {
+                effective_tape: candidate.clone(),
+            }
+        });
+        ready(session.pass_delete_collection_elems(mandatory));
+        drop(session);
+        assert_eq!(tried, expected, "mandatory: {mandatory}");
+    }
+}
+
+#[test]
 fn swap_keeps_its_snapshot_for_later_collections() {
     assert_swap_keeps_its_snapshot(false);
 }
