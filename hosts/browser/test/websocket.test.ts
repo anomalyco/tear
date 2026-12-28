@@ -40,21 +40,21 @@ const accepted = (code: string) => async (h: Harness) => {
 describe("new WebSocket()", () => {
   test("refuses invalid URLs, fragments and protocols", async () => {
     const log = await run(`for (const f of [
-      () => new WebSocket('http://['), () => new WebSocket('ftp://server.tear.test/'), () => new WebSocket(URL_ + '#a'),
+      () => new WebSocket('http://['), () => new WebSocket('ftp://server.tear.test/'), () => new WebSocket(URL_ + '#a'), () => new WebSocket(URL_ + '#'), () => new WebSocket('#'),
       () => new WebSocket(URL_, ''), () => new WebSocket(URL_, 'a b'), () => new WebSocket(URL_, ['a,b']), () => new WebSocket(URL_, ['a', 'a']),
     ]) log.push(t(f));`, async (h) => expect(h.sent).toEqual([]));
-    expect(log).toEqual(Array(7).fill("SyntaxError"));
+    expect(log).toEqual(Array(9).fill("SyntaxError"));
   });
 
   test("offers the protocols it is given", async () => {
-    await run("new WebSocket(URL_, ['graphql-ws', 'A', 'a']); new WebSocket(URL_, 'chat.v1');", async (h) => {
-      expect(h.sent.map((m) => (m as unknown as { protocols: string[] }).protocols)).toEqual([["graphql-ws", "A", "a"], ["chat.v1"]]);
+    await run("new WebSocket(URL_, ['graphql-ws', 'A', 'a']); new WebSocket(URL_, 'chat.v1'); new WebSocket(URL_, new Set(['x', 'y'])); new WebSocket(URL_, { toString: () => 'z' });", async (h) => {
+      expect(h.sent.map((m) => (m as unknown as { protocols: string[] }).protocols)).toEqual([["graphql-ws", "A", "a"], ["chat.v1"], ["x", "y"], ["z"]]);
     });
   });
 });
 
 test("binaryType ignores values it doesn't know", async () => {
-  expect(await run(`${OPEN} log.push(ws.binaryType); ws.binaryType = 'arraybuffer'; ws.binaryType = 'nodebuffer'; log.push(ws.binaryType);
+  expect(await run(`${OPEN} log.push(ws.binaryType); ws.binaryType = { toString: () => 'arraybuffer' }; ws.binaryType = 'nodebuffer'; log.push(ws.binaryType);
     ws.onmessage = (e) => log.push(e.data instanceof ArrayBuffer);`, async (h) => {
     await h.deliver({ conn: "web/0", kind: "ws-accept", protocol: null });
     await h.deliver({ conn: "web/0", kind: "ws-message", body: { bytes: "AQI=" } });

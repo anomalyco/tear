@@ -2332,8 +2332,8 @@
       try { u = new RealURL(String(url), W.location.href); } catch { throw new DOMException("Failed to construct 'WebSocket': The URL '" + url + "' is invalid.", "SyntaxError"); }
       if (u.protocol === "http:") u.protocol = "ws:"; else if (u.protocol === "https:") u.protocol = "wss:";
       if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new DOMException("Invalid WebSocket scheme", "SyntaxError");
-      if (u.hash !== "") throw new DOMException("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash.slice(1) + "'). Fragment identifiers are not allowed in WebSocket URLs.", "SyntaxError");
-      const list = protocols === undefined ? [] : Array.isArray(protocols) ? protocols.map(String) : [String(protocols)];
+      if (u.href.includes("#")) throw new DOMException("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash.slice(1) + "'). Fragment identifiers are not allowed in WebSocket URLs.", "SyntaxError");
+      const list = protocols === undefined ? [] : protocols !== null && (typeof protocols === "object" || typeof protocols === "function") && protocols[Symbol.iterator] != null ? Array.from(protocols, String) : [String(protocols)];
       for (const p of list) {
         if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw new DOMException("Failed to construct 'WebSocket': The subprotocol '" + p + "' is invalid.", "SyntaxError");
       }
@@ -2350,7 +2350,7 @@
       this._conn = openConn(route.name, { kind: "ws-open", url: this.url, protocols: list }, { waiting: () => this.readyState === 0, deliver: (m) => this._deliver(m) });
     }
     get binaryType() { return this._binary; }
-    set binaryType(v) { if (v === "blob" || v === "arraybuffer") this._binary = v; }
+    set binaryType(v) { v = String(v); if (v === "blob" || v === "arraybuffer") this._binary = v; }
     _pump() { while (this._q.length && this._q[0].p !== null) out(this._conn, this._to, this._q.shift().p); }
     send(data) {
       if (this.readyState === 0) throw new DOMException("WebSocket is still CONNECTING", "InvalidStateError");
