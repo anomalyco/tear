@@ -45,6 +45,10 @@ function bodyBuffer(body: Body | undefined): Buffer {
   return "text" in body ? Buffer.from(body.text, "utf-8") : Buffer.from(body.bytes, "base64");
 }
 
+function isBufferSource(data: unknown): data is ArrayBufferLike | ArrayBufferView {
+  return data instanceof ArrayBuffer || data instanceof SharedArrayBuffer || ArrayBuffer.isView(data);
+}
+
 function controlBody(data: unknown): Body | undefined {
   if (data === undefined || data === null) return undefined;
   if (typeof data === "number") data = String(data);
@@ -52,7 +56,8 @@ function controlBody(data: unknown): Body | undefined {
   if (typeof data === "string") bytes = Buffer.from(data, "utf-8");
   else if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) bytes = Buffer.from(data);
   else if (ArrayBuffer.isView(data)) bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  else bytes = Buffer.from(String(data), "utf-8");
+  // As `ws` does: `Buffer.from` throws a TypeError for a value that isn't string or buffer data.
+  else bytes = Buffer.from(data as Uint8Array);
   if (bytes.length > 125) throw new RangeError("The data size must not be greater than 125 bytes");
   return { bytes: bytes.toString("base64") };
 }
@@ -462,30 +467,30 @@ export class TearServerWebSocket<Data = unknown> {
     return fn(this);
   }
 
-  ping(data?: string | Buffer): number {
-    if (this.readyState !== OPEN) return 0;
-    const body = controlBody(data);
-    this.port.send({
-      conn: this.conn,
-      from: this.port.node(),
-      to: this.peer,
-      kind: "ws-ping",
-      ...(body === undefined ? {} : { body }),
-    });
-    return 0;
+  /** Sends a ping; the payload bytes sent, or 0 once the socket is closing. */
+  ping(data?: string | Bun.BufferSource): number {
+    return this.sendControl("ping", data);
   }
 
-  pong(data?: string | Buffer): number {
+  pong(data?: string | Bun.BufferSource): number {
+    return this.sendControl("pong", data);
+  }
+
+  private sendControl(name: "ping" | "pong", data: unknown): number {
     if (this.readyState !== OPEN) return 0;
+    if (data instanceof Blob) throw new TypeError("tear: Blob frames aren't supported in-band; send a string or bytes");
+    if (data !== undefined && data !== null && typeof data !== "string" && !isBufferSource(data)) {
+      throw new Error(`${name} expects a string, Blob, or BufferSource`);
+    }
     const body = controlBody(data);
     this.port.send({
       conn: this.conn,
       from: this.port.node(),
       to: this.peer,
-      kind: "ws-pong",
+      kind: `ws-${name}`,
       ...(body === undefined ? {} : { body }),
     });
-    return 0;
+    return body === undefined ? 0 : frameSize(body);
   }
 
   getBufferedAmount(): number {
@@ -757,8 +762,11 @@ export class WsSocket extends EventEmitter {
     if (!this.checkSendState(done)) return;
     const body = controlBody(data);
     if (this.inner[CONTROL] !== undefined) this.inner[CONTROL](kind, body);
-    else if (kind === "ws-ping") this.inner.ping?.(data);
-    else this.inner.pong?.(data);
+    else {
+      const payload = body === undefined ? undefined : bodyBuffer(body);
+      if (kind === "ws-ping") this.inner.ping?.(payload);
+      else this.inner.pong?.(payload);
+    }
     if (done !== undefined) queueMicrotask(() => done());
   }
 }
