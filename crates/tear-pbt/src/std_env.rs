@@ -330,11 +330,11 @@ impl FileStore {
     }
 }
 
-/// An entry with the JSON line it was read from. A line can hold fields [`FailureDbEntry`] doesn't
-/// know, such as the `testFile` a TypeScript run saves.
+/// An entry with the line it was read from, whitespace and `\r` included but not the `\n`. A line
+/// can hold fields [`FailureDbEntry`] doesn't know, such as the `testFile` a TypeScript run saves.
 struct SavedLine {
     entry: FailureDbEntry,
-    json: String,
+    text: String,
 }
 
 fn read_lines(path: &Path) -> Vec<SavedLine> {
@@ -352,11 +352,10 @@ fn read_lines(path: &Path) -> Vec<SavedLine> {
                 let Ok(line) = std::str::from_utf8(&buf) else {
                     continue;
                 };
-                let json = line.trim();
-                if let Ok(entry) = serde_json::from_str::<FailureDbEntry>(json) {
+                if let Ok(entry) = serde_json::from_str::<FailureDbEntry>(line.trim()) {
                     if entry.v == 1 {
-                        let json = json.to_owned();
-                        lines.push(SavedLine { entry, json });
+                        let text = line.strip_suffix('\n').unwrap_or(line).to_owned();
+                        lines.push(SavedLine { entry, text });
                     }
                 }
             }
@@ -478,7 +477,7 @@ fn write_entries_atomic(
         let mut f = io::BufWriter::new(fs::File::create(&tmp)?);
         for e in entries {
             let line = match others.iter().position(|l| l.entry == *e) {
-                Some(i) => others.remove(i).json,
+                Some(i) => others.remove(i).text,
                 None => serde_json::to_string(e).map_err(io::Error::other)?,
             };
             writeln!(f, "{line}")?;
