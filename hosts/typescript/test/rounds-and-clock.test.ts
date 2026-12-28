@@ -6,6 +6,7 @@ import {
   host,
   serveTestsOn,
 } from "../src/index.ts";
+import { raw } from "../src/system/raw.ts";
 import { act, close, describe as describeReq, fromLines, open, outcome, replies, reply, settle, T0, turn } from "./wire.ts";
 
 async function run(tests: readonly Test<any, any, any>[], lines: readonly string[]) {
@@ -120,6 +121,45 @@ describe('clock: "virtual"', () => {
     expect(got[1]!.ok).toBe(true);
     expect(got[1]!.nowNs).toBe(T0 + 12_000_000n);
     expect(fired).toEqual([11]);
+  });
+
+  test("undici and node-fetch reach a stand-in service within the request, as fetch does; undici's WebSocket is refused", async () => {
+    using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Promise((resolve) => raw.setTimeout(() => resolve(new Response("answer")), 30)) });
+    // By names TypeScript doesn't look up: no types are installed.
+    const undici = await import("undici" as string);
+    const nodeFetch = await import("node-fetch" as string);
+    const ways: Record<string, (url: string) => Promise<{ status?: number; statusCode?: number }>> = {
+      fetch: (url) => fetch(url),
+      "undici fetch": undici.fetch,
+      "undici request": undici.request,
+      "node-fetch": nodeFetch.default,
+    };
+    const app = host<string[], string, null, string[]>({
+      clock: "virtual",
+      open: () => [],
+      act(answers, way) {
+        if (way === "undici WebSocket") new undici.WebSocket("ws://127.0.0.1:1/");
+        else if (way === "its constructor") new undici.WebSocket.prototype.constructor("ws://127.0.0.1:1/");
+        else void ways[way]!(server.url.href).then((r) => answers.push(`${way} ${r.status ?? r.statusCode}`), () => {});
+        return null;
+      },
+      observe: (answers) => answers,
+    });
+    const spec: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "stand-in",
+      hosts: { app },
+      choices: () => [],
+      act(w, way) { w.hosts.app.send(way); },
+    };
+    const names = Object.keys(ways);
+    const got = await run([spec], [open(1), ...names.flatMap((way, i) => [act(2 * i + 2, way), settle(2 * i + 3)]), act(10, "undici WebSocket"), act(11, "its constructor"), close(12)]);
+    for (const i of names.keys()) expect(outcome(got[2 * i + 2]!)).toEqual(names.slice(0, i + 1).map((way) => `${way} 200`));
+    const refused = got.slice(9, 11).map((r) => (r as { error: { message: string } }).error.message);
+    expect(refused[0]).toContain("undici WebSocket to ws://127.0.0.1:1/ called directly at act (");
+    // Named as the global's on a Bun where the two share a prototype.
+    expect(refused[1]).toMatch(/WebSocket.*ws:\/\/127\.0\.0\.1:1\/.* called directly at act \(/);
+    expect(undici.WebSocket.OPEN).toBe(1);
   });
 
   test("0 ms timers and setImmediate drain within a request", async () => {

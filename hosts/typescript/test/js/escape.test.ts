@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createRequire } from "node:module";
 import { js } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import { join } from "node:path";
 import { T, URLS, drive, failed, ok, spawnHost } from "./helpers.ts";
+
+/** Bun's own `undici` and `node-fetch`, by a name TypeScript doesn't look up: no types are installed. */
+const UNDICI: string = "undici";
+const NODE_FETCH: string = "node-fetch";
+const require = createRequire(import.meta.url);
 
 /**
  * Each action reaches the outside world a way tear doesn't hook; the app swallows the error.
@@ -32,6 +38,13 @@ export const ESCAPES: Record<string, () => Promise<unknown> | unknown> = {
     }),
   "Bun.$": () => Bun.$`git status`,
   Worker: () => new Worker("./worker.js"),
+  "undici fetch": async () => (await import(UNDICI)).fetch("http://127.0.0.1:1/x"),
+  "undici request": async () => (await import(UNDICI)).request(new URL("http://127.0.0.1:1/x")),
+  "undici WebSocket": async () => new (await import(UNDICI)).WebSocket("ws://127.0.0.1:1/ws"),
+  "undici required": () => require(UNDICI).fetch(new Request("http://127.0.0.1:1/x")),
+  "node-fetch": async () => (await import(NODE_FETCH)).default("http://127.0.0.1:1/x"),
+  "node-fetch by name": async () => (await import(NODE_FETCH)).fetch("http://127.0.0.1:1/x"),
+  "node-fetch required": () => require(NODE_FETCH)("http://127.0.0.1:1/x"),
 };
 
 const DESTINATIONS: Record<string, string> = {
@@ -46,10 +59,35 @@ const DESTINATIONS: Record<string, string> = {
   WebSocket: "ws://elsewhere.test/ws",
   "Bun.$": "git status",
   Worker: "./worker.js",
+  "undici fetch": "http://127.0.0.1:1/x",
+  "undici request": "http://127.0.0.1:1/x",
+  "undici WebSocket": "ws://127.0.0.1:1/ws",
+  "undici required": "http://127.0.0.1:1/x",
+  "node-fetch": "http://127.0.0.1:1/x",
+  "node-fetch by name": "http://127.0.0.1:1/x",
+  "node-fetch required": "http://127.0.0.1:1/x",
 };
 
 /** The API an escape names, where it isn't the case's own name. */
-const NAMED: Record<string, string> = { "WebSocket to an http peer": "WebSocket", XMLHttpRequest: "fetch" };
+const NAMED: Record<string, string> = {
+  "WebSocket to an http peer": "WebSocket",
+  XMLHttpRequest: "fetch",
+  "undici required": "undici fetch",
+  "node-fetch by name": "node-fetch",
+  "node-fetch required": "node-fetch",
+};
+
+/** What an app may do with the two packages without sending anything. */
+async function noTraffic(): Promise<string[]> {
+  const undici = await import(UNDICI);
+  const nodeFetch = require(NODE_FETCH);
+  return [
+    await (await undici.fetch("data:,undici")).text(),
+    await (await nodeFetch("data:,node-fetch")).text(),
+    new undici.Agent().constructor.name,
+    new nodeFetch.Headers({ a: "1" }).constructor.name,
+  ];
+}
 
 function host() {
   return drive(
@@ -57,6 +95,7 @@ function host() {
       runtime: builtins(),
       start: () => null,
       act: async (_app, a) => {
+        if (a.api === "no traffic") return noTraffic();
         try {
           await ESCAPES[a.api]!();
           return "escaped";
@@ -86,6 +125,26 @@ describe("js(): everything that escapes fails as unhooked-traffic", () => {
       if (DESTINATIONS[api] !== undefined) expect(r.error.message).toContain(`to ${DESTINATIONS[api]} `);
     });
   }
+
+  test("undici and node-fetch are refused in every trial of a warm host, and only for traffic", async () => {
+    const h = (current = host());
+    for (let trial = 0; trial < 2; trial++) {
+      ok(await h.open());
+      for (const api of ["undici fetch", "undici required", "node-fetch", "node-fetch required"]) {
+        expect([api, failed(await h.act({ api })).error.kind]).toEqual([api, "unhooked-traffic"]);
+      }
+      expect(ok(await h.act({ api: "no traffic" })).result).toEqual(["undici", "node-fetch", "Agent", "Headers"]);
+      ok(await h.close());
+    }
+  });
+
+  test("outside a trial undici and node-fetch reach the network", async () => {
+    using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("real") });
+    const undici = await import(UNDICI);
+    expect(await (await undici.fetch(server.url)).text()).toBe("real");
+    expect(await (await undici.request(server.url)).body.text()).toBe("real");
+    expect(await (await require(NODE_FETCH)(server.url)).text()).toBe("real");
+  });
 
   test("outside a trial the built-ins are themselves again", async () => {
     const { spawnSync } = await import("node:child_process");
