@@ -1250,7 +1250,10 @@ fn parse_head(head: &[u8]) -> Result<(u16, Headers), String> {
         .ok_or_else(|| format!("bad status line {status_line:?}"))?;
     let mut headers = Headers::new();
     for (k, v) in lines.filter_map(|l| l.split_once(':')) {
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        if !is_header_name(k) {
+            return Err(format!("bad header name {k:?}"));
+        }
+        let (k, v) = (k.to_ascii_lowercase(), v.trim());
         match headers.get_mut(&k) {
             Some(values) => values.push(v),
             None => {
@@ -1259,6 +1262,15 @@ fn parse_head(head: &[u8]) -> Result<(u16, Headers), String> {
         }
     }
     Ok((status, headers))
+}
+
+/// Whether `name` can name a header (RFC 9110 `token`): not empty, no whitespace. `fetch` rejects a
+/// whole response over any other name.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 fn is_chunked(headers: &Headers) -> bool {
@@ -1750,6 +1762,18 @@ mod status_tests {
             b"HTTP/1.1 0 Zero",
         ] {
             assert!(parse_head(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// A header name `fetch` rejects is an error too, not a header with a repaired name.
+    #[test]
+    fn a_stand_in_reply_needs_valid_header_names() {
+        let (_, headers) = parse_head(b"HTTP/1.1 200 OK\r\nX-Id:  7 \r\nx.y!z:").unwrap();
+        assert_eq!(headers["x-id"].values(), ["7"]);
+        assert_eq!(headers["x.y!z"].values(), [""]);
+        for bad in ["X-Space : 1", " X-Fold: 1", "X Y: 1", ": 1", "X\u{e9}: 1"] {
+            let head = format!("HTTP/1.1 200 OK\r\n{bad}");
+            assert!(parse_head(head.as_bytes()).is_err(), "{bad}");
         }
     }
 }
