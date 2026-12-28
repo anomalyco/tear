@@ -67,7 +67,7 @@ fn calls_have_ids_in_arrival_order_and_decoded_bodies() {
     );
     assert_eq!(calls[1].body.get(), "\"plain text\"");
 
-    services
+    let skipped_one = services
         .deliver(
             "llm#2",
             &ReplyPart::Respond {
@@ -76,6 +76,7 @@ fn calls_have_ids_in_arrival_order_and_decoded_bodies() {
             },
         )
         .expect("delivers by id");
+    assert!(skipped_one);
     assert!(read_to_end(&mut second).ends_with("ok"));
     let calls = services.calls().expect("snapshots");
     assert_eq!(
@@ -95,6 +96,21 @@ fn a_call_whose_peer_closed_is_pruned() {
     drop(client);
     let calls = services.calls().expect("snapshots");
     assert!(calls.is_empty(), "{calls:?}");
+
+    let mut next = connect(&url);
+    send_json(&mut next, "/v1/chat", "{}");
+    services.calls().unwrap();
+    assert!(services.deliver("llm#2", &ReplyPart::Cut).unwrap());
+}
+
+#[test]
+fn a_connection_that_sends_nothing_is_not_a_skipped_request() {
+    let (mut services, url) = start();
+    drop(connect(&url));
+    let mut client = connect(&url);
+    send_json(&mut client, "/v1/chat", "{}");
+    services.calls().unwrap();
+    assert!(!services.deliver("llm#2", &ReplyPart::Cut).unwrap());
 }
 
 #[test]

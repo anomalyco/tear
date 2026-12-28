@@ -765,7 +765,7 @@ impl HostLink for SocketLink {
         self.standins.calls()
     }
 
-    fn service_step(&mut self, call: &str, part: &ReplyPart) -> Result<(), String> {
+    fn service_step(&mut self, call: &str, part: &ReplyPart) -> Result<bool, String> {
         self.standins.deliver(call, part)
     }
 }

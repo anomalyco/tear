@@ -1903,6 +1903,8 @@ struct ServiceSpec {
 struct ServicePlan {
     services: Vec<ServiceSpec>,
     idents: HashMap<String, String>,
+    /// Services with a reply that overtook an earlier request: their requests are asked for by name.
+    by_name: HashSet<String>,
 }
 
 impl ServicePlan {
@@ -1956,7 +1958,12 @@ fn build_service_plan(
         }
     }
 
-    ServicePlan { services, idents }
+    let overtaken = records.iter().filter(|record| record.overtook);
+    ServicePlan {
+        services,
+        idents,
+        by_name: overtaken.map(|record| record.service.clone()).collect(),
+    }
 }
 
 fn unique_ts_ident(raw: &str, used: &mut HashSet<String>) -> String {
@@ -2327,8 +2334,16 @@ fn render_service_step(
             ReplyPart::Cut => "cut",
         }
     ));
+    let mut asked = String::new();
+    if plan.by_name.contains(route) {
+        asked = format_ts_value(&json!(format!("{} {}", record.method, record.path)));
+        if record.open > 1 {
+            let (occurrence, open) = (record.occurrence, record.open);
+            asked += &format!(", {{ occurrence: {occurrence}, open: {open} }}");
+        }
+    }
     out.push_str(&format!(
-        "{indent}const {var} = await {ident}.nextRequest();\n"
+        "{indent}const {var} = await {ident}.nextRequest({asked});\n"
     ));
     let answer = match &record.part {
         ReplyPart::Respond { bytes } => {
@@ -2455,6 +2470,9 @@ mod tests {
             method: method.to_owned(),
             path: path.to_owned(),
             part,
+            overtook: false,
+            open: 1,
+            occurrence: 0,
         }
     }
 
