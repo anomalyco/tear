@@ -695,6 +695,33 @@ describe("builtins(): timer failure drains and round limits", () => {
     ["runAllTimers", (_rt, trial) => trial.handle.runAllTimers({ maxMs: 9 }), 0, 4],
     ["a later request", (rt, trial) => (trial.clock.setNowNs(T0 + 10n * MS), rt.run("a", () => "ran", T0 + 10n * MS)), { done: true, value: "ran" }, 10],
   ];
+  test("advanceToNextTimer goes to the timer that is next once queued microtasks have run", async () => {
+    for (const [change, moved, ran] of [
+      ["clear", null, []],
+      ["set", 1, ["t1 at 5"]],
+      ["refresh", 10, ["t10 at 14"]],
+    ] as const) {
+      const rt = builtins();
+      const trial = virtualTrialClock(rt, "a", T0);
+      const log: string[] = [];
+      const at = () => Date.now() - Number(T0 / MS);
+      rt.install(1n, trial.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await rt.run("a", () => void (id = setTimeout(() => log.push(`t10 at ${at()}`), 10)), T0);
+        await trial.handle.advanceMs(4);
+        void rt.run("a", () => soon(() => {
+          if (change === "clear") clearTimeout(id);
+          else if (change === "set") setTimeout(() => log.push(`t1 at ${at()}`), 1);
+          else id.refresh();
+        }), T0 + 4n * MS);
+        expect([change, await trial.handle.advanceToNextTimer(), log, trial.handle.nowMs() - Number(T0 / MS)]).toEqual([change, moved, [...ran], 4 + (moved ?? 0)]);
+      } finally {
+        rt.uninstall();
+      }
+    }
+  });
+
   for (const [name, move, fired, seenAt] of moves) {
     test(`a queued microtask can clear or refresh the timer that ${name} is about to fire`, async () => {
       const rt = builtins();
@@ -711,6 +738,8 @@ describe("builtins(): timer failure drains and round limits", () => {
         expect(await move(rt, trial)).toEqual(fired);
         expect(log).toEqual([]);
         expect(rt.pendingTimers("a")).toEqual([]);
+        // Nothing ran, so the clock stays where it was before the move.
+        expect(trial.handle.nowMs() - Number(T0 / MS)).toBe(seenAt);
       } finally {
         rt.uninstall();
       }
