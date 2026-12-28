@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_MAX_VALUE_CHARS,
   PropertyFailureError,
+  UsageError,
   formatValue,
   gen,
   parseMaxValueChars,
   property,
+  sample,
   truncateValueText,
 } from "../src/index.ts";
 
@@ -186,6 +188,14 @@ describe("thrown values without a string message", () => {
   const trap = (): never => {
     throw new Error("trap");
   };
+  const caught = (run: () => unknown): unknown => {
+    try {
+      run();
+    } catch (error) {
+      return error;
+    }
+    throw new Error("expected an error");
+  };
   const revoked = Proxy.revocable({}, {});
   revoked.revoke();
   test.each([
@@ -195,15 +205,48 @@ describe("thrown values without a string message", () => {
     ["a revoked proxy", revoked.proxy],
     ["an object whose failureOrigin getter throws", Object.defineProperty({}, "failureOrigin", { get: trap })],
   ])("%s still reports the failure", async (_name, thrown) => {
-    checkFails(thrown);
+    const opts = { seed: 123n, maxRuns: 1, failureDir: "none", env: {} } as const;
+    const sync = checkFails(thrown);
 
     const prop = property(gen.constant(7), async () => {
       throw thrown;
     });
-    const err = await prop.check({ seed: 123n, maxRuns: 1, failureDir: "none", env: {} }).then(
+    const err = await prop.check(opts).then(
       () => null,
-      (error: unknown) => error,
+      (error: unknown) => error as PropertyFailureError,
     );
     expect(err).toBeInstanceOf(PropertyFailureError);
+    expect(err!.minimalArgs).toEqual([7]);
+    expect(err!.message).toContain("Minimal counterexample:\n    7\n");
+    expect(err!.token).toBe(sync.token);
+
+    const broken = gen.constant(7).map((): number => {
+      throw thrown;
+    });
+    const generatorError = caught(() => property(broken, () => {}).check(opts)) as Error;
+    expect(generatorError.message).toStartWith("Generator threw: ");
+    expect(generatorError.message).toContain("PBT_SEED=123 ");
+    expect(caught(() => sample(broken, { seed: 1, count: 1 })) === thrown).toBe(true);
+  });
+
+  test("a value that can't be inspected is left out as the cause, any other is kept", () => {
+    expect("cause" in checkFails(revoked.proxy)).toBe(false);
+    expect("cause" in checkFails(new Error("outer", { cause: revoked.proxy }))).toBe(false);
+
+    const circular = new Error("circular");
+    circular.cause = circular;
+    for (const thrown of [circular, new Error("outer", { cause: new Error("inner") }), "text", { code: 1 }]) {
+      expect(checkFails(thrown).cause).toBe(thrown);
+    }
+  });
+
+  test("a UsageError whose message can't be read still ends the run", () => {
+    const thrown = new Proxy(new UsageError("x"), {
+      get: (target, key) => (key === "message" ? trap() : Reflect.get(target, key)),
+    });
+    const prop = property(gen.constant(7), () => {
+      throw thrown;
+    });
+    expect(caught(() => prop.check({ seed: 123n, failureDir: "none", env: {} })) === thrown).toBe(true);
   });
 });

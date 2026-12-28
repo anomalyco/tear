@@ -4,6 +4,7 @@ import {
   type PropContext,
   TrialContextImpl,
   UsageError,
+  causeOptions,
   errorMessageOf,
   extractFailureOrigin,
   isInstance,
@@ -218,7 +219,7 @@ class PropertyDriver<Args extends unknown[]> {
         if (c.kind === "explore" || c.fallback !== null) {
           throw new Error(
             `Generator threw: ${errorMessageOf(err)}\n  Replay seed:      PBT_SEED=${this.cfg.seed} ${this.cfg.testCommand}`,
-            { cause: err },
+            causeOptions(err),
           );
         }
         throw err;
@@ -238,7 +239,7 @@ class PropertyDriver<Args extends unknown[]> {
       outcome = { kind: "rejected" };
     } else if (isInstance(res.error, UsageError)) {
       this.usageError = res.error;
-      outcome = { kind: "usage", message: res.error.message };
+      outcome = { kind: "usage", message: errorMessageOf(res.error) };
     } else {
       if (src !== null) this.drawnFailures += 1;
       const value = this.kept.push({ args, src, error: res.error }) - 1;
