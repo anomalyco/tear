@@ -468,11 +468,11 @@ export class TearServerWebSocket<Data = unknown> {
   }
 
   /** Sends a ping; the payload bytes sent, or 0 once the socket is closing. */
-  ping(data?: string | Bun.BufferSource): number {
+  ping(data?: string | ArrayBufferLike | ArrayBufferView): number {
     return this.sendControl("ping", data);
   }
 
-  pong(data?: string | Bun.BufferSource): number {
+  pong(data?: string | ArrayBufferLike | ArrayBufferView): number {
     return this.sendControl("pong", data);
   }
 
