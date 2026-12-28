@@ -319,6 +319,9 @@ describe("Core generators & combinators", () => {
     const y = Symbol("x");
     const bySymbol = drawTwoByIndex(gen.map(gen.constantFrom(x, y), gen.constant(0), two), 0n, 1n);
     expect(bySymbol.size).toBe(2);
+
+    const tagged = drawTwoByIndex(gen.set(gen.constantFrom({ [x]: 1 }, { [x]: 2 }), two), 0n, 1n);
+    expect(tagged.size).toBe(2);
   });
 
   test("gen.record defines every field as an own enumerable property, including __proto__", () => {
@@ -786,6 +789,20 @@ describe("gen.date and gen.url", () => {
     expect(canonicalValueKey(new DataView(Uint8Array.from([1]).buffer))).not.toBe(
       canonicalValueKey(new DataView(Uint8Array.from([2]).buffer)),
     );
+    const foreignView = (byte: number) => runInNewContext(`new DataView(Uint8Array.from([${byte}]).buffer)`);
+    expect(canonicalValueKey(foreignView(1))).not.toBe(canonicalValueKey(foreignView(2)));
+    expect(canonicalValueKey(foreignView(1))).toBe(canonicalValueKey(new DataView(Uint8Array.from([1]).buffer)));
+  });
+
+  test("canonicalValueKey compares a plain object's symbol keys, in any order", () => {
+    const x = Symbol("k");
+    const y = Symbol("k");
+    expect(canonicalValueKey({ [x]: 1 })).toBe(canonicalValueKey({ [x]: 1 }));
+    expect(canonicalValueKey({ [x]: 1 })).not.toBe(canonicalValueKey({ [x]: 2 }));
+    expect(canonicalValueKey({ [x]: 1 })).not.toBe(canonicalValueKey({ [y]: 1 }));
+    expect(canonicalValueKey({ [x]: 1 })).not.toBe(canonicalValueKey({}));
+    expect(canonicalValueKey({ a: 1, [x]: 1, [y]: 2 })).toBe(canonicalValueKey({ [y]: 2, [x]: 1, a: 1 }));
+    expect(canonicalValueKey(Object.defineProperty({}, x, { value: 1 }))).toBe(canonicalValueKey({}));
   });
 
   test("canonicalValueKey compares plain objects by value and other values by reference", () => {
@@ -819,7 +836,8 @@ describe("gen.date and gen.url", () => {
     const detached = new ArrayBuffer(1);
     structuredClone(detached, { transfer: [detached] });
     expect(canonicalValueKey(detached)).toBe(canonicalValueKey(detached));
-    expect(canonicalValueKey({ a: 1, [Symbol.toStringTag]: "ArrayBuffer" })).toBe(canonicalValueKey({ a: 1 }));
+    const tagged = () => ({ a: 1, [Symbol.toStringTag]: "ArrayBuffer" });
+    expect(canonicalValueKey(tagged())).toBe(canonicalValueKey(tagged()));
     expect(canonicalValueKey({ a: 1, b: [2] })).toBe(canonicalValueKey(nullProto));
     expect(canonicalValueKey(nullProto)).toBe(canonicalValueKey(vmLiteral));
 
