@@ -1133,6 +1133,63 @@ describe("the ws package, shimmed", () => {
     ]);
   });
 
+  // What ws 8.23.4 does over a real connection, on Node 24 and on Bun 1.4.4.
+  for (const side of ["client", "server"] as const) {
+    test(`a ${side} socket's send() turns its data into a frame, or throws, as ws does`, async () => {
+      let sock: WsSocket | null = null;
+      let next: () => unknown = () => null;
+      const h = track(
+        drive(
+          js<null, unknown>({
+            runtime: builtins(),
+            start: () => {
+              if (side === "server") new WsServer({ port: 8080 }).on("connection", (s: WsSocket) => (sock = s));
+              return null;
+            },
+            act: () => next(),
+          }),
+          side,
+        ),
+      );
+      ok(await h.open());
+      if (side === "client") {
+        next = () => void (sock = new WsSocket("ws://server.tear.test/"));
+        ok(await h.act({}));
+        ok(await h.deliver(ws.accept("client/0", "server", "client")));
+      } else ok(await h.deliver(ws.open("client/0", "client", "server", "ws://server.tear.test/")));
+
+      const send = async (data: unknown, opts?: object): Promise<unknown> => {
+        next = () => {
+          try {
+            sock!.send(data as string, opts);
+            return null;
+          } catch (err) {
+            return [(err as Error).constructor.name, (err as { code?: string }).code];
+          }
+        };
+        const r = ok(await h.act({}));
+        return r.result ?? (json(r.out) as { body: unknown }[]).map((m) => m.body);
+      };
+      const bytes = (text: string) => [{ bytes: Buffer.from(text).toString("base64") }];
+      for (const data of [{ a: 1 }, true, new Map(), () => 1]) {
+        for (const opts of [undefined, { binary: false }]) expect(await send(data, opts)).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
+      }
+      // ws can send a Blob. The shim can't, and says so.
+      expect(await send(new Blob(["x"]))).toEqual(["TypeError", null]);
+      for (const data of [undefined, null, false]) {
+        expect(await send(data)).toEqual(bytes(""));
+        expect(await send(data, { binary: false })).toEqual([{ text: "" }]);
+      }
+      expect(await send("")).toEqual([{ text: "" }]);
+      expect(await send(42)).toEqual([{ text: "42" }]);
+      expect(await send(0)).toEqual([{ text: "0" }]);
+      expect(await send(42, { binary: true })).toEqual(bytes("42"));
+      expect(await send([65, 66])).toEqual(bytes("AB"));
+      expect(await send([65, 66], { binary: false })).toEqual([{ text: "AB" }]);
+      expect(await send(new Uint8Array([67]).buffer)).toEqual(bytes("C"));
+    });
+  }
+
   test("WsSocket exposes ws's DOM event API alongside EventEmitter and omits onping, onpong, and dispatchEvent", async () => {
     const spec = "ws";
     const realWs = (await import(spec)) as unknown as {

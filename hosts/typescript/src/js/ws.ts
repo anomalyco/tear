@@ -71,6 +71,19 @@ export function frameBody(data: unknown): Body {
   return { text: String(data) };
 }
 
+/** What `ws` puts in the frame for `send(data)`: `Buffer.from` throws for an object, where the WebSocket API stringifies it. */
+function wsFrame(data: unknown, binary: boolean | undefined): Frame {
+  if (typeof data === "number") data = String(data);
+  if (typeof data === "string") return binary === true ? Buffer.from(data, "utf8") : data;
+  if (data instanceof Blob) return data as unknown as Frame; // refused by frameBody
+  let buf: Buffer;
+  if (!data) buf = Buffer.alloc(0);
+  else if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) buf = Buffer.from(data);
+  else if (ArrayBuffer.isView(data)) buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  else buf = Buffer.from(data as number[]);
+  return binary === false ? buf.toString("utf8") : buf;
+}
+
 function frameSize(body: Body): number {
   return "text" in body ? Buffer.byteLength(body.text) : Buffer.from(body.bytes, "base64").length;
 }
@@ -671,16 +684,7 @@ export class WsSocket extends EventEmitter {
     const done = typeof opts === "function" ? (opts as (err?: Error) => void) : cb;
     if (!this.checkSendState(done)) return;
     const binary = typeof opts === "object" && opts !== null ? (opts as { binary?: boolean }).binary : undefined;
-    let frame: Frame = data;
-    if (binary === false && typeof data !== "string") {
-      const buf = ArrayBuffer.isView(data)
-        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-        : Buffer.from(data);
-      frame = buf.toString("utf8");
-    } else if (binary === true && typeof data === "string") {
-      frame = Buffer.from(data, "utf8");
-    }
-    this.inner.send(frame);
+    this.inner.send(wsFrame(data, binary));
     if (done !== undefined) queueMicrotask(() => done());
   }
 
