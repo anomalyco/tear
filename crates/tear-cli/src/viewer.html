@@ -342,6 +342,7 @@
   .fail-card { border-radius: 8px; padding: 10px 12px 12px; background: var(--fail-tint); display: flex; flex-direction: column; gap: 6px; }
   .fail-card h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fail); }
   .fail-card p { margin: 0; color: var(--ink-2); font-size: 12px; overflow-wrap: anywhere; }
+  .fail-card pre { margin: 0; color: var(--ink-3); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
   .fail-card .diffs { margin-top: 2px; font-size: 12px; line-height: 20px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 12px; }
   .fail-card .diffs span:nth-child(odd) { color: var(--ink-3); }
   .fail-card .diffs span:nth-child(even) { color: var(--ink); overflow-wrap: anywhere; }
@@ -1041,7 +1042,7 @@ function pixelDiff(a, b, w, h, opts = {}) {
   return { out, changed, total: w * h, box: changed ? { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 } : null };
 }
 
-// How a failure reads: a title, a sentence, and its expected/observed rows.
+// How a failure reads: a title, a sentence, where it was thrown, and its expected/observed rows.
 function failureView(f, m) {
   f = f || {};
   const kind = String((f.kind && f.kind.kind) || "failed");
@@ -1073,7 +1074,8 @@ function failureView(f, m) {
     if (expected !== undefined && k.observed !== undefined) rows.push(["expected", JSON.stringify(expected)], ["observed", JSON.stringify(k.observed)]);
   }
   if (m && m.verdict === "pass" && m.status === "fail") lines.push("The recorded trial passed; the run failed as a batch.");
-  return { title, lines, rows };
+  const stack = typeof k.stack === "string" ? k.stack.split("\n").map((l) => l.trim()).filter(Boolean).join("\n") : "";
+  return { title, lines, stack, rows };
 }
 
 
@@ -1411,6 +1413,7 @@ function failCard(m) {
   const f = failureView(m.failure, m);
   let html = "<div class='fail-card'><h3>" + esc(f.title) + "</h3>";
   html += f.lines.map((l) => "<p>" + esc(l) + "</p>").join("");
+  if (f.stack) html += "<pre>" + esc(f.stack) + "</pre>";
   if (f.rows.length) html += "<div class='diffs'>" + f.rows.map(([a, b]) => "<span>" + esc(a) + "</span><span>" + esc(b) + "</span>").join("") + "</div>";
   return html + "</div>";
 }
