@@ -11,7 +11,7 @@ use crate::shrink::common::{
 use crate::shrink::{
     CandidateOutcome, HarvestedBug, RunCandidate, ShrinkConfig, ShrinkResult, MAX_SECONDARY_BUGS,
 };
-use crate::tape::{ChoiceAtom, PlainTape, SpanKind};
+use crate::tape::{ChoiceAtom, PlainTape, Span, SpanKind};
 
 #[cfg(test)]
 mod tests;
@@ -128,11 +128,20 @@ impl<T, F: RunCandidate<T>> PlainSession<'_, T, F> {
         }
     }
 
-    async fn pass_delete_collection_elems(&mut self) {
+    async fn pass_delete_collection_elems(&mut self, mandatory: bool) {
         let mut col_changed = true;
         while col_changed && self.budget_ok() {
             col_changed = false;
-            for (col, elems) in direct_collection_elems(&self.best_tape.spans) {
+            for (col, mut elems) in direct_collection_elems(&self.best_tape.spans) {
+                // A mandatory element starts with a width-1 slot marker. The late
+                // pass only revisits collections that have one.
+                let atoms = &self.best_tape.atoms;
+                let optional = |e: &Span| atoms.get(e.start as usize).is_none_or(|a| a.width != 1);
+                if !mandatory {
+                    elems.retain(optional);
+                } else if elems.iter().all(optional) {
+                    continue;
+                }
                 for chunk in halving_chunks(elems.len()) {
                     let mut i_plus = elems.len() + 1 - chunk;
                     // The deleted atom interval of the previous position in
@@ -269,10 +278,13 @@ where
     while session.budget_ok() {
         session.accepted_in_sweep = false;
         session.pass_zero_spans().await;
-        session.pass_delete_collection_elems().await;
+        session.pass_delete_collection_elems(false).await;
         session.pass_minimize_atoms().await;
         session.pass_swap_adjacent_elems().await;
         session.pass_redistribute_pairs().await;
+        // Mandatory elements last: most of these deletions only shift values,
+        // and a long collection would spend the stall budget on them.
+        session.pass_delete_collection_elems(true).await;
         if !session.accepted_in_sweep {
             break;
         }

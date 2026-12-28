@@ -69,7 +69,7 @@ fn delete_restarts_with_the_replayed_collection_ranges() {
     let left = [(1, 2), (5, 10), (0, 2)];
     let right = [(1, 2), (7, 10), (0, 2)];
     let minimal = atoms(&[left, right].concat());
-    ready(session.pass_delete_collection_elems());
+    ready(session.pass_delete_collection_elems(false));
     assert_eq!(session.best_value, (vec![5], vec![7]));
     assert_eq!(session.trials, 3);
     drop(session);

@@ -311,6 +311,15 @@ def build_shrinking_fixtures() -> Dict[str, object]:
             True,
             {"$int": "-5"},
         ),
+        (
+            "shrink_25_long_fixed_array",
+            "A fixed-length array of 100 is still minimized: deleting its mandatory elements waits until after the other passes",
+            1,
+            {"kind": "array", "minLen": 100, "maxLen": 100, "elem": {"kind": "int", "min": 0, "max": 9}},
+            {"op": "arraySumGe", "threshold": 30},
+            True,
+            [0] * 96 + [3, 9, 9, 9],
+        ),
     ]
 
     cases: List[Dict[str, Any]] = []
