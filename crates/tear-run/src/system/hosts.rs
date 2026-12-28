@@ -13,7 +13,7 @@ use tear_mbt_core::system::{
     MessageKind, NodeInfo, SystemAdapter, SystemAnswer, SystemNeed, SystemReply, TurnItem,
 };
 use tear_protocol::{
-    check_reply_labels, decode_reassembled_reply, encode_chunked_frame, encode_request, DoneEntry,
+    check_reply_labels, decode_reassembled_reply, encode_request, frame_lines, DoneEntry,
     ErrorKind, Limits, ReplyOutcome, Request, Schedule, StepSchedules, TurnBody,
 };
 
@@ -355,7 +355,7 @@ impl SystemHosts {
             Ok(f) => f,
             Err(e) => return (Vec::new(), Err(e.to_string())),
         };
-        let wire_chunks = match encode_chunked_frame(&frame, id, limits) {
+        let wire_chunks = match frame_lines(&frame, id, limits) {
             Ok(chunks) => chunks,
             Err(e) => return (frame, Err(e.to_string())),
         };

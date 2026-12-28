@@ -1,16 +1,16 @@
 import path from "node:path";
 import { UsageError } from "../engine/context.ts";
 import { type PropertyOptions } from "../engine/profile.ts";
-import { Property, withOptionDefaults } from "../property.ts";
+import { Property, runAdapterProperty, withOptionDefaults } from "../property.ts";
 
 export type RunnableProperty = Property<any, any>;
 export type RunnablePropertyInput = RunnableProperty | (() => RunnableProperty);
 
 /**
  * What an adapter knows about the run when it builds a replay command. The test file is only
- * known when the runner exposes it (Vitest's test state, node:test's entry script); without it
- * the command names the runner alone, which can collect a different suite than the one that
- * failed (and skip every test in it).
+ * known when the runner exposes it (Vitest's or Jest's test state, `Bun.main`, node:test's
+ * `filePath` or its single-file entry-script fallback); without it the command names the runner
+ * alone, which can collect a different suite than the one that failed (and skip every test in it).
  */
 export interface ReplayContext {
   /** Absolute path of the test file that registered the property, when the runner tells. */
@@ -31,12 +31,25 @@ export function shellQuote(value: string): string {
 /**
  * A path for a replay command: relative to the working directory when it is under it, so the
  * printed line is short and copy-pastes from where the test ran, and absolute otherwise.
- * Shell-quoted either way.
+ * Relative paths are prefixed with `./` when they start with `-`, so they are not read as
+ * options, or when `dotted` asks for it. Shell-quoted either way.
  */
-export function replayCommandPath(file: string): string {
+export function replayCommandPath(file: string, dotted = false): string {
   const rel = path.relative(process.cwd(), file);
   const inside = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-  return shellQuote(inside ? rel : file);
+  const shown = inside ? (dotted || rel.startsWith("-") ? "./" + rel : rel) : file;
+  return shellQuote(shown);
+}
+
+/** The file Vitest or Jest is running, from its `expect` state, set only inside a running test. */
+export function expectTestFile(expect: unknown): string | undefined {
+  const expectLike = expect as { getState?: () => { testPath?: unknown } } | null | undefined;
+  try {
+    const testPath = expectLike?.getState?.().testPath;
+    return typeof testPath === "string" && testPath !== "" ? testPath : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Escapes a literal string for use inside a regular expression. */
@@ -65,15 +78,16 @@ export function escapeRegExp(value: string): string {
  * Scopes a runner command to one test with its name filter (the runner's `-t`, or `flag` when it
  * spells it differently, as `node --test` does). The pattern is escaped and anchored at the end,
  * so a test whose name has another's as a prefix doesn't match, while a test inside a `describe`
- * block (whose runner name is "suite name") still does. It is shell-quoted so spaces and regex
- * punctuation in the name survive the shell.
+ * block (whose runner name is "suite name") still does. The pattern is joined to its flag with
+ * `=`, so a name that starts with `-` is still read as the filter value, and shell-quoted so
+ * spaces, regex punctuation and leading dashes in the name survive the shell.
  */
 export function testNameFilteredCommand(
   baseCommand: string,
   testName: string,
   flag = "-t",
 ): string {
-  return baseCommand + " " + flag + " " + shellQuote(escapeRegExp(testName) + "$");
+  return baseCommand + " " + flag + "=" + shellQuote(escapeRegExp(testName) + "$");
 }
 
 export interface AdapterTestOptions extends PropertyOptions {
@@ -134,6 +148,18 @@ function parsePropTestArgs(
   );
 }
 
+/** What a runner knows about the running test for its saved failures. */
+export interface AdapterFailureContext {
+  readonly testFile?: string;
+  readonly describePath?: string;
+  /** The runner cannot distinguish multiple registrations sharing this failure identity. */
+  readonly ambiguousScope?: boolean;
+  /** A legacy entry lacks the scope needed to tell sibling registrations apart. */
+  readonly sharesLegacyScope?: () => boolean;
+  /** The runner could not report the current test's describe path, even if one exists. */
+  readonly describePathUnavailable?: boolean;
+}
+
 /**
  * Builds a §12-compliant propTest registrar around any host framework's test() function.
  * Executes all 5 phases (Examples -> Failure DB -> Seeded Exploration -> Targeting -> Shrinking)
@@ -143,15 +169,23 @@ export function createPropTest(
   resolveHostTest: () => HostTestFn,
   defaultTestCommand: DefaultTestCommand,
   resolveTestFile?: () => string | undefined,
+  resolveFailureContext?: (name: string) => AdapterFailureContext,
+  registerFailureContext?: (
+    name: string,
+    opts: AdapterTestOptions,
+    prop: RunnablePropertyInput,
+  ) => (prop: RunnableProperty) => AdapterFailureContext,
 ): PropTestFn {
   const makeRunner = (
     name: string,
     opts: AdapterTestOptions,
     propInput: RunnablePropertyInput,
   ): (() => Promise<void>) => {
+    const registration = {};
+    const registeredContext = registerFailureContext?.(name, opts, propInput);
     return async () => {
-      // Resolved inside the test, where the runner knows its test file (Vitest's expect state and
-      // node:test's entry script only exist there).
+      // Resolved inside the test, where the runner knows its test file (Vitest's and Jest's
+      // expect state and node:test's TestContext only exist there).
       const testFile = resolveTestFile?.();
       const command =
         typeof defaultTestCommand === "function"
@@ -173,7 +207,12 @@ export function createPropTest(
         title: name,
         testCommand: command,
       };
-      await withOptionDefaults(prop, runnerDefaults).run(propOpts);
+      const failureContext = resolveFailureContext?.(name);
+      await runAdapterProperty(
+        withOptionDefaults(prop, runnerDefaults),
+        { owner: registration, ...failureContext, ...registeredContext?.(prop) },
+        propOpts,
+      );
     };
   };
 

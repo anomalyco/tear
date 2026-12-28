@@ -2,9 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import fsp from "node:fs/promises";
 import fs from "node:fs";
-import * as nodeTimers from "node:timers";
-import * as timersPromises from "node:timers/promises";
-import * as workerThreads from "node:worker_threads";
+// Default imports, not namespaces: before Bun 1.5.0, a namespace import that's already linked
+// doesn't see the hooks (see src/js/index.ts).
+import nodeTimers from "node:timers";
+import timersPromises from "node:timers/promises";
+import workerThreads from "node:worker_threads";
 import * as v8 from "node:v8";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
@@ -20,6 +22,7 @@ import { act as wireAct, close as wireClose, fromLines, open as wireOpen, replie
 
 const openHosts: ReturnType<typeof drive>[] = [];
 const dirs: string[] = [];
+let t01IntervalHandle: ReturnType<typeof nodeTimers.setInterval> | undefined;
 
 function track<H extends ReturnType<typeof drive>>(h: H): H {
   openHosts.push(h);
@@ -33,6 +36,8 @@ function makeDir(): string {
 }
 
 afterEach(async () => {
+  nodeTimers.clearInterval(t01IntervalHandle);
+  t01IntervalHandle = undefined;
   for (const h of openHosts.splice(0)) await h.close();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
@@ -41,7 +46,6 @@ describe("Phase 2A Timers (T01, T02, T08)", () => {
   test("T01: node:timers setTimeout/setInterval/setImmediate and promisify run on virtual clock", async () => {
     const events: string[] = [];
     const sleep = promisify(nodeTimers.setTimeout);
-    let intervalHandle: unknown = null;
     const h = track(
       drive(
         js<null, string>({
@@ -51,12 +55,12 @@ describe("Phase 2A Timers (T01, T02, T08)", () => {
             if (kind === "arm") {
               nodeTimers.setImmediate(() => events.push(`imm@${Date.now()}`));
               nodeTimers.setTimeout(() => events.push(`to@${Date.now()}`), 500);
-              intervalHandle = nodeTimers.setInterval(() => events.push(`iv@${Date.now()}`), 400);
+              t01IntervalHandle = nodeTimers.setInterval(() => events.push(`iv@${Date.now()}`), 400);
               void sleep(1000, "done").then((v) => events.push(`prom:${String(v)}@${Date.now()}`));
               return "armed";
             }
             if (kind === "clear") {
-              nodeTimers.clearInterval(intervalHandle as ReturnType<typeof setInterval>);
+              nodeTimers.clearInterval(t01IntervalHandle);
               return events;
             }
             return events;

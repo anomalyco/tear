@@ -64,6 +64,16 @@ describe("the API", () => {
     expect((await kv.list({ prefix: "🎉" })).keys).toEqual([{ name: "🎉:x" }, { name: "🎉:y" }, { name: "🎉z" }]);
     expect((await kv.list({ prefix: "🎉:", limit: 1 })).keys).toEqual([{ name: "🎉:x" }]);
     for (const key of ["🎉:x", "🎉:y", "🎉z"]) await kv.delete(key);
+    // As workerd: a leading byte order mark stays in text and keys, and isn't JSON.
+    await kv.put("\uFEFFa", "\uFEFFhi");
+    await kv.put("\uFEFFb", "\uFEFF{}");
+    expect(await kv.get("\uFEFFa")).toBe("\uFEFFhi");
+    await expect(kv.get("\uFEFFb", "json")).rejects.toThrow(SyntaxError);
+    expect(store.entries(r.T)["\uFEFFa"]).toBe("\uFEFFhi");
+    const marked = await kv.list({ prefix: "\uFEFF", limit: 1 });
+    expect(marked.keys).toEqual([{ name: "\uFEFFa" }]);
+    expect((await kv.list({ prefix: "\uFEFF", cursor: marked.cursor })).keys).toEqual([{ name: "\uFEFFb" }]);
+    for (const key of ["\uFEFFa", "\uFEFFb"]) await kv.delete(key);
     await kv.delete("a");
     expect(await kv.get("a")).toBeNull();
     await expect(kv.put("", "x")).rejects.toThrow("Key name cannot be empty.");

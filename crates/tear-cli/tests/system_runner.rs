@@ -2033,6 +2033,48 @@ fn ergo_project() -> tempfile::TempDir {
     p
 }
 
+/// `--max-steps 0` means the test's own maxSteps, as it does for a single-host test. A system
+/// used to take it as zero steps per trial, so every trial passed without acting and a planted
+/// bug went unfound with exit 0.
+#[test]
+fn a_system_max_steps_of_zero_runs_the_test_default_and_finds_the_bug() {
+    let p = project();
+    let args = |extra: &[&'static str]| {
+        let mut a = vec![
+            "test",
+            "chat/chat.system.ts",
+            "--plant-bug",
+            "--schedule",
+            "pct",
+            "--runs",
+            "20",
+            "--seed",
+            "1",
+            "--no-shrink",
+        ];
+        a.extend(extra);
+        a
+    };
+    let (code, default) = tear(p.path(), &args(&[]));
+    assert_eq!(
+        code, 1,
+        "the planted bug is found without the flag: {default}"
+    );
+    let (code, zero) = tear(p.path(), &args(&["--max-steps", "0"]));
+    assert_eq!(code, 1, "--max-steps 0 ran no steps: {zero}");
+    assert!(zero["totalSteps"].as_u64().unwrap_or(0) > 0, "{zero}");
+    assert_eq!(
+        zero["failure"]["origin"]["operator"], "assert:busy-agrees",
+        "{zero}"
+    );
+    let token = default["failure"]["replayToken"].as_str().expect("a token");
+    assert_eq!(
+        zero["failure"]["replayToken"].as_str(),
+        Some(token),
+        "--max-steps 0 runs exactly as the test's default"
+    );
+}
+
 /// A system's --max-steps is held to the same replay-token limit as a single-host test's: above
 /// it, tear refuses the flag before starting any host instead of panicking after the first trial.
 #[test]
@@ -2500,6 +2542,104 @@ fn effect_hosts_run_on_node_pure_and_mixed_and_twice_the_same() {
         );
         assert_eq!(r["twice"]["same"], true, "{file}: {}", r["twice"]);
     }
+}
+
+/// A pure effectHost whose act only logs through Effect.logInfo passes on Bun: the engine's first
+/// timezone and date work must not trip the native CLOCK_REALTIME watch.
+#[test]
+fn effect_host_logging_passes_on_bun() {
+    let p = node_project();
+    let (code, r) = tear(
+        p.path(),
+        &["test", "node/effect-log.system.ts", "--runs", "1"],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+}
+
+/// A pure effectHost passes on Bun when its act uses Intl formatters, Temporal zoned conversions
+/// and changes process.env.TZ mid-turn.
+#[test]
+fn effect_host_intl_temporal_and_tz_changes_pass_on_bun() {
+    let p = node_project();
+    let (code, r) = tear(
+        p.path(),
+        &["test", "node/effect-intl.system.ts", "--runs", "1"],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+}
+
+/// The same Intl and mid-turn TZ cases pass on Node.js.
+#[cfg(unix)]
+#[test]
+fn effect_host_intl_and_tz_changes_pass_on_node() {
+    let p = node_project();
+    let (code, r) = tear(
+        p.path(),
+        &["test", "node/effect-intl-node.system.ts", "--runs", "1"],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+}
+
+/// A fake ZonedDateTime is not branded, so a native clock read in its getter still fails the watch.
+#[test]
+fn effect_host_rejects_clock_read_in_fake_zoned_date_time_argument() {
+    let p = node_project();
+    let (code, r) = tear(
+        p.path(),
+        &["test", "node/effect-intl-escape.system.ts", "--runs", "1"],
+    );
+    assert_ne!(code, 0, "{r}");
+    assert_eq!(r["status"], "fail", "{r}");
+    assert_eq!(r["failure"]["kind"]["kind"], "unhookedTime", "{r}");
+}
+
+/// Date newTarget, real ZonedDateTime zone getter, and patched brand getters must not hide clock reads.
+#[test]
+fn effect_host_rejects_clock_read_in_second_review_escape_probes() {
+    let p = node_project();
+    for file in [
+        "node/effect-intl-escape-date-newtarget.system.ts",
+        "node/effect-intl-escape-zdt-zone-getter.system.ts",
+        "node/effect-intl-escape-brand-patch.system.ts",
+        "node/effect-intl-escape-primitive-options.system.ts",
+        "node/effect-intl-escape-primitive-rtf-options.system.ts",
+        "node/effect-intl-escape-wrong-duration.system.ts",
+        "node/effect-intl-escape-wrong-plaintime.system.ts",
+        "node/effect-intl-escape-equals-bag.system.ts",
+        "node/effect-intl-escape-hebrew-era.system.ts",
+        "node/effect-intl-escape-duration-round-options.system.ts",
+        "node/effect-intl-escape-duration-compare-relativeTo.system.ts",
+        "node/effect-intl-escape-plain-locale-options.system.ts",
+        "node/effect-intl-escape-zdt-plaintime-getter.system.ts",
+        "node/effect-intl-escape-duration-locale-options.system.ts",
+        "node/effect-intl-escape-duration-relativeTo-bag.system.ts",
+        "node/effect-intl-escape-duration-compare-bag.system.ts",
+        "node/effect-intl-escape-duration-compare-bag-second.system.ts",
+        "node/effect-intl-escape-plain-from-bag.system.ts",
+        "node/effect-intl-escape-plain-from-overflow.system.ts",
+        "node/effect-intl-escape-plain-from-own-day.system.ts",
+    ] {
+        let (code, r) = tear(p.path(), &["test", file, "--runs", "1"]);
+        assert_ne!(code, 0, "{file}: {r}");
+        assert_eq!(r["status"], "fail", "{file}: {r}");
+        assert_eq!(r["failure"]["kind"]["kind"], "unhookedTime", "{file}: {r}");
+    }
+}
+
+/// Patched WeakMap/Array primordials are not invoked inside authorization.
+#[test]
+fn effect_host_intl_ignores_patched_depth_counter_primordials() {
+    let p = node_project();
+    let (code, r) = tear(
+        p.path(),
+        &[
+            "test",
+            "node/effect-intl-patch-safe.system.ts",
+            "--runs",
+            "1",
+        ],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
 }
 
 /// On macOS, a TEAR_NODE that is a `#!/bin/sh` script loses DYLD_INSERT_LIBRARIES (SIP drops it

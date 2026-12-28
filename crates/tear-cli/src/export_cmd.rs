@@ -6,7 +6,7 @@ use crate::file_safety::{atomic_write, resolve_path_identity};
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -786,6 +786,37 @@ pub(crate) fn boundary_choices_refusal(origin: &str) -> CliError {
     ))
 }
 
+/// The known bug that ended a replay of `steps` steps, if one did. An exported test can't expect
+/// one from boot, which has no step, or from `choices()`, which it never calls.
+pub(crate) fn exported_known_bug(
+    masked: &BTreeMap<tear_mbt_core::test::Name, usize>,
+    step: Option<usize>,
+    steps: usize,
+) -> CliResult<Option<&str>> {
+    let Some(name) = masked.keys().next() else {
+        return Ok(None);
+    };
+    if step.is_some_and(|s| s + 1 == steps) {
+        return Ok(Some(name));
+    }
+    Err(CliError::new(format!(
+        "cannot export known bug {name}: it fires at boot or in choices(), not in a step an exported test runs; replay the token with tear test --replay instead"
+    )))
+}
+
+/// Makes the step rendered from `start` on expect the known bug that ends it.
+pub(crate) fn expect_known_bug(out: &mut String, start: usize, name: &str) {
+    let step = out.split_off(start);
+    out.push_str(&format!(
+        "    await dst.expectKnownBug({}, async () => {{\n",
+        Value::from(name)
+    ));
+    for line in step.lines() {
+        out.push_str(&format!("  {line}\n"));
+    }
+    out.push_str("    });\n");
+}
+
 pub(crate) fn generate_export(
     opts: &ExportOpts,
     out_path: Option<&Path>,
@@ -876,6 +907,8 @@ fn generate_single_host_export(
         .map_err(|e| CliError::new(format!("invalid --replay token: {e}")))?
         .report;
 
+    let known_bug =
+        exported_known_bug(&report.masked_bugs, report.masked_step, report.steps.len())?;
     let reproduced_failure = report.failure.is_some();
     let origin = report
         .failure
@@ -887,6 +920,7 @@ fn generate_single_host_export(
                 f.origin.operator.clone()
             }
         })
+        .or_else(|| known_bug.map(|name| format!("known-bug:{name}")))
         .unwrap_or_else(|| "pass".to_owned());
     // Boundary: phase "choices" with step equal to both the executed steps and the token's recorded frame count, so it fired only in the post-step probe.
     if let Some(failure) = &report.failure {
@@ -937,6 +971,7 @@ fn generate_single_host_export(
         declared_services: &declared_services,
         steps,
         service_steps,
+        known_bug,
     })?;
 
     Ok(ExportGenerated {
@@ -1603,6 +1638,13 @@ struct ParsedHttpReply {
     body: ParsedHttpBody,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParseHttpReplyError {
+    Malformed,
+    UnsupportedTransferEncoding(String),
+    UnsupportedTrailers(Vec<String>),
+}
+
 #[derive(Clone, Debug)]
 enum ParsedHttpBody {
     Empty,
@@ -1611,73 +1653,231 @@ enum ParsedHttpBody {
     Bytes(Vec<u8>),
 }
 
-/// Parses a raw HTTP/1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
-/// headers, and body for the dst stand-in's reply spec.
-fn parse_http_response(bytes: &[u8]) -> Option<ParsedHttpReply> {
-    let sep = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&bytes[..sep]).ok()?;
+// JSON.stringify emits array-index keys first, in numeric order. Compact
+// serde_json output alone doesn't catch {"10":1,"2":2} changing order.
+fn stable_in_js(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_i64().is_some_and(|i| i.unsigned_abs() < (1 << 53)),
+        Value::Array(items) => items.iter().all(stable_in_js),
+        Value::Object(fields) => {
+            let mut last = 0;
+            fields.iter().all(|(key, value)| {
+                let index = key
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|i| i.to_string() == *key)
+                    .unwrap_or(u32::MAX);
+                let ordered = index >= last;
+                last = index;
+                ordered && stable_in_js(value)
+            })
+        }
+        _ => true,
+    }
+}
+
+// Use the editable json: form only when the stand-in will send identical bytes.
+fn replayable_json(headers: &[(String, String)], body: &[u8]) -> Option<Value> {
+    if !headers.iter().any(|(name, value)| {
+        name == "content-type" && value.eq_ignore_ascii_case("application/json")
+    }) {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    (stable_in_js(&value) && serde_json::to_vec(&value).ok()? == body).then_some(value)
+}
+
+/// Parses a raw HTTP/1.0 or 1.1 response (as produced by ReplyPart::Respond { bytes }) into status,
+/// headers, and body for the dst stand-in's reply spec. A chunked body is decoded and its
+/// Transfer-Encoding header dropped; unsupported encodings, non-empty trailers, and malformed
+/// chunk framing are rejected.
+fn parse_http_response(bytes: &[u8]) -> Result<ParsedHttpReply, ParseHttpReplyError> {
+    let sep = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(ParseHttpReplyError::Malformed)?;
+    let head = std::str::from_utf8(&bytes[..sep]).map_err(|_| ParseHttpReplyError::Malformed)?;
     let body_bytes = &bytes[sep + 4..];
 
     let mut lines = head.split("\r\n");
-    let status_line = lines.next()?;
-    let mut parts = status_line.split_whitespace();
-    let _http_ver = parts.next()?;
-    let status: u16 = parts.next()?.parse().ok()?;
+    let status_line = lines.next().ok_or(ParseHttpReplyError::Malformed)?;
+    if status_line.contains(['\r', '\n']) {
+        return Err(ParseHttpReplyError::Malformed);
+    }
+    let mut parts = status_line.split(' ');
+    let http_ver = parts.next().ok_or(ParseHttpReplyError::Malformed)?;
+    if !matches!(http_ver, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(ParseHttpReplyError::Malformed);
+    }
+    let status_token = parts.next().ok_or(ParseHttpReplyError::Malformed)?;
+    if status_token.len() != 3 || !status_token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ParseHttpReplyError::Malformed);
+    }
+    let status: u16 = status_token
+        .parse()
+        .map_err(|_| ParseHttpReplyError::Malformed)?;
+    if !(100..=599).contains(&status) {
+        return Err(ParseHttpReplyError::Malformed);
+    }
 
     let mut headers = Vec::new();
-    let mut is_json_ct = false;
+    let mut transfer_codings: Vec<String> = Vec::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let name = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if name == "content-type" && val.to_ascii_lowercase().contains("application/json") {
-                is_json_ct = true;
-            }
-            if matches!(name.as_str(), "content-length" | "connection") {
-                continue;
-            }
-            headers.push((name, val));
+        if line.contains(['\r', '\n']) {
+            return Err(ParseHttpReplyError::Malformed);
         }
+        let (k, v) = line.split_once(':').ok_or(ParseHttpReplyError::Malformed)?;
+        let name = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_owned();
+        if name == "transfer-encoding" {
+            for token in val.split(',') {
+                let token = token.trim();
+                if token.is_empty() {
+                    return Err(ParseHttpReplyError::Malformed);
+                }
+                transfer_codings.push(token.to_ascii_lowercase());
+            }
+            continue;
+        }
+        if matches!(name.as_str(), "content-length" | "connection") {
+            continue;
+        }
+        headers.push((name, val));
     }
+
+    let decoded_body = match transfer_codings.as_slice() {
+        [] => None,
+        [one] if one == "chunked" => {
+            headers.retain(|(name, _)| name != "trailer");
+            match decode_chunked_body(body_bytes).ok_or(ParseHttpReplyError::Malformed)? {
+                DecodedChunkedBody::Body(body) => Some(body),
+                DecodedChunkedBody::Trailers(names) => {
+                    return Err(ParseHttpReplyError::UnsupportedTrailers(names))
+                }
+            }
+        }
+        codings => {
+            return Err(ParseHttpReplyError::UnsupportedTransferEncoding(
+                codings.join(", "),
+            ))
+        }
+    };
+    let body_bytes = decoded_body.as_deref().unwrap_or(body_bytes);
 
     let body = if body_bytes.is_empty() {
         ParsedHttpBody::Empty
-    } else if is_json_ct {
-        if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
-            headers.retain(|(k, _)| k != "content-type");
-            ParsedHttpBody::Json(v)
-        } else if let Ok(s) = std::str::from_utf8(body_bytes) {
-            ParsedHttpBody::Text(s.to_owned())
-        } else {
-            ParsedHttpBody::Bytes(body_bytes.to_vec())
-        }
+    } else if let Some(value) = replayable_json(&headers, body_bytes) {
+        ParsedHttpBody::Json(value)
     } else if let Ok(s) = std::str::from_utf8(body_bytes) {
         ParsedHttpBody::Text(s.to_owned())
     } else {
         ParsedHttpBody::Bytes(body_bytes.to_vec())
     };
 
-    Some(ParsedHttpReply {
+    Ok(ParsedHttpReply {
         status,
         headers,
         body,
     })
 }
 
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn has_bare_cr_lf(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b == b'\r' || b == b'\n')
+}
+
+enum DecodedChunkedBody {
+    Body(Vec<u8>),
+    Trailers(Vec<String>),
+}
+
+/// Decodes an HTTP/1.1 chunked body: hex size lines (with optional `;` extensions), CRLF after
+/// each chunk payload, and either an explicit terminating zero chunk or EOF at a chunk boundary
+/// (the native transport appends the terminator to Respond parts). Explicit trailers are validated
+/// and reported; an explicit terminator requires the final empty line and no trailing bytes.
+fn decode_chunked_body(buf: &[u8]) -> Option<DecodedChunkedBody> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos == buf.len() {
+            return Some(DecodedChunkedBody::Body(out));
+        }
+        let rest = &buf[pos..];
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let line = &rest[..line_end];
+        if has_bare_cr_lf(line) {
+            return None;
+        }
+        let hex = line.split(|&b| b == b';').next().unwrap_or(&[]);
+        if hex.is_empty() || !hex.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let size = usize::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+        pos += line_end + 2;
+        if size == 0 {
+            let mut trailers = Vec::new();
+            loop {
+                let tail = &buf[pos..];
+                let trailer_end = tail.windows(2).position(|w| w == b"\r\n")?;
+                let line = &tail[..trailer_end];
+                if has_bare_cr_lf(line) {
+                    return None;
+                }
+                pos += trailer_end + 2;
+                if line.is_empty() {
+                    if pos != buf.len() {
+                        return None;
+                    }
+                    return Some(if trailers.is_empty() {
+                        DecodedChunkedBody::Body(out)
+                    } else {
+                        DecodedChunkedBody::Trailers(trailers)
+                    });
+                }
+                let colon = line.iter().position(|&b| b == b':')?;
+                let name = &line[..colon];
+                if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
+                    return None;
+                }
+                trailers.push(std::str::from_utf8(name).ok()?.to_owned());
+            }
+        }
+        let data_end = pos.checked_add(size)?;
+        let next = data_end.checked_add(2)?;
+        if buf.len() < next {
+            return None;
+        }
+        if &buf[data_end..next] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&buf[pos..data_end]);
+        pos = next;
+    }
+}
+
 fn format_standin_reply_fields(reply: &ParsedHttpReply) -> String {
     let mut fields = vec![format!("status: {}", reply.status)];
     if !reply.headers.is_empty() {
-        let hdrs: Vec<String> = reply
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "{}: {}",
-                    format_ts_key(k),
-                    serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
-                )
-            })
-            .collect();
+        let mut grouped: HashMap<&str, Vec<String>> = HashMap::new();
+        for (name, value) in &reply.headers {
+            let quoted = serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
+            grouped.entry(name).or_default().push(quoted);
+        }
+        // Keep the first occurrence of each name and the wire order of its values.
+        // In particular, Set-Cookie lines cannot be joined with a comma.
+        let mut hdrs = Vec::with_capacity(grouped.len());
+        for (name, _) in &reply.headers {
+            if let Some(values) = grouped.remove(name.as_str()) {
+                let key = format_ts_key(name);
+                hdrs.push(match values.as_slice() {
+                    [one] => format!("{key}: {one}"),
+                    many => format!("{key}: [{}]", many.join(", ")),
+                });
+            }
+        }
         fields.push(format!("headers: {{ {} }}", hdrs.join(", ")));
     }
     match &reply.body {
@@ -1842,6 +2042,8 @@ struct SingleHostRenderInput<'a> {
     declared_services: &'a [String],
     steps: &'a [GuidedStep],
     service_steps: &'a [ServiceStepRecord],
+    /// The known bug that ends the last step.
+    known_bug: Option<&'a str>,
 }
 
 fn step_decisions(step: &GuidedStep) -> Vec<ReplayDecision> {
@@ -1849,6 +2051,19 @@ fn step_decisions(step: &GuidedStep) -> Vec<ReplayDecision> {
         .get(tear_mbt_core::tape::HOST_STREAM)
         .map(decisions_from_log)
         .unwrap_or_default()
+}
+
+/// `openTest` takes one schedule per step, the host's own. Without the database order the exported
+/// test can pass with the bug still there, so a step that needs one is refused.
+fn refuse_database_order(idx: usize, step: &GuidedStep) -> CliResult<()> {
+    let stream = tear_mbt_core::tape::DB_STREAM;
+    let recorded = step.schedules.get(stream).map(decisions_from_log);
+    if recorded.is_none_or(|decisions| decisions.is_empty()) {
+        return Ok(());
+    }
+    Err(CliError::new(format!(
+        "step {idx} depends on a recorded database order ({stream}), which an exported test cannot replay yet, so it could pass with the bug still there; replay the token with tear test --replay instead"
+    )))
 }
 
 fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
@@ -1977,6 +2192,8 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
     let mut used_call_vars: HashSet<String> = HashSet::new();
     let mut cursor = 0usize;
     for (idx, step) in input.steps.iter().enumerate() {
+        refuse_database_order(idx, step)?;
+        let start = out.len();
         let decisions = step_decisions(step);
         let indent = if decisions.is_empty() {
             "    "
@@ -2003,6 +2220,9 @@ fn render_test(input: &SingleHostRenderInput<'_>) -> CliResult<String> {
 
         if !decisions.is_empty() {
             out.push_str("    });\n");
+        }
+        if let Some(name) = input.known_bug.filter(|_| idx + 1 == input.steps.len()) {
+            expect_known_bug(&mut out, start, name);
         }
     }
     out.push_str("  } finally {\n");
@@ -2125,21 +2345,27 @@ fn render_service_step(
     out.push_str(&format!(
         "{indent}const {var} = await {ident}.nextRequest({asked});\n"
     ));
-    match &record.part {
+    let answer = match &record.part {
         ReplyPart::Respond { bytes } => {
-            let parsed = parse_http_response(bytes).unwrap_or(ParsedHttpReply {
-                status: 200,
-                headers: Vec::new(),
-                body: ParsedHttpBody::Empty,
-            });
-            out.push_str(&format!(
-                "{indent}{var}.reply({});\n",
-                format_standin_reply_fields(&parsed)
-            ));
+            let parsed = parse_http_response(bytes).map_err(|err| {
+                let message = match err {
+                    ParseHttpReplyError::Malformed => format!(
+                        "step {idx} has a malformed service reply on service {route:?} ({} bytes, not a valid HTTP response), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead",
+                        bytes.len()
+                    ),
+                    ParseHttpReplyError::UnsupportedTransferEncoding(codings) => format!(
+                        "step {idx} has a service reply on service {route:?} that uses unsupported Transfer-Encoding ({codings}), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead"
+                    ),
+                    ParseHttpReplyError::UnsupportedTrailers(names) => format!(
+                        "step {idx} has a service reply on service {route:?} with non-empty chunked trailers ({}), which cannot be compiled into a static standin exchange; replay the token with tear test --replay instead",
+                        names.join(", ")
+                    ),
+                };
+                CliError::new(message)
+            })?;
+            format!("reply({})", format_standin_reply_fields(&parsed))
         }
-        ReplyPart::Cut => {
-            out.push_str(&format!("{indent}{var}.abort();\n"));
-        }
+        ReplyPart::Cut => "abort()".to_owned(),
         ReplyPart::Send { .. } | ReplyPart::End => {
             return Err(CliError::new(format!(
                 "step {idx} uses streamed service delivery ({}) on service {route:?}, which cannot be compiled into a static standin exchange",
@@ -2149,9 +2375,10 @@ fn render_service_step(
                 }
             )));
         }
-    }
+    };
+    // As in `tear test`, the act runs first, with the request still open.
     out.push_str(&format!(
-        "{indent}await h.act({});\n",
+        "{indent}await h.act({}, {{ deliver: () => {var}.{answer} }});\n",
         format_ts_value(action)
     ));
     Ok(())
@@ -2250,6 +2477,10 @@ mod tests {
     }
 
     fn render(steps: &[GuidedStep], records: &[ServiceStepRecord]) -> String {
+        try_render(steps, records).expect("render")
+    }
+
+    fn try_render(steps: &[GuidedStep], records: &[ServiceStepRecord]) -> CliResult<String> {
         render_test(&SingleHostRenderInput {
             runner: Runner::Vitest,
             rel_import: "../app.tear.ts",
@@ -2263,8 +2494,8 @@ mod tests {
             declared_services: &["llm".to_owned()],
             steps,
             service_steps: records,
+            known_bug: None,
         })
-        .expect("render")
     }
 
     #[test]
@@ -2325,8 +2556,251 @@ mod tests {
         let raw = b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Req: abc\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
         let parsed = parse_http_response(raw).expect("valid HTTP/1.1");
         assert_eq!(parsed.status, 201);
-        assert_eq!(parsed.headers, vec![("x-req".to_owned(), "abc".to_owned())]);
-        assert!(matches!(parsed.body, ParsedHttpBody::Json(ref v) if v["ok"] == true));
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 201, headers: { "content-type": "application/json", "x-req": "abc" }, json: { ok: true } }"#
+        );
+    }
+
+    #[test]
+    fn preserves_recorded_json_without_reserializing_it() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json; v=2\r\n\r\n\
+                    { \"id\": 12345678901234567890 }\n";
+        let parsed = parse_http_response(raw).unwrap();
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/json; v=2" }, body: "{ \"id\": 12345678901234567890 }\n" }"#
+        );
+    }
+
+    #[test]
+    fn uses_readable_json_only_for_exact_replays() {
+        let fields = |body: &str| {
+            let raw = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+            format_standin_reply_fields(&parse_http_response(raw.as_bytes()).unwrap())
+        };
+        assert!(fields(r#"{"ids":[-9007199254740991,9007199254740991]}"#)
+            .contains("json: { ids: [-9007199254740991, 9007199254740991] }"));
+        for body in [
+            r#"{"id":12345678901234567890}"#,
+            r#"{"ids":[-9007199254740992]}"#,
+            r#"{"ids":[9007199254740992]}"#,
+            r#"{"ratio":1.5}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{ "a":1 }"#,
+            r#"{"a":"\u0062"}"#,
+            r#"{"10":1,"2":2}"#,
+        ] {
+            let quoted = serde_json::to_string(body).unwrap();
+            assert!(fields(body).contains(&format!("body: {quoted}")), "{body}");
+        }
+    }
+
+    #[test]
+    fn accepts_http_1_0_and_1_1_status_codes() {
+        for (raw, expected_status) in [
+            (&b"HTTP/1.0 100 Continue\r\n\r\n"[..], 100),
+            (&b"HTTP/1.1 200\r\n\r\n"[..], 200),
+            (&b"HTTP/1.1 200 OK\r\n\r\n"[..], 200),
+            (&b"HTTP/1.1 599 Odd\r\n\r\n"[..], 599),
+        ] {
+            let parsed = parse_http_response(raw)
+                .unwrap_or_else(|_| panic!("should accept {:?}", String::from_utf8_lossy(raw)));
+            assert_eq!(parsed.status, expected_status);
+            assert!(parsed.headers.is_empty());
+            assert!(matches!(parsed.body, ParsedHttpBody::Empty));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_http_responses() {
+        let malformed: &[&[u8]] = &[
+            b"not an HTTP response",
+            b"HTTP/1.1 200 OK\r\n",
+            b"NOTHTTP 200 OK\r\n\r\n",
+            b"HTTP/1.1 99 Low\r\n\r\n",
+            b"HTTP/1.1 600 Odd\r\n\r\n",
+            b"HTTP/1.1 0 Zero\r\n\r\n",
+            b"HTTP/1.1 +200 OK\r\n\r\n",
+            b"HTTP/1.1 0200 OK\r\n\r\n",
+            b" HTTP/1.1 200 OK\r\n\r\n",
+            b"HTTP/1.1\t200 OK\r\n\r\n",
+            b"HTTP/1.1  200 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\nX-Test: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nBrokenHeader\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Test: 1\nY-Test: 2\r\n\r\n",
+        ];
+        for raw in malformed {
+            assert!(
+                parse_http_response(raw).is_err(),
+                "should reject {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_chunked_http_response_preserves_body_and_drops_chunked_headers() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                    Transfer-Encoding: Chunked\r\n\
+                    Trailer: X-Trailer\r\n\
+                    X-Trace: one\r\n\r\n\
+                    A;ext=1\r\n{\"ok\":true\r\n\
+                    1\r\n}\r\n\
+                    0\r\n\r\n";
+        let parsed = parse_http_response(raw).expect("valid chunked HTTP/1.1");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/json", "x-trace": "one" }, json: { ok: true } }"#
+        );
+    }
+
+    #[test]
+    fn chunked_with_content_length_drops_both_framing_headers() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\nConnection: keep-alive\r\nX-Keep: yes\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        let parsed = parse_http_response(raw).expect("chunked reply with content-length");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "x-keep": "yes" }, body: "abc" }"#
+        );
+    }
+
+    #[test]
+    fn decodes_empty_and_binary_chunked_bodies_exactly() {
+        let empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n0\r\n\r\n";
+        let parsed = parse_http_response(empty).expect("empty chunked body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/octet-stream" } }"#
+        );
+
+        let binary = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n\
+                       2\r\n\x00\xff\r\n\
+                       1\r\n\x01\r\n\
+                       0\r\n\r\n";
+        let parsed = parse_http_response(binary).expect("binary chunked body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([0, 255, 1]) }"#
+        );
+    }
+
+    #[test]
+    fn accepts_chunked_eof_at_a_chunk_boundary_and_empty_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n3\r\nabc\r\n";
+        let parsed = parse_http_response(raw).expect("terminator-less chunked body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "text/plain" }, body: "abc" }"#
+        );
+
+        let empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n";
+        let parsed = parse_http_response(empty).expect("empty terminator-less chunked body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "application/octet-stream" } }"#
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_chunked_responses() {
+        let malformed: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot a header\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\njunk",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffffffff\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\n0\n\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=1\nb=2\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=1\rb=2\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: yes\nX-Other: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n : 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n   : 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\t: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer : yes\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        ];
+        for raw in malformed {
+            assert!(
+                parse_http_response(raw).is_err(),
+                "should reject {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_transfer_encoding_with_named_codings() {
+        for (raw, expected) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabc"[..],
+                "gzip",
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+                "gzip, chunked",
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+                "chunked, gzip",
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+                "chunked, chunked",
+            ),
+        ] {
+            assert_eq!(
+                parse_http_response(raw).unwrap_err(),
+                ParseHttpReplyError::UnsupportedTransferEncoding(expected.to_owned()),
+                "{:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_empty_chunked_trailers() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: yes\r\n\r\n";
+        assert_eq!(
+            parse_http_response(raw).unwrap_err(),
+            ParseHttpReplyError::UnsupportedTrailers(vec!["X-Trailer".to_owned()])
+        );
+    }
+
+    #[test]
+    fn keeps_chunk_like_text_when_no_transfer_encoding_is_declared() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let parsed = parse_http_response(raw).expect("plain text body");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, headers: { "content-type": "text/plain" }, body: "5\r\nhello\r\n0\r\n\r\n" }"#
+        );
+    }
+
+    #[test]
+    fn groups_repeated_standin_headers_in_wire_order() {
+        let raw = b"HTTP/1.1 200 OK\r\n\
+                    X-Trace: first\r\n\
+                    Set-Cookie: sid=1; Path=/\r\n\
+                    X-Once: only\r\n\
+                    set-cookie: csrf=2\r\n\
+                    SET-COOKIE: sid=3\r\n\
+                    X-TRACE: second\r\n\r\n";
+        let parsed = parse_http_response(raw).unwrap();
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            concat!(
+                r#"{ status: 200, headers: { "x-trace": ["first", "second"], "#,
+                r#""set-cookie": ["sid=1; Path=/", "csrf=2", "sid=3"], "x-once": "only" } }"#,
+            )
+        );
     }
 
     #[test]
@@ -2416,11 +2890,10 @@ mod tests {
             "{code}"
         );
         assert!(
-            code.contains("req_llm_1.reply({ status: 200, json: { charged: true } });"),
-            "{code}"
-        );
-        assert!(
-            code.contains("await h.act({ llm: { call: \"llm#1\", part: { kind: \"respond\", bytes: [1] } } });"),
+            code.contains(concat!(
+                r#"await h.act({ llm: { call: "llm#1", part: { kind: "respond", bytes: [1] } } }, "#,
+                r#"{ deliver: () => req_llm_1.reply({ status: 200, headers: { "content-type": "application/json" }, json: { charged: true } }) });"#,
+            )),
             "{code}"
         );
         assert!(
@@ -2478,6 +2951,165 @@ mod tests {
             err.message.contains("cannot be compiled"),
             "{}",
             err.message
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_service_reply() {
+        let part = json!({ "kind": "respond", "text": "not an HTTP response" });
+        let s0 = step(
+            0,
+            TraceStep::Action(json!({ "llm": { "call": "llm#1", "part": part } })),
+        );
+        let records = vec![record(
+            "llm",
+            "llm#1",
+            "POST",
+            "/v1/chat",
+            ReplyPart::Respond {
+                bytes: b"not an HTTP response".to_vec(),
+            },
+        )];
+        let mut plan_reserved: HashSet<&str> = HashSet::new();
+        plan_reserved.insert("h");
+        let plan = build_service_plan(
+            &["llm".to_owned()],
+            &records,
+            std::slice::from_ref(&s0),
+            &plan_reserved,
+        );
+        let mut out = String::new();
+        let mut vars = HashSet::new();
+        let action = json!({ "llm": { "call": "llm#1", "part": part } });
+        let err = render_service_step(
+            &mut out,
+            "    ",
+            0,
+            &action,
+            "llm",
+            &records[0],
+            &plan,
+            &mut vars,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains(
+                "step 0 has a malformed service reply on service \"llm\" (20 bytes, not a valid HTTP response)"
+            ),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("replay the token with tear test --replay instead"),
+            "{}",
+            err.message
+        );
+        assert!(!out.contains("status: 200"), "{out}");
+    }
+
+    fn respond_step_error(bytes: &[u8]) -> String {
+        let part = json!({ "kind": "respond", "bytes": bytes });
+        let s0 = step(
+            0,
+            TraceStep::Action(json!({ "llm": { "call": "llm#1", "part": part } })),
+        );
+        let records = vec![record(
+            "llm",
+            "llm#1",
+            "POST",
+            "/v1/chat",
+            ReplyPart::Respond {
+                bytes: bytes.to_vec(),
+            },
+        )];
+        let mut plan_reserved: HashSet<&str> = HashSet::new();
+        plan_reserved.insert("h");
+        let plan = build_service_plan(
+            &["llm".to_owned()],
+            &records,
+            std::slice::from_ref(&s0),
+            &plan_reserved,
+        );
+        let mut out = String::new();
+        let mut vars = HashSet::new();
+        let action = json!({ "llm": { "call": "llm#1", "part": part } });
+        render_service_step(
+            &mut out,
+            "    ",
+            0,
+            &action,
+            "llm",
+            &records[0],
+            &plan,
+            &mut vars,
+        )
+        .unwrap_err()
+        .message
+    }
+
+    #[test]
+    fn rejects_unsupported_transfer_encoding_and_trailers_with_specific_messages() {
+        let encoding = respond_step_error(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        );
+        assert!(
+            encoding.contains(
+                "step 0 has a service reply on service \"llm\" that uses unsupported Transfer-Encoding (gzip, chunked)"
+            ),
+            "{encoding}"
+        );
+        assert!(!encoding.contains("malformed"), "{encoding}");
+        assert!(
+            encoding.contains("replay the token with tear test --replay instead"),
+            "{encoding}"
+        );
+
+        let trailers = respond_step_error(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: yes\r\n\r\n",
+        );
+        assert!(
+            trailers.contains(
+                "step 0 has a service reply on service \"llm\" with non-empty chunked trailers (X-Trailer)"
+            ),
+            "{trailers}"
+        );
+        assert!(!trailers.contains("malformed"), "{trailers}");
+        assert!(
+            trailers.contains("replay the token with tear test --replay instead"),
+            "{trailers}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_recorded_database_order_but_not_the_default_one() {
+        let with_pick = |pick| {
+            let mut s = step(1, TraceStep::Action(json!({ "op": "Withdraw" })));
+            s.schedules.insert(
+                tear_mbt_core::tape::DB_STREAM.to_owned(),
+                ScheduleLog {
+                    decisions: vec![ScheduleDecision {
+                        pick,
+                        runnable: vec!["w1".to_owned(), "w2".to_owned()],
+                    }],
+                    labels: Default::default(),
+                    forced: 0,
+                },
+            );
+            [step(0, TraceStep::Action(json!({ "op": "Open" }))), s]
+        };
+
+        let err = try_render(&with_pick(1), &[]).unwrap_err();
+        assert!(
+            err.message
+                .contains("step 1 depends on a recorded database order (db:app)"),
+            "{}",
+            err.message
+        );
+        let code = try_render(&with_pick(0), &[]).expect("the default order exports");
+        assert!(
+            code.contains("await h.act({ op: \"Withdraw\" }); // step 1"),
+            "{code}"
         );
     }
 
@@ -2549,6 +3181,7 @@ mod tests {
             declared_services: &[],
             steps: &[s0],
             service_steps: &[],
+            known_bug: None,
         })
         .expect("render bun single-host test");
         assert!(

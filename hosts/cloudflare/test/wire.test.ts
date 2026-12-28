@@ -1,7 +1,8 @@
 /** The wire's crossing messages and `AbortSignal` handling (review B2). */
 import { describe, expect, test } from "bun:test";
 import { SystemFailure, type Message, type WireMessage } from "@tear/host/system";
-import { Wire } from "../src/index.ts";
+import { Wire, bodyOf, bytesOf } from "../src/index.ts";
+import { TearWebSocket } from "../src/websocket.ts";
 
 describe("B2: the wire's crossing messages and AbortSignal", () => {
   const URLS = { payments: "http://payments.tear.test" };
@@ -87,5 +88,38 @@ describe("B2: the wire's crossing messages and AbortSignal", () => {
     expect(wire.failures).toEqual([]);
     expect(() => wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "response", status: 200, headers: {}, body: { text: "" }, seq: 1n })).not.toThrow();
     expect(sent).toEqual([]);
+  });
+
+  test("an outbound WebSocket answers a peer ping with pong", async () => {
+    const sent: Message[] = [];
+    const wire = new Wire({
+      node: "n",
+      urls: URLS,
+      send: (m) => sent.push(m),
+      accepted: () => new TearWebSocket("pair"),
+    });
+    const opening = wire.fetch("http://payments.tear.test/ws", { headers: { upgrade: "websocket" } });
+    expect(sent).toEqual([
+      { conn: "n/1", from: "n", to: "payments", kind: "ws-open", url: "http://payments.tear.test/ws", protocols: [] },
+    ]);
+    wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "ws-accept", protocol: null, seq: 1n });
+    expect((await opening).status).toBe(101);
+    wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "ws-ping", body: { text: "nonce" }, seq: 2n });
+    expect(sent.at(-1)).toEqual({
+      conn: "n/1",
+      from: "n",
+      to: "payments",
+      kind: "ws-pong",
+      body: { text: "nonce" },
+    });
+    wire.deliver({ conn: "n/1", from: "payments", to: "n", kind: "ws-pong", body: { text: "nonce" }, seq: 3n });
+    expect(sent.filter((m) => m.kind === "ws-pong")).toHaveLength(1);
+  });
+
+  test("a leading UTF-8 BOM is kept byte for byte in message bodies", () => {
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]);
+    const body = bodyOf(bom);
+    expect(body).toEqual({ text: "\uFEFFa" });
+    expect([...bytesOf(body)]).toEqual([...bom]);
   });
 });

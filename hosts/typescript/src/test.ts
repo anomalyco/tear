@@ -17,7 +17,6 @@ import {
   type CollectLabel,
   type Command,
   type EnvAction,
-  MAX_COLLECT_LABELS,
   type SystemEvent,
   type SystemError,
   type SystemErrorKind,
@@ -26,7 +25,7 @@ import {
   FrameReassembler,
   type OpenCall,
   ProtocolError,
-  collectLabel,
+  collectInto,
   coverRequirementsFromRecord,
   decodeSystemRequest,
   emptyLog,
@@ -327,6 +326,17 @@ export class TestFailure extends Error {
   }
 }
 
+/** Whether err is a TestFailure, from any realm: in Jest the test's own is another class. */
+export function isTestFailure(err: unknown): err is TestFailure {
+  try {
+    if (err instanceof TestFailure) return true;
+    const { name, failure } = err as Partial<TestFailure>;
+    return name === "TestFailure" && typeof failure === "object" && failure !== null;
+  } catch {
+    return false;
+  }
+}
+
 const MAX_PREVIEW = 2_000;
 
 /** A value as a failure message shows it: compact, and never longer than a screenful. */
@@ -568,13 +578,13 @@ class Failed extends Error {
 
 /** err with phase, when it doesn't name one already. */
 function phased(err: unknown, phase: string): unknown {
-  if (err instanceof TestFailure && err.phase === undefined) {
+  if (isTestFailure(err) && err.phase === undefined) {
     const out = new TestFailure(err.failure, phase);
     out.stack = err.stack;
     return out;
   }
   if (err instanceof Failed && err.phase === undefined) return new Failed(err.kind, err.message, phase);
-  if (err instanceof TestFailure || err instanceof Failed || err instanceof Phased) return err;
+  if (isTestFailure(err) || err instanceof Failed || err instanceof Phased) return err;
   return new Phased(err, phase);
 }
 
@@ -792,7 +802,6 @@ export class LocalTrial {
   private schedulerNextTimerNs: bigint | null = null;
   private recording: Recorded[] | null = null;
   private checkLabels: CollectLabel[] = [];
-  private collectSeen = new Set<string>();
   private inCheck = false;
   private pendingReplies: { sent: Sent; reply: unknown }[] = [];
   private readonly sendCounts = new Map<string, number>();
@@ -1182,7 +1191,6 @@ export class LocalTrial {
   takeCheckLabels(): readonly CollectLabel[] {
     const labels = this.checkLabels;
     this.checkLabels = [];
-    this.collectSeen = new Set();
     return labels;
   }
 
@@ -1443,7 +1451,6 @@ export class LocalTrial {
 
   private async checkOn(): Promise<void> {
     this.checkLabels = [];
-    this.collectSeen = new Set();
     if (this.test.check === undefined) return;
     this.inCheck = true;
     try {
@@ -1692,17 +1699,9 @@ export class LocalTrial {
         trial.events.push(data === undefined ? event : { ...event, data });
       },
       collect(tag: string, category?: string): void {
-        if (!trial.inCheck) throw new Failed("defect", "collect is only available in check");
-        const label = collectLabel(tag, category, (message) => {
+        collectInto(trial.inCheck ? trial.checkLabels : null, tag, category, (message) => {
           throw new Failed("defect", message);
         });
-        const key = JSON.stringify([label.category ?? "events", label.tag]);
-        if (trial.collectSeen.has(key)) return;
-        if (trial.checkLabels.length >= MAX_COLLECT_LABELS) {
-          throw new Failed("defect", "collect: more than 64 labels in one check");
-        }
-        trial.collectSeen.add(key);
-        trial.checkLabels.push(label);
       },
     };
     return world;
@@ -1728,7 +1727,7 @@ export class LocalTrial {
   }
 
   private named(err: unknown, phase: string, tag?: string): unknown {
-    if (err instanceof TestFailure && err.failure.name === undefined) {
+    if (isTestFailure(err) && err.failure.name === undefined) {
       return new TestFailure({ ...err.failure, name: tag ?? phase }, err.phase);
     }
     return err;
@@ -1751,7 +1750,7 @@ function errorMessage(err: unknown): string {
 function failureOf(err: unknown): SystemError {
   try {
     if (err instanceof Phased) return { ...failureOf(err.inner), phase: err.phase };
-    if (err instanceof TestFailure) {
+    if (isTestFailure(err)) {
       const stack = thrownStack(err);
       return {
         kind: "assert",
@@ -1775,7 +1774,7 @@ function failureOf(err: unknown): SystemError {
 function replyFailure(err: unknown, sent: Sent, tag: string): unknown {
   if (err instanceof Failed && (err.message === "collect is only available in check" || err.message.startsWith("collect: "))) return err;
   const prefix = "reply to " + sent.host + "/" + tag + " (sent in step " + sent.step + "): ";
-  if (err instanceof TestFailure) {
+  if (isTestFailure(err)) {
     return new TestFailure({ ...err.failure, name: err.failure.name ?? tag, message: prefix + err.failure.message });
   }
   if (err instanceof Failed) return new Failed(err.kind, prefix + err.message);
@@ -1923,15 +1922,10 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
   const onFire = (dueNs: bigint) => {
     if (dueNs > clock.nowNs()) clock.setNowNs(dueNs);
   };
-  const dueOf = (node: string): bigint | null => {
-    let due: bigint | null = null;
-    for (const timer of runtime.pendingTimers(node)) if (due === null || timer.dueNs < due) due = timer.dueNs;
-    return due;
-  };
   const next = (): bigint | null => {
     let due: bigint | null = null;
     for (const node of nodes) {
-      const at = dueOf(node);
+      const at = runtime.earliestTimerNs(node);
       if (at !== null && (due === null || at < due)) due = at;
     }
     return due;
@@ -1939,19 +1933,25 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
   const moveTo = async (target: bigint, maxTimers?: number): Promise<number> => {
     let fired = 0;
     const limit = maxTimers ?? Infinity;
+    const firedOn = new Map<string, number>();
     for (;;) {
-      let progressed = false;
+      const earliest = next();
+      if (earliest === null || earliest > target) break;
+      const step = nodes.length === 1 ? target : earliest;
       for (const node of nodes) {
-        const due = dueOf(node);
-        if (due === null || due > target) continue;
+        const due = runtime.earliestTimerNs(node);
+        if (due === null || due > step) continue;
+        const before = firedOn.get(node) ?? 0;
+        if (before >= runtime.maxRounds) throw new Error("builtins(): node " + node + " fired " + before + " timers moving to " + target + " and still has more due");
         const budget = limit === Infinity ? undefined : Math.max(0, limit - fired);
         if (budget === 0) throw new Error("clock.runAllTimers: fired " + limit + " timers and still more pending (an interval never runs out; pass maxMs)");
-        fired += await runtime.advance(node, target, budget === undefined ? { onFire } : { onFire, maxTimers: budget });
-        progressed = true;
+        const count = await runtime.advance(node, step, budget === undefined ? { onFire } : { onFire, maxTimers: budget });
+        firedOn.set(node, before + count);
+        fired += count;
       }
-      if (!progressed) break;
     }
     if (target > clock.nowNs()) clock.setNowNs(target);
+    runtime.syncRealtime();
     return fired;
   };
   const duration = (what: string, ms: number): bigint => {

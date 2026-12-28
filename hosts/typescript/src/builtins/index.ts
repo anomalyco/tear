@@ -13,6 +13,6 @@ import { wrapCryptoBuiltins } from "./globals.ts";
 wrapCryptoBuiltins();
 
 export { BuiltinsRuntime, type BuiltinsOptions, builtins } from "./runtime.ts";
-export { AsyncBoundaryScheduler, withoutGate } from "./async-boundary.ts";
+export { AsyncBoundaryScheduler, tearStorage, withoutGate } from "./async-boundary.ts";
 export { TearTimer, type TimerKind, globalsInstalled, wrapCryptoBuiltins } from "./globals.ts";
 export { SplitMix64, nodeRandom } from "./random.ts";

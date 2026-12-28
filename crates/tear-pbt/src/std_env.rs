@@ -330,13 +330,20 @@ impl FileStore {
     }
 }
 
-fn read_entries(path: &Path) -> Vec<FailureDbEntry> {
+/// An entry with the line it was read from, whitespace and `\r` included but not the `\n`. A line
+/// can hold fields [`FailureDbEntry`] doesn't know, such as the `testFile` a TypeScript run saves.
+struct SavedLine {
+    entry: FailureDbEntry,
+    text: String,
+}
+
+fn read_lines(path: &Path) -> Vec<SavedLine> {
     let Ok(file) = fs::File::open(path) else {
         return Vec::new();
     };
     let mut reader = io::BufReader::new(file);
     let mut buf = Vec::new();
-    let mut entries = Vec::new();
+    let mut lines = Vec::new();
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
@@ -347,14 +354,22 @@ fn read_entries(path: &Path) -> Vec<FailureDbEntry> {
                 };
                 if let Ok(entry) = serde_json::from_str::<FailureDbEntry>(line.trim()) {
                     if entry.v == 1 {
-                        entries.push(entry);
+                        let text = line.strip_suffix('\n').unwrap_or(line).to_owned();
+                        lines.push(SavedLine { entry, text });
                     }
                 }
             }
             Err(_) => break,
         }
     }
-    entries
+    lines
+}
+
+/// The entries of `lines`, and the lines of other tests than `test_id`, to write back as they are.
+fn split_lines(lines: Vec<SavedLine>, test_id: &str) -> (Vec<FailureDbEntry>, Vec<SavedLine>) {
+    let entries = lines.iter().map(|l| l.entry.clone()).collect();
+    let others = lines.into_iter().filter(|l| l.entry.test_id != test_id);
+    (entries, others.collect())
 }
 
 // Atomic rename protects readers, but parallel cargo test threads could both read the old entries
@@ -366,8 +381,9 @@ impl FailureStore for FileStore {
     fn load(&mut self, test_id: &str) -> Vec<FailureDbEntry> {
         // Distinct test ids can sanitize to the same file name, so a file may hold entries for
         // more than one test; a test only replays its own.
-        read_entries(&self.path(test_id))
+        read_lines(&self.path(test_id))
             .into_iter()
+            .map(|l| l.entry)
             .filter(|e| e.test_id == test_id)
             .collect()
     }
@@ -377,16 +393,14 @@ impl FailureStore for FileStore {
         let _guard = SAVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Keep entries another test id left in this shared file; `entries` replaces only this
         // test's own.
-        let mut all: Vec<FailureDbEntry> = read_entries(&path)
-            .into_iter()
-            .filter(|e| e.test_id != test_id)
-            .collect();
+        let (mut all, others) = split_lines(read_lines(&path), test_id);
+        all.retain(|e| e.test_id != test_id);
         if entries.is_empty() {
             if all.is_empty() {
                 let _ = fs::remove_file(&path);
             } else {
                 sort_entries(&mut all);
-                write_entries_atomic(&self.dir, &path, &all).ok()?;
+                write_entries_atomic(&self.dir, &path, &all, others).ok()?;
             }
             return None;
         }
@@ -394,7 +408,7 @@ impl FailureStore for FileStore {
         // A caller hands over this test's entries; never write another test's into its file.
         all.extend(entries.iter().filter(|e| e.test_id == test_id).cloned());
         sort_entries(&mut all);
-        write_entries_atomic(&self.dir, &path, &all).ok()?;
+        write_entries_atomic(&self.dir, &path, &all, others).ok()?;
         Some(path.display().to_string())
     }
 
@@ -406,21 +420,21 @@ impl FailureStore for FileStore {
     ) -> Option<String> {
         let path = self.path(test_id);
         let _guard = SAVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut all = read_entries(&path);
+        let (mut all, others) = split_lines(read_lines(&path), test_id);
         merge_into(&mut all, updates, stale);
         if all.is_empty() {
             let _ = fs::remove_file(&path);
             return None;
         }
         fs::create_dir_all(&self.dir).ok()?;
-        write_entries_atomic(&self.dir, &path, &all).ok()?;
+        write_entries_atomic(&self.dir, &path, &all, others).ok()?;
         Some(path.display().to_string())
     }
 
     fn prune(&mut self, test_id: &str, passed_tokens: &BTreeSet<String>) -> bool {
         let path = self.path(test_id);
         let _guard = SAVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut all = read_entries(&path);
+        let (mut all, others) = split_lines(read_lines(&path), test_id);
         let changed = prune_into(&mut all, test_id, passed_tokens);
         if !changed {
             return false;
@@ -430,7 +444,7 @@ impl FailureStore for FileStore {
                 return false;
             }
         } else if fs::create_dir_all(&self.dir).is_err()
-            || write_entries_atomic(&self.dir, &path, &all).is_err()
+            || write_entries_atomic(&self.dir, &path, &all, others).is_err()
         {
             return false;
         }
@@ -446,7 +460,14 @@ fn temp_path(dir: &Path, nanos: u128) -> PathBuf {
     dir.join(format!(".tmp-{}-{nanos}-{seq}.jsonl", std::process::id()))
 }
 
-fn write_entries_atomic(dir: &Path, target: &Path, entries: &[FailureDbEntry]) -> io::Result<()> {
+/// Writes `entries` in their order. An entry that `others` still holds is written as the line it
+/// was read from.
+fn write_entries_atomic(
+    dir: &Path,
+    target: &Path,
+    entries: &[FailureDbEntry],
+    mut others: Vec<SavedLine>,
+) -> io::Result<()> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -455,7 +476,10 @@ fn write_entries_atomic(dir: &Path, target: &Path, entries: &[FailureDbEntry]) -
     let written = (|| -> io::Result<()> {
         let mut f = io::BufWriter::new(fs::File::create(&tmp)?);
         for e in entries {
-            let line = serde_json::to_string(e).map_err(io::Error::other)?;
+            let line = match others.iter().position(|l| l.entry == *e) {
+                Some(i) => others.remove(i).text,
+                None => serde_json::to_string(e).map_err(io::Error::other)?,
+            };
             writeln!(f, "{line}")?;
         }
         f.flush()?;
@@ -571,7 +595,7 @@ mod tests {
         fs::create_dir(&target).expect("a target directory");
         fs::write(target.join("keep"), b"x").expect("a target file");
         assert!(
-            write_entries_atomic(&dir, &target, &[]).is_err(),
+            write_entries_atomic(&dir, &target, &[], Vec::new()).is_err(),
             "renaming onto a non-empty directory fails"
         );
         assert!(

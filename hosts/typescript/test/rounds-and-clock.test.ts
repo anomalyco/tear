@@ -317,6 +317,79 @@ describe('clock: "virtual"', () => {
   });
 });
 
+const hostsWithTimers = async (timers: Record<string, (fire: (label: string) => void) => void>) => {
+  const fired: string[] = [];
+  const hosts = Object.fromEntries(
+    Object.entries(timers).map(([name, arm]) => [
+      name,
+      host<null, string, null>({
+        clock: "virtual",
+        open: () => {
+          arm((label) => fired.push(label + " at " + (Date.now() - MS0)));
+          return null;
+        },
+        act: () => null,
+      }),
+    ]),
+  );
+  const t: Test<string, undefined, typeof hosts> = {
+    kind: "tear-test",
+    id: "shared-clock",
+    hosts,
+    choices: () => [],
+    act(w) {
+      w.env.advance(20);
+    },
+  };
+  const got = await run([t], [open(1), act(2, "go"), close(3)]);
+  expect(got.map((r) => r.ok)).toEqual([true, true, true]);
+  return fired;
+};
+
+describe('clock: "virtual" on several hosts', () => {
+  test("env.advance fires the hosts' timers in due order, equal ones in host order", async () => {
+    const fired = await hostsWithTimers({
+      a: (fire) => {
+        setTimeout(() => fire("a5"), 5);
+        setTimeout(() => fire("a15"), 15);
+      },
+      b: (fire) => {
+        setTimeout(() => fire("b10"), 10);
+        setTimeout(() => fire("b15"), 15);
+      },
+    });
+    expect(fired).toEqual(["a5 at 5", "b10 at 10", "a15 at 15", "b15 at 15"]);
+  });
+
+  test("env.advance fires a timer a timer set before the other host's later ones", async () => {
+    const fired = await hostsWithTimers({
+      a: (fire) => {
+        setTimeout(() => fire("a12"), 12);
+      },
+      b: (fire) => {
+        setTimeout(() => {
+          fire("b4");
+          setTimeout(() => fire("b8"), 4);
+          setTimeout(() => fire("b16"), 12);
+        }, 4);
+      },
+    });
+    expect(fired).toEqual(["b4 at 4", "b8 at 8", "a12 at 12", "b16 at 16"]);
+  });
+
+  test("a timer set inside a host's timer belongs to that host", async () => {
+    const fired = await hostsWithTimers({
+      a: (fire) => {
+        setTimeout(() => setTimeout(() => fire("a10"), 5), 5);
+      },
+      b: (fire) => {
+        setTimeout(() => fire("b10"), 10);
+      },
+    });
+    expect(fired).toEqual(["a10 at 10", "b10 at 10"]);
+  });
+});
+
 describe("VirtualHostClock", () => {
   test("runAllTimers counts every timer that fired, simultaneous ones too", async () => {
     const result = host<Record<string, never>, string, number>({

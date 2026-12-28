@@ -18,6 +18,7 @@ pub mod fixtures {
     pub const CONCURRENCY: &str = include_str!("../fixtures/tests/concurrency.tear.ts");
     pub const LIST: &str = include_str!("../fixtures/tests/list.tear.ts");
     pub const RECORDING: &str = include_str!("../fixtures/tests/recording.tear.ts");
+    pub const DB_ORDER: &str = include_str!("../fixtures/tests/db-order.tear.ts");
     pub const DRIFT: &str = include_str!("../fixtures/tests/drift.tear.ts");
     pub const EXPLORE: &str = include_str!("../fixtures/tests/explore.tear.ts");
     pub const COMPONENT: &str = include_str!("../fixtures/component/counter.tear.tsx");
@@ -286,7 +287,7 @@ const TS_SHIMS: &str = r#"declare module "@anomaly/tear/dst" {
     readonly hosts: Record<string, TestHost>;
   }
   export interface DstSession {
-    act(action: unknown): Promise<unknown>;
+    act(action: unknown, opts?: { deliver?: () => void | Promise<void> }): Promise<unknown>;
     round(actions: readonly unknown[]): Promise<unknown[]>;
     check(): Promise<void>;
     observe(): Promise<unknown>;
@@ -303,6 +304,7 @@ const TS_SHIMS: &str = r#"declare module "@anomaly/tear/dst" {
   export const dst: {
     configure(opts: { seed?: bigint | number; epochMs?: number }): void;
     standin(name: string): Promise<{ url: string; close(): Promise<void> }>;
+    expectKnownBug(name: string, fn: () => unknown): Promise<void>;
   };
   export function currentDstController(): { _suspendForOrchestrator(): () => void } | null;
 }

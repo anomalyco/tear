@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { js, rawNet } from "../../src/js/index.ts";
 import { raw } from "../../src/system/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
-import { drive, json, msg, ok } from "./helpers.ts";
+import { drive, failed, json, msg, ok } from "./helpers.ts";
 
 interface App {
   server: { port: number; url: URL; stop(): unknown };
@@ -118,6 +118,26 @@ describe("js(): Bun.serve is captured as the node's inbound side", () => {
     expect(json(r.out)).toMatchObject([{ kind: "response", status: 500 }]);
   });
 
+  test("a handler that throws synchronously answers 500 too, unlike node:http", async () => {
+    const h = (current = drive(
+      js<null>({
+        runtime: builtins(),
+        start: () => {
+          Bun.serve({
+            fetch: () => {
+              throw new Error("handler bug");
+            },
+          });
+          return null;
+        },
+      }),
+      "server",
+    ));
+    ok(await h.open());
+    const r = ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/")));
+    expect(json(r.out)).toMatchObject([{ kind: "response", status: 500 }]);
+  });
+
   test("an SSE stream: response stream:true, then every write of a turn merged into one chunk; an idle stream stays quiet", async () => {
     const h = (current = server());
     ok(await h.open());
@@ -152,4 +172,245 @@ describe("js(): Bun.serve is captured as the node's inbound side", () => {
     // Writes after the cancel go nowhere.
     expect(ok(await h.act({ kind: "publish", text: "late" })).out).toEqual([]);
   });
+});
+
+describe("js(): Bun.serve routes", () => {
+  type Options = Parameters<typeof Bun.serve>[0];
+  type Ask = [method: string, path: string, headers?: Record<string, string>];
+  const fallback = () => new Response("fallback", { status: 404 });
+
+  /** A server started with `options`; action `i` reloads it with `reloads[i]`, and swallows what `reload` throws. */
+  const serving = (options: object, reloads: object[] = []) =>
+    drive(
+      js<{ reload(o: Options): unknown }, number>({
+        runtime: builtins(),
+        start: () => Bun.serve(options as Options),
+        act: (server, i) => {
+          try {
+            server.reload(reloads[i] as Options);
+          } catch {}
+          return "ok";
+        },
+      }),
+      "server",
+    );
+
+  let h: ReturnType<typeof serving> | null = null;
+  afterEach(async () => {
+    await h?.close();
+    h = null;
+  });
+
+  const pick = (status: number, header: (name: string) => unknown, text: string) => [status, text, header("etag") ?? null, [header("set-cookie") ?? []].flat()];
+
+  /** What Bun's own server answers, reloaded with each of `reloads` first. */
+  async function real(options: object, asks: Ask[], reloads: object[] = []): Promise<unknown[]> {
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", ...options } as Options);
+    try {
+      for (const next of reloads) server.reload(next as Options);
+      const answers: unknown[] = [];
+      for (const [method, path, headers = {}] of asks) {
+        const res = await fetch(new URL(path, server.url), { method, headers });
+        answers.push(pick(res.status, (name) => (name === "set-cookie" ? res.headers.getSetCookie() : res.headers.get(name)), await res.text()));
+      }
+      return answers;
+    } finally {
+      await server.stop(true);
+    }
+  }
+
+  /** What the app's server answers under tear. */
+  async function tears(options: object, asks: Ask[], reloads: object[] = []): Promise<unknown[]> {
+    h = serving(options, reloads);
+    ok(await h.open());
+    for (const i of reloads.keys()) ok(await h.act(i));
+    const answers: unknown[] = [];
+    for (const [i, [method, path, headers]] of asks.entries()) {
+      const r = ok(await h.deliver(msg.request(`client/${i}`, "client", "server", method, `http://server.tear.test${path}`, null, headers)));
+      const [m] = json(r.out);
+      // Bun's server leaves out the body of an answer to HEAD.
+      answers.push(pick(m.status, (name) => m.headers[name], method === "HEAD" ? "" : m.body.text));
+    }
+    return answers;
+  }
+
+  const name = (text: string) => (req: Request) => Response.json([text, (req as Bun.BunRequest).params]);
+  const tag = (text: string) => `"${Bun.hash.xxHash64(text).toString(16).padStart(16, "0")}"`;
+  const tables: Record<string, [options: object, asks: Ask[], reloads?: object[]]> = {
+    "the most specific path wins, whatever the order": [
+      {
+        routes: { "/*": name("rest"), "/u/*": name("under"), "/u/:id": name("id"), "/u/me": name("me"), "/u/:id/posts/:post": name("post"), "/u/me/:tab": name("tab"), "/dir/": name("dir"), "/a/*/b": name("no") },
+        fetch: fallback,
+      },
+      ["/", "/u", "/u/", "/u/1", "/u/me", "/u/me/", "/u/1/posts/2", "/u/me/posts", "/u/me/posts/2", "/u/1/x/y", "/dir", "/dir/", "/a/1/b", "/u/me?x=1", "/U/me"].map((path) => ["GET", path]),
+    ],
+    "parameters are decoded": [{ routes: { "/p/:x": name("p") } }, ["a%20b", "a%2Fb", "%C3%BC", "a+b", "%E4%B8x"].map((x) => ["GET", `/p/${x}`])],
+    "a method set to nothing is skipped": [{ routes: { "/a": { GET: undefined, POST: name("post") }, "/b": { GET: undefined }, "/c": { GET: name("get"), PUT: null } }, fetch: fallback }, [["GET", "/a"], ["POST", "/a"], ["GET", "/b"], ["GET", "/c"], ["PUT", "/c"]]],
+    "of routes that differ in a parameter's name, a Response wins, then false, then the last one": [
+      { routes: { "/a/:x": new Response("x"), "/a/:y": name("y"), "/b/:x": name("x"), "/b/:y": new Response("y"), "/c/:x": false, "/c/:y": name("y"), "/d/:x": false, "/d/:y": new Response("y"), "/e/:x": name("x"), "/e/:y": name("y"), "/f/:x": { GET: new Response("x") }, "/f/:y": { GET: name("y") } }, fetch: fallback },
+      ["a", "b", "c", "d", "e", "f"].map((x) => ["GET", `/${x}/1`]),
+    ],
+    "for HEAD, a Response wins such a tie, and false beats a handler for one method": [
+      { routes: { "/a/:x": { GET: name("x") }, "/a/:y": new Response("y"), "/b/:x": false, "/b/:y": { GET: name("y") }, "/c/:x": { GET: new Response("x") }, "/c/:y": { HEAD: name("y") }, "/d/:x": { GET: name("x") }, "/d/:y": name("y") }, fetch: fallback },
+      ["a", "b", "c", "d"].flatMap((x) => ["HEAD", "GET"].map((method): Ask => [method, `/${x}/1`])),
+    ],
+    "methods": [
+      { routes: { "/m": { GET: name("get"), POST: name("post"), DELETE: new Response("deleted"), PUT: false }, "/h": { GET: name("get"), HEAD: new Response(null, { status: 204 }) }, "/m/:x": { GET: name("one") }, "/m/1": { POST: name("1") }, "/any": name("any"), "/odd": { GET: name("get"), HEAD: true } }, fetch: fallback },
+      [["GET", "/m"], ["HEAD", "/m"], ["POST", "/m"], ["DELETE", "/m"], ["PUT", "/m"], ["PATCH", "/m"], ["HEAD", "/h"], ["GET", "/m/1"], ["POST", "/m/1"], ["POST", "/m/2"], ["OPTIONS", "/any"], ["HEAD", "/any"], ["HEAD", "/odd"]],
+    ],
+    "false goes to fetch, past less specific routes": [{ routes: { "/api/*": name("api"), "/api/no": false }, fetch: fallback }, [["GET", "/api/no"], ["GET", "/api/yes"]]],
+    "a Response is sent each time, with an etag": [
+      { routes: { "/s": new Response("k20"), "/made": new Response("x", { status: 201 }), "/own": new Response("x", { headers: { etag: "mine" } }), "/empty": new Response(null, { status: 204 }) } },
+      [["GET", "/s"], ["GET", "/s"], ["POST", "/s"], ["GET", "/made"], ["GET", "/own"], ["GET", "/empty"], ["GET", "/none"]],
+    ],
+    "a client that has a Response's etag gets a 304": [
+      { routes: { "/s": new Response("s"), "/made": new Response("x", { status: 201 }) } },
+      [["GET", "/s", { "if-none-match": tag("s") }], ["HEAD", "/s", { "if-none-match": `"other", W/${tag("s")}` }], ["GET", "/s", { "if-none-match": "*" }], ["GET", "/s", { "if-none-match": '"other"' }], ["POST", "/s", { "if-none-match": tag("s") }], ["GET", "/made", { "if-none-match": tag("x") }]],
+    ],
+    "if-none-match is read tag by tag": [
+      { routes: Object.fromEntries(Object.entries({ empty: "", none: '""', comma: '"a,b"', bare: "a", weak: 'W/"a"', plain: '"a"' }).map(([path, etag]) => [`/${path}`, new Response("x", { headers: { etag } })])) },
+      [
+        ["GET", "/empty", { "if-none-match": '""' }], ["GET", "/none"], ["GET", "/none", { "if-none-match": '""' }], ["GET", "/comma", { "if-none-match": '"z", "a,b"' }], ["GET", "/comma", { "if-none-match": "a,b" }],
+        ...["/bare", "/weak", "/plain"].flatMap((path) => ['"a"', "a", 'W/"a"', '"z", a', '"z,"a"', '"a', '"z";"a"', '"z", *', '"*"'].map((tags): Ask => ["GET", path, { "if-none-match": tags }])),
+      ],
+    ],
+    "an etag of the app's own gets a 304 whatever the body, and a File gets one from Bun": [
+      { routes: { "/null": new Response(null, { headers: { etag: '"a"' } }), "/empty": new Response("", { headers: { etag: '"a"' } }), "/disk": new Response(Bun.file(import.meta.path), { headers: { etag: '"a"' } }), "/file": new Response(new File(["f"], "f.txt")) } },
+      [...["/null", "/empty", "/disk"].map((path): Ask => ["GET", path, { "if-none-match": '"a"' }]), ["GET", "/empty"], ["GET", "/file"], ["GET", "/file", { "if-none-match": tag("f") }]],
+    ],
+    "cookies": [
+      {
+        routes: {
+          "/read": (req: Bun.BunRequest) => new Response(req.cookies.get("a")),
+          "/set": (req: Bun.BunRequest) => (req.cookies.set("b", "2"), req.cookies.delete("a"), new Response("set", { headers: { "set-cookie": "c=3" } })),
+          "/clone": (req: Bun.BunRequest) => {
+            const before = req.clone() as Bun.BunRequest;
+            req.cookies.set("b", "2");
+            const after = req.clone().clone() as Bun.BunRequest;
+            after.cookies.delete("a");
+            return Response.json([before, req, after].map((r) => [...r.cookies]));
+          },
+          "/throw": (req: Bun.BunRequest) => {
+            req.cookies.set("b", "2");
+            throw new Error("bug");
+          },
+        },
+        error: (err: Error) => new Response(err.message, { status: 500 }),
+      },
+      ["/read", "/set", "/clone", "/throw"].map((path) => ["GET", path, { cookie: "a=1" }]),
+    ],
+    "reload() replaces the routes, or keeps them if it gets none": [{ routes: { "/a": name("a") }, fetch: fallback }, [["GET", "/a"], ["GET", "/b"], ["GET", "/c"]], [{ routes: { "/b": name("b") } }, { fetch: () => new Response("new") }]],
+    "reload() with no routes leaves fetch": [{ routes: { "/a": name("a") }, fetch: fallback }, [["GET", "/a"]], [{ routes: {} }]],
+  };
+  for (const [what, [options, asks, reloads]] of Object.entries(tables)) {
+    test(`as in Bun: ${what}`, async () => {
+      const expected = await real(options, asks, reloads);
+      expect(await tears(options, asks, reloads)).toEqual(expected);
+    });
+  }
+
+  // Bun's own server would report these errors to the test runner.
+  const errors: Record<string, (() => unknown) | undefined> = { "no error()": undefined, "an error() that returns nothing": () => undefined, "an error() that throws": () => { throw new Error("again"); }, "an error() that rejects": () => Promise.reject(new Error("again")) };
+  for (const [what, error] of Object.entries(errors)) {
+    test(`the 500 for a handler that throws, with ${what}, has none of its cookies`, async () => {
+      const route = (req: Bun.BunRequest) => {
+        req.cookies.set("b", "2");
+        throw new Error("bug");
+      };
+      expect(await tears({ routes: { "/a": route }, error }, [["GET", "/a"]])).toEqual([[500, "Internal Server Error: bug", null, []]]);
+    });
+  }
+
+  test("what Bun refuses to serve is a TypeError too", async () => {
+    const stream = new ReadableStream({ start: (c) => (c.enqueue("x"), c.close()) });
+    const refused: Record<string, object> = {
+      nothing: {},
+      "only false": { routes: { "/a": false } },
+      "only a skipped method": { routes: { "/a": { GET: undefined } } },
+      "a path without a slash": { routes: { a: fallback } },
+      "a path that isn't ASCII": { routes: { "/café": fallback } },
+      "a streaming Response": { routes: { "/a": new Response(stream) } },
+    };
+    const errors = (serve: (options: Options) => unknown) => Object.entries(refused).map(([what, options]) => {
+      try {
+        serve({ port: 0, ...options } as Options);
+        return [what, "served"];
+      } catch (err) {
+        return [what, (err as Error).name];
+      }
+    });
+    const expected = errors(Bun.serve);
+    const reload = (server: Bun.Server<unknown>) => {
+      try {
+        server.reload({ routes: {} } as Options);
+        return "reloaded";
+      } catch (err) {
+        return (err as Error).name;
+      }
+    };
+    const server = Bun.serve({ port: 0, routes: { "/a": fallback } });
+    expected.push(["reload() to nothing", reload(server)]);
+    await server.stop(true);
+    const host = drive(
+      js<unknown[], null>({ runtime: builtins(), start: () => [...errors(Bun.serve), ["reload() to nothing", reload(Bun.serve({ routes: { "/a": fallback } }))]], act: (seen) => seen }),
+      "server",
+    );
+    ok(await host.open());
+    expect(ok(await host.act(null)).result).toEqual(expected);
+    await host.close();
+  });
+
+  test("a streaming Response it refused can fail later", async () => {
+    const unhandled: unknown[] = [];
+    const seen = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", seen);
+    try {
+      let stream!: ReadableStreamDefaultController;
+      h = serving({ routes: { "/a": new Response(new ReadableStream({ start: (c) => void (stream = c) })) } });
+      expect(failed(await h.open()).error.message).toContain("Body must be fully buffered");
+      stream.error(new Error("late"));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", seen);
+    }
+  });
+
+  test("server.fetch() calls the fetch handler reload() set", async () => {
+    const host = drive(
+      js<Bun.Server<unknown>, null>({
+        runtime: builtins(),
+        start: () => Bun.serve({ routes: { "/a": fallback } }),
+        act: async (server) => {
+          server.reload({ fetch: () => new Response("new") });
+          return (await server.fetch(new Request("http://server.tear.test/a"))).text();
+        },
+      }),
+      "server",
+    );
+    ok(await host.open());
+    expect(ok(await host.act(null)).result).toBe("new");
+    await host.close();
+  });
+
+  test("a route's handler can upgrade a WebSocket", async () => {
+    h = serving({ routes: { "/ws/:room": (req: Bun.BunRequest, server: Bun.Server<unknown>) => void server.upgrade(req, { data: req.params }) }, websocket: { open: (ws: { data: unknown; send(s: string): void }) => ws.send(JSON.stringify(ws.data)), message() {} } });
+    ok(await h.open());
+    const r = ok(await h.deliver({ conn: "client/0", from: "client", to: "server", kind: "ws-open", url: "ws://server.tear.test/ws/a", protocols: [] }));
+    expect(json(r.out)).toMatchObject([{ kind: "ws-accept" }, { kind: "ws-message", body: { text: '{"room":"a"}' } }]);
+  });
+
+  for (const [what, route] of Object.entries({ "Bun.file()": Bun.file(import.meta.path), "an HTML bundle": { index: "./index.html" } })) {
+    test(`${what} as a route fails as unhooked-traffic, on start and on reload() though the app caught the error`, async () => {
+      const message = "server: Bun.serve routes to server's /app (only a Response, a handler or false is hooked: handle this path in fetch instead)";
+      h = serving({ routes: { "/app": route }, fetch: fallback });
+      const start = failed(await h.open()).error;
+      expect([start.kind, start.message.startsWith(message)]).toEqual(["unhooked-traffic", true]);
+      await h.close();
+      h = serving({ fetch: fallback }, [{ routes: { "/app": route } }]);
+      ok(await h.open());
+      const reload = failed(await h.act(0)).error;
+      expect([reload.kind, reload.message.startsWith(message)]).toEqual(["unhooked-traffic", true]);
+    });
+  }
 });

@@ -71,6 +71,10 @@ interface NodeState extends EffectRuntimeNode {
   readonly handler: GlobalsHandler;
   /** Unref'd patched timers (mixed mode), by registration order. */
   readonly dormant: DormantTimer[];
+  /** Timers that fired and were not cleared since: `refresh()` starts them again. A purge forgets them. */
+  spent: WeakSet<VirtualTimerHandle>;
+  /** The patched timer whose callback is running: a one-shot has left `timers`, but can still be cleared by id. */
+  firing: VirtualTimer | null;
   /** Patched timers by numeric id, so `clearTimeout(+handle)` works. */
   readonly timers: Map<number, VirtualTimer>;
   /** While a dormant timer fires: its due time, which is what the node reads as now. */
@@ -438,6 +442,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
     for (const t of n.timers.values()) t.fiber = null;
     n.timers.clear();
     n.dormant.length = 0;
+    n.spent = new WeakSet();
     n.local.clear();
     n.escapes.length = 0;
     n.errors.length = 0;
@@ -533,7 +538,9 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
           uuidV7: (ms) => uuidV7From(globals, ms, v7),
           timer: (_kind, callback, ms, repeat) => this.setTimer(holder.n!, callback, ms, repeat),
           clear: (id) => {
-            const t = typeof id === "number" ? holder.n?.timers.get(id) : undefined;
+            if (typeof id !== "number" || holder.n === null) return false;
+            const { firing, timers } = holder.n;
+            const t = firing !== null && Number(firing) === id ? firing : timers.get(id);
             if (t === undefined) return false;
             t.close();
             return true;
@@ -586,6 +593,8 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
       errors,
       handler,
       dormant: [],
+      spent: new WeakSet(),
+      firing: null,
       timers: new Map(),
       cursorNs: null,
       local,
@@ -608,22 +617,33 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
    * a dormant timer that fires when a request passes its due time, never in an observation;
    * `ref()` puts the sleep back. The rule `builtins()` follows too.
    */
-  private setTimer(n: NodeState, callback: () => void, ms: number, repeat: boolean): VirtualTimerHandle {
+  private setTimer(n: NodeState, callback: (() => void) | null, ms: number, repeat: boolean): VirtualTimerHandle {
     const clamped = !Number.isFinite(ms) ? (ms > 0 ? 1 : 0) : ms > 2_147_483_647 ? 1 : ms > 0 ? ms : 0;
     const delay = repeat ? Math.max(1, clamped) : clamped;
     const periodNs = BigInt(Math.round(delay * 1e6));
     const clockNow = () => n.cursorNs ?? this.virtualClock.nowNs();
     let refd = true;
     let dormant: DormantTimer | null = null;
-    const fire = Effect.sync(() => {
-      handle.dueNs += periodNs;
+    const run = () => {
       // A one-shot timer that fired is spent: unref() on it later keeps nothing dormant.
       if (!repeat) {
         handle.fiber = null;
+        dormant = null;
         n.timers.delete(id);
+        n.spent.add(handle);
       }
+      const outer = n.firing;
+      n.firing = handle;
       try {
-        callback();
+        callback?.();
+      } finally {
+        n.firing = outer;
+      }
+    };
+    const fire = Effect.sync(() => {
+      handle.dueNs += periodNs;
+      try {
+        run();
       } catch (err) {
         n.errors.push(err);
       }
@@ -645,13 +665,7 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
       dormant = {
         dueNs,
         periodNs: repeat ? periodNs : null,
-        callback: () => {
-          if (!repeat) {
-            dormant = null;
-            n.timers.delete(id);
-          }
-          callback();
-        },
+        callback: run,
         handle,
       };
       n.dormant.push(dormant);
@@ -666,6 +680,8 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
         handle.fiber = null;
         drop();
         n.timers.delete(id);
+        n.spent.delete(handle);
+        callback = null;
         return handle;
       },
       ref: () => {
@@ -689,14 +705,17 @@ export class EffectRuntimeAdapter implements RuntimeAdapter {
         return handle;
       },
       hasRef: () => refd,
-      /** Starts the timer over: due `delay` from now, ref'd or not as it was. */
+      /** Starts the timer over: due `delay` from now, ref'd or not as it was. Not after its node or trial ended. */
       refresh: () => {
-        if (!n.timers.has(id)) return handle;
+        if (this.nodes.get(n.node) !== n || (!n.timers.has(id) && !n.spent.has(handle))) return handle;
+        n.spent.delete(handle);
+        n.timers.set(id, handle);
         handle.fiber?.interruptUnsafe();
         handle.fiber = null;
         drop();
-        handle.dueNs = clockNow() + periodNs;
-        if (refd) arm(delay);
+        // Never 0: a 0 ms timer that refreshes itself would refire forever within one turn.
+        handle.dueNs = clockNow() + (periodNs || 1_000_000n);
+        if (refd) arm(delay || 1);
         else keep(handle.dueNs);
         return handle;
       },

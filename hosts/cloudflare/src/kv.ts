@@ -65,7 +65,8 @@ export interface KVNamespace {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// workerd keeps a leading byte order mark in what it reads, so JSON that starts with one doesn't parse.
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 function checkKey(key: string): void {
   if (typeof key !== "string") throw new TypeError("Key name must be a string.");
@@ -74,7 +75,7 @@ function checkKey(key: string): void {
   if (encoder.encode(key).byteLength > 512) throw new Error(`KV GET failed: 414 UTF-8 encoded length of ${encoder.encode(key).byteLength} exceeds key length limit of 512.`);
 }
 
-const fatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const fatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function checkCacheTtl(options: GetType | { type?: GetType; cacheTtl?: number } | undefined): void {
   if (typeof options !== "object" || options === null || options.cacheTtl === undefined) return;

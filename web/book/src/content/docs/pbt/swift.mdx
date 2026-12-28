@@ -218,7 +218,7 @@ The context `cx` comes first in the closure:
 
 The same calls exist as `PBT.assume`, `PBT.collect` and `PBT.target` for code that doesn't have `cx` at hand.
 
-Pin cases with `examples:`. They run first. `.xfail(value)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`.
+Pin cases with `examples:`. They run first. `.xfail(value)` pins a case that **must** fail; if it starts passing, the test fails with `UnexpectedPass`. If `assume` rejects it, the test fails with `UsageError`, because the case was never checked.
 
 ```swift title="Tests/MySwiftPropsTests/PercentTests.swift"
 @Test(.tearProperty())

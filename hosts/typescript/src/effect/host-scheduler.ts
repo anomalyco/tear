@@ -493,15 +493,16 @@ export class EffectHostScheduler implements HostScheduler {
         continue;
       }
       if (open().length > 0) {
-        await this.waitOpenIo(until, mode.due);
+        const gaveUp = await this.waitOpenIo(until, mode.due);
         if (this.runnable() > 0 || until()) continue;
-        if (open().length > 0) return { done: false, reason: "io", pendingIo: open() };
+        // Without giving up, what is open now started after the last of it settled.
+        if (gaveUp && open().length > 0) return { done: false, reason: "io", pendingIo: open() };
         continue;
       }
-      // Callbacks of I/O nobody wrapped in `io` that already completed.
+      // Callbacks of I/O nobody wrapped in `io` that already completed. They may start I/O too.
       await rawMacrotask();
       await microtasks();
-      if (until() || this.runnable() > 0) continue;
+      if (until() || this.runnable() > 0 || open().length > 0) continue;
       if (mode.advanceTimers && next !== null && (mode.horizonNs === undefined || next <= mode.horizonNs)) {
         this.runtime.advanceClockToNs(next);
         continue;
@@ -520,9 +521,10 @@ export class EffectHostScheduler implements HostScheduler {
   /**
    * Waits for open non-due I/O without `rawDelay(1)` polling (which deadlocks under Ring-1 frozen
    * `CLOCK_MONOTONIC`). Under Ring 1, uses bounded `rawMacrotask()` turns; in standalone unit tests
-   * outside Ring 1, races the pending I/O promises against a single `ioDeadlineMs` timeout.
+   * outside Ring 1, races the pending I/O promises against a single `ioDeadlineMs` timeout. Returns
+   * whether it gave up on I/O that was still open.
    */
-  private async waitOpenIo(until: () => boolean, due: readonly string[]): Promise<void> {
+  private async waitOpenIo(until: () => boolean, due: readonly string[]): Promise<boolean> {
     const activeEntries = () => [...this.pendingIo.values()].filter((e) => !due.includes(e.key));
     if (isRing1Active()) {
       let idleTurns = 0;
@@ -532,12 +534,12 @@ export class EffectHostScheduler implements HostScheduler {
           idleTurns = 0;
           await Promise.race(settled);
         } else {
-          if (++idleTurns > 256) break;
+          if (++idleTurns > 256) return true;
           await rawMacrotask();
         }
         await microtasks();
       }
-      return;
+      return false;
     }
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -555,11 +557,12 @@ export class EffectHostScheduler implements HostScheduler {
           idleTurns = 0;
           await Promise.race([Promise.race(settled), deadline]);
         } else {
-          if (++idleTurns > 64) break;
+          if (++idleTurns > 64) return true;
           await Promise.race([rawMacrotask(), deadline]);
         }
         await microtasks();
       }
+      return timedOut;
     } finally {
       raw.clearTimeout(timer);
     }

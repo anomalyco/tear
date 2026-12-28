@@ -13,6 +13,8 @@
 pub mod stream;
 
 use crate::tape::{stream_order, validate_decisions, StatefulTape, MAX_TASK_NAME_BYTES};
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 pub use stream::{
     points_with_floor, ScheduleSpec, StreamScheduler, StreamStrategy, PCT_BURST_FLOOR,
     PCT_POINTS_FLOOR,
@@ -211,15 +213,25 @@ pub(crate) fn unmatched_labelled<'a>(
 
 /// Adds one request's log to a step's log: its task ids are prefixed with `ordinal`, so
 /// requests that address different tasks under the same ids stay apart, and the deviations keep
-/// their place in the step.
-pub(crate) fn merge_log(into: &mut ScheduleLog, log: &ScheduleLog, ordinal: u32) {
+/// their place in the step. Returns whether a task id already in the step got a new label,
+/// which renames the choice points before this request.
+fn merge_log(into: &mut ScheduleLog, log: &ScheduleLog, ordinal: u32) -> bool {
     let id = |t: &str| format!("{ordinal}.{t}");
+    let mut relabeled = false;
     for d in &log.decisions {
         for t in &d.runnable {
-            into.labels.insert(
-                id(t),
-                log.labels.get(t).cloned().unwrap_or_else(|| t.clone()),
-            );
+            let label = log.labels.get(t).cloned().unwrap_or_else(|| t.clone());
+            match into.labels.entry(id(t)) {
+                Entry::Vacant(e) => {
+                    e.insert(label);
+                }
+                Entry::Occupied(mut e) => {
+                    if *e.get() != label {
+                        e.insert(label);
+                        relabeled = true;
+                    }
+                }
+            }
         }
         into.decisions.push(ScheduleDecision {
             pick: d.pick,
@@ -227,30 +239,88 @@ pub(crate) fn merge_log(into: &mut ScheduleLog, log: &ScheduleLog, ordinal: u32)
         });
     }
     into.forced += log.forced;
+    relabeled
 }
 
-/// The recorded decisions of the request that follows the choice points `so_far` made: rebased
-/// to that request's own numbering. A labeled decision applies only when its occurrence hasn't
-/// passed yet; an unlabeled one when its choice point is still ahead.
-pub(crate) fn rebase(recorded: &[ReplayDecision], so_far: &ScheduleLog) -> Vec<ReplayDecision> {
-    let offset = so_far.decisions.len() as u32;
-    let mut seen: std::collections::BTreeMap<Vec<String>, u32> = std::collections::BTreeMap::new();
-    for d in &so_far.decisions {
-        let mut key: Vec<String> = d
-            .runnable
-            .iter()
-            .map(|t| so_far.name(t).to_owned())
-            .collect();
-        key.sort();
-        *seen.entry(key).or_insert(0) += 1;
+/// One stream's log in the current step, merged one request's log at a time, with the
+/// occurrences of its choice points counted as far as the last rebase, so that rebasing the
+/// next request counts only the choice points since.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StepLog {
+    log: ScheduleLog,
+    /// How many of the first `counted` choice points each set of runnable names (sorted) had.
+    seen: BTreeMap<Vec<String>, u32>,
+    counted: usize,
+    /// Every choice point [`StepLog::rebase`] has counted, recounts included, for tests.
+    #[cfg(test)]
+    work: usize,
+}
+
+impl StepLog {
+    /// The step's log so far.
+    pub(crate) const fn log(&self) -> &ScheduleLog {
+        &self.log
     }
+
+    /// Adds one request's log, as [`merge_log`] does.
+    pub(crate) fn merge(&mut self, log: &ScheduleLog, ordinal: u32) {
+        if merge_log(&mut self.log, log, ordinal) {
+            // An earlier choice point's task was renamed: count them all again.
+            self.seen.clear();
+            self.counted = 0;
+        }
+    }
+
+    /// The recorded decisions of the request that follows the choice points made so far:
+    /// rebased to that request's own numbering. A labeled decision applies only when its
+    /// occurrence hasn't passed yet; an unlabeled one when its choice point is still ahead.
+    pub(crate) fn rebase(&mut self, recorded: &[ReplayDecision]) -> Vec<ReplayDecision> {
+        let made = self.log.decisions.len();
+        for d in &self.log.decisions[self.counted..] {
+            #[cfg(test)]
+            {
+                self.work += 1;
+            }
+            let mut key: Vec<String> = d
+                .runnable
+                .iter()
+                .map(|t| self.log.name(t).to_owned())
+                .collect();
+            key.sort();
+            *self.seen.entry(key).or_insert(0) += 1;
+        }
+        self.counted = made;
+        rebase_from(recorded, made as u32, &self.seen)
+    }
+}
+
+/// How many distinct runnable sets one [`rebase_from`] remembers the lookup of.
+const MAX_LOOKED_UP_SETS: usize = 16;
+
+/// [`StepLog::rebase`] after `offset` choice points, `seen` counting them by their sorted names.
+fn rebase_from(
+    recorded: &[ReplayDecision],
+    offset: u32,
+    seen: &BTreeMap<Vec<String>, u32>,
+) -> Vec<ReplayDecision> {
+    // A step's deviations name few distinct sets of tasks: look each one up once.
+    let mut looked_up: Vec<(&[String], u32)> = Vec::new();
     recorded
         .iter()
         .filter_map(|d| match (&d.among, d.nth) {
             (Some(among), Some(nth)) => {
-                let mut key = among.clone();
-                key.sort();
-                let before = seen.get(&key).copied().unwrap_or(0);
+                let before = match looked_up.iter().find(|(a, _)| *a == among.as_slice()) {
+                    Some(&(_, before)) => before,
+                    None => {
+                        let mut key = among.clone();
+                        key.sort();
+                        let before = seen.get(&key).copied().unwrap_or(0);
+                        if looked_up.len() < MAX_LOOKED_UP_SETS {
+                            looked_up.push((among, before));
+                        }
+                        before
+                    }
+                };
                 (nth > before).then(|| ReplayDecision {
                     at: d.at.checked_sub(offset).unwrap_or(u32::MAX),
                     nth: Some(nth - before),
@@ -709,5 +779,166 @@ mod tests {
         ] {
             assert_eq!(ScheduleStrategy::parse(&bad), None, "{bad}");
         }
+    }
+
+    /// `merge_log` as it was before [`StepLog`]: every label inserted again.
+    fn merge_log_rebuilt(into: &mut ScheduleLog, log: &ScheduleLog, ordinal: u32) {
+        let id = |t: &str| format!("{ordinal}.{t}");
+        for d in &log.decisions {
+            for t in &d.runnable {
+                into.labels.insert(
+                    id(t),
+                    log.labels.get(t).cloned().unwrap_or_else(|| t.clone()),
+                );
+            }
+            into.decisions.push(ScheduleDecision {
+                pick: d.pick,
+                runnable: d.runnable.iter().map(|t| id(t)).collect(),
+            });
+        }
+        into.forced += log.forced;
+    }
+
+    /// `rebase` as it was before [`StepLog`]: every choice point so far counted again.
+    fn rebase_rebuilt(recorded: &[ReplayDecision], so_far: &ScheduleLog) -> Vec<ReplayDecision> {
+        let offset = so_far.decisions.len() as u32;
+        let mut seen: BTreeMap<Vec<String>, u32> = BTreeMap::new();
+        for d in &so_far.decisions {
+            let mut key: Vec<String> = d
+                .runnable
+                .iter()
+                .map(|t| so_far.name(t).to_owned())
+                .collect();
+            key.sort();
+            *seen.entry(key).or_insert(0) += 1;
+        }
+        recorded
+            .iter()
+            .filter_map(|d| match (&d.among, d.nth) {
+                (Some(among), Some(nth)) => {
+                    let mut key = among.clone();
+                    key.sort();
+                    let before = seen.get(&key).copied().unwrap_or(0);
+                    (nth > before).then(|| ReplayDecision {
+                        at: d.at.checked_sub(offset).unwrap_or(u32::MAX),
+                        nth: Some(nth - before),
+                        ..d.clone()
+                    })
+                }
+                _ => (d.at >= offset).then(|| ReplayDecision {
+                    at: d.at - offset,
+                    ..d.clone()
+                }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_step_log_merged_reply_by_reply_matches_one_rebuilt_from_scratch() {
+        let mut rng = tear_pbt_core::SplitMix64::new(180);
+        let mut below = |n: u64| rng.next_u64() % n;
+        let long = "x".repeat(MAX_TASK_NAME_BYTES + 1);
+        let names = ["log", "metrics", "flush", long.as_str()];
+        let mut relabels = 0;
+        for _ in 0..400 {
+            let mut step = StepLog::default();
+            let mut rebuilt = ScheduleLog::default();
+            let mut ordinal = 0;
+            for _ in 0..below(24) + 1 {
+                // Mostly a new request, at times another reply to the same one, whose ids
+                // can come back under other labels.
+                if below(4) != 0 {
+                    ordinal += 1;
+                }
+                let mut reply = ScheduleLog {
+                    forced: below(3),
+                    ..ScheduleLog::default()
+                };
+                for t in 1..=4u64 {
+                    if below(3) != 0 {
+                        let name = names[below(names.len() as u64) as usize];
+                        reply.labels.insert(t.to_string(), name.to_owned());
+                    }
+                }
+                for _ in 0..below(6) {
+                    let runnable: Vec<String> = (0..below(4) + 1)
+                        .map(|_| (below(4) + 1).to_string())
+                        .collect();
+                    let pick = below(runnable.len() as u64 + 1) as u32;
+                    reply.decisions.push(ScheduleDecision { pick, runnable });
+                }
+                let before = rebuilt.clone();
+                step.merge(&reply, ordinal);
+                merge_log_rebuilt(&mut rebuilt, &reply, ordinal);
+                if before
+                    .decisions
+                    .iter()
+                    .any(|d| d.runnable.iter().any(|t| before.name(t) != rebuilt.name(t)))
+                {
+                    relabels += 1;
+                }
+                assert_eq!(step.log(), &rebuilt);
+                // Not every reply is followed by a request: some rebases count several replies.
+                if below(3) == 0 {
+                    continue;
+                }
+                let recorded: Vec<ReplayDecision> = (0..below(12))
+                    .map(|_| {
+                        let among: Vec<String> = (0..below(4) + 1)
+                            .map(|_| names[below(names.len() as u64) as usize].to_owned())
+                            .collect();
+                        let labelled = below(3) != 0;
+                        ReplayDecision {
+                            at: below(48) as u32,
+                            pick: below(among.len() as u64) as u32,
+                            nth: labelled.then(|| below(8) as u32 + 1),
+                            among: labelled.then_some(among),
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    step.rebase(&recorded),
+                    rebase_rebuilt(&recorded, &rebuilt),
+                    "{recorded:?} over {rebuilt:?}"
+                );
+            }
+        }
+        assert!(
+            relabels > 0,
+            "some reply renamed an earlier choice point's task"
+        );
+    }
+
+    #[test]
+    fn a_step_log_counts_each_choice_point_once() {
+        let mut step = StepLog::default();
+        let reply = ScheduleLog {
+            decisions: (0..4)
+                .map(|i| ScheduleDecision {
+                    pick: i % 2,
+                    runnable: vec!["1".into(), "2".into()],
+                })
+                .collect(),
+            labels: [("1".to_owned(), "log".to_owned())].into_iter().collect(),
+            forced: 0,
+        };
+        for ordinal in 0..64 {
+            let _ = step.rebase(&[]);
+            step.merge(&reply, ordinal);
+        }
+        let _ = step.rebase(&[]);
+        assert_eq!(step.log().decisions.len(), 256);
+        assert_eq!(
+            step.work, 256,
+            "no request counts the choice points before it again"
+        );
+        // The same ids under another label rename the earlier choice points: count them again.
+        let renamed = ScheduleLog {
+            labels: [("1".to_owned(), "flush".to_owned())].into_iter().collect(),
+            ..reply
+        };
+        step.merge(&renamed, 63);
+        let _ = step.rebase(&[]);
+        assert_eq!(step.work, 256 + 260);
     }
 }

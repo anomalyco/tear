@@ -1,4 +1,5 @@
 import { UsageError } from "../../engine/context.ts";
+import { expectDescribePath } from "../../engine/failure-scope.ts";
 import {
   type AdapterTestOptions,
   type DefaultTestCommand,
@@ -8,6 +9,7 @@ import {
   type RunnableProperty,
   type RunnablePropertyInput,
   createPropTest,
+  expectTestFile,
   replayCommandPath,
   testNameFilteredCommand,
 } from "../shared.ts";
@@ -42,18 +44,7 @@ function resolveDefaultVitestTest(): HostTestFn {
  * `testCommand` to print that config in the replay line.
  */
 function vitestTestFile(): string | undefined {
-  const expectLike = (importedVitestExpect ??
-    (globalThis as Record<string, unknown>).expect) as
-    | { getState?: () => { testPath?: unknown } }
-    | null
-    | undefined;
-  try {
-    const state = expectLike?.getState?.();
-    const testPath = state?.testPath;
-    return typeof testPath === "string" && testPath !== "" ? testPath : undefined;
-  } catch {
-    return undefined;
-  }
+  return expectTestFile(importedVitestExpect ?? (globalThis as Record<string, unknown>).expect);
 }
 
 export function createVitestPropTest(
@@ -70,6 +61,14 @@ export function createVitestPropTest(
         name,
       ),
     resolveTestFile,
+    (name: string) => {
+      const describePath = expectDescribePath(
+        importedVitestExpect ?? (globalThis as Record<string, unknown>).expect,
+        name,
+        " > ",
+      );
+      return describePath === undefined ? {} : { describePath };
+    },
   );
 }
 

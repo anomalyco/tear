@@ -4,7 +4,7 @@ use crate::actions::TrialActions;
 use crate::guided::types::{GuidedConfig, GuidedFailureKind, GuidedStep, Masks, StepFailure};
 use crate::labels::CheckPoint;
 use crate::run::{HostCaps, HostError, Idle, Port, StreamLogs};
-use crate::schedule::{decisions_from_log, merge_log, rebase, Schedule, ScheduleLog};
+use crate::schedule::{decisions_from_log, Schedule, ScheduleLog, StepLog};
 use crate::tape::{StatefulHeader, StatefulTape, StepFrame, DB_STREAM, HOST_STREAM, HOST_STREAMS};
 use crate::tape_walk::{draw_step_frame, stale_choice, stale_schedule, DrawCursor, TraceStep};
 use crate::test::{action_tag, failure_info, Choice, Name, ReplyPart, TestInfo};
@@ -19,6 +19,8 @@ pub(crate) struct TrialRun {
     pub masked_bugs: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    /// The step a masked known bug ended; None if none did, or if it fired at boot.
+    pub masked_step: Option<usize>,
     pub failure: Option<GuidedFailureKind>,
     pub stop_batch: bool,
     /// The test's state after open, and the host's snapshot at that quiet.
@@ -39,6 +41,7 @@ impl TrialRun {
             steps: Vec::new(),
             masked_bugs: BTreeMap::new(),
             masked_issues: BTreeMap::new(),
+            masked_step: None,
             failure: Some(kind),
             stop_batch: false,
             boot_state: None,
@@ -81,6 +84,7 @@ pub(crate) struct Masking {
     pub masked: BTreeMap<Name, usize>,
     /// The issue tracking each masked bug, when its test gave one.
     pub masked_issues: BTreeMap<Name, String>,
+    pub masked_step: Option<usize>,
     /// The trials of the batch stop here (Masks::Stop).
     pub stop: bool,
     /// A known bug ended the current trial cleanly.
@@ -138,6 +142,7 @@ impl Masking {
             }
             self.stop = self.masks == Masks::Stop;
             self.masked_clean = true;
+            self.masked_step = step;
             return None;
         }
         let info = failure_info(phase, default_name, &failure);
@@ -214,7 +219,7 @@ pub(crate) struct Session {
     /// The choice points each host stream made in the last step that had any (PCT's estimate).
     last_points: BTreeMap<&'static str, u32>,
     /// The decisions the host has made in the current step, across its replies, by stream.
-    step_logs: BTreeMap<&'static str, ScheduleLog>,
+    step_logs: BTreeMap<&'static str, StepLog>,
     /// How many of the current step's replies have carried decisions, by stream.
     step_replies: BTreeMap<&'static str, u32>,
 }
@@ -333,8 +338,8 @@ impl Session {
     pub fn step_logs(&self) -> BTreeMap<String, ScheduleLog> {
         self.step_logs
             .iter()
-            .filter(|(_, log)| !log.is_empty())
-            .map(|(stream, log)| ((*stream).to_owned(), log.clone()))
+            .filter(|(_, log)| !log.log().is_empty())
+            .map(|(stream, log)| ((*stream).to_owned(), log.log().clone()))
             .collect()
     }
 
@@ -381,7 +386,7 @@ impl Session {
 
     /// The schedules for the next reply of this step: the runtime stream and, with a seed of its
     /// own, the database stream.
-    pub fn next_schedule(&self, step: usize, recorded: Option<&StepFrame>) -> StepSchedules {
+    pub fn next_schedule(&mut self, step: usize, recorded: Option<&StepFrame>) -> StepSchedules {
         let mut out = StepSchedules::default();
         if !self.caps.schedules {
             return out;
@@ -389,8 +394,10 @@ impl Session {
         for stream in HOST_STREAMS {
             let schedule = match recorded {
                 Some(frame) => {
-                    let log = self.step_logs.get(stream).cloned().unwrap_or_default();
-                    let decisions = rebase(frame.stream(stream), &log);
+                    let decisions = match self.step_logs.get_mut(stream) {
+                        Some(log) => log.rebase(frame.stream(stream)),
+                        None => StepLog::default().rebase(frame.stream(stream)),
+                    };
                     (!decisions.is_empty()).then_some(Schedule::Replay {
                         replay: decisions,
                         calls: None,
@@ -423,14 +430,13 @@ impl Session {
             let replies = self.step_replies.entry(stream).or_insert(0);
             *replies += 1;
             let merged = self.step_logs.entry(stream).or_default();
-            merge_log(merged, &log, *replies);
-            if !merged.decisions.is_empty() {
-                self.last_points.insert(
-                    stream,
-                    u32::try_from(merged.decisions.len()).unwrap_or(u32::MAX),
-                );
+            merged.merge(&log, *replies);
+            let points = merged.log().decisions.len();
+            if points > 0 {
+                self.last_points
+                    .insert(stream, u32::try_from(points).unwrap_or(u32::MAX));
             }
-            frame.set_stream(stream, decisions_from_log(merged));
+            frame.set_stream(stream, decisions_from_log(merged.log()));
         }
     }
 }
@@ -1059,6 +1065,7 @@ pub(crate) async fn run_single_trial(
         steps,
         masked_bugs: masking.masked,
         masked_issues: masking.masked_issues,
+        masked_step: masking.masked_step,
         failure,
         stop_batch: masking.stop,
         boot_state,

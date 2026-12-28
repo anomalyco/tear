@@ -6,7 +6,7 @@ use std::time::Duration;
 use tear_mbt_core::system::{SystemAnswer, SystemNeed, SystemReply};
 use tear_protocol::{
     check_driver_reply_labels, decode_describe_result, decode_reassembled_driver_reply,
-    encode_chunked_frame, encode_driver_request, DriverReply, DriverRequest, Limits, TestInfo,
+    encode_driver_request, frame_lines, DriverReply, DriverRequest, Limits, TestInfo,
 };
 
 /// One driver exchange: the request frame sent, and the reply line with its decoded form, or
@@ -149,7 +149,7 @@ impl DriverProcess {
                 }
             }
         };
-        let chunks = match encode_chunked_frame(&frame, id, self.limits) {
+        let chunks = match frame_lines(&frame, id, self.limits) {
             Ok(chunks) => chunks,
             Err(e) => {
                 return DriverExchange {

@@ -12,12 +12,11 @@
 import { freezeState, serveChannel, validateState } from "@tear/host";
 import type { Choice } from "@tear/host";
 import {
-  collectLabel,
+  collectInto,
   decodeDriverRequest,
   encodeChunkedFrame,
   encodeDriverReply,
   FrameReassembler,
-  MAX_COLLECT_LABELS,
   ProtocolError,
   type CollectLabel,
   type Command,
@@ -260,7 +259,7 @@ export class Driver {
     session: Session,
     commands: Command[],
     op: Op,
-    collected?: { readonly labels: CollectLabel[]; readonly seen: Set<string> },
+    labels: CollectLabel[] | null = null,
   ): CheckWorld<any, any, any> {
     const readOnly = op === "check" || op === "choices";
     const stateView = readOnly ? freezeState(structuredClone(session.state)) : session.state;
@@ -332,17 +331,9 @@ export class Driver {
         events.push({ node, name, tNs: wire.nowNs, ...(data === undefined ? {} : { data }) });
       },
       collect(tag: string, category?: string): void {
-        if (op !== "check" || collected === undefined) throw new Error("collect is only available in check");
-        const label = collectLabel(tag, category, (message) => {
+        collectInto(labels, tag, category, (message) => {
           throw new Error(message);
         });
-        const key = JSON.stringify([label.category ?? "events", label.tag]);
-        if (collected.seen.has(key)) return;
-        if (collected.labels.length >= MAX_COLLECT_LABELS) {
-          throw new Error("collect: more than 64 labels in one check");
-        }
-        collected.seen.add(key);
-        collected.labels.push(label);
       },
     };
     Object.defineProperty(world, "state", {
@@ -458,14 +449,14 @@ export class Driver {
       case "check": {
         const session = this.requireOpen();
         const commands: Command[] = [];
-        const collected = { labels: [] as CollectLabel[], seen: new Set<string>() };
-        const world = this.world(req.world, session, commands, "check", collected);
+        const labels: CollectLabel[] = [];
+        const world = this.world(req.world, session, commands, "check", labels);
         return Promise.resolve(this.target.check?.(world)).then(() => {
           this.onlyAct("check", commands);
           this.checkedState(session);
           return {
             state: session.state,
-            ...(collected.labels.length === 0 ? {} : { labels: collected.labels }),
+            ...(labels.length === 0 ? {} : { labels }),
           };
         });
       }

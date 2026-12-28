@@ -28,6 +28,7 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -710,7 +711,7 @@ impl PartialEq for Command {
 
 impl Eq for Command {}
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendWire {
     host: String,
@@ -718,7 +719,15 @@ struct SendWire {
     id: String,
 }
 
-#[derive(Serialize, Deserialize)]
+/// [`SendWire`] as a command writes it, borrowed.
+#[derive(Serialize)]
+struct SendWireRef<'a> {
+    host: &'a str,
+    action: &'a RawValue,
+    id: &'a str,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ServiceReplyWire {
     service: String,
@@ -726,7 +735,15 @@ struct ServiceReplyWire {
     part: Box<RawValue>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// [`ServiceReplyWire`] as a command writes it, borrowed.
+#[derive(Serialize)]
+struct ServiceReplyWireRef<'a> {
+    service: &'a str,
+    call: &'a str,
+    part: &'a RawValue,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommandWire {
     #[serde(
@@ -753,24 +770,19 @@ impl Serialize for Command {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(1))?;
         match self {
-            Self::Send { host, action, id } => m.serialize_entry(
-                "send",
-                &SendWire {
-                    host: host.clone(),
-                    action: action.clone(),
-                    id: id.clone(),
-                },
-            )?,
+            Self::Send { host, action, id } => {
+                m.serialize_entry("send", &SendWireRef { host, action, id })?;
+            }
             Self::ServiceReply {
                 service,
                 call,
                 part,
             } => m.serialize_entry(
                 "serviceReply",
-                &ServiceReplyWire {
-                    service: service.clone(),
-                    call: call.clone(),
-                    part: part.clone(),
+                &ServiceReplyWireRef {
+                    service,
+                    call,
+                    part,
                 },
             )?,
             Self::Env { action } => m.serialize_entry("env", action)?,
@@ -1137,7 +1149,7 @@ impl Request {
 }
 
 /// A request on the wire, fields in the order `protocol.ts` writes them.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RequestWire {
     v: u32,
@@ -1207,6 +1219,48 @@ struct RequestWire {
         skip_serializing_if = "Option::is_none"
     )]
     calls: Option<Vec<OpenCall>>,
+}
+
+/// [`RequestWire`] as [`encode_request`] writes it, borrowing the request's fields: same fields,
+/// same order.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestWireRef<'a> {
+    v: u32,
+    id: u64,
+    op: &'a str,
+    #[serde(with = "opt_dec", skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<&'a str>,
+    #[serde(with = "opt_dec", skip_serializing_if = "Option::is_none")]
+    now_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    urls: Option<&'a BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_dir: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_dir: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_dir: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bug: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deliver: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedules: Option<&'a StepSchedules>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calls: Option<&'a [OpenCall]>,
 }
 
 pub(crate) fn malformed(msg: impl Into<String>) -> ProtocolError {
@@ -1306,26 +1360,11 @@ fn check_calls(calls: &[OpenCall]) -> Result<(), ProtocolError> {
 /// Encodes a request as one line (with its newline), exactly as `encodeSystemRequest` does.
 pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> {
     check_id(id)?;
-    let mut w = RequestWire {
+    let mut w = RequestWireRef {
         v: PROTOCOL_VERSION,
         id,
-        op: req.op().to_owned(),
-        seed: None,
-        node: None,
-        now_ns: None,
-        nodes: None,
-        urls: None,
-        data_dir: None,
-        shared_dir: None,
-        record_dir: None,
-        test: None,
-        bug: None,
-        restart: None,
-        action: None,
-        deliver: None,
-        timers: None,
-        schedules: None,
-        calls: None,
+        op: req.op(),
+        ..RequestWireRef::default()
     };
     match req {
         Request::Describe => {}
@@ -1343,16 +1382,16 @@ pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> 
         } => {
             w.seed = Some(*seed);
             w.now_ns = Some(*now_ns);
-            w.nodes = Some(nodes.clone());
-            w.urls = Some(urls.clone());
-            w.data_dir = Some(data_dir.clone());
-            w.shared_dir.clone_from(shared_dir);
-            w.record_dir.clone_from(record_dir);
+            w.nodes = Some(nodes);
+            w.urls = Some(urls);
+            w.data_dir = Some(data_dir);
+            w.shared_dir = shared_dir.as_deref();
+            w.record_dir = record_dir.as_deref();
             if test.as_deref() == Some("") {
                 return Err(malformed("open request: 'test' must not be empty"));
             }
-            w.test.clone_from(test);
-            w.bug = Some(bug.clone());
+            w.test = test.as_deref();
+            w.bug = Some(bug.as_deref());
             w.restart = Some(*restart);
         }
         Request::Act {
@@ -1362,10 +1401,10 @@ pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> 
             schedules,
         } => {
             check_schedules(schedules)?;
-            w.node = Some(node.clone());
+            w.node = Some(node);
             w.now_ns = Some(*now_ns);
-            w.action = Some(action.clone());
-            w.schedules = Some(schedules.clone());
+            w.action = Some(action);
+            w.schedules = Some(schedules);
         }
         Request::Turn {
             node,
@@ -1374,27 +1413,27 @@ pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> 
             schedules,
         } => {
             check_schedules(schedules)?;
-            w.node = Some(node.clone());
+            w.node = Some(node);
             w.now_ns = Some(*now_ns);
             match body {
-                TurnBody::Deliver(m) => w.deliver = Some(m.clone()),
+                TurnBody::Deliver(m) => w.deliver = Some(m),
                 TurnBody::Timers => w.timers = Some(true),
             }
-            w.schedules = Some(schedules.clone());
+            w.schedules = Some(schedules);
         }
         Request::Settle { node, now_ns } | Request::Evict { node, now_ns } => {
-            w.node = Some(node.clone());
+            w.node = Some(node);
             w.now_ns = Some(*now_ns);
         }
         Request::Choices { now_ns, calls } => {
             check_calls(calls)?;
             w.now_ns = Some(*now_ns);
-            w.calls = Some(calls.clone());
+            w.calls = Some(calls);
         }
         Request::Check { now_ns, calls } => {
             check_calls(calls)?;
             w.now_ns = Some(*now_ns);
-            w.calls = Some(calls.clone());
+            w.calls = Some(calls);
         }
         Request::Reply {
             node,
@@ -1402,9 +1441,9 @@ pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> 
             calls,
         } => {
             check_calls(calls)?;
-            w.node = Some(node.clone());
+            w.node = Some(node);
             w.now_ns = Some(*now_ns);
-            w.calls = Some(calls.clone());
+            w.calls = Some(calls);
         }
         Request::Close => {}
     }
@@ -1748,7 +1787,7 @@ impl DoneEntry {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DoneWire {
     id: u64,
@@ -1772,20 +1811,32 @@ struct DoneWire {
     stack: Option<String>,
 }
 
+/// [`DoneWire`] as a reply writes it, borrowed.
+#[derive(Serialize)]
+struct DoneWireRef<'a> {
+    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack: Option<&'a str>,
+}
+
 impl Serialize for DoneEntry {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Result { id, result } => DoneWire {
+            Self::Result { id, result } => DoneWireRef {
                 id: *id,
-                result: Some(result.clone()),
+                result: Some(result),
                 error: None,
                 stack: None,
             },
-            Self::Error { id, error, stack } => DoneWire {
+            Self::Error { id, error, stack } => DoneWireRef {
                 id: *id,
                 result: None,
-                error: Some(error.clone()),
-                stack: stack.clone(),
+                error: Some(error),
+                stack: stack.as_deref(),
             },
         }
         .serialize(s)
@@ -1914,10 +1965,13 @@ impl Reply {
 #[derive(Default)]
 struct Timers(Vec<(String, Option<u64>)>);
 
-impl Serialize for Timers {
+/// [`Timers`] as a reply writes them, borrowed.
+struct TimersRef<'a>(&'a [(String, Option<u64>)]);
+
+impl Serialize for TimersRef<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(self.0.len()))?;
-        for (k, v) in &self.0 {
+        for (k, v) in self.0 {
             m.serialize_entry(k, &v.map(|n| n.to_string()))?;
         }
         m.end()
@@ -1951,7 +2005,7 @@ impl<'de> Deserialize<'de> for Timers {
 }
 
 /// A reply on the wire, fields in the order `protocol.ts` writes them.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReplyWire {
     v: u32,
@@ -1994,6 +2048,39 @@ struct ReplyWire {
     labels: Vec<Label>,
 }
 
+/// [`ReplyWire`] as [`encode_reply`] writes it, borrowing the reply's fields: same fields, same
+/// order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplyWireRef<'a> {
+    v: u32,
+    id: u64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a ReplyError>,
+    idle: bool,
+    out: &'a [Box<RawValue>],
+    #[serde(with = "req_opt_dec")]
+    next_timer_ns: Option<u64>,
+    timers: TimersRef<'a>,
+    events: &'a [Event],
+    done: &'a [DoneEntry],
+    decisions: &'a StreamDecisions,
+    nodes: &'a [NodeInfo],
+    #[serde(skip_serializing_if = "<[Command]>::is_empty")]
+    commands: &'a [Command],
+    #[serde(with = "opt_dec", skip_serializing_if = "Option::is_none")]
+    now_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "<[Label]>::is_empty")]
+    labels: &'a [Label],
+}
+
 /// Encodes a reply as one line (with its newline), exactly as `encodeSystemReply` does.
 pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, ProtocolError> {
     check_id(reply.id)?;
@@ -2007,14 +2094,14 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, ProtocolError> {
     }
     let (ok, result, pending, error) = match &reply.outcome {
         ReplyOutcome::Plain => (true, None, None, None),
-        ReplyOutcome::Result(r) => (true, Some(r.clone()), None, None),
+        ReplyOutcome::Result(r) => (true, Some(&**r), None, None),
         ReplyOutcome::Pending => (true, None, Some(true), None),
         ReplyOutcome::Failed(e) => {
             check_reply_error(e)?;
-            (false, None, None, Some(e.clone()))
+            (false, None, None, Some(e))
         }
     };
-    let w = ReplyWire {
+    let w = ReplyWireRef {
         v: PROTOCOL_VERSION,
         id: reply.id,
         ok,
@@ -2022,17 +2109,17 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, ProtocolError> {
         pending,
         error,
         idle: true,
-        out: reply.out.clone(),
+        out: &reply.out,
         next_timer_ns: reply.next_timer_ns,
-        timers: Timers(reply.timers.clone()),
-        events: reply.events.clone(),
-        done: reply.done.clone(),
-        decisions: reply.decisions.clone(),
-        nodes: reply.nodes.clone(),
-        commands: reply.commands.clone(),
+        timers: TimersRef(&reply.timers),
+        events: &reply.events,
+        done: &reply.done,
+        decisions: &reply.decisions,
+        nodes: &reply.nodes,
+        commands: &reply.commands,
         now_ns: reply.now_ns,
-        state: reply.state.clone(),
-        labels: reply.labels.clone(),
+        state: reply.state.as_deref(),
+        labels: &reply.labels,
     };
     let mut line = serde_json::to_vec(&w).map_err(|e| malformed(e.to_string()))?;
     line.push(b'\n');
@@ -2190,6 +2277,32 @@ pub fn encode_chunked_frame(
     if frame.len() <= limits.max_frame_bytes {
         return Ok(vec![frame.to_vec()]);
     }
+    chunk_lines(frame, stream_id, limits)
+}
+
+/// The lines [`encode_chunked_frame`] writes, without copying a frame that fits: that frame,
+/// borrowed or owned as it was given, is the only line.
+pub fn frame_lines<'a>(
+    frame: impl Into<Cow<'a, [u8]>>,
+    stream_id: u64,
+    limits: Limits,
+) -> Result<Vec<Cow<'a, [u8]>>, ProtocolError> {
+    let frame = frame.into();
+    if frame.len() <= limits.max_frame_bytes {
+        return Ok(vec![frame]);
+    }
+    Ok(chunk_lines(&frame, stream_id, limits)?
+        .into_iter()
+        .map(Cow::Owned)
+        .collect())
+}
+
+/// Splits a frame past `limits.max_frame_bytes` into chunk lines.
+fn chunk_lines(
+    frame: &[u8],
+    stream_id: u64,
+    limits: Limits,
+) -> Result<Vec<Vec<u8>>, ProtocolError> {
     // Conservative envelope overhead: {"v":4,"chunk":{"id":"<20d>","seq":<10d>,"total":<10d>,"data":""}}
 
     const OVERHEAD: usize = 128;
@@ -3442,6 +3555,93 @@ mod tests {
         );
         assert!(decode_reply(bad.as_bytes(), Limits::default()).is_err());
     }
+
+    #[test]
+    fn unknown_fields_in_schedules_and_decision_logs_are_refused() {
+        // Every stream, and every object a schedule or a decision log is made of: an extra key is
+        // a malformed frame, as it is in the rest of the frame and in the TypeScript, Swift and
+        // Kotlin decoders. The same frame without it decodes.
+        let act = |schedule: &str| {
+            format!(
+                r#"{{"v":4,"id":1,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{schedule}}}"#
+            )
+        };
+        let reply = |decisions: &str| {
+            format!(
+                r#"{{"v":4,"id":1,"ok":true,"idle":true,"out":[],"nextTimerNs":null,"timers":{{}},"events":[],"done":[],"decisions":{decisions},"nodes":[]}}"#
+            )
+        };
+        let empty = r#"{"decisions":[],"forced":0}"#;
+        for stream in ["platform", "runtime", "db"] {
+            for (good, bad) in [
+                (
+                    r#"{"strategy":"pct","seed":"9","depth":3}"#,
+                    r#"{"strategy":"pct","seed":"9","dpeth":3}"#,
+                ),
+                (
+                    r#"{"strategy":"random","seed":"9"}"#,
+                    r#"{"strategy":"random","seed":"9","replay":[]}"#,
+                ),
+                (
+                    r#"{"replay":[{"at":0,"pick":1}],"calls":2}"#,
+                    r#"{"replay":[{"at":0,"pick":1}],"calls":2,"seed":"9"}"#,
+                ),
+                (
+                    r#"{"replay":[{"at":0,"pick":1,"among":["a","b"],"nth":1}]}"#,
+                    r#"{"replay":[{"at":0,"pick":1,"among":["a","b"],"nth":1,"label":"a"}]}"#,
+                ),
+            ] {
+                let good = act(&format!(r#"{{"{stream}":{good}}}"#));
+                decode_request(good.as_bytes(), Limits::default())
+                    .unwrap_or_else(|e| panic!("{good}: {e}"));
+                let bad = act(&format!(r#"{{"{stream}":{bad}}}"#));
+                assert!(
+                    decode_request(bad.as_bytes(), Limits::default()).is_err(),
+                    "{bad}"
+                );
+                // A turn carries the same schedules.
+                let turn = bad
+                    .replace(r#""op":"act""#, r#""op":"turn""#)
+                    .replace(r#""action":null"#, r#""timers":true"#);
+                assert!(
+                    decode_request(turn.as_bytes(), Limits::default()).is_err(),
+                    "{turn}"
+                );
+                let turn = good
+                    .replace(r#""op":"act""#, r#""op":"turn""#)
+                    .replace(r#""action":null"#, r#""timers":true"#);
+                decode_request(turn.as_bytes(), Limits::default())
+                    .unwrap_or_else(|e| panic!("{turn}: {e}"));
+            }
+            for (good, bad, field) in [
+                (
+                    r#"{"decisions":[{"pick":1,"runnable":["1","2"]}],"labels":{"1":"a"},"forced":0}"#,
+                    r#"{"decisions":[{"pick":1,"runnable":["1","2"]}],"lables":{"1":"a"},"forced":0}"#,
+                    "lables",
+                ),
+                (
+                    r#"{"decisions":[{"pick":1,"runnable":["1","2"]}],"forced":0}"#,
+                    r#"{"decisions":[{"pick":1,"runnable":["1","2"],"label":"b"}],"forced":0}"#,
+                    "label",
+                ),
+            ] {
+                let logs = |log: &str| match stream {
+                    "platform" => format!(r#"{{"platform":{log},"runtime":{empty}}}"#),
+                    "runtime" => format!(r#"{{"platform":{empty},"runtime":{log}}}"#),
+                    _ => format!(r#"{{"platform":{empty},"runtime":{empty},"db":{log}}}"#),
+                };
+                let good = reply(&logs(good));
+                decode_reply(good.as_bytes(), Limits::default())
+                    .unwrap_or_else(|e| panic!("{good}: {e}"));
+                let bad = reply(&logs(bad));
+                let err = decode_reply(bad.as_bytes(), Limits::default())
+                    .expect_err(&bad)
+                    .to_string();
+                assert!(err.contains(field), "{bad}: {err}");
+            }
+        }
+    }
+
     #[test]
     fn requests_the_typescript_host_would_refuse_are_refused() {
         let zero = Request::Turn {

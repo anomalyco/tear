@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import { effectHost } from "../../src/effect/index.ts";
 import type { Message, SystemReply, TearEffectLayers } from "../../src/system/index.ts";
-import { NODE, NODE_IMPORTS, T, URLS, json, nodeImports, spawnNodeHost } from "./helpers.ts";
+import { NODE, NODE_IMPORTS, T, URLS, json, msg, nodeImports, spawnNodeHost } from "./helpers.ts";
 
 const FIX = join(import.meta.dir, "fixtures", "node");
 const SHELL_URLS = { ...URLS, shell: "http://shell.tear.test" };
@@ -85,6 +85,44 @@ describe("a js({ engine: \"node\" }) host process", () => {
     await h.exit();
   });
 
+  test("timer callbacks and AbortSignal.timeout's listeners run in the async context the timer was set in", async () => {
+    const h = probes();
+    okay(await h.open());
+    okay(await h.act({ probe: "async context" }));
+    okay(await h.timers(T + 5_000_000n));
+    // As on real Node, the abort listener gets the context the signal was made in, not its own.
+    expect(json(okay(await h.send({ op: "settle", node: "solo", nowNs: T + 5_000_000n })).result)).toEqual([["immediate", "set"], ["timeout", "set"], ["abort", "made"], ["after abort", "made"]]);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("a MessagePort's listeners run in the async context its channel was made in", async () => {
+    const h = probes();
+    okay(await h.open());
+    // As on real Node: not the context they were added in, nor the one the message was posted in.
+    expect(json(okay(await h.act({ probe: "port context" })).result)).toEqual([
+      ["port1", "made"],
+      ["made in none", null],
+      ["port2", "made"],
+      ["after port2", "made"],
+      ["port2", "made"],
+      ["after port2", "made"],
+    ]);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("transferring a stream through a MessagePort fails the node: its chunks would arrive in no fixed order", async () => {
+    const h = probes();
+    okay(await h.open());
+    const r = await h.act({ probe: "stream transfer" });
+    expect(r.ok ? r : [r.error.kind, r.error.message]).toEqual(["unhooked-traffic", expect.stringContaining("MessagePort.postMessage() to a transferred ReadableStream")]);
+    await h.close();
+    await h.exit();
+  });
+
   test("node:fs and node:fs/promises are local I/O, util.promisify(fs.read) included", async () => {
     const h = probes();
     okay(await h.open());
@@ -93,6 +131,40 @@ describe("a js({ engine: \"node\" }) host process", () => {
     await h.exit();
     expect(await h.stderr).toBe("");
   });
+
+  test("--schedule holds fs.openAsBlob and its blobs' reads, and picks their order", async () => {
+    const h = probes();
+    const orders = new Set<string>();
+    for (let seed = 1n; seed <= 12n; seed++) {
+      okay(await h.open());
+      const r = okay(await h.send({ op: "act", node: "solo", nowNs: T, action: { probe: "blob reads" }, schedules: { runtime: { strategy: "random", seed } } }));
+      expect([...(r.result as string[])].sort()).toEqual(["file: kept", "made: kept!", "slice: ept"]);
+      orders.add(String(r.result));
+      const labels = Object.values(r.decisions["runtime"]!.labels ?? {});
+      for (const op of ["fs.openAsBlob", "fs.openAsBlob.text"]) expect(labels.filter((l) => l.startsWith(`${op}:note.txt@probe-app.ts:`)).length).toBeGreaterThan(1);
+      okay(await h.close());
+    }
+    expect(orders.size).toBeGreaterThan(1);
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("--schedule keeps each port's messages and the immediates in order", async () => {
+    const h = probes();
+    const orders = new Set<string>();
+    for (let seed = 1n; seed <= 50n; seed++) {
+      okay(await h.open());
+      const r = okay(await h.send({ op: "act", node: "solo", nowNs: T, action: { probe: "fifo" }, schedules: { runtime: { strategy: "random", seed } } }));
+      const got = r.result as string[];
+      expect(got.filter((s) => s.startsWith("p"))).toEqual(["p1", "p2", "p3"]);
+      expect(got.filter((s) => s.startsWith("i"))).toEqual(["i1", "i2", "i3"]);
+      orders.add(got.join(" "));
+      okay(await h.close());
+    }
+    expect(orders.size).toBeGreaterThan(1);
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  }, 60_000);
 
   test("fetch with a ReadableStream body (duplex: \"half\") goes out through the switch", async () => {
     const h = probes();
@@ -114,6 +186,148 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(r.out.map((m) => `${m.kind} ${m.to} ${(m as { url?: string }).url}`)).toEqual(["ws-open server ws://server.tear.test/live"]);
     okay(await h.close());
     await h.exit();
+  });
+
+  test("global WebSocket on Node defaults to blob (matching real Node) and supports arraybuffer/nodebuffer", async () => {
+    const native = Bun.spawnSync({
+      cmd: [
+        NODE,
+        "-e",
+        [
+          'const http = require("node:http");',
+          'const crypto = require("node:crypto");',
+          "const srv = http.createServer();",
+          'srv.on("upgrade", (req, sock) => {',
+          '  const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");',
+          '  sock.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n");',
+          "  sock.write(Buffer.from([0x82, 0x02, 7, 8]));",
+          "});",
+          'srv.listen(0, "127.0.0.1", () => {',
+          '  const ws = new WebSocket("ws://127.0.0.1:" + srv.address().port + "/bin");',
+          "  const initialBinaryType = ws.binaryType;",
+          '  let earlyError = "";',
+          '  try { ws.send("early"); } catch (err) { earlyError = `${err instanceof DOMException}:${err.name}`; }',
+          '  ws.addEventListener("message", async (ev) => {',
+          "    const isBlob = ev.data instanceof Blob;",
+          "    const bytes = isBlob ? [...new Uint8Array(await ev.data.arrayBuffer())] : [];",
+          "    console.log(JSON.stringify({ initialBinaryType, earlyError, isBlob, bytes }));",
+          "    process.exit(0);",
+          "  });",
+          "});",
+        ].join("\n"),
+      ],
+      timeout: 4_000,
+    });
+    if (!native.success) throw new Error(`Native Node WebSocket probe failed (${native.exitCode}): ${native.stderr.toString()}`);
+    const realNode = JSON.parse(native.stdout.toString()) as {
+      initialBinaryType: string;
+      earlyError: string;
+      isBlob: boolean;
+      bytes: number[];
+    };
+
+    expect(realNode).toEqual({
+      initialBinaryType: "blob",
+      earlyError: "true:InvalidStateError",
+      isBlob: true,
+      bytes: [7, 8],
+    });
+
+    const h = probes();
+    okay(await h.open());
+    const init = okay(await h.act({ probe: "ws global" }));
+    expect(init.result).toEqual({
+      initialBinaryType: realNode.initialBinaryType,
+      earlyError: realNode.earlyError,
+      isWebSocket: true,
+    });
+    const openMsg = init.out[0] as Message;
+    okay(await h.deliver({ conn: openMsg.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    okay(await h.deliver({ conn: openMsg.conn, from: "server", to: "solo", kind: "ws-message", body: { text: "hello" } }));
+    okay(await h.deliver({ conn: openMsg.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([7, 8]).toString("base64") } }));
+    expect(okay(await h.settle()).result).toEqual([
+      ["text", "hello"],
+      ["blob", [7, 8]],
+    ]);
+
+    const h2 = probes();
+    okay(await h2.open());
+    const m = okay(await h2.act({ probe: "ws global mode" }));
+    const [abOpen, bufOpen] = m.out as [Message, Message];
+    const abReply = okay(await h2.deliver({ conn: abOpen.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    const bufReply = okay(await h2.deliver({ conn: bufOpen.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    expect(json(abReply.out)).toEqual([
+      { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { text: "hi" } },
+      { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([1, 2]).toString("base64") } },
+      { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([3, 4]).toString("base64") } },
+    ]);
+    expect(bufReply.out).toHaveLength(3);
+    okay(await h2.deliver({ conn: abOpen.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([11, 12]).toString("base64") } }));
+    okay(await h2.deliver({ conn: bufOpen.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([13, 14]).toString("base64") } }));
+    expect(okay(await h2.settle()).result).toEqual([
+      ["ab:blob-send", "TypeError"],
+      ["buf:blob-send", "TypeError"],
+      ["ab:recv", "arraybuffer", [11, 12]],
+      ["buf:recv", "buffer", [13, 14]],
+    ]);
+
+    okay(await h.close());
+    okay(await h2.close());
+    await h.exit();
+    await h2.exit();
+  });
+
+  test("ws client and server API on Node match ws: DOM events, nodebuffer default, Error on early send, and IncomingMessage", async () => {
+    const h = probes();
+    okay(await h.open());
+    const init = okay(await h.act({ probe: "ws api" }));
+    expect(init.result).toEqual({
+      binaryType: "nodebuffer",
+      earlyError: "false:Error:WebSocket is not open: readyState 0 (CONNECTING)",
+    });
+    const conn = init.out[0]!.conn;
+    okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-message", body: { text: "hi" } }));
+    okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([9, 10]).toString("base64") } }));
+    okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-close", code: 1000, reason: "done" }));
+    expect(okay(await h.settle()).result).toEqual([
+      ["ael:open", "open", true],
+      ["onopen", "open", true],
+      ["ael:message", "string", false, "hi"],
+      ["on:message", true, false, [104, 105]],
+      ["onmessage", "string", false],
+      ["ael:message", "object", true, [9, 10]],
+      ["on:message", true, true, [9, 10]],
+      ["onmessage", "object", true],
+      ["onclose", 1000, "done", true],
+    ]);
+    okay(await h.close());
+    await h.exit();
+
+    const srv = probes();
+    okay(await srv.open());
+    okay(await srv.act({ probe: "ws server" }));
+    okay(await srv.deliver({ conn: "peer/0", from: "client", to: "solo", kind: "ws-open", url: "ws://solo.tear.test/api?token=xyz", protocols: [] }));
+    okay(await srv.deliver({ conn: "peer/0", from: "client", to: "solo", kind: "ws-message", body: { text: "hey" } }));
+    expect(okay(await srv.settle()).result).toEqual([
+      [
+        "req",
+        {
+          isReadable: true,
+          isRequest: false,
+          url: "/api?token=xyz",
+          host: "solo.tear.test",
+          remoteAddress: "127.0.0.1",
+          encrypted: false,
+          connectionMatchesSocket: true,
+          complete: true,
+          httpVersion: "1.1",
+        },
+      ],
+      ["srv:onmessage", "string", "hey"],
+    ]);
+    okay(await srv.close());
+    await srv.exit();
   });
 
   test("node:child_process spawn goes to the spawn service through the switch", async () => {
@@ -591,4 +805,111 @@ console.log(JSON.stringify(out));
       dts: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING",
     });
   });
+});
+
+describe("an Effect HTTP server on Node under pure effectHost()", () => {
+  function httpEffectHost(mixed = false) {
+    const dir = outside();
+    const src = join(import.meta.dir, "..", "..", "src");
+    writeFileSync(
+      join(dir, "host.ts"),
+      [
+        'import { Blob as NodeBlob } from "node:buffer";',
+        'import { openAsBlob, writeFileSync } from "node:fs";',
+        'import { Effect, Layer } from "effect";',
+        'import { HttpRouter, HttpServerResponse } from "effect/http";',
+        `import { effect, effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
+        "const log: string[] = [];",
+        'writeFileSync("big.txt", "x".repeat(1_000_000));',
+        "const blob = (use: (b: Blob) => BodyInit) => Effect.promise(async () => HttpServerResponse.raw(new Response(use(await openAsBlob(\"big.txt\")))));",
+        "const form = (b: Blob) => {",
+        "  const data = new FormData();",
+        '  data.append("file", b);',
+        "  return data;",
+        "};",
+        "const Routes = Layer.mergeAll(",
+        '  HttpRouter.add("GET", "/plain", HttpServerResponse.text("hi")),',
+        '  HttpRouter.add("GET", "/blob", blob((b) => b)),',
+        '  HttpRouter.add("GET", "/slice", blob((b) => b.slice(0, 500_000))),',
+        '  HttpRouter.add("GET", "/tee", blob((b) => b.stream().tee()[0])),',
+        '  HttpRouter.add("GET", "/new-blob", blob((b) => new Blob(new Set([b, "end"])))),',
+        '  HttpRouter.add("GET", "/node-blob", blob((b) => new NodeBlob([b]) as Blob)),',
+        '  HttpRouter.add("GET", "/new-file", blob((b) => new Blob([new File([b], "big.txt")]))),',
+        '  HttpRouter.add("GET", "/form", blob((b) => form(b))),',
+        '  HttpRouter.add("GET", "/clone", blob((b) => structuredClone(new Blob([b])))),',
+        '  HttpRouter.add("GET", "/clone-nested", blob((b) => structuredClone({ files: [new File([b], "big.txt")] }).files[0]!)),',
+        '  HttpRouter.add("GET", "/constructor", blob((b) => new (b.constructor as typeof Blob)([b]))),',
+        '  HttpRouter.add("GET", "/slice-constructor", blob((b) => new (b.slice(1).constructor as typeof Blob)([b]))),',
+        '  HttpRouter.add("GET", "/hang", Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void log.push("interrupted"))))),',
+        '  HttpRouter.add("GET", "/weak", Effect.sync(() => HttpServerResponse.text(typeof new WeakRef({}).deref()))),',
+        ");",
+        "const App = HttpRouter.serve(Routes, { disableLogger: true, disableListenLog: true });",
+        "await effectHost({",
+        '  engine: "node",',
+        mixed ? "  runtime: effect({ patchBuiltins: true })," : "",
+        "  layer: (tear) => App.pipe(Layer.provide(tear.httpServer), Layer.provideMerge(tear.runtime)),",
+        "  observe: () => Effect.succeed(log),",
+        "}).serve();",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(dir, "node_modules"), { recursive: true });
+    symlinkSync(join(import.meta.dir, "..", "..", "node_modules", "effect"), join(dir, "node_modules", "effect"));
+    const imports = [...NODE_IMPORTS.slice(0, 5), "--import", pathToFileURL(join(src, "system", "preload-builtins.ts")).href];
+    return nodeHost(join(dir, "host.ts"), [], dir, imports);
+  }
+  const get = (conn: string, path: string) => msg.request(conn, "client", "solo", "GET", `http://solo.tear.test${path}`);
+
+  test("answers a request", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    expect(okay(await h.deliver(get("c1", "/plain"))).out).toMatchObject([{ kind: "response", status: 200, body: { text: "hi" } }]);
+    okay(await h.close());
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
+
+  test("answers a file's Blob whole: its reads are local I/O", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    const whole = { "/blob": 1_000_000, "/slice": 500_000, "/tee": 1_000_000, "/new-blob": 1_000_003, "/node-blob": 1_000_000, "/new-file": 1_000_000 };
+    for (const [path, size] of Object.entries(whole)) {
+      const { out } = okay(await h.deliver(get(`c${path}`, path)));
+      expect(out.map((m) => [m.kind, (m as { body?: { text: string } }).body?.text.length]), path).toEqual([["response", size]]);
+    }
+    okay(await h.close());
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
+
+  for (const path of ["/clone", "/clone-nested", "/constructor", "/slice-constructor", "/form"]) {
+    test(`answers a copy of a file's Blob whole: ${path}`, async () => {
+      // Pure `effect()` refuses the random boundary of a `FormData` body.
+      const h = httpEffectHost(path === "/form");
+      okay(await h.open());
+      const { out } = okay(await h.deliver(get("c1", path)));
+      expect(out.map((m) => m.kind)).toEqual(["response"]);
+      expect((out[0] as { body: { text: string } }).body.text).toContain("x".repeat(1_000_000));
+      okay(await h.close());
+      expect(await h.exit()).toBe(0);
+    }, 30_000);
+  }
+
+  test("interrupts the handler when the client disconnects", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    expect(okay(await h.deliver(get("c1", "/hang"))).out).toEqual([]);
+    okay(await h.deliver(msg.reset("c1", "client", "solo")));
+    expect(okay(await h.settle()).result).toEqual(["interrupted"]);
+    okay(await h.close());
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
+
+  test("still watches the app's own WeakRef", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    const r = await h.deliver(get("c1", "/weak"));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/^new WeakRef\(\) called directly at .*host\.ts:/);
+    await h.close();
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
 });

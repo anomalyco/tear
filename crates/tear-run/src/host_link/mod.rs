@@ -21,6 +21,7 @@ use crate::schedule_channel::HostScheduleChannel;
 use crate::services::NativeServices;
 use serde_json::value::RawValue;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read};
@@ -39,9 +40,8 @@ use tear_mbt_core::tape::HOST_NODE;
 use tear_mbt_core::test::ReplyPart;
 use tear_protocol::{
     check_reply_labels, decode_choices_result, decode_describe_result, decode_reassembled_reply,
-    encode_chunked_frame, encode_request, ErrorKind, Event, FailureWire, FrameReassembler, Limits,
-    OpenCall, Reply as WireReply, ReplyError, ReplyOutcome, Request, StepSchedules, TestInfo,
-    TurnBody,
+    encode_request, frame_lines, ErrorKind, Event, FailureWire, FrameReassembler, Limits, OpenCall,
+    Reply as WireReply, ReplyError, ReplyOutcome, Request, StepSchedules, TestInfo, TurnBody,
 };
 
 thread_local! {
@@ -585,8 +585,11 @@ impl<L: HostLink> LinkHost<L> {
     fn encode(&self, id: u64, req: &Request) -> Result<Vec<Vec<u8>>, HostError> {
         let frame =
             encode_request(id, req).map_err(|e| self.error(req.op(), id, &e.to_string()))?;
-        encode_chunked_frame(&frame, id, self.limits)
-            .map_err(|e| self.error(req.op(), id, &e.to_string()))
+        Ok(frame_lines(frame, id, self.limits)
+            .map_err(|e| self.error(req.op(), id, &e.to_string()))?
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect())
     }
 
     /// Reads one reply, keeping what every reply carries (the host's clock and its runtime and

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import nodeCrypto from "node:crypto";
 import fs from "node:fs";
@@ -305,6 +306,17 @@ describe("DstController lifecycle & DstHandle", () => {
     });
     expect(timerOrder).toEqual(["inner1", "inner2", "outer2", "outer1"]);
 
+    // A timer set before withSchedule() and fired inside it belongs to that scope, so it can nest another.
+    let nested: Promise<string> | undefined;
+    setTimeout(() => {
+      nested = dst.withSchedule({ replay: [] }, () => "nested");
+      nested.catch(() => {});
+    }, 50);
+    await dst.withSchedule({ replay: [] }, async () => {
+      await dst.advanceMs(50);
+      expect(await nested).toBe("nested");
+    });
+
     // Timerless advanceMs() racing with gated fsp.readFile() must not deadlock (endMove re-kicks ambient pump),
     // and chained ops arriving mid-step serialize cleanly without overlapping stepNext().
     const raceResult = await dst.withSchedule({ replay: [] }, async () => {
@@ -411,6 +423,27 @@ describe("DstController lifecycle & DstHandle", () => {
     srv.close();
     await controller._endTest();
   });
+});
+
+test("a MessagePort's listeners run in no async context on Bun, whoever posted the message", async () => {
+  const controller = initDstWorker({ suiteSeed: 1n });
+  controller._beginTest({ file: "port.test.ts", fullName: "port context" });
+  const store = new AsyncLocalStorage<string>();
+  const heard: unknown[] = [];
+  const { port1, port2 } = store.run("made", () => new MessageChannel());
+  store.run("listening", () => {
+    port2.onmessage = () => {
+      heard.push(store.getStore());
+      store.enterWith("entered");
+    };
+  });
+  store.run("posting", () => {
+    port1.postMessage(1);
+    port1.postMessage(2);
+  });
+  await new Promise((r) => setImmediate(r));
+  await controller._endTest();
+  expect(heard).toEqual([undefined, undefined]);
 });
 
 describe("attachRealm across vm.Context realms", () => {

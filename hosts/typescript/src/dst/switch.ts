@@ -501,11 +501,12 @@ function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
   for (let eol = buf.indexOf("\r\n", pos); eol !== -1; eol = buf.indexOf("\r\n", pos)) {
     let sizeText: string;
     try {
-      sizeText = new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(pos, eol));
+      sizeText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf.subarray(pos, eol));
     } catch {
       throw new Error("bad chunk size");
     }
-    const hex = sizeText.split(";")[0]!.trim();
+    // As Rust's `str::trim`, which keeps a byte order mark that JavaScript's removes.
+    const hex = sizeText.split(";")[0]!.replace(/^[^\S\uFEFF]+|[^\S\uFEFF]+$/g, "");
     // As Rust's `usize::from_str_radix`: hex digits, with an optional leading `+`.
     const size = /^\+?[0-9a-fA-F]+$/.test(hex) ? Number.parseInt(hex, 16) : Number.NaN;
     if (!Number.isSafeInteger(size)) throw new Error(`bad chunk size ${JSON.stringify(sizeText)}`);
@@ -737,6 +738,11 @@ export class ReplaySwitch {
 
   private isHeld(from: string, to: string): boolean {
     return this.held.some((h) => globMatch(h.from, from) && globMatch(h.to, to));
+  }
+
+  /** Whether a held link keeps a message waiting. */
+  holdsMessages(): boolean {
+    return [...this.queues.values()].some((q) => q.length > 0 && this.isHeld(q[0]!.msg.from, q[0]!.msg.to));
   }
 
   hold(from: string, to: string): void {

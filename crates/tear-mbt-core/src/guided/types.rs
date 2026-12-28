@@ -492,6 +492,9 @@ pub struct GuidedReport {
     /// The issue tracking each masked bug, when its test gave one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub masked_issues: BTreeMap<Name, String>,
+    /// In a replay, the step a masked known bug ended; None if none did, or if it fired at boot.
+    #[serde(skip)]
+    pub masked_step: Option<usize>,
     pub failure: Option<GuidedFailure>,
     pub failures: Vec<GuidedFailure>,
     pub secondary_failures: Vec<GuidedFailure>,

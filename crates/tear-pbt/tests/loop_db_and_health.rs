@@ -98,6 +98,55 @@ fn invalid_utf8_lines_are_skipped_and_save_keeps_later_entries() {
 }
 
 #[test]
+fn rewriting_a_shared_file_keeps_other_tests_lines_as_they_are() {
+    let (a, b) = ("suite::case", "suite_case");
+    let entry = |value: u64| FailureDbEntry {
+        v: 1,
+        test_id: a.to_owned(),
+        origin: FailureOrigin::plain_assertion(),
+        token: encode_token(
+            3,
+            &PlainTape::new(vec![ChoiceAtom::new(value, 1001, 0)], Vec::new()),
+        ),
+        flaky: false,
+        recorded_at: String::new(),
+    };
+    // What TypeScript saves for one test id in two files, with fields a FailureDbEntry doesn't have.
+    let line = |file: &str| {
+        format!(
+            r#"{{"v":1,"testId":"{b}","testFile":"{file}","describePath":["suite"],"origin":{{"property":"default","operator":"assertion","verdict":"assertionFailed"}},"token":"{}","flaky":false,"recordedAt":""}}"#,
+            entry(5).token
+        )
+    };
+    // A git checkout on Windows can end lines in CRLF, and an edited file can be indented.
+    let others = [line("a.test.ts"), format!("  {}\t\r", line("b.test.ts"))];
+
+    let fdir = temp_failure_dir("db-foreign-lines");
+    std::fs::create_dir_all(&fdir).unwrap();
+    let path = failure_file_path(&fdir, a);
+    std::fs::write(&path, format!("{}\n{}\n", others[0], others[1])).unwrap();
+    let saved = || -> Vec<String> {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.strip_suffix('\n').expect("a final newline");
+        text.split('\n').map(str::to_owned).collect()
+    };
+    let own = |value: u64| serde_json::to_string(&entry(value)).unwrap();
+
+    let mut store = FileStore { dir: fdir.clone() };
+    store.save(a, &[entry(9)]);
+    assert_eq!(saved(), [own(9), others[0].clone(), others[1].clone()]);
+    store.merge(a, &[entry(4)], &Default::default());
+    assert_eq!(saved(), [own(4), others[0].clone(), others[1].clone()]);
+    assert!(store.prune(a, &[entry(4).token].into()));
+    assert_eq!(saved(), others);
+    store.save(a, &[entry(9)]);
+    store.save(a, &[]);
+    assert_eq!(saved(), others);
+
+    let _ = std::fs::remove_dir_all(&fdir);
+}
+
+#[test]
 fn sanitize_test_id_handles_special_chars_and_long_names() {
     assert_eq!(sanitize_test_id("  foo::bar / baz!! "), "foo_bar_baz");
     let long = "a".repeat(140);

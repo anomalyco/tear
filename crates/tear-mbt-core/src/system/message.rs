@@ -224,6 +224,14 @@ pub enum MessageKind {
     WsMessage {
         body: Body,
     },
+    WsPing {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<Body>,
+    },
+    WsPong {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<Body>,
+    },
     WsClose {
         #[serde(default)]
         code: u16,
@@ -266,6 +274,8 @@ impl MessageKind {
             Self::WsOpen { .. } => "ws-open",
             Self::WsAccept { .. } => "ws-accept",
             Self::WsMessage { .. } => "ws-message",
+            Self::WsPing { .. } => "ws-ping",
+            Self::WsPong { .. } => "ws-pong",
             Self::WsClose { .. } => "ws-close",
             Self::Call { .. } => "call",
             Self::CallReturn { .. } => "call-return",
@@ -308,6 +318,11 @@ impl MessageKind {
                 result: None,
                 error: None,
             } => Err("a call-return has exactly one of result and error"),
+            Self::WsPing { body: Some(body) } | Self::WsPong { body: Some(body) }
+                if body.to_bytes().len() > 125 =>
+            {
+                Err("a ws-ping or ws-pong body is at most 125 bytes")
+            }
             _ => Ok(()),
         }
     }
@@ -320,6 +335,9 @@ impl MessageKind {
             }
             Self::Chunk { body } | Self::WsMessage { body } | Self::Enqueue { body, .. } => {
                 body.json_payloads()
+            }
+            Self::WsPing { body } | Self::WsPong { body } => {
+                body.iter().flat_map(Body::json_payloads).collect()
             }
             Self::Call { args, .. } => vec![args.clone()],
             Self::CallReturn { result, .. } => result.iter().cloned().collect(),
@@ -811,6 +829,14 @@ mod wire_tests {
             json!({ "conn": "a/5", "from": "a", "to": "b", "kind": "ws-open", "url": "ws://b/", "protocols": [], "cf": true }),
         );
         assert_eq!(ws_cf["cf"], json!(true));
+        let ws_ping = wire(
+            json!({ "conn": "a/6", "from": "a", "to": "b", "kind": "ws-ping" }),
+        );
+        assert!(ws_ping.get("body").is_none(), "{ws_ping}");
+        let ws_pong = wire(
+            json!({ "conn": "a/6", "from": "b", "to": "a", "kind": "ws-pong", "body": { "text": "nonce" } }),
+        );
+        assert_eq!(ws_pong["body"], json!({ "text": "nonce" }));
         for bad in [
             json!({ "conn": "a/3", "from": "b", "to": "a", "kind": "call-return" }),
             json!({ "conn": "a/3", "from": "b", "to": "a", "kind": "call-return", "result": 1, "error": "x" }),
@@ -838,6 +864,12 @@ mod strict_tests {
         ));
         assert!(ok(
             json!({ "conn": "a/1", "from": "b", "to": "a", "kind": "response", "status": 100, "stream": true })
+        ));
+        assert!(ok(
+            json!({ "conn": "a/1", "from": "a", "to": "b", "kind": "ws-ping", "body": { "text": "x".repeat(125) } })
+        ));
+        assert!(!ok(
+            json!({ "conn": "a/1", "from": "a", "to": "b", "kind": "ws-ping", "body": { "text": "x".repeat(126) } })
         ));
         for status in [0, 99, 600, 999] {
             assert!(

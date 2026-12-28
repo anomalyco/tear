@@ -54,6 +54,12 @@ const messages: Message[] = [
   { ...base, kind: "ws-accept", protocol: null },
   { ...base, kind: "ws-message", body: { text: "hello" } },
   { ...base, kind: "ws-message", body: { bytes: "3q2+7w==" } },
+  { ...base, kind: "ws-ping" },
+  { ...base, kind: "ws-ping", body: { text: "nonce" } },
+  { ...base, kind: "ws-ping", body: { text: "" } },
+  { ...base, kind: "ws-pong" },
+  { ...base, kind: "ws-pong", body: { bytes: "3q2+7w==" } },
+  { ...base, kind: "ws-pong", body: { bytes: "" } },
   { ...base, kind: "ws-close", code: 1006, reason: "cut" },
   { ...base, kind: "call", target: "do:Inventory/concert-42", method: "hold", args: [1, { seat: "A1" }] },
   { ...base, kind: "call-return", result: { held: true } },
@@ -120,8 +126,22 @@ describe("system protocol messages", () => {
       [{ conn: "c", from: "a", to: "b", kind: "call-return", result: 1, error: "x" }, /exactly one/],
       [{ conn: "c", from: "a", to: "b", kind: "call-return" }, /exactly one/],
       [{ conn: "c", from: "a", to: "b", kind: "ws-close", code: 1006 }, /missing field 'reason'/],
+      [{ conn: "c", from: "a", to: "b", kind: "ws-ping", body: { text: "x".repeat(126) } }, /at most 125 bytes/],
+      [{ conn: "c", from: "a", to: "b", kind: "ws-pong", body: { bytes: Buffer.alloc(126).toString("base64") } }, /at most 125 bytes/],
     ];
     for (const [value, match] of bad) expect(() => decodeMessage(value)).toThrow(match);
+    expect(() =>
+      decodeMessage({ conn: "c", from: "a", to: "b", kind: "ws-ping", body: { text: "é".repeat(63) } }),
+    ).toThrow(/at most 125 bytes/);
+    expect(() =>
+      decodeMessage({ conn: "c", from: "a", to: "b", kind: "ws-ping", body: { text: "é".repeat(62) + "a" } }),
+    ).not.toThrow();
+    expect(() =>
+      messageToJson({ conn: "c", from: "a", to: "b", kind: "ws-ping", body: { text: "x".repeat(126) } }),
+    ).toThrow(/at most 125 bytes/);
+    expect(() =>
+      messageToJson({ conn: "c", from: "a", to: "b", kind: "ws-pong", body: { bytes: Buffer.alloc(125).toString("base64") } }),
+    ).not.toThrow();
     expect(() => decodeWireMessage(ok)).toThrow(/missing field 'seq'/);
     expect(() => decodeWireMessage({ ...ok, seq: 41 })).toThrow(/decimal u64 string/);
     expect(() => decodeWireMessage({ ...ok, seq: "041" })).toThrow(/decimal u64 string/);
