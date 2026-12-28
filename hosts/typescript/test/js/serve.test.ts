@@ -234,7 +234,8 @@ describe("js(): Bun.serve routes", () => {
     return answers;
   }
 
-  const name = (text: string) => (req: Request) => Response.json([text, (req as Bun.BunRequest).params]);
+  // The header names the handler for HEAD, whose answer has no body.
+  const name = (text: string) => (req: Request) => Response.json([text, (req as Bun.BunRequest).params], { headers: { etag: text } });
   const tag = (text: string) => `"${Bun.hash.xxHash64(text).toString(16).padStart(16, "0")}"`;
   const tables: Record<string, [options: object, asks: Ask[], reloads?: object[]]> = {
     "the most specific path wins, whatever the order": [
@@ -252,6 +253,10 @@ describe("js(): Bun.serve routes", () => {
     ],
     "for HEAD, a Response wins such a tie, and false beats a handler for one method": [
       { routes: { "/a/:x": { GET: name("x") }, "/a/:y": new Response("y"), "/b/:x": false, "/b/:y": { GET: name("y") }, "/c/:x": { GET: new Response("x") }, "/c/:y": { HEAD: name("y") }, "/d/:x": { GET: name("x") }, "/d/:y": name("y") }, fetch: fallback },
+      ["a", "b", "c", "d"].flatMap((x) => ["HEAD", "GET"].map((method): Ask => [method, `/${x}/1`])),
+    ],
+    "for HEAD, the last of two Responses wins such a tie, for one method or for any": [
+      { routes: { "/a/:x": { GET: new Response("x") }, "/a/:y": new Response("y"), "/b/:x": { HEAD: new Response("x") }, "/b/:y": new Response("y"), "/c/:x": new Response("x"), "/c/:y": { GET: new Response("y") }, "/d/:x": { GET: new Response("x") }, "/d/:y": new Response("y"), "/d/:z": name("z") }, fetch: fallback },
       ["a", "b", "c", "d"].flatMap((x) => ["HEAD", "GET"].map((method): Ask => [method, `/${x}/1`])),
     ],
     "methods": [
