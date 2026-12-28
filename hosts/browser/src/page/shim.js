@@ -30,6 +30,7 @@
   const isCrossURLSearchParams = (v) => (typeof URLSearchParams === "function" && v instanceof URLSearchParams) || (v != null && typeof v === "object" && objTag(v) === "[object URLSearchParams]");
   const isCrossBlob = (v) => v instanceof RealBlob || (v != null && typeof v === "object" && (objTag(v) === "[object Blob]" || objTag(v) === "[object File]"));
   const isCrossArrayBuffer = (v) => v instanceof ArrayBuffer || (v != null && typeof v === "object" && objTag(v) === "[object ArrayBuffer]");
+  const isCrossDocument = (v) => v != null && typeof v === "object" && /^\[object (HTML|XML)?Document\]$/.test(objTag(v));
   const isCrossReadableStream = (v) => v instanceof RealReadableStream || (v != null && typeof v === "object" && objTag(v) === "[object ReadableStream]");
   const origSchedulerPostTask = W.scheduler && typeof W.scheduler.postTask === "function" ? W.scheduler.postTask.bind(W.scheduler) : null;
   const origStructuredClone = typeof W.structuredClone === "function" ? W.structuredClone.bind(W) : null;
@@ -2011,80 +2012,255 @@
     });
   };
 
+  // What XMLHttpRequest reads out of a content type; Chromium takes text/xml when there is none.
+  const mimeOf = (s, none = "text/xml") => {
+    const [type, ...params] = String(s || "").split(";"), essence = type.trim().toLowerCase();
+    const charset = params.map((p) => /^\s*charset\s*=\s*"?([^"\s]+)/i.exec(p)).find((m) => m !== null);
+    return { essence: /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/.test(essence) ? essence : none, charset: charset ? charset[1] : "" };
+  };
+  const decoderOf = (charset) => { try { return new TextDecoder(charset); } catch { return new TextDecoder(); } };
+  /** The content type and size of a request body, as `[type, bytes]`; a type is only sent if the page set none. */
+  const bodyInfo = (body) => {
+    if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(body.toString()).length];
+    if (isCrossBlob(body)) return [body.type, body.size];
+    if (isCrossArrayBuffer(body) || ArrayBuffer.isView(body)) return ["", body.byteLength];
+    if (isCrossReadableStream(body)) return ["", 0];
+    return ["text/plain;charset=UTF-8", enc.encode(String(body)).length];
+  };
+  /** The text and content type XMLHttpRequest sends for a document. */
+  const documentBody = (doc) => {
+    const xml = new XMLSerializer();
+    if (doc.contentType !== "text/html") return [xml.serializeToString(doc), "application/xml;charset=UTF-8"];
+    return [[...doc.childNodes].map((n) => n.outerHTML || xml.serializeToString(n)).join(""), "text/html;charset=UTF-8"];
+  };
+  const progressEvent = (type, loaded, total, known = total > 0) => {
+    const lengthComputable = known && loaded <= total;
+    return new ProgressEvent(type, { lengthComputable, loaded, total: lengthComputable ? total : 0 });
+  };
+  const XHR_TYPES = new Set(["", "arraybuffer", "blob", "document", "json", "text"]);
+  const XHR_STATES = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
+
+  /** Follows Chromium in what a page can see: states, events, response types and what is refused when. */
   class TearXHR extends EventTarget {
     constructor() {
-      super(); this.readyState = 0; this.status = 0; this.statusText = ""; this.responseText = ""; this.response = "";
-      this.responseURL = ""; this.responseType = ""; this.timeout = 0; this._h = new RealHeaders(); this._rh = []; this._conn = null; this._tm = null;
+      super(); this.readyState = 0; this.timeout = 0; this._cred = false; this.upload = new EventTarget();
+      this.onreadystatechange = null;
+      for (const t of ["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"]) { this["on" + t] = null; this.upload["on" + t] = null; }
+      this._h = new RealHeaders(); this._type = ""; this._override = null;
+      this._req = null; // The request in flight: { conn, to, tm, local, up }; `up` has the numbers for an event that ends the upload early.
+      this._clear();
     }
-    open(method, url) {
-      if (this._conn !== null) { conns.delete(this._conn); out(this._conn, this._to, { kind: "reset", reason: "aborted" }); this._conn = null; }
-      if (this._tm !== null) { W.clearTimeout(this._tm); this._tm = null; }
-      this._m = String(method).toUpperCase(); this._u = new RealURL(String(url), W.location.href).href;
-      this._h = new RealHeaders(); this._rh = []; this.status = 0; this.responseText = ""; this.response = ""; this.responseURL = ""; this.readyState = 1;
-      fire(this, new Event("readystatechange"));
+    _clear() {
+      this.status = 0; this.statusText = ""; this.responseURL = ""; this._rh = new RealHeaders();
+      this._chunks = []; this._loaded = 0; this._total = 0; this._text = ""; this._dec = null; this._memo = null;
     }
-    setRequestHeader(k, v) { this._h.append(k, String(v)); }
-    getResponseHeader(k) { const kl = k.toLowerCase(); if (kl === "set-cookie") return null; const m = this._rh.filter(([n]) => n.toLowerCase() === kl).map(([, v]) => v); return m.length ? m.join(", ") : null; }
-    getAllResponseHeaders() { return this._rh.filter(([n]) => n.toLowerCase() !== "set-cookie").map(([k, v]) => k.toLowerCase() + ": " + v).join("\r\n"); }
-    abort() { if (this._conn !== null) { conns.delete(this._conn); out(this._conn, this._to, { kind: "reset", reason: "aborted" }); this._conn = null; } if (this._tm !== null) { W.clearTimeout(this._tm); this._tm = null; } this.readyState = 0; }
-    send(body) {
-      const route = routeOf(this._u);
-      if (route === null) {
-        if (isLocal(this._u)) {
-          const x = new RealXHR(); x.open(this._m, resolveBlobUrl(this._u));
-          x.onload = () => { this.status = x.status; this.responseText = x.responseText; this.response = x.response; this.responseURL = this._u; this.readyState = 4; fire(this, new Event("readystatechange")); fire(this, new ProgressEvent("load")); fire(this, new ProgressEvent("loadend")); };
-          x.send(body); return;
-        }
-        escape("XMLHttpRequest", this._u); this.readyState = 4; fire(this, new ProgressEvent("error")); fire(this, new ProgressEvent("loadend")); return;
+    /** Forgets the request in flight; with a `reason`, its peer is told. */
+    _drop(reason) {
+      const req = this._req; this._req = null;
+      if (req === null) return;
+      if (req.tm !== null) W.clearTimeout(req.tm);
+      if (req.local !== null && reason !== null) req.local.abort();
+      if (req.conn !== null) { conns.delete(req.conn); if (reason !== null) out(req.conn, req.to, { kind: "reset", reason }); }
+    }
+    _state(n) { this.readyState = n; fire(this, new Event("readystatechange")); }
+    _progress(type) { fire(this, progressEvent(type, this._loaded, this._total)); }
+    _mime() {
+      const own = mimeOf(this._rh.get("content-type"));
+      if (this._override === null) return own;
+      const o = mimeOf(this._override, "application/octet-stream");
+      return { essence: o.essence, charset: o.charset || own.charset };
+    }
+
+    get responseType() { return this._type; }
+    set responseType(v) {
+      if (this.readyState >= 3) throw new DOMException("The response type cannot be set if the object's state is LOADING or DONE.", "InvalidStateError");
+      if (XHR_TYPES.has(String(v))) this._type = String(v);
+    }
+    get withCredentials() { return this._cred; }
+    set withCredentials(v) {
+      if (this.readyState > 1 || this._req !== null) throw new DOMException("The value may only be set if the object's state is UNSENT or OPENED.", "InvalidStateError");
+      this._cred = Boolean(v);
+    }
+    overrideMimeType(mime) {
+      if (this.readyState >= 3) throw new DOMException("MimeType cannot be overridden when the state is LOADING or DONE.", "InvalidStateError");
+      this._override = String(mime);
+    }
+    get responseText() {
+      if (this._type !== "" && this._type !== "text") throw new DOMException("The value is only accessible if the object's 'responseType' is '' or 'text' (was '" + this._type + "').", "InvalidStateError");
+      return this._text;
+    }
+    get responseXML() {
+      if (this._type !== "" && this._type !== "document") throw new DOMException("The value is only accessible if the object's 'responseType' is '' or 'document' (was '" + this._type + "').", "InvalidStateError");
+      return this._document();
+    }
+    get response() {
+      if (this._type === "" || this._type === "text") return this._text;
+      if (this._type === "document") return this._document();
+      if (this.readyState !== 4 || this.status === 0) return null;
+      if (this._type === "json") { try { return JSON.parse(dec.decode(this._bytes())); } catch { return null; } }
+      if (this._memo === null) this._memo = this._type === "blob" ? new RealBlob(this._chunks, { type: this._mime().essence }) : this._bytes().buffer;
+      return this._memo;
+    }
+    _bytes() {
+      const all = new Uint8Array(this._loaded); let off = 0;
+      for (const c of this._chunks) { all.set(c, off); off += c.length; }
+      return all;
+    }
+    _document() {
+      if (this.readyState !== 4 || this._loaded === 0) return null;
+      if (this._memo === null) {
+        const { essence, charset } = this._mime(), html = essence === "text/html";
+        // Without a type, `responseXML` is for XML only.
+        if (html ? this._type === "" : !/^(text|application)\/xml$|\+xml$/.test(essence)) return null;
+        const text = decoderOf(charset).decode(this._bytes());
+        const as = html || ["text/xml", "application/xhtml+xml", "image/svg+xml"].includes(essence) ? essence : "application/xml";
+        const doc = new DOMParser().parseFromString(text, as);
+        this._memo = { doc: !html && doc.querySelector("parsererror") !== null ? null : doc };
       }
-      this._to = route.name;
-      if (this.timeout > 0) this._tm = W.setTimeout(() => {
-        if (this._conn === null) return; conns.delete(this._conn); out(this._conn, this._to, { kind: "reset", reason: "timeout" }); this._conn = null;
-        this.readyState = 4; fire(this, new ProgressEvent("timeout")); fire(this, new ProgressEvent("loadend"));
-      }, this.timeout);
+      return this._memo.doc;
+    }
+
+    open(method, url) {
+      const u = new RealURL(String(url), W.location.href); u.hash = "";
+      this._drop("aborted"); this._clear();
+      this._m = String(method).toUpperCase(); this._u = u.href; this._h = new RealHeaders();
+      if (this.readyState !== 1) this._state(1);
+    }
+    setRequestHeader(k, v) {
+      if (this.readyState !== 1 || this._req !== null) throw new DOMException("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': The object's state must be OPENED.", "InvalidStateError");
+      this._h.append(k, String(v));
+    }
+    getResponseHeader(k) {
+      const name = String(k);
+      if (/[^\0-\xff]/.test(name)) throw new TypeError("Failed to execute 'getResponseHeader' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.");
+      try { return this._rh.get(name); } catch { return null; } // Not a header name.
+    }
+    getAllResponseHeaders() { return [...this._rh].map(([k, v]) => k + ": " + v + "\r\n").join(""); }
+    abort() {
+      if (this._req !== null) this._fail("abort", "aborted");
+      if (this.readyState === 4) { this.readyState = 0; this._clear(); }
+    }
+
+    send(body) {
+      if (this.readyState !== 1 || this._req !== null) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", "InvalidStateError");
+      const route = routeOf(this._u), req = this._req = { conn: null, to: route === null ? null : route.name, tm: null, local: null, up: null };
+      this._progress("loadstart");
+      if (this._req !== req) return;
+      if (route === null) {
+        if (isLocal(this._u)) { this._sendLocal(req, body); return; }
+        escape("XMLHttpRequest", this._u); this._fail("error", null); return;
+      }
+      if (this._m === "GET" || this._m === "HEAD") body = null;
+      let size = 0;
+      if (body != null) {
+        let type;
+        if (isCrossDocument(body)) { [body, type] = documentBody(body); size = enc.encode(body).length; }
+        else if (isCrossFormData(body)) { const f = cryptoApi.encodeFD(body); body = f.blob; type = f.ct; size = body.size; }
+        else [type, size] = bodyInfo(body);
+        if (type && !this._h.has("content-type")) this._h.set("content-type", type);
+        req.up = [0, 0]; fire(this.upload, progressEvent("loadstart", 0, size, true));
+        if (this._req !== req) return;
+      }
+      if (this.timeout > 0) req.tm = W.setTimeout(() => { req.tm = null; if (this._req === req) this._fail("timeout", "timeout"); }, this.timeout);
       track(encodeBody(body, this._h)).then(({ body: encB, headers }) => {
+        if (this._req !== req) return;
         const hMap = {}; new RealHeaders(headers).forEach((v, k) => { hMap[k] = v; });
-        const chunks = [];
-        this._conn = openConn(route.name, { kind: "request", method: this._m, url: this._u, headers: hMap, body: encB }, {
+        req.conn = openConn(route.name, { kind: "request", method: this._m, url: this._u, headers: hMap, body: encB }, {
           waiting: () => this.readyState < 2,
           deliver: (m) => {
             if (m.kind === "response") {
-              this.status = m.status; this.responseURL = this._u;
-              this._rh = [];
+              const rh = new RealHeaders();
               for (const [k, v] of Array.isArray(m.headers) ? m.headers : Object.entries(m.headers || {})) {
-                for (const item of Array.isArray(v) ? v : [v]) this._rh.push([k, String(item)]);
+                for (const item of Array.isArray(v) ? v : [v]) rh.append(k, String(item));
               }
-              this.readyState = 2; fire(this, new Event("readystatechange"));
-              if (m.body && (m.body.text || m.body.bytes)) chunks.push(bytesOf(m.body));
-              if (!m.stream) this._finish(chunks);
-            } else if (m.kind === "chunk") { chunks.push(bytesOf(m.body)); }
-            else if (m.kind === "end") { this._finish(chunks); }
-            else if (m.kind === "reset") {
-              if (this._tm !== null) { W.clearTimeout(this._tm); this._tm = null; }
-              conns.delete(this._conn); this._conn = null; this.readyState = 4;
-              fire(this, new ProgressEvent("error")); fire(this, new ProgressEvent("loadend"));
-            }
+              this._receive(req, m.status, "", rh, bytesOf(m.body), !m.stream);
+            } else if (m.kind === "chunk") this._data(req, bytesOf(m.body));
+            else if (m.kind === "end") this._end(req);
+            else if (m.kind === "reset") this._fail("error", null);
           },
         });
+        // The whole body has left with the request.
+        if (size === 0) return; // Chromium reports no progress on an empty body, nor its load.
+        req.up = [size, size]; fire(this.upload, progressEvent("progress", size, size));
+        if (this._req !== req) return;
+        req.up = null;
+        for (const t of ["load", "loadend"]) fire(this.upload, progressEvent(t, size, size));
       });
     }
-    _finish(chunks) {
-      if (this._tm !== null) { W.clearTimeout(this._tm); this._tm = null; }
-      conns.delete(this._conn); this._conn = null;
-      const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0)); let off = 0;
-      for (const c of chunks) { all.set(c, off); off += c.length; }
-      this.responseText = dec.decode(all); this.response = this.responseType === "arraybuffer" ? all.buffer : this.responseText;
-      this.readyState = 4; fire(this, new Event("readystatechange")); fire(this, new ProgressEvent("load")); fire(this, new ProgressEvent("loadend"));
+    /** The app's own files, `data:` and `blob:` URLs: read by the real one, seen as any other response. */
+    _sendLocal(req, body) {
+      const x = req.local = new RealXHR(); x.open(this._m, resolveBlobUrl(this._u)); x.responseType = "arraybuffer";
+      this._h.forEach((v, k) => { x.setRequestHeader(k, v); });
+      x.onload = () => {
+        if (this._req !== req) return;
+        const rh = new RealHeaders();
+        for (const line of x.getAllResponseHeaders().split("\r\n")) { const c = line.indexOf(":"); if (c > 0) rh.append(line.slice(0, c), line.slice(c + 1).trim()); }
+        this._receive(req, x.status, x.statusText, rh, new Uint8Array(x.response), true);
+      };
+      x.onerror = () => { if (this._req === req) this._fail("error", null); };
+      x.send(body);
+    }
+    _receive(req, status, statusText, rh, bytes, whole) {
+      rh.delete("set-cookie"); rh.delete("set-cookie2");
+      this.status = status; this.statusText = statusText; this.responseURL = this._u; this._rh = rh;
+      const length = rh.get("content-length"); this._total = length !== null && /^\d+$/.test(length) ? Number(length) : this._u.startsWith("data:") ? bytes.length : 0;
+      this._state(2);
+      this._data(req, bytes);
+      if (whole) this._end(req);
+    }
+    _data(req, bytes) {
+      if (this._req !== req || bytes.length === 0) return;
+      this._chunks.push(bytes); this._loaded += bytes.length; this.readyState = 3;
+      if (this._type === "" || this._type === "text") {
+        if (this._dec === null) this._dec = decoderOf(this._mime().charset);
+        this._text += this._dec.decode(bytes, { stream: true });
+      }
+      this._state(3);
+      if (this._req === req) this._progress("progress");
+    }
+    _end(req) {
+      if (this._req !== req) return;
+      this._drop(null);
+      if (this._dec !== null) this._text += this._dec.decode();
+      this._state(4);
+      if (this.readyState !== 4) return; // Aborted or opened again meanwhile.
+      this._progress("load"); this._progress("loadend");
+    }
+    _fail(type, reason) {
+      const { up } = this._req;
+      this._drop(reason); this._clear();
+      this._state(4);
+      if (this.readyState !== 4) return;
+      if (up !== null) { fire(this.upload, progressEvent(type, ...up)); fire(this.upload, progressEvent("loadend", ...up)); }
+      this._progress(type); this._progress("loadend");
     }
   }
+  for (const [k, v] of Object.entries(XHR_STATES)) { define(TearXHR, k, v); define(TearXHR.prototype, k, v); }
   W.XMLHttpRequest = TearXHR;
+
+  /** Whether Chromium takes a Content-Type for an event stream: the last type counts, with no charset or utf-8. */
+  function isEventStream(header) {
+    let type = "", charset = "";
+    // Cut at commas, then at semicolons, but not inside quotes.
+    for (const value of header.match(/(?:"(?:\\.|[^"\\])*(?:"|$)|[^,"])+/g) || []) {
+      const own = value.trim().split(/[ \t;(]/, 1)[0].toLowerCase(); let found;
+      if (!own.includes("/") || own === "*/*") continue;
+      for (const [, name, quoted, plain] of value.matchAll(/;[ \t]*([^;=]*)(?:=[ \t]*(?:"((?:\\.|[^"\\])*)(?:"[^;]*|$)|([^;]*)))?/g)) {
+        // The first charset counts. One with nothing after the `=` is no charset, but `""` is.
+        if (name.toLowerCase() === "charset" && found === undefined) found = quoted === undefined ? (plain || "").trim() || undefined : quoted.replace(/\\(.)/g, "$1").trim();
+      }
+      // The same type again keeps the charset it had.
+      charset = found === undefined && own === type ? charset : found || ""; type = own;
+    }
+    return type === "text/event-stream" && (charset === "" || charset.toLowerCase() === "utf-8");
+  }
 
   class TearEventSource extends EventTarget {
     constructor(url, opts) {
       super(); this.url = new RealURL(String(url), W.location.href).href; this.readyState = 0;
       this.withCredentials = Boolean(opts && opts.withCredentials);
       this.onopen = null; this.onmessage = null; this.onerror = null;
-      this._buf = ""; this._lastId = ""; this._retry = 3000; this._conn = null; this._tm = null; this._dec = new TextDecoder();
+      this._lastId = ""; this._retry = 3000; this._conn = null; this._tm = null;
       this._route = routeOf(this.url);
       if (this._route === null) {
         escape("EventSource", this.url); this.readyState = 2;
@@ -2095,15 +2271,16 @@
     }
     _connect() {
       if (this.readyState === 2) return;
-      this._dec = new TextDecoder();
+      this._dec = new TextDecoder(); this._buf = ""; this._cr = false;
+      this._data = []; this._type = ""; this._nextId = this._lastId;
       const headers = { accept: "text/event-stream" }; if (this._lastId) headers["last-event-id"] = this._lastId;
       this._conn = openConn(this._route.name, { kind: "request", method: "GET", url: this.url, headers, body: null }, {
         waiting: () => this.readyState === 0,
         deliver: (m) => {
           if (this.readyState === 2) return;
           if (m.kind === "response") {
-            const ct = (Array.isArray(m.headers) ? m.headers : Object.entries(m.headers || {})).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "";
-            if (m.status !== 200 || !String(ct).toLowerCase().includes("text/event-stream")) { this._fail(); return; }
+            const type = (Array.isArray(m.headers) ? m.headers : Object.entries(m.headers || {})).filter(([k]) => k.toLowerCase() === "content-type").map(([, v]) => v).join(", ");
+            if (m.status !== 200 || !isEventStream(type)) { this._fail(); return; }
             this.readyState = 1; fire(this, new Event("open"));
             if (m.body && (m.body.text || m.body.bytes)) this._feed(this._dec.decode(bytesOf(m.body), { stream: true }));
             if (!m.stream) this._reconnect();
@@ -2113,27 +2290,30 @@
       });
     }
     _feed(s) {
-      this._buf += s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      while (this.readyState === 1 && this._buf.includes("\n\n")) {
-        const i = this._buf.indexOf("\n\n"), block = this._buf.slice(0, i); this._buf = this._buf.slice(i + 2);
-        let evType = "message", data = [], pendingId = null;
-        for (const line of block.split("\n")) {
-          if (!line || line.startsWith(":")) continue;
-          const c = line.indexOf(":"), f = c < 0 ? line : line.slice(0, c), v = c < 0 ? "" : line.slice(c + 1).replace(/^ /, "");
-          if (f === "data") data.push(v); else if (f === "event") evType = v;
-          else if (f === "id" && !v.includes("\0")) pendingId = v;
-          else if (f === "retry" && /^\d+$/.test(v)) this._retry = Number(v);
-        }
-        if (pendingId !== null) this._lastId = pendingId;
-        if (data.length > 0) {
-          fire(this, new MessageEvent(evType, { data: data.join("\n"), lastEventId: this._lastId, origin: new RealURL(this.url).origin }));
-        }
+      if (s === "") return;
+      if (this._cr && s[0] === "\n") s = s.slice(1); // The rest of a CRLF cut between two chunks.
+      this._cr = s.endsWith("\r");
+      this._buf += s.replace(/\r\n?/g, "\n");
+      for (let i; this.readyState === 1 && (i = this._buf.indexOf("\n")) >= 0; ) {
+        const line = this._buf.slice(0, i); this._buf = this._buf.slice(i + 1);
+        if (line === "") this._dispatch(); else this._field(line);
       }
+    }
+    _field(line) {
+      const c = line.indexOf(":"), f = c < 0 ? line : line.slice(0, c), v = c < 0 ? "" : line.slice(c + 1).replace(/^ /, "");
+      if (f === "data") this._data.push(v); else if (f === "event") this._type = v;
+      else if (f === "id" && !v.includes("\0")) this._nextId = v;
+      else if (f === "retry" && /^\d+$/.test(v)) this._retry = Number(v);
+    }
+    _dispatch() {
+      const data = this._data, type = this._type || "message";
+      this._data = []; this._type = ""; this._lastId = this._nextId;
+      if (data.length > 0) fire(this, new MessageEvent(type, { data: data.join("\n"), lastEventId: this._lastId, origin: new RealURL(this.url).origin }));
     }
     _reconnect() {
       if (this._conn !== null) { conns.delete(this._conn); this._conn = null; }
       if (this.readyState === 2) return;
-      this._buf = ""; this.readyState = 0; fire(this, new Event("error"));
+      this.readyState = 0; fire(this, new Event("error"));
       if (this.readyState !== 2) this._tm = W.setTimeout(() => { this._tm = null; this._connect(); }, this._retry);
     }
     _fail() { if (this._conn !== null) { conns.delete(this._conn); this._conn = null; } this.readyState = 2; fire(this, new Event("error")); }
