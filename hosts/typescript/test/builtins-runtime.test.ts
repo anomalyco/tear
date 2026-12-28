@@ -9,6 +9,7 @@ import { builtins } from "../src/builtins/index.ts";
 import { effect } from "../src/effect/system/index.ts";
 import { createVirtualClock } from "../src/system/contract.ts";
 import { currentTimeHandler } from "../src/system/hooks.ts";
+import { virtualTrialClock } from "../src/virtual-clock.ts";
 import { T0 } from "./wire.ts";
 
 test("builtins(): a timer that fired another one inside it can still clear itself by id", async () => {
@@ -683,6 +684,60 @@ describe("builtins(): timer failure drains and round limits", () => {
       rt.uninstall();
     }
   });
+
+  // Each move starts next to a promise chain, which finishes before the timer it would fire.
+  const soon = async (then: () => void) => {
+    for (let i = 0; i < 20; i++) await null;
+    then();
+  };
+  const moves: [name: string, move: (rt: ReturnType<typeof builtins>, trial: ReturnType<typeof virtualTrialClock>) => Promise<unknown>, fired: unknown, seenAt: number][] = [
+    ["advance", (rt) => rt.advance("a", T0 + 10n * MS), 0, 4],
+    ["runAllTimers", (_rt, trial) => trial.handle.runAllTimers({ maxMs: 9 }), 0, 4],
+    ["a later request", (rt, trial) => (trial.clock.setNowNs(T0 + 10n * MS), rt.run("a", () => "ran", T0 + 10n * MS)), { done: true, value: "ran" }, 10],
+  ];
+  for (const [name, move, fired, seenAt] of moves) {
+    test(`a queued microtask can clear or refresh the timer that ${name} is about to fire`, async () => {
+      const rt = builtins();
+      const trial = virtualTrialClock(rt, "a", T0);
+      const log: string[] = [];
+      const at = () => Date.now() - Number(T0 / MS);
+      rt.install(1n, trial.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await rt.run("a", () => void (id = setTimeout(() => log.push(`cleared ran at ${at()}`), 10)), T0);
+        await rt.advance("a", T0 + 4n * MS);
+        trial.clock.setNowNs(T0 + 4n * MS);
+        void soon(() => clearTimeout(id));
+        expect(await move(rt, trial)).toEqual(fired);
+        expect(log).toEqual([]);
+        expect(rt.pendingTimers("a")).toEqual([]);
+      } finally {
+        rt.uninstall();
+      }
+
+      const again = builtins();
+      const second = virtualTrialClock(again, "a", T0);
+      again.install(1n, second.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await again.run("a", () => void (id = setTimeout(() => log.push(`ran at ${at()}`), 10)), T0);
+        // Due at 10, until the microtask refreshes it for another 10 ms from the time it reads.
+        await again.advance("a", T0 + 4n * MS);
+        second.clock.setNowNs(T0 + 4n * MS);
+        void soon(() => {
+          log.push(`microtask at ${at()}`);
+          id.refresh();
+        });
+        await move(again, second);
+        expect(log).toEqual([`microtask at ${seenAt}`]);
+        second.clock.setNowNs(T0 + 30n * MS);
+        await again.run("a", () => {}, T0 + 30n * MS);
+        expect(log.slice(1)).toEqual([`ran at ${seenAt + 10}`]);
+      } finally {
+        again.uninstall();
+      }
+    });
+  }
 
   test("immediates that start clock moves still count toward maxRounds", async () => {
     const rt = builtins({ maxRounds: 10 });

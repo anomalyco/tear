@@ -402,6 +402,12 @@ class NodeRuntime implements ActiveNode {
     return this.pickDue(batch);
   }
 
+  /** Whether {@link due} would find a timer: unlike it, picks none and records no decision. */
+  hasDue(limit: bigint): boolean {
+    for (const t of this.timers.values()) if (t.dueNs <= limit) return true;
+    return false;
+  }
+
   /** The earliest ref'd timer: an unref'd one never makes tear move time by itself. */
   next(): bigint | null {
     let next: bigint | null = null;
@@ -621,15 +627,18 @@ export class BuiltinsRuntime implements RuntimeAdapter {
    */
   private async catchUp(n: NodeRuntime, target: bigint): Promise<void> {
     try {
-      for (let i = 0; ; i++) {
-        const t = n.due(target);
-        if (t === null) return;
-        if (i >= this.maxRounds) {
-          throw new Error(`builtins(): node ${n.name} fired ${this.maxRounds} timers catching up to ${target} and still has more due`);
-        }
-        n.cursorNs = t.dueNs;
-        tearShm()?.writeRealtimeNs(t.dueNs);
-        await this.fireAndSettle(n, t);
+      for (let i = 0; n.hasDue(target); i++) {
+        await this.fireAndSettle(n, () => {
+          const t = n.due(target);
+          if (t === null) return false;
+          if (i >= this.maxRounds) {
+            throw new Error(`builtins(): node ${n.name} fired ${this.maxRounds} timers catching up to ${target} and still has more due`);
+          }
+          n.cursorNs = t.dueNs;
+          tearShm()?.writeRealtimeNs(t.dueNs);
+          n.fire(t);
+          return true;
+        });
         if (n.failures.length > 0) return;
       }
     } finally {
@@ -639,14 +648,18 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   }
 
   /**
-   * Fires `t`, then lets every settled promise chain finish (and anything they schedule at once),
-   * local I/O included. With `budget`, counts the timers it fires after `t` and stops past its `max`.
+   * Fires a timer with `fireNext`, then lets every settled promise chain finish (and anything they
+   * schedule at once), local I/O included. With `budget`, counts the timers it fires after that one
+   * and stops past its `max`.
+   *
+   * `fireNext` runs in a native turn of its own, as in `pollDue`. Microtasks already queued run
+   * before it and can clear or put off a timer, so it picks the timer itself, and returns false
+   * when none is due any more.
    */
-  private async fireAndSettle(n: NodeRuntime, t: Timer, budget?: { fired: number; max: number }): Promise<void> {
+  private async fireAndSettle(n: NodeRuntime, fireNext: () => boolean, budget?: { fired: number; max: number }): Promise<void> {
     n.draining++;
     try {
-      // In a native turn of its own, as in `pollDue`.
-      await rawMacrotask(() => n.fire(t));
+      if (!(await rawMacrotask(() => n.failures.length === 0 && fireNext()))) return;
       for (let i = 0; i < this.maxRounds; i++) {
         const fired = await this.pollDue(n, 0, false, budget);
         if (fired) continue;
@@ -819,20 +832,28 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     const resume = active();
     enter(n);
     try {
-      for (;;) {
-        const t = n.due(target);
-        if (t === null) return budget.fired;
-        if (budget.fired >= budget.max || budget.fired >= this.maxRounds) {
-          throw new Error(`builtins(): node ${n.name} fired ${budget.fired} timers moving to ${target} and still has more due`);
-        }
-        const at = previous !== null && previous > t.dueNs ? previous : t.dueNs;
-        n.cursorNs = at;
-        tearShm()?.writeRealtimeNs(at);
-        opts.onFire?.(at);
-        budget.fired++;
-        await this.fireAndSettle(n, t, budget);
+      while (n.hasDue(target)) {
+        await this.fireAndSettle(
+          n,
+          () => {
+            const t = n.due(target);
+            if (t === null) return false;
+            if (budget.fired >= budget.max || budget.fired >= this.maxRounds) {
+              throw new Error(`builtins(): node ${n.name} fired ${budget.fired} timers moving to ${target} and still has more due`);
+            }
+            const at = previous !== null && previous > t.dueNs ? previous : t.dueNs;
+            n.cursorNs = at;
+            tearShm()?.writeRealtimeNs(at);
+            opts.onFire?.(at);
+            budget.fired++;
+            n.fire(t);
+            return true;
+          },
+          budget,
+        );
         if (n.failures.length > 0) throw n.failures[0];
       }
+      return budget.fired;
     } finally {
       n.failures = outer;
       n.cursorNs = previous;
