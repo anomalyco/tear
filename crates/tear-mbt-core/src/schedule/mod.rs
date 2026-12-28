@@ -355,6 +355,9 @@ fn stream_names(tape: &StatefulTape) -> Vec<String> {
     names
 }
 
+/// Choice points the single-deviation detour pass of [`shrink_lists`] covers.
+const MAX_SINGLE_POINTS: u32 = 128;
+
 /// Choice points the pair pass of [`shrink_lists`] covers (at most 528 candidates per step).
 const MAX_PAIR_POINTS: u32 = 32;
 
@@ -386,12 +389,17 @@ enum Attempt {
     Stop,
 }
 
-/// Shrinks per-step deviation lists: drop every deviation at once, then per step drop all of
-/// them, try each single deviation and then each pair of deviations in their place, keep the first half, drop them one at a time
-/// (keeping the rest by label, then by index), move each one choice point earlier, and lower
-/// each pick. `try_cand` runs a
-/// candidate and returns the lists the run actually used when it still fails the same way.
-/// Returns the smallest lists found and the trials spent.
+/// Shrinks per-step deviation lists in three phases:
+/// 1. Cheap reductions across every step: drop all deviations at once, then per step clear it,
+///    keep the first half, and drop deviations one at a time (keeping the rest by label, then by
+///    index when labels were present).
+/// 2. Detour probes for steps that still need multiple deviations: try each single deviation up
+///    to `MAX_SINGLE_POINTS`, then each pair up to `MAX_PAIR_POINTS` for steps with > 2.
+/// 3. Polish every remaining step: move each deviation one choice point earlier and lower each
+///    pick.
+///
+/// `try_cand` runs a candidate and returns the lists the run actually used when it still fails
+/// the same way. Returns the smallest lists found and the trials spent.
 pub(crate) async fn shrink_lists(
     mut best: Vec<Vec<ReplayDecision>>,
     max_trials: usize,
@@ -400,10 +408,10 @@ pub(crate) async fn shrink_lists(
     let mut trials = 0usize;
     let mut attempt = async |cand: Vec<Vec<ReplayDecision>>,
                              best: &mut Vec<Vec<ReplayDecision>>| {
-        if trials >= max_trials
-            || cand == *best
-            || cand.iter().any(|l| validate_decisions(l).is_err())
-        {
+        if trials >= max_trials {
+            return Attempt::Stop;
+        }
+        if cand == *best || cand.iter().any(|l| validate_decisions(l).is_err()) {
             return Attempt::Rejected;
         }
         trials += 1;
@@ -427,53 +435,24 @@ pub(crate) async fn shrink_lists(
                 break 'pass;
             }
         }
+
+        // Phase 1: cheap O(k) reductions across all steps before any brute-force detour probes.
         let mut s = 0;
         while s < best.len() {
             if best[s].is_empty() {
                 s += 1;
                 continue;
             }
-            let mut cand = best.clone();
-            cand[s].clear();
-            match attempt(cand, &mut best).await {
-                Attempt::Stop => break 'pass,
-                Attempt::Accepted => {
-                    s += 1;
-                    continue;
-                }
-                Attempt::Rejected => {}
-            }
-            // Several deviations may stand in for one the run never made: try each single deviation
-            // up to just past the last one, then each pair.
-            if best.get(s).is_some_and(|l| l.len() > 1) {
-                let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
-                for at in 0..=last.saturating_add(1) {
-                    if best.get(s).is_none_or(|l| l.len() <= 1) {
-                        break;
+            if best.iter().filter(|l| !l.is_empty()).count() > 1 {
+                let mut cand = best.clone();
+                cand[s].clear();
+                match attempt(cand, &mut best).await {
+                    Attempt::Stop => break 'pass,
+                    Attempt::Accepted => {
+                        s += 1;
+                        continue;
                     }
-                    let mut cand = best.clone();
-                    cand[s] = vec![index_deviation(at)];
-                    if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
-                        break 'pass;
-                    }
-                }
-            }
-            // Then each pair, for failures that need two deviations: a detour the run took on the way
-            // can't be dropped one deviation at a time.
-            if best.get(s).is_some_and(|l| l.len() > 2) {
-                let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
-                let end = last.saturating_add(1).min(MAX_PAIR_POINTS);
-                'pairs: for a in 0..end {
-                    for b in a + 1..=end {
-                        if best.get(s).is_none_or(|l| l.len() <= 2) {
-                            break 'pairs;
-                        }
-                        let mut cand = best.clone();
-                        cand[s] = vec![index_deviation(a), index_deviation(b)];
-                        if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
-                            break 'pass;
-                        }
-                    }
+                    Attempt::Rejected => {}
                 }
             }
             while let Some(len) = best.get(s).map(Vec::len) {
@@ -499,15 +478,72 @@ pub(crate) async fn shrink_lists(
                 }
                 // Without it, the later deviations may need to land by index, where the run first
                 // put them, rather than on the tasks they named.
-                cand[s].iter_mut().skip(i).for_each(|d| {
-                    d.among = None;
-                    d.nth = None;
-                });
-                match attempt(cand, &mut best).await {
-                    Attempt::Accepted => {}
-                    Attempt::Rejected => i += 1,
-                    Attempt::Stop => break 'pass,
+                let had_labels = cand[s]
+                    .iter()
+                    .skip(i)
+                    .any(|d| d.among.is_some() || d.nth.is_some());
+                if had_labels {
+                    cand[s].iter_mut().skip(i).for_each(|d| {
+                        d.among = None;
+                        d.nth = None;
+                    });
+                    match attempt(cand, &mut best).await {
+                        Attempt::Accepted => continue,
+                        Attempt::Rejected => {}
+                        Attempt::Stop => break 'pass,
+                    }
                 }
+                i += 1;
+            }
+            s += 1;
+        }
+
+        // Phase 2: detour-replacement probes for steps that still need multiple deviations.
+        let mut s = 0;
+        while s < best.len() {
+            // Several deviations may stand in for one the run never made: try each single
+            // deviation up to just past the last one, then each pair.
+            if best.get(s).is_some_and(|l| l.len() > 1) {
+                let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
+                let end = last.saturating_add(1).min(MAX_SINGLE_POINTS);
+                for at in 0..=end {
+                    if best.get(s).is_none_or(|l| l.len() <= 1) {
+                        break;
+                    }
+                    let mut cand = best.clone();
+                    cand[s] = vec![index_deviation(at)];
+                    if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
+                        break 'pass;
+                    }
+                }
+            }
+            // Then each pair, for failures that need two deviations: a detour the run took on
+            // the way can't be dropped one deviation at a time.
+            if best.get(s).is_some_and(|l| l.len() > 2) {
+                let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
+                let end = last.saturating_add(1).min(MAX_PAIR_POINTS);
+                'pairs: for a in 0..end {
+                    for b in a + 1..=end {
+                        if best.get(s).is_none_or(|l| l.len() <= 2) {
+                            break 'pairs;
+                        }
+                        let mut cand = best.clone();
+                        cand[s] = vec![index_deviation(a), index_deviation(b)];
+                        if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
+                            break 'pass;
+                        }
+                    }
+                }
+            }
+            s += 1;
+        }
+
+        // Phase 3: polish each remaining step (shift earlier, lower pick).
+        let mut s = 0;
+        while s < best.len() {
+            if best[s].is_empty() {
+                s += 1;
+                continue;
             }
             // Move each deviation one choice point earlier, as far as it still fails.
             let mut i = 0;
@@ -754,6 +790,112 @@ mod tests {
             },
         ));
         assert_eq!(best, vec![witness]);
+    }
+
+    #[test]
+    fn halving_and_deletion_run_before_detour_probes() {
+        let d = |at: u32, pick: u32| ReplayDecision {
+            at,
+            pick,
+            among: None,
+            nth: None,
+        };
+        // Step 0 has 8 deviations up to choice point 120; the failure needs two of them
+        // (at 50 and 80). Running halving + 1-by-1 deletion before the single/pair brute-force
+        // probes shrinks this within the typical 250-trial pre-shrink budget instead of burning
+        // >500 trials on detour probes first.
+        let start = vec![vec![
+            d(2, 1),
+            d(5, 1),
+            d(11, 1),
+            d(20, 1),
+            d(35, 1),
+            d(50, 1),
+            d(80, 1),
+            d(120, 1),
+        ]];
+        let (best, trials) = ready(shrink_lists(
+            start,
+            250,
+            async |cand: &[Vec<ReplayDecision>]| {
+                let has = |at: u32| cand[0].iter().any(|x| x.at == at);
+                if has(50) && has(80) {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![d(50, 1), d(80, 1)]]);
+        assert!(
+            trials <= 150,
+            "expected deletion before brute-force probes to stay well under budget, spent {trials}"
+        );
+    }
+
+    #[test]
+    fn clears_later_steps_before_spending_budget_on_detour_probes() {
+        let d = index_deviation;
+        // Step 0 genuinely needs 3 deviations (so detour probes cannot reduce it), while Step 1
+        // has 5 completely irrelevant deviations. Under a 250-trial budget, Step 1 must still be
+        // cleared and Step 0's extra deviations deleted.
+        let start = vec![
+            vec![d(1), d(5), d(10), d(15), d(25), d(30)],
+            vec![d(2), d(4), d(6), d(8), d(10)],
+        ];
+        let (best, trials) = ready(shrink_lists(
+            start,
+            250,
+            async |cand: &[Vec<ReplayDecision>]| {
+                let has = |at: u32| cand[0].iter().any(|x| x.at == at);
+                if has(5) && has(15) && has(25) {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![d(5), d(15), d(25)], vec![]]);
+        assert!(trials <= 250);
+    }
+
+    #[test]
+    fn single_needed_deviation_skips_detour_probes_entirely() {
+        let d = |at: u32, pick: u32| ReplayDecision {
+            at,
+            pick,
+            among: None,
+            nth: None,
+        };
+        // Fails only when at=80 has pick >= 2 (so index_deviation(at) with pick=1 never matches).
+        let start = vec![vec![
+            d(2, 1),
+            d(5, 1),
+            d(11, 1),
+            d(20, 1),
+            d(35, 1),
+            d(50, 1),
+            d(80, 2),
+            d(120, 1),
+        ]];
+        let (best, trials) = ready(shrink_lists(
+            start,
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                if cand[0].iter().any(|x| x.at == 80 && x.pick >= 2) {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![d(80, 2)]]);
+        // Before: 122 (single) + 528 (pair) + deletion = ~660+ trials.
+        // After: halving + deletion + shift/pick = ~12 trials.
+        assert!(
+            trials <= 25,
+            "expected ~12 trials without running detour probes, spent {trials}"
+        );
     }
 
     #[test]
