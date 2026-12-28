@@ -1158,10 +1158,11 @@ describe("the ws package, shimmed", () => {
         ok(await h.deliver(ws.accept("client/0", "server", "client")));
       } else ok(await h.deliver(ws.open("client/0", "client", "server", "ws://server.tear.test/")));
 
-      const send = async (data: unknown, opts?: object): Promise<unknown> => {
+      let callbacks = 0;
+      const attempt = async (call: () => void): Promise<unknown> => {
         next = () => {
           try {
-            sock!.send(data as string, opts);
+            call();
             return null;
           } catch (err) {
             return [(err as Error).constructor.name, (err as { code?: string }).code];
@@ -1170,6 +1171,8 @@ describe("the ws package, shimmed", () => {
         const r = ok(await h.act({}));
         return r.result ?? (json(r.out) as { body: unknown }[]).map((m) => m.body);
       };
+      const send = (data: unknown, opts?: object) => attempt(() => sock!.send(data as string, opts, () => callbacks++));
+      const ping = (data: unknown) => attempt(() => sock!.ping(data, undefined, () => callbacks++));
       const bytes = (text: string) => [{ bytes: Buffer.from(text).toString("base64") }];
       for (const data of [{ a: 1 }, true, new Map(), () => 1]) {
         for (const opts of [undefined, { binary: false }]) expect(await send(data, opts)).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
@@ -1187,6 +1190,28 @@ describe("the ws package, shimmed", () => {
       expect(await send([65, 66])).toEqual(bytes("AB"));
       expect(await send([65, 66], { binary: false })).toEqual([{ text: "AB" }]);
       expect(await send(new Uint8Array([67]).buffer)).toEqual(bytes("C"));
+      // `binary` counts by its truthiness, once it's there.
+      for (const binary of [undefined, null, 0]) expect(await send(Buffer.from("D"), { binary })).toEqual([{ text: "D" }]);
+      expect(await send("E", { binary: 1 })).toEqual(bytes("E"));
+      expect(await send(Buffer.from("F"), {})).toEqual(bytes("F"));
+      for (const data of ["", false, 0n]) expect(await ping(data)).toEqual(bytes(""));
+      expect(await ping(0)).toEqual(bytes("0"));
+      expect(await ping({ a: 1 })).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
+
+      // Closing: ws still refuses bad data, without a callback, and gives the callback an error for the rest.
+      await attempt(() => sock!.close());
+      callbacks = 0;
+      for (const data of [{ a: 1 }, true]) {
+        expect(await send(data)).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
+        expect(await ping(data)).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
+      }
+      expect(callbacks).toBe(0);
+      for (const data of ["late", undefined, false, new Blob(["x"])]) {
+        expect(await send(data)).toEqual([]);
+        expect(await ping(data)).toEqual([]);
+      }
+      expect(await ping(Buffer.alloc(126))).toEqual([]);
+      expect(callbacks).toBe(9);
     });
   }
 
