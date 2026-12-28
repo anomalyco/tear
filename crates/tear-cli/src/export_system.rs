@@ -3,8 +3,8 @@
 
 use crate::export_cmd::{
     boundary_choices_refusal, expect_known_bug, exported_known_bug, format_ts_key, format_ts_value,
-    recorded_token_steps, relative_import_path, sanitize_line_comment, token_prefix, write_stdout,
-    ExportGenerated, ExportOpts, Runner,
+    js_stable_json, recorded_token_steps, relative_import_path, sanitize_line_comment,
+    token_prefix, write_stdout, ExportGenerated, ExportOpts, Runner,
 };
 use crate::file_safety::atomic_write;
 use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
@@ -552,6 +552,8 @@ fn emit_service_step(
     Ok(())
 }
 
+/// With `skip_json_defaults`, leaves out the headers that a `json:` reply gets by itself: the
+/// length, and the content type when it is exactly the default.
 fn format_headers_ts(headers: &Headers, skip_json_defaults: bool) -> Option<String> {
     let entries: Vec<String> = headers
         .iter()
@@ -562,10 +564,7 @@ fn format_headers_ts(headers: &Headers, skip_json_defaults: bool) -> Option<Stri
             }
             if skip_json_defaults
                 && lower == "content-type"
-                && v.values().len() == 1
-                && v.values()[0]
-                    .to_ascii_lowercase()
-                    .starts_with("application/json")
+                && matches!(v.values(), [one] if one == "application/json")
             {
                 return false;
             }
@@ -615,12 +614,13 @@ fn format_respond_spec(frame: &ExportServiceFrame) -> String {
     if let Some(status) = frame.status {
         fields.push(format!("status: {status}"));
     }
+    // `json:` only when the exported test sends the recorded bytes, as in local exports.
     let parsed_json = if is_json_content_type(&frame.headers) {
         frame
             .body
             .as_ref()
             .and_then(Body::as_text)
-            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .and_then(|t| js_stable_json(t.as_bytes()))
     } else {
         None
     };
@@ -977,6 +977,49 @@ mod tests {
             code.contains("import { openSystem } from \"@anomaly/tear/dst\";"),
             "{code}"
         );
+    }
+
+    #[test]
+    fn a_json_respond_is_a_literal_only_when_it_sends_the_recorded_reply() {
+        let spec = |content_type: &str, body: &str| {
+            let mut headers = Headers::new();
+            headers.insert("content-type".to_owned(), HeaderValue::from(content_type));
+            headers.insert(
+                "content-length".to_owned(),
+                HeaderValue::from(body.len().to_string().as_str()),
+            );
+            format_respond_spec(&ExportServiceFrame {
+                kind: "respond",
+                status: Some(200),
+                headers,
+                body: Some(Body::text(body)),
+            })
+        };
+        let plain = "application/json";
+        assert_eq!(
+            spec(plain, r#"{"ok":true}"#),
+            "{ status: 200, json: { ok: true } }"
+        );
+        for typed in ["application/json; v=2", "application/problem+json"] {
+            assert_eq!(
+                spec(typed, r#"{"ok":true}"#),
+                format!(
+                    "{{ status: 200, headers: {{ \"content-type\": \"{typed}\" }}, json: {{ ok: true }} }}"
+                )
+            );
+        }
+        for body in [
+            r#"{"id":12345678901234567890}"#,
+            r#"{"n":1.0}"#,
+            r#"{ "ok": true }"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"10":1,"2":2}"#,
+            r#"{"a":"\u00e9"}"#,
+        ] {
+            let spec = spec(plain, body);
+            let expected = format!("body: {} }}", quote_ts(body));
+            assert!(spec.ends_with(&expected), "{spec}");
+        }
     }
 
     #[test]

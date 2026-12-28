@@ -1683,6 +1683,11 @@ fn replayable_json(headers: &[(String, String)], body: &[u8]) -> Option<Value> {
     }) {
         return None;
     }
+    js_stable_json(body)
+}
+
+/// The JSON value of `body` when `JSON.stringify` of its literal gives back the same bytes.
+pub(crate) fn js_stable_json(body: &[u8]) -> Option<Value> {
     let value: Value = serde_json::from_slice(body).ok()?;
     (stable_in_js(&value) && serde_json::to_vec(&value).ok()? == body).then_some(value)
 }
