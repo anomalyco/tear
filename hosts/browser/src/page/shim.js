@@ -2148,10 +2148,17 @@
   class TearWebSocket extends EventTarget {
     constructor(url, protocols) {
       super();
-      const u = new RealURL(String(url), W.location.href);
+      let u;
+      try { u = new RealURL(String(url), W.location.href); } catch { throw new DOMException("Failed to construct 'WebSocket': The URL '" + url + "' is invalid.", "SyntaxError"); }
       if (u.protocol === "http:") u.protocol = "ws:"; else if (u.protocol === "https:") u.protocol = "wss:";
       if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new DOMException("Invalid WebSocket scheme", "SyntaxError");
-      this.url = u.href; this.readyState = 0; this.protocol = ""; this.extensions = ""; this.bufferedAmount = 0; this.binaryType = "blob";
+      if (u.hash !== "") throw new DOMException("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash.slice(1) + "'). Fragment identifiers are not allowed in WebSocket URLs.", "SyntaxError");
+      const list = protocols === undefined ? [] : Array.isArray(protocols) ? protocols.map(String) : [String(protocols)];
+      for (const p of list) {
+        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw new DOMException("Failed to construct 'WebSocket': The subprotocol '" + p + "' is invalid.", "SyntaxError");
+      }
+      if (new Set(list).size < list.length) throw new DOMException("Failed to construct 'WebSocket': A subprotocol is duplicated.", "SyntaxError");
+      this.url = u.href; this.readyState = 0; this.protocol = ""; this.extensions = ""; this.bufferedAmount = 0; this._binary = "blob";
       this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null; this._q = [];
       const route = routeOf(this.url);
       if (route === null) {
@@ -2160,13 +2167,18 @@
         return;
       }
       this._to = route.name;
-      const list = protocols === undefined ? [] : Array.isArray(protocols) ? protocols.map(String) : [String(protocols)];
       this._conn = openConn(route.name, { kind: "ws-open", url: this.url, protocols: list }, { waiting: () => this.readyState === 0, deliver: (m) => this._deliver(m) });
     }
+    get binaryType() { return this._binary; }
+    set binaryType(v) { if (v === "blob" || v === "arraybuffer") this._binary = v; }
     _pump() { while (this._q.length && this._q[0].p !== null) out(this._conn, this._to, this._q.shift().p); }
     send(data) {
       if (this.readyState === 0) throw new DOMException("WebSocket is still CONNECTING", "InvalidStateError");
-      if (this.readyState !== 1) return;
+      if (this.readyState !== 1) {
+        // Never sent, and never leaves the buffer.
+        this.bufferedAmount += isCrossBlob(data) ? data.size : isCrossArrayBuffer(data) || ArrayBuffer.isView(data) ? data.byteLength : enc.encode(String(data)).length;
+        return;
+      }
       if (isCrossBlob(data)) {
         const it = { p: null }; this._q.push(it);
         track(data.arrayBuffer()).then((b) => { it.p = { kind: "ws-message", body: { bytes: b64Of(new Uint8Array(b)) } }; this._pump(); });
@@ -2176,11 +2188,16 @@
       this._q.push({ p: { kind: "ws-message", body } }); this._pump();
     }
     close(code, reason) {
-      if (code !== undefined) { const n = Number(code); if (!Number.isInteger(n) || (n !== 1000 && (n < 3000 || n > 4999))) throw new DOMException("Invalid close code", "InvalidAccessError"); code = n; }
+      // A reason needs a code, and a code is cut to an integer first.
+      if (code !== undefined || reason !== undefined) {
+        const n = Math.trunc(Number(code));
+        if (n !== 1000 && !(n >= 3000 && n <= 4999)) throw new DOMException("Invalid close code", "InvalidAccessError");
+        code = n;
+      }
       reason = reason === undefined ? "" : String(reason);
       if (enc.encode(reason).length > 123) throw new DOMException("Close reason too long", "SyntaxError");
       if (this.readyState >= 2) return;
-      if (this.readyState === 0) { this.readyState = 3; conns.delete(this._conn); out(this._conn, this._to, { kind: "reset", reason: "aborted" }); queueMicrotask(() => { fire(this, new Event("error")); fire(this, new CloseEvent("close", { code: 1006, reason: "", wasClean: false })); }); return; }
+      if (this.readyState === 0) { this.readyState = 2; conns.delete(this._conn); out(this._conn, this._to, { kind: "reset", reason: "aborted" }); queueMicrotask(() => { this.readyState = 3; fire(this, new Event("error")); fire(this, new CloseEvent("close", { code: 1006, reason: "", wasClean: false })); }); return; }
       this.readyState = 2; this._q.push({ p: { kind: "ws-close", code: code === undefined ? 1005 : code, reason } }); this._pump();
     }
     _deliver(m) {
