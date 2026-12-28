@@ -113,19 +113,27 @@ export function isInstance<T>(err: unknown, ctor: abstract new (...args: never[]
 }
 
 /**
- * The `Error` options that keep `thrown` as the cause, or none when reading it (or a cause of its
- * own) throws: Jest and Vitest read the causes to print them, and Jest drops the whole file then.
+ * The `Error` options that keep `thrown` as the cause, or none when reading it (or one of its own
+ * causes or `AggregateError` errors) throws: Jest and Vitest read those to print them, and Jest
+ * drops the whole file then.
  */
 export function causeOptions(thrown: unknown): ErrorOptions | undefined {
   if (thrown === undefined) return undefined;
   try {
     const seen = new Set<unknown>();
-    let value: unknown = thrown;
-    while (typeof value === "object" && value !== null && !seen.has(value)) {
+    const pending: unknown[] = [thrown];
+    while (pending.length > 0) {
+      const value = pending.pop();
+      if ((typeof value !== "object" && typeof value !== "function") || value === null) continue;
+      if (seen.has(value)) continue;
       seen.add(value);
       const { message, stack } = value as { message?: unknown; stack?: unknown };
-      void [value instanceof Error, message, stack, "errors" in value];
-      value = "cause" in value ? value.cause : undefined;
+      void [value instanceof Error, message, stack];
+      if ("cause" in value) pending.push(value.cause);
+      if ("errors" in value) {
+        const errors = value.errors;
+        if (Array.isArray(errors)) for (const error of errors) pending.push(error);
+      }
     }
     return { cause: thrown };
   } catch {

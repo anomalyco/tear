@@ -230,12 +230,31 @@ describe("thrown values without a string message", () => {
   });
 
   test("a value that can't be inspected is left out as the cause, any other is kept", () => {
-    expect("cause" in checkFails(revoked.proxy)).toBe(false);
-    expect("cause" in checkFails(new Error("outer", { cause: revoked.proxy }))).toBe(false);
+    const callable = Proxy.revocable(() => {}, {});
+    callable.revoke();
+    for (const thrown of [
+      revoked.proxy,
+      callable.proxy,
+      new Proxy(() => {}, { getPrototypeOf: trap }),
+      new Error("outer", { cause: revoked.proxy }),
+      new AggregateError([new Error("inner"), revoked.proxy]),
+      new AggregateError([new Error("inner", { cause: revoked.proxy })]),
+      Object.defineProperty(new Error("outer"), "errors", { get: trap }),
+    ]) {
+      expect("cause" in checkFails(thrown)).toBe(false);
+    }
 
-    const circular = new Error("circular");
+    const circular = new AggregateError([], "circular");
+    circular.errors.push(circular);
     circular.cause = circular;
-    for (const thrown of [circular, new Error("outer", { cause: new Error("inner") }), "text", { code: 1 }]) {
+    for (const thrown of [
+      circular,
+      new Error("outer", { cause: new Error("inner") }),
+      new AggregateError([new Error("inner"), "text"]),
+      () => {},
+      "text",
+      { code: 1, errors: 2 },
+    ]) {
       expect(checkFails(thrown).cause).toBe(thrown);
     }
   });

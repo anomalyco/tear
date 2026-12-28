@@ -132,9 +132,9 @@ describe("printed replay commands run the failing property", () => {
     const args = ["jest", "--testMatch=**/jest-uninspectable.ts"];
     const { status, output } = run("npx", args, { NODE_OPTIONS: "--experimental-vm-modules" });
     expect(status).toBe(1);
-    expect(output).toContain("2 failed, 1 passed, 3 total");
-    expect(output).toMatch(/Minimal counterexample:\n\s+7\n/);
-    expect(printedReplays(output)).toHaveLength(1);
+    expect(output).toContain("4 failed, 1 passed, 5 total");
+    expect(output.match(/Minimal counterexample:\n\s+7\n/g)).toHaveLength(3);
+    expect(printedReplays(output)).toHaveLength(3);
     expect(output).toContain("Generator threw: ");
     expect(output).toContain("PBT_SEED=1 ");
   }, 30_000);
