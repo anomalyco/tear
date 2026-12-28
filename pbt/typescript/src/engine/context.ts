@@ -103,6 +103,15 @@ export function collect(tag: string, category?: string): void {
  */
 const DEFECT_NAMES = new Set(["TypeError", "ReferenceError", "RangeError", "SyntaxError"]);
 
+/** `err instanceof ctor`, but false where a proxy's trap throws or the proxy is revoked. */
+export function isInstance<T>(err: unknown, ctor: abstract new (...args: never[]) => T): err is T {
+  try {
+    return err instanceof ctor;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether `err` is an Error, including one from another JavaScript realm (a `node:vm` context,
  * an iframe, jsdom): there `instanceof Error` is false, so fall back to the realm-independent
@@ -136,7 +145,16 @@ function isDefect(err: unknown): boolean {
   return false;
 }
 
+/** The thrown value's origin. Never throws: a value that can't be inspected is an assertion failure. */
 export function extractFailureOrigin(err: unknown, defaultPropertyId: string): FailureOrigin {
+  try {
+    return inspectFailureOrigin(err, defaultPropertyId);
+  } catch {
+    return { property: defaultPropertyId, operator: "assertion", verdict: "assertionFailed" };
+  }
+}
+
+function inspectFailureOrigin(err: unknown, defaultPropertyId: string): FailureOrigin {
   if (err && typeof err === "object" && "failureOrigin" in err) {
     const partial = (err as { failureOrigin?: Partial<FailureOrigin> }).failureOrigin;
     if (partial && typeof partial === "object") {

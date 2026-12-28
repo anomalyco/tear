@@ -6,6 +6,7 @@ import {
   UsageError,
   errorMessageOf,
   extractFailureOrigin,
+  isInstance,
 } from "./context.ts";
 import { copyShared } from "./copy.ts";
 import { type CoverageResult, validateCoverage } from "./coverage.ts";
@@ -71,12 +72,12 @@ function callProperty<Args extends unknown[]>(
         return Promise.resolve(ret).then(
           (): CallResult => ({ status: "pass" }),
           (error: unknown): CallResult =>
-            error instanceof FilterRejectedError ? { status: "rejected" } : { status: "failed", error },
+            isInstance(error, FilterRejectedError) ? { status: "rejected" } : { status: "failed", error },
         );
       }
       return { status: "pass" };
     } catch (error) {
-      return error instanceof FilterRejectedError ? { status: "rejected" } : { status: "failed", error };
+      return isInstance(error, FilterRejectedError) ? { status: "rejected" } : { status: "failed", error };
     }
   });
 }
@@ -209,8 +210,8 @@ class PropertyDriver<Args extends unknown[]> {
       try {
         args = drawAllArgs<Args>(this.spec.gens, src);
       } catch (err) {
-        if (err instanceof FilterRejectedError) return this.report(src, null, { kind: "filtered" }, startedMs);
-        if (err instanceof OverrunAbortError) return this.report(src, null, { kind: "tooLarge" }, startedMs);
+        if (isInstance(err, FilterRejectedError)) return this.report(src, null, { kind: "filtered" }, startedMs);
+        if (isInstance(err, OverrunAbortError)) return this.report(src, null, { kind: "tooLarge" }, startedMs);
         // A confirmed failure is being shrunk: a candidate that can't be drawn isn't a simpler failure.
         if (this.drawnFailures > 1) return this.report(src, null, { kind: "filtered" }, startedMs);
         // Exploration and targeting draw from the seed; a saved or explicit replay doesn't.
@@ -235,7 +236,7 @@ class PropertyDriver<Args extends unknown[]> {
       outcome = { kind: "passed" };
     } else if (res.status === "rejected") {
       outcome = { kind: "rejected" };
-    } else if (res.error instanceof UsageError) {
+    } else if (isInstance(res.error, UsageError)) {
       this.usageError = res.error;
       outcome = { kind: "usage", message: res.error.message };
     } else {

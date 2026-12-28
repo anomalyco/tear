@@ -182,4 +182,28 @@ describe("thrown values without a string message", () => {
     const err = checkFails(Object.assign(new Error("x"), { message: Symbol("m") }));
     expect(err.message).toContain("Error:   [unprintable]");
   });
+
+  const trap = (): never => {
+    throw new Error("trap");
+  };
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  test.each([
+    ["a proxy whose getPrototypeOf trap throws", new Proxy({}, { getPrototypeOf: trap })],
+    ["a proxied Error whose getPrototypeOf trap throws", new Proxy(new Error("x"), { getPrototypeOf: trap })],
+    ["a proxy whose has trap throws", new Proxy({}, { has: trap })],
+    ["a revoked proxy", revoked.proxy],
+    ["an object whose failureOrigin getter throws", Object.defineProperty({}, "failureOrigin", { get: trap })],
+  ])("%s still reports the failure", async (_name, thrown) => {
+    checkFails(thrown);
+
+    const prop = property(gen.constant(7), async () => {
+      throw thrown;
+    });
+    const err = await prop.check({ seed: 123n, maxRuns: 1, failureDir: "none", env: {} }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(err).toBeInstanceOf(PropertyFailureError);
+  });
 });
