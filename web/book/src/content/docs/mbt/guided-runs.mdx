@@ -176,6 +176,8 @@ PASS replay two-host-chat (system chat.system.ts (hosts client, server))
 
 That's the quickest way to find a source of nondeterminism the adapters don't cover.
 
+`tear` controls the ordering it can see: choices, virtual clocks, its scheduler and messages routed through its adapters. When a test drives real OS-scheduled processes outside that boundary (for example, two processes racing on an OS file lock), the replay token records the steps rather than OS scheduling timing, so `--replay` may miss the race on a given attempt and `--twice` reports a divergence only if the two runs differ observably. Wrap `--replay` in a shell loop to retry a token like that.
+
 ## Several failures at once
 
 `--keep-going` runs every trial of a batch instead of stopping at the first failure. The first trial of each distinct identity is shrunk and kept, repeats are counted, and each failure prints with its own replay command. `--quiet-runs N` stops after `N` trials with nothing new; it's a single-host flag, and a system takes `--keep-going` alone.

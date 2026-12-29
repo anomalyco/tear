@@ -3479,7 +3479,10 @@ mod tests {
         assert_eq!(merged.coverage.len(), 2);
         assert_eq!(merged.coverage[0].label, "rare");
         assert_eq!(merged.coverage[0].trials, 0);
-        assert_eq!(merged.coverage[0].status, CoverageStatus::Insufficient);
+        assert_eq!(merged.coverage[0].status, CoverageStatus::Skipped);
+        assert_eq!(merged.coverage[1].label, "once");
+        assert_eq!(merged.coverage[1].trials, 0);
+        assert_eq!(merged.coverage[1].status, CoverageStatus::Skipped);
         assert_eq!(merged.verdict, None);
         assert_eq!(merged.message, None);
         assert_eq!(merged.token, None);
@@ -3497,8 +3500,75 @@ mod tests {
             },
         );
         assert_eq!(out["labels"][0]["trials"], 0, "{out}");
-        assert_eq!(out["coverage"][0]["status"], "insufficient", "{out}");
+        assert_eq!(out["coverage"][0]["status"], "skipped", "{out}");
+        assert_eq!(out["coverage"][1]["status"], "skipped", "{out}");
         assert!(out.get("coverageFailure").is_none(), "{out}");
+    }
+
+    #[test]
+    fn merged_system_seeds_all_failing_skip_coverage_and_keep_original_failure() {
+        let make_failed_seed = || {
+            let mut rep = system_report(
+                Vec::new(),
+                vec![
+                    CoverageOutcome {
+                        label: "never".to_owned(),
+                        min_percent: 0.0,
+                        trials: 0,
+                        percent: 0.0,
+                        status: CoverageStatus::Skipped,
+                    },
+                    CoverageOutcome {
+                        label: "rare".to_owned(),
+                        min_percent: 50.0,
+                        trials: 0,
+                        percent: 0.0,
+                        status: CoverageStatus::Skipped,
+                    },
+                ],
+                None,
+                None,
+                None,
+            );
+            rep.runs_executed = 1;
+            rep.failed_runs = 1;
+            rep
+        };
+        let merged = merge_system_label_reports(&[make_failed_seed(), make_failed_seed()]);
+        assert_eq!(merged.coverage.len(), 2);
+        assert!(merged
+            .coverage
+            .iter()
+            .all(|c| c.status == CoverageStatus::Skipped && c.trials == 0));
+        assert_eq!(merged.verdict, None);
+        assert_eq!(merged.message, None);
+        assert_eq!(merged.token, None);
+
+        let mut out = json!({
+            "operation": "test",
+            "runs": 2,
+            "failedRuns": 2,
+            "failure": { "origin": { "verdict": "assert" } },
+        });
+        crate::test_format::insert_label_report_fields(
+            &mut out,
+            &crate::test_format::LabelReport {
+                labels: &merged.labels,
+                dropped: merged.dropped,
+                dropped_at_least: merged.dropped_at_least,
+                coverage: &merged.coverage,
+                verdict: merged.verdict,
+                message: merged.message.as_deref(),
+                token: merged.token.as_deref(),
+            },
+        );
+        assert_eq!(out["coverage"][0]["status"], "skipped", "{out}");
+        assert_eq!(out["coverage"][1]["status"], "skipped", "{out}");
+        assert!(out.get("coverageFailure").is_none(), "{out}");
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &out, true),
+            Verdict::Fail
+        );
     }
 
     #[test]
@@ -3533,7 +3603,7 @@ mod tests {
         // A zero-run explore stays bounded even when cover was declared.
         let zero = json!({
             "operation": "test", "runs": 0, "failure": null,
-            "coverage": [{ "status": "insufficient" }],
+            "coverage": [{ "status": "skipped" }],
         });
         assert_eq!(
             system_verdict(&SystemMode::Explore, &zero, true),

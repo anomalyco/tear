@@ -237,6 +237,15 @@ pub fn coverage_summary_lines(coverage: &Value) -> Vec<String> {
     let Some(coverage) = coverage.as_array() else {
         return Vec::new();
     };
+    if coverage.is_empty() {
+        return Vec::new();
+    }
+    if coverage
+        .iter()
+        .all(|entry| entry["status"].as_str() == Some("skipped"))
+    {
+        return vec!["  coverage: skipped (no passing trials)".to_owned()];
+    }
     coverage
         .iter()
         .map(|entry| {
@@ -244,6 +253,9 @@ pub fn coverage_summary_lines(coverage: &Value) -> Vec<String> {
             let percent = entry["percent"].as_f64().unwrap_or(0.0);
             let min = entry["minPercent"].as_f64().unwrap_or(0.0);
             let status = entry["status"].as_str().unwrap_or("insufficient");
+            if status == "skipped" {
+                return format!("  coverage: skipped {label} (no passing trials)");
+            }
             if status != "met" && min == 0.0 {
                 return format!("  coverage: FAIL {label} never hit (needs at least one)");
             }
@@ -932,6 +944,37 @@ mod tests {
             vec![
                 "  coverage: FAIL never never hit (needs at least one)",
                 "  coverage: FAIL rare 0.0% < 99% (insufficient)",
+            ]
+        );
+    }
+
+    #[test]
+    fn coverage_summary_lines_reports_single_skipped_line_when_all_skipped() {
+        let one = json!([
+            { "label": "never", "minPercent": 0.0, "trials": 0, "percent": 0.0, "status": "skipped" }
+        ]);
+        let two = json!([
+            { "label": "never", "minPercent": 0.0, "trials": 0, "percent": 0.0, "status": "skipped" },
+            { "label": "rare", "minPercent": 50.0, "trials": 0, "percent": 0.0, "status": "skipped" }
+        ]);
+        for cov in [&one, &two] {
+            let lines = coverage_summary_lines(cov);
+            assert_eq!(lines, vec!["  coverage: skipped (no passing trials)"]);
+            let joined = lines.join("\n");
+            assert!(!joined.contains("FAIL"), "{joined}");
+            assert!(!joined.contains("insufficient"), "{joined}");
+            assert!(!joined.contains("never hit"), "{joined}");
+        }
+
+        let mixed = json!([
+            { "label": "hit", "minPercent": 50.0, "trials": 1, "percent": 100.0, "status": "met" },
+            { "label": "other", "minPercent": 0.0, "trials": 0, "percent": 0.0, "status": "skipped" }
+        ]);
+        assert_eq!(
+            coverage_summary_lines(&mixed),
+            vec![
+                "  coverage: PASS hit 100.0% >= 50% (met)",
+                "  coverage: skipped other (no passing trials)",
             ]
         );
     }

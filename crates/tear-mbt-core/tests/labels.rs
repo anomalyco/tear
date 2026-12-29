@@ -318,7 +318,7 @@ fn coverage_is_a_plain_observed_threshold() {
         Some("coverage not met after 4 passing trials: half in 50.0% of trials, needs 50.1%")
     );
 
-    // Zero passing trials report coverage without a failing verdict.
+    // Zero passing trials mark coverage skipped without a failing verdict.
     let mut empty = LabelAggregate::new();
     let req = vec![CoverRequirement {
         label: "never".to_owned(),
@@ -328,11 +328,21 @@ fn coverage_is_a_plain_observed_threshold() {
     let results = evaluate_coverage(&req, &empty);
     assert_eq!(results[0].trials, 0);
     assert_eq!(results[0].percent, 0.0);
-    assert_eq!(results[0].status, CoverageStatus::Insufficient);
+    assert_eq!(results[0].status, CoverageStatus::Skipped);
     let report = CoverageTracker::new(req).finalize(&empty);
     assert_eq!(report.verdict, None);
     assert!(report.message.is_none());
-    assert_eq!(report.results[0].status, CoverageStatus::Insufficient);
+    assert_eq!(report.results[0].status, CoverageStatus::Skipped);
+}
+
+#[test]
+fn coverage_status_skips_when_zero_passing_trials() {
+    assert_eq!(coverage_status(0, 0, 0.0), CoverageStatus::Skipped);
+    assert_eq!(coverage_status(0, 0, 50.0), CoverageStatus::Skipped);
+    assert_eq!(coverage_status(0, 0, 0.0).as_str(), "skipped");
+    assert_eq!(coverage_status(0, 0, 50.0).as_str(), "skipped");
+    assert_eq!(coverage_status(1, 0, 0.0), CoverageStatus::Insufficient);
+    assert_eq!(coverage_status(1, 0, 50.0), CoverageStatus::Insufficient);
 }
 
 struct Labeled {
@@ -653,7 +663,7 @@ fn guided_zero_passing_trials_reports_cover_without_verdict() {
     assert_eq!(report.runs_executed, 1);
     assert_eq!(report.coverage.len(), 1);
     assert_eq!(report.coverage[0].trials, 0);
-    assert_eq!(report.coverage[0].status, CoverageStatus::Insufficient);
+    assert_eq!(report.coverage[0].status, CoverageStatus::Skipped);
     assert_eq!(report.coverage_verdict, None);
     assert!(report.coverage_message.is_none());
     assert!(report.coverage_replay_token.is_none());

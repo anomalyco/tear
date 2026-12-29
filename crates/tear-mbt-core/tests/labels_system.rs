@@ -315,3 +315,171 @@ fn system_batch_does_not_extend_cover_runs() {
     assert_eq!(batch.runs(), 1);
     assert_eq!(batch.next_run(), None);
 }
+
+#[test]
+fn system_all_failing_trials_skip_coverage_without_coverage_failure() {
+    let sys = system();
+    let mut run_cfg = rc();
+    run_cfg.runs = 2;
+    run_cfg.keep_going = true;
+    run_cfg.cover = vec![
+        CoverRequirement {
+            label: "never".to_owned(),
+            min_percent: 0.0,
+        },
+        CoverRequirement {
+            label: "rare".to_owned(),
+            min_percent: 50.0,
+        },
+    ];
+    struct AlwaysFail;
+    impl SystemAdapter for AlwaysFail {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::Open { .. } | SystemNeed::Close { .. } => {
+                    Ok(SystemAnswer::Host(HostReply::quiet()))
+                }
+                SystemNeed::Settle { .. } => Ok(SystemAnswer::Host(HostReply {
+                    result: Some(json!({})),
+                    ..HostReply::quiet()
+                })),
+                SystemNeed::DriverOpen { .. }
+                | SystemNeed::DriverReply { .. }
+                | SystemNeed::DriverClose => plain(),
+                SystemNeed::DriverChoices { .. } => result(&json!({ "choices": [] })),
+                SystemNeed::DriverCheck { .. } => Ok(SystemAnswer::Driver(DriverReply {
+                    id: 0,
+                    outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                        kind: tear_protocol::ErrorKind::Assert,
+                        message: "always fails".to_owned(),
+                        stack: None,
+                        phase: None,
+                        failure: Some(tear_protocol::FailureWire {
+                            name: Some("always".to_owned()),
+                            message: "always fails".to_owned(),
+                            expected: None,
+                            observed: None,
+                            pattern: None,
+                            known_bug: false,
+                            issue: None,
+                        }),
+                    }),
+                    state: None,
+                    labels: vec![Label::event("seen")],
+                })),
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+    let report = drive_system(explore_system(&sys, &run_cfg), &mut AlwaysFail);
+    assert_eq!(report.runs_executed, 2);
+    assert_eq!(report.failed_runs, 2);
+    assert!(report.failure.is_some());
+    assert_eq!(report.coverage.len(), 2);
+    assert!(report
+        .coverage
+        .iter()
+        .all(|c| c.status == CoverageStatus::Skipped && c.trials == 0));
+    assert_eq!(report.coverage_verdict, None);
+    assert!(report.coverage_message.is_none());
+    assert!(report.coverage_replay_token.is_none());
+
+    // Control: a failing system run with no cover rules keeps coverage empty and retains failure.
+    let mut no_cover_rc = rc();
+    no_cover_rc.runs = 2;
+    no_cover_rc.keep_going = true;
+    let plain_report = drive_system(explore_system(&sys, &no_cover_rc), &mut AlwaysFail);
+    assert_eq!(plain_report.runs_executed, 2);
+    assert_eq!(plain_report.failed_runs, 2);
+    assert!(plain_report.failure.is_some());
+    assert!(plain_report.coverage.is_empty());
+    assert_eq!(plain_report.coverage_verdict, None);
+}
+
+#[test]
+fn system_mixed_pass_and_fail_evaluates_cover_on_passing_trials_only() {
+    let sys = system();
+    let mut rc = rc();
+    rc.runs = 2;
+    rc.keep_going = true;
+    rc.cover = vec![
+        CoverRequirement {
+            label: "hit-in-passed".to_owned(),
+            min_percent: 100.0,
+        },
+        CoverRequirement {
+            label: "only-in-failed".to_owned(),
+            min_percent: 0.0,
+        },
+    ];
+    struct FailFirstThenPass {
+        trial: usize,
+    }
+    impl SystemAdapter for FailFirstThenPass {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::Open { .. } | SystemNeed::Close { .. } => {
+                    Ok(SystemAnswer::Host(HostReply::quiet()))
+                }
+                SystemNeed::Settle { .. } => Ok(SystemAnswer::Host(HostReply {
+                    result: Some(json!({})),
+                    ..HostReply::quiet()
+                })),
+                SystemNeed::DriverOpen { .. } => {
+                    self.trial += 1;
+                    plain()
+                }
+                SystemNeed::DriverReply { .. } | SystemNeed::DriverClose => plain(),
+                SystemNeed::DriverChoices { .. } => result(&json!({ "choices": [] })),
+                SystemNeed::DriverCheck { .. } => {
+                    if self.trial == 1 {
+                        Ok(SystemAnswer::Driver(DriverReply {
+                            id: 0,
+                            outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                                kind: tear_protocol::ErrorKind::Assert,
+                                message: "first trial fails".to_owned(),
+                                stack: None,
+                                phase: None,
+                                failure: Some(tear_protocol::FailureWire {
+                                    name: Some("first".to_owned()),
+                                    message: "first trial fails".to_owned(),
+                                    expected: None,
+                                    observed: None,
+                                    pattern: None,
+                                    known_bug: false,
+                                    issue: None,
+                                }),
+                            }),
+                            state: None,
+                            labels: vec![Label::event("only-in-failed")],
+                        }))
+                    } else {
+                        labeled(vec![Label::event("hit-in-passed")])
+                    }
+                }
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+    let report = drive_system(
+        explore_system(&sys, &rc),
+        &mut FailFirstThenPass { trial: 0 },
+    );
+    assert_eq!(report.runs_executed, 2);
+    assert_eq!(report.failed_runs, 1);
+    assert!(report.failure.is_some());
+    assert_eq!(report.coverage.len(), 2);
+    assert_eq!(report.coverage[0].label, "hit-in-passed");
+    assert_eq!(report.coverage[0].trials, 1);
+    assert_eq!(report.coverage[0].percent, 100.0);
+    assert_eq!(report.coverage[0].status, CoverageStatus::Met);
+    assert_eq!(report.coverage[1].label, "only-in-failed");
+    assert_eq!(report.coverage[1].trials, 0);
+    assert_eq!(report.coverage[1].percent, 0.0);
+    assert_eq!(report.coverage[1].status, CoverageStatus::Insufficient);
+    assert_eq!(report.coverage_verdict, Some(CoverageVerdict::Fail));
+    assert!(report
+        .coverage_message
+        .as_deref()
+        .is_some_and(|m| m.starts_with("coverage not met after 1 passing trials:")));
+}
