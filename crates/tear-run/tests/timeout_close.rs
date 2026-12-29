@@ -547,11 +547,12 @@ fn socket_link_sends_close_and_ignores_late_frame_on_timeout() {
             .unwrap();
         stream.flush().unwrap();
         thread::sleep(Duration::from_millis(180));
+        let close_sent_at = Instant::now();
+        let _ = sent_tx.send(close_sent_at);
         stream
             .write_all(&encode_reply(&Reply::quiet(close_id)).unwrap())
             .unwrap();
         stream.flush().unwrap();
-        let _ = sent_tx.send(Instant::now());
         // Keep the socket open until tear hangs up so EOF cannot masquerade as the close ACK.
         let mut drain = [0u8; 16];
         let _ = reader.read(&mut drain);

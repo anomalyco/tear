@@ -73,13 +73,69 @@ function tcpTarget(target: string): { host: string; port: number } | undefined {
   return { host: host === "localhost" ? "127.0.0.1" : host, port: n };
 }
 
+/** Upper bound (ms) to wait for a socket's final reply flush before giving up and exiting. */
+const SOCKET_FLUSH_TIMEOUT_MS = 1_000;
+
+function isPeerHangupError(err: Error): boolean {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === "ECONNRESET" || code === "EPIPE";
+}
+
 /**
- * Dials tear (`TEAR_SOCKET`) and says hello as host `name`: an IPC socket path, or a loopback
- * TCP address (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost:PORT`, each with an optional
- * `tcp://` prefix), which is what `tear test --listen 127.0.0.1:0` prints. The hello carries
- * the run's token (`TEAR_SOCKET_TOKEN`, printed next to the address) so a listener takes this
- * host and not whatever dialed first.
+ * Flushes buffered writes with `socket.end()` under a bounded timeout so a peer that stops
+ * reading cannot keep the host alive forever. Once the last reply has been written, a peer
+ * hang-up (`ECONNRESET`/`EPIPE` or socket close) is treated as a clean shutdown.
  */
+function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (socket.destroyed || socket.writableEnded) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    let timedOut = false;
+    let timer: ReturnType<typeof raw.setTimeout> | undefined;
+    const onTrailingError = (err: Error) => {
+      if (timedOut || isPeerHangupError(err)) return;
+      throw err;
+    };
+    const finish = (err?: Error, closed = false) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) {
+        raw.clearTimeout(timer);
+        timer = undefined;
+      }
+      if (!closed && !socket.destroyed) {
+        // Absorb only expected peer hang-ups (or errors after our own timeout destroy) during
+        // teardown; let any other unexpected socket error surface rather than swallowing it.
+        socket.on("error", onTrailingError);
+        socket.once("close", () => socket.off("error", onTrailingError));
+      }
+      socket.off("error", onError);
+      socket.off("close", onClose);
+      if (err !== undefined) reject(err);
+      else resolve();
+    };
+    const onError = (err: Error) => {
+      if (isPeerHangupError(err)) finish();
+      else finish(err);
+    };
+    const onClose = () => {
+      finish(undefined, true);
+    };
+    timer = raw.setTimeout(() => {
+      timedOut = true;
+      finish();
+      if (!socket.destroyed) socket.destroy();
+    }, timeoutMs);
+    socket.once("error", onError);
+    socket.once("close", onClose);
+    socket.end(() => finish());
+  });
+}
+
+/** Internal dial helper that also exposes a bounded async flush for `serveChannel`. */
 async function dialInternal(
   target: string,
   name: string,
@@ -114,34 +170,20 @@ async function dialInternal(
       rl.close();
       socket.end();
     },
-    flushClose: () =>
-      new Promise<void>((resolve, reject) => {
-        rl.close();
-        if (socket.destroyed || socket.writableEnded) {
-          resolve();
-          return;
-        }
-        let settled = false;
-        const finish = (err?: Error) => {
-          if (settled) return;
-          settled = true;
-          socket.off("error", onError);
-          socket.off("close", onClose);
-          if (err !== undefined) reject(err);
-          else resolve();
-        };
-        const onError = (err: Error) => finish(err);
-        const onClose = (hadError: boolean) => {
-          if (hadError) finish(new Error("socket closed before flushing reply"));
-          else finish();
-        };
-        socket.once("error", onError);
-        socket.once("close", onClose);
-        socket.end(() => finish());
-      }),
+    flushClose: () => {
+      rl.close();
+      return flushSocketEnd(socket);
+    },
   };
 }
 
+/**
+ * Dials tear (`TEAR_SOCKET`) and says hello as host `name`: an IPC socket path, or a loopback
+ * TCP address (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost:PORT`, each with an optional
+ * `tcp://` prefix), which is what `tear test --listen 127.0.0.1:0` prints. The hello carries
+ * the run's token (`TEAR_SOCKET_TOKEN`, printed next to the address) so a listener takes this
+ * host and not whatever dialed first.
+ */
 export async function dial(
   target: string,
   name: string,
@@ -316,31 +358,10 @@ export async function openChannel(): Promise<Channel> {
     write = (frame) => {
       socket.write(frame);
     };
-    done = () =>
-      new Promise<void>((resolve, reject) => {
-        finish();
-        if (socket.destroyed || socket.writableEnded) {
-          resolve();
-          return;
-        }
-        let settled = false;
-        const complete = (err?: Error) => {
-          if (settled) return;
-          settled = true;
-          socket.off("error", onError);
-          socket.off("close", onClose);
-          if (err !== undefined) reject(err);
-          else resolve();
-        };
-        const onError = (err: Error) => complete(err);
-        const onClose = (hadError: boolean) => {
-          if (hadError) complete(new Error("channel socket closed before flushing reply"));
-          else complete();
-        };
-        socket.once("error", onError);
-        socket.once("close", onClose);
-        socket.end(() => complete());
-      });
+    done = () => {
+      finish();
+      return flushSocketEnd(socket);
+    };
     preemptClose = true;
     preemptDelayMs = DEFAULT_CHANNEL_PREEMPT_DELAY_MS;
   } else if (socketPath) {
