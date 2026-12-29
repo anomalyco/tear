@@ -85,9 +85,57 @@ describe("EventSource", () => {
     ["text/plain, text/event-stream", true],
     ["text/event-stream, text/plain", false],
     ["text/event-stream; charset=latin1, text/event-stream", false],
+    ["text/event-stream, */*; charset=utf-8", false],
+    // A quote left open, ending in a lone backslash.
+    ['text/event-stream; charset="utf-8\\', false],
+    ['text/event-stream; charset="\\', false],
+    ['text/event-stream; a="x, text/plain\\', true],
+    ['text/event-stream; a="x; charset=latin1, text/plain\\', true],
   ] as const) {
     test(`a response of ${contentType} is ${ok ? "read" : "refused"}`, async () => {
       expect(await stream(ok ? ["data: a\n\n"] : [], contentType)).toEqual(ok ? ["open", 'message "a" '] : ["error 2"]);
     });
   }
+
+  /** Whether the page reads a response of each type. */
+  const read = async (types: string[]) => {
+    const out: [string, boolean][] = [];
+    for (const type of types) out.push([type, (await stream([], type))[0] === "open"]);
+    return out;
+  };
+
+  test("only spaces and tabs are trimmed from a type and its charset", async () => {
+    const E = "text/event-stream";
+    for (const c of ["\v", "\f"]) {
+      const types = [`${E}; charset=${c}utf-8`, `${E}; charset=utf-8${c}`, `${E}; charset="${c}utf-8${c}"`, `${E}; charset=${c}`, `${c}${E}`, `${E}${c}`, `text/plain,${c}${E}`];
+      expect(await read(types)).toEqual(types.map((type) => [type, false]));
+    }
+    const types = [`\t${E} ;\tcharset= \tutf-8\t `, `${E}; charset="\t utf-8 \t"`];
+    expect(await read(types)).toEqual(types.map((type) => [type, true]));
+  });
+
+  test("a charset whose bytes aren't UTF-8 counts as none", async () => {
+    const charsets: [charset: string, ok: boolean][] = [
+      ["\xa0utf-8", true], ["latin1\xa0", true], ['"lat\xe9in1"', true], ["\xa0; charset=latin1", true], ["latin1\xe2\x80", true],
+      // The same characters as UTF-8 are part of the charset.
+      ["\xc2\xa0utf-8", false], ["utf-8\xc3\xa9", false],
+    ];
+    const types = charsets.map(([charset, ok]) => ["text/event-stream; charset=" + charset, ok] as [string, boolean]);
+    expect(await read(types.map(([type]) => type))).toEqual(types);
+  });
+
+  test("Content-Type parsing ignores page mutations to String and RegExp prototypes", async () => {
+    const h = harness(host());
+    await h.open();
+    await h.act(`
+      String.prototype.matchAll = () => { throw new Error('mutated matchAll'); };
+      String.prototype.replace = () => { throw new Error('mutated replace'); };
+      RegExp.prototype.exec = () => { throw new Error('mutated exec'); };
+      ${OPEN}
+    `);
+    await h.deliver({ conn: "web/0", kind: "response", status: 200, headers: { "content-type": 'text/event-stream; charset="utf-8"' }, stream: true });
+    await h.deliver({ conn: "web/0", kind: "chunk", body: { text: "data: ok\n\n" } });
+    expect(await h.observe<string[]>()).toEqual(["open", 'message "ok" ']);
+    await h.close();
+  });
 });

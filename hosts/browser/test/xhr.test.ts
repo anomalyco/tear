@@ -77,6 +77,32 @@ describe("response types", () => {
     const code = "const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.overrideMimeType('text/plain; charset=x-user-defined'); x.onload = () => log.push([...x.responseText].map((c) => c.charCodeAt(0))); x.send();";
     expect(await run(code, answer("text/html", "é"))).toEqual([[63427, 63401]]);
   });
+
+  /** The blob type and the text that `mime` makes of "é" from a windows-1251 server. */
+  const override = (mime: string) => {
+    const get = (type: string, show: string) => `{ const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.overrideMimeType(${JSON.stringify(mime)}); x.responseType = '${type}'; x.onload = () => log.push(${show}); x.send(); }`;
+    return run(get("blob", "x.response.type") + get("text", "x.response"), async (h) => {
+      for (const conn of ["web/0", "web/1"]) await answer("text/plain; charset=windows-1251", "é", conn)(h);
+    });
+  };
+
+  test("overrideMimeType() drops the charset of an invalid type", async () => {
+    for (const mime of [
+      "notamime; charset=iso-8859-1", "a b/c; charset=iso-8859-1", "text/; charset=iso-8859-1", "; charset=iso-8859-1",
+      // A parameter that can't be read makes the whole type invalid.
+      "text/plain; charset=iso-8859-1;", "text/plain; foo; charset=iso-8859-1", "text/plain; charset=iso-8859-1 junk", 'text/plain; charset="iso-8859-1', "text/plain;\u00a0charset=iso-8859-1",
+    ]) expect([mime, ...(await override(mime))]).toEqual([mime, "application/octet-stream", "Г©"]);
+  });
+
+  test("overrideMimeType() reads the charset of a valid type as Chromium does", async () => {
+    const LATIN1 = "Ã©", KEPT = "Г©";
+    for (const [mime, text] of [
+      ["text/plain; charset='iso-8859-1'", LATIN1],
+      ['text/plain; charset=" iso-8859-1 "', LATIN1],
+      ["text/plain; a={}; charset = iso-8859-1 ", LATIN1],
+      ['text/plain; charset=""; charset=iso-8859-1', KEPT],
+    ] as const) expect([mime, ...(await override(mime))]).toEqual([mime, "text/plain", text]);
+  });
 });
 
 describe("byte order marks", () => {
@@ -210,6 +236,7 @@ describe("requests", () => {
     ["POST", "new Uint8Array([97])", undefined, { bytes: "YQ==" }],
     ["POST", "new DOMParser().parseFromString('<a>é</a>', 'text/xml')", "application/xml;charset=UTF-8", { text: "<a>é</a>" }],
     ["POST", "new DOMParser().parseFromString('<!doctype html><p>hi<br>', 'text/html')", "text/html;charset=UTF-8", { text: "<!DOCTYPE html><html><head></head><body><p>hi<br></p></body></html>" }],
+    ["POST", "new Document()", undefined, { text: "" }],
     ["GET", "'a'", undefined, null],
   ];
   for (const [method, body, contentType, sent] of cases) {
@@ -229,6 +256,31 @@ describe("requests", () => {
     });
   });
 
+  test("a charset in the page's own Content-Type becomes UTF-8 when the body is text", async () => {
+    const XML = "new DOMParser().parseFromString('<a/>', 'text/xml')", HTML = "new DOMParser().parseFromString('<p>', 'text/html')";
+    const cases: [body: string, own: string, sent: string][] = [
+      [XML, "text/xml; charset=iso-8859-1", "text/xml; charset=UTF-8"],
+      [XML, "application/xml;a=b;charset=iso-8859-1;c=d", "application/xml;a=b;charset=UTF-8;c=d"],
+      [XML, "  TEXT/XML ;\tCHARSET = 'ISO-8859-1'  ", "TEXT/XML ;\tCHARSET = 'UTF-8'"],
+      [HTML, 'text/html; charset="utf-8"', 'text/html; charset="UTF-8"'],
+      ["'a'", "text/plain; charset=iso-8859-1; charset=utf-16", "text/plain; charset=UTF-8; charset=UTF-8"],
+      ["new URLSearchParams({ a: 'b' })", "text/plain; charset=iso-8859-1", "text/plain; charset=UTF-8"],
+      // Nothing to rewrite.
+      [XML, "text/xml", "text/xml"],
+      [XML, "text/xml; charset=; charset=iso-8859-1", "text/xml; charset=; charset=iso-8859-1"],
+      [XML, "text/xml; x-charset=iso-8859-1", "text/xml; x-charset=iso-8859-1"],
+      // Not text the browser encodes.
+      ["new Blob(['a'], { type: 'text/plain;charset=UTF-8' })", "text/plain; charset=iso-8859-1", "text/plain; charset=iso-8859-1"],
+      ["new Uint8Array([97])", "text/plain; charset=iso-8859-1", "text/plain; charset=iso-8859-1"],
+      ["new FormData()", "text/plain; charset=iso-8859-1", "text/plain; charset=iso-8859-1"],
+    ];
+    const code = cases.map(([body, own], i) => `{ const x = new XMLHttpRequest(); x.open('POST', S + '/${i}'); x.setRequestHeader('Content-Type', ${JSON.stringify(own)}); x.send(${body}); }`).join("\n");
+    await run(code, async (h) => {
+      const types = new Map((h.sent as unknown as { url: string; headers: Record<string, string> }[]).map((m) => [m.url, m.headers["content-type"]]));
+      expect(cases.map(([body, own], i) => [body, own, types.get(`http://server.tear.test/${i}`)])).toEqual(cases);
+    });
+  });
+
   test("upload reports the body's progress, or its abort", async () => {
     const watch = "for (const n of ['loadstart', 'progress', 'abort', 'load', 'loadend']) x.upload.addEventListener(n, (e) => log.push(n + ' ' + e.loaded + '/' + e.total));";
     const post = `const x = new XMLHttpRequest(); x.open('POST', S + '/p'); ${watch} x.send('hello');`;
@@ -245,6 +297,97 @@ describe("requests", () => {
       for (const n of ['loadstart', 'progress', 'abort', 'load', 'loadend']) x.upload.addEventListener(n, (e) => { log.push(n + ' ' + e.loaded + '/' + e.total); if (n === 'progress') x.abort(); });
       x.send('hello');`;
     expect(await run(code)).toEqual(["loadstart 0/5", "progress 5/5", "abort 5/5", "loadend 5/5", "x abort", "x loadend"]);
+  });
+
+  test("abort() inside the request's own loadstart ends the upload too, even without a body", async () => {
+    const watch = "for (const n of ['loadstart', 'progress', 'abort', 'load', 'loadend']) { x.addEventListener(n, (e) => log.push(n + ' ' + e.loaded + '/' + e.total)); x.upload.addEventListener(n, (e) => log.push('up:' + n + ' ' + e.loaded + '/' + e.total)); }";
+    const abort = "x.addEventListener('loadstart', () => x.abort());";
+    const start = "const x = new XMLHttpRequest(); x.open(";
+    const ended = ["loadstart 0/0", "up:abort 0/0", "up:loadend 0/0", "abort 0/0", "loadend 0/0"];
+    for (const [args, body] of [["'POST', S + '/p'", "'hello'"], ["'POST', S + '/p'", "''"], ["'POST', S + '/p'", ""], ["'GET', S + '/p'", ""], ["'POST', 'data:,a'", "'hello'"]]) {
+      const log = await run(`${start}${args}); ${watch} ${abort} x.send(${body}); log.push(x.readyState);`, async (h) => expect(h.sent).toEqual([]));
+      expect([args, body, ...log]).toEqual([args, body, ...ended, 0]);
+    }
+    // Listeners added while loadstart runs hear it as well.
+    const late = `${start}'POST', S + '/p'); x.addEventListener('loadstart', () => { ${watch} }); ${abort} x.send('hello');`;
+    expect(await run(late)).toEqual(ended.slice(1));
+    // Once loadstart is over, a request to another origin without a body has no upload to end.
+    expect(await run(`${start}'POST', S + '/p'); ${watch} x.send(); x.abort();`)).toEqual(["loadstart 0/0", "abort 0/0", "loadend 0/0"]);
+  });
+
+  test("reusing an XHR carries Chromium's upload state across requests", async () => {
+    const watch = "for (const n of ['loadstart', 'progress', 'abort', 'load', 'loadend']) { x.addEventListener(n, (e) => log.push(n + ' ' + e.loaded + '/' + e.total)); x.upload.addEventListener(n, (e) => log.push('up:' + n + ' ' + e.loaded + '/' + e.total)); }";
+    const reuse = async (first: string, second: string) => {
+      const h = harness(host());
+      await h.open();
+      await h.act(`window.x = new XMLHttpRequest(); ${first}`);
+      const req = h.sent[0] as unknown as { conn: string };
+      await h.deliver({ conn: req.conn, kind: "response", status: 200, headers: { "content-type": "text/plain" }, body: { text: "ok" } });
+      await h.act(`log.length = 0; ${second}`);
+      const out = await h.observe<string[]>();
+      await h.close();
+      return out;
+    };
+    const noUpload = ["loadstart 0/0", "abort 0/0", "loadend 0/0"];
+    // After a completed GET (watched or unwatched) or unwatched POST, aborting the next request in loadstart skips upload events.
+    expect(await reuse(`${watch} x.open('GET', S + '/1'); x.send();`, "x.open('POST', S + '/2'); x.addEventListener('loadstart', () => x.abort()); x.send('hi');")).toEqual(noUpload);
+    expect(await reuse("x.open('POST', S + '/1'); x.send('hello');", `${watch} x.open('POST', S + '/2'); x.addEventListener('loadstart', () => x.abort()); x.send('hi');`)).toEqual(noUpload);
+    // After a watched POST of 5 bytes, aborting the next request in loadstart or right after send carries 5/5.
+    expect(await reuse(`${watch} x.open('POST', S + '/1'); x.send('hello');`, "x.open('POST', S + '/2'); x.addEventListener('loadstart', () => x.abort()); x.send('hi');")).toEqual(["loadstart 0/0", "up:abort 5/5", "up:loadend 5/5", "abort 0/0", "loadend 0/0"]);
+    expect(await reuse(`${watch} x.open('POST', S + '/1'); x.send('hello');`, "x.open('POST', S + '/2'); x.send('hi'); x.abort();")).toEqual(["loadstart 0/0", "up:loadstart 0/2", "up:abort 5/5", "up:loadend 5/5", "abort 0/0", "loadend 0/0"]);
+    // Expired { once: true } and aborted { signal } listeners no longer count as watching on the next POST.
+    expect(await reuse("x.upload.addEventListener('load', () => {}, { once: true }); x.open('POST', S + '/1'); x.send('hello');", "x.open('POST', S + '/2'); x.send('hi');",)).toBeDefined();
+    const onceAndSignal = async (setup: string) => {
+      const h = harness(host());
+      await h.open();
+      await h.act(`window.x = new XMLHttpRequest(); ${setup} x.open('POST', S + '/1'); x.send('hello');`);
+      const r1 = h.sent[0] as unknown as { conn: string };
+      await h.deliver({ conn: r1.conn, kind: "response", status: 200, headers: { "content-type": "text/plain" }, body: { text: "ok" } });
+      await h.act("x.open('POST', S + '/2'); x.send('hi');");
+      const r2 = h.sent[1] as unknown as { conn: string };
+      await h.deliver({ conn: r2.conn, kind: "response", status: 200, headers: { "content-type": "text/plain" }, body: { text: "ok" } });
+      await h.act(`log.length = 0; ${watch} x.open('POST', S + '/3'); x.addEventListener('loadstart', () => x.abort()); x.send('yo');`);
+      const out = await h.observe<string[]>();
+      await h.close();
+      return out;
+    };
+    expect(await onceAndSignal("x.upload.addEventListener('load', () => {}, { once: true });")).toEqual(noUpload);
+    expect(await onceAndSignal("const ac = new AbortController(); x.upload.addEventListener('load', () => {}, { signal: ac.signal }); ac.abort();")).toEqual(noUpload);
+    // Aborting inside upload progress still records 5/5 for the next request.
+    const progressReuse = async () => {
+      const h = harness(host());
+      await h.open();
+      await h.act(`window.x = new XMLHttpRequest(); ${watch} x.upload.addEventListener('progress', () => x.abort(), { once: true }); x.open('POST', S + '/1'); x.send('hello');`);
+      await h.act("log.length = 0; x.open('POST', S + '/2'); x.addEventListener('loadstart', () => x.abort()); x.send('hi');");
+      const out = await h.observe<string[]>();
+      await h.close();
+      return out;
+    };
+    expect(await progressReuse()).toEqual(["loadstart 0/0", "up:abort 5/5", "up:loadend 5/5", "abort 0/0", "loadend 0/0"]);
+  });
+
+  test("overrideMimeType('charset/...') keeps the response charset and ignores page prototype mutations", async () => {
+    const raw = Buffer.from([0xc3, 0xa9]).toString("base64");
+    const reply = async (h: ReturnType<typeof harness>) => {
+      for (const m of h.sent as unknown as { conn: string }[]) {
+        await h.deliver({ conn: m.conn, kind: "response", status: 200, headers: { "content-type": "text/plain; charset=windows-1251" }, body: { bytes: raw } });
+      }
+    };
+    const code = `
+      const a = new XMLHttpRequest(); a.open('GET', S + '/1'); a.overrideMimeType('charset/plain; charset=iso-8859-1'); a.onload = () => log.push(a.responseText); a.send();
+      const b = new XMLHttpRequest(); b.open('GET', S + '/2'); b.overrideMimeType('charset/plain; charset=iso-8859-1'); b.responseType = 'blob'; b.onload = () => log.push(b.response.type); b.send();
+      const s = new XMLHttpRequest(); s.open('GET', S + '/2b'); s.overrideMimeType(' charset/plain; charset=iso-8859-1'); s.onload = () => log.push(s.responseText); s.send();
+      const p = new XMLHttpRequest(); p.open('POST', S + '/2c'); p.setRequestHeader('Content-Type', 'charsetfoo/plain; charset=iso-8859-1'); p.send('x');
+      String.prototype.replace = () => { throw new Error('mutated replace'); };
+      RegExp.prototype.exec = () => { throw new Error('mutated exec'); };
+      const c = new XMLHttpRequest(); c.open('POST', S + '/3'); c.setRequestHeader('Content-Type', 'text/xml; charset=iso-8859-1'); c.onload = () => log.push(c.responseText); c.send('x');
+    `;
+    expect(await run(code, async (h) => {
+      const sent = h.sent as unknown as { url: string; headers: Record<string, string> }[];
+      expect(sent.find((m) => m.url.endsWith("/2c"))?.headers["content-type"]).toBe("charsetfoo/plain; charset=iso-8859-1");
+      expect(sent.find((m) => m.url.endsWith("/3"))?.headers["content-type"]).toBe("text/xml; charset=UTF-8");
+      await reply(h);
+    })).toEqual(["Г©", "charset/plain", "Ã©", "Г©"]);
   });
 
   test("open() rejects non-ByteString and invalid HTTP token methods", async () => {
