@@ -338,6 +338,23 @@ describe("node:http servers, captured", () => {
     ]);
   });
 
+  test("a delivered request without a host header sees the URL's host in the handler", async () => {
+    const h = nodeServer();
+    ok(await h.open());
+    const r = ok(await h.deliver(msg.request("client/0", "client", "server", "POST", "http://server.tear.test/buffered", "payload")));
+    expect(json(r.out)).toEqual([
+      {
+        conn: "client/0",
+        from: "server",
+        to: "client",
+        kind: "response",
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: { text: JSON.stringify({ method: "POST", got: "payload", host: "server.tear.test" }) },
+      },
+    ]);
+  });
+
   test("writeHead + write before end streams (SSE): a stream head, then one chunk per turn, then end", async () => {
     const h = nodeServer();
     ok(await h.open());
