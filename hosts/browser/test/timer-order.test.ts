@@ -210,4 +210,47 @@ describe("timers due in the same millisecond", () => {
       expect(result).toEqual({ log: [...expected, "ok"], nextTimerNs: null });
     }
   }, 60_000);
+
+  const sandboxedFrame = (body: string) => `new Promise((resolve) => {
+    addEventListener("message", (event) => log.push(event.data));
+    const frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.srcdoc = ${JSON.stringify(`<body><script>${body}</script>`).replace(/<\//g, "<\\/")};
+    frame.onload = resolve;
+    document.body.append(frame);
+  })`;
+
+  test("a fetch started by a sandboxed frame's held callback completes after the batch", async () => {
+    const expected = Array.from({ length: 200 }, (_, i) => `timer ${i}`);
+    for (let run = 0; run < 3; run++) {
+      const result = await fire(sandboxedFrame(`
+        setTimeout(() => {
+          parent.postMessage("timer 0", "*");
+          void fetch("/response.txt").then((r) => r.text()).then((text) => parent.postMessage(text, "*"));
+        }, 10);
+        for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("timer " + i, "*"), 10);
+      `), "0", 40);
+      expect(result).toEqual({ log: [...expected, "ok"], nextTimerNs: null });
+    }
+  }, 60_000);
+
+  test("a navigation in a sandboxed frame ends the batch", async () => {
+    const { log } = await fire(sandboxedFrame(`
+      setTimeout(() => { parent.postMessage("first", "*"); location.href = "/child.html"; }, 10);
+      for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("stray", "*"), 10);
+    `), "0", 40);
+    expect(log[0]).toBe("first");
+    // Until the new document loads, the old one still releases one timer per evaluation.
+    expect(log.length).toBeLessThan(50);
+  }, 60_000);
+
+  test("a sandboxed frame's held callbacks still run when a navigation does not replace the document", async () => {
+    const result = await fire(sandboxedFrame(`
+      const say = (label) => parent.postMessage(label + "@" + (Date.now() - 1767225600000), "*");
+      setTimeout(() => { say("first"); location.href = "/no-content"; }, 10);
+      setTimeout(() => say("second"), 10);
+      setTimeout(() => say("third"), 10);
+    `), "0", 40);
+    expect(result).toEqual({ log: ["first@10", "second@10", "third@10"], nextTimerNs: null });
+  }, 60_000);
 });
