@@ -1304,3 +1304,70 @@ fn shrink_streams_post_detour_reclear_truncation_does_not_probe_dropped_horizon(
     assert!(!probed_past_cap);
     assert!(trials < 1000, "spent {trials} trials");
 }
+
+#[test]
+fn shrink_streams_drops_stale_horizon_when_sibling_shift_lowers_max_at_same_length() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:a", vec![dec(2), dec(500)]);
+    s0.set_stream("node:b", vec![dec(1)]);
+    let mut s1 = frame(vec![]);
+    s1.streams.clear();
+    let tape = StatefulTape {
+        steps: vec![s0, s1],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:a");
+            let b = cand.steps[0].stream("node:b");
+            if b == [dec(0)] && a.len() == 1 && a[0].at > 128 {
+                probed_past_cap = true;
+            }
+            // Before node:b shifts [1] -> [0], node:a needs [2, 500], so Phase 3 records 500.
+            // Once node:b shifts to [0], the effective tape moves node:a from [2, 500] to [2, 10]
+            // (same length 2, lower max) and truncates from 2 steps to 1. Phase 4 must ignore 500.
+            let ok = (b == [dec(1)] && a == [dec(2), dec(500)])
+                || (b == [dec(0)] && (a == [dec(2), dec(500)] || a == [dec(2), dec(10)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if b == [dec(0)] {
+                eff.steps[0].set_stream("node:a", vec![dec(2), dec(10)]);
+                if eff.steps.len() > 1 {
+                    eff.steps.truncate(1);
+                }
+            }
+            Some((eff, ()))
+        },
+    ));
+    let a: Vec<u32> = best.steps[0]
+        .stream("node:a")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    let b: Vec<u32> = best.steps[0]
+        .stream("node:b")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(best.steps.len(), 1);
+    assert_eq!(a, [2, 10]);
+    assert_eq!(b, [0]);
+    assert!(
+        !probed_past_cap,
+        "Phase 4 must not probe past 128 once node:a dropped from [2, 500] to [2, 10]"
+    );
+    assert!(trials < 250, "spent {trials} trials");
+}

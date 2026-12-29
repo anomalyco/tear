@@ -1404,7 +1404,8 @@ pub async fn shrink_streams<T>(
                             .unwrap_or_default();
                         Horizon {
                             len: list.len(),
-                            max_at: stored.for_list(list),
+                            pre_polish_max: stored.for_list(list),
+                            post_polish_max: list.iter().map(|d| d.at).max().unwrap_or(0),
                         }
                     })
                     .collect();

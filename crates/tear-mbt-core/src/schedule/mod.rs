@@ -390,28 +390,32 @@ enum Attempt {
     Stop,
 }
 
-/// A step's pre-Phase-3 search horizon paired with its deviation count when recorded. Once a step
-/// has fewer than `len` deviations, the recorded `max_at` is stale and ignored.
+/// A step's pre-Phase-3 search horizon paired with its deviation count and post-Phase-3 maximum.
+/// Once a step has fewer than `len` deviations, or its maximum drops below `post_polish_max`
+/// outside its own Phase 3 polish, the recorded `pre_polish_max` is stale and ignored.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Horizon {
     pub(crate) len: usize,
-    pub(crate) max_at: u32,
+    pub(crate) pre_polish_max: u32,
+    pub(crate) post_polish_max: u32,
 }
 
 impl Horizon {
     fn from_list(list: &[ReplayDecision]) -> Self {
+        let m = max_at(list);
         Self {
             len: list.len(),
-            max_at: max_at(list),
+            pre_polish_max: m,
+            post_polish_max: m,
         }
     }
 
     pub(crate) fn for_list(self, list: &[ReplayDecision]) -> u32 {
         let cur = max_at(list);
-        if list.len() < self.len {
+        if list.len() < self.len || cur < self.post_polish_max {
             cur
         } else {
-            cur.max(self.max_at)
+            cur.max(self.pre_polish_max)
         }
     }
 }
@@ -652,7 +656,7 @@ pub(crate) async fn shrink_lists_pass(
                 if let Some(h) = phase3_horizons.as_mut() {
                     if best.len() == h.len() {
                         for (slot, l) in h.iter_mut().zip(&best) {
-                            if l.len() < slot.len {
+                            if l.len() < slot.len || max_at(l) < slot.post_polish_max {
                                 *slot = Horizon::from_list(l);
                             }
                         }
@@ -738,7 +742,8 @@ pub(crate) async fn shrink_lists_pass(
                         .unwrap_or_default();
                     Horizon {
                         len: l.len(),
-                        max_at: carried.for_list(l),
+                        pre_polish_max: carried.for_list(l),
+                        post_polish_max: max_at(l),
                     }
                 })
                 .collect(),
@@ -759,12 +764,31 @@ pub(crate) async fn shrink_lists_pass(
                     i += 1;
                     continue;
                 }
+                let old_max = max_at(&best[s]);
+                let expected_min = if d.at == old_max {
+                    old_max.saturating_sub(1)
+                } else {
+                    old_max
+                };
                 let mut cand = best.clone();
                 cand[s][i].at -= 1;
                 if let Some(n) = cand[s][i].nth.as_mut() {
                     *n -= 1;
                 }
-                match attempt(cand, &mut best).await {
+                let res = attempt(cand, &mut best).await;
+                if matches!(res, Attempt::Accepted | Attempt::Stop) {
+                    if let Some(slot) = phase3_horizons.as_mut().and_then(|h| h.get_mut(s)) {
+                        if let Some(list) = best.get(s) {
+                            let new_max = max_at(list);
+                            if list.len() < slot.len || new_max < expected_min {
+                                *slot = Horizon::from_list(list);
+                            } else {
+                                slot.post_polish_max = slot.post_polish_max.min(new_max);
+                            }
+                        }
+                    }
+                }
+                match res {
                     Attempt::Accepted => {}
                     Attempt::Rejected => i += 1,
                     Attempt::Stop => break 'pass,
@@ -799,7 +823,7 @@ pub(crate) async fn shrink_lists_pass(
     if let Some(h) = phase3_horizons.as_mut() {
         if best.len() == h.len() {
             for (slot, l) in h.iter_mut().zip(&best) {
-                if l.len() < slot.len {
+                if l.len() < slot.len || max_at(l) < slot.post_polish_max {
                     *slot = Horizon::from_list(l);
                 }
             }
@@ -1558,9 +1582,14 @@ mod tests {
             ShrinkPass::TailOnly(vec![
                 Horizon {
                     len: 2,
-                    max_at: 1_000_000,
+                    pre_polish_max: 1_000_000,
+                    post_polish_max: 1_000_000,
                 },
-                Horizon { len: 1, max_at: 1 },
+                Horizon {
+                    len: 1,
+                    pre_polish_max: 1,
+                    post_polish_max: 1,
+                },
             ]),
             async |cand: &[Vec<ReplayDecision>]| {
                 if cand[0].len() == 1 && cand[0][0].at > MAX_SINGLE_POINTS {
