@@ -34,7 +34,7 @@ function chunkBytes(chunk: unknown): Uint8Array {
   throw new TypeError("Expected an ArrayBuffer, ArrayBufferView, or string chunk");
 }
 
-function errorMessage(err: unknown): string {
+export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 

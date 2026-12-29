@@ -100,6 +100,11 @@ export interface HibernatableWebSocket {
 export interface DurableObjectState {
   readonly id: DurableObjectId;
   readonly storage: DurableObjectStorage;
+  /**
+   * Runs `callback` with the input gate closed. As in workerd, a throw in it resets the object as
+   * `abort` does, with the error as its callers' error: the promise never settles, so code after it
+   * (a `catch` too) doesn't run.
+   */
   blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
   waitUntil(promise: Promise<unknown>): void;
   /**
@@ -590,6 +595,8 @@ function cursor<Row>(rows: Row[], rawRows: unknown[][], columnNames: string[], r
 export interface StateHooks {
   waitUntil(p: Promise<unknown>): void;
   abort(reason: string): void;
+  /** A `blockConcurrencyWhile` callback threw `err`: the object is reset once this turn of it ends. */
+  fail(err: unknown): void;
   acceptWebSocket(ws: unknown, tags: readonly string[]): void;
   getWebSockets(tag?: string): HibernatableWebSocket[];
   getTags(ws: unknown): string[];
@@ -624,11 +631,17 @@ export function makeState(o: GatedObject, id: DurableObjectId, hooks: StateHooks
     async blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
       if (o.generation !== gen) throw new Evicted();
       o.gate.blocks += 1;
+      let out: T;
       try {
-        return await callback();
-      } finally {
-        if (o.generation === gen) o.gate.blocks -= 1;
+        out = await callback();
+      } catch (err) {
+        if (o.generation !== gen) throw err;
+        // The gate stays closed until the reset, and the caller never resumes, not even in a `catch`.
+        hooks.fail(err);
+        return new Promise<never>(() => {});
       }
+      if (o.generation === gen) o.gate.blocks -= 1;
+      return out;
     },
     waitUntil,
   };
