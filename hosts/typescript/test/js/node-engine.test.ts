@@ -875,7 +875,7 @@ console.log(JSON.stringify(out));
 });
 
 describe("an Effect HTTP server on Node under pure effectHost()", () => {
-  function httpEffectHost(mixed = false) {
+  function httpEffectHost({ mixed = false, setup = "" } = {}) {
     const dir = outside();
     const src = join(import.meta.dir, "..", "..", "src");
     writeFileSync(
@@ -883,10 +883,12 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
       [
         'import { Blob as NodeBlob } from "node:buffer";',
         'import { openAsBlob, writeFileSync } from "node:fs";',
+        'import { createContext } from "node:vm";',
         'import { Effect, Layer } from "effect";',
         'import { HttpRouter, HttpServerResponse } from "effect/http";',
         `import { effect, effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
         "const log: string[] = [];",
+        setup,
         'writeFileSync("big.txt", "x".repeat(1_000_000));',
         "const blob = (use: (b: Blob) => BodyInit) => Effect.promise(async () => HttpServerResponse.raw(new Response(use(await openAsBlob(\"big.txt\")))));",
         "const form = (b: Blob) => {",
@@ -894,6 +896,7 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
         '  data.append("file", b);',
         "  return data;",
         "};",
+        'const evalWeak = new Function("return new WeakRef({})\\n//# sourceURL=node:internal/deps/undici/app.js");',
         "const Routes = Layer.mergeAll(",
         '  HttpRouter.add("GET", "/plain", HttpServerResponse.text("hi")),',
         '  HttpRouter.add("GET", "/blob", blob((b) => b)),',
@@ -909,6 +912,10 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
         '  HttpRouter.add("GET", "/slice-constructor", blob((b) => new (b.slice(1).constructor as typeof Blob)([b]))),',
         '  HttpRouter.add("GET", "/hang", Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void log.push("interrupted"))))),',
         '  HttpRouter.add("GET", "/weak", Effect.sync(() => HttpServerResponse.text(typeof new WeakRef({}).deref()))),',
+        '  HttpRouter.add("GET", "/weak-eval", Effect.sync(() => HttpServerResponse.text(typeof evalWeak()))),',
+        '  HttpRouter.add("GET", "/alloc", Effect.sync(() => HttpServerResponse.text(typeof Buffer.allocUnsafe(8)))),',
+        '  HttpRouter.add("GET", "/vm", Effect.sync(() => HttpServerResponse.text(typeof createContext({})))),',
+        '  HttpRouter.add("GET", "/binding", Effect.sync(() => HttpServerResponse.text(typeof (process as any).binding("buffer").createUnsafeArrayBuffer(8)))),',
         ");",
         "const App = HttpRouter.serve(Routes, { disableLogger: true, disableListenLog: true });",
         "await effectHost({",
@@ -950,7 +957,7 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
   for (const path of ["/clone", "/clone-nested", "/constructor", "/slice-constructor", "/form"]) {
     test(`answers a copy of a file's Blob whole: ${path}`, async () => {
       // Pure `effect()` refuses the random boundary of a `FormData` body.
-      const h = httpEffectHost(path === "/form");
+      const h = httpEffectHost({ mixed: path === "/form" });
       okay(await h.open());
       const { out } = okay(await h.deliver(get("c1", path)));
       expect(out.map((m) => m.kind)).toEqual(["response"]);
@@ -970,12 +977,49 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
     expect(await h.exit()).toBe(0);
   }, 30_000);
 
+  for (const setup of [
+    "Error.stackTraceLimit = 0;",
+    "Object.defineProperty(Error, 'stackTraceLimit', { value: 3, writable: false, configurable: false });",
+    "Error.prepareStackTrace = (_err, sites) => sites;",
+    "Error.prepareStackTrace = (err) => String(err);",
+  ]) {
+    test(`answers requests and still reports escapes when the app sets ${setup}`, async () => {
+      const h = httpEffectHost({ setup });
+      okay(await h.open());
+      expect(okay(await h.deliver(get("c1", "/plain"))).out).toMatchObject([{ kind: "response", status: 200, body: { text: "hi" } }]);
+      expect(okay(await h.deliver(get("c2", "/hang"))).out).toEqual([]);
+      okay(await h.deliver(msg.reset("c2", "client", "solo")));
+      expect(okay(await h.settle()).result).toEqual(["interrupted"]);
+      const escapes = { "/weak": "new WeakRef()", "/alloc": "Buffer.allocUnsafe()", "/vm": "node:vm createContext()", "/binding": "process.binding('buffer')" };
+      for (const [path, api] of Object.entries(escapes)) {
+        const r = await h.deliver(get(`c${path}`, path));
+        expect(r.ok, path).toBe(false);
+        if (!r.ok) {
+          expect(r.error.message).toStartWith(api);
+          expect(r.error.message).toMatch(/called directly at .*host\.ts:/);
+        }
+      }
+      await h.close();
+      expect(await h.exit()).toBe(0);
+    }, 30_000);
+  }
+
   test("still watches the app's own WeakRef", async () => {
     const h = httpEffectHost();
     okay(await h.open());
     const r = await h.deliver(get("c1", "/weak"));
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error.message).toMatch(/^new WeakRef\(\) called directly at .*host\.ts:/);
+    await h.close();
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
+
+  test("still watches a WeakRef in the app's evaluated code that names itself after undici", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    const r = await h.deliver(get("c1", "/weak-eval"));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toStartWith("new WeakRef() called directly at ");
     await h.close();
     expect(await h.exit()).toBe(0);
   }, 30_000);

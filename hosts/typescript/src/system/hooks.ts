@@ -462,20 +462,160 @@ export function unwrapped<T>(fn: T): T {
 
 const HOOK_FILES = /(?:[\\/](?:src|dist[\\/]host)[\\/](?:system[\\/](?:hooks|intl-watch)|builtins[\\/](?:runtime|async-boundary|globals)|effect[\\/]system[\\/]escape-watch|js[\\/](?:ws|node-http|xhr|intercept|spawn))\.[cm]?[jt]s|(?:runners[\\/](?:jest|vitest)|@tear[\\/](?:jest-runner|vitest-pool))[\\/]src[\\/](?:environment|preload|setup|dst-bridge)\.[cm]?[jt]s|[\\/]dist[\\/]runners[\\/](?:bun|jest|vitest)[\\/](?:environment|preload|setup|dst-bridge|worker-preload|pool|index|runner)\.[cm]?[jt]s)/;
 
+type CallSiteLike = {
+  toString(): string;
+  getFileName?(): string | null;
+  getScriptNameOrSourceURL?(): string | null;
+  isEval?(): boolean;
+};
+type PrepareStackTraceFn = (err: Error, sites: CallSiteLike[]) => unknown;
+
+type CapturedStack = { readonly sites: CallSiteLike[] } | { readonly stack: string };
+const rawCaptureStackTrace = typeof Error.captureStackTrace === "function" ? Error.captureStackTrace : null;
+
+/**
+ * Reads structured call sites without trusting the app's `Error.stackTraceLimit` or
+ * `Error.prepareStackTrace`, restoring exact own property descriptors (or absence) in `finally`.
+ * Passes `omit` to `Error.captureStackTrace` so neither this helper nor its caller consumes frames
+ * when `Error.stackTraceLimit` is non-writable/non-configurable. Falls back to a safe stack string
+ * (captured while `stackTraceLimit` is raised when mutable) if `Error.prepareStackTrace` cannot be
+ * installed or does not fire (e.g. `Object.freeze(Error)` or an accessor descriptor on Bun).
+ */
+// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
+function captureStack(limit = 10, omit: Function = captureStack): CapturedStack {
+  const limitDesc = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+  const prepareDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  let sites: CallSiteLike[] | null = null;
+  let limitChanged = false;
+  let prepareChanged = false;
+  try {
+    if (limitDesc?.writable) {
+      if (limitDesc.value !== limit) {
+        Error.stackTraceLimit = limit;
+        limitChanged = true;
+      }
+    } else if (limitDesc !== undefined ? limitDesc.configurable : Object.isExtensible(Error)) {
+      Object.defineProperty(Error, "stackTraceLimit", {
+        value: limit,
+        writable: true,
+        enumerable: limitDesc?.enumerable ?? false,
+        configurable: true,
+      });
+      limitChanged = true;
+    }
+    const capture: PrepareStackTraceFn = (_err, raw) => {
+      sites = raw;
+      return "";
+    };
+    if (prepareDesc?.writable) {
+      (Error as unknown as { prepareStackTrace?: PrepareStackTraceFn }).prepareStackTrace = capture;
+      prepareChanged = true;
+    } else if (!isBunRuntime && (prepareDesc !== undefined ? prepareDesc.configurable : Object.isExtensible(Error))) {
+      Object.defineProperty(Error, "prepareStackTrace", {
+        value: capture,
+        writable: true,
+        enumerable: prepareDesc?.enumerable ?? false,
+        configurable: true,
+      });
+      prepareChanged = true;
+    }
+    let raw: unknown;
+    if (rawCaptureStackTrace !== null) {
+      const target: { stack?: unknown } = {};
+      rawCaptureStackTrace.call(Error, target, omit);
+      raw = target.stack;
+    } else {
+      raw = new Error().stack;
+    }
+    if (sites !== null) return { sites };
+    return { stack: typeof raw === "string" ? raw : "" };
+  } catch {
+    return { stack: "" };
+  } finally {
+    if (prepareChanged) {
+      try {
+        if (prepareDesc === undefined) Reflect.deleteProperty(Error, "prepareStackTrace");
+        else if (prepareDesc.writable) {
+          (Error as unknown as { prepareStackTrace?: PrepareStackTraceFn }).prepareStackTrace =
+            prepareDesc.value as PrepareStackTraceFn | undefined;
+        } else if (prepareDesc.configurable) {
+          Object.defineProperty(Error, "prepareStackTrace", prepareDesc);
+        }
+      } catch {
+        // Best-effort restore.
+      }
+    }
+    if (limitChanged) {
+      try {
+        if (limitDesc === undefined) Reflect.deleteProperty(Error, "stackTraceLimit");
+        else if (limitDesc.writable) Error.stackTraceLimit = limitDesc.value as number;
+        else if (limitDesc.configurable) Object.defineProperty(Error, "stackTraceLimit", limitDesc);
+      } catch {
+        // Best-effort restore.
+      }
+    }
+  }
+}
+
+/** Whether Node or Bun's own runtime code made this call, not the app. */
+function calledFromRuntimeInternal(): boolean {
+  const captured = captureStack(10, calledFromRuntimeInternal);
+  if ("sites" in captured) {
+    for (const site of captured.sites) {
+      const file = site.getFileName?.() ?? "";
+      if (HOOK_FILES.test(file)) continue;
+      if (site.isEval?.()) return false;
+      return file.startsWith("node:") || file.startsWith("native:") || file.startsWith("internal:");
+    }
+    return false;
+  }
+  if (!captured.stack) return false;
+  const frames = captured.stack.split("\n");
+  for (let i = 1; i < frames.length; i++) {
+    const frame = frames[i]!;
+    if (HOOK_FILES.test(frame)) continue;
+    return RUNTIME.some((r) => frame.includes(r));
+  }
+  return false;
+}
+
 /**
  * The first stack frame outside tear's hooks and the runtime's own code (Node's `node:internal`
  * and `new Promise (<anonymous>)` behind `util.promisify`, Bun's native frames): where the app
  * called the global. Without the
  * module cache-buster, so a warm host reports the same site in every trial.
  *
- * `stack` lets a test pass a fixed frame list instead of the live one.
+ * `stack` lets a test pass a fixed frame list instead of the live one. Live capture reads call
+ * sites directly so an app's `Error.stackTraceLimit` or `Error.prepareStackTrace` cannot hide or
+ * abort escape recording.
  */
-export function callSite(stack: string = new Error().stack ?? ""): string {
-  const frames = stack
-    .split("\n")
-    .slice(1)
-    .map((l) => withoutCacheBuster(l.trim()))
-    .filter((l) => l.startsWith("at "));
+export function callSite(stack?: string): string {
+  let frames: string[];
+  if (stack !== undefined) {
+    frames = stack
+      .split("\n")
+      .slice(1)
+      .map((l) => withoutCacheBuster(l.trim()))
+      .filter((l) => l.startsWith("at "));
+  } else {
+    const captured = captureStack(16, callSite);
+    if ("sites" in captured) {
+      frames = [];
+      for (const site of captured.sites) {
+        try {
+          frames.push(`at ${withoutCacheBuster(site.toString())}`);
+        } catch {
+          // Ignore an unreadable site.
+        }
+      }
+    } else {
+      frames = captured.stack
+        .split("\n")
+        .slice(1)
+        .map((l) => withoutCacheBuster(l.trim()))
+        .filter((l) => l.startsWith("at "));
+    }
+  }
   // A frame with no file (`new Promise (<anonymous>)`, under `util.promisify`) isn't a site either.
   const app = frames.find((f) => !HOOK_FILES.test(f) && !f.includes("native") && !f.endsWith("(<anonymous>)") && !RUNTIME.some((r) => f.includes(r)));
   return app ?? frames.find((f) => !HOOK_FILES.test(f)) ?? "at <unknown>";
@@ -682,9 +822,6 @@ function isIntegerTypedArray(value: unknown): value is ArrayBufferView {
 let rawVmIsContext: ((sandbox: object) => boolean) | null = null;
 let rawVmRunInContext: ((code: string, contextifiedObject: object) => unknown) | null = null;
 
-type CallSiteLike = { toString(): string; getFileName?(): string | null; getScriptNameOrSourceURL?(): string | null };
-type PrepareStackTraceFn = (err: Error, sites: CallSiteLike[]) => unknown;
-
 function makePrepareStackTrace(prevPrepare: PrepareStackTraceFn | undefined): PrepareStackTraceFn {
   const scrubSite = (site: CallSiteLike): CallSiteLike =>
     new Proxy(site, {
@@ -856,12 +993,22 @@ const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex
 
 /** Whether Node's `fetch` and `Request` code made this call, not the app. */
 function calledFromUndici(): boolean {
-  const stack = new Error().stack;
-  if (!stack) return false;
-  const frames = stack.split("\n");
+  const captured = captureStack(10, calledFromUndici);
+  if ("sites" in captured) {
+    for (const site of captured.sites) {
+      const file = site.getFileName?.() ?? "";
+      if (HOOK_FILES.test(file)) continue;
+      if (site.isEval?.()) return false;
+      return file.startsWith("node:internal/deps/undici/");
+    }
+    return false;
+  }
+  if (!captured.stack) return false;
+  const frames = captured.stack.split("\n");
   for (let i = 1; i < frames.length; i++) {
     const frame = frames[i]!;
     if (HOOK_FILES.test(frame)) continue;
+    if (/^\s*at eval \(/.test(frame)) return false;
     return frame.includes("node:internal/deps/undici/");
   }
   return false;
@@ -1282,11 +1429,6 @@ function install(s: HookState): Saved[] {
     const rawAllocUnsafe = Buffer.allocUnsafe;
     const rawAllocUnsafeSlow = Buffer.allocUnsafeSlow;
     const rawAlloc = Buffer.alloc;
-    const calledFromRuntimeInternal = (): boolean => {
-      const stack = new Error().stack ?? "";
-      const caller = stack.split("\n")[3] ?? "";
-      return RUNTIME.some((r) => caller.includes(r));
-    };
     set(Buffer, "allocUnsafe", function allocUnsafe(size: number): Buffer {
       const c = h();
       if (c === null) return rawAllocUnsafe(size);
@@ -1385,7 +1527,7 @@ function install(s: HookState): Saved[] {
     const rawDeref = RawWeakRef.prototype.deref;
     set(RawWeakRef.prototype, "deref", function deref<T extends object>(this: WeakRef<T>): T | undefined {
       const c = h();
-      if (c !== null && c.mode === "watch" && !calledFromUndici()) throw escapeOn(c, "unhooked-time", "WeakRef.prototype.deref()");
+      if (c !== null && c.mode === "watch" && (isBunRuntime || !calledFromUndici())) throw escapeOn(c, "unhooked-time", "WeakRef.prototype.deref()");
       const pinned = pinnedWeakRefs.get(this as object);
       if (pinned !== undefined) return pinned.target as T;
       return rawDeref.call(this) as T | undefined;
@@ -1393,7 +1535,7 @@ function install(s: HookState): Saved[] {
     const TearWeakRef = function WeakRef<T extends object>(this: unknown, target: T): WeakRef<T> {
       if (new.target === undefined) throw new TypeError("Constructor WeakRef requires 'new'");
       const c = h();
-      if (c !== null && c.mode === "watch" && !calledFromUndici()) throw escapeOn(c, "unhooked-time", "new WeakRef()");
+      if (c !== null && c.mode === "watch" && (isBunRuntime || !calledFromUndici())) throw escapeOn(c, "unhooked-time", "new WeakRef()");
       const targetCtor = (new.target as unknown) === (TearWeakRef as unknown) ? RawWeakRef : new.target;
       const inst = Reflect.construct(RawWeakRef, [target], targetCtor) as WeakRef<T>;
       if (c !== null && target !== null && (typeof target === "object" || typeof target === "function")) {
@@ -1528,11 +1670,6 @@ function install(s: HookState): Saved[] {
   const rawBinding = proc["binding"];
   if (typeof rawBinding === "function") {
     const BLOCKED_BINDINGS = new Set(["spawn_sync", "os", "fs", "tcp_wrap", "udp_wrap", "pipe_wrap", "cares_wrap", "process_wrap", "inspector"]);
-    const calledFromRuntimeInternalBinding = (): boolean => {
-      const stack = new Error().stack ?? "";
-      const caller = stack.split("\n")[3] ?? "";
-      return RUNTIME.some((r) => caller.includes(r));
-    };
     try {
       const bufBinding = (rawBinding as AnyFn).call(process, "buffer") as Record<string, unknown> | undefined;
       const rawCreateUnsafe = bufBinding?.["createUnsafeArrayBuffer"];
@@ -1540,7 +1677,7 @@ function install(s: HookState): Saved[] {
         set(bufBinding, "createUnsafeArrayBuffer", function createUnsafeArrayBuffer(size: number): ArrayBuffer {
           const c = h();
           if (c === null) return (rawCreateUnsafe as AnyFn)(size) as ArrayBuffer;
-          if (c.mode === "watch" && !calledFromRuntimeInternalBinding()) {
+          if (c.mode === "watch" && !calledFromRuntimeInternal()) {
             throw escapeOn(c, "unhooked-time", "process.binding('buffer').createUnsafeArrayBuffer()");
           }
           return new ArrayBuffer(size);
@@ -1643,15 +1780,10 @@ function install(s: HookState): Saved[] {
     }
     if (typeof bun["allocUnsafe"] === "function") {
       const rawBunAllocUnsafe = bun["allocUnsafe"] as AnyFn;
-      const calledFromRuntimeInternalBun = (): boolean => {
-        const stack = new Error().stack ?? "";
-        const caller = stack.split("\n")[3] ?? "";
-        return RUNTIME.some((r) => caller.includes(r));
-      };
       set(bun, "allocUnsafe", function allocUnsafe(size: number): Uint8Array {
         const c = h();
         if (c === null) return rawBunAllocUnsafe.call(bun, size) as Uint8Array;
-        if (c.mode === "watch" && !calledFromRuntimeInternalBun()) {
+        if (c.mode === "watch" && !calledFromRuntimeInternal()) {
           throw escapeOn(c, "unhooked-time", "Bun.allocUnsafe()");
         }
         return new Uint8Array(size);
@@ -4405,17 +4537,12 @@ export function wrapBuiltins(): void {
     const vm = require("node:vm") as Mod;
     if (typeof vm["isContext"] === "function") rawVmIsContext = (vm["isContext"] as AnyFn).bind(vm) as (s: object) => boolean;
     if (typeof vm["runInContext"] === "function") rawVmRunInContext = (vm["runInContext"] as AnyFn).bind(vm) as (code: string, ctx: object) => unknown;
-    const calledFromNodeInternal = (): boolean => {
-      const stack = new Error().stack ?? "";
-      const caller = stack.split("\n")[3] ?? "";
-      return RUNTIME.some((r) => caller.includes(r));
-    };
     for (const name of ["createContext", "runInNewContext", "runInContext", "compileFunction", "measureMemory"] as const) {
       const orig = vm[name];
       if (typeof orig !== "function") continue;
       vm[name] = keepProps(function (this: unknown, ...args: unknown[]) {
         const c = currentTimeHandler();
-        if (c === null || calledFromNodeInternal()) return (orig as AnyFn).apply(this, args);
+        if (c === null || calledFromRuntimeInternal()) return (orig as AnyFn).apply(this, args);
         if (name !== "measureMemory" && c.mode === "patch" && hasAllowVmRealms()) {
           return (orig as AnyFn).apply(this, args);
         }
@@ -4429,7 +4556,7 @@ export function wrapBuiltins(): void {
         if (typeof orig !== "function") continue;
         const wrapped = keepProps(function (this: unknown, ...args: unknown[]) {
           const c = currentTimeHandler();
-          if (c === null || calledFromNodeInternal()) return (orig as AnyFn).apply(this, args);
+          if (c === null || calledFromRuntimeInternal()) return (orig as AnyFn).apply(this, args);
           if (c.mode === "patch" && hasAllowVmRealms()) return (orig as AnyFn).apply(this, args);
           throw escapeOn(c, "unhooked-time", `node:vm Script.prototype.${name}()`);
         }, orig as AnyFn);
