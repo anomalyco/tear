@@ -323,27 +323,22 @@ def shrink_plain(
         stalls += 1
         return False
 
-    while budget_ok():
-        prev_k = best_k
-
-        # Pass 2: ZeroSpans (pre-order)
-        idx = 0
-        while idx < len(best_tape.spans) and budget_ok():
-            s = best_tape.spans[idx]
-            if s.kind in (SpanKind.ARG, SpanKind.COLLECTION, SpanKind.ALT, SpanKind.CUSTOM):
-                sub = best_tape.atoms[s.start : s.end]
-                if any(a.rank > 0 for a in sub):
-                    cand = best_tape.atoms[: s.start] + [a.with_rank(0) for a in sub] + best_tape.atoms[s.end :]
-                    if try_atoms(cand):
-                        idx = 0
-                        continue
-            idx += 1
-
-        # Pass 3: DeleteCollectionElements (adaptive chunking back-to-front)
+    def delete_collection_elems(mandatory: bool) -> None:
         col_changed = True
         while col_changed and budget_ok():
             col_changed = False
             for col, elems in _direct_collection_elems(best_tape.spans):
+                # A mandatory element starts with a width-1 slot marker; an empty
+                # element has no atom of its own.
+                optional = [
+                    e
+                    for e in elems
+                    if e.start >= e.end or e.start >= len(best_tape.atoms) or best_tape.atoms[e.start].width != 1
+                ]
+                if not mandatory:
+                    elems = optional
+                elif len(optional) == len(elems):
+                    continue
                 for chunk in _build_halving_chunks(len(elems)):
                     i = len(elems) - chunk
                     # Deleted atom interval of the previous position in
@@ -373,6 +368,25 @@ def shrink_plain(
                 if col_changed:
                     break
 
+    while budget_ok():
+        prev_k = best_k
+
+        # Pass 2: ZeroSpans (pre-order)
+        idx = 0
+        while idx < len(best_tape.spans) and budget_ok():
+            s = best_tape.spans[idx]
+            if s.kind in (SpanKind.ARG, SpanKind.COLLECTION, SpanKind.ALT, SpanKind.CUSTOM):
+                sub = best_tape.atoms[s.start : s.end]
+                if any(a.rank > 0 for a in sub):
+                    cand = best_tape.atoms[: s.start] + [a.with_rank(0) for a in sub] + best_tape.atoms[s.end :]
+                    if try_atoms(cand):
+                        idx = 0
+                        continue
+            idx += 1
+
+        # Pass 3: DeleteCollectionElements, optional elements only
+        delete_collection_elems(mandatory=False)
+
         # Pass 4: MinimizeAtoms
         a_idx = 0
         while a_idx < len(best_tape.atoms) and budget_ok():
@@ -393,6 +407,9 @@ def shrink_plain(
         # Pass 5 & Pass 6: SwapAndSortAdjacent & RedistributeIntPairs
         _swap_collection_elems(lambda: best_tape, try_atoms, budget_ok)
         _redistribute_tape_pairs(lambda: best_tape, try_atoms, budget_ok)
+
+        # Pass 3 again, now with the mandatory elements
+        delete_collection_elems(mandatory=True)
 
         if best_k == prev_k:
             break
