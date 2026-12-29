@@ -76,13 +76,20 @@ const LOADING_FLAGS = new Set([
 /** The loading options among `--import`, `--loader`, `--require` and `--conditions` take a value. */
 const LOADING_FLAGS_WITH_VALUE = new Set(["--import", "--loader", "--require", "--conditions"]);
 
+const LOADING_ALIASES = new Map([
+  ["-r", "--require"],
+  ["-C", "--conditions"],
+  ["--experimental-loader", "--loader"],
+]);
+
 /** The loading options in `execArgv`, deduplicated and shell-quoted, in their original order. */
 export function nodeLoadingFlags(execArgv: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < execArgv.length; i++) {
     const arg = execArgv[i]!;
     const eq = arg.indexOf("=");
-    const name = eq === -1 ? arg : arg.slice(0, eq);
+    const key = eq === -1 ? arg : arg.slice(0, eq);
+    const name = LOADING_ALIASES.get(key) ?? key;
     if (!LOADING_FLAGS.has(name)) continue;
     let flag = name;
     if (LOADING_FLAGS_WITH_VALUE.has(name)) {

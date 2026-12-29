@@ -201,6 +201,34 @@ describe("node replay commands name the file and its loader flags", () => {
     );
   });
 
+  test("mixed preloads, imports, conditions and loaders retain their values in order", async () => {
+    const command = await replayCommand({
+      testFile: () => "example.ts",
+      execArgv: () => [
+        "-r", "./first.cjs",
+        "--require=./second file.cjs",
+        "--require", "./third.cjs",
+        "-r", "./last.cjs",
+        "--import=./one.mjs",
+        "--import", "./two.mjs",
+        "-C", "dev",
+        "--conditions=test",
+        "--conditions", "worker",
+        "--experimental-loader=./hook.mjs",
+        "--experimental-loader", "./other.mjs",
+        "--loader=./a.mjs",
+        "--loader", "./b.mjs",
+      ],
+    });
+    expect(command).toBe(
+      "node --require './first.cjs' --require './second file.cjs' " +
+        "--require './third.cjs' --require './last.cjs' --import './one.mjs' --import './two.mjs' " +
+        "--conditions 'dev' --conditions 'test' --conditions 'worker' " +
+        "--loader './hook.mjs' --loader './other.mjs' --loader './a.mjs' --loader './b.mjs' " +
+        "--test --test-name-pattern='named$' 'example.ts'",
+    );
+  });
+
   test("a test file outside the working directory is printed absolute", async () => {
     const command = await replayCommand({
       testFile: () => "/work/app/checks/rates.node.ts",

@@ -112,7 +112,7 @@ A deterministic system also reports failures the fabric itself detects. These ha
 | Kind (`kind.kind` in JSON) | Operator | Verdict | Meaning |
 |---|---|---|---|
 | `unhookedTraffic` | `unhooked-traffic:{from}>{to}` | `unhookedTraffic` | One node tried to reach another that `links` doesn't allow, or reached around the switch. |
-| `noQuiet` | `no-quiet` | `noQuiet` | A system step needed more turns than the limit; the step never reached global quiet. The JSON kind carries `turns` and the last steps. |
+| `noQuiet` | `no-quiet` | `noQuiet` | A system step needed more turns than the limit; the step never reached global quiet. The JSON kind carries `turns`, the `last` 20 of them, and `stuck`: each `node` that kept setting a timer or alarm for one time that had already come (`due_ns`), if those turns did nothing else. |
 | `timerStorm` | `timer-storm` | `timerStorm` | An `env.advance` jump fired more catch-up timers than its budget. Carries `firings`, `limit` and `targetNs`. |
 | `unhookedTime` | `unhooked-time:{node}` | `unhookedTime` | A node read a clock or set a timer around tear's virtual clock. |
 | `webgpuRefused` | `webgpu-refused:{node}` | `webgpuRefused` | A browser page used WebGPU under `webgpu: "refuse"`. |

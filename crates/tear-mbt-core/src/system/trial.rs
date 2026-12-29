@@ -4,7 +4,9 @@ use super::config::SystemConfig;
 use super::fabric::{Fabric, ReadyItem, Unhooked};
 use super::message::{HostError, HostErrorKind, HostReply};
 use super::run::{SysPort, SystemNeed, TurnItem};
-use super::{ExportServiceStep, SystemExportStep, SystemFailureKind, SystemRunConfig, SystemStep};
+use super::{
+    ExportServiceStep, StuckTimer, SystemExportStep, SystemFailureKind, SystemRunConfig, SystemStep,
+};
 use crate::actions::TrialActions;
 use crate::guided::types::Masks;
 use crate::labels::CheckPoint;
@@ -144,7 +146,7 @@ pub(crate) struct Trial<'a> {
     burst: bool,
     turns: usize,
     total_turns: usize,
-    last_turns: VecDeque<String>,
+    last_turns: VecDeque<LastTurn>,
     last_points: BTreeMap<String, u32>,
     carried: StepPoints,
     points: StepPoints,
@@ -365,6 +367,7 @@ impl<'a> Trial<'a> {
                 step,
                 turns: self.turns,
                 last: vec![format!("{node}: {message}")],
+                stuck: Vec::new(),
             },
             HostErrorKind::UnhookedTraffic => SystemFailureKind::UnhookedTraffic {
                 step,
@@ -466,12 +469,22 @@ impl<'a> Trial<'a> {
             if self.last_turns.len() == 20 {
                 self.last_turns.pop_front();
             }
-            self.last_turns.push_back(item.label().to_owned());
+            self.last_turns.push_back(LastTurn {
+                label: item.label().to_owned(),
+                now: self.fabric.now,
+                timer: match &item {
+                    ReadyItem::Timers { node, .. } => {
+                        self.fabric.next_timer(node).map(|due| (node.clone(), due))
+                    }
+                    ReadyItem::Message { .. } => None,
+                },
+            });
             if self.turns.saturating_sub(settle_turns_start) > limit {
                 return Err(Box::new(SystemFailureKind::NoQuiet {
                     step: self.step,
                     turns: self.turns,
-                    last: self.last_turns.iter().cloned().collect(),
+                    last: self.last_turns.iter().map(|t| t.label.clone()).collect(),
+                    stuck: stuck_timers(&self.last_turns),
                 }));
             }
             let (node, msg) = self.fabric.take(&item);
@@ -1442,6 +1455,41 @@ impl<'a> Trial<'a> {
             tag: p.tag.clone(),
         }))
     }
+}
+
+/// One of the turns a `no-quiet` failure lists.
+struct LastTurn {
+    label: String,
+    now: u64,
+    /// For a turn that fired a node's timers: the node, and the time they were set for.
+    timer: Option<(String, u64)>,
+}
+
+/// The nodes that kept setting a timer for one time that had come, if `turns` did nothing else:
+/// the clock stood still, and each of them fired more than once, always for the same time. A
+/// timer that moves forward is never one, even while it's still behind the clock.
+fn stuck_timers(turns: &VecDeque<LastTurn>) -> Vec<StuckTimer> {
+    let mut nodes: BTreeMap<&str, (u64, usize)> = BTreeMap::new();
+    for turn in turns {
+        let Some((node, due)) = &turn.timer else {
+            return Vec::new();
+        };
+        let (first_due, times) = nodes.entry(node).or_insert((*due, 0));
+        *times += 1;
+        if turn.now != turns[0].now || due != first_due {
+            return Vec::new();
+        }
+    }
+    if nodes.values().any(|(_, times)| *times < 2) {
+        return Vec::new();
+    }
+    nodes
+        .into_iter()
+        .map(|(node, (due_ns, _))| StuckTimer {
+            node: node.to_owned(),
+            due_ns,
+        })
+        .collect()
 }
 
 #[allow(clippy::type_complexity)]
@@ -2532,5 +2580,46 @@ async fn run_stepper(
             }),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `(node, due, now)` for a timers turn; an empty node is a message.
+    fn stuck(turns: impl IntoIterator<Item = (&'static str, u64, u64)>) -> Vec<(String, u64)> {
+        let turns = turns
+            .into_iter()
+            .map(|(node, due, now)| LastTurn {
+                label: String::new(),
+                now,
+                timer: (!node.is_empty()).then(|| (node.to_owned(), due)),
+            })
+            .collect();
+        stuck_timers(&turns)
+            .into_iter()
+            .map(|t| (t.node, t.due_ns))
+            .collect()
+    }
+
+    #[test]
+    fn only_timers_set_again_for_the_same_past_time_are_stuck() {
+        assert_eq!(stuck((0..20).map(|_| ("a", 5, 9))), [("a".to_owned(), 5)]);
+        // Due now, not before: setAlarm(Date.now()).
+        assert_eq!(stuck((0..20).map(|_| ("a", 9, 9))), [("a".to_owned(), 9)]);
+        let two = (0..20).map(|i| if i % 2 == 0 { ("a", 5, 9) } else { ("b", 7, 9) });
+        assert_eq!(stuck(two), [("a".to_owned(), 5), ("b".to_owned(), 7)]);
+        // Moving forward by the least there is, with the clock or behind it.
+        assert_eq!(stuck((0..20).map(|i| ("a", i, i))), []);
+        assert_eq!(stuck((0..20).map(|i| ("a", i, 99))), []);
+        assert_eq!(stuck((0..20).map(|i| ("a", 5 + i / 19, 99))), []);
+        // Many nodes each firing once, and a node that also sends messages.
+        let names = ["a", "b", "c", "d"];
+        assert_eq!(stuck(names.map(|n| (n, 5, 9))), []);
+        assert_eq!(
+            stuck([("a", 5, 9), ("a", 5, 9), ("", 0, 9), ("a", 5, 9)]),
+            []
+        );
     }
 }

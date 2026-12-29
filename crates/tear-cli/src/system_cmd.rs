@@ -2121,6 +2121,26 @@ fn system_step_lines(s: &Value) -> Vec<String> {
     lines
 }
 
+/// Unix nanoseconds as JavaScript's `toISOString()` prints them: `2026-01-01T00:00:00.250Z`.
+fn iso_ms(ns: u64) -> String {
+    let ms = ns / 1_000_000;
+    let (days, ms) = (ms / 86_400_000, ms % 86_400_000);
+    // Days to a date with Howard Hinnant's `civil_from_days`, which counts years from March so that a
+    // leap day ends one: https://howardhinnant.github.io/date_algorithms.html#civil_from_days
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1_000 % 60);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{:03}Z",
+        ms % 1_000
+    )
+}
+
 /// The failure's identity and kind, then what the kind says about it.
 fn failure_head(f: &Value) -> Vec<String> {
     let k = &f["kind"];
@@ -2192,8 +2212,40 @@ fn failure_head(f: &Value) -> Vec<String> {
             ));
         }
         Some("noQuiet") => {
-            for l in k["last"].as_array().into_iter().flatten() {
-                lines.push(format!("    {}", l.as_str().unwrap_or("?")));
+            let last: Vec<&str> = k["last"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| l.as_str().unwrap_or("?"))
+                .collect();
+            // A host that reports this itself gives its message, not a list of turns.
+            if last.len() > 1 {
+                let turns = k["turns"].as_u64().unwrap_or(0);
+                lines.push(format!(
+                    "    still busy after {turns} turns; the last {}:",
+                    last.len()
+                ));
+            }
+            let stuck = k["stuck"].as_array().map_or(&[][..], Vec::as_slice);
+            // An app stuck in a loop repeats itself: one line per run of equal turns.
+            for same in last.chunk_by(|a, b| a == b) {
+                let times = match same.len() {
+                    1 => String::new(),
+                    n => format!(" ×{n}"),
+                };
+                lines.push(format!("    {}{times}", same[0]));
+            }
+            for t in stuck {
+                let node = t["node"].as_str().unwrap_or("?");
+                let what = if node.starts_with("do:") {
+                    "its alarm"
+                } else {
+                    "a timer"
+                };
+                lines.push(format!(
+                    "    {node} keeps setting {what} for {}, which has already passed",
+                    iso_ms(t["due_ns"].as_u64().unwrap_or(0))
+                ));
             }
         }
         Some("timerStorm") => {
@@ -3588,6 +3640,60 @@ mod tests {
         );
         let plain = json!({ "tag": "app/go", "action": { "app": { "kind": "go" } } });
         assert_eq!(system_step_lines(&plain).len(), 1);
+    }
+
+    #[test]
+    fn a_no_quiet_failure_says_how_long_it_ran_what_repeated_and_what_is_stuck() {
+        let head = |last: Value, stuck: Value| {
+            let kind = json!({ "kind": "noQuiet", "step": 0, "turns": 10_001, "last": last, "stuck": stuck });
+            failure_head(&json!({ "identity": "no-quiet", "kind": kind }))[1..].to_vec()
+        };
+        let twenty = json!(vec!["timers@do:Subscription/ann"; 20]);
+        let due =
+            json!([{ "node": "do:Subscription/ann", "due_ns": 1_767_225_600_100_000_000u64 }]);
+        let shown = [
+            "    still busy after 10001 turns; the last 20:",
+            "    timers@do:Subscription/ann ×20",
+            "    do:Subscription/ann keeps setting its alarm for 2026-01-01T00:00:00.100Z, which has already passed",
+        ];
+        assert_eq!(head(twenty.clone(), due), shown);
+        // An alarm that moves forward isn't stuck, so nothing is said about it.
+        assert_eq!(head(twenty, Value::Null), shown[..2]);
+        // Several nodes keeping each other busy: each turn, in order.
+        assert_eq!(
+            head(
+                json!(["timers@a", "timers@a", "a>b", "timers@a"]),
+                Value::Null
+            ),
+            [
+                "    still busy after 10001 turns; the last 4:",
+                "    timers@a ×2",
+                "    a>b",
+                "    timers@a",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_no_quiet_failure_a_host_reports_shows_only_its_message() {
+        let kind = json!({ "kind": "noQuiet", "step": 0, "turns": 3, "last": ["app: didn't go quiet within 1000 rounds"] });
+        assert_eq!(
+            failure_head(&json!({ "identity": "no-quiet", "kind": kind }))[1..],
+            ["    app: didn't go quiet within 1000 rounds"]
+        );
+    }
+
+    #[test]
+    fn iso_ms_prints_what_to_iso_string_does() {
+        for (ms, iso) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (1_767_225_599_999, "2025-12-31T23:59:59.999Z"),
+            (1_767_225_600_100, "2026-01-01T00:00:00.100Z"),
+            (4_107_542_400_000, "2100-03-01T00:00:00.000Z"),
+        ] {
+            assert_eq!(iso_ms(ms * 1_000_000), iso);
+        }
     }
 
     #[test]

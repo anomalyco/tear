@@ -162,6 +162,13 @@ const fn is_zero(n: &usize) -> bool {
 /// keyed by a node name (a host's key unless it names its node), a declared service, or `env`.
 pub const UNKNOWN_ROUTE_HINT: &str = "a system choice must be keyed by a node name, usually the host key ({ <node>: action }), a service (service(...)) or env.*; a custom act doesn't change routing";
 
+/// A node that keeps setting a timer (a Durable Object's alarm) for the same time, already come.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StuckTimer {
+    pub node: String,
+    pub due_ns: u64,
+}
+
 /// Why a system trial failed.
 #[derive(Clone, Debug, Serialize)]
 #[allow(clippy::large_enum_variant)]
@@ -208,6 +215,10 @@ pub enum SystemFailureKind {
         step: Option<usize>,
         turns: usize,
         last: Vec<String>,
+        /// The nodes behind it, when those turns only fired timers set again and again for one
+        /// time that has already come.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        stuck: Vec<StuckTimer>,
     },
     /// An env.advance jump exceeded its catch-up timer firing budget.
     TimerStorm {

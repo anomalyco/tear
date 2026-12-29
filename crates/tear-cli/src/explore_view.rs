@@ -3564,6 +3564,7 @@ mod tests {
             step: Some(2),
             turns: 7,
             last: vec!["server>client".to_owned()],
+            stuck: Vec::new(),
         };
         let v = format_system_failure(&fail);
         assert_eq!(v["kind"], "noQuiet");

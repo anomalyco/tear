@@ -329,6 +329,28 @@ export class Probe implements DurableObject {
           } catch (error) {
             return { committed: false, ...errorOf(error) }
           }
+        case "txnSync": {
+          // An upsert in SQL, a put not awaited, and a nested transaction: all kept or all undone.
+          const add = (n: number) => storage.sql.exec("insert into t (k, v) values (?, ?) on conflict(k) do update set v = v + excluded.v", o.key, n)
+          try {
+            storage.transactionSync(() => {
+              add(1)
+              void storage.put(o.key, "txnSync")
+              try {
+                storage.transactionSync(() => {
+                  add(10)
+                  if (o.innerFails) throw new Error("planned inner failure")
+                })
+              } catch {
+                add(100)
+              }
+              if (o.fail) throw new Error("planned failure")
+            })
+            return { committed: true }
+          } catch (error) {
+            return { committed: false, ...errorOf(error) }
+          }
+        }
         case "setAlarm": {
           const now = Date.now()
           await storage.put("_alarmSetAt", now)

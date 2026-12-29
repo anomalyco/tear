@@ -26,6 +26,7 @@ export type ObjectOp =
   | { op: "list"; prefix?: string; limit?: number; reverse?: boolean; start?: string; end?: string }
   | { op: "deleteAll" }
   | { op: "txn"; writes: { key: string; value: unknown }[]; fail: boolean }
+  | { op: "txnSync"; key: string; innerFails: boolean; fail: boolean }
   | { op: "setAlarm"; inMs: number }
   | { op: "getAlarm" }
   | { op: "deleteAlarm" }

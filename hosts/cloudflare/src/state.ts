@@ -7,7 +7,8 @@
  * `getAlarm`, `setAlarm`, `deleteAlarm`, `transaction`, `sync`) suspends the invocation (the
  * platform completes it on a later settle round, never synchronously) and closes the object's input
  * gate while it's in flight; `blockConcurrencyWhile` and `transaction` keep it closed until their
- * callback settles, even across an outbound `fetch`.
+ * callback settles, even across an outbound `fetch`. `sql.exec` and `transactionSync` are
+ * synchronous: they finish before anything else can run.
  */
 import type { SQLQueryBindings } from "bun:sqlite";
 import { packageStorage } from "@tear/host/builtins";
@@ -71,6 +72,7 @@ export interface DurableObjectStorage {
   deleteAll(): Promise<void>;
   list<T = unknown>(options?: ListOptions): Promise<Map<string, T>>;
   transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>;
+  transactionSync<T>(closure: () => T): T;
   sync(): Promise<void>;
   getAlarm(): Promise<number | null>;
   setAlarm(scheduledTime: number | Date): Promise<void>;
@@ -78,7 +80,7 @@ export interface DurableObjectStorage {
   readonly sql: SqlStorage;
 }
 
-export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "transaction" | "sql"> {
+export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "transaction" | "transactionSync" | "sql"> {
   rollback(): void;
 }
 
@@ -149,9 +151,11 @@ export interface GatedObject {
   readonly writes: WriteLog;
   readonly kick: () => void;
   readonly unqueueAlarm: () => void;
+  readonly alarmQueued: () => boolean;
   readonly hasAlarm: () => boolean;
   readonly ops: Array<() => void>;
-  readonly tx: { owner: object | null; waiters: Array<() => void> };
+  /** `alarmChanged`: the open transaction changed the alarm, which it may still undo. */
+  readonly tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
   readonly generation: number;
 }
 
@@ -171,8 +175,6 @@ export class GatedStorage implements DurableObjectStorage {
   private rolledBack = false;
   /** A transaction's: whether one of its operations wrote. */
   private wrote = false;
-  /** A transaction's: whether it deleted or moved the alarm (a queued one goes once it commits). */
-  private alarmDirty = false;
   /** Counter for nested transaction SQLite SAVEPOINT names. */
   private savepointSeq = 0;
 
@@ -342,6 +344,7 @@ export class GatedStorage implements DurableObjectStorage {
       const db = o.store.db;
       // Flush any pending ops before creating the savepoint so they belong to the outer scope.
       if (o.ops.length > 0) await this.barrier();
+      const { alarmChanged } = o.tx;
       db.run(`savepoint ${sp}`);
       try {
         const res = await activeTxn.run(parent, () => closure(parent));
@@ -356,6 +359,7 @@ export class GatedStorage implements DurableObjectStorage {
           if (db.inTransaction) {
             db.run(`rollback to savepoint ${sp}`);
             db.run(`release savepoint ${sp}`);
+            o.tx.alarmChanged = alarmChanged;
           }
         }
         throw err;
@@ -392,6 +396,7 @@ export class GatedStorage implements DurableObjectStorage {
       return `${n}:${v}`;
     };
     const before = stamp();
+    o.tx.alarmChanged = false;
     db.run("begin");
     const release = () => {
       o.gate.transactions -= 1;
@@ -430,21 +435,74 @@ export class GatedStorage implements DurableObjectStorage {
       o.gate.storage -= 1;
       try {
         db.run("commit");
-        if (txn.alarmDirty) o.unqueueAlarm();
+        this.dropStaleAlarm();
       } catch {
         if (db.inTransaction) db.run("rollback");
       }
       o.writes.confirmed = commitId;
-      o.tx.owner = null;
-      for (const wake of o.tx.waiters.splice(0)) wake();
     });
+    // Operations complete in order, so those from here on queue behind the commit.
+    o.tx.owner = null;
+    for (const wake of o.tx.waiters.splice(0)) wake();
     return out;
   }
 
-  /** The stored alarm was deleted or moved: one queued at the gate is stale (inside a transaction, once it commits). */
+  /**
+   * Runs `closure` in one SQLite savepoint and returns its result; a throw undoes what it wrote.
+   * It never suspends, so nothing interleaves and the gate has no part in it. As in workerd, an
+   * async closure commits at its first `await`.
+   */
+  transactionSync<T>(closure: () => T): T {
+    this.live();
+    if (typeof closure !== "function") {
+      throw new TypeError("Failed to execute 'transactionSync' on 'DurableObjectStorage': parameter 1 is not of type 'function'.");
+    }
+    const o = this.o;
+    const db = o.store.db;
+    // Operations issued before it belong outside the savepoint, and those issued inside it, inside.
+    this.flushOps();
+    const { alarmChanged } = o.tx;
+    // Savepoints with one name nest: SQLite takes the innermost.
+    db.run("savepoint _tear_sync");
+    try {
+      const out = closure();
+      this.flushOps();
+      db.run("release savepoint _tear_sync");
+      this.dropStaleAlarm();
+      return out;
+    } catch (err) {
+      // After ctx.abort() the object was reset, and its transaction rolled back with it.
+      if (o.generation === this.gen) {
+        this.flushOps();
+        if (db.inTransaction) {
+          db.run("rollback to savepoint _tear_sync");
+          db.run("release savepoint _tear_sync");
+          o.tx.alarmChanged = alarmChanged;
+        }
+      }
+      throw err;
+    }
+  }
+
+  /** Completes the operations issued so far now, in order, ahead of synchronous SQL. */
+  private flushOps(): void {
+    const o = this.o;
+    if (o.ops.length === 0) return;
+    while (o.ops.length > 0) o.ops.shift()!();
+    o.kick();
+  }
+
   private alarmChanged(): void {
-    if (this.inTransaction) this.alarmDirty = true;
-    else this.o.unqueueAlarm();
+    this.o.tx.alarmChanged = true;
+    this.dropStaleAlarm();
+  }
+
+  /**
+   * Drops the alarm queued at the gate if it was deleted or moved. While a transaction is open that
+   * may still be undone, so the outermost commit decides.
+   */
+  private dropStaleAlarm(): void {
+    if (!this.o.store.db.inTransaction) this.o.unqueueAlarm();
   }
 
   /** Undoes the transaction now: its later operations reject. */
@@ -462,7 +520,8 @@ export class GatedStorage implements DurableObjectStorage {
   getAlarm(): Promise<number | null> {
     return this.op(() => {
       const row = this.o.store.alarm();
-      return row === null || row.running ? null : Number(row.alarmNs / 1_000_000n);
+      // One that waits at the gate is marked running, but `alarm()` hasn't started.
+      return row === null || (row.running && !this.o.alarmQueued()) ? null : Number(row.alarmNs / 1_000_000n);
     });
   }
 
@@ -485,9 +544,9 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   get sql(): SqlStorage {
-    const o = this.o;
-    const store = o.store;
+    const store = this.o.store;
     const live = () => this.live();
+    const flushOps = () => this.flushOps();
     return {
       get databaseSize(): number {
         live();
@@ -495,10 +554,7 @@ export class GatedStorage implements DurableObjectStorage {
       },
       exec<Row>(query: string, ...bindings: SQLQueryBindings[]): SqlCursor<Row> {
         live();
-        if (o.ops.length > 0) {
-          while (o.ops.length > 0) o.ops.shift()!();
-          o.kick();
-        }
+        flushOps();
         const run = store.exec<Row>(query, bindings);
         return cursor(run.rows, run.rawRows, run.columnNames, run.rowsRead, run.rowsWritten);
       },

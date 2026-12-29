@@ -771,7 +771,9 @@ export class TearHttpServer extends EventEmitter {
   handle(conn: string, req: Request): Promise<Response> {
     return new Promise<Response>((resolve) => {
       const u = new URL(req.url);
-      const msg = incoming({ method: req.method, url: u.pathname + u.search, headers: req.headers });
+      const headers = req.headers.has("host") ? req.headers : new Headers(req.headers);
+      if (!headers.has("host")) headers.set("host", u.host);
+      const msg = incoming({ method: req.method, url: u.pathname + u.search, headers });
       (msg.socket as { encrypted: boolean }).encrypted = this.module === "node:https";
       const res = new TearServerResponse(this.port, conn, msg, resolve);
       req.signal.addEventListener(

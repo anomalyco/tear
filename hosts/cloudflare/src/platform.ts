@@ -219,7 +219,7 @@ export interface CloudflareOptions {
 
 type GateEvent =
   | { readonly id: number; readonly kind: "request"; readonly msg: Extract<WireMessage, { kind: "request" | "ws-open" }>; readonly label: string }
-  | { readonly id: number; readonly kind: "alarm"; readonly label: string }
+  | { readonly id: number; readonly kind: "alarm"; readonly label: string; readonly alarmNs: bigint }
   | { readonly id: number; readonly kind: "ws-message"; readonly conn: string; readonly data: string | ArrayBuffer; readonly label: string }
   | { readonly id: number; readonly kind: "ws-close"; readonly conn: string; readonly code: number; readonly reason: string; readonly wasClean: boolean; readonly label: string };
 
@@ -269,7 +269,7 @@ interface DoNode {
   readonly gate: InputGate;
   ops: Array<() => void>;
   io: IoItem[];
-  tx: { owner: object | null; waiters: Array<() => void> };
+  tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
   readonly writes: WriteLog;
   /** Write ids dropped unconfirmed by a reset (for the output-gate check). */
   readonly lost: Array<readonly [number, number]>;
@@ -277,6 +277,7 @@ interface DoNode {
   held: { readonly m: Message; readonly w: number }[];
   kick: () => void;
   unqueueAlarm: () => void;
+  alarmQueued: () => boolean;
   hasAlarm: () => boolean;
   kickScheduled: boolean;
   generation: number;
@@ -897,7 +898,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     }
     const d = t.dos.get(node);
     if (d === undefined) return null;
-    const alarm = d.store.pendingAlarmNs();
+    const alarm = this.nextAlarmNs(d);
     if (!d.wire.hasPausedPumps) return alarm;
     const now = t.clock.nowNs();
     return alarm === null || now < alarm ? now : alarm;
@@ -1002,7 +1003,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.inbox = [];
     d.ops = [];
     d.io = [];
-    d.tx = { owner: null, waiters: [] };
+    d.tx = { owner: null, waiters: [], alarmChanged: false };
     d.wire.close(true, reason);
     // The replacement wire already marks every retired live connection closed.
     d.wire = this.newWire(t, d.name);
@@ -1390,12 +1391,13 @@ export class CloudflarePlatform implements PlatformAdapter {
       gate: { storage: 0, blocks: 0, transactions: 0 },
       ops: [],
       io: [],
-      tx: { owner: null, waiters: [] },
+      tx: { owner: null, waiters: [], alarmChanged: false },
       writes: { issued: 0, confirmed: 0 },
       lost: [],
       held: [],
       kick: () => {},
       unqueueAlarm: () => {},
+      alarmQueued: () => false,
       hasAlarm: () => true,
       kickScheduled: false,
       generation: 0,
@@ -1413,8 +1415,10 @@ export class CloudflarePlatform implements PlatformAdapter {
       starts: 0,
     };
     d.kick = () => this.kick(t, d);
+    d.alarmQueued = () => d.inbox.some((e) => e.kind === "alarm");
     d.unqueueAlarm = () => {
-      d.inbox = d.inbox.filter((e) => e.kind !== "alarm");
+      const stored = d.store.alarm()?.alarmNs;
+      d.inbox = d.inbox.filter((e) => e.kind !== "alarm" || e.alarmNs === stored);
     };
     d.hasAlarm = () => {
       const wiring = this.opts.durableObjects?.[className];
@@ -1452,16 +1456,24 @@ export class CloudflarePlatform implements PlatformAdapter {
     this.releaseHeld(t, d);
   }
 
+  /**
+   * When the next alarm fires. Not while one waits at the gate, and not one an open transaction
+   * set: like workerd's, it can only fire once that commits.
+   */
+  private nextAlarmNs(d: DoNode): bigint | null {
+    const undecided = d.store.db.inTransaction && d.tx.alarmChanged;
+    return undecided || d.alarmQueued() ? null : d.store.pendingAlarmNs();
+  }
+
   private alarmDue(t: Trial, d: DoNode): boolean {
-    const at = d.store.pendingAlarmNs();
+    const at = this.nextAlarmNs(d);
     return at !== null && at <= t.clock.nowNs();
   }
 
-  /** The alarm fired: it's no longer pending (`getAlarm()` is null) and waits at the gate, once. */
+  /** The alarm fired: it's no longer pending and waits at the gate, once. */
   private queueAlarm(d: DoNode): void {
-    if (d.inbox.some((e) => e.kind === "alarm")) return;
     d.store.markRunning();
-    d.inbox.push({ id: d.nextEvent++, kind: "alarm", label: `alarm do:${d.className}/*` });
+    d.inbox.push({ id: d.nextEvent++, kind: "alarm", label: `alarm do:${d.className}/*`, alarmNs: d.store.alarm()!.alarmNs });
   }
 
   private doQuiet(d: DoNode): boolean {
@@ -1919,11 +1931,12 @@ export class CloudflarePlatform implements PlatformAdapter {
     follow(
       ran,
       () => {
-        if (gen === d.generation) d.store.finishAlarm();
+        // When one waits at the gate, the stored alarm is that one, which this handler set.
+        if (gen === d.generation && !d.alarmQueued()) d.store.finishAlarm();
       },
       (err) => {
         if (gen !== d.generation) return;
-        const retry = d.store.failAlarm(t.clock.nowNs());
+        const retry = d.alarmQueued() ? null : d.store.failAlarm(t.clock.nowNs());
         t.events.push({ node: d.name, name: "alarm.failed", tNs: t.clock.nowNs(), data: { error: String(err), retryAtNs: retry === null ? null : retry.toString() } });
       },
     );
