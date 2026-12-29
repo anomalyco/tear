@@ -1371,3 +1371,162 @@ fn shrink_streams_drops_stale_horizon_when_sibling_shift_lowers_max_at_same_leng
     );
     assert!(trials < 250, "spent {trials} trials");
 }
+
+#[test]
+fn shrink_streams_drops_stale_horizon_when_earlier_step_lowers_later_step_before_polish() {
+    let dec = |at: u32, pick: u32| ReplayDecision {
+        at,
+        pick,
+        among: None,
+        nth: None,
+    };
+
+    // Case 1: earlier stream shifts [1] -> [0], lowering later stream [2, 500] -> [2, 10],
+    // then the later stream polishes itself ([2, 10] -> [1, 10] -> [0, 10] / [2, 9]).
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:a", vec![dec(1, 1)]);
+    s0.set_stream("node:b", vec![dec(2, 1), dec(500, 1)]);
+    let tape = StatefulTape {
+        steps: vec![s0],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:a");
+            let b = cand.steps[0].stream("node:b");
+            if a == [dec(0, 1)] && b.len() == 1 && b[0].at > 128 {
+                probed_past_cap = true;
+            }
+            let ok = (a == [dec(1, 1)] && b == [dec(2, 1), dec(500, 1)])
+                || (a == [dec(0, 1)]
+                    && (b == [dec(2, 1), dec(500, 1)]
+                        || b == [dec(2, 1), dec(10, 1)]
+                        || b == [dec(1, 1), dec(10, 1)]
+                        || b == [dec(1, 1), dec(9, 1)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if a == [dec(0, 1)] && b == [dec(2, 1), dec(500, 1)] {
+                eff.steps[0].set_stream("node:b", vec![dec(2, 1), dec(10, 1)]);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let b_ats: Vec<u32> = best.steps[0]
+        .stream("node:b")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(b_ats, [1, 9]);
+    assert!(
+        !probed_past_cap,
+        "Phase 4 must not probe past 128 after node:a shift lowered node:b"
+    );
+    assert!(trials < 200, "spent {trials} trials");
+
+    // Case 2: earlier stream lowers pick 2 -> 1, lowering later stream [2, 500] -> [2, 10],
+    // then the later stream polishes itself.
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:a", vec![dec(0, 2)]);
+    s0.set_stream("node:b", vec![dec(2, 1), dec(500, 1)]);
+    let tape = StatefulTape {
+        steps: vec![s0],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:a");
+            let b = cand.steps[0].stream("node:b");
+            if a == [dec(0, 1)] && b.len() == 1 && b[0].at > 128 {
+                probed_past_cap = true;
+            }
+            let ok = (a == [dec(0, 2)] && b == [dec(2, 1), dec(500, 1)])
+                || (a == [dec(0, 1)]
+                    && (b == [dec(2, 1), dec(500, 1)]
+                        || b == [dec(2, 1), dec(10, 1)]
+                        || b == [dec(1, 1), dec(10, 1)]
+                        || b == [dec(1, 1), dec(9, 1)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if a == [dec(0, 1)] && b == [dec(2, 1), dec(500, 1)] {
+                eff.steps[0].set_stream("node:b", vec![dec(2, 1), dec(10, 1)]);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let b_ats: Vec<u32> = best.steps[0]
+        .stream("node:b")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(b_ats, [1, 9]);
+    assert!(
+        !probed_past_cap,
+        "Phase 4 must not probe past 128 after node:a pick drop lowered node:b"
+    );
+    assert!(trials < 200, "spent {trials} trials");
+
+    // Case 3: one stream with two steps; step 0 shifts [1] -> [0], lowering step 1 [2, 500] ->
+    // [2, 10], then step 1 polishes itself.
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:a", vec![dec(1, 1)]);
+    let mut s1 = frame(vec![]);
+    s1.streams.clear();
+    s1.set_stream("node:a", vec![dec(2, 1), dec(500, 1)]);
+    let tape = StatefulTape {
+        steps: vec![s0, s1],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let first = cand.steps[0].stream("node:a");
+            let second = cand.steps[1].stream("node:a");
+            if first == [dec(0, 1)] && second.len() == 1 && second[0].at > 128 {
+                probed_past_cap = true;
+            }
+            let ok = (first == [dec(1, 1)] && second == [dec(2, 1), dec(500, 1)])
+                || (first == [dec(0, 1)]
+                    && (second == [dec(2, 1), dec(500, 1)]
+                        || second == [dec(2, 1), dec(10, 1)]
+                        || second == [dec(1, 1), dec(10, 1)]
+                        || second == [dec(1, 1), dec(9, 1)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if first == [dec(0, 1)] && second == [dec(2, 1), dec(500, 1)] {
+                eff.steps[1].set_stream("node:a", vec![dec(2, 1), dec(10, 1)]);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let s1_ats: Vec<u32> = best.steps[1]
+        .stream("node:a")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(s1_ats, [1, 9]);
+    assert!(
+        !probed_past_cap,
+        "Phase 4 must not probe past 128 after step 0 shift lowered step 1"
+    );
+    assert!(trials < 200, "spent {trials} trials");
+}

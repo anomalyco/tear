@@ -443,6 +443,20 @@ fn max_at(list: &[ReplayDecision]) -> u32 {
     list.iter().map(|d| d.at).max().unwrap_or(0)
 }
 
+/// Drops any recorded horizon whose step became shorter or whose `max_at` fell below its
+/// `post_polish_max`, when the list layout still aligns.
+fn reconcile_horizons(horizons: &mut Option<Vec<Horizon>>, best: &[Vec<ReplayDecision>]) {
+    if let Some(h) = horizons.as_mut() {
+        if best.len() == h.len() {
+            for (slot, l) in h.iter_mut().zip(best) {
+                if l.len() < slot.len || max_at(l) < slot.post_polish_max {
+                    *slot = Horizon::from_list(l);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 async fn shrink_lists(
     best: Vec<Vec<ReplayDecision>>,
@@ -653,15 +667,7 @@ pub(crate) async fn shrink_lists_pass(
             Stage::AfterPhase2Detour => {
                 // If post-detour Phase 1 dropped deviations from a step, lower its pre-Phase-3
                 // horizon to the remaining maximum so stray deleted deviations are not probed.
-                if let Some(h) = phase3_horizons.as_mut() {
-                    if best.len() == h.len() {
-                        for (slot, l) in h.iter_mut().zip(&best) {
-                            if l.len() < slot.len || max_at(l) < slot.post_polish_max {
-                                *slot = Horizon::from_list(l);
-                            }
-                        }
-                    }
-                }
+                reconcile_horizons(&mut phase3_horizons, &best);
                 if matches!(pass, ShrinkPass::Full(_)) {
                     stage = Stage::Tail;
                     continue;
@@ -777,13 +783,22 @@ pub(crate) async fn shrink_lists_pass(
                 }
                 let res = attempt(cand, &mut best).await;
                 if matches!(res, Attempt::Accepted | Attempt::Stop) {
-                    if let Some(slot) = phase3_horizons.as_mut().and_then(|h| h.get_mut(s)) {
-                        if let Some(list) = best.get(s) {
-                            let new_max = max_at(list);
-                            if list.len() < slot.len || new_max < expected_min {
-                                *slot = Horizon::from_list(list);
-                            } else {
-                                slot.post_polish_max = slot.post_polish_max.min(new_max);
+                    if let Some(h) = phase3_horizons.as_mut() {
+                        if best.len() == h.len() {
+                            for (j, (slot, list)) in h.iter_mut().zip(&best).enumerate() {
+                                let new_max = max_at(list);
+                                if j == s {
+                                    if list.len() < slot.len
+                                        || old_max < slot.post_polish_max
+                                        || new_max < expected_min
+                                    {
+                                        *slot = Horizon::from_list(list);
+                                    } else {
+                                        slot.post_polish_max = slot.post_polish_max.min(new_max);
+                                    }
+                                } else if list.len() < slot.len || new_max < slot.post_polish_max {
+                                    *slot = Horizon::from_list(list);
+                                }
                             }
                         }
                     }
@@ -799,7 +814,11 @@ pub(crate) async fn shrink_lists_pass(
                 if best[s][i].pick > 1 {
                     let mut cand = best.clone();
                     cand[s][i].pick -= 1;
-                    match attempt(cand, &mut best).await {
+                    let res = attempt(cand, &mut best).await;
+                    if matches!(res, Attempt::Accepted | Attempt::Stop) {
+                        reconcile_horizons(&mut phase3_horizons, &best);
+                    }
+                    match res {
                         Attempt::Accepted => continue,
                         Attempt::Rejected => {}
                         Attempt::Stop => break 'pass,
@@ -820,15 +839,7 @@ pub(crate) async fn shrink_lists_pass(
     }
     // Lower any recorded horizon whose step was shortened before an early return (for example a
     // budget stop or LayoutChanged during post-detour re-clear), when the list layout still aligns.
-    if let Some(h) = phase3_horizons.as_mut() {
-        if best.len() == h.len() {
-            for (slot, l) in h.iter_mut().zip(&best) {
-                if l.len() < slot.len || max_at(l) < slot.post_polish_max {
-                    *slot = Horizon::from_list(l);
-                }
-            }
-        }
-    }
+    reconcile_horizons(&mut phase3_horizons, &best);
     (best, trials, phase3_horizons)
 }
 
