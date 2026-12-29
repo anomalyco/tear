@@ -15,10 +15,10 @@
  * DOM-only code in `mount()`'s imports never runs in Bun.
  */
 
-import { dirname, resolve } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { serveTests } from "@tear/host";
-import { raw, serveSystem } from "@tear/host/system";
+import { raw, serveSystem, thrownStack } from "@tear/host/system";
 import { componentHost, describeComponent, isComponentFile, loadComponentDeclaration, loadComponentHost } from "./component.ts";
 import type { ComponentDeclarationMeta } from "./component.ts";
 import { serveDriver } from "./driver.ts";
@@ -37,6 +37,15 @@ import { formatError } from "./util.ts";
 
 function message(err: unknown): string {
   return formatError(err);
+}
+
+/** This package's directory: a frame in it says nothing about the file being read. */
+const OWN = dirname(fileURLToPath(import.meta.url)) + sep;
+
+/** Where a file threw while it was read, or `undefined` when it was refused rather than threw. */
+function fileStack(err: unknown): string | undefined {
+  const frames = (thrownStack(err) ?? "").split("\n").filter((f) => f !== "" && !f.includes(OWN));
+  return frames.length === 0 ? undefined : frames.join("\n");
 }
 
 /** The tests a module exports: the default export first, then the named ones by id. */
@@ -287,7 +296,8 @@ async function main(argv: string[]): Promise<void> {
       try {
         out = await describeFile(file);
       } catch (err) {
-        out = { error: message(err) };
+        const stack = fileStack(err);
+        out = { error: message(err), ...(stack === undefined ? {} : { stack }) };
       }
       await Bun.write(arg!, JSON.stringify(out));
       // Whatever a package left running mustn't keep the listing alive.

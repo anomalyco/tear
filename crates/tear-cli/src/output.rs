@@ -63,6 +63,27 @@ pub struct GlobalFlags {
     pub out_path: Option<PathBuf>,
 }
 
+/// `message` with the frames of `stack` under it, one per line.
+pub fn with_stack(message: &str, stack: Option<&str>) -> String {
+    let mut text = message.to_owned();
+    let first_line = message.lines().next().unwrap_or_default().trim();
+    let mut first_frame = true;
+    for raw in stack.unwrap_or_default().lines() {
+        let frame = raw.trim();
+        if frame.is_empty() {
+            continue;
+        }
+        if first_frame && !first_line.is_empty() && frame == first_line {
+            first_frame = false;
+            continue;
+        }
+        first_frame = false;
+        text.push_str("\n  ");
+        text.push_str(frame);
+    }
+    text
+}
+
 pub enum Outcome {
     Help(String),
     Result {
@@ -215,5 +236,23 @@ pub fn finish(res: CliResult<Outcome>, flags: &GlobalFlags) -> i32 {
             let _ = writeln!(stderr, "error: {}", err.message);
             Verdict::Error.exit_code()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_stack;
+
+    #[test]
+    fn with_stack_skips_blank_frames_and_duplicate_header() {
+        assert_eq!(with_stack("boom", Some(" \r\n  \t")), "boom");
+        assert_eq!(
+            with_stack("boom", Some("boom\r\nat f (x:1:1)")),
+            "boom\n  at f (x:1:1)"
+        );
+        assert_eq!(
+            with_stack("boom", Some("  at a (x:1:1)\n\n  at b (x:2:2) ")),
+            "boom\n  at a (x:1:1)\n  at b (x:2:2)"
+        );
     }
 }

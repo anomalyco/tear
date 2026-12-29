@@ -271,10 +271,18 @@ export function mount(root: HTMLElement) { root.textContent = ""; }
     expect(error.endsWith("…")).toBe(true);
   });
 
+  test("a load error lists the file's frames, without tear's own", async () => {
+    const file = put("bad-id.tear.ts", 'import { test } from "@tear/mbt";\nexport default test({ id: "", choices: () => [] });\n');
+    const { out } = await list(file);
+    expect(out["error"]).toBe('test "?": id must be a non-empty string');
+    expect(out["stack"]).toMatch(/^at [^\n]*bad-id\.tear\.ts:2:\d+\)?$/);
+  });
+
   test("a file with no tests says what to export", async () => {
     const file = put("empty.tear.ts", "export const helper = 1;\n");
     const { out } = await list(file);
     expect((out["error"] as string)).toContain("export default test({...})");
+    expect(out).not.toHaveProperty("stack");
   });
 
   test("a file mixing local-host and process-host tests is refused", async () => {

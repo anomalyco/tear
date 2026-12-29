@@ -1453,6 +1453,28 @@ fn a_host_command_serves_its_tests_to_tear() {
 }
 
 #[test]
+fn a_host_command_that_throws_in_describe_shows_the_throwing_line() {
+    let project = Project::new();
+    project.write(
+        "host.ts",
+        r#"import { host, serveTests } from "@tear/host";
+const app = host({ open: () => 0, act: () => 0 });
+function limit(): number {
+  throw new Error("no limit is set");
+}
+await serveTests([{ id: "m", get maxSteps() { return limit(); }, hosts: { app }, choices: () => [] }]);
+"#,
+    );
+    let out = project.tear_human(&["test", "--host", &format!("{} host.ts", support::bun())]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert!(lines[0].ends_with("no limit is set"), "{err}");
+    assert!(lines[1].starts_with("  at limit ("), "{err}");
+    assert!(lines[1].contains("host.ts:4:"), "{err}");
+}
+
+#[test]
 fn a_host_inherits_the_parent_environment_and_passes_through_listed_variables() {
     let root = repo_root();
     let built = json(
@@ -3057,12 +3079,13 @@ export default test({ id: "m", choices: () => [] });
     project.install("startup.tear.ts", caused);
     let out = project.tear_human(&["test", "startup.tear.ts", "--runs", "1"]);
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let (message, stack) = err.split_once("\n  at ").expect(&err);
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim_end(),
-        "error: service did not start\ncaused by: connect refused (code ECONNREFUSED)",
-        "{}",
-        said(&out)
+        message, "error: service did not start\ncaused by: connect refused (code ECONNREFUSED)",
+        "{err}"
     );
+    assert!(stack.contains("startup.tear.ts:2:"), "{err}");
 
     let bare =
         r#", { cause: Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" }) }"#;
@@ -3070,12 +3093,10 @@ export default test({ id: "m", choices: () => [] });
     project.install("startup.tear.ts", &caused.replace(bare, ""));
     let out = project.tear_human(&["test", "startup.tear.ts", "--runs", "1"]);
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim_end(),
-        "error: service did not start",
-        "{}",
-        said(&out)
-    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    let (message, stack) = err.split_once("\n  at ").expect(&err);
+    assert_eq!(message, "error: service did not start", "{err}");
+    assert!(stack.contains("startup.tear.ts:2:"), "{err}");
 }
 
 /// `tear test` with `--concurrency` (`--json` unless `human`), expected to stop as a usage error.
