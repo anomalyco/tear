@@ -685,6 +685,27 @@ describe("builtins(): timer failure drains and round limits", () => {
     }
   });
 
+  test("a node entered again while advance waits stays the active node when it finishes", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => void setTimeout(() => {}, 5), T0);
+      rt.enter("b");
+      let entered: ReturnType<typeof currentTimeHandler> = null;
+      const move = rt.advance("a", T0 + 5n * MS);
+      void Promise.resolve().then(() => {
+        rt.enter("a");
+        entered = currentTimeHandler();
+      });
+      await move;
+      expect(entered).not.toBeNull();
+      expect(currentTimeHandler()).toBe(entered);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
   // Each move starts next to a promise chain, which finishes before the timer it would fire.
   const soon = async (then: () => void) => {
     for (let i = 0; i < 20; i++) await null;

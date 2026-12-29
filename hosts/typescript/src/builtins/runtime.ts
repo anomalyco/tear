@@ -830,6 +830,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     const outer = n.failures;
     n.failures = [];
     const resume = active();
+    const current = this.current;
     enter(n);
     try {
       while (n.hasDue(target)) {
@@ -858,7 +859,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
       n.failures = outer;
       n.cursorNs = previous;
       tearShm()?.writeRealtimeNs(previous ?? target);
-      if (active() === n) enter(resume);
+      if (active() === n && this.current === current) enter(resume);
       n.endMove();
     }
   }
