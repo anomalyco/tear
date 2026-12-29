@@ -334,7 +334,8 @@ OPTIONS:
 
 ENVIRONMENT:
   TEAR_CALL_TIMEOUT_MS  Per-call host reply timeout in milliseconds (default: 10000, max: 86400000)
-  TEAR_OPEN_TIMEOUT_MS  First open timeout for a fresh host process in milliseconds (default: 120000)
+  TEAR_OPEN_TIMEOUT_MS  Timeout for a fresh host's first open in milliseconds (default: 120000,
+                        max: 86400000)
 
 EXIT CODES:
   0  every test passed

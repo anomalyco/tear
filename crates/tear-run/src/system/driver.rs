@@ -1,7 +1,9 @@
 //! The driver process of a system or component test: the test's own hooks in a process of
 //! their own, speaking the driver protocol (protocol v4) over a channel like a host.
 
-use crate::host_link::{default_call_timeout, HostCommand, HostLink, ProcessLink};
+use crate::host_link::{
+    default_call_timeout, with_timeout_hint, HostCommand, HostLink, ProcessLink, CALL_TIMEOUT_ENV,
+};
 use std::time::Duration;
 use tear_mbt_core::system::{SystemAnswer, SystemNeed, SystemReply};
 use tear_protocol::{
@@ -166,7 +168,10 @@ impl DriverProcess {
             }
         }
         let reply = sent.and_then(|()| {
-            let line = self.link.recv(self.call_timeout)?;
+            let line = self
+                .link
+                .recv(self.call_timeout)
+                .map_err(|problem| with_timeout_hint(problem, Some(CALL_TIMEOUT_ENV)))?;
             let decoded = decode_reassembled_driver_reply(&line, self.limits)
                 .map_err(|e| self.with_output(&e.to_string()))?;
             if decoded.id != id {

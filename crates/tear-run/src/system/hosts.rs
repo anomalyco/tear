@@ -2,7 +2,9 @@
 
 use super::driver::DriverProcess;
 use super::transcript::{hash as transcript_hash, write_data_root, Divergence, Transcript};
-use crate::host_link::{default_call_timeout, HostCommand, HostLink, ProcessLink};
+use crate::host_link::{
+    default_call_timeout, with_timeout_hint, HostCommand, HostLink, ProcessLink, CALL_TIMEOUT_ENV,
+};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -347,6 +349,7 @@ impl SystemHosts {
         } else {
             self.call_timeout
         };
+        let timeout_env = (!matches!(req, Request::Open { .. })).then_some(CALL_TIMEOUT_ENV);
         let limits = self.limits;
         let h = &mut self.hosts[i];
         let id = h.next_id;
@@ -380,7 +383,11 @@ impl SystemHosts {
             }
         }
         let result = send_res
-            .and_then(|()| h.link.recv(timeout))
+            .and_then(|()| {
+                h.link
+                    .recv(timeout)
+                    .map_err(|problem| with_timeout_hint(problem, timeout_env))
+            })
             .map_err(|p| with_log(h, p))
             .and_then(|line| {
                 let reply = decode_reassembled_reply(&line, limits).map_err(|e| {
