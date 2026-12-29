@@ -9,8 +9,8 @@ use std::cell::Cell;
 
 use crate::schedule::ReplayDecision;
 use tear_pbt_core::token::{
-    decode_frame, encode_frame, read_atom, read_plain_tape, read_uleb128, write_atom,
-    write_plain_tape, write_uleb128, TokenDecodeError,
+    decode_frame, decode_plain_frame, encode_frame, read_atom, read_plain_tape, read_uleb128,
+    write_atom, write_plain_tape, write_uleb128, TokenDecodeError,
 };
 use tear_pbt_core::{ChoiceAtom, PlainTape, SplitMix64, MAX_TAPE_ATOMS};
 
@@ -769,7 +769,7 @@ pub fn decode_token(token: &str) -> Result<DecodedToken, TokenDecodeError> {
                 "stateful flags set on plain token".to_owned(),
             ));
         }
-        let dec = tear_pbt_core::decode_token(token)?;
+        let dec = decode_plain_frame(&frame)?;
         return Ok(DecodedToken {
             version: dec.version,
             seed: dec.seed,

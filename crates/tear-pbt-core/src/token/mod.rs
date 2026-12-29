@@ -383,8 +383,9 @@ pub fn decode_frame(token: &str) -> Result<TokenFrame, TokenDecodeError> {
             "missing tpbt2_ or tpbt1_ prefix".to_owned(),
         ));
     };
-    let encoded_chars = b64.chars().count();
-    let raw = base64url_decode_strict(b64)?;
+    let mut raw = base64url_decode_strict(b64)?;
+    // It decoded, so it is all ASCII: one byte per character.
+    let encoded_chars = b64.len();
     if raw.len() < 18 {
         return Err(TokenDecodeError(format!(
             "payload is {} bytes, shorter than the 18-byte minimum: the token is probably truncated ({encoded_chars} characters after the prefix)",
@@ -412,11 +413,13 @@ pub fn decode_frame(token: &str) -> Result<TokenFrame, TokenDecodeError> {
         return Err(TokenDecodeError("non-zero reserved flags".to_owned()));
     }
     let seed = u64::from_be_bytes(body[6..14].try_into().unwrap());
+    raw.truncate(raw.len() - 4);
+    raw.drain(..14);
     Ok(TokenFrame {
         version,
         flags,
         seed,
-        body: body[14..].to_vec(),
+        body: raw,
     })
 }
 
@@ -461,7 +464,11 @@ pub fn reencode_token(dec: &DecodedToken) -> String {
 
 /// Strictly validates and decodes a property replay token, tpbt2_ or tpbt1_ (§7.4).
 pub fn decode_token(token: &str) -> Result<DecodedToken, TokenDecodeError> {
-    let frame = decode_frame(token)?;
+    decode_plain_frame(&decode_frame(token)?)
+}
+
+/// The property token in a frame [`decode_frame`] has checked: the rest of [`decode_token`].
+pub fn decode_plain_frame(frame: &TokenFrame) -> Result<DecodedToken, TokenDecodeError> {
     if (frame.flags & FLAG_MODEL_MASK) != 0 {
         return Err(TokenDecodeError(
             "model-based testing token: replay it with tear mbt, not a property test".to_owned(),
