@@ -31,14 +31,27 @@ type ProcessWithStores = typeof process & { [STORES_KEY]?: Map<string, AsyncLoca
  */
 const tearStores = ((process as ProcessWithStores)[STORES_KEY] ??= new Map());
 
+function storeByKey<T>(key: string): AsyncLocalStorage<T> {
+  let store = tearStores.get(key);
+  if (store === undefined) tearStores.set(key, (store = new AsyncLocalStorage<unknown>()));
+  return store as AsyncLocalStorage<T>;
+}
+
 /**
  * The `AsyncLocalStorage` for a piece of tear's own state, which `captureContext()` leaves out.
  * Every copy of the module that asks for `name` gets the same one.
  */
 export function tearStorage<T>(name: string): AsyncLocalStorage<T> {
-  let store = tearStores.get(name);
-  if (store === undefined) tearStores.set(name, (store = new AsyncLocalStorage<unknown>()));
-  return store as AsyncLocalStorage<T>;
+  return storeByKey<T>(`tear:${name}`);
+}
+
+/**
+ * `tearStorage()` for a package outside `@tear/host`. `pkg` and `name` are encoded as a JSON pair
+ * in a disjoint namespace, so no `(pkg, name)` pair can collide with tear's internal stores or with
+ * a different `(pkg, name)` pair even if either contains `/` or `:`.
+ */
+export function packageStorage<T>(pkg: string, name: string): AsyncLocalStorage<T> {
+  return storeByKey<T>(`pkg:${JSON.stringify([pkg, name])}`);
 }
 
 const bypassStorage = tearStorage<boolean>("withoutGate");
