@@ -1,7 +1,8 @@
 /**
- * The parts of WebSocket a page can see without a frame: what the constructor and close() refuse,
- * binaryType, bufferedAmount, and the states of a close. The expected values are what plain
- * Chromium logs for the same script.
+ * The parts of WebSocket a page can see without a frame: what the constructor, send() and close()
+ * refuse, binaryType, bufferedAmount, and the states of a close; and the text it sends when a string
+ * is cut inside an emoji. The expected values are what plain Chromium logs for the same script, and
+ * what a real server gets from it.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { browser, closeSharedBrowser } from "../src/index.ts";
@@ -38,6 +39,20 @@ const accepted = (code: string) => async (h: Harness) => {
 };
 
 describe("new WebSocket()", () => {
+  test("needs a URL", async () => {
+    expect(await run("log.push(t(() => new WebSocket()));", async (h) => expect(h.sent).toEqual([]))).toEqual(["TypeError"]);
+  });
+
+  test("invalid subprotocol with a lone surrogate throws cleanly without breaking protocol encoding", async () => {
+    const h = harness(host());
+    await h.open();
+    const r = await h.act("new WebSocket(URL_, ['\\ud800']);");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toContain("\uFFFD");
+    expect(h.sent).toEqual([]);
+    await h.close();
+  });
+
   test("refuses invalid URLs, fragments and protocols", async () => {
     const log = await run(`for (const f of [
       () => new WebSocket('http://['), () => new WebSocket('ftp://server.tear.test/'), () => new WebSocket(URL_ + '#a'), () => new WebSocket(URL_ + '#'), () => new WebSocket('#'),
@@ -61,6 +76,26 @@ test("binaryType ignores values it doesn't know", async () => {
   })).toEqual(["blob", "arraybuffer", true]);
 });
 
+describe("send()", () => {
+  test("needs an argument, whatever the socket's state", async () => {
+    const send = "log.push(ws.readyState, t(() => ws.send()));";
+    const log = await run(`window.ws = new WebSocket(URL_); ${send}`, async (h) => {
+      await accepted(`${send} ws.close(); ${send}`)(h);
+      await h.deliver({ conn: "web/0", kind: "ws-close", code: 1005, reason: "" });
+      await h.act(`${send} log.push(ws.bufferedAmount);`);
+      expect(h.sent.map((m) => m.kind)).toEqual(["ws-open", "ws-close"]);
+    });
+    expect(log).toEqual([0, "TypeError", 1, "TypeError", 2, "TypeError", 3, "TypeError", 0]);
+  });
+
+  test("sends U+FFFD for half of a surrogate pair", async () => {
+    await run(OPEN, async (h) => {
+      await accepted("const orig = String.prototype.toWellFormed; String.prototype.toWellFormed = () => '\\ud800'; try { for (const d of ['hi 👋'.slice(0, 4), '👋'.slice(1) + '!', '👋', { toString: () => '\\ud83d' }]) ws.send(d); } finally { String.prototype.toWellFormed = orig; }")(h);
+      expect(h.sent.slice(1).map((m) => (m as unknown as { body: unknown }).body)).toEqual([{ text: "hi \uFFFD" }, { text: "\uFFFD!" }, { text: "👋" }, { text: "\uFFFD" }]);
+    });
+  });
+});
+
 describe("close()", () => {
   test("needs a code with a reason, and cuts the code to an integer", async () => {
     const log = await run(OPEN, async (h) => {
@@ -68,6 +103,14 @@ describe("close()", () => {
       expect(h.sent.at(-1)).toMatchObject({ kind: "ws-close", code: 3000, reason: "x" });
     });
     expect(log).toEqual(["InvalidAccessError", "InvalidAccessError", "InvalidAccessError", "InvalidAccessError", 1, "ok", 2]);
+  });
+
+  test("sends U+FFFD for half of a surrogate pair in the reason, which counts as 3 of its 123 bytes", async () => {
+    const log = await run(OPEN, async (h) => {
+      await accepted("log.push(t(() => ws.close(1000, '\\ud83d'.repeat(42))), t(() => ws.close(1000, '\\ud83d'.repeat(41))));")(h);
+      expect(h.sent.at(-1)).toMatchObject({ kind: "ws-close", code: 1000, reason: "\uFFFD".repeat(41) });
+    });
+    expect(log).toEqual(["SyntaxError", "ok"]);
   });
 
   test("while connecting, the socket is closing until its error and close events", async () => {

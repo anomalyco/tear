@@ -204,6 +204,7 @@ describe("events and states", () => {
 describe("requests", () => {
   const cases: [method: string, body: string, contentType: string | undefined, sent: unknown][] = [
     ["POST", "'a'", "text/plain;charset=UTF-8", { text: "a" }],
+    ["POST", "'hi 👋'.slice(0, 4)", "text/plain;charset=UTF-8", { text: "hi \uFFFD" }],
     ["POST", "new URLSearchParams({ a: 'b c' })", "application/x-www-form-urlencoded;charset=UTF-8", { text: "a=b+c" }],
     ["POST", "new Blob(['a'], { type: 'image/png' })", "image/png", { bytes: "YQ==" }],
     ["POST", "new Uint8Array([97])", undefined, { bytes: "YQ==" }],
@@ -240,6 +241,11 @@ describe("requests", () => {
       for (const n of ['loadstart', 'progress', 'abort', 'load', 'loadend']) x.upload.addEventListener(n, (e) => { log.push(n + ' ' + e.loaded + '/' + e.total); if (n === 'progress') x.abort(); });
       x.send('hello');`;
     expect(await run(code)).toEqual(["loadstart 0/5", "progress 5/5", "abort 5/5", "loadend 5/5", "x abort", "x loadend"]);
+  });
+
+  test("open() rejects non-ByteString and invalid HTTP token methods", async () => {
+    const code = "const x = new XMLHttpRequest(); for (const m of ['\\ud800', 'BAD METHOD']) { try { x.open(m, S + '/p'); log.push('ok'); } catch (e) { log.push(e.name); } }";
+    expect(await run(code)).toEqual(["TypeError", "SyntaxError"]);
   });
 
   test("an empty body's upload only starts", async () => {
