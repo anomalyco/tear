@@ -285,8 +285,8 @@ interface DoNode {
   purge: boolean;
   /** A `blockConcurrencyWhile` callback threw: the object is reset once this turn of it ends. */
   failed: { readonly err: unknown } | null;
-  /** The instance got an event: until then, everything queued waits for its constructor. */
-  served: boolean;
+  /** An alarm fired and no event has reached the instance since: a failing constructor fails it too. */
+  alarmFired: boolean;
   wire: Wire;
   instance: DoInstance | null;
   inbox: GateEvent[];
@@ -790,6 +790,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       d.wire.beginTurn();
       if (item === "timers") {
         if (this.alarmDue(t, d)) {
+          d.alarmFired = true;
           await this.wake(t, d);
           // The constructor may have deleted or moved it.
           if (this.alarmDue(t, d)) this.queueAlarm(d);
@@ -964,6 +965,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const reason = aborted ?? "evicted";
     d.generation += 1;
     d.failed = null;
+    d.alarmFired = false;
     if (d.writes.issued > d.writes.confirmed) d.lost.push([d.writes.confirmed + 1, d.writes.issued]);
     d.writes.confirmed = d.writes.issued;
     // Held output is dropped with the writes it waited for; connections it would have opened never existed.
@@ -1035,24 +1037,27 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   /**
-   * Resets the object after a `blockConcurrencyWhile` callback threw. The alarm its handler was
-   * running, or its constructor kept waiting, failed with it and backs off; one that waited at a
-   * running instance's gate never started, so it fires again at once (all as workerd does).
+   * Resets the object after a `blockConcurrencyWhile` callback threw. A fired alarm failed with it
+   * and backs off, as workerd does. It counts as a retry only if `alarm()` had started, not if it
+   * still waited at the gate or for the constructor.
    */
   private resetFailed(t: Trial, d: DoNode, err: unknown): void {
     // First, so the alarm read is the stored one, not one the open transaction set.
     if (d.store.db.inTransaction) d.store.db.run("rollback");
-    const alarmFailed = d.store.alarm()?.running === true && (!d.served || !d.alarmQueued());
+    const alarm = d.store.alarm();
+    const started = alarm?.running === true && !d.alarmQueued();
+    // The constructor may have failed before the alarm was queued: it still fired if it's due.
+    const waited = d.alarmQueued() || (d.alarmFired && alarm !== null && alarm.alarmNs <= t.clock.nowNs());
     this.reset(t, d, errorMessage(err));
     t.runtime.purge?.(d.name);
-    if (!alarmFailed) return;
+    if (!started && !waited) return;
     d.store.markRunning();
-    this.alarmFailed(t, d, err);
+    this.alarmFailed(t, d, err, started);
   }
 
-  /** A fired alarm failed: it's retried with workerd's backoff, up to its limit. */
-  private alarmFailed(t: Trial, d: DoNode, err: unknown): void {
-    const retry = d.alarmQueued() ? null : d.store.failAlarm(t.clock.nowNs());
+  /** A fired alarm failed: it's retried with workerd's backoff, up to its limit if `alarm()` had started. */
+  private alarmFailed(t: Trial, d: DoNode, err: unknown, started = true): void {
+    const retry = d.alarmQueued() ? null : d.store.failAlarm(t.clock.nowNs(), started);
     t.events.push({ node: d.name, name: "alarm.failed", tNs: t.clock.nowNs(), data: { error: String(err), retryAtNs: retry === null ? null : retry.toString() } });
   }
 
@@ -1432,7 +1437,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       generation: 0,
       purge: false,
       failed: null,
-      served: false,
+      alarmFired: false,
       wire: null as unknown as Wire,
       instance: null,
       inbox: [],
@@ -1514,7 +1519,6 @@ export class CloudflarePlatform implements PlatformAdapter {
   /** Instantiates the object if it has no instance (first event, or after eviction). */
   private async wake(t: Trial, d: DoNode): Promise<void> {
     if (d.instance !== null) return;
-    d.served = false;
     const env = this.makeEnv(t, d.name, () => d.wire);
     const state = makeState(d, d.id, {
       waitUntil: (p) => void p.catch(() => {}),
@@ -1829,6 +1833,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     );
     const max = this.opts.maxRounds ?? 1000;
     for (let round = 0; ; round++) {
+      // Before the next operation: what the object wrote just before it failed is dropped.
+      if (d.failed !== null) return undefined;
       if (d.ops.length > 0) this.runOp(t, d);
       else if (d.io.length > 0) d.io.shift()!.run();
       await t.runtime.run(d.name, () => undefined, t.clock.nowNs());
@@ -1872,7 +1878,7 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   private async dispatch(t: Trial, d: DoNode, ev: GateEvent): Promise<void> {
-    d.served = true;
+    d.alarmFired = false;
     if (ev.kind === "ws-message" || ev.kind === "ws-close") {
       const s = d.sockets.get(ev.conn);
       if (s === undefined) return;

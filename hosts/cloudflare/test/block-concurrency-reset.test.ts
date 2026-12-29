@@ -1,7 +1,8 @@
 /**
  * A `blockConcurrencyWhile` callback that throws resets the object, as workerd does: its handler
  * never resumes (not even in a `catch`), every request in progress or queued fails with the error,
- * WebSockets close with 1006, storage and the alarm stay, and an alarm it was running backs off.
+ * WebSockets close with 1006, storage and the alarm stay, and a fired alarm backs off (as a retry
+ * only if `alarm()` had started).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -10,6 +11,7 @@ import { join } from "node:path";
 import { effect } from "@tear/host/effect";
 import { Effect, Layer } from "effect";
 import { cloudflare } from "../src/index.ts";
+import type { DurableObjectState } from "../src/state.ts";
 import { efx } from "./fixtures/efx.ts";
 import { MS, Rig, T0, T0_MS, WRANGLER, fixtureHost } from "./helpers.ts";
 
@@ -84,15 +86,23 @@ export class Obj {
   }
 }
 
-/** Its constructor fails while \`bcwFail\` is set: "async" after storage, or "sync" at the call. */
+/** Its constructor fails while \`bcwFail\` is set: "async" after storage, "sync" at the call, or "txn" in a transaction that moved the alarm. */
 export class Ctor {
   constructor(readonly state: any) {
     const fail = (globalThis as any).bcwFail;
     trace.push("ctor");
     if (fail === "sync") void state.blockConcurrencyWhile(() => { throw new Error("ctor boom"); });
     if (fail === "async") void state.blockConcurrencyWhile(async () => { await state.storage.get("x"); throw new Error("ctor boom"); });
+    if (fail === "txn") void state.blockConcurrencyWhile(() => state.storage.transaction(async (txn: any) => {
+      await txn.setAlarm(${T0_MS + 9_000_000});
+      await txn.get("x");
+      throw new Error("ctor boom");
+    }));
   }
-  alarm(info: any) { trace.push("alarm:" + info.retryCount); }
+  alarm(info: any) {
+    trace.push("alarm:" + info.retryCount + ":" + info.isRetry);
+    if ((globalThis as any).bcwAlarmFail) throw new Error("alarm boom");
+  }
   webSocketMessage(ws: any, msg: string) { ws.send("echo " + msg); }
   async fetch(req: Request) {
     const url = new URL(req.url);
@@ -115,7 +125,7 @@ export default {
 
 const OBJ = "do:Obj/a";
 const CTOR = "do:Ctor/a";
-const g = globalThis as unknown as { bcwTrace?: string[]; bcwFail?: "sync" | "async" | undefined };
+const g = globalThis as unknown as { bcwTrace?: string[]; bcwFail?: "sync" | "async" | "txn" | undefined; bcwAlarmFail?: boolean };
 
 let dir: string;
 let rig: Rig;
@@ -134,6 +144,7 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
   delete g.bcwTrace;
   delete g.bcwFail;
+  delete g.bcwAlarmFail;
 });
 
 const trace = () => g.bcwTrace!;
@@ -262,7 +273,7 @@ describe("its alarm", () => {
     expect(rig.platform.nextTimerNs(OBJ)).toBe(at + 2000n * MS);
   });
 
-  test("fires at once, not as a retry, when it still waited at the gate", async () => {
+  test("backs off, but not as a retry, when it still waited at the gate", async () => {
     await call(`/arm?ok&at=${T0_MS + 1000}`);
     rig.send("/gate");
     await rig.run();
@@ -270,8 +281,8 @@ describe("its alarm", () => {
     expect(rig.platform.inspect(OBJ)!.queued).toEqual(["alarm do:Obj/*"]);
     rig.pay(rig.payments[0]!);
     await rig.run();
-    expect(rig.platform.nextTimerNs(OBJ)).toBe(at);
-    expect((await rig.timers(OBJ, at)).ok).toBe(true);
+    expect(rig.platform.nextTimerNs(OBJ)).toBe(at + 2000n * MS);
+    expect((await rig.timers(OBJ, at + 2000n * MS)).ok).toBe(true);
     expect(trace()).toEqual(["alarm:0"]);
     expect(rig.platform.nextTimerNs(OBJ)).toBeNull();
   });
@@ -289,7 +300,7 @@ describe("in the constructor", () => {
       expect(rig.platform.inspect(CTOR)!.starts).toBe(3);
     });
 
-    test(`backs off the alarm that woke the object (${how})`, async () => {
+    test(`backs off the alarm that woke the object, not as a retry (${how})`, async () => {
       const at = T0 + 1000n * MS;
       await call(`/arm?ctor&at=${T0_MS + 1000}`);
       await rig.evict(CTOR);
@@ -298,7 +309,7 @@ describe("in the constructor", () => {
       expect(rig.platform.nextTimerNs(CTOR)).toBe(at + 2000n * MS);
       g.bcwFail = undefined;
       expect((await rig.timers(CTOR, at + 2000n * MS)).ok).toBe(true);
-      expect(trace().filter((x) => x !== "ctor")).toEqual(["alarm:1"]);
+      expect(trace().filter((x) => x !== "ctor")).toEqual(["alarm:0:false"]);
       expect(rig.platform.nextTimerNs(CTOR)).toBeNull();
     });
 
@@ -313,19 +324,113 @@ describe("in the constructor", () => {
     });
   }
 
-  test("fails the request when an Effect layer awaits the callback", async () => {
+  /** Fires the constructor's alarm at each time it's due, `n` times; returns the seconds between them. */
+  const waits = async (n: number, each: (i: number) => void = () => {}) => {
+    const out: number[] = [];
+    let now = rig.platform.nextTimerNs(CTOR)!;
+    for (let i = 0; i < n; i++) {
+      each(i);
+      expect((await rig.timers(CTOR, now)).ok).toBe(true);
+      const next = rig.platform.nextTimerNs(CTOR)!;
+      out.push(Number((next - now) / (1000n * MS)));
+      now = next;
+    }
+    return out;
+  };
+
+  test("keeps doubling its alarm's wait, up to 1024 s and past the limit on retries, while it fails", async () => {
+    await call(`/arm?ctor&at=${T0_MS + 1000}`);
+    await rig.evict(CTOR);
+    g.bcwFail = "async";
+    expect(await waits(11)).toEqual([2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1024]);
+    g.bcwFail = undefined;
+    expect((await rig.timers(CTOR, rig.platform.nextTimerNs(CTOR)!)).ok).toBe(true);
+    expect(trace().at(-1)).toBe("alarm:0:false");
+    expect(rig.platform.nextTimerNs(CTOR)).toBeNull();
+  });
+
+  // Recorded from workerd 1.20261216.1: "c" is a constructor that fails, "a" an alarm() that throws.
+  for (const [order, expected, counts] of [
+    ["cca", [2, 4, 2], ["alarm:0:false"]],
+    ["aac", [2, 4, 8], ["alarm:0:false", "alarm:1:true"]],
+    ["aca", [2, 4, 2], ["alarm:0:false", "alarm:1:true"]],
+  ] as const) {
+    test(`only an alarm() that threw after a constructor failure starts the wait over (${order})`, async () => {
+      await call(`/arm?ctor&at=${T0_MS + 1000}`);
+      await rig.evict(CTOR);
+      const got = await waits(order.length, (i) => {
+        g.bcwFail = order[i] === "c" ? "async" : undefined;
+        g.bcwAlarmFail = order[i] === "a";
+        if (order[i] === "c") rig.platform.evict(CTOR);
+      });
+      expect(got).toEqual([...expected]);
+      expect(trace().filter((x) => x !== "ctor")).toEqual([...counts]);
+    });
+  }
+
+  test("backs off the alarm when the transaction that moved it is what failed", async () => {
+    await call(`/arm?ctor&at=${T0_MS + 1000}`);
+    await rig.evict(CTOR);
+    g.bcwFail = "txn";
+    expect(await waits(3)).toEqual([2, 4, 8]);
+  });
+
+  test("a failure after the alarm it kept waiting has run leaves a later alarm alone", async () => {
+    const at = T0 + 1000n * MS;
+    await call(`/arm?ok&at=${T0_MS + 1000}`);
+    await rig.evict(OBJ);
+    expect((await rig.timers(OBJ, at)).ok).toBe(true);
+    await call(`/arm?at=${T0_MS + 1000}`);
+    expect(await call("/evicted")).toEqual({ status: 500, text: "evicted" });
+    expect(rig.platform.nextTimerNs(OBJ)).toBe(at);
+  });
+
+  /** The Efx fixture with a layer that also runs `build`. */
+  const withLayer = async (build: (state: DurableObjectState) => Promise<unknown>) => {
     await rig.close();
-    let fail = true;
     const layer: typeof efx.layer = (tear, state, env) =>
-      Layer.mergeAll(
-        efx.layer(tear, state, env),
-        Layer.effectDiscard(Effect.promise(() => state.blockConcurrencyWhile(async () => {
-          await state.storage.get("x");
-          if (fail) throw new Error("layer boom");
-        }))),
-      );
+      Layer.mergeAll(efx.layer(tear, state, env), Layer.effectDiscard(Effect.promise(() => build(state))));
     rig = new Rig(fixtureHost({ wrangler: WRANGLER, runtime: effect(), durableObjects: { Efx: { ...efx, layer } } }));
     await rig.open();
+  };
+  const EFX = "do:Efx/a";
+
+  test("backs off the alarm when an Effect layer moved it in a transaction and then threw", async () => {
+    let fail = false;
+    await withLayer(async (state) => {
+      if (!fail) return state.storage.setAlarm(T0_MS + 1000);
+      await state.storage.transaction(async (txn) => {
+        await txn.setAlarm(T0_MS + 9_000_000);
+        await state.blockConcurrencyWhile(async () => { throw new Error("layer boom"); });
+      });
+    });
+    await call("/efx/a/incr");
+    await rig.evict(EFX);
+    fail = true;
+    const at = T0 + 1000n * MS;
+    expect((await rig.timers(EFX, at)).ok).toBe(true);
+    expect(rig.platform.nextTimerNs(EFX)).toBe(at + 2000n * MS);
+    expect((await rig.timers(EFX, at + 2000n * MS)).ok).toBe(true);
+    expect(rig.platform.nextTimerNs(EFX)).toBe(at + 6000n * MS);
+  });
+
+  test("drops a write an Effect layer's callback left unconfirmed", async () => {
+    let fail = true;
+    await withLayer(async (state) => {
+      if (fail) await state.blockConcurrencyWhile(() => { void state.storage.put("lost", 1); throw new Error("layer boom"); });
+    });
+    expect(await call("/efx/a/incr")).toEqual({ status: 500, text: "layer boom" });
+    expect([...rig.platform.storageFile(EFX).list().keys()]).toEqual([]);
+    fail = false;
+    expect(JSON.parse((await call("/efx/a/incr"))!.text)).toMatchObject({ n: 1 });
+  });
+
+  test("fails the request when an Effect layer awaits the callback", async () => {
+    let fail = true;
+    await withLayer((state) => state.blockConcurrencyWhile(async () => {
+      await state.storage.get("x");
+      if (fail) throw new Error("layer boom");
+    }));
     expect(await call("/efx/a/incr")).toEqual({ status: 500, text: "layer boom" });
     fail = false;
     expect(JSON.parse((await call("/efx/a/incr"))!.text)).toMatchObject({ n: 1 });
