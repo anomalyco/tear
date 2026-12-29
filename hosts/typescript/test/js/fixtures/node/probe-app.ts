@@ -174,11 +174,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
           s.send("hi");
           s.send(new Uint8Array([1, 2]).buffer);
           s.send(new Uint8Array([9, 3, 4, 9]).subarray(1, 3));
-          try {
-            s.send(new Blob([new Uint8Array([5])]));
-          } catch (err) {
-            log.push([`${label}:blob-send`, (err as Error).name]);
-          }
+          s.send(new Blob([new Uint8Array([5])]));
         });
         s.addEventListener("message", (ev) => {
           const data = ev.data as unknown;
@@ -223,6 +219,106 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       };
       sock.onclose = (ev) => log.push(["onclose", ev.code, ev.reason, ev.wasClean]);
       return { binaryType, earlyError };
+    },
+    "ws blobs": () => {
+      const url = ctx.urls["server"]!.replace(/^http/, "ws");
+      const sent = (what: string) => (err?: Error) => log.push([what, err?.message ?? "sent"]);
+      const inOrder = (s: WsWebSocket) => {
+        s.send(new Blob(["1"]), sent("blob"));
+        s.send("2", sent("text"));
+        s.ping(new Blob(["3"]), undefined, sent("ping"));
+        s.send(new Blob(["4"]), { binary: false }, sent("blob as text"));
+        s.pong("5", undefined, sent("pong"));
+        s.close(4000, "bye");
+        log.push(["state", s.readyState]);
+        s.send("late", sent("late"));
+      };
+      new WebSocketServer({ path: "/blobs" }).on("connection", inOrder);
+      const client = (path: string, use: (s: WsWebSocket) => unknown) => {
+        const s = new WsWebSocket(`${url}/${path}`);
+        s.on("open", () => use(s));
+        s.on("error", (err) => log.push(["error", err.message]));
+        s.on("close", (code) => log.push(["close", code]));
+      };
+      client("order", inOrder);
+      client("terminated", (s) => {
+        s.send(new Blob(["1"]), sent("blob"));
+        s.send("2", sent("text"));
+        s.terminate();
+      });
+      client("changed", async (s) => {
+        await writeFile(file, "kept");
+        const blob = await fs.openAsBlob(file);
+        await writeFile(file, "changed since");
+        s.send(blob, sent("file"));
+        s.send("2", sent("text"));
+        s.close();
+      });
+      client("too long", (s) => {
+        try {
+          s.ping(new Blob(["x".repeat(126)]));
+        } catch (err) {
+          log.push([String(err)]);
+        }
+      });
+      class Slow extends Blob {
+        override arrayBuffer(): Promise<ArrayBuffer> {
+          return new Promise<ArrayBuffer>(() => {});
+        }
+      }
+      class Liar extends Blob {
+        override get size(): number {
+          return 0;
+        }
+      }
+      class Tracked extends Blob {
+        override arrayBuffer(): Promise<ArrayBuffer> {
+          log.push(["second read started"]);
+          return super.arrayBuffer();
+        }
+      }
+      client("slow terminated", (s) => {
+        s.send(new Slow(["1"]), sent("slow"));
+        s.send(new Tracked(["2"]), sent("queued"));
+        s.terminate();
+      });
+      client("liar ping", (s) => {
+        s.ping(new Liar(["x".repeat(126)]), undefined, sent("liar"));
+      });
+      const native = (path: string, use: (s: WebSocket) => void) => {
+        const s = new WebSocket(`${url}/${path}`);
+        s.onopen = () => use(s);
+      };
+      native("global", (s) => {
+        s.send(new Blob(["1"]));
+        s.send("2");
+      });
+      native("global closed", (s) => {
+        s.send("0");
+        s.send(new Blob(["1"]));
+        s.send("2");
+        s.close(4000, "bye");
+      });
+      native("global slow closed", (s) => {
+        s.send(new Slow(["1"]));
+        s.close(1000, "bye");
+      });
+      return null;
+    },
+    "ws file blobs": async () => {
+      const url = ctx.urls["server"]!.replace(/^http/, "ws");
+      const open = (path: string) =>
+        new Promise<WsWebSocket>((resolve) => {
+          const s = new WsWebSocket(`${url}/${path}`);
+          s.on("open", () => resolve(s));
+        });
+      const both = Promise.all([open("big"), open("small")]);
+      const paths = ["big.txt", "small.txt"].map((name) => join(ctx.dataDir, name));
+      await writeFile(paths[0]!, "x".repeat(500_000));
+      await writeFile(paths[1]!, "small");
+      const blobs = await Promise.all(paths.map((path) => fs.openAsBlob(path)));
+      void both.then((socks) => socks.forEach((s, i) => s.send(blobs[i]!, () => log.push(["sent", i]))));
+      return null;
     },
     "ws server": () => {
       const wss = new WebSocketServer({ path: "/api" });

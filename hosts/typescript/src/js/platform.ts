@@ -337,7 +337,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const self = this;
     this.wsPort = {
       node: () => this.nodeName(),
-      send: (m) => this.send(m),
+      send: (m) => (m instanceof Promise ? this.sendRead(m) : this.send(m)),
       fail: (err) => this.lateFailures.push(err),
     };
     this.httpPort = {
@@ -1226,6 +1226,24 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   private send(m: Message): void {
     this.outbox.push(() => [m]);
+  }
+
+  /** Keeps a place for a message still being read, which is the node's local I/O. Its sender handles a failed read. */
+  private sendRead(m: Promise<Message | null>): void {
+    let read: Message | null = null;
+    let drained = false;
+    this.outbox.push(() => {
+      drained = true;
+      return read === null ? [] : [read];
+    });
+    trackLocalIo(m).then(
+      (msg) => {
+        if (msg === null) return;
+        read = msg;
+        if (drained) this.send(msg);
+      },
+      () => {},
+    );
   }
 
   private abortClient(c: ClientConn, reason: unknown): void {
