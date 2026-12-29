@@ -197,6 +197,40 @@ describe("timers due in the same millisecond", () => {
     expect(result).toEqual({ log: ["first@10", "second@10", "third@10"], nextTimerNs: null });
   }, 60_000);
 
+  for (const [where, setup] of [
+    ["the page", null],
+    ["a same-origin frame", `new Promise((resolve) => {
+      const frame = document.createElement("iframe");
+      frame.src = "/child.html";
+      frame.onload = () => { window.frame = frame.contentWindow; resolve(); };
+      document.body.append(frame);
+    })`],
+  ] as const) {
+    for (const [navigate, action] of [
+      ["mailto: link click", `const a = document.createElement("a"); a.href = "mailto:a@b.c"; a.click();`],
+      ['location.href = "tel:"', `location.href = "tel:+15555550100";`],
+      ['window.open("mailto:", "_self")', `window.open("mailto:a@b.c", "_self");`],
+    ] as const) {
+      test(`${navigate} in ${where} keeps a setInterval ticking`, async () => {
+        const h = harness(host);
+        await h.open();
+        try {
+          if (setup !== null) ok(await h.act(setup));
+          const inContext = (code: string) => (setup === null ? code : `frame.eval(${JSON.stringify(code)})`);
+          ok(await h.act(inContext(`setInterval(() => say("tick"), 10);`)));
+          ok(await h.act(inContext(action)));
+          const r = await h.timers(EPOCH + 35n * MS);
+          expect({ log: await h.observe<string[]>(), nextTimerNs: r.nextTimerNs }).toEqual({
+            log: ["tick@10", "tick@20", "tick@30"],
+            nextTimerNs: EPOCH + 40n * MS,
+          });
+        } finally {
+          await h.close();
+        }
+      }, 60_000);
+    }
+  }
+
   test("a native fetch started by a held callback completes after the batch", async () => {
     const expected = Array.from({ length: 200 }, (_, i) => `timer ${i}`);
     for (let run = 0; run < 3; run++) {

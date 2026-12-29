@@ -1493,8 +1493,11 @@
   let heldOrder = null;
   const timerNavigation = W.navigation;
   let departingNavigation = null;
+  // Other schemes, such as mailto:, normally leave the document in place, and no event says so.
+  const replacesDocument = /^(https?|blob|data|about|file):/;
   timerNavigation?.addEventListener("navigate", (event) => {
-    if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null) departingNavigation = event;
+    if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null &&
+        replacesDocument.test(event.destination.url)) departingNavigation = event;
   });
   const endTimerNavigation = (event) => { if (event.isTrusted) departingNavigation = null; };
   timerNavigation?.addEventListener("navigateerror", endTimerNavigation);

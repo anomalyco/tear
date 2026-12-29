@@ -281,7 +281,7 @@ describe("the client WebSocket", () => {
     });
   });
 
-  test("send supports string, ArrayBuffer, and sliced TypedArray; rejects Blob in-band", async () => {
+  test("send supports string, ArrayBuffer, sliced TypedArray and Blob", async () => {
     let socket: WebSocket | null = null;
     const h = track(
       drive(
@@ -299,11 +299,15 @@ describe("the client WebSocket", () => {
               socket!.send(ab);
               const backing = new Uint8Array([9, 4, 5, 6, 9]);
               socket!.send(backing.subarray(1, 4));
+              socket!.send(new Blob([new Uint8Array([7])]));
+            }
+            if (a.kind === "close") socket!.close();
+            // Bun can't read a file at once, and says so whatever the socket's state.
+            if (a.kind === "send-file" || a.kind === "close") {
               try {
-                socket!.send(new Blob([new Uint8Array([7])]));
-                return "no throw";
+                socket!.send(Bun.file(import.meta.path));
               } catch (err) {
-                return `${(err as Error).name}: ${(err as Error).message}`;
+                return String(err);
               }
             }
             return null;
@@ -316,12 +320,17 @@ describe("the client WebSocket", () => {
     ok(await h.act({ kind: "connect" }));
     ok(await h.deliver(ws.accept("client/0", "server", "client")));
     const r = ok(await h.act({ kind: "send-all" }));
-    expect(r.result).toBe("TypeError: tear: Blob frames aren't supported in-band; send a string or bytes");
     expect(json(r.out)).toEqual([
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { text: "text" } },
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([1, 2, 3]).toString("base64") } },
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([4, 5, 6]).toString("base64") } },
+      { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([7]).toString("base64") } },
     ]);
+    for (const [kind, sent] of [["send-file", []], ["close", ["ws-close"]]] as const) {
+      const refused = ok(await h.act({ kind }));
+      expect(refused.result).toBe("Error: send cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first");
+      expect(refused.out.map((m) => m.kind)).toEqual([...sent]);
+    }
   });
 
   test("an undeclared URL fails at once as unhooked-traffic", async () => {
@@ -656,6 +665,87 @@ describe("Bun.serve's websocket handlers", () => {
       ...Array(4).fill("Error: ping expects a string, Blob, or BufferSource"),
       ...Array(4).fill("Error: pong expects a string, Blob, or BufferSource"),
     ]);
+  });
+
+  // What Bun 1.4.4, 1.4.5 and 1.5.0 do over a real connection.
+  test("Bun.serve's sockets send a Blob's bytes in the order of the calls, or throw, as Bun does", async () => {
+    type Send = "ping" | "pong" | "send" | "sendBinary";
+    type Socket = Record<Send, (data: unknown) => number> & Record<"publish" | "publishBinary", (topic: string, data: unknown) => number> & { close(): void };
+    let sock: Socket | null = null;
+    let server: { publish(topic: string, data: unknown): number } | null = null;
+    let next: () => unknown = () => null;
+    const h = track(
+      drive(
+        js<null, unknown>({
+          runtime: builtins(),
+          start: () => {
+            server = Bun.serve({
+              port: 3003,
+              fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+              websocket: {
+                open(ws) {
+                  ws.subscribe("room");
+                  sock ??= ws as unknown as Socket;
+                },
+                message() {},
+              },
+            }) as unknown as typeof server;
+            return null;
+          },
+          act: () => next(),
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    for (const conn of ["a/0", "b/0"]) ok(await h.deliver(ws.open(conn, conn[0]!, "server", "ws://server.tear.test/ws")));
+    /** What a call returns or throws, and the frames it sends. */
+    const attempt = async (call: () => unknown): Promise<unknown[]> => {
+      next = () => {
+        try {
+          return call();
+        } catch (err) {
+          return String(err);
+        }
+      };
+      const r = ok(await h.act({}));
+      const frames = json(r.out) as { conn: string; kind: string; body: { bytes: string } }[];
+      return [r.result, ...frames.map((m) => [m.conn, m.kind, Buffer.from(m.body.bytes, "base64").toString("latin1")])];
+    };
+
+    const parts = () => new Blob(["a", new Uint8Array([0, 255]), new Blob(["b"])]);
+    const file = Bun.file(import.meta.path);
+    for (const name of ["ping", "pong"] as const) {
+      const kind = `ws-${name}`;
+      expect(await attempt(() => sock![name](parts()))).toEqual([4, ["a/0", kind, "a\0\xffb"]]);
+      expect(await attempt(() => sock![name](new File(["hello"], "f").slice(1, 3)))).toEqual([2, ["a/0", kind, "el"]]);
+      expect(await attempt(() => sock![name](new Blob([])))).toEqual([0, ["a/0", kind, ""]]);
+      expect(await attempt(() => sock![name](new Blob(["x".repeat(125)])))).toEqual([125, ["a/0", kind, "x".repeat(125)]]);
+      for (const data of ["é".repeat(63), new Uint8Array(126), new ArrayBuffer(126), new Blob(["x".repeat(126)])]) {
+        expect(await attempt(() => sock![name](data))).toEqual(["RangeError: The data size must not be greater than 125 bytes. Received 126 bytes."]);
+      }
+    }
+    for (const name of ["send", "sendBinary"] as const) expect(await attempt(() => sock![name](parts()))).toEqual([4, ["a/0", "ws-message", "a\0\xffb"]]);
+    for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("room", parts()))).toEqual([4, ["b/0", "ws-message", "a\0\xffb"]]);
+    expect((await attempt(() => server!.publish("room", parts()))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", "a\0\xffb"]));
+    expect(await attempt(() => [sock!.ping(new Blob(["1"])), sock!.sendBinary(Buffer.from("2")), sock!.pong(new Blob(["3"]))])).toEqual([
+      [1, 1, 1],
+      ["a/0", "ws-ping", "1"],
+      ["a/0", "ws-message", "2"],
+      ["a/0", "ws-pong", "3"],
+    ]);
+
+    // Bun can't read a file at once, whatever its size, or whether it exists.
+    const refused = (name: string) => [`Error: ${name} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`];
+    for (const blob of [file, file.slice(0, 1), new Blob([file]), Bun.file("/no/such/file")]) expect(await attempt(() => sock!.ping(blob))).toEqual(refused("ping"));
+    for (const name of ["pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](file))).toEqual(refused(name));
+    for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("nobody", file))).toEqual(refused(name));
+
+    next = () => sock!.close();
+    ok(await h.act({}));
+    for (const data of [parts(), file, new Blob(["x".repeat(126)])]) {
+      for (const name of ["ping", "pong", "send"] as const) expect(await attempt(() => sock![name](data))).toEqual([0]);
+    }
   });
 });
 
@@ -1211,8 +1301,14 @@ describe("the ws package, shimmed", () => {
       for (const data of [{ a: 1 }, true, new Map(), () => 1]) {
         for (const opts of [undefined, { binary: false }]) expect(await send(data, opts)).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
       }
-      // ws can send a Blob. The shim can't, and says so.
-      expect(await send(new Blob(["x"]))).toEqual(["TypeError", null]);
+      expect(await send(new Blob(["x"]))).toEqual(bytes("x"));
+      expect(await send(new File([], "f"))).toEqual(bytes(""));
+      for (const binary of [false, undefined]) expect(await send(new Blob(["é"]), { binary })).toEqual([{ text: "é" }]);
+      expect(await ping(new Blob(["x".repeat(125)]))).toEqual(bytes("x".repeat(125)));
+      // On Bun, a file's Blob is refused, unless it's too long anyway.
+      expect(await send(Bun.file(import.meta.path))).toEqual(["Error", null]);
+      expect(await ping(Bun.file(import.meta.path).slice(0, 1))).toEqual(["Error", null]);
+      for (const data of ["x".repeat(126), new Blob(["x".repeat(126)]), Bun.file(import.meta.path)]) expect(await ping(data)).toEqual(["RangeError", null]);
       for (const data of [undefined, null, false]) {
         expect(await send(data)).toEqual(bytes(""));
         expect(await send(data, { binary: false })).toEqual([{ text: "" }]);

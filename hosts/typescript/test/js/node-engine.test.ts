@@ -260,13 +260,12 @@ describe("a js({ engine: \"node\" }) host process", () => {
       { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { text: "hi" } },
       { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([1, 2]).toString("base64") } },
       { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([3, 4]).toString("base64") } },
+      { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([5]).toString("base64") } },
     ]);
-    expect(bufReply.out).toHaveLength(3);
+    expect(bufReply.out).toHaveLength(4);
     okay(await h2.deliver({ conn: abOpen.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([11, 12]).toString("base64") } }));
     okay(await h2.deliver({ conn: bufOpen.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([13, 14]).toString("base64") } }));
     expect(okay(await h2.settle()).result).toEqual([
-      ["ab:blob-send", "TypeError"],
-      ["buf:blob-send", "TypeError"],
       ["ab:recv", "arraybuffer", [11, 12]],
       ["buf:recv", "buffer", [13, 14]],
     ]);
@@ -275,6 +274,74 @@ describe("a js({ engine: \"node\" }) host process", () => {
     okay(await h2.close());
     await h.exit();
     await h2.exit();
+  });
+
+  // What ws 8.23.4 and Node 22, 24 and 26 do over a real connection.
+  test("a Blob goes out in its place, and what follows it waits until it's read, as in ws and Node", async () => {
+    const h = probes();
+    okay(await h.open());
+    const opens = okay(await h.act({ probe: "ws blobs" })).out as Extract<Message, { kind: "ws-open" }>[];
+    let logged = 0;
+    /** What the node sent in a turn, and what the app logged. */
+    const seen = async (r: SystemReply) => {
+      const sent = okay(r).out.map((m) => {
+        const { kind, body, code, reason } = m as { kind: string; body?: { text?: string; bytes?: string }; code?: number; reason?: string };
+        if (body !== undefined) return `${kind} ${body.text ?? `<${Buffer.from(body.bytes!, "base64")}>`}`;
+        return kind === "ws-close" || kind === "reset" ? `${kind} ${code ?? ""} ${reason}` : kind;
+      });
+      const log = (json(okay(await h.settle()).result) as unknown[][]).slice(logged);
+      logged += log.length;
+      return { sent, log };
+    };
+    /** Opens the connection the app made to `path`. */
+    const accept = async (path: string) => {
+      const { conn } = opens.find((m) => decodeURI(new URL(m.url).pathname) === `/${path}`)!;
+      return seen(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    };
+    const inOrder = ["ws-message <1>", "ws-message 2", "ws-ping <3>", "ws-message 4", "ws-pong <5>", "ws-close 4000 bye"];
+    const callbacks = [
+      ["state", 2],
+      ["late", "WebSocket is not open: readyState 2 (CLOSING)"],
+      ...["blob", "text", "ping", "blob as text", "pong"].map((what) => [what, "sent"]),
+    ];
+    expect(await accept("order")).toEqual({ sent: inOrder, log: callbacks });
+    expect(await seen(await h.deliver({ conn: "c/0", from: "c", to: "solo", kind: "ws-open", url: "ws://solo.tear.test/blobs", protocols: [] }))).toEqual({
+      sent: ["ws-accept", ...inOrder],
+      log: callbacks,
+    });
+    const gone = "The socket was closed while the blob was being read";
+    expect(await accept("terminated")).toEqual({ sent: ["reset  terminated"], log: [["blob", gone], ["text", gone], ["close", 1006]] });
+    const unread = "The blob could not be read";
+    expect(await accept("changed")).toEqual({ sent: ["reset  terminated"], log: [["file", unread], ["text", unread], ["error", unread], ["close", 1006]] });
+    expect(await accept("too long")).toEqual({ sent: [], log: [["RangeError: The data size must not be greater than 125 bytes"]] });
+    expect(await accept("slow terminated")).toEqual({ sent: ["reset  terminated"], log: [["slow", gone], ["queued", gone], ["close", 1006]] });
+    const tooLong = "The data size must not be greater than 125 bytes";
+    expect(await accept("liar ping")).toEqual({ sent: ["reset  terminated"], log: [["liar", tooLong], ["error", tooLong], ["close", 1006]] });
+    expect(await accept("global")).toEqual({ sent: ["ws-message <1>", "ws-message 2"], log: [] });
+    // Node writes the close frame ahead of a Blob it's still reading, so the peer never gets the rest.
+    expect(await accept("global closed")).toEqual({ sent: ["ws-message 0", "ws-close 4000 bye"], log: [] });
+    expect(await accept("global slow closed")).toEqual({ sent: ["ws-close 1000 bye"], log: [] });
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("two sockets' file Blobs go out in the order of the calls, whichever read ends first, --schedule included", async () => {
+    const h = probes();
+    const reads = new Set<string>();
+    for (let seed = 1n; seed <= 12n; seed++) {
+      okay(await h.open());
+      const [a, b] = okay(await h.act({ probe: "ws file blobs" })).out as [Message, Message];
+      okay(await h.deliver({ conn: a.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+      const accepted = { conn: b.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null } as const;
+      const r = okay(await h.send({ op: "turn", node: "solo", nowNs: T, deliver: { ...accepted, seq: 100n } as never, schedules: { runtime: { strategy: "random", seed } } }));
+      expect(r.out.map((m) => [m.conn, Buffer.from((m as { body: { bytes: string } }).body.bytes, "base64").length])).toEqual([[a.conn, 500_000], [b.conn, 5]]);
+      reads.add(JSON.stringify(okay(await h.settle()).result));
+      okay(await h.close());
+    }
+    expect(reads.size).toBe(2);
+    await h.exit();
+    expect(await h.stderr).toBe("");
   });
 
   test("ws client and server API on Node match ws: DOM events, nodebuffer default, Error on early send, and IncomingMessage", async () => {
