@@ -268,15 +268,21 @@ describe("timers due in the same millisecond", () => {
     }
   }, 60_000);
 
-  test("a navigation in a sandboxed frame ends the batch", async () => {
-    const { log } = await fire(sandboxedFrame(`
-      setTimeout(() => { parent.postMessage("first", "*"); location.href = "/child.html"; }, 10);
-      for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("stray", "*"), 10);
-    `), "0", 40);
-    expect(log[0]).toBe("first");
-    // Until the new document loads, the old one still releases one timer per evaluation.
-    expect(log.length).toBeLessThan(50);
-  }, 60_000);
+  for (const [name, before, after] of [
+    ["a navigation", "", ""],
+    ["document.open() and a navigation", 'document.open(); document.write("<body>"); document.close();', ""],
+    ["a navigation without a body", "document.body.remove();", 'document.documentElement.append(document.createElement("body"));'],
+  ] as const) {
+    test(`${name} in a sandboxed frame's held callback ends the batch`, async () => {
+      const { log } = await fire(sandboxedFrame(`
+        setTimeout(() => { parent.postMessage("first", "*"); ${before} location.href = "/child.html"; ${after} }, 10);
+        for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("stray", "*"), 10);
+      `), "0", 40);
+      expect(log[0]).toBe("first");
+      // Until the new document loads, the old one still releases one timer per evaluation.
+      expect(log.length).toBeLessThan(50);
+    }, 60_000);
+  }
 
   test("a sandboxed frame's held callbacks still run when a navigation does not replace the document", async () => {
     const result = await fire(sandboxedFrame(`
