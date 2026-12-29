@@ -279,6 +279,24 @@ describe("js(): Bun.serve routes", () => {
       { routes: { "/a/*/b": name("mid"), "/a/*x": name("x"), "/a/*": name("rest"), "/b/:x/*/c": name("mid"), "/b/:y/*q": name("q"), "/b/:z/*": name("z"), "/b/:w/*": name("w"), "/c/*/b": { POST: name("mid") }, "/c/*x": { GET: name("x") }, "/c/*": { GET: name("rest") }, "/*/b": name("root_mid"), "/*x": name("root_x") }, fetch: fallback },
       [["GET", "/a/1"], ["HEAD", "/a/1"], ["POST", "/a/1"], ["GET", "/b/1/2"], ["GET", "/c/1"], ["GET", "/1"]],
     ],
+    "a replaced non-final wildcard releases its node unless another child remains": [
+      { routes: { "/*/:x": name("m1"), "/*q": name("q"), "/*/:y": name("m2") }, fetch: fallback },
+      ["GET", "HEAD", "POST"].map((method): Ask => [method, "/1"]),
+    ],
+    "a replaced non-final wildcard under a prefix, with two children, or for HEAD": [
+      {
+        routes: {
+          "/a/*/:x": name("m1"), "/a/*q": name("q"), "/a/*/:y": name("m2"), "/a/*": name("s"),
+          "/b/*/:x": name("m1"), "/b/*/other": name("o"), "/b/*q": name("q"), "/b/*/:y": name("m2"), "/b/*": name("s"),
+          "/c/:x/*/b": name("m1"), "/c/:y/*q": name("q"), "/c/:z/*/b": name("m2"), "/c/:w/*": name("s"),
+          "/d/*/:x": name("m1"), "/d/*q": name("q"), "/d/*/:y": new Response("m2"), "/d/*": name("s"),
+          "/e/*/:x": { GET: name("m1") }, "/e/*q": name("q"), "/e/*/:y": new Response("m2"), "/e/*": name("s"),
+          "/f/:x/*/": name("m1"), "/f/:y/*q": name("q"), "/f/:z/*/": name("m2"), "/f/:w/*": name("s"),
+        },
+        fetch: fallback,
+      },
+      ["a", "b", "c", "d", "e", "f"].flatMap((x) => (x === "c" || x === "f" ? ["GET", "HEAD"].map((m): Ask => [m, `/${x}/1/2`]) : ["GET", "HEAD"].map((m): Ask => [m, `/${x}/1`]))),
+    ],
     "/* set to false goes after other wildcards, but not for HEAD": [{ routes: { "/*": false, "/*x": new Response("x") }, fetch: fallback }, [["GET", "/1"], ["HEAD", "/1"]]],
     "methods": [
       { routes: { "/m": { GET: name("get"), POST: name("post"), DELETE: new Response("deleted"), PUT: false }, "/h": { GET: name("get"), HEAD: new Response(null, { status: 204 }) }, "/m/:x": { GET: name("one") }, "/m/1": { POST: name("1") }, "/any": name("any"), "/odd": { GET: name("get"), HEAD: true } }, fetch: fallback },
@@ -435,6 +453,8 @@ describe("js(): Bun.serve routes", () => {
       ["/:x GET then /:y any", { "/:x": { GET: up("a") }, "/:y": up("b") }, "/1"],
       ["Response does not override a handler for upgrades", { "/a/:x/*p": up("x"), "/a/:y/*q": up("y"), "/a/:z/*p": new Response("z") }, "/a/1/2"],
       ["/*/b reserves /* for Bun's upgrade fallback", { "/*/b": { GET: up("mid") }, "/*x": up("x"), "/*": { GET: up("rest") } }, "/1"],
+      ["replaced /*/:x releases /* so /*q wins upgrades", { "/*/:x": up("m1"), "/*q": up("q"), "/*/:y": up("m2") }, "/1"],
+      ["replaced /*/:x with another child /*/other keeps /* ahead of /*q", { "/*/:x": up("m1"), "/*/other": up("o"), "/*q": up("q"), "/*/:y": up("m2") }, "/1"],
     ];
     const wsHandlers = { open: (ws: { data: unknown; send(s: string): void; close(): void }) => { ws.send(String(ws.data)); ws.close(); }, message() {} };
     for (const [label, routes, path] of cases) {

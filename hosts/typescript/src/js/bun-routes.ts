@@ -17,8 +17,8 @@ export interface BunRoute {
   readonly upgrade?: boolean;
   /** Whether this entry applies only to WebSocket upgrades (Bun's `/*` upgrade fallback when `/*` is a `Response`). */
   readonly upgradeOnly?: boolean;
-  /** True when a non-final `*` reserves `place` in Bun's router without answering itself. */
-  readonly hold?: boolean;
+  /** Normalized tail after a non-final `*` that reserves `place` in Bun's router without answering itself. */
+  readonly hold?: string;
 }
 
 interface CookieMap extends Iterable<string[]> {
@@ -44,8 +44,8 @@ export function bunRoutes(table: object, refuse: (path: string) => Error): BunRo
     // sets the handlers first, then each `false`, then each `Response`. A `*` before the last part
     // never matches, but still reserves its wildcard node in Bun's router.
     const star = parts.findIndex((p, i) => i < parts.length - 1 && p.startsWith("*"));
-    const hold = star !== -1;
-    const effective = hold ? parts.slice(0, star + 1) : parts;
+    const hold = star !== -1 ? parts.slice(star + 1).map((p) => (p.startsWith(":") ? ":" : p)).join("/") : undefined;
+    const effective = hold !== undefined ? parts.slice(0, star + 1) : parts;
     const path = effective.map((p) => (p.startsWith("*") ? 2 : p.startsWith(":") ? 1 : 0)).join("");
     const kind = value instanceof Response ? 2 : value === false ? 1 : 0;
     const place = effective.map((p) => (p.startsWith(":") ? ":" : p)).join("/");
@@ -136,14 +136,10 @@ export function matchRoute(routes: readonly BunRoute[], req: Request, upgrade = 
     if (upgrade ? !route.upgrade : route.upgradeOnly) continue;
     if ((route.method !== null && route.method !== req.method) || paramsOf(route.parts, path) === null) continue;
     const place = places.get(route.place) ?? new Map<string | null, BunRoute | null>();
-    if (route.hold) {
-      place.set("*", null);
-      if (!places.has(route.place)) places.set(route.place, place);
-      continue;
-    }
-    const slot = upgrade ? null : route.method;
+    const method = upgrade ? null : route.method;
+    const slot = route.hold !== undefined ? `${method ?? ""}/${route.hold}` : method;
     if (place.delete(slot) && place.size === 0) places.delete(route.place);
-    places.set(route.place, place.set(slot, route));
+    places.set(route.place, place.set(slot, route.hold !== undefined ? null : route));
   }
   let route: BunRoute | null | undefined;
   for (const place of places.values()) {
