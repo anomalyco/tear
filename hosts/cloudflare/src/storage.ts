@@ -152,7 +152,7 @@ export interface SocketRow {
 }
 
 /** Key-value values are stored with structured-clone fidelity (`codec.ts`). */
-function encode(value: unknown): string {
+export function encodeValue(value: unknown): string {
   if (value === undefined) throw new TypeError("storage can't hold undefined");
   return serializeStructured(value);
 }
@@ -269,7 +269,12 @@ export class DoStore {
   }
 
   put(key: string, value: unknown): void {
-    this.db.query(`insert into ${KV_TABLE} (key, value) values (?, ?) on conflict(key) do update set value = excluded.value`).run(key, encode(value));
+    this.putEncoded(key, encodeValue(value));
+  }
+
+  /** Stores a value {@link encodeValue} already encoded. */
+  putEncoded(key: string, encoded: string): void {
+    this.db.query(`insert into ${KV_TABLE} (key, value) values (?, ?) on conflict(key) do update set value = excluded.value`).run(key, encoded);
   }
 
   delete(key: string): boolean {

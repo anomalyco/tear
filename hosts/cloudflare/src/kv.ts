@@ -127,7 +127,7 @@ export class KvStore {
     return this.db.query<Row, [string]>("select * from kv where key = ?").get(key);
   }
 
-  private write(key: string, value: Uint8Array | null, metadata: unknown, expirationNs: bigint | null, nowNs: bigint, writer: string): void {
+  private write(key: string, value: Uint8Array | null, metadata: string | null, expirationNs: bigint | null, nowNs: bigint, writer: string): void {
     const old = this.row(key);
     const live = old !== null && old.present === 1 && (old.expiration_ns === null || BigInt(old.expiration_ns) > nowNs);
     this.db
@@ -138,7 +138,7 @@ export class KvStore {
         key,
         value === null ? 0 : 1,
         value,
-        metadata === undefined || value === null ? null : JSON.stringify(metadata),
+        metadata,
         expirationNs === null ? null : expirationNs.toString(),
         nowNs.toString(),
         writer,
@@ -218,6 +218,8 @@ export class KvStore {
       },
       async put(key, value, options = {}) {
         checkKey(key);
+        // Serialized before anything is awaited: the metadata is stored as it is at the call.
+        const metadata = options.metadata === undefined ? null : (JSON.stringify(options.metadata) ?? null);
         const bytes =
           typeof value === "string"
             ? encoder.encode(value)
@@ -244,14 +246,13 @@ export class KvStore {
           }
           expiration = exp;
         }
-        const md = options.metadata;
-        if (md !== undefined && encoder.encode(JSON.stringify(md)).byteLength > 1024) throw new Error("KV PUT failed: 413 Metadata length exceeds limit of 1024 bytes.");
-        return ctx.io(label("put"), () => store.write(key, bytes, md, expiration === null ? null : BigInt(expiration) * 1_000_000_000n, ctx.nowNs(), ctx.node));
+        if (metadata !== null && encoder.encode(metadata).byteLength > 1024) throw new Error("KV PUT failed: 413 Metadata length exceeds limit of 1024 bytes.");
+        return ctx.io(label("put"), () => store.write(key, bytes, metadata, expiration === null ? null : BigInt(expiration) * 1_000_000_000n, ctx.nowNs(), ctx.node));
       },
       delete(key) {
         try {
           checkKey(key);
-          return ctx.io(label("delete"), () => store.write(key, null, undefined, null, ctx.nowNs(), ctx.node));
+          return ctx.io(label("delete"), () => store.write(key, null, null, null, ctx.nowNs(), ctx.node));
         } catch (err) {
           return Promise.reject(err);
         }

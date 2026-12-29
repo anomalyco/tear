@@ -11,7 +11,7 @@
  */
 import type { SQLQueryBindings } from "bun:sqlite";
 import { packageStorage } from "@tear/host/builtins";
-import type { DoStore, ListOptions } from "./storage.ts";
+import { type DoStore, type ListOptions, encodeValue } from "./storage.ts";
 import type { WebSocketRequestResponsePair } from "./websocket.ts";
 
 const activeTxn = packageStorage<GatedStorage>("@anomaly/tear-cloudflare", "transaction");
@@ -196,7 +196,8 @@ export class GatedStorage implements DurableObjectStorage {
 
   /**
    * One storage operation: closes the gate and suspends the caller until the platform completes
-   * it (on a later settle round, after the caller and everything else runnable went quiet).
+   * it (on a later settle round, after the caller and everything else runnable went quiet). `f`
+   * runs then, so the caller copies the arguments it uses first: the app may change them meanwhile.
    */
   private op<T>(f: () => T, write = false): Promise<T> {
     this.live();
@@ -260,10 +261,11 @@ export class GatedStorage implements DurableObjectStorage {
     if (Array.isArray(k) && k.length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot get more than ${MAX_BATCH_KEYS} keys at once (got ${k.length}).`));
     }
+    if (!Array.isArray(k)) return this.op(() => this.o.store.get(k));
+    const keys = [...k];
     return this.op(() => {
-      if (!Array.isArray(k)) return this.o.store.get(k);
       // T70: Cloudflare returns get(keys) sorted by UTF-8 bytes (matching SQLite ORDER BY / list()).
-      const sorted = [...k].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+      const sorted = keys.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
       const out = new Map<string, unknown>();
       for (const key of sorted) {
         if (out.has(key)) continue;
@@ -280,10 +282,15 @@ export class GatedStorage implements DurableObjectStorage {
     if (typeof k !== "string" && Object.keys(k).length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot put more than ${MAX_BATCH_KEYS} keys at once (got ${Object.keys(k).length}).`));
     }
-    return this.op(() => {
-      if (typeof k === "string") this.o.store.put(k, value);
-      else this.atomically(() => Object.entries(k).forEach(([key, v]) => this.o.store.put(key, v)));
-    }, true);
+    this.live();
+    let encoded: [key: string, value: string][];
+    try {
+      encoded = (typeof k === "string" ? [[k, value] as const] : Object.entries(k)).map(([key, v]) => [key, encodeValue(v)]);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const write = () => encoded.forEach(([key, v]) => this.o.store.putEncoded(key, v));
+    return this.op(() => (encoded.length === 1 ? write() : this.atomically(write)), true);
   }
 
   delete(key: string): Promise<boolean>;
@@ -292,10 +299,11 @@ export class GatedStorage implements DurableObjectStorage {
     if (Array.isArray(k) && k.length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot delete more than ${MAX_BATCH_KEYS} keys at once (got ${k.length}).`));
     }
+    if (!Array.isArray(k)) return this.op(() => this.o.store.delete(k), true);
+    const keys = [...k];
     return this.op(() => {
-      if (!Array.isArray(k)) return this.o.store.delete(k);
       let n = 0;
-      this.atomically(() => k.forEach((key) => (n += this.o.store.delete(key) ? 1 : 0)));
+      this.atomically(() => keys.forEach((key) => (n += this.o.store.delete(key) ? 1 : 0)));
       return n;
     }, true);
   }
@@ -308,7 +316,8 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   list<T = unknown>(options?: ListOptions): Promise<Map<string, T>> {
-    return this.op(() => this.o.store.list(options) as Map<string, T>);
+    const opts = { ...options };
+    return this.op(() => this.o.store.list(opts) as Map<string, T>);
   }
 
   /** Resolves once no transaction owns the connection. */
