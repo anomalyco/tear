@@ -1682,3 +1682,618 @@ describe("serveTestsOn: virtual clock and scheduler", () => {
   });
 
 });
+
+describe("serveTestsOn: preemptClose on timeout", () => {
+  function lineQueue() {
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    let ended = false;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const end = () => {
+      ended = true;
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: undefined, done: true });
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            if (ended) return Promise.resolve({ value: undefined, done: true });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+    return { lines, push, end };
+  }
+
+  async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms)),
+    ]);
+  }
+
+  test("preemptClose runs close() immediately while act() is hung and drops late replies", async () => {
+    let releaseAct!: () => void;
+    let closed = 0;
+    const app = host<{ id: number }, string, string>({
+      open: () => ({ id: 1 }),
+      async act() {
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+        return "late";
+      },
+      close() {
+        closed += 1;
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "hang-act",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "hang-act" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies(frames)).toHaveLength(1);
+
+    q.push(act(2, "hang"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies(frames)).toHaveLength(1);
+
+    q.push(close(3));
+    await withTimeout(loop, 300);
+
+    expect(closed).toBe(1);
+    const got = replies(frames);
+    expect(got.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+
+    // Resolving the abandoned act must not emit a late reply or trigger an unhandled rejection.
+    releaseAct();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies(frames)).toHaveLength(2);
+  });
+
+  test("preemptClose runs close() immediately while a concurrent round is hung", async () => {
+    const releases: Array<() => void> = [];
+    let closed = 0;
+    const app = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      async act() {
+        await new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
+        return "late";
+      },
+      close() {
+        closed += 1;
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "hang-round",
+      concurrency: 2,
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "hang-round" }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    q.push(act(2, "a", { replay: [], calls: 2 }));
+    q.push(act(3, "b"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(releases).toHaveLength(2);
+    expect(replies(frames)).toHaveLength(1);
+
+    q.push(close(4));
+    await withTimeout(loop, 300);
+
+    expect(closed).toBe(1);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [4, true],
+    ]);
+
+    for (const release of releases) release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies(frames)).toHaveLength(2);
+  });
+
+  test("preemptClose during open() closes already-opened hosts and waits for late open cleanup before replying", async () => {
+    let releaseSecondOpen!: () => void;
+    const events: string[] = [];
+    const first = host<{ name: string }, string, string>({
+      open: () => ({ name: "first" }),
+      act: () => "ok",
+      close(app) {
+        events.push("close:" + app.name);
+      },
+    });
+    const second = host<{ name: string }, string, string>({
+      async open() {
+        events.push("begin:second");
+        await new Promise<void>((resolve) => {
+          releaseSecondOpen = resolve;
+        });
+        return { name: "second" };
+      },
+      act: () => "ok",
+      close(app) {
+        events.push("close:" + app.name);
+      },
+    });
+    const t: Test<string, undefined, { first: typeof first; second: typeof second }> = {
+      kind: "tear-test",
+      id: "hang-open",
+      hosts: { first, second },
+      choices: () => [],
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "hang-open" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual(["begin:second"]);
+
+    q.push(close(2));
+    await new Promise((r) => setTimeout(r, 30));
+    // Already-opened host cleaned up immediately; close reply waits for late-open cleanup.
+    expect(events).toEqual(["begin:second", "close:first"]);
+    expect(replies(frames)).toHaveLength(0);
+
+    releaseSecondOpen();
+    await withTimeout(loop, 300);
+
+    expect(events).toEqual(["begin:second", "close:first", "close:second"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose waits for an in-flight open-failure rollback close() to finish before replying", async () => {
+    const log: string[] = [];
+    let releaseRollbackClose!: () => void;
+    const first = host<{ name: string }, string, string>({
+      open: () => ({ name: "first" }),
+      act: () => "ok",
+      async close() {
+        log.push("close:start");
+        await new Promise<void>((resolve) => {
+          releaseRollbackClose = resolve;
+        });
+        log.push("close:done");
+      },
+    });
+    const second = host<{ name: string }, string, string>({
+      async open() {
+        throw new Error("boom");
+      },
+      act: () => "ok",
+      close() {
+        log.push("close:second-unexpected");
+      },
+    });
+    const t: Test<string, undefined, { first: typeof first; second: typeof second }> = {
+      kind: "tear-test",
+      id: "rollback-open",
+      hosts: { first, second },
+      choices: () => [],
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "rollback-open" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(log).toEqual(["close:start"]);
+
+    q.push(close(2));
+    await new Promise((r) => setTimeout(r, 30));
+    // Must not reply ok before rollback close finishes.
+    expect(replies(frames)).toHaveLength(0);
+
+    releaseRollbackClose();
+    await withTimeout(loop, 300);
+    expect(log).toEqual(["close:start", "close:done"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose prevents a suspended test.act() from calling host.act() after close()", async () => {
+    let releaseAct!: () => void;
+    const log: string[] = [];
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        log.push("open");
+        return {};
+      },
+      act() {
+        log.push("host.act");
+        return "ok";
+      },
+      close() {
+        log.push("close");
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "post-close-act",
+      hosts: { app },
+      choices: () => [],
+      async act(w, action) {
+        w.hosts.app.send(action);
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+      },
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "post-close-act" }));
+    await new Promise((r) => setTimeout(r, 20));
+    q.push(act(2, "go"));
+    await new Promise((r) => setTimeout(r, 20));
+    q.push(close(3));
+    await withTimeout(loop, 300);
+
+    releaseAct();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(log).toEqual(["open", "close"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+  });
+
+  test("preemptClose during open() settle does not call subsequent host settle() after close()", async () => {
+    const log: string[] = [];
+    let releaseFirstSettle!: () => void;
+    const first = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      act: () => "ok",
+      async settle() {
+        log.push("A.settle");
+        await new Promise<void>((resolve) => {
+          releaseFirstSettle = resolve;
+        });
+      },
+      async close() {
+        log.push("A.close:start");
+        releaseFirstSettle?.();
+        await new Promise((r) => setTimeout(r, 30));
+        log.push("A.close:done");
+      },
+    });
+    const second = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      act: () => "ok",
+      settle() {
+        log.push("B.settle-unexpected");
+      },
+      close() {
+        log.push("B.close");
+      },
+    });
+    const t: Test<string, undefined, { first: typeof first; second: typeof second }> = {
+      kind: "tear-test",
+      id: "settle-during-open",
+      hosts: { first, second },
+      choices: () => [],
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "settle-during-open" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(log).toEqual(["A.settle"]);
+
+    q.push(close(2));
+    await withTimeout(loop, 300);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(log).toEqual(["A.settle", "B.close", "A.close:start", "A.close:done"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose arriving during an in-flight async close joins cleanup instead of replying not-open", async () => {
+    const log: string[] = [];
+    let releaseClose!: () => void;
+    let liveApps = 0;
+    const first = host<Record<string, never>, string, string>({
+      open() {
+        liveApps += 1;
+        return {};
+      },
+      act: () => "ok",
+      async close() {
+        log.push("A.close:start");
+        await new Promise<void>((resolve) => {
+          releaseClose = resolve;
+        });
+        liveApps -= 1;
+        log.push("A.close:done");
+      },
+    });
+    const second = host<Record<string, never>, string, string>({
+      open() {
+        liveApps += 1;
+        return {};
+      },
+      act: () => "ok",
+      close() {
+        liveApps -= 1;
+        log.push("B.close");
+      },
+    });
+    const t: Test<string, undefined, { first: typeof first; second: typeof second }> = {
+      kind: "tear-test",
+      id: "slow-close",
+      hosts: { first, second },
+      choices: () => [],
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "slow-close" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(liveApps).toBe(2);
+
+    q.push(close(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(log).toEqual(["B.close", "A.close:start"]);
+
+    q.push(close(3));
+    await new Promise((r) => setTimeout(r, 30));
+    // Must not reply not-open or exit early while A.close is still running.
+    expect(replies(frames)).toHaveLength(1);
+    expect(liveApps).toBe(1);
+
+    releaseClose();
+    await withTimeout(loop, 300);
+    expect(liveApps).toBe(0);
+    expect(log).toEqual(["B.close", "A.close:start", "A.close:done"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+  });
+
+  test("preemptClose arriving during partial-round close joins cleanup instead of replying not-open", async () => {
+    let releaseClose!: () => void;
+    let liveApps = 0;
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        liveApps += 1;
+        return {};
+      },
+      act: () => "ok",
+      async close() {
+        await new Promise<void>((resolve) => {
+          releaseClose = resolve;
+        });
+        liveApps -= 1;
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "partial-round-close",
+      concurrency: 2,
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "partial-round-close" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(liveApps).toBe(1);
+
+    // Send only 1 of 2 acts in a round, let it settle into roundBatch, then close #3 (enters partial-round close path).
+    q.push(act(2, "a", { replay: [], calls: 2 }));
+    await new Promise((r) => setTimeout(r, 20));
+    q.push(close(3));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Preempting close #4 arrives while partial-round close #3 is still awaiting app.close().
+    q.push(close(4));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(replies(frames)).toHaveLength(1);
+    expect(liveApps).toBe(1);
+
+    releaseClose();
+    await withTimeout(loop, 300);
+    expect(liveApps).toBe(0);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [4, true],
+    ]);
+  });
+
+  test("preemptClose propagates write failures immediately without unhandled rejections or double writes", async () => {
+    const t: Test<number, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "write-fail",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const q = lineQueue();
+    let writes = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const loop = serveTestsOn(
+        [t],
+        q.lines,
+        () => {
+          writes += 1;
+          throw new Error("write failed");
+        },
+        { preemptClose: true },
+      );
+      q.push(open(1, { test: "write-fail" }));
+      await expect(withTimeout(loop, 300)).rejects.toThrow("write failed");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(writes).toBe(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("preemptClose keeps stop priority when not-open is followed by invalid JSON", async () => {
+    const t: Test<number, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "stop-priority",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+    q.push(act(1, 1));
+    q.push("{not-json");
+    q.end();
+    await withTimeout(loop, 300);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([[1, false]]);
+    expect(replies(frames)[0]).toMatchObject({ error: { kind: "not-open" } });
+  });
+
+  test("preemptDelayMs lets fast pipelined open+act+close finish in order without cutting off subsequent trials", async () => {
+    const t: Test<number, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "pipelined-fast",
+      hosts: { app: counter() },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const frames: string[] = [];
+    await serveTestsOn(
+      [t],
+      fromLines([
+        open(1, { test: "pipelined-fast" }),
+        act(2, 5),
+        close(3),
+        open(4, { test: "pipelined-fast" }),
+        close(5),
+      ]),
+      (f) => frames.push(f),
+      { preemptClose: true, preemptDelayMs: 40 },
+    );
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [2, true],
+      [3, true],
+      [4, true],
+      [5, true],
+    ]);
+  });
+
+  test("preemptDelayMs still preempts a hung act after the delay window elapses", async () => {
+    let releaseAct!: () => void;
+    let closed = 0;
+    const app = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      async act() {
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+        return "late";
+      },
+      close() {
+        closed += 1;
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "delayed-preempt",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true, preemptDelayMs: 40 });
+    q.push(open(1, { test: "delayed-preempt" }));
+    await new Promise((r) => setTimeout(r, 20));
+    q.push(act(2, "hang"));
+    await new Promise((r) => setTimeout(r, 20));
+    const started = Date.now();
+    q.push(close(3));
+    await withTimeout(loop, 300);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(30);
+    expect(closed).toBe(1);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+    releaseAct();
+  });
+
+  test("preemptClose handles many sequential requests without accumulating read waiters", async () => {
+    const t: Test<number, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "many-reqs",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+    for (let i = 1; i <= 500; i++) q.push(describeReq(i));
+    q.end();
+    await withTimeout(loop, 2000);
+    expect(frames).toHaveLength(500);
+  });
+});

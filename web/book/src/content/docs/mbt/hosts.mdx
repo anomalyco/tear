@@ -61,7 +61,7 @@ export default test<Act, Ref, { store: typeof uploadHost }>({
 
 The app is live at `w.apps.<name>` for `choices` and `check` to read. The host's `ctx` carries `seed`, `bug`, `services` (base URLs), `dataDir`, `sharedDir`, `recordDir` and, for a virtual clock, `clock`.
 
-A local host's `open` is the only place its app is made. Every trial opens a fresh app; `close` runs at the end of each.
+A local host's `open` is the only place its app is made. Every trial opens a fresh app; `close` runs at the end of each. If a host spawns child processes or creates temporary directories, clear any stale ones in `open()` as well: a crash or a forced kill after a timeout can always skip `close()`.
 
 ## Process hosts
 

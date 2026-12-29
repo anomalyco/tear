@@ -2,7 +2,8 @@
 //! their own, speaking the driver protocol (protocol v4) over a channel like a host.
 
 use crate::host_link::{
-    default_call_timeout, with_timeout_hint, HostCommand, HostLink, ProcessLink, CALL_TIMEOUT_ENV,
+    default_call_timeout, encode_close_frame, with_timeout_hint, HostCommand, HostLink,
+    ProcessLink, CALL_TIMEOUT_ENV,
 };
 use std::time::Duration;
 use tear_mbt_core::system::{SystemAnswer, SystemNeed, SystemReply};
@@ -167,10 +168,17 @@ impl DriverProcess {
                 break;
             }
         }
+        let close = if !matches!(request, DriverRequest::Close | DriverRequest::Describe) {
+            let close_id = self.next_id;
+            encode_close_frame(close_id).map(|f| (close_id, f))
+        } else {
+            None
+        };
+        let close_ref = close.as_ref().map(|(cid, f)| (*cid, f.as_slice()));
         let reply = sent.and_then(|()| {
             let line = self
                 .link
-                .recv(self.call_timeout)
+                .recv_with_timeout_close(self.call_timeout, close_ref)
                 .map_err(|problem| with_timeout_hint(problem, Some(CALL_TIMEOUT_ENV)))?;
             let decoded = decode_reassembled_driver_reply(&line, self.limits)
                 .map_err(|e| self.with_output(&e.to_string()))?;

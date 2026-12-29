@@ -97,9 +97,9 @@ export class BrowserHost<Snap = unknown, App = unknown, Action = unknown> {
    */
   serve(): Promise<void> {
     const dispatcher = this.dispatcher();
-    return serveChannel(async (lines, write) => {
+    return serveChannel(async (lines, write, opts) => {
       try {
-        await serveSystemOn(dispatcher, lines, write);
+        await serveSystemOn(dispatcher, lines, write, opts);
       } finally {
         await this.adapter.close().catch(() => {});
         await closeSharedBrowser();

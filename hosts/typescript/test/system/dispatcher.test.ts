@@ -392,4 +392,679 @@ describe("serveSystemOn", () => {
     const check = await s.send({ op: "check", nowNs: T, calls: [] });
     expect(check).toMatchObject({ ok: false, error: { kind: "protocol", message: "a system host takes no check requests: the test runs in the driver" } });
   });
+
+  test("preemptClose runs close() immediately while act() is hung and drops late replies", async () => {
+    const runtime = new MemoryRuntime();
+    const platform = new MemoryPlatform(runtime);
+    let releaseAct!: () => void;
+    let closeCalls = 0;
+    const origAct = platform.act.bind(platform);
+    platform.act = async (node, action, schedule) => {
+      if ((action as { kind?: string })?.kind === "hang") {
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+        return { kind: "done", result: "late" };
+      }
+      return origAct(node, action, schedule);
+    };
+    const origClose = platform.close.bind(platform);
+    platform.close = async () => {
+      closeCalls += 1;
+      await origClose();
+    };
+    const dispatcher = new SystemHostDispatcher(platform, runtime);
+
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const frames: string[] = [];
+    const loop = serveSystemOn(dispatcher, lines, (f) => frames.push(f), { preemptClose: true });
+
+    push(
+      encodeSystemRequest(1, {
+        op: "open",
+        seed: 3n,
+        nowNs: T,
+        nodes: ["client", "server"],
+        urls: {},
+        dataDir: "/tmp/x",
+        bug: null,
+        restart: false,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(frames).toHaveLength(1);
+
+    push(encodeSystemRequest(2, { op: "act", node: "client", nowNs: T, action: { kind: "hang" }, schedules: {} }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(frames).toHaveLength(1);
+
+    push(encodeSystemRequest(3, { op: "close" }));
+    await Promise.race([
+      loop,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for preempted close")), 300)),
+    ]);
+
+    expect(closeCalls).toBe(1);
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+
+    releaseAct();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(frames).toHaveLength(2);
+  });
+
+  test("preemptClose during delayed platform.open() waits for cleanup and never registers nodes after close", async () => {
+    const runtime = new MemoryRuntime();
+    const platform = new MemoryPlatform(runtime);
+    let releaseOpen!: () => void;
+    let closeCalls = 0;
+    const origOpen = platform.open.bind(platform);
+    platform.open = async (req, rt, clk) => {
+      await new Promise<void>((resolve) => {
+        releaseOpen = resolve;
+      });
+      await origOpen(req, rt, clk);
+    };
+    const origClose = platform.close.bind(platform);
+    platform.close = async () => {
+      closeCalls += 1;
+      await origClose();
+    };
+    const dispatcher = new SystemHostDispatcher(platform, runtime);
+
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const frames: string[] = [];
+    const loop = serveSystemOn(dispatcher, lines, (f) => frames.push(f), { preemptClose: true });
+
+    push(
+      encodeSystemRequest(1, {
+        op: "open",
+        seed: 3n,
+        nowNs: T,
+        nodes: ["client", "server"],
+        urls: {},
+        dataDir: "/tmp/x",
+        bug: null,
+        restart: false,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    push(encodeSystemRequest(2, { op: "close" }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(frames).toHaveLength(0);
+
+    releaseOpen();
+    await Promise.race([
+      loop,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for late-open close")), 300)),
+    ]);
+
+    expect(closeCalls).toBeGreaterThanOrEqual(1);
+    expect(dispatcher.nodeStates().size).toBe(0);
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose invokes platform.close() immediately when platform.open() waits on close to unblock, releasing resources cleanly", async () => {
+    const runtime = new MemoryRuntime();
+    const platform = new MemoryPlatform(runtime);
+    const events: string[] = [];
+    let releaseOpenLatch!: () => void;
+    let liveResources = 0;
+    let releasedCount = 0;
+    const origOpen = platform.open.bind(platform);
+    platform.open = async (req, rt, clk) => {
+      await origOpen(req, rt, clk);
+      liveResources += 1;
+      events.push("resources-acquired");
+      await new Promise<void>((resolve) => {
+        releaseOpenLatch = resolve;
+      });
+      events.push("open-unblocked");
+    };
+    const origClose = platform.close.bind(platform);
+    platform.close = async () => {
+      if (liveResources > 0) {
+        liveResources = 0;
+        releasedCount += 1;
+        events.push("resources-released");
+      }
+      releaseOpenLatch?.();
+      await origClose();
+    };
+    const dispatcher = new SystemHostDispatcher(platform, runtime);
+
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const frames: string[] = [];
+    const loop = serveSystemOn(dispatcher, lines, (f) => frames.push(f), { preemptClose: true });
+
+    push(
+      encodeSystemRequest(1, {
+        op: "open",
+        seed: 3n,
+        nowNs: T,
+        nodes: ["client", "server"],
+        urls: {},
+        dataDir: "/tmp/x",
+        bug: null,
+        restart: false,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual(["resources-acquired"]);
+
+    push(encodeSystemRequest(2, { op: "close" }));
+    await Promise.race([
+      loop,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for close to unblock open")), 300)),
+    ]);
+
+    expect(liveResources).toBe(0);
+    expect(releasedCount).toBe(1);
+    expect(events).toEqual(["resources-acquired", "resources-released", "open-unblocked"]);
+    expect(dispatcher.nodeStates().size).toBe(0);
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose calls platform.close() only once when close aborts open and open rejects", async () => {
+    const runtime = new MemoryRuntime();
+    const platform = new MemoryPlatform(runtime);
+    let rejectOpenLatch!: (err: Error) => void;
+    let closeCalls = 0;
+    const origOpen = platform.open.bind(platform);
+    platform.open = async (req, rt, clk) => {
+      await origOpen(req, rt, clk);
+      await new Promise<void>((_, reject) => {
+        rejectOpenLatch = reject;
+      });
+    };
+    const origClose = platform.close.bind(platform);
+    platform.close = async () => {
+      closeCalls += 1;
+      rejectOpenLatch?.(new Error("aborted by close"));
+      await origClose();
+    };
+    const dispatcher = new SystemHostDispatcher(platform, runtime);
+
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const frames: string[] = [];
+    const loop = serveSystemOn(dispatcher, lines, (f) => frames.push(f), { preemptClose: true });
+
+    push(
+      encodeSystemRequest(1, {
+        op: "open",
+        seed: 3n,
+        nowNs: T,
+        nodes: ["client", "server"],
+        urls: {},
+        dataDir: "/tmp/x",
+        bug: null,
+        restart: false,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    push(encodeSystemRequest(2, { op: "close" }));
+    await Promise.race([
+      loop,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for aborted open close")), 300)),
+    ]);
+
+    expect(closeCalls).toBe(1);
+    expect(dispatcher.nodeStates().size).toBe(0);
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose cleans up resources acquired by open() while the first async close() is still in flight", async () => {
+    const runtime = new MemoryRuntime();
+    const platform = new MemoryPlatform(runtime);
+    let releaseOpen!: () => void;
+    let liveResources = 0;
+    let closeCalls = 0;
+    const origOpen = platform.open.bind(platform);
+    platform.open = async (req, rt, clk) => {
+      await new Promise<void>((resolve) => {
+        releaseOpen = resolve;
+      });
+      await origOpen(req, rt, clk);
+      // Resource acquired mid-first-close right before open() resolves.
+      liveResources += 1;
+    };
+    const origClose = platform.close.bind(platform);
+    platform.close = async () => {
+      closeCalls += 1;
+      const callNum = closeCalls;
+      if (callNum === 1) {
+        // First close sees 0 resources, releases open() mid-close, and stays async while open() resolves.
+        const sawBefore = liveResources;
+        expect(sawBefore).toBe(0);
+        releaseOpen?.();
+        await new Promise((r) => setTimeout(r, 40));
+      } else {
+        // Follow-up close cleans up the late resource acquired during the first close.
+        liveResources = 0;
+      }
+      await origClose();
+    };
+    const dispatcher = new SystemHostDispatcher(platform, runtime);
+
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const frames: string[] = [];
+    const loop = serveSystemOn(dispatcher, lines, (f) => frames.push(f), { preemptClose: true });
+
+    push(
+      encodeSystemRequest(1, {
+        op: "open",
+        seed: 3n,
+        nowNs: T,
+        nodes: ["client", "server"],
+        urls: {},
+        dataDir: "/tmp/x",
+        bug: null,
+        restart: false,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    push(encodeSystemRequest(2, { op: "close" }));
+    await Promise.race([
+      loop,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for mid-close late open")), 300)),
+    ]);
+
+    expect(closeCalls).toBe(2);
+    expect(liveResources).toBe(0);
+    expect(dispatcher.nodeStates().size).toBe(0);
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose during warm-reset open() awaiting endTrial() prevents open() from resurrecting a new trial", async () => {
+    const runtime = new MemoryRuntime();
+    const platform = new MemoryPlatform(runtime);
+    let releaseClose!: () => void;
+    let openCalls = 0;
+    let liveResources = 0;
+    const origOpen = platform.open.bind(platform);
+    platform.open = async (req, rt, clk) => {
+      openCalls += 1;
+      liveResources += 1;
+      await origOpen(req, rt, clk);
+    };
+    const origClose = platform.close.bind(platform);
+    platform.close = async () => {
+      await new Promise<void>((resolve) => {
+        releaseClose = resolve;
+      });
+      liveResources = 0;
+      await origClose();
+    };
+    const dispatcher = new SystemHostDispatcher(platform, runtime);
+
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const frames: string[] = [];
+    const loop = serveSystemOn(dispatcher, lines, (f) => frames.push(f), { preemptClose: true });
+
+    const openReq = (id: number) =>
+      encodeSystemRequest(id, {
+        op: "open",
+        seed: BigInt(id),
+        nowNs: T,
+        nodes: ["client", "server"],
+        urls: {},
+        dataDir: "/tmp/x",
+        bug: null,
+        restart: false,
+      });
+
+    push(openReq(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(frames).toHaveLength(1);
+    expect(openCalls).toBe(1);
+    expect(liveResources).toBe(1);
+
+    // Warm-reset open #2 awaits endTrial() -> platform.close().
+    push(openReq(2));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Preempting close #3 arrives while open #2 is suspended in endTrial().
+    push(encodeSystemRequest(3, { op: "close" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(frames).toHaveLength(1);
+
+    releaseClose();
+    await Promise.race([
+      loop,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for close during warm reset")), 300)),
+    ]);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(openCalls).toBe(1);
+    expect(liveResources).toBe(0);
+    expect(dispatcher.isOpen).toBe(false);
+    expect(dispatcher.nodeStates().size).toBe(0);
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+  });
+
+  test("preemptClose attaches rejection handler when a preempted act resolves late as pending and rejects during close", async () => {
+    const runtime = new MemoryRuntime();
+    const platform = new MemoryPlatform(runtime);
+    let releaseAct!: () => void;
+    let closeFinished = false;
+    const origAct = platform.act.bind(platform);
+    platform.act = async (node, action, schedule) => {
+      if ((action as { kind?: string })?.kind === "late-pending") {
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+        const settled = Promise.reject(new Error("late-reject"));
+        return { kind: "pending", id: "late#1", settled };
+      }
+      return origAct(node, action, schedule);
+    };
+    const origClose = platform.close.bind(platform);
+    platform.close = async () => {
+      releaseAct?.();
+      await new Promise((r) => setTimeout(r, 40));
+      await origClose();
+      closeFinished = true;
+    };
+    const dispatcher = new SystemHostDispatcher(platform, runtime);
+
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const frames: string[] = [];
+      const loop = serveSystemOn(dispatcher, lines, (f) => frames.push(f), { preemptClose: true });
+
+      push(
+        encodeSystemRequest(1, {
+          op: "open",
+          seed: 3n,
+          nowNs: T,
+          nodes: ["client", "server"],
+          urls: {},
+          dataDir: "/tmp/x",
+          bug: null,
+          restart: false,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+
+      push(encodeSystemRequest(2, { op: "act", node: "client", nowNs: T, action: { kind: "late-pending" }, schedules: {} }));
+      await new Promise((r) => setTimeout(r, 20));
+
+      push(encodeSystemRequest(3, { op: "close" }));
+      await Promise.race([
+        loop,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for close")), 300)),
+      ]);
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(closeFinished).toBe(true);
+      expect(unhandled).toEqual([]);
+      const replies = frames.map((f) => decodeSystemReply(f));
+      expect(replies.map((r) => [r.id, r.ok])).toEqual([
+        [1, true],
+        [3, true],
+      ]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("preemptClose propagates write failures immediately without unhandled rejections", async () => {
+    const runtime = new MemoryRuntime();
+    const dispatcher = new SystemHostDispatcher(new MemoryPlatform(runtime), runtime);
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+    let writes = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const loop = serveSystemOn(
+        dispatcher,
+        lines,
+        () => {
+          writes += 1;
+          throw new Error("write failed");
+        },
+        { preemptClose: true },
+      );
+      push(encodeSystemRequest(1, { op: "describe" }));
+      await expect(
+        Promise.race([
+          loop,
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out")), 300)),
+        ]),
+      ).rejects.toThrow("write failed");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(writes).toBe(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("preemptDelayMs lets fast pipelined open+act+close finish in order without preempting", async () => {
+    const runtime = new MemoryRuntime();
+    const dispatcher = new SystemHostDispatcher(new MemoryPlatform(runtime), runtime);
+    async function* lines() {
+      yield encodeSystemRequest(1, {
+        op: "open",
+        seed: 3n,
+        nowNs: T,
+        nodes: ["client", "server"],
+        urls: {},
+        dataDir: "/tmp/x",
+        bug: null,
+        restart: false,
+      });
+      yield encodeSystemRequest(2, { op: "act", node: "client", nowNs: T, action: { kind: "ping" }, schedules: {} });
+      yield encodeSystemRequest(3, { op: "close" });
+    }
+    const frames: string[] = [];
+    await serveSystemOn(dispatcher, lines(), (f) => frames.push(f), { preemptClose: true, preemptDelayMs: 40 });
+    const replies = frames.map((f) => decodeSystemReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [2, true],
+      [3, true],
+    ]);
+  });
 });

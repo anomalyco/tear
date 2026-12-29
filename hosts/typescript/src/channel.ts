@@ -3,7 +3,7 @@
  * tear's socket (`TEAR_SOCKET`), or stdin and stdout for driving a host by hand.
  */
 import { createConnection, Socket } from "node:net";
-import { createReadStream, writeSync } from "node:fs";
+import { createReadStream, fstatSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { SYSTEM_PROTOCOL_VERSION } from "./system/protocol.ts";
@@ -80,11 +80,11 @@ function tcpTarget(target: string): { host: string; port: number } | undefined {
  * the run's token (`TEAR_SOCKET_TOKEN`, printed next to the address) so a listener takes this
  * host and not whatever dialed first.
  */
-export async function dial(
+async function dialInternal(
   target: string,
   name: string,
   token: string | undefined = process.env["TEAR_SOCKET_TOKEN"],
-): Promise<Dialed> {
+): Promise<Dialed & { flushClose(): Promise<void> }> {
   // The hello is JSON tear reads as Unicode text: half a character (a lone surrogate) can't be sent.
   for (const [field, value] of [["name", name], ["token", token]] as const) {
     if (value !== undefined && !(value as string & { isWellFormed(): boolean }).isWellFormed()) {
@@ -114,7 +114,41 @@ export async function dial(
       rl.close();
       socket.end();
     },
+    flushClose: () =>
+      new Promise<void>((resolve, reject) => {
+        rl.close();
+        if (socket.destroyed || socket.writableEnded) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          socket.off("error", onError);
+          socket.off("close", onClose);
+          if (err !== undefined) reject(err);
+          else resolve();
+        };
+        const onError = (err: Error) => finish(err);
+        const onClose = (hadError: boolean) => {
+          if (hadError) finish(new Error("socket closed before flushing reply"));
+          else finish();
+        };
+        socket.once("error", onError);
+        socket.once("close", onClose);
+        socket.end(() => finish());
+      }),
   };
+}
+
+export async function dial(
+  target: string,
+  name: string,
+  token: string | undefined = process.env["TEAR_SOCKET_TOKEN"],
+): Promise<Dialed> {
+  const conn = await dialInternal(target, name, token);
+  return { lines: conn.lines, write: conn.write, close: conn.close };
 }
 
 /** Writes all of `frame` to `fd`: a write to a pipe may take only part of a large frame. */
@@ -130,11 +164,18 @@ export function channelFds(value: string | undefined): [number, number] | undefi
   return m ? [Number(m[1]), Number(m[2])] : undefined;
 }
 
+/** Default grace delay (ms) before treating an overlapping `close` on a live channel as a timeout preemption. */
+const DEFAULT_CHANNEL_PREEMPT_DELAY_MS = 40;
+
 /** The channel tear gave this process: its request lines, a frame sink, and `done` to close it. */
 export interface Channel {
   lines: AsyncIterable<string>;
   write(frame: string): void;
   done(): void | Promise<void>;
+  /** True on tear's dedicated live request/reply channels; false on raw stdin/stdout or regular files. */
+  readonly preemptClose?: boolean;
+  /** Wall-clock yield (ms) before preempting an overlapping `close`, protecting pipelined writes. */
+  readonly preemptDelayMs?: number;
 }
 
 /**
@@ -145,6 +186,8 @@ export async function openChannel(): Promise<Channel> {
   let lines: AsyncIterable<string>;
   let write: (frame: string) => void;
   let done: () => void | Promise<void>;
+  let preemptClose = false;
+  let preemptDelayMs = 0;
   const fds = channelFds(process.env["TEAR_CHANNEL_FDS"]);
   // Processes the app starts don't get this channel, so they mustn't be told they have it.
   delete process.env["TEAR_CHANNEL_FDS"];
@@ -194,6 +237,14 @@ export async function openChannel(): Promise<Channel> {
       rl.close();
       inputStream.destroy();
     };
+    let inputIsFile = false;
+    try {
+      inputIsFile = fstatSync(input).isFile();
+    } catch {
+      inputIsFile = true;
+    }
+    preemptClose = !inputIsFile;
+    preemptDelayMs = preemptClose ? DEFAULT_CHANNEL_PREEMPT_DELAY_MS : 0;
   } else if (channelAddr) {
     const idx = channelAddr.lastIndexOf(":");
     const host = idx > 0 ? channelAddr.slice(0, idx) : "127.0.0.1";
@@ -266,25 +317,41 @@ export async function openChannel(): Promise<Channel> {
       socket.write(frame);
     };
     done = () =>
-      new Promise<void>((resolve) => {
+      new Promise<void>((resolve, reject) => {
         finish();
         if (socket.destroyed || socket.writableEnded) {
           resolve();
           return;
         }
-        const t = raw.setTimeout(resolve, 250);
-        socket.end(() => {
-          raw.clearTimeout(t);
-          resolve();
-        });
+        let settled = false;
+        const complete = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          socket.off("error", onError);
+          socket.off("close", onClose);
+          if (err !== undefined) reject(err);
+          else resolve();
+        };
+        const onError = (err: Error) => complete(err);
+        const onClose = (hadError: boolean) => {
+          if (hadError) complete(new Error("channel socket closed before flushing reply"));
+          else complete();
+        };
+        socket.once("error", onError);
+        socket.once("close", onClose);
+        socket.end(() => complete());
       });
+    preemptClose = true;
+    preemptDelayMs = DEFAULT_CHANNEL_PREEMPT_DELAY_MS;
   } else if (socketPath) {
-    const conn = await dial(socketPath, process.env["TEAR_HOST"] ?? "main");
+    const conn = await dialInternal(socketPath, process.env["TEAR_HOST"] ?? "main");
     // The token is this host's credential, not the app's: its children must not inherit it.
     delete process.env["TEAR_SOCKET_TOKEN"];
     lines = conn.lines;
     write = conn.write;
-    done = conn.close;
+    done = conn.flushClose;
+    preemptClose = true;
+    preemptDelayMs = DEFAULT_CHANNEL_PREEMPT_DELAY_MS;
   } else {
     const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
     lines = rl;
@@ -293,20 +360,24 @@ export async function openChannel(): Promise<Channel> {
     };
     done = () => rl.close();
   }
-  return { lines, write, done };
+  return { lines, write, done, preemptClose, preemptDelayMs };
 }
 
 /** Runs `loop` on the process's channel, then exits: 0 when the lines end, 1 when it throws. */
 export async function serveChannel(
-  loop: (lines: AsyncIterable<string>, write: (frame: string) => void) => Promise<void>,
+  loop: (
+    lines: AsyncIterable<string>,
+    write: (frame: string) => void,
+    options: { readonly preemptClose: boolean; readonly preemptDelayMs: number },
+  ) => Promise<void>,
 ): Promise<void> {
-  const { lines, write, done } = await openChannel();
+  const { lines, write, done, preemptClose = false, preemptDelayMs = 0 } = await openChannel();
   try {
-    await loop(lines, write);
+    await loop(lines, write, { preemptClose, preemptDelayMs });
     await done();
     raw.exit(0);
   } catch (err) {
-    await done();
+    await Promise.resolve(done()).catch(() => {});
     process.stderr.write(`${errorMessage(err)}\n`);
     await new Promise<void>((resolve) => {
       process.stderr.write("", () => resolve());

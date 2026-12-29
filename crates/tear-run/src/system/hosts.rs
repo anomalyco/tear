@@ -3,7 +3,8 @@
 use super::driver::DriverProcess;
 use super::transcript::{hash as transcript_hash, write_data_root, Divergence, Transcript};
 use crate::host_link::{
-    default_call_timeout, with_timeout_hint, HostCommand, HostLink, ProcessLink, CALL_TIMEOUT_ENV,
+    default_call_timeout, encode_close_frame, with_timeout_hint, HostCommand, HostLink,
+    ProcessLink, CALL_TIMEOUT_ENV,
 };
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -382,10 +383,17 @@ impl SystemHosts {
                 break;
             }
         }
+        let close = if !matches!(req, Request::Close | Request::Describe) {
+            let close_id = h.next_id;
+            encode_close_frame(close_id).map(|f| (close_id, f))
+        } else {
+            None
+        };
+        let close_ref = close.as_ref().map(|(cid, f)| (*cid, f.as_slice()));
         let result = send_res
             .and_then(|()| {
                 h.link
-                    .recv(timeout)
+                    .recv_with_timeout_close(timeout, close_ref)
                     .map_err(|problem| with_timeout_hint(problem, timeout_env))
             })
             .map_err(|p| with_log(h, p))

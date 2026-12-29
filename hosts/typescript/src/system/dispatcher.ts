@@ -28,7 +28,7 @@ import {
   encodeSystemReply,
   unencodable,
 } from "./protocol.ts";
-import { rawMacrotask } from "./raw.ts";
+import { raw, rawMacrotask } from "./raw.ts";
 import { tearShm } from "./tear-shm.ts";
 import { thrownMessage, thrownStack } from "./thrown.ts";
 
@@ -111,6 +111,9 @@ export class SystemHostDispatcher {
   private readonly pending = new Map<number, string>();
   private done: DoneEntry[] = [];
   private trial = 0;
+  private closeSeq = 0;
+  private closing: Promise<void> | null = null;
+  private pendingOpen: { readonly done: Promise<void>; resolved: boolean } | null = null;
 
   readonly platform: PlatformAdapter;
   readonly runtime: RuntimeAdapter;
@@ -140,10 +143,42 @@ export class SystemHostDispatcher {
     // The node whose streams this request began (an act or turn past `enter`): only then does the
     // reply carry decisions, drained from both adapters.
     const streams: { node: string | null } = { node: null };
+    const trackTrial = request.op !== "open" && request.op !== "close" && request.op !== "describe";
+    const startTrial = this.trial;
     try {
       const outcome = await this.dispatch(id, request, collected, streams);
+      if (trackTrial && this.trial !== startTrial) {
+        return {
+          id,
+          ok: true,
+          ...outcome,
+          idle: true,
+          out: [],
+          nextTimerNs: null,
+          timers: {},
+          events: [],
+          done: [],
+          decisions: noDecisions(),
+          nodes: [],
+        };
+      }
       return { id, ok: true, ...outcome, ...this.fields(node, collected, this.drainStreams(streams.node)) };
     } catch (err) {
+      if (trackTrial && this.trial !== startTrial) {
+        return {
+          id,
+          ok: false,
+          error: errorOf(err),
+          idle: true,
+          out: [],
+          nextTimerNs: null,
+          timers: {},
+          events: [],
+          done: [],
+          decisions: noDecisions(),
+          nodes: [],
+        };
+      }
       const reply: SystemReply = { id, ok: false, error: errorOf(err), ...this.fields(node, collected, this.drainStreams(streams.node)) };
       // A failed open leaves no half-open trial behind: requests fail as not-open until the next open.
       if (request.op === "open" && this.clock !== null) {
@@ -176,6 +211,13 @@ export class SystemHostDispatcher {
       await this.open(request);
       return {};
     }
+    if (request.op === "close") {
+      this.closeSeq += 1;
+      if (this.closing !== null) {
+        await this.closing;
+        return {};
+      }
+    }
     if (this.clock === null) {
       throw new RequestFailed("not-open", `${request.op} outside a trial: a trial starts with open`);
     }
@@ -188,9 +230,14 @@ export class SystemHostDispatcher {
         await this.endTrial();
         return {};
       case "act": {
+        const trial = this.trial;
         this.enter(request.node, request.nowNs);
         streams.node = this.beginStreams(request.node, request.schedules);
         const outcome = await this.platform.act(request.node, request.action, request.schedules.platform);
+        if (this.trial !== trial) {
+          if (outcome.kind === "pending") outcome.settled.catch(() => {});
+          return {};
+        }
         let reply: ReplyOutcome;
         if (outcome.kind === "done") {
           reply = { result: outcome.result === undefined ? null : outcome.result };
@@ -204,28 +251,35 @@ export class SystemHostDispatcher {
           // The act fails rather than going pending, so its result must never arrive as `done`.
           this.pending.delete(id);
           this.done = this.done.filter((entry) => entry.id !== id);
+          if (this.trial !== trial) return {};
           throw err;
         }
         return reply;
       }
       case "turn": {
+        const trial = this.trial;
         this.enter(request.node, request.nowNs);
         streams.node = this.beginStreams(request.node, request.schedules);
         await this.platform.deliver(request.node, "deliver" in request ? request.deliver : "timers", request.schedules.platform);
+        if (this.trial !== trial) return {};
         await this.leave(request.node);
         return {};
       }
       case "settle": {
+        const trial = this.trial;
         const node = this.known(request.node);
         this.moveClock(request.nowNs);
         if (!node.evicted) this.requireQuiet(request.node, "before settle");
         // Anything settled before observing belongs to earlier work; only what observe causes counts.
         await drainSettled();
+        if (this.trial !== trial) return {};
         const doneBefore = this.done.length;
         const timersBefore = this.timerParts(request.node);
         const runtimeTimerBefore = safe(() => this.runtime.quiet(request.node).nextTimerNs, null);
         const snapshot = await this.platform.observe(request.node);
+        if (this.trial !== trial) return {};
         await drainSettled();
+        if (this.trial !== trial) return {};
         this.collect(collected);
         const timersAfter = this.timerParts(request.node);
         const runtimeTimerAfter = safe(() => this.runtime.quiet(request.node).nextTimerNs, null);
@@ -264,19 +318,45 @@ export class SystemHostDispatcher {
   }
 
   /** Ends the open trial: pending acts are dropped, and anything they settle to later is ignored. */
-  private async endTrial(): Promise<void> {
+  private endTrial(): Promise<void> {
+    if (this.closing !== null) return this.closing;
     this.pending.clear();
     this.done = [];
     this.trial += 1;
     this.clock = null;
     this.nodes.clear();
-    await this.platform.close();
+    const pending = this.pendingOpen;
+    const run = async (): Promise<void> => {
+      try {
+        // Call platform.close() immediately so an open() waiting on a child process or latch
+        // released by close() unblocks right away instead of stalling through the grace window.
+        await this.platform.close();
+        if (pending !== null) {
+          await pending.done;
+          if (pending.resolved) {
+            // open() resolved after endTrial() began (either during or after the first close()),
+            // so run one final idempotent close() to release any late-acquired resources before
+            // acknowledging close.
+            await this.platform.close();
+          }
+        }
+      } finally {
+        this.closing = null;
+      }
+    };
+    this.closing = run();
+    return this.closing;
   }
 
   private async open(request: Extract<SystemRequest, { op: "open" }>): Promise<void> {
     // `open` resets a warm host, even one whose last trial ended in a failure without a close.
-    if (this.clock !== null) await this.endTrial();
+    if (this.clock !== null || this.closing !== null) {
+      const seq = this.closeSeq;
+      await this.endTrial();
+      if (this.closeSeq !== seq) return;
+    }
     this.trial += 1;
+    const openTrial = this.trial;
     this.pending.clear();
     this.done = [];
     const clock = createVirtualClock(request.nowNs);
@@ -288,7 +368,28 @@ export class SystemHostDispatcher {
     }
     this.nodes.clear();
     this.runtime.install(request.seed, clock);
-    await this.platform.open(request, this.runtime, clock);
+    let donePending!: () => void;
+    const openState = {
+      done: new Promise<void>((resolve) => {
+        donePending = resolve;
+      }),
+      resolved: false,
+    };
+    this.pendingOpen = openState;
+    let openedNormally = false;
+    try {
+      await this.platform.open(request, this.runtime, clock);
+      openState.resolved = true;
+      if (this.trial !== openTrial) return;
+      openedNormally = true;
+    } catch (err) {
+      if (this.trial !== openTrial) return;
+      throw err;
+    } finally {
+      if (this.pendingOpen === openState) this.pendingOpen = null;
+      donePending();
+    }
+    if (!openedNormally || this.trial !== openTrial) return;
     const names = this.platform.nodes().map((n) => n.name);
     const missing = request.nodes.filter((n) => !names.includes(n));
     const extra = names.filter((n) => !request.nodes.includes(n));
@@ -301,6 +402,7 @@ export class SystemHostDispatcher {
       throw new RequestFailed("unknown-node", `open's nodes don't match the host's (${parts.join("; ")})`);
     }
     await drainSettled();
+    if (this.trial !== openTrial) return;
     // Like every reply, open's comes once the host's nodes are quiet: boot work runs to quiet
     // inside open, and what's left for the boot settle is only messages and future timers.
     for (const name of names) this.requireQuiet(name, "after open");
@@ -462,7 +564,10 @@ export async function serveSystemOn(
   dispatcher: SystemHostDispatcher,
   lines: AsyncIterable<string>,
   write: (frame: string) => void,
+  options?: { readonly preemptClose?: boolean; readonly preemptDelayMs?: number },
 ): Promise<void> {
+  const preemptClose = options?.preemptClose === true;
+  const preemptDelayMs = Math.max(0, options?.preemptDelayMs ?? 0);
   const reassembler = new FrameReassembler();
   let nextStreamId = 1;
   const writeFrame = (frame: string) => {
@@ -470,28 +575,163 @@ export async function serveSystemOn(
       write(chunk);
     }
   };
+  let preempted = false;
   try {
-    for await (const line of lines) {
-      if (line.trim() === "") continue;
-      const assembled = reassembler.pushLine(line);
-      if (assembled === null) continue;
-      let decoded: ReturnType<typeof decodeSystemRequest>;
-      try {
-        decoded = decodeSystemRequest(assembled);
-      } catch (err) {
-        if (err instanceof ProtocolError && err.id !== undefined) {
-          writeFrame(encodeOrFail(dispatcher, dispatcher.protocolFailure(err.id, err.message)));
-          continue;
+    if (!preemptClose) {
+      for await (const line of lines) {
+        if (line.trim() === "") continue;
+        const assembled = reassembler.pushLine(line);
+        if (assembled === null) continue;
+        let decoded: ReturnType<typeof decodeSystemRequest>;
+        try {
+          decoded = decodeSystemRequest(assembled);
+        } catch (err) {
+          if (err instanceof ProtocolError && err.id !== undefined) {
+            writeFrame(encodeOrFail(dispatcher, dispatcher.protocolFailure(err.id, err.message)));
+            continue;
+          }
+          throw err;
         }
-        throw err;
+        const reply = await dispatcher.handle(decoded.id, decoded.request);
+        writeFrame(encodeOrFail(dispatcher, reply));
       }
-      const reply = await dispatcher.handle(decoded.id, decoded.request);
-      writeFrame(encodeOrFail(dispatcher, reply));
+      reassembler.finish();
+      return;
     }
+
+    let generation = 0;
+    let inFlight: Promise<void> = Promise.resolve();
+    let inFlightCount = 0;
+    let hasFatalError = false;
+    let fatalError: unknown;
+    const ABORT = Symbol("abort");
+    type NextLine = IteratorResult<string> | typeof ABORT;
+    let wakeRead: (() => void) | null = null;
+    const abortRead = (): void => {
+      const wake = wakeRead;
+      wakeRead = null;
+      wake?.();
+    };
+    const recordFatal = (gen: number, err: unknown): void => {
+      if (gen === generation && !hasFatalError) {
+        hasFatalError = true;
+        fatalError = err;
+        abortRead();
+      }
+    };
+    const enqueue = (gen: number, task: () => Promise<void> | void): void => {
+      inFlightCount += 1;
+      const run = async (): Promise<void> => {
+        try {
+          if (gen !== generation || hasFatalError) return;
+          await task();
+        } catch (err) {
+          recordFatal(gen, err);
+        } finally {
+          inFlightCount -= 1;
+        }
+      };
+      inFlight = inFlight.then(run);
+    };
+    const iter = lines[Symbol.asyncIterator]();
+    const nextLine = (): Promise<NextLine> => {
+      if (hasFatalError) return Promise.resolve(ABORT);
+      return new Promise<NextLine>((resolve, reject) => {
+        let settled = false;
+        const done = (value: NextLine) => {
+          if (settled) return;
+          settled = true;
+          wakeRead = null;
+          resolve(value);
+        };
+        wakeRead = () => done(ABORT);
+        iter.next().then(
+          (res) => done(res),
+          (err) => {
+            if (settled) return;
+            settled = true;
+            wakeRead = null;
+            reject(err);
+          },
+        );
+      });
+    };
+    try {
+      for (;;) {
+        const next = await nextLine();
+        if (next === ABORT || next.done) break;
+        const line = next.value;
+        if (line.trim() === "") continue;
+        let assembled: string | null;
+        let decoded: ReturnType<typeof decodeSystemRequest>;
+        try {
+          assembled = reassembler.pushLine(line);
+          if (assembled === null) continue;
+          decoded = decodeSystemRequest(assembled);
+        } catch (err) {
+          if (err instanceof ProtocolError && err.id !== undefined) {
+            const errId = err.id;
+            const errMessage = err.message;
+            const gen = generation;
+            enqueue(gen, () => {
+              writeFrame(encodeOrFail(dispatcher, dispatcher.protocolFailure(errId, errMessage)));
+            });
+            continue;
+          }
+          if (inFlightCount > 0) {
+            const gen = generation;
+            enqueue(gen, () => {
+              throw err;
+            });
+            break;
+          }
+          throw err;
+        }
+        if (decoded.request.op === "close" && inFlightCount > 0) {
+          if (preemptDelayMs > 0) {
+            let timer: ReturnType<typeof raw.setTimeout> | undefined;
+            try {
+              const waitIdle = async (): Promise<void> => {
+                while (inFlightCount > 0) {
+                  await inFlight;
+                  if (hasFatalError) return;
+                }
+              };
+              const delay = new Promise<void>((resolve) => {
+                timer = raw.setTimeout(resolve, preemptDelayMs);
+              });
+              await Promise.race([waitIdle(), delay]);
+            } finally {
+              if (timer !== undefined) raw.clearTimeout(timer);
+            }
+            if (hasFatalError) break;
+          }
+          if (inFlightCount > 0) {
+            generation += 1;
+            preempted = true;
+            const reply = await dispatcher.handle(decoded.id, decoded.request);
+            writeFrame(encodeOrFail(dispatcher, reply));
+            return;
+          }
+        }
+        const gen = generation;
+        enqueue(gen, async () => {
+          const reply = await dispatcher.handle(decoded.id, decoded.request);
+          if (gen === generation && !hasFatalError) writeFrame(encodeOrFail(dispatcher, reply));
+        });
+      }
+    } finally {
+      wakeRead = null;
+      void iter.return?.().catch(() => {});
+    }
+    await inFlight;
+    if (hasFatalError) throw fatalError;
     reassembler.finish();
   } finally {
-    // Ensure any open trial tears down and uninstalls hooks on abrupt EOF so raw.exit(0) / process.reallyExit never trips guards.
-    await dispatcher.handle(0, { op: "close" }).catch(() => {});
+    if (!preempted) {
+      // Ensure any open trial tears down and uninstalls hooks on abrupt EOF so raw.exit(0) / process.reallyExit never trips guards.
+      await dispatcher.handle(0, { op: "close" }).catch(() => {});
+    }
   }
 }
 
@@ -521,5 +761,5 @@ function encodeOrFail(dispatcher: SystemHostDispatcher, reply: SystemReply): str
  */
 export async function serveSystem(platform: PlatformAdapter, runtime: RuntimeAdapter): Promise<void> {
   const dispatcher = new SystemHostDispatcher(platform, runtime);
-  await serveChannel((lines, write) => serveSystemOn(dispatcher, lines, write));
+  await serveChannel((lines, write, opts) => serveSystemOn(dispatcher, lines, write, opts));
 }

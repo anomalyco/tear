@@ -16,7 +16,8 @@
 //! passed it the descriptors, and that channel has no hello.)
 
 use super::{
-    format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins, DEFAULT_CALL_TIMEOUT,
+    format_timeout, is_valid_close_reply, spawn_frame_reader, HostLink, ReaderMsg, Standins,
+    CLOSE_GRACE_TIMEOUT, DEFAULT_CALL_TIMEOUT,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -585,6 +586,43 @@ impl SocketLink {
             .as_ref()
             .map_or_else(|| "host".to_owned(), |c| format!("host {:?}", c.name))
     }
+
+    fn graceful_close_on_timeout(&mut self, close_id: u64, close_frame: &[u8], grace: Duration) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        let deadline = Instant::now() + grace;
+        let _ = conn.stream.set_write_timeout(Some(grace));
+        if conn
+            .stream
+            .write_all(close_frame)
+            .and_then(|()| conn.stream.flush())
+            .is_err()
+        {
+            return;
+        }
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            match conn.rx.recv_timeout(rem) {
+                Ok(ReaderMsg::Frame(line)) => {
+                    if is_valid_close_reply(&line, close_id, self.limits) {
+                        break;
+                    }
+                }
+                Ok(
+                    ReaderMsg::Closed
+                    | ReaderMsg::TooLarge(_)
+                    | ReaderMsg::ProtocolError(_)
+                    | ReaderMsg::IoError(_),
+                )
+                | Err(RecvTimeoutError::Disconnected | RecvTimeoutError::Timeout) => {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Reads up to the hello's newline, refusing a longer line or one that isn't done by `deadline`
@@ -676,6 +714,14 @@ impl HostLink for SocketLink {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.recv_with_timeout_close(timeout, None)
+    }
+
+    fn recv_with_timeout_close(
+        &mut self,
+        timeout: Duration,
+        close: Option<(u64, &[u8])>,
+    ) -> Result<Vec<u8>, String> {
         let name = self.name();
         let conn = self.conn.as_ref().ok_or("no host is connected")?;
         match conn.rx.recv_timeout(timeout) {
@@ -701,6 +747,9 @@ impl HostLink for SocketLink {
                 Err(format!("{name} connection error: {err}"))
             }
             Err(RecvTimeoutError::Timeout) => {
+                if let Some((close_id, close_frame)) = close {
+                    self.graceful_close_on_timeout(close_id, close_frame, CLOSE_GRACE_TIMEOUT);
+                }
                 self.hang_up();
                 Err(format_timeout(timeout))
             }

@@ -1,7 +1,10 @@
 //! A host as a child process speaking the host protocol on its own channel (`TEAR_CHANNEL_FDS`),
 //! with its stdout and stderr kept as the trial's log.
 
-use super::{format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins};
+use super::{
+    format_timeout, is_valid_close_reply, spawn_frame_reader, HostLink, ReaderMsg, Standins,
+    CLOSE_GRACE_TIMEOUT,
+};
 use crate::channel::ChannelWriter;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -560,6 +563,106 @@ impl ProcessLink {
             .as_mut()
             .is_some_and(|r| matches!(r.child.try_wait(), Ok(None)))
     }
+
+    /// Sends `close_frame` to a timed-out host and waits up to `grace` for a reply matching
+    /// `close_id` (or EOF), ignoring stale frames from earlier requests, then unconditionally
+    /// stops the process so a timed-out host is never reused.
+    fn graceful_close_on_timeout(&mut self, close_id: u64, close_frame: &[u8], grace: Duration) {
+        let deadline = Instant::now() + grace;
+        let sent = self
+            .child
+            .as_mut()
+            .and_then(|running| running.to_host.as_mut())
+            .is_some_and(|to_host| write_close_before_deadline(to_host, close_frame, deadline));
+        let mut answered = false;
+        if sent {
+            if let Some(running) = self.child.as_ref() {
+                while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match running.rx.recv_timeout(rem) {
+                        Ok(ReaderMsg::Frame(line)) => {
+                            if is_valid_close_reply(&line, close_id, self.limits) {
+                                answered = true;
+                                break;
+                            }
+                        }
+                        Ok(ReaderMsg::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                            answered = true;
+                            break;
+                        }
+                        Ok(
+                            ReaderMsg::TooLarge(_)
+                            | ReaderMsg::ProtocolError(_)
+                            | ReaderMsg::IoError(_),
+                        )
+                        | Err(RecvTimeoutError::Timeout) => {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let stop_grace = if answered {
+            Duration::from_millis(50)
+        } else {
+            Duration::ZERO
+        };
+        let _ = self.stop(stop_grace);
+    }
+}
+
+#[cfg(unix)]
+fn write_close_before_deadline(
+    to_host: &mut ChannelWriter,
+    close_frame: &[u8],
+    deadline: Instant,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    let fd = to_host.as_raw_fd();
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rem.is_zero() {
+            return false;
+        }
+        let timeout_ms = i32::try_from(rem.as_millis()).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `pollfd` for the open pipe writer.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if rc == 0
+            || (pfd.revents & libc::POLLOUT) == 0
+            || (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+        {
+            return false;
+        }
+        return to_host
+            .write_all(close_frame)
+            .and_then(|()| to_host.flush())
+            .is_ok();
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn write_close_before_deadline(
+    to_host: &mut ChannelWriter,
+    close_frame: &[u8],
+    _deadline: Instant,
+) -> bool {
+    to_host
+        .write_all(close_frame)
+        .and_then(|()| to_host.flush())
+        .is_ok()
 }
 
 impl Drop for ProcessLink {
@@ -866,6 +969,14 @@ impl HostLink for ProcessLink {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.recv_with_timeout_close(timeout, None)
+    }
+
+    fn recv_with_timeout_close(
+        &mut self,
+        timeout: Duration,
+        close: Option<(u64, &[u8])>,
+    ) -> Result<Vec<u8>, String> {
         let running = self.child.as_ref().ok_or("host process is not running")?;
         match running.rx.recv_timeout(timeout) {
             Ok(ReaderMsg::Frame(line)) => {
@@ -900,7 +1011,11 @@ impl HostLink for ProcessLink {
                 Err(format!("host channel io error: {err}"))
             }
             Err(RecvTimeoutError::Timeout) => {
-                let _ = self.stop(Duration::ZERO);
+                if let Some((close_id, close_frame)) = close {
+                    self.graceful_close_on_timeout(close_id, close_frame, CLOSE_GRACE_TIMEOUT);
+                } else {
+                    let _ = self.stop(Duration::ZERO);
+                }
                 Err(format_timeout(timeout))
             }
         }

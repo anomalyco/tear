@@ -39,9 +39,10 @@ use tear_mbt_core::system::EPOCH_NS;
 use tear_mbt_core::tape::HOST_NODE;
 use tear_mbt_core::test::ReplyPart;
 use tear_protocol::{
-    check_reply_labels, decode_choices_result, decode_describe_result, decode_reassembled_reply,
-    encode_request, frame_lines, ErrorKind, Event, FailureWire, FrameReassembler, Limits, OpenCall,
-    Reply as WireReply, ReplyError, ReplyOutcome, Request, StepSchedules, TestInfo, TurnBody,
+    check_reply_labels, decode_choices_result, decode_describe_result,
+    decode_reassembled_driver_reply, decode_reassembled_reply, encode_request, frame_lines,
+    ErrorKind, Event, FailureWire, FrameReassembler, Limits, OpenCall, Reply as WireReply,
+    ReplyError, ReplyOutcome, Request, StepSchedules, TestInfo, TurnBody,
 };
 
 thread_local! {
@@ -108,6 +109,30 @@ pub const DEFAULT_FIRST_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum per-call host timeout (24 h) to prevent Instant arithmetic overflow.
 pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(86_400);
 
+/// Grace period given to a timed-out host to handle `close` and clean up before it is killed.
+pub const CLOSE_GRACE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(serde::Deserialize)]
+struct ReplyId {
+    id: u64,
+}
+
+/// Checks whether `frame` is a valid protocol v4 host or driver reply carrying `close_id`.
+/// Fast-rejects frames for other request ids before validating the full reply shape, so a
+/// malformed same-id frame cannot end the grace period prematurely.
+pub(crate) fn is_valid_close_reply(frame: &[u8], close_id: u64, limits: Limits) -> bool {
+    if serde_json::from_slice::<ReplyId>(frame).ok().map(|r| r.id) != Some(close_id) {
+        return false;
+    }
+    decode_reassembled_reply(frame, limits).is_ok_and(|reply| reply.id == close_id)
+        || decode_reassembled_driver_reply(frame, limits).is_ok_and(|reply| reply.id == close_id)
+}
+
+/// Encodes a protocol v4 `close` request frame (identical on the wire for hosts and drivers).
+pub(crate) fn encode_close_frame(id: u64) -> Option<Vec<u8>> {
+    encode_request(id, &Request::Close).ok()
+}
+
 /// Resolves the default host call timeout from TEAR_CALL_TIMEOUT_MS (milliseconds, > 0),
 /// clamping huge values to MAX_CALL_TIMEOUT (24 h) and falling back to
 /// DEFAULT_CALL_TIMEOUT (10 s) when unset, empty, zero, or unparseable.
@@ -149,6 +174,17 @@ pub trait HostLink: Send {
     fn send(&mut self, frame: &[u8]) -> Result<(), String>;
     /// The next frame from the host, waiting up to timeout.
     fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, String>;
+    /// Like [`recv`](Self::recv), but on a timeout, if `close` is `Some((close_id, close_frame))`,
+    /// sends `close_frame` and waits up to [`CLOSE_GRACE_TIMEOUT`] for a reply with `close_id`
+    /// (or EOF) before terminating the host.
+    fn recv_with_timeout_close(
+        &mut self,
+        timeout: Duration,
+        close: Option<(u64, &[u8])>,
+    ) -> Result<Vec<u8>, String> {
+        let _ = close;
+        self.recv(timeout)
+    }
     /// Sends a round's frames; the replies are read with recv.
     fn send_round(&mut self, frames: Vec<Vec<u8>>) -> Result<(), String> {
         for f in frames {
@@ -603,11 +639,22 @@ impl<L: HostLink> LinkHost<L> {
         id: u64,
         timeout: Duration,
         timeout_env: Option<&str>,
+        close_on_timeout: bool,
     ) -> Result<WireReply, HostError> {
-        let raw = self.link.recv(timeout).map_err(|problem| {
-            let problem = with_timeout_hint(problem, timeout_env);
-            self.error(op, id, &problem)
-        })?;
+        let close = if close_on_timeout {
+            let close_id = self.next_id;
+            encode_close_frame(close_id).map(|frame| (close_id, frame))
+        } else {
+            None
+        };
+        let close_ref = close.as_ref().map(|(cid, frame)| (*cid, frame.as_slice()));
+        let raw = self
+            .link
+            .recv_with_timeout_close(timeout, close_ref)
+            .map_err(|problem| {
+                let problem = with_timeout_hint(problem, timeout_env);
+                self.error(op, id, &problem)
+            })?;
         record_wire_reply(&raw);
         let mut reply = decode_reassembled_reply(&raw, self.limits)
             .map_err(|e| self.fault(op, id, &e.to_string(), true))?;
@@ -637,7 +684,8 @@ impl<L: HostLink> LinkHost<L> {
                 .send(&chunk)
                 .map_err(|problem| self.error(op, id, &problem))?;
         }
-        let reply = self.recv_reply(op, id, timeout, timeout_env)?;
+        let close_on_timeout = !matches!(req, Request::Close | Request::Describe);
+        let reply = self.recv_reply(op, id, timeout, timeout_env, close_on_timeout)?;
         if reply.id != id {
             return Err(self.fault(op, id, &format!("unexpected reply id {}", reply.id), true));
         }
@@ -982,7 +1030,7 @@ impl<L: HostLink> LinkHost<L> {
         let mut left = actions.len();
         while left > 0 {
             let wait = deadline.saturating_duration_since(Instant::now());
-            let reply = self.recv_reply("round", first, wait, Some(CALL_TIMEOUT_ENV))?;
+            let reply = self.recv_reply("round", first, wait, Some(CALL_TIMEOUT_ENV), true)?;
             let Some(&i) = index.get(&reply.id) else {
                 return Err(self.fault(
                     "round",
@@ -1481,7 +1529,9 @@ mod tests {
         link.replies.push_back(wrong_id.clone());
         let mut host = LinkHost::<Quiet>::new(link);
         let ((), hashes) = capture_wire_hashes(true, || {
-            assert!(host.recv_reply("close", 1, Duration::ZERO, None).is_err());
+            assert!(host
+                .recv_reply("close", 1, Duration::ZERO, None, false)
+                .is_err());
             let inner = std::panic::catch_unwind(|| {
                 capture_wire_hashes(false, || panic!("abort nested replay"))
             });
