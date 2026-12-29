@@ -700,7 +700,7 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
   });
 
   test("a chunk size with a sign, white space or a control byte is refused, as the fabric refuses it", () => {
-    for (const size of ["+3", " 3", "3 ", "\t3", "3 ;a=1", "\u00853", "3;a\nb", "3;a\rb", "3;\x00", "3;a\x00b", "3;a=\x0b", "3;a=\x7f"]) {
+    for (const size of ["+3", " 3", "3 ", "\t3", "3 ;a=1", "\u00853", "3;a=\u00e9", '3;a="unclosed', '3;a="\\"', '3;a="\x00"', "3;a\nb", "3;a\rb", "3;\x00", "3;a\x00b", "3;a=\x0b", "3;a=\x7f"]) {
       const sw = openCall();
       sw.replyService("llm", "llm#1", reply.sseHead());
       expect(() => sw.replyService("llm", "llm#1", { kind: "send", text: size + "\r\nabc\r\n" })).toThrow(/llm#1.*bad chunk size/);
@@ -783,12 +783,20 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
     expect(() => sw.replyService("llm", "llm#1", { kind: "send", text: "zz\r\nabc\r\n" })).toThrow(/llm#1.*chunk size/);
   });
 
-  test("a chunk size line that isn't UTF-8 is refused, even when the bad byte is in its extension", () => {
+  test("a chunk size line that isn't UTF-8 is refused outside quotes and allowed inside quotes", () => {
     const sw = openCall();
     sw.replyService("llm", "llm#1", reply.sseHead());
-    const bytes = Buffer.from([0x31, 0x3b, 0xff, 0x0d, 0x0a, 0x61, 0x0d, 0x0a]).toString("base64"); // "1;\xff\r\na\r\n"
-    expect(() => sw.replyService("llm", "llm#1", { kind: "send", bytes })).toThrow(/llm#1.*chunk size/);
+    const unquoted = Buffer.from([0x31, 0x3b, 0xff, 0x0d, 0x0a, 0x61, 0x0d, 0x0a]).toString("base64"); // "1;\xff\r\na\r\n"
+    expect(() => sw.replyService("llm", "llm#1", { kind: "send", bytes: unquoted })).toThrow(/llm#1.*chunk size/);
     expect(appReceives(sw)).toEqual([{ kind: "response", status: 200, body: undefined, stream: true }]);
+
+    const quoted = openCall();
+    quoted.replyService("llm", "llm#1", reply.sseHead());
+    const quotedBytes = Buffer.from([
+      0x33, 0x3b, 0x61, 0x3d, 0x22, 0xff, 0x22, 0x0d, 0x0a, 0x61, 0x62, 0x63, 0x0d, 0x0a,
+    ]).toString("base64"); // `3;a="\xff"\r\nabc\r\n`
+    quoted.replyService("llm", "llm#1", { kind: "send", bytes: quotedBytes });
+    expect(appReceives(quoted)).toEqual(streamed(200, "abc"));
   });
 
   test("cutting the link drops a streamed call's buffered chunk framing", () => {

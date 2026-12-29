@@ -1322,6 +1322,38 @@ fn parse_response(bytes: &[u8]) -> Result<ParsedResponse, String> {
     Ok((status, headers, body))
 }
 
+/// Validates the raw bytes after the first `;` in a chunk-size line, matching RFC 9112 and Node:
+/// control bytes (other than HTAB) and DEL are refused everywhere; obs-text (`0x80..=0xff`) is
+/// allowed only inside a quoted string, tracking `\` escapes.
+fn valid_chunk_ext(ext: &[u8]) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for &b in ext {
+        if b != b'\t' && (b < 0x20 || b == 0x7f) {
+            return false;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else {
+            if b >= 0x80 {
+                return false;
+            }
+            if b == b'"' {
+                in_quotes = true;
+            }
+        }
+    }
+    !in_quotes && !escaped
+}
+
 /// Takes every complete chunk out of `buf`; returns their data and whether the terminating chunk
 /// was seen. A size is hex digits only and a trailer line needs a valid name, as Node and
 /// `tear export` require.
@@ -1330,15 +1362,21 @@ fn dechunk(buf: &mut Vec<u8>) -> Result<(Vec<u8>, bool), String> {
     let mut pos = 0;
     let mut ended = false;
     while let Some(line_end) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
-        let size_text =
-            std::str::from_utf8(&buf[pos..pos + line_end]).map_err(|_| "bad chunk size")?;
-        let (hex, ext) = size_text.split_once(';').unwrap_or((size_text, ""));
-        let valid_ext = ext.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f));
-        let size = usize::from_str_radix(hex, 16)
-            .ok()
-            // `from_str_radix` takes a leading `+`.
-            .filter(|_| !hex.starts_with('+') && valid_ext)
-            .ok_or_else(|| format!("bad chunk size {size_text:?}"))?;
+        let raw_line = &buf[pos..pos + line_end];
+        let (hex_bytes, ext_bytes) = match raw_line.iter().position(|&b| b == b';') {
+            Some(semi) => (&raw_line[..semi], Some(&raw_line[semi + 1..])),
+            None => (raw_line, None),
+        };
+        let valid_hex = !hex_bytes.is_empty() && hex_bytes.iter().all(u8::is_ascii_hexdigit);
+        let valid_ext = ext_bytes.is_none_or(valid_chunk_ext);
+        let size = if valid_hex && valid_ext {
+            std::str::from_utf8(hex_bytes)
+                .ok()
+                .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+        } else {
+            None
+        }
+        .ok_or_else(|| format!("bad chunk size {:?}", String::from_utf8_lossy(raw_line)))?;
         let start = pos + line_end + 2;
         if size == 0 {
             // The last chunk: optional trailer lines, then an empty line. Any of it may come in
@@ -1362,14 +1400,18 @@ fn dechunk(buf: &mut Vec<u8>) -> Result<(Vec<u8>, bool), String> {
             break;
         }
         let Some(next) = start.checked_add(size).and_then(|e| e.checked_add(2)) else {
-            return Err(format!("chunk size {size_text:?} is too large"));
+            return Err(format!(
+                "chunk size {:?} is too large",
+                String::from_utf8_lossy(raw_line)
+            ));
         };
         if buf.len() < next {
             break;
         }
         if &buf[start + size..next] != b"\r\n" {
             return Err(format!(
-                "chunk of size {size_text:?} isn't followed by CRLF"
+                "chunk of size {:?} isn't followed by CRLF",
+                String::from_utf8_lossy(raw_line)
             ));
         }
         data.extend_from_slice(&buf[start..start + size]);
@@ -2424,12 +2466,41 @@ mod reused_conn_r2_tests {
         let read = |size: &str, last: &str| {
             dechunk(&mut format!("{size}\r\nabc\r\n{last}\r\n\r\n").into_bytes())
         };
-        for size in ["3", "0003", "3;a=1", "3; a=\"b;c\""] {
+        for size in [
+            "3",
+            "0003",
+            "3;a=1",
+            "3; a=\"b;c\"",
+            "3;a=\"\u{e9}\"",
+            "3;a=\"x\ty\"",
+        ] {
             assert_eq!(read(size, "0"), Ok((b"abc".to_vec(), true)), "{size:?}");
         }
+        // Quoted obs-text (0x80..=0xff) is valid per RFC 9112 and Node; unquoted is refused.
+        assert_eq!(
+            dechunk(&mut b"3;a=\"\xff\"\r\nabc\r\n0\r\n\r\n".to_vec()),
+            Ok((b"abc".to_vec(), true))
+        );
+        assert!(dechunk(&mut b"3;\xff\r\nabc\r\n0\r\n\r\n".to_vec())
+            .unwrap_err()
+            .contains("chunk size"));
         for size in [
-            "+3", " 3", "3 ", "\t3", "3 ;a=1", "\u{85}3", "3;a\nb", "3;a\rb", "3;\0", "3;a\0b",
-            "3;a=\x0b", "3;a=\x7f",
+            "+3",
+            " 3",
+            "3 ",
+            "\t3",
+            "3 ;a=1",
+            "\u{85}3",
+            "3;a=\u{e9}",
+            "3;a=\"unclosed",
+            "3;a=\"\\\"",
+            "3;a=\"\0\"",
+            "3;a\nb",
+            "3;a\rb",
+            "3;\0",
+            "3;a\0b",
+            "3;a=\x0b",
+            "3;a=\x7f",
         ] {
             assert!(
                 read(size, "0").unwrap_err().contains("chunk size"),

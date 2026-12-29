@@ -1806,6 +1806,38 @@ enum DecodedChunkedBody {
     Trailers(Vec<String>),
 }
 
+/// Validates the raw bytes after the first `;` in a chunk-size line, matching RFC 9112 and Node:
+/// control bytes (other than HTAB) and DEL are refused everywhere; obs-text (`0x80..=0xff`) is
+/// allowed only inside a quoted string, tracking `\` escapes.
+fn valid_chunk_ext(ext: &[u8]) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for &b in ext {
+        if b != b'\t' && (b < 0x20 || b == 0x7f) {
+            return false;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else {
+            if b >= 0x80 {
+                return false;
+            }
+            if b == b'"' {
+                in_quotes = true;
+            }
+        }
+    }
+    !in_quotes && !escaped
+}
+
 /// Decodes an HTTP/1.1 chunked body: hex size lines (with optional `;` extensions), CRLF after
 /// each chunk payload, and either an explicit terminating zero chunk or EOF at a chunk boundary
 /// (the native transport appends the terminator to Respond parts). Explicit trailers are validated
@@ -1820,15 +1852,17 @@ fn decode_chunked_body(buf: &[u8]) -> Option<DecodedChunkedBody> {
         let rest = &buf[pos..];
         let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
         let line = &rest[..line_end];
-        let line_text = std::str::from_utf8(line).ok()?;
-        let (hex, ext) = line_text.split_once(';').unwrap_or((line_text, ""));
+        let (hex, ext) = match line.iter().position(|&b| b == b';') {
+            Some(semi) => (&line[..semi], Some(&line[semi + 1..])),
+            None => (line, None),
+        };
         if hex.is_empty()
-            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-            || !ext.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+            || !hex.iter().all(u8::is_ascii_hexdigit)
+            || !ext.is_none_or(valid_chunk_ext)
         {
             return None;
         }
-        let size = usize::from_str_radix(hex, 16).ok()?;
+        let size = usize::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
         pos += line_end + 2;
         if size == 0 {
             let mut trailers = Vec::new();
@@ -2703,6 +2737,24 @@ mod tests {
     }
 
     #[test]
+    fn accepts_quoted_obs_text_in_chunk_extension() {
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=\"\xff\"\r\nabc\r\n0\r\n\r\n";
+        let parsed = parse_http_response(raw).expect("quoted obs-text chunk extension");
+        assert_eq!(
+            format_standin_reply_fields(&parsed),
+            r#"{ status: 200, body: "abc" }"#
+        );
+        let utf8 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=\"\u{e9}\"\r\nabc\r\n0\r\n\r\n";
+        let parsed_utf8 =
+            parse_http_response(utf8.as_bytes()).expect("quoted utf-8 chunk extension");
+        assert_eq!(
+            format_standin_reply_fields(&parsed_utf8),
+            r#"{ status: 200, body: "abc" }"#
+        );
+    }
+
+    #[test]
     fn rejects_malformed_chunked_responses() {
         let malformed: &[&[u8]] = &[
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
@@ -2722,6 +2774,9 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=1\rb=2\r\nabc\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;\0\r\nabc\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;\xff\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=\xc3\xa9\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=\"\0\"\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=\"unclosed\r\nabc\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: yes\nX-Other: 1\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n : 1\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n   : 1\r\n\r\n",

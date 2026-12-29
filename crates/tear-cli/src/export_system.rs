@@ -613,7 +613,11 @@ fn format_respond_spec(frame: &ExportServiceFrame) -> String {
     // `json:` only when the exported test sends the recorded bytes, as in local exports. It always
     // has a length, so a reply recorded without one is `body:`.
     let text = frame.body.as_ref().and_then(Body::as_text).filter(|_| {
-        is_json_content_type(&frame.headers) && frame.headers.contains_key("content-length")
+        is_json_content_type(&frame.headers)
+            && frame
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
     });
     let json = text.and_then(|t| js_stable_json(t.as_bytes()));
     if let Some(hdrs) = format_headers_ts(&frame.headers, text.filter(|_| json.is_some())) {

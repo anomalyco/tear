@@ -507,6 +507,32 @@ function bodyOf(bytes: Buffer): string | Uint8Array {
 }
 
 /**
+ * Validates the raw bytes after the first `;` in a chunk-size line, matching RFC 9112 and Node:
+ * control bytes (other than HTAB) and DEL are refused everywhere; obs-text (0x80..=0xff) is
+ * allowed only inside a quoted string, tracking `\` escapes.
+ */
+function validChunkExt(ext: Buffer): boolean {
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = 0; i < ext.length; i++) {
+    const b = ext[i]!;
+    if (b !== 0x09 && (b < 0x20 || b === 0x7f)) return false;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inQuotes) {
+      if (b === 0x5c) escaped = true;
+      else if (b === 0x22) inQuotes = false;
+    } else {
+      if (b >= 0x80) return false;
+      if (b === 0x22) inQuotes = true;
+    }
+  }
+  return !inQuotes && !escaped;
+}
+
+/**
  * Takes every complete HTTP/1.1 chunk off the front of `buf`: their data, what is left, and
  * whether the last chunk (and its trailer) came. Mirrors `dechunk` in the Rust fabric.
  */
@@ -515,16 +541,18 @@ function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
   let pos = 0;
   let ended = false;
   for (let eol = buf.indexOf("\r\n", pos); eol !== -1; eol = buf.indexOf("\r\n", pos)) {
-    let sizeText: string;
-    try {
-      sizeText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf.subarray(pos, eol));
-    } catch {
-      throw new Error("bad chunk size");
+    const rawLine = buf.subarray(pos, eol);
+    const semi = rawLine.indexOf(0x3b);
+    const hexBuf = semi === -1 ? rawLine : rawLine.subarray(0, semi);
+    const extBuf = semi === -1 ? undefined : rawLine.subarray(semi + 1);
+    const hexText = hexBuf.toString("latin1");
+    const size =
+      /^[0-9a-fA-F]+$/.test(hexText) && (extBuf === undefined || validChunkExt(extBuf))
+        ? Number.parseInt(hexText, 16)
+        : Number.NaN;
+    if (!Number.isSafeInteger(size)) {
+      throw new Error(`bad chunk size ${JSON.stringify(rawLine.toString("utf8"))}`);
     }
-    const size = /^[0-9a-fA-F]+(;[\t\x20-\x7e\u{80}-\u{10ffff}]*)?$/u.test(sizeText)
-      ? Number.parseInt(sizeText, 16)
-      : Number.NaN;
-    if (!Number.isSafeInteger(size)) throw new Error(`bad chunk size ${JSON.stringify(sizeText)}`);
     const start = eol + 2;
     if (size === 0) {
       // The last chunk: optional trailer lines, then an empty line. Until that line has come,
@@ -542,7 +570,7 @@ function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
     }
     if (buf.length < start + size + 2) break;
     if (buf[start + size] !== 0x0d || buf[start + size + 1] !== 0x0a) {
-      throw new Error(`chunk of size ${JSON.stringify(sizeText)} isn't followed by CRLF`);
+      throw new Error(`chunk of size ${JSON.stringify(rawLine.toString("utf8"))} isn't followed by CRLF`);
     }
     data.push(buf.subarray(start, start + size));
     pos = start + size + 2;
