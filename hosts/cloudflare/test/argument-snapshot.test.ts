@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KvStore } from "../src/kv.ts";
 import { type GatedObject, GatedStorage } from "../src/state.ts";
-import { DoStore } from "../src/storage.ts";
+import { DoStore, type ListOptions } from "../src/storage.ts";
 import { T0 } from "./helpers.ts";
 
 let dir: string;
@@ -18,6 +18,22 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
+
+function throwingKeys(): string[] {
+  return Object.defineProperty(["a"], 0, {
+    get() {
+      throw new Error("key getter");
+    },
+  });
+}
+
+function throwingOptions(): ListOptions {
+  return {
+    get prefix(): string {
+      throw new Error("option getter");
+    },
+  };
+}
 
 describe("Durable Object storage", () => {
   let store: DoStore;
@@ -33,8 +49,9 @@ describe("Durable Object storage", () => {
       kick: () => {},
       unqueueAlarm: () => {},
       hasAlarm: () => false,
+      alarmQueued: () => false,
       ops: [],
-      tx: { owner: null, waiters: [] },
+      tx: { owner: null, waiters: [], alarmChanged: false },
       generation: 0,
     };
     storage = new GatedStorage(object, 0);
@@ -91,9 +108,10 @@ describe("Durable Object storage", () => {
     expect(await done).toEqual(new Map([["a", 1]]));
   });
 
-  test("get(keys) with keys that are not strings rejects, and doesn't throw at the call", async () => {
-    const done = storage.get([5, 6] as unknown as string[]);
-    await expect(done).rejects.toThrow(TypeError);
+  test("get(keys) rejects when reading a key throws, and doesn't throw at the call", async () => {
+    const done = storage.get(throwingKeys());
+    await expect(done).rejects.toThrow("key getter");
+    expect(object.gate.storage).toBe(0);
   });
 
   test("list(options) uses the options as they were at the call", async () => {
@@ -102,6 +120,49 @@ describe("Durable Object storage", () => {
     const done = storage.list(options);
     options.prefix = "b";
     expect(await done).toEqual(new Map([["a", 1]]));
+  });
+
+  test("list(options) reads options from a prototype and from class getters", async () => {
+    await storage.put({ a1: 1, b1: 2 });
+    class Options {
+      get prefix() {
+        return "a";
+      }
+    }
+    expect([...(await storage.list(Object.create({ prefix: "a" }))).keys()]).toEqual(["a1"]);
+    expect([...(await storage.list(new Options())).keys()]).toEqual(["a1"]);
+  });
+
+  test("list(options) passes on every option", async () => {
+    await storage.put({ a: 1, b: 2, c: 3, d: 4 });
+    const keys = async (options: ListOptions) => [...(await storage.list(options)).keys()];
+    expect(await keys({ start: "b" })).toEqual(["b", "c", "d"]);
+    expect(await keys({ startKey: "b" })).toEqual(["b", "c", "d"]);
+    expect(await keys({ startAfter: "b" })).toEqual(["c", "d"]);
+    expect(await keys({ end: "c" })).toEqual(["a", "b"]);
+    expect(await keys({ endKey: "c" })).toEqual(["a", "b"]);
+    expect(await keys({ reverse: true, limit: 2 })).toEqual(["d", "c"]);
+  });
+
+  test("list(options) reads only its own options, and rejects when reading one throws", async () => {
+    await storage.put({ a: 1, b: 2 });
+    const unrelated = {
+      prefix: "a",
+      get other(): never {
+        throw new Error("not a list option");
+      },
+    };
+    expect([...(await storage.list(unrelated)).keys()]).toEqual(["a"]);
+    const done = storage.list(throwingOptions());
+    await expect(done).rejects.toThrow("option getter");
+    expect(object.gate.storage).toBe(0);
+  });
+
+  test("an evicted object's operations report the eviction before reading their arguments", () => {
+    const evicted = new GatedStorage(object, -1);
+    expect(() => evicted.get(throwingKeys())).toThrow("evicted");
+    expect(() => evicted.delete(throwingKeys())).toThrow("evicted");
+    expect(() => evicted.list(throwingOptions())).toThrow("evicted");
   });
 
   test("a value that can't be stored rejects, writes nothing and leaves the gate open", async () => {
@@ -146,5 +207,20 @@ describe("KV", () => {
     metadata.n = 2;
     await done;
     expect(await kv.getWithMetadata("k")).toEqual({ value: "v", metadata: { n: 1 }, cacheStatus: null });
+  });
+
+  test("put of a stream expires as the options said at the call", async () => {
+    const kv = namespace();
+    const nowS = Number(T0 / 1_000_000_000n);
+    const ttl = { expirationTtl: 100 };
+    const at = { expiration: nowS + 200 };
+    const done = [kv.put("ttl", new Response("v").body!, ttl), kv.put("at", new Response("v").body!, at)];
+    ttl.expirationTtl = 9000;
+    at.expiration = nowS + 9000;
+    await Promise.all(done);
+    expect((await kv.list()).keys).toEqual([
+      { name: "at", expiration: nowS + 200 },
+      { name: "ttl", expiration: nowS + 100 },
+    ]);
   });
 });

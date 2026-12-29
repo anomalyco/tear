@@ -170,6 +170,20 @@ export interface ListOptions {
   readonly limit?: number;
 }
 
+/** Reads each option once, wherever it's defined (a prototype or a getter too), and nothing else. */
+export function copyListOptions(o: ListOptions): { [K in keyof Required<ListOptions>]: ListOptions[K] } {
+  return {
+    start: o.start,
+    startKey: o.startKey,
+    startAfter: o.startAfter,
+    end: o.end,
+    endKey: o.endKey,
+    prefix: o.prefix,
+    reverse: o.reverse,
+    limit: o.limit,
+  };
+}
+
 /** The platform's synchronous handle on one object's file. */
 export class DoStore {
   readonly db: Database;

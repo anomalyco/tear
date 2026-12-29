@@ -12,7 +12,7 @@
  */
 import type { SQLQueryBindings } from "bun:sqlite";
 import { packageStorage } from "@tear/host/builtins";
-import { type DoStore, type ListOptions, encodeValue } from "./storage.ts";
+import { copyListOptions, type DoStore, type ListOptions, encodeValue } from "./storage.ts";
 import type { WebSocketRequestResponsePair } from "./websocket.ts";
 
 const activeTxn = packageStorage<GatedStorage>("@anomaly/tear-cloudflare", "transaction");
@@ -264,7 +264,13 @@ export class GatedStorage implements DurableObjectStorage {
       return Promise.reject(new RangeError(`Cannot get more than ${MAX_BATCH_KEYS} keys at once (got ${k.length}).`));
     }
     if (!Array.isArray(k)) return this.op(() => this.o.store.get(k));
-    const keys = [...k];
+    this.live();
+    let keys: string[];
+    try {
+      keys = [...k];
+    } catch (err) {
+      return Promise.reject(err);
+    }
     return this.op(() => {
       // T70: Cloudflare returns get(keys) sorted by UTF-8 bytes (matching SQLite ORDER BY / list()).
       const sorted = keys.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
@@ -302,6 +308,8 @@ export class GatedStorage implements DurableObjectStorage {
       return Promise.reject(new RangeError(`Cannot delete more than ${MAX_BATCH_KEYS} keys at once (got ${k.length}).`));
     }
     if (!Array.isArray(k)) return this.op(() => this.o.store.delete(k), true);
+    this.live();
+    // Unlike get(keys), an array that can't be read throws here, as in workerd.
     const keys = [...k];
     return this.op(() => {
       let n = 0;
@@ -318,7 +326,13 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   list<T = unknown>(options?: ListOptions): Promise<Map<string, T>> {
-    const opts = { ...options };
+    this.live();
+    let opts: ListOptions;
+    try {
+      opts = copyListOptions(options ?? {});
+    } catch (err) {
+      return Promise.reject(err);
+    }
     return this.op(() => this.o.store.list(opts) as Map<string, T>);
   }
 

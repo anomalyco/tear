@@ -218,7 +218,8 @@ export class KvStore {
       },
       async put(key, value, options = {}) {
         checkKey(key);
-        // Serialized before anything is awaited: the metadata is stored as it is at the call.
+        // Read before anything is awaited: the options count as they are at the call.
+        const { expirationTtl, expiration: expirationAt } = options;
         const metadata = options.metadata === undefined ? null : (JSON.stringify(options.metadata) ?? null);
         const bytes =
           typeof value === "string"
@@ -233,16 +234,16 @@ export class KvStore {
         if (bytes === null) throw new TypeError("KV put() accepts only strings, ArrayBuffers, ArrayBufferViews, and ReadableStreams as values.");
         const nowS = Number(ctx.nowNs() / 1_000_000_000n);
         let expiration: number | null = null;
-        if (options.expirationTtl !== undefined) {
-          const ttl = Number(options.expirationTtl);
+        if (expirationTtl !== undefined) {
+          const ttl = Number(expirationTtl);
           if (!Number.isFinite(ttl) || !Number.isInteger(ttl) || ttl < 60) {
-            throw new Error(`KV PUT failed: 400 Invalid expiration_ttl of ${options.expirationTtl}. Expiration TTL must be at least 60.`);
+            throw new Error(`KV PUT failed: 400 Invalid expiration_ttl of ${expirationTtl}. Expiration TTL must be at least 60.`);
           }
           expiration = nowS + ttl;
-        } else if (options.expiration !== undefined) {
-          const exp = Number(options.expiration);
+        } else if (expirationAt !== undefined) {
+          const exp = Number(expirationAt);
           if (!Number.isFinite(exp) || !Number.isInteger(exp) || exp < nowS + 60) {
-            throw new Error(`KV PUT failed: 400 Invalid expiration of ${options.expiration}. Expiration times must be at least 60 seconds in the future.`);
+            throw new Error(`KV PUT failed: 400 Invalid expiration of ${expirationAt}. Expiration times must be at least 60 seconds in the future.`);
           }
           expiration = exp;
         }
