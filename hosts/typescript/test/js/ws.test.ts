@@ -761,7 +761,177 @@ describe("the ws package, shimmed", () => {
     expect(mod.WebSocketServer.name).not.toBe("WsServer");
   });
 
-  describe("the app's own connection checks don't run here, so they're refused, not skipped", () => {
+  describe("verifyClient", () => {
+    type Info = { origin?: string; secure: boolean; req: { url: string; headers: Record<string, string>; socket: { encrypted: boolean; destroy(): void }; destroy(): void } };
+    type Done = (accept: boolean, status?: number) => void;
+    function checked(verifyClient: unknown) {
+      const seen: string[] = [];
+      return {
+        seen,
+        h: track(drive(js<WsServer, string>({
+          runtime: builtins(),
+          start: () => {
+            const wss = new WsServer({ port: 8080, path: "/feed", verifyClient });
+            wss.on("connection", (s: WsSocket) => {
+              seen.push("connection");
+              s.send("private");
+            });
+            return wss;
+          },
+          act: (wss, action) => {
+            if (action === "close") wss.close();
+            return wss.clients.size;
+          },
+        }), "server")),
+      };
+    }
+    const attempt = (path = "/feed?q=1", id = "c/0") => ws.open(id, "c", "server", `wss://server.tear.test${path}`, ["v2"]);
+    const accepted = [{ kind: "ws-accept", protocol: "v2" }, { kind: "ws-message", body: { text: "private" } }];
+
+    test("sync verifier gets the upgrade request, is called only on the matching path, and controls all payload", async () => {
+      const infos: Info[] = [];
+      const { h, seen } = checked((info: Info) => {
+        infos.push(info);
+        return info.req.url === "/feed?q=allow";
+      });
+      ok(await h.open());
+      expect(json(ok(await h.deliver(attempt("/wrong"))).out)).toMatchObject([{ kind: "reset" }]);
+      expect(infos).toHaveLength(0);
+      expect(json(ok(await h.deliver(attempt())).out)).toMatchObject([{ kind: "reset", reason: "server refused the upgrade (401)" }]);
+      expect(seen).toEqual([]);
+      expect(ok(await h.act("count")).result).toBe(0);
+      expect(infos[0]).toMatchObject({ secure: true, req: { url: "/feed?q=1", headers: { host: "server.tear.test", upgrade: "websocket", "sec-websocket-protocol": "v2" }, socket: { encrypted: true } } });
+      expect(infos[0]!.origin).toBeUndefined();
+      expect(infos[0]!.req.headers.authorization).toBeUndefined();
+      expect(json(ok(await h.deliver(attempt("/feed?q=allow", "c/1"))).out)).toMatchObject(accepted);
+      expect(ok(await h.act("count")).result).toBe(1);
+      expect(seen).toEqual(["connection"]);
+    });
+
+    test("callback verdict goes through a virtual timer, once; denial cannot become an acceptance", async () => {
+      const { h, seen } = checked((info: Info, done: Done) => {
+        setTimeout(() => {
+          done(info.req.url.endsWith("allow"), 403);
+          done(true);
+        }, 10);
+      });
+      ok(await h.open());
+      expect(json(ok(await h.deliver(attempt())).out)).toEqual([]);
+      expect(seen).toEqual([]);
+      expect(json(ok(await h.timers(h.now + 10_000_000n)).out)).toMatchObject([{ kind: "reset", reason: "server refused the upgrade (403)" }]);
+      expect(seen).toEqual([]);
+      expect(json(ok(await h.deliver(attempt("/feed?allow", "c/1"))).out)).toEqual([]);
+      expect(json(ok(await h.timers(h.now + 10_000_000n)).out)).toMatchObject(accepted);
+      expect(seen).toEqual(["connection"]);
+    });
+
+    test("a verifier can wait on a fake service without exposing a socket or payload", async () => {
+      const { h, seen } = checked((_info: Info, done: Done) => {
+        void fetch("http://llm.tear.test/verify").then(res => done(res.ok, 403));
+      });
+      ok(await h.open());
+      const first = json(ok(await h.deliver(attempt())).out);
+      expect(first).toMatchObject([{ kind: "request", url: "http://llm.tear.test/verify" }]);
+      expect(seen).toEqual([]);
+      const denied = ok(await h.deliver(msg.response(first[0].conn, "llm", "server", "denied", 403)));
+      expect(json(denied.out)).toMatchObject([{ conn: "c/0", kind: "reset" }]);
+      expect(seen).toEqual([]);
+      const next = json(ok(await h.deliver(attempt("/feed", "c/1"))).out);
+      expect(next).toMatchObject([{ kind: "request", url: "http://llm.tear.test/verify" }]);
+      const allowed = ok(await h.deliver(msg.response(next[0].conn, "llm", "server", "allowed", 200)));
+      expect(json(allowed.out)).toMatchObject(accepted);
+      expect(seen).toEqual(["connection"]);
+    });
+
+    test("peer reset and reused connection name suppress an old callback; closing the server rejects pending verification", async () => {
+      const callbacks: Done[] = [];
+      const { h, seen } = checked((_info: Info, done: Done) => {
+        callbacks.push(done);
+        setTimeout(() => callbacks.shift()!(true), 10);
+      });
+      ok(await h.open());
+      expect(json(ok(await h.deliver(attempt())).out)).toEqual([]);
+      ok(await h.deliver(ws.reset("c/0", "c", "server")));
+      ok(await h.timers(h.now + 5_000_000n));
+      expect(json(ok(await h.deliver(attempt())).out)).toEqual([]);
+      expect(json(ok(await h.timers(h.now + 5_000_000n)).out)).toEqual([]);
+      expect(seen).toEqual([]);
+      expect(json(ok(await h.act("close")).out)).toMatchObject([{ kind: "reset", reason: "server closed during verification" }]);
+      expect(json(ok(await h.timers(h.now + 5_000_000n)).out)).toEqual([]);
+      expect(seen).toEqual([]);
+    });
+
+    test("verifier throws even after synchronously calling done: the node fails without opening", async () => {
+      const { h, seen } = checked((_info: Info, done: Done) => {
+        done(true);
+        throw new Error("verifier failed");
+      });
+      ok(await h.open());
+      const result = failed(await h.deliver(attempt()));
+      expect(result.error.message).toContain("verifier failed");
+      expect(json(result.out)).toEqual([]);
+      expect(seen).toEqual([]);
+    });
+
+    test("async callback rejection before a verdict fails the node", async () => {
+      const { h, seen } = checked(async (_info: Info, _done: Done) => {
+        await Promise.resolve();
+        throw new Error("async verifier failed");
+      });
+      ok(await h.open());
+      const result = failed(await h.deliver(attempt()));
+      expect(result.error.message).toContain("async verifier failed");
+      expect(json(result.out)).toEqual([]);
+      expect(seen).toEqual([]);
+    });
+
+    test("a returned promise rejection after denial still fails the node", async () => {
+      const { h, seen } = checked(async (_info: Info, done: Done) => {
+        done(false);
+        await Promise.resolve();
+        throw new Error("late verifier failure");
+      });
+      ok(await h.open());
+      const result = failed(await h.deliver(attempt()));
+      expect(result.error.message).toContain("late verifier failure");
+      expect(json(result.out)).toMatchObject([{ kind: "reset" }]);
+      expect(seen).toEqual([]);
+    });
+
+    test("async callback verdict is not delayed by unrelated pending work", async () => {
+      const { h, seen } = checked(async (_info: Info, done: Done) => {
+        await Promise.resolve();
+        done(true);
+        await new Promise(() => {});
+      });
+      ok(await h.open());
+      expect(json(ok(await h.deliver(attempt())).out)).toMatchObject(accepted);
+      expect(seen).toEqual(["connection"]);
+    });
+
+    for (const target of ["req", "socket"] as const) {
+      test(`destroying the ${target} during verification cannot accept even when the verifier returns true`, async () => {
+        const { h, seen } = checked((info: Info) => {
+          (target === "req" ? info.req : info.req.socket).destroy();
+          return true;
+        });
+        ok(await h.open());
+        expect(json(ok(await h.deliver(attempt())).out)).toMatchObject([{ kind: "reset" }]);
+        expect(seen).toEqual([]);
+      });
+    }
+
+    test("promise-returning single-argument verifier is explicitly unsupported rather than accepted truthily", async () => {
+      const { h, seen } = checked(async (_info: Info) => false);
+      ok(await h.open());
+      const result = failed(await h.deliver(attempt()));
+      expect(result.error.kind).toBe("unhooked-traffic");
+      expect(json(result.out)).toEqual([]);
+      expect(seen).toEqual([]);
+    });
+  });
+
+  describe("unsupported connection checks are refused, not skipped", () => {
     const refused = (what: string) => `server: ws WebSocketServer to server's ${what} `;
     /** A server whose `start` runs `setup`; an act runs what `setup` returned and swallows what it throws. */
     const serving = (setup: () => unknown) =>
@@ -782,10 +952,10 @@ describe("the ws package, shimmed", () => {
       );
     const connect = (h: ReturnType<typeof drive>) => h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/"));
 
-    test("verifyClient fails the node as soon as it's set, though the app caught the error", async () => {
+    test("non-function verifyClient fails the node as soon as it's set, though the app caught the error", async () => {
       const h = serving(() => {
         try {
-          new WsServer({ port: 8080, verifyClient: () => false });
+          new WsServer({ port: 8080, verifyClient: true });
         } catch {}
       });
       const { error } = failed(await h.open());
@@ -801,7 +971,7 @@ describe("the ws package, shimmed", () => {
       });
     }
 
-    test("a connection for a noServer server fails the node, which still serves plain requests", async () => {
+    test("a noServer server runs the HTTP upgrade listener instead of emitting connection automatically", async () => {
       const seen: string[] = [];
       const h = serving(() => {
         const wss = new WsServer({ noServer: true });
@@ -813,23 +983,25 @@ describe("the ws package, shimmed", () => {
       ok(await h.open());
       const plain = ok(await h.deliver(msg.request("c/1", "c", "server", "GET", "http://server.tear.test/")));
       expect(json(plain.out)).toMatchObject([{ kind: "response", status: 200, body: { text: "plain" } }]);
-      const { error, out } = failed(await connect(h));
-      expect(error.kind).toBe("unhooked-traffic");
-      expect(error.message).toStartWith(refused("upgrade listener"));
-      expect(json(out)).toEqual([]);
-      expect(seen).toEqual([]);
+      expect(failed(await connect(h)).error.kind).toBe("unhooked-traffic");
+      expect(seen).toEqual(["upgrade"]);
     });
 
-    for (const [what, listener] of [
-      ["and no WebSocketServer", () => {}],
-      ["that would make its WebSocketServer later", () => new WsServer({ noServer: true }).handleUpgrade()],
-    ] as const) {
-      test(`a plain server with an upgrade listener ${what} isn't refused: the connection is reset, as nothing accepts it`, async () => {
-        const h = serving(() => http.createServer().on("upgrade", listener).listen(8080));
-        ok(await h.open());
-        expect(json(ok(await connect(h)).out)).toEqual([{ conn: "c/0", from: "server", to: "c", kind: "reset", reason: "server serves no WebSockets" }]);
-      });
-    }
+    test("a plain server runs its upgrade listener and resets if nothing accepts it", async () => {
+      const seen: string[] = [];
+      const h = serving(() => http.createServer().on("upgrade", () => seen.push("upgrade")).listen(8080));
+      ok(await h.open());
+      expect(json(ok(await connect(h)).out)).toMatchObject([{ kind: "reset" }]);
+      expect(seen).toEqual(["upgrade"]);
+    });
+
+    test("a handleUpgrade call without the current request, socket and head remains refused", async () => {
+      const h = serving(() => http.createServer().on("upgrade", () => {
+        new WsServer({ noServer: true }).handleUpgrade();
+      }).listen(8080));
+      ok(await h.open());
+      expect(failed(await connect(h)).error.kind).toBe("unhooked-traffic");
+    });
 
     for (const [when, add] of [
       ["before", (server: http.Server, check: () => void) => [server.on("upgrade", check), new WsServer({ server })]],
