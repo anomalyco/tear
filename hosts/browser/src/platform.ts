@@ -156,10 +156,13 @@ const ACT_TIMEOUT_MS = 30_000;
 const REPORT_TIMEOUT_MS = 10_000;
 const SETTLE_ROUNDS = 20;
 const GONE_WAIT_MS = 1_000;
+const NAVIGATION_WAIT_MS = 2_000;
 const MAX_RAF_STEPS = 64;
 const MAX_VIRTUAL_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
 const NS_PER_MS = 1_000_000n;
 
+/** Whether a due timer is still held; "navigating" while a document may still leave or stay. */
+type MoreHeld = boolean | "navigating";
 type ShimGlobal = {
   __tear?: {
     settled(): Promise<Settled>;
@@ -168,7 +171,7 @@ type ShimGlobal = {
     pinned?(): string | null;
     state(from: number, fromTimer?: number, fromRaf?: number): PageState;
     setCeiling(ms: number, inAct: boolean): void;
-    flushHeld(targetMs: number): boolean | Promise<boolean>;
+    flushHeld(targetMs: number): MoreHeld | Promise<MoreHeld>;
     cancelTimerNavigation(url: string): void;
     hasObservers?(): boolean;
     needsAnimFrame?(): boolean;
@@ -229,6 +232,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private cdp: CDPSession | null = null;
   private readonly popupCdps = new Map<Page, CDPSession>();
   private readonly popupInits = new Set<Promise<void>>();
+  /** When to stop waiting for pending navigations. */
+  private navigationDeadline: number | null = null;
   private baseFrameTicksMs = 1000;
   /** tear's virtual clock in ms (never drifts from T). */
   private virtualMs = 0;
@@ -805,6 +810,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.clockUnpinned = null;
     this.subframeDocChains = new WeakMap();
     this.heldFrames.clear();
+    this.navigationDeadline = null;
     this.frameNavGen.clear();
     for (const waiters of this.heldWaiters.values()) {
       for (const wake of waiters) wake();
@@ -947,13 +953,22 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const page = this.pageRef;
     if (page === null) return;
     const flush = (m: number) => (globalThis as unknown as ShimGlobal).__tear?.flushHeld(m);
+    let gaveUp = false;
     for (const frame of [page.mainFrame(), ...(await this.otherFrames())]) {
       // Each batch shares a deadline and realm. The shim stops if that document is navigating.
-      let more: boolean | null;
+      let more: MoreHeld | null;
       do {
         more = await this.inFrame(frame, flush, targetMs);
+        if (more === "navigating") {
+          // Chromium commits or cancels a navigation in real time. Later stops must not overtake it.
+          this.navigationDeadline ??= Date.now() + NAVIGATION_WAIT_MS;
+          gaveUp = Date.now() > this.navigationDeadline;
+          if (gaveUp) break;
+          await realDelay(2);
+        }
       } while (more);
     }
+    if (!gaveUp) this.navigationDeadline = null;
   }
 
   /** Configures CDP emulation overrides, VirtualTime, and initial clock pin for newly opened popups (including noopener / target=_blank). */

@@ -1651,7 +1651,7 @@
   function flushHeld(targetMs) {
     allowedMs = targetMs; inAct = false;
     const timer = readyHeldTimer(targetMs);
-    if (timer === null) return false;
+    if (timer === null) return moreHeld(targetMs);
     const { realm, due } = timer;
     // Without a way to see the document leave, release one timer per evaluation.
     if (realm.canBatch()) {
@@ -1663,7 +1663,15 @@
       if (count > 1) return flushHeldBatch(realm, due, count, targetMs);
     }
     realm.release(timer, targetMs);
-    return readyHeldTimer(targetMs) !== null;
+    return moreHeld(targetMs);
+  }
+
+  // Whether a due timer is still held, or "navigating" until the document leaves or stays:
+  // a navigation decides how the next timers run, even when none is due yet.
+  function moreHeld(targetMs) {
+    const timer = oldestHeldTimer();
+    const due = timer !== null && timer.due <= targetMs;
+    return (due ? timer.realm.navigating() : timerNavigationPending()) ? "navigating" : due;
   }
 
   function readyHeldTimer(targetMs) {
@@ -1690,11 +1698,11 @@
             realm.release(timer, targetMs);
           } else {
             stopTimerBatch.call(event);
-            resolve(timer !== null);
+            resolve(moreHeld(targetMs));
           }
         });
       }
-      addReaderListener.call(reader, "loadend", () => resolve(readyHeldTimer(targetMs) !== null));
+      addReaderListener.call(reader, "loadend", () => resolve(moreHeld(targetMs)));
       readTimerBatch.call(reader, emptyTimerBlob);
     });
   }

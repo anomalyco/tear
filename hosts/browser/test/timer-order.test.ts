@@ -39,6 +39,10 @@ const host = browser<void, string, string[]>({
   start: async (page) => {
     await page.route("**/no-content", (route) => route.fulfill({ status: 204 }));
     await page.route("**/zip", (route) => route.fulfill({ status: 200, contentType: "application/zip", body: "PK" }));
+    await page.route("**/slow-zip", async (route) => {
+      await Bun.sleep(10);
+      await route.fulfill({ status: 200, contentType: "application/zip", body: "PK" });
+    });
   },
   act: async (page, code) => {
     if (code === RELOAD) await page.reload();
@@ -65,6 +69,13 @@ async function fire(older: string, newer: string, acts: number, setup: readonly 
     await h.close();
   }
 }
+
+const FRAME = `new Promise((resolve) => {
+  const frame = document.createElement("iframe");
+  frame.src = "/child.html";
+  frame.onload = () => { window.frame = frame.contentWindow; resolve(); };
+  document.body.append(frame);
+})`;
 
 async function expectPairs(pairs: readonly (readonly [older: string, newer: string])[], acts: number, setup?: readonly string[]) {
   // Give each pair its own deadline so the test checks the tie without depending on
@@ -200,12 +211,7 @@ describe("timers due in the same millisecond", () => {
 
   for (const [where, setup] of [
     ["the page", null],
-    ["a same-origin frame", `new Promise((resolve) => {
-      const frame = document.createElement("iframe");
-      frame.src = "/child.html";
-      frame.onload = () => { window.frame = frame.contentWindow; resolve(); };
-      document.body.append(frame);
-    })`],
+    ["a same-origin frame", FRAME],
   ] as const) {
     for (const [navigate, action] of [
       ["mailto: link click", `const a = document.createElement("a"); a.href = "mailto:a@b.c"; a.click();`],
@@ -233,6 +239,32 @@ describe("timers due in the same millisecond", () => {
       }, 60_000);
     }
   }
+
+  for (const url of ["data:application/zip,x", "/zip"]) {
+    test(`a frame waits for timers held by a navigation to ${url}`, async () => {
+      for (let run = 0; run < 15; run++) {
+        const { log } = await fire(`
+          requestAnimationFrame(() => log.push("frame"));
+          setTimeout(() => { log.push("navigate"); location.href = "${url}"; }, 16);
+          setTimeout(() => log.push("timer"), 16);
+        `, "0", 0);
+        expect(log).toEqual(["navigate", "timer", "frame"]);
+      }
+    }, 60_000);
+  }
+
+  test("a later timer waits for a frame's slow download to start", async () => {
+    for (let run = 0; run < 15; run++) {
+      const { log } = await fire(`frame.eval(\`
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => parent.log.push("message");
+        setTimeout(() => { location.href = "/slow-zip"; }, 16);
+        setTimeout(() => { parent.log.push("first"); channel.port2.postMessage(0); }, 17);
+        setTimeout(() => parent.log.push("second"), 17);
+      \`)`, "0", 0, [FRAME]);
+      expect(log).toEqual(["first", "message", "second"]);
+    }
+  }, 60_000);
 
   test("a native fetch started by a held callback completes after the batch", async () => {
     const expected = Array.from({ length: 200 }, (_, i) => `timer ${i}`);
