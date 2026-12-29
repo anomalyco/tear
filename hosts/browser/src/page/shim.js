@@ -23,6 +23,7 @@
   const RealDate = W.Date, OrigDateNow = RealDate.now.bind(RealDate), RealURL = W.URL, RealURLSearchParams = W.URLSearchParams, RealBlob = W.Blob, RealFile = W.File;
   const wellFormed = Function.prototype.call.bind(String.prototype.toWellFormed);
   const rawUspToString = Function.prototype.call.bind(RealURLSearchParams.prototype.toString);
+  const uspText = (body) => { try { return wellFormed(rawUspToString(body)); } catch { return wellFormed(String(body.toString())); } };
   const RealHeaders = W.Headers, RealRequest = W.Request, RealResponse = W.Response, RealXHR = W.XMLHttpRequest;
   const RealReadableStream = W.ReadableStream, rawFetch = W.fetch.bind(W), rawSetTimeout = W.setTimeout.bind(W), enc = new TextEncoder(), dec = new TextDecoder();
   const objTag = (v) => Object.prototype.toString.call(v);
@@ -1944,7 +1945,7 @@
       return { body: { bytes: b64Of(new Uint8Array(await f.blob.arrayBuffer())) }, headers: h };
     }
     if (typeof body === "string") return { body: { text: wellFormed(body) }, headers };
-    if (isCrossURLSearchParams(body)) return { body: { text: wellFormed(body instanceof RealURLSearchParams ? rawUspToString(body) : String(body.toString())) }, headers };
+    if (isCrossURLSearchParams(body)) return { body: { text: uspText(body) }, headers };
     if (isCrossBlob(body)) return { body: { bytes: b64Of(new Uint8Array(await body.arrayBuffer())) }, headers };
     if (isCrossArrayBuffer(body)) return { body: { bytes: b64Of(new Uint8Array(body)) }, headers };
     if (ArrayBuffer.isView(body)) return { body: { bytes: b64Of(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)) }, headers };
@@ -2043,7 +2044,7 @@
   };
   /** The content type and size of a request body, as `[type, bytes]`; a type is only sent if the page set none. */
   const bodyInfo = (body) => {
-    if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(body.toString()).length];
+    if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(uspText(body)).length];
     if (isCrossBlob(body)) return [body.type, body.size];
     if (isCrossArrayBuffer(body) || ArrayBuffer.isView(body)) return ["", body.byteLength];
     if (isCrossReadableStream(body)) return ["", 0];

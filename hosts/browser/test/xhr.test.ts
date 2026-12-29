@@ -234,6 +234,10 @@ describe("requests", () => {
     const post = `const x = new XMLHttpRequest(); x.open('POST', S + '/p'); ${watch} x.send('hello');`;
     expect(await run(post)).toEqual(["loadstart 0/5", "progress 5/5", "load 5/5", "loadend 5/5"]);
     expect(await run(`${post} x.abort();`)).toEqual(["loadstart 0/5", "abort 0/0", "loadend 0/0"]);
+    const patchedUsp = `const u = new URLSearchParams({ a: 'b' }); u.toString = () => '1234567890'; const x = new XMLHttpRequest(); x.open('POST', S + '/p'); ${watch} x.send(u);`;
+    expect(await run(patchedUsp, async (h) => expect((h.sent[0] as unknown as { body: unknown }).body).toEqual({ text: "a=b" }))).toEqual(["loadstart 0/3", "progress 3/3", "load 3/3", "loadend 3/3"]);
+    const crossFrameUsp = `const f = document.createElement('iframe'); document.body.appendChild(f); const u = new f.contentWindow.URLSearchParams({ a: 'b' }); u.toString = () => '1234567890'; const x = new XMLHttpRequest(); x.open('POST', S + '/p'); ${watch} x.send(u);`;
+    expect(await run(crossFrameUsp, async (h) => expect((h.sent[0] as unknown as { body: unknown }).body).toEqual({ text: "a=b" }))).toEqual(["loadstart 0/3", "progress 3/3", "load 3/3", "loadend 3/3"]);
   });
 
   test("abort() inside an upload's progress ends the upload before the request", async () => {

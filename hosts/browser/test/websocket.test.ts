@@ -44,12 +44,15 @@ describe("new WebSocket()", () => {
   });
 
   test("invalid subprotocol with a lone surrogate throws cleanly without breaking protocol encoding", async () => {
+    const log = await run("try { new WebSocket(URL_, ['\\ud800']); } catch (e) { log.push(e.name, e.message.isWellFormed()); }", async (h) => expect(h.sent).toEqual([]));
+    expect(log).toEqual(["SyntaxError", true]);
     const h = harness(host());
     await h.open();
-    const r = await h.act("new WebSocket(URL_, ['\\ud800']);");
+    const opened = await h.act("window.ws = new WebSocket(URL_); ws.onopen = () => { new WebSocket(URL_, ['\\ud800']); };");
+    expect(opened.ok).toBe(true);
+    const r = await h.deliverRaw({ conn: "web/0", kind: "ws-accept", protocol: null });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error.message).toContain("\uFFFD");
-    expect(h.sent).toEqual([]);
     await h.close();
   });
 
