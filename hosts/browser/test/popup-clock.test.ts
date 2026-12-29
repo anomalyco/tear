@@ -1,6 +1,7 @@
 /**
  * A same-origin popup shares its opener's virtual clock, so the host advances one session at a
- * time. The tests watch the clock commands the host sends over CDP.
+ * time, and skips a popup that has already moved with another window. The tests watch the clock
+ * commands the host sends over CDP.
  */
 import { afterAll, expect, test } from "bun:test";
 import type { Page } from "playwright-core";
@@ -13,6 +14,8 @@ type Session = { once(event: string, fn: () => void): void; send(method: string,
 const clock = {
   stepping: new Set<Session>(),
   overlaps: 0,
+  /** Steps told to go on after another window paused their clock. */
+  resumes: 0,
   last: null as Session | null,
   dropFrom: null as Session | null,
   /** What each window shows when a step starts, once a test sets it. */
@@ -31,7 +34,11 @@ const SAY = `window.say = (label) => log.push(label + "@" + (Date.now() - ${Numb
 const host = browser<void, string, string[]>({
   files: {
     "index.html": `<!doctype html><script>window.log = []; ${SAY}</script>`,
-    "child.html": `<!doctype html><script>window.log = opener.log; ${SAY}</script>`,
+    "child.html": `<!doctype html><script>window.log = opener?.log; ${SAY}</script>`,
+    "late.html": `<!doctype html><script>window.log = opener.log; ${SAY} onload = () => say("load"); setTimeout(() => say("timer"), 0);</script>`,
+    "reload.html": `<!doctype html><script>window.log = opener.log; ${SAY} say("doc"); onload = () => say("load");
+      if (!sessionStorage.reloaded) { sessionStorage.reloaded = 1; setTimeout(() => location.reload(), 7); }</script>`,
+    "own.html": `<!doctype html><script>localStorage.opened = Date.now() - ${Number(EPOCH / MS)};</script>`,
   },
   start: async (page) => {
     trialPage = page;
@@ -42,6 +49,7 @@ const host = browser<void, string, string[]>({
     restore = () => { proto.send = send; };
     proto.send = async function (this: Session, method, params) {
       if (method !== "Emulation.setVirtualTimePolicy") return send.call(this, method, params);
+      if (params?.policy === "advance" && params.budget === undefined) clock.resumes += 1;
       if (clock.stepping.size > 0) clock.overlaps += 1;
       if (params?.budget === undefined) return send.call(this, method, params);
       clock.last = this;
@@ -59,7 +67,11 @@ const host = browser<void, string, string[]>({
     };
     await cdp.detach();
   },
-  act: (page, code) => page.evaluate((c) => (0, eval)(c) as unknown, code),
+  act: async (page, code) => {
+    const popup = code === OPEN_NOOPENER ? page.context().waitForEvent("page") : null;
+    await page.evaluate((c) => (0, eval)(c) as unknown, code);
+    await (await popup)?.waitForLoadState();
+  },
   observe: (page) => page.evaluate(() => (globalThis as unknown as { log: string[] }).log),
 });
 
@@ -67,6 +79,8 @@ const OPEN = `new Promise((resolve) => {
   window.popup = open("/child.html");
   popup.addEventListener("load", () => resolve(), { once: true });
 })`;
+
+const OPEN_NOOPENER = `void open("/child.html", "_blank", "noopener")`;
 
 test("a page and its popups advance one at a time, and every timer fires on time", async () => {
   const h = harness(host);
@@ -87,28 +101,105 @@ test("a page and its popups advance one at a time, and every timer fires on time
   }
 }, 60_000);
 
-test("every window shows the new time before a popup advances", async () => {
+for (const [name, open, shown] of [
+  ["a popup that shares the page's clock isn't stepped again", OPEN, [[0, 0]]],
+  ["a popup with its own clock steps after every window shows the new time", OPEN_NOOPENER, [[0, 0], [10, 10]]],
+] as const) {
+  test(name, async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(open));
+      ok(await h.act("setTimeout(() => {}, 10); 0"));
+      clock.shown = [];
+      await h.timers(EPOCH + 10n * MS);
+      expect(clock.shown).toEqual(shown.map((times) => [...times]));
+    } finally {
+      clock.shown = null;
+      await h.close();
+    }
+  }, 60_000);
+}
+
+test("a popup that navigates itself loads at the time it left", async () => {
+  for (let run = 0; run < 15; run++) {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(OPEN));
+      ok(await h.act(`popup.eval('setTimeout(() => { location = "/late.html"; }, 7)'); 0`));
+      await h.timers(EPOCH + 20n * MS);
+      expect(await h.observe<string[]>()).toEqual(["load@7", "timer@7"]);
+    } finally {
+      await h.close();
+    }
+  }
+}, 60_000);
+
+for (const [name, timer, log] of [
+  ["another stop follows", `setTimeout(() => say("page"), 9);`, ["doc@0", "load@0", "doc@7", "load@7", "page@9"]],
+  ["no stop follows", "", ["doc@0", "load@0", "doc@7", "load@7"]],
+] as const) {
+  test(`a popup that reloads itself starts at the time it left when ${name}`, async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(OPEN.replace("/child.html", "/reload.html")));
+      ok(await h.act(`${timer} 0`));
+      await h.timers(EPOCH + 10n * MS);
+      await h.timers(EPOCH + 20n * MS);
+      expect(await h.observe<string[]>()).toEqual([...log]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+}
+
+test("a popup that only changes its URL doesn't resume the clock", async () => {
   const h = harness(host);
   await h.open();
   try {
     ok(await h.act(OPEN));
-    ok(await h.act("setTimeout(() => {}, 10); 0"));
-    clock.shown = [];
-    await h.timers(EPOCH + 10n * MS);
-    expect(clock.shown).toEqual([[0, 0], [10, 10]]);
+    ok(await h.act(`for (let i = 1; i <= 40; i++) setTimeout(() => {
+      popup.history.replaceState(null, "", "?" + i);
+      for (let n = 0; n < 3e6; n++) Math.sqrt(n); // Keeps the step running for a while.
+    }, i * 2); 0`));
+    clock.resumes = 0;
+    await h.timers(EPOCH + 80n * MS);
+    expect(clock.resumes).toBe(0);
   } finally {
-    clock.shown = null;
     await h.close();
   }
+}, 60_000);
+
+// Chromium can create the popup before the host hears of it, so a few can still start at the old time.
+test("noopener popups opened during a step rarely start at the old time", async () => {
+  let old = 0;
+  for (let run = 0; run < 15; run++) {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(OPEN));
+      ok(await h.act(`setTimeout(() => open("/own.html", "_blank", "noopener"), 10); 0`));
+      await h.timers(EPOCH + 20n * MS);
+      ok(await h.act(`log.push(localStorage.opened ?? "not yet")`));
+      if ((await h.observe<string[]>())[0] === "0") old += 1;
+    } finally {
+      await h.close();
+    }
+  }
+  expect(old).toBeLessThan(6);
 }, 60_000);
 
 test("a step that never ends fails the turn and names the popup", async () => {
   const h = harness(host);
   await h.open();
   try {
-    ok(await h.act(OPEN));
+    ok(await h.act(OPEN_NOOPENER));
+    await h.timers(EPOCH + 5n * MS);
     clock.dropFrom = clock.last; // The popup's session: it steps after the page's.
-    await expect(h.timers(EPOCH + 10n * MS)).rejects.toThrow("the clock of the popup http://web.tear.localhost/child.html didn't advance by 10 ms");
+    const error = await h.timers(EPOCH + 10n * MS).then(() => null, String);
+    expect(error).toContain("the clock of the popup http://web.tear.localhost/child.html didn't advance by 5 ms");
   } finally {
     clock.dropFrom = null;
     await h.close();

@@ -1528,6 +1528,8 @@
       (parsedBody != null && W.document.body === parsedBody),
   };
   let heldOrder = null;
+  let markedRawMs = Infinity;
+  const documentSettled = () => W.document.readyState === "complete" && !timerNavigationPending();
   const timerNavigation = W.navigation;
   let departingNavigation = null, departures = 0;
   // Other schemes, such as mailto:, normally leave the document in place, and no event says so.
@@ -3709,6 +3711,11 @@
         unpinBaseRawMs = rawNow;
       }
     },
+    markClock() { markedRawMs = OrigDateNow(); },
+    // Whether Blink's clock moved since the mark. False in a document that is loading or leaving:
+    // it needs steps of its own to get there.
+    clockMoved: () => OrigDateNow() > markedRawMs && documentSettled(),
+    documentSettled,
     pinned() { return pinnedNs === null ? null : pinnedNs.toString(); },
     clockState() { return { pinned: pinnedNs === null ? null : pinnedNs.toString(), unpinBaseVirtualMs, unpinBaseRawMs }; },
     advanceUnpinFloor,
