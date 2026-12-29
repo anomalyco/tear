@@ -1366,15 +1366,8 @@ pub async fn shrink_streams<T>(
             value = v;
         }
     }
-    let mut orig_max_at: std::collections::HashMap<(usize, String), u32> =
+    let mut phase3_max_at: std::collections::HashMap<(usize, String), u32> =
         std::collections::HashMap::new();
-    for (i, f) in best.steps.iter().enumerate() {
-        for s in &f.streams {
-            if let Some(m) = s.decisions.iter().map(|d| d.at).max() {
-                orig_max_at.insert((i, s.stream.clone()), m);
-            }
-        }
-    }
     // Run Phases 1-3 across every stream level before spending leftover budget on Phase 4 tail
     // probes (> MAX_SINGLE_POINTS), so one long stream cannot starve later stream levels.
     let mut tail_round = false;
@@ -1410,7 +1403,7 @@ pub async fn shrink_streams<T>(
                             .map(|d| d.at)
                             .max()
                             .unwrap_or(0);
-                        cur.max(orig_max_at.get(&(*i, s.clone())).copied().unwrap_or(0))
+                        cur.max(phase3_max_at.get(&(*i, s.clone())).copied().unwrap_or(0))
                     })
                     .collect();
                 if !lists.iter().any(|l| l.len() > 1) {
@@ -1419,7 +1412,13 @@ pub async fn shrink_streams<T>(
                 }
                 ShrinkPass::TailOnly(horizons)
             } else {
-                ShrinkPass::Main
+                let carried = (!phase3_max_at.is_empty()).then(|| {
+                    layout
+                        .iter()
+                        .map(|(i, s)| phase3_max_at.get(&(*i, s.clone())).copied().unwrap_or(0))
+                        .collect()
+                });
+                ShrinkPass::Main(carried)
             };
             let read = |t: &StatefulTape| -> Vec<Vec<ReplayDecision>> {
                 layout
@@ -1432,7 +1431,7 @@ pub async fn shrink_streams<T>(
                     .collect()
             };
             let mut truncated = false;
-            let (_, spent) = shrink_lists_pass(
+            let (_, spent, horizons) = shrink_lists_pass(
                 lists,
                 max_trials - trials,
                 pass,
@@ -1462,9 +1461,17 @@ pub async fn shrink_streams<T>(
             )
             .await;
             trials += spent;
+            if !tail_round {
+                if let Some(h) = horizons {
+                    for ((i, s), m) in layout.iter().zip(h) {
+                        phase3_max_at.insert((*i, s.clone()), m);
+                    }
+                }
+            }
             if truncated {
                 if tail_round {
                     // A tail probe truncated the tape: let all levels re-run their cheap passes.
+                    phase3_max_at.clear();
                     tail_round = false;
                     continue 'rounds;
                 }

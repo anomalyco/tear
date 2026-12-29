@@ -1121,3 +1121,56 @@ fn tail_probes_on_an_earlier_stream_level_do_not_starve_a_later_stream_level() {
     assert_eq!(rt_at, [5]);
     assert!(trials <= 250);
 }
+
+#[test]
+fn shrink_streams_does_not_probe_past_cap_after_phase1_drops_late_deviations() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let run_case = |start: Vec<ReplayDecision>| {
+        let mut step = frame(vec![]);
+        step.streams.clear();
+        step.set_stream("node:app", start);
+        let tape = StatefulTape {
+            steps: vec![step],
+            ..StatefulTape::default()
+        };
+        let mut probed_past_cap = false;
+        let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+            tape,
+            (),
+            1000,
+            async |cand: &StatefulTape| {
+                let rt = cand.steps[0].stream("node:app");
+                if rt.len() == 1 && rt[0].at > 128 {
+                    probed_past_cap = true;
+                }
+                let ok = rt.iter().any(|d| d.at == 2) && rt.iter().any(|d| d.at == 5);
+                ok.then_some((cand.clone(), ()))
+            },
+        ));
+        let at: Vec<u32> = best.steps[0]
+            .stream("node:app")
+            .iter()
+            .map(|d| d.at)
+            .collect();
+        (at, trials, probed_past_cap)
+    };
+
+    let (at, trials, probed) = run_case(vec![dec(2), dec(5), dec(500)]);
+    assert_eq!(at, [2, 5]);
+    assert!(!probed, "Phase 4 probed past 128 after Phase 1 dropped 500");
+    assert_eq!(trials, 15);
+
+    let mut many = vec![dec(2), dec(5)];
+    for k in 0..200u32 {
+        many.push(dec(300 + k * 20));
+    }
+    let (at_many, trials_many, probed_many) = run_case(many);
+    assert_eq!(at_many, [2, 5]);
+    assert!(!probed_many);
+    assert!(trials_many <= 25, "spent {trials_many} trials");
+}
