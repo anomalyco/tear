@@ -48,7 +48,7 @@ use crate::labels::{
     CoverageOutcome, CoverageTracker, CoverageVerdict, LabelAggregate, LabelSummary,
 };
 use crate::schedule::{
-    shrink_lists_pass, ListResult, ScheduleKind, ScheduleSpec, ShrinkPass, StreamStrategy,
+    shrink_lists_pass, Horizon, ListResult, ScheduleKind, ScheduleSpec, ShrinkPass, StreamStrategy,
     PCT_POINTS_FLOOR,
 };
 use crate::tape::{
@@ -1366,7 +1366,7 @@ pub async fn shrink_streams<T>(
             value = v;
         }
     }
-    let mut phase3_max_at: std::collections::HashMap<(usize, String), u32> =
+    let mut phase3_max_at: std::collections::HashMap<(usize, String), Horizon> =
         std::collections::HashMap::new();
     // Run Phases 1-3 across every stream level before spending leftover budget on Phase 4 tail
     // probes (> MAX_SINGLE_POINTS), so one long stream cannot starve later stream levels.
@@ -1394,16 +1394,18 @@ pub async fn shrink_streams<T>(
                 .map(|(i, s)| best.steps[*i].stream(s).to_vec())
                 .collect();
             let pass = if tail_round {
-                let horizons: Vec<u32> = layout
+                let horizons: Vec<Horizon> = layout
                     .iter()
                     .map(|(i, s)| {
-                        let cur = best.steps[*i]
-                            .stream(s)
-                            .iter()
-                            .map(|d| d.at)
-                            .max()
-                            .unwrap_or(0);
-                        cur.max(phase3_max_at.get(&(*i, s.clone())).copied().unwrap_or(0))
+                        let list = best.steps[*i].stream(s);
+                        let stored = phase3_max_at
+                            .get(&(*i, s.clone()))
+                            .copied()
+                            .unwrap_or_default();
+                        Horizon {
+                            len: list.len(),
+                            max_at: stored.for_list(list),
+                        }
                     })
                     .collect();
                 if !lists.iter().any(|l| l.len() > 1) {
@@ -1415,7 +1417,12 @@ pub async fn shrink_streams<T>(
                 let carried = (!phase3_max_at.is_empty()).then(|| {
                     layout
                         .iter()
-                        .map(|(i, s)| phase3_max_at.get(&(*i, s.clone())).copied().unwrap_or(0))
+                        .map(|(i, s)| {
+                            phase3_max_at
+                                .get(&(*i, s.clone()))
+                                .copied()
+                                .unwrap_or_default()
+                        })
                         .collect()
                 });
                 ShrinkPass::Main(carried)
@@ -1463,12 +1470,13 @@ pub async fn shrink_streams<T>(
             trials += spent;
             if !tail_round {
                 if let Some(h) = horizons {
-                    for ((i, s), m) in layout.iter().zip(h) {
-                        phase3_max_at.insert((*i, s.clone()), m);
+                    for ((i, s), entry) in layout.iter().zip(h) {
+                        phase3_max_at.insert((*i, s.clone()), entry);
                     }
                 }
             }
             if truncated {
+                phase3_max_at.retain(|&(i, _), _| i < best.steps.len());
                 if tail_round {
                     // A tail probe truncated the tape: let all levels re-run their cheap passes.
                     phase3_max_at.clear();

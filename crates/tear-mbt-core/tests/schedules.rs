@@ -1174,3 +1174,133 @@ fn shrink_streams_does_not_probe_past_cap_after_phase1_drops_late_deviations() {
     assert!(!probed_many);
     assert!(trials_many <= 25, "spent {trials_many} trials");
 }
+
+#[test]
+fn shrink_streams_ignores_stale_carried_horizon_across_truncations() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:app", vec![dec(2), dec(5), dec(500)]);
+    let mut s1 = frame(vec![]);
+    s1.streams.clear();
+    s1.set_stream("node:app", vec![dec(1)]);
+    let mut s2 = frame(vec![]);
+    s2.streams.clear();
+    let mut s3 = frame(vec![]);
+    s3.streams.clear();
+    let tape = StatefulTape {
+        steps: vec![s0, s1, s2, s3],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:app");
+            let b = cand.steps[1].stream("node:app");
+            if a.len() == 1 && a[0].at > 128 {
+                probed_past_cap = true;
+            }
+            // Pass 1 reaches Phase 3 with a=[2, 5, 500], then shifting b from [1] to [0] truncates
+            // the tape to 3 steps. Pass 2 drops 500 in Phase 1 and truncates to 2 steps before
+            // Phase 3. Pass 3 must ignore the stale 500 horizon.
+            let ok = (b == [dec(1)] && a == [dec(2), dec(5), dec(500)])
+                || (b == [dec(0)] && (a == [dec(2), dec(5), dec(500)] || a == [dec(2), dec(5)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if b == [dec(0)] && a == [dec(2), dec(5)] && eff.steps.len() > 2 {
+                eff.steps.truncate(2);
+            } else if b == [dec(0)] && eff.steps.len() > 3 {
+                eff.steps.truncate(3);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let a: Vec<u32> = best.steps[0]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    let b: Vec<u32> = best.steps[1]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(best.steps.len(), 2);
+    assert_eq!(a, [2, 5]);
+    assert_eq!(b, [0]);
+    assert!(!probed_past_cap);
+    assert!(trials < 1000, "spent {trials} trials");
+}
+
+#[test]
+fn shrink_streams_post_detour_reclear_truncation_does_not_probe_dropped_horizon() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:app", vec![dec(0), dec(3)]);
+    let mut s1 = frame(vec![]);
+    s1.streams.clear();
+    s1.set_stream("node:app", vec![dec(2), dec(40), dec(500)]);
+    let mut s2 = frame(vec![]);
+    s2.streams.clear();
+    let tape = StatefulTape {
+        steps: vec![s0, s1, s2],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:app");
+            let b = cand.steps[1].stream("node:app");
+            if b.len() == 1 && b[0].at > 128 {
+                probed_past_cap = true;
+            }
+            // Phase 2 finds detour a=[1]; Phase 3 runs while b=[2, 40, 500]. In post-detour
+            // re-clear, dropping 500 from b also truncates the tape from 3 steps to 2, triggering
+            // LayoutChanged before the end of Stage::AfterPhase2Detour.
+            let ok = (a == [dec(0), dec(3)] && b == [dec(2), dec(40), dec(500)])
+                || (a == [dec(1)] && (b == [dec(2), dec(40), dec(500)] || b == [dec(2), dec(40)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if a == [dec(1)] && b == [dec(2), dec(40)] && eff.steps.len() > 2 {
+                eff.steps.truncate(2);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let a: Vec<u32> = best.steps[0]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    let b: Vec<u32> = best.steps[1]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(best.steps.len(), 2);
+    assert_eq!(a, [1]);
+    assert_eq!(b, [2, 40]);
+    assert!(!probed_past_cap);
+    assert!(trials < 1000, "spent {trials} trials");
+}
