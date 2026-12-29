@@ -277,7 +277,35 @@ describe("timers due in the same millisecond", () => {
       ok(await h.act(`setTimeout(() => { log.push("navigate"); location.href = "/zip"; }, 1);`));
       for (let i = 0; i < 40; i++) ok(await h.act("0")); // Until Chromium fires the timer and tear holds it.
       ok(await h.act(`Promise.resolve(__tear.flushHeld(Date.now() + 1)).then((more) => log.push(JSON.stringify(more)))`));
-      expect(await h.observe<string[]>()).toEqual(["navigate", '{"holding":null}']);
+      expect(await h.observe<string[]>()).toEqual(["navigate", expect.stringContaining('"holding":null')]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("each navigation gets its own wait after another one got stuck", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(`${FRAME}.then(() => { window.stuck = frame; frame.location.href = "/never"; })`));
+      ok(await h.act(FRAME));
+      await h.timers(EPOCH + 1n * MS);
+      await Bun.sleep(5_100); // Longer than any wait.
+      ok(await h.act(`frame.eval(\`
+        setTimeout(() => { parent.log.push("navigate"); location.href = "/slow-zip"; }, 5);
+        setTimeout(() => parent.log.push("timer"), 5);
+      \`); requestAnimationFrame(() => log.push("frame"));`));
+      await h.timers(EPOCH + 31n * MS);
+      // A navigation that replaces the stuck one.
+      ok(await h.act(`stuck.eval(\`
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => parent.log.push("message");
+        location.href = "/slow-zip";
+        setTimeout(() => { parent.log.push("first"); channel.port2.postMessage(0); }, 5);
+        setTimeout(() => parent.log.push("second"), 5);
+      \`)`));
+      await h.timers(EPOCH + 61n * MS);
+      expect(await h.observe<string[]>()).toEqual(["navigate", "timer", "frame", "first", "message", "second"]);
     } finally {
       await h.close();
     }

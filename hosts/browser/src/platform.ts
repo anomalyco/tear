@@ -162,8 +162,8 @@ const MAX_RAF_STEPS = 64;
 const MAX_VIRTUAL_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
 const NS_PER_MS = 1_000_000n;
 
-/** Whether a due timer is still held, or a pending navigation and the document whose due timer it holds. */
-type MoreHeld = boolean | { readonly holding: string | null };
+/** Whether a due timer is still held, or a pending navigation's id and the document whose due timer it holds. */
+type MoreHeld = boolean | { readonly navigation: string; readonly holding: string | null };
 type ShimGlobal = {
   __tear?: {
     settled(): Promise<Settled>;
@@ -233,8 +233,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private cdp: CDPSession | null = null;
   private readonly popupCdps = new Map<Page, CDPSession>();
   private readonly popupInits = new Set<Promise<void>>();
-  /** Since when each frame has had a pending navigation. */
-  private readonly navigatingSince = new Map<Frame, number>();
+  /** When the host first saw each pending navigation, by id. */
+  private readonly navigatingSince = new Map<string, number>();
   private baseFrameTicksMs = 1000;
   /** tear's virtual clock in ms (never drifts from T). */
   private virtualMs = 0;
@@ -964,12 +964,9 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         do {
           more = await this.inFrame(frame, flush, targetMs);
         } while (more === true);
-        if (!more) {
-          this.navigatingSince.delete(frame);
-          continue;
-        }
-        const since = this.navigatingSince.get(frame) ?? Date.now();
-        this.navigatingSince.set(frame, since);
+        if (!more) continue;
+        const since = this.navigatingSince.get(more.navigation) ?? Date.now();
+        this.navigatingSince.set(more.navigation, since);
         const waited = Date.now() - since;
         if (more.holding !== null && waited > HELD_TIMER_WAIT_MS) {
           throw new SystemFailure("defect", `browser(): a timer in ${more.holding} is due, but a navigation of that page or one around it has neither replaced it nor ended in ${HELD_TIMER_WAIT_MS} ms`);

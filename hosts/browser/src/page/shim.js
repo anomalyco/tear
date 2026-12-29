@@ -1492,21 +1492,22 @@
   };
   let heldOrder = null;
   const timerNavigation = W.navigation;
-  let departingNavigation = null;
+  let departingNavigation = null, departures = 0;
   // Other schemes, such as mailto:, normally leave the document in place, and no event says so.
   const replacesDocument = /^(https?|blob|data|about|file):/;
   timerNavigation?.addEventListener("navigate", (event) => {
     if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null &&
-        replacesDocument.test(event.destination.url)) departingNavigation = event;
+        replacesDocument.test(event.destination.url)) { departingNavigation = event; departures += 1; }
   });
   const endTimerNavigation = (event) => { if (event.isTrusted) departingNavigation = null; };
   timerNavigation?.addEventListener("navigateerror", endTimerNavigation);
   timerNavigation?.addEventListener("navigatesuccess", endTimerNavigation);
+  // The id of the navigation that may replace this document, or false.
   function timerNavigationPending() {
     if (departingNavigation !== null && !departingNavigation.defaultPrevented &&
-        !departingNavigation.signal.aborted && timerNavigation.transition === null) return true;
+        !departingNavigation.signal.aborted && timerNavigation.transition === null) return `${DOC}/${departures}`;
     // Same-origin frames and worker iframes leave with their ancestors.
-    try { return W.parent !== W && W.parent.__tear?.timerNavigationPending() === true; } catch { return false; }
+    try { return W.parent !== W && (W.parent.__tear?.timerNavigationPending() ?? false); } catch { return false; }
   }
   function cancelTimerNavigation(url) {
     // Chromium can abort a request (for example on HTTP 204) without sending
@@ -1672,8 +1673,9 @@
   // because its outcome decides how the next ones run. `holding` is the document of the due timer.
   function moreHeld(targetMs) {
     const timer = oldestHeldTimer();
-    if (timer === null || timer.due > targetMs) return timerNavigationPending() && { holding: null };
-    return !timer.realm.navigating() || { holding: timer.realm.url() };
+    const due = timer !== null && timer.due <= targetMs;
+    const navigation = due ? timer.realm.navigating() : timerNavigationPending();
+    return navigation ? { navigation, holding: due ? timer.realm.url() : null } : due;
   }
 
   function readyHeldTimer(targetMs) {
