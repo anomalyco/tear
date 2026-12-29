@@ -83,6 +83,18 @@ describe("printed replay commands run the failing property", () => {
     expect(replay.output).toContain("node replay fixture failure");
   }, 30_000);
 
+  test("a direct node replay runs the -r preload and reaches the same failure", () => {
+    const initial = run("node", ["-r", "./node-preload.cjs", "node-file.ts"]);
+    expect(initial.status).toBe(1);
+    expect(initial.output).toContain("node replay preload ran");
+    expect(initial.output).toContain("node replay fixture failure");
+
+    const replay = runPrinted(printedReplay(initial.output));
+    expect(replay.status).toBe(1);
+    expect(replay.output).toContain("node replay preload ran");
+    expect(replay.output).toContain("node replay fixture failure");
+  }, 30_000);
+
   test("a node:test file run with --test-isolation=none names its file", () => {
     const initial = run("node", ["--test", "--test-isolation=none", "node-file.ts"]);
     expect(initial.status).toBe(1);
