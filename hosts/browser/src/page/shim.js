@@ -1486,7 +1486,7 @@
     W.addEventListener("beforeunload", (event) => { if (event.isTrusted) parsedBody = null; });
   }
   const timerRealm = {
-    heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending,
+    heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending, url: () => W.location.href,
     canBatch: () => isDetWorker || timerNavigation?.currentEntry != null ||
       (parsedBody != null && W.document.body === parsedBody),
   };
@@ -1654,7 +1654,8 @@
     if (timer === null) return moreHeld(targetMs);
     const { realm, due } = timer;
     // Without a way to see the document leave, release one timer per evaluation.
-    if (realm.canBatch()) {
+    const canBatch = realm.canBatch();
+    if (canBatch) {
       const other = oldestHeldTimer(realm);
       let count = 0;
       for (const held of realm.heldTimers.values()) {
@@ -1663,15 +1664,16 @@
       if (count > 1) return flushHeldBatch(realm, due, count, targetMs);
     }
     realm.release(timer, targetMs);
-    return moreHeld(targetMs);
+    // The callback runs in a microtask. An empty batch answers after it, so a navigation it starts counts.
+    return canBatch ? flushHeldBatch(realm, due, 0, targetMs) : moreHeld(targetMs);
   }
 
-  // Whether a due timer is still held, or "navigating" until the document leaves or stays:
-  // a navigation decides how the next timers run, even when none is due yet.
+  // Whether a due timer is still held. A pending navigation is reported even when no timer is due,
+  // because its outcome decides how the next ones run. `holding` is the document of the due timer.
   function moreHeld(targetMs) {
     const timer = oldestHeldTimer();
-    const due = timer !== null && timer.due <= targetMs;
-    return (due ? timer.realm.navigating() : timerNavigationPending()) ? "navigating" : due;
+    if (timer === null || timer.due > targetMs) return timerNavigationPending() && { holding: null };
+    return !timer.realm.navigating() || { holding: timer.realm.url() };
   }
 
   function readyHeldTimer(targetMs) {

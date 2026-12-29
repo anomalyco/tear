@@ -157,12 +157,13 @@ const REPORT_TIMEOUT_MS = 10_000;
 const SETTLE_ROUNDS = 20;
 const GONE_WAIT_MS = 1_000;
 const NAVIGATION_WAIT_MS = 2_000;
+const HELD_TIMER_WAIT_MS = 5_000;
 const MAX_RAF_STEPS = 64;
 const MAX_VIRTUAL_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
 const NS_PER_MS = 1_000_000n;
 
-/** Whether a due timer is still held; "navigating" while a document may still leave or stay. */
-type MoreHeld = boolean | "navigating";
+/** Whether a due timer is still held, or a pending navigation and the document whose due timer it holds. */
+type MoreHeld = boolean | { readonly holding: string | null };
 type ShimGlobal = {
   __tear?: {
     settled(): Promise<Settled>;
@@ -232,8 +233,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private cdp: CDPSession | null = null;
   private readonly popupCdps = new Map<Page, CDPSession>();
   private readonly popupInits = new Set<Promise<void>>();
-  /** When to stop waiting for pending navigations. */
-  private navigationDeadline: number | null = null;
+  /** Since when each frame has had a pending navigation. */
+  private readonly navigatingSince = new Map<Frame, number>();
   private baseFrameTicksMs = 1000;
   /** tear's virtual clock in ms (never drifts from T). */
   private virtualMs = 0;
@@ -810,7 +811,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.clockUnpinned = null;
     this.subframeDocChains = new WeakMap();
     this.heldFrames.clear();
-    this.navigationDeadline = null;
+    this.navigatingSince.clear();
     this.frameNavGen.clear();
     for (const waiters of this.heldWaiters.values()) {
       for (const wake of waiters) wake();
@@ -953,22 +954,33 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const page = this.pageRef;
     if (page === null) return;
     const flush = (m: number) => (globalThis as unknown as ShimGlobal).__tear?.flushHeld(m);
-    let gaveUp = false;
-    for (const frame of [page.mainFrame(), ...(await this.otherFrames())]) {
-      // Each batch shares a deadline and realm. The shim stops if that document is navigating.
-      let more: MoreHeld | null;
-      do {
-        more = await this.inFrame(frame, flush, targetMs);
-        if (more === "navigating") {
-          // Chromium commits or cancels a navigation in real time. Later stops must not overtake it.
-          this.navigationDeadline ??= Date.now() + NAVIGATION_WAIT_MS;
-          gaveUp = Date.now() > this.navigationDeadline;
-          if (gaveUp) break;
-          await realDelay(2);
+    const frames = [page.mainFrame(), ...(await this.otherFrames())];
+    // Chromium commits or cancels a navigation in real time. Later stops must not overtake it.
+    for (let waiting = true; waiting; ) {
+      waiting = false;
+      for (const frame of frames) {
+        // Each batch shares a deadline and realm. The shim stops if that document is navigating.
+        let more: MoreHeld | null;
+        do {
+          more = await this.inFrame(frame, flush, targetMs);
+        } while (more === true);
+        if (!more) {
+          this.navigatingSince.delete(frame);
+          continue;
         }
-      } while (more);
+        const since = this.navigatingSince.get(frame) ?? Date.now();
+        this.navigatingSince.set(frame, since);
+        const waited = Date.now() - since;
+        if (more.holding !== null && waited > HELD_TIMER_WAIT_MS) {
+          throw new SystemFailure("defect", `browser(): a timer in ${more.holding} is due, but a navigation of that page or one around it has neither replaced it nor ended in ${HELD_TIMER_WAIT_MS} ms`);
+        }
+        if (more.holding !== null || waited <= NAVIGATION_WAIT_MS) waiting = true;
+      }
+      if (!waiting) break;
+      // Frames served one after another need Blink to run before the next one can load.
+      if (this.heldFrames.size > 0) await this.pulsePinned(BigInt(Math.round(this.virtualMs)) * NS_PER_MS);
+      await realDelay(2);
     }
-    if (!gaveUp) this.navigationDeadline = null;
   }
 
   /** Configures CDP emulation overrides, VirtualTime, and initial clock pin for newly opened popups (including noopener / target=_blank). */

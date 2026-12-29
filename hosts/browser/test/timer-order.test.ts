@@ -39,8 +39,9 @@ const host = browser<void, string, string[]>({
   start: async (page) => {
     await page.route("**/no-content", (route) => route.fulfill({ status: 204 }));
     await page.route("**/zip", (route) => route.fulfill({ status: 200, contentType: "application/zip", body: "PK" }));
+    await page.route("**/never", () => {});
     await page.route("**/slow-zip", async (route) => {
-      await Bun.sleep(10);
+      await Bun.sleep(80);
       await route.fulfill({ status: 200, contentType: "application/zip", body: "PK" });
     });
   },
@@ -253,16 +254,53 @@ describe("timers due in the same millisecond", () => {
     }, 60_000);
   }
 
-  test("a later timer waits for a frame's slow download to start", async () => {
-    for (let run = 0; run < 15; run++) {
+  for (const [name, runs, setup] of [
+    ["a later timer waits for a frame's slow download to start", 15, []],
+    ["a stuck navigation in another frame doesn't use up that wait", 4, [FRAME, `void (frame.location.href = "/never")`]],
+  ] as const) test(name, async () => {
+    for (let run = 0; run < runs; run++) {
       const { log } = await fire(`frame.eval(\`
         const channel = new MessageChannel();
         channel.port1.onmessage = () => parent.log.push("message");
         setTimeout(() => { location.href = "/slow-zip"; }, 16);
         setTimeout(() => { parent.log.push("first"); channel.port2.postMessage(0); }, 17);
         setTimeout(() => parent.log.push("second"), 17);
-      \`)`, "0", 0, [FRAME]);
+      \`)`, "0", 0, [...setup, FRAME]);
       expect(log).toEqual(["first", "message", "second"]);
+    }
+  }, 60_000);
+
+  test("releasing a single timer reports the navigation it starts", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(`setTimeout(() => { log.push("navigate"); location.href = "/zip"; }, 1);`));
+      for (let i = 0; i < 40; i++) ok(await h.act("0")); // Until Chromium fires the timer and tear holds it.
+      ok(await h.act(`Promise.resolve(__tear.flushHeld(Date.now() + 1)).then((more) => log.push(JSON.stringify(more)))`));
+      expect(await h.observe<string[]>()).toEqual(["navigate", '{"holding":null}']);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("a navigation that never ends fails the turn when it holds a due timer", async () => {
+    const error = await fire(`frame.eval('setTimeout(() => { location.href = "/never"; }, 10); setTimeout(() => {}, 10);')`, "0", 0, [FRAME])
+      .then(() => null, String);
+    expect(error).toContain("a timer in http://web.tear.localhost/child.html is due, but a navigation");
+  }, 60_000);
+
+  test("four frames that navigate at once load without using up the wait", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      for (let i = 0; i < 4; i++) ok(await h.act(`${FRAME}.then(() => frame.eval('setTimeout(() => { location.href = "/child.html?2"; }, 16); setTimeout(() => {}, 16);'))`));
+      const start = performance.now();
+      await h.timers(EPOCH + 20n * MS);
+      expect(performance.now() - start).toBeLessThan(2_000);
+      ok(await h.act(`for (const f of document.querySelectorAll("iframe")) log.push(f.contentWindow.location.search)`));
+      expect(await h.observe<string[]>()).toEqual(["?2", "?2", "?2", "?2"]);
+    } finally {
+      await h.close();
     }
   }, 60_000);
 
