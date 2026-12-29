@@ -39,7 +39,7 @@ const host = browser<void, string, string[]>({
   start: async (page) => {
     await page.route("**/no-content", (route) => route.fulfill({ status: 204 }));
     await page.route("**/zip", (route) => route.fulfill({ status: 200, contentType: "application/zip", body: "PK" }));
-    await page.route("**/never", () => {});
+    await page.route("**/never*", () => {});
     await page.route("**/slow-zip", async (route) => {
       await Bun.sleep(80);
       await route.fulfill({ status: 200, contentType: "application/zip", body: "PK" });
@@ -306,6 +306,47 @@ describe("timers due in the same millisecond", () => {
       \`)`));
       await h.timers(EPOCH + 61n * MS);
       expect(await h.observe<string[]>()).toEqual(["navigate", "timer", "frame", "first", "message", "second"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("replacing a stuck navigation again and again ends before tear's call timeout", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(FRAME));
+      ok(await h.act(`
+        for (let i = 0; i < 5; i++) setTimeout(() => {
+          say("timer " + i);
+          frame.location.href = "/never?" + i;
+        }, 5 + i * 5);
+      `));
+      const start = performance.now();
+      await h.timers(EPOCH + 30n * MS);
+      expect(performance.now() - start).toBeLessThan(8_000);
+      expect(await h.observe<string[]>()).toEqual(["timer 0@5", "timer 1@10", "timer 2@15", "timer 3@20", "timer 4@25"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("stuck navigations leave some of the wait for another frame", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(`${FRAME}.then(() => { window.stuck = frame; })`));
+      ok(await h.act(FRAME));
+      ok(await h.act(`for (let i = 1; i <= 3; i++) setTimeout(() => { stuck.location.href = "/never?" + i; }, i * 2);`));
+      ok(await h.act(`frame.eval(\`
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => parent.log.push("message");
+        setTimeout(() => { location.href = "/slow-zip"; }, 16);
+        setTimeout(() => { parent.log.push("first"); channel.port2.postMessage(0); }, 17);
+        setTimeout(() => parent.log.push("second"), 17);
+      \`); 0`));
+      await h.timers(EPOCH + 30n * MS);
+      expect(await h.observe<string[]>()).toEqual(["first", "message", "second"]);
     } finally {
       await h.close();
     }

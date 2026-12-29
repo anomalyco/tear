@@ -243,6 +243,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private readonly popupInits = new Set<Promise<void>>();
   /** When the host first saw each pending navigation, by id. */
   private readonly navigatingSince = new Map<string, number>();
+  /** Real time an advance has left to wait for navigations that hold no due timer, so that replacing one again and again can't use up tear's call timeout. */
+  private navWaitLeftMs = CLOCK_TIMEOUT_MS;
   private baseFrameTicksMs = 1000;
   /** tear's virtual clock in ms (never drifts from T). */
   private virtualMs = 0;
@@ -1003,7 +1005,9 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const frames = [page.mainFrame(), ...(await this.otherFrames())];
     // Chromium commits or cancels a navigation in real time. Later stops must not overtake it.
     for (let waiting = true; waiting; ) {
+      const passStart = Date.now();
       waiting = false;
+      let held = false;
       for (const frame of frames) {
         // Each batch shares a deadline and realm. The shim stops if that document is navigating.
         let more: MoreHeld | null;
@@ -1017,12 +1021,15 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         if (more.holding !== null && waited > HELD_TIMER_WAIT_MS) {
           throw new SystemFailure("defect", `browser(): a timer in ${more.holding} is due, but a navigation of that page or one around it has neither replaced it nor ended in ${HELD_TIMER_WAIT_MS} ms`);
         }
-        if (more.holding !== null || waited <= NAVIGATION_WAIT_MS) waiting = true;
+        if (more.holding !== null) held = true;
+        // `waited` grows as the time left shrinks, so stuck navigations always leave some for the next one.
+        if (more.holding !== null || waited <= Math.min(NAVIGATION_WAIT_MS, this.navWaitLeftMs)) waiting = true;
       }
       if (!waiting) break;
       // Frames served one after another need Blink to run before the next one can load.
       if (this.heldFrames.size > 0) await this.pulsePinned(BigInt(Math.round(this.virtualMs)) * NS_PER_MS);
       await realDelay(2);
+      if (!held) this.navWaitLeftMs -= Date.now() - passStart;
     }
   }
 
@@ -1079,6 +1086,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   /** Advances Blink VirtualTime to `targetNs`, stepping to `min(rafMs, heldMs, animMs, timerMs)` so held timers, animation boundaries, mid-jump timer-born animations, and rAFs fire in exact causal order. */
   private async advanceVirtualTime(targetNs: bigint): Promise<void> {
     const targetMs = Number(targetNs / NS_PER_MS);
+    this.navWaitLeftMs = CLOCK_TIMEOUT_MS;
     let lastZeroDeltaPulse: { atMs: number; activity: number } | null = null;
     let bumpedNoOpActivity: number | null = null;
     for (let step = 0; step < MAX_RAF_STEPS * 4; step++) {
