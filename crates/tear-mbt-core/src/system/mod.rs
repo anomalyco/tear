@@ -48,7 +48,8 @@ use crate::labels::{
     CoverageOutcome, CoverageTracker, CoverageVerdict, LabelAggregate, LabelSummary,
 };
 use crate::schedule::{
-    shrink_lists, ListResult, ScheduleKind, ScheduleSpec, StreamStrategy, PCT_POINTS_FLOOR,
+    shrink_lists_pass, ListResult, ScheduleKind, ScheduleSpec, ShrinkPass, StreamStrategy,
+    PCT_POINTS_FLOOR,
 };
 use crate::tape::{
     decode_token, encode_stateful, encode_token, stream_level, StatefulTape, StreamDecisions, Tape,
@@ -1365,70 +1366,116 @@ pub async fn shrink_streams<T>(
             value = v;
         }
     }
-    let mut level = 0u8;
-    while level <= crate::tape::MAX_STREAM_LEVEL {
-        let layout: Vec<(usize, String)> = best
-            .steps
-            .iter()
-            .enumerate()
-            .flat_map(|(i, f)| {
-                f.streams
-                    .iter()
-                    .filter(|s| stream_level(&s.stream) == level)
-                    .map(move |s| (i, s.stream.clone()))
-            })
-            .collect();
-        if layout.is_empty() || trials >= max_trials {
-            level += 1;
-            continue;
+    let mut orig_max_at: std::collections::HashMap<(usize, String), u32> =
+        std::collections::HashMap::new();
+    for (i, f) in best.steps.iter().enumerate() {
+        for s in &f.streams {
+            if let Some(m) = s.decisions.iter().map(|d| d.at).max() {
+                orig_max_at.insert((i, s.stream.clone()), m);
+            }
         }
-        let lists: Vec<Vec<ReplayDecision>> = layout
-            .iter()
-            .map(|(i, s)| best.steps[*i].stream(s).to_vec())
-            .collect();
-        let read = |t: &StatefulTape| -> Vec<Vec<ReplayDecision>> {
-            layout
+    }
+    // Run Phases 1-3 across every stream level before spending leftover budget on Phase 4 tail
+    // probes (> MAX_SINGLE_POINTS), so one long stream cannot starve later stream levels.
+    let mut tail_round = false;
+    'rounds: loop {
+        let mut level = 0u8;
+        while level <= crate::tape::MAX_STREAM_LEVEL {
+            let layout: Vec<(usize, String)> = best
+                .steps
                 .iter()
-                .map(|(i, s)| {
-                    t.steps
-                        .get(*i)
-                        .map_or_else(Vec::new, |f| f.stream(s).to_vec())
+                .enumerate()
+                .flat_map(|(i, f)| {
+                    f.streams
+                        .iter()
+                        .filter(|s| stream_level(&s.stream) == level)
+                        .map(move |s| (i, s.stream.clone()))
                 })
-                .collect()
-        };
-        let mut truncated = false;
-        let (_, spent) = shrink_lists(
-            lists,
-            max_trials - trials,
-            async |cand: &[Vec<ReplayDecision>]| {
-                if truncated {
-                    return ListResult::Rejected;
+                .collect();
+            if layout.is_empty() || trials >= max_trials {
+                level += 1;
+                continue;
+            }
+            let lists: Vec<Vec<ReplayDecision>> = layout
+                .iter()
+                .map(|(i, s)| best.steps[*i].stream(s).to_vec())
+                .collect();
+            let pass = if tail_round {
+                let horizons: Vec<u32> = layout
+                    .iter()
+                    .map(|(i, s)| {
+                        let cur = best.steps[*i]
+                            .stream(s)
+                            .iter()
+                            .map(|d| d.at)
+                            .max()
+                            .unwrap_or(0);
+                        cur.max(orig_max_at.get(&(*i, s.clone())).copied().unwrap_or(0))
+                    })
+                    .collect();
+                if !lists.iter().any(|l| l.len() > 1) {
+                    level += 1;
+                    continue;
                 }
-                let mut t = best.clone();
-                for ((i, s), l) in layout.iter().zip(cand) {
-                    if let Some(f) = t.steps.get_mut(*i) {
-                        f.set_stream(s, l.clone());
+                ShrinkPass::TailOnly(horizons)
+            } else {
+                ShrinkPass::Main
+            };
+            let read = |t: &StatefulTape| -> Vec<Vec<ReplayDecision>> {
+                layout
+                    .iter()
+                    .map(|(i, s)| {
+                        t.steps
+                            .get(*i)
+                            .map_or_else(Vec::new, |f| f.stream(s).to_vec())
+                    })
+                    .collect()
+            };
+            let mut truncated = false;
+            let (_, spent) = shrink_lists_pass(
+                lists,
+                max_trials - trials,
+                pass,
+                async |cand: &[Vec<ReplayDecision>]| {
+                    if truncated {
+                        return ListResult::Rejected;
                     }
+                    let mut t = best.clone();
+                    for ((i, s), l) in layout.iter().zip(cand) {
+                        if let Some(f) = t.steps.get_mut(*i) {
+                            f.set_stream(s, l.clone());
+                        }
+                    }
+                    let Some((eff, v)) = run(&t).await else {
+                        return ListResult::Rejected;
+                    };
+                    truncated = eff.steps.len() < best.steps.len();
+                    let lists = read(&eff);
+                    best = eff;
+                    value = v;
+                    if truncated {
+                        ListResult::LayoutChanged(lists)
+                    } else {
+                        ListResult::Accepted(lists)
+                    }
+                },
+            )
+            .await;
+            trials += spent;
+            if truncated {
+                if tail_round {
+                    // A tail probe truncated the tape: let all levels re-run their cheap passes.
+                    tail_round = false;
+                    continue 'rounds;
                 }
-                let Some((eff, v)) = run(&t).await else {
-                    return ListResult::Rejected;
-                };
-                truncated = eff.steps.len() < best.steps.len();
-                let lists = read(&eff);
-                best = eff;
-                value = v;
-                if truncated {
-                    ListResult::LayoutChanged(lists)
-                } else {
-                    ListResult::Accepted(lists)
-                }
-            },
-        )
-        .await;
-        trials += spent;
-        if !truncated {
-            level += 1;
+            } else {
+                level += 1;
+            }
         }
+        if tail_round || trials >= max_trials {
+            break 'rounds;
+        }
+        tail_round = true;
     }
     (best, value, trials)
 }

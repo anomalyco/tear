@@ -8,7 +8,8 @@ mod single;
 use serde_json::{json, Value};
 use single::{choice, mismatch, runtime_log, Did, FakeApp};
 use tear_mbt_core::run::{HostCaps, HostError, Idle, Opened};
-use tear_mbt_core::schedule::ScheduleStrategy;
+use tear_mbt_core::schedule::{decisions_from_log, ScheduleLog, ScheduleStrategy};
+use tear_mbt_core::system::shrink_streams;
 use tear_mbt_core::tape::{decode_token, StatefulTape, StepFrame, StepPhase, Tape, HOST_STREAM};
 use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, TestInfo};
 use tear_mbt_core::{
@@ -886,4 +887,237 @@ fn pct_sends_the_choice_points_of_the_last_step_that_had_any() {
         host.0.points_seen,
         vec![None, None, Some(6), Some(6), Some(5), Some(5)]
     );
+}
+
+fn begin(schedule: Option<&Schedule>) -> StepScheduler {
+    let mut sched = StepScheduler::new(StepSchedulerOptions::default());
+    sched.begin(schedule.cloned());
+    sched
+}
+
+/// Evicts the cache and fills it again. Returns whether it ends up warm: not when the fill runs
+/// first.
+fn refresh(schedule: Option<&Schedule>) -> (ScheduleLog, bool) {
+    let mut sched = begin(schedule);
+    let first = sched.pick(&[
+        Task::new("1").labeled("evict"),
+        Task::new("2").labeled("fill"),
+    ]);
+    (sched.log(), first == 0)
+}
+
+/// The operations a save that starts cold has on top.
+const COLD_LOADS: usize = 8;
+
+/// Saves a draft of `pages` pages while a prefetch warms the cache and a sync comes in. Returns
+/// whether the sync was lost: it is when it lands between the save's last two operations, which
+/// read the draft's version and write the next one. In the default order one deviation does that,
+/// at choice point `pages + 2`. A cold start adds [`COLD_LOADS`] operations, so that point
+/// moves.
+fn save(schedule: Option<&Schedule>, mut warm: bool, pages: usize) -> (ScheduleLog, bool) {
+    let mut sched = begin(schedule);
+    let mut tasks = vec![
+        Task::new("1").labeled("prefetch"),
+        Task::new("2").labeled("save"),
+        Task::new("3").labeled("sync"),
+    ];
+    let mut left = pages + 2;
+    let mut started = false;
+    let mut lost = false;
+    while !tasks.is_empty() {
+        let i = sched.pick(&tasks);
+        match tasks[i].id.as_str() {
+            "1" => warm = true,
+            "2" => {
+                if !started && !warm {
+                    left += COLD_LOADS;
+                }
+                started = true;
+                left -= 1;
+                if left > 0 {
+                    continue;
+                }
+            }
+            _ => lost = left == 1,
+        }
+        tasks.remove(i);
+    }
+    (sched.log(), lost)
+}
+
+/// The save starts first and so cold, then the sync lands in the window that moved.
+fn lost_sync(pages: usize) -> Vec<ReplayDecision> {
+    [0, pages + 1 + COLD_LOADS]
+        .map(|at| ReplayDecision {
+            at: at as u32,
+            pick: 1,
+            among: None,
+            nth: None,
+        })
+        .to_vec()
+}
+
+fn frame(decisions: Vec<ReplayDecision>) -> StepFrame {
+    let mut f = StepFrame::new(
+        StepPhase::Fuzz,
+        ChoiceAtom::new(0, 1, 0),
+        PlainTape::default(),
+        Vec::new(),
+    );
+    f.set_stream(HOST_STREAM, decisions);
+    f
+}
+
+fn deviates_at(f: &StepFrame) -> Vec<u32> {
+    f.stream(HOST_STREAM).iter().map(|d| d.at).collect()
+}
+
+/// More pages than the first pass of single deviations covers.
+const LONG_DRAFT: usize = 150;
+
+/// A host that saves a long draft from a cold cache.
+#[derive(Default)]
+struct LongSave {
+    lost: bool,
+}
+
+impl FakeApp for LongSave {
+    fn test(&self) -> TestInfo {
+        single::info("save", 1)
+    }
+
+    fn caps(&self) -> HostCaps {
+        HostCaps { schedules: true }
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, _bug: Option<&str>) -> Result<Opened, HostError> {
+        self.lost = false;
+        Ok(Opened {
+            caps: self.caps(),
+            ..Opened::default()
+        })
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        Ok(vec![choice(json!({ "kind": "save" }))])
+    }
+
+    fn act(&mut self, _action: &Value, schedule: Option<&Schedule>) -> Result<Did, HostError> {
+        let (log, lost) = save(schedule, false, LONG_DRAFT);
+        self.lost = lost;
+        Ok(Did {
+            log: Some(log),
+            ..Did::default()
+        })
+    }
+
+    fn check(&mut self) -> Vec<FailureWire> {
+        let lost = self
+            .lost
+            .then(|| single::named("sync-kept", "a sync was lost"));
+        lost.into_iter().collect()
+    }
+}
+
+#[test]
+fn a_race_late_in_a_long_step_shrinks_to_one_deviation() {
+    let config = GuidedConfig::new().with_test("save").with_max_steps(1);
+    let token = encode_token(
+        1,
+        &Tape::Stateful(StatefulTape {
+            steps: vec![frame(lost_sync(LONG_DRAFT))],
+            ..StatefulTape::default()
+        }),
+    );
+    let mut host = single::Adapter::new(LongSave::default());
+    let failure = shrink_token(&mut host, &token, &config)
+        .expect("a token")
+        .expect("the sync is lost");
+    let Tape::Stateful(tape) = decode_token(&failure.replay_token).expect("a token").tape else {
+        panic!("a stateful token");
+    };
+    assert_eq!(deviates_at(&tape.steps[0]), [LONG_DRAFT as u32 + 2]);
+    assert!(
+        failure.shrink_trials <= 200,
+        "{} shrink trials",
+        failure.shrink_trials
+    );
+
+    let mut replay = single::Adapter::new(LongSave::default());
+    let again = replay_guided(&mut replay, &failure.replay_token, &config).expect("a token");
+    assert_eq!(again.failure.map(|f| f.origin), Some(failure.origin));
+}
+
+#[test]
+fn a_systems_steps_are_cleared_again_after_a_detour_in_a_later_one() {
+    for pages in [4, LONG_DRAFT] {
+        // As recorded, the save also needs the refresh to leave the cache cold.
+        let refresh_cold = lost_sync(pages)[..1].to_vec();
+        let tape = StatefulTape {
+            steps: vec![frame(refresh_cold), frame(lost_sync(pages))],
+            ..StatefulTape::default()
+        };
+        let (best, (), _) = tear_pbt_core::shrink::ready(shrink_streams(
+            tape,
+            (),
+            1000,
+            async |cand: &StatefulTape| {
+                let replay = |i: usize| Schedule::Replay {
+                    replay: cand.steps[i].stream(HOST_STREAM).to_vec(),
+                    calls: None,
+                };
+                let (refreshed, warm) = refresh(Some(&replay(0)));
+                let (saved, lost) = save(Some(&replay(1)), warm, pages);
+                let mut ran = cand.clone();
+                ran.steps[0].set_stream(HOST_STREAM, decisions_from_log(&refreshed));
+                ran.steps[1].set_stream(HOST_STREAM, decisions_from_log(&saved));
+                lost.then_some((ran, ()))
+            },
+        ));
+        let at: Vec<Vec<u32>> = best.steps.iter().map(deviates_at).collect();
+        assert_eq!(at, [vec![], vec![pages as u32 + 2]]);
+    }
+}
+
+#[test]
+fn tail_probes_on_an_earlier_stream_level_do_not_starve_a_later_stream_level() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let mut step = frame(vec![]);
+    step.streams.clear();
+    step.set_stream("switch", vec![dec(40), dec(400)]);
+    step.set_stream("node:app", vec![dec(2), dec(5)]);
+    let tape = StatefulTape {
+        steps: vec![step],
+        ..StatefulTape::default()
+    };
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        250,
+        async |cand: &StatefulTape| {
+            let sw = cand.steps[0].stream("switch");
+            let rt = cand.steps[0].stream("node:app");
+            let sw_ok = sw.iter().any(|d| d.at == 40) && sw.iter().any(|d| d.at == 400);
+            let rt_ok = rt.iter().any(|d| d.at == 5);
+            (sw_ok && rt_ok).then_some((cand.clone(), ()))
+        },
+    ));
+    let sw_at: Vec<u32> = best.steps[0]
+        .stream("switch")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    let rt_at: Vec<u32> = best.steps[0]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(sw_at, [40, 400]);
+    assert_eq!(rt_at, [5]);
+    assert!(trials <= 250);
 }
