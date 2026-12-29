@@ -38,6 +38,7 @@ const host = browser<void, string, string[]>({
   },
   start: async (page) => {
     await page.route("**/no-content", (route) => route.fulfill({ status: 204 }));
+    await page.route("**/zip", (route) => route.fulfill({ status: 200, contentType: "application/zip", body: "PK" }));
   },
   act: async (page, code) => {
     if (code === RELOAD) await page.reload();
@@ -210,6 +211,8 @@ describe("timers due in the same millisecond", () => {
       ["mailto: link click", `const a = document.createElement("a"); a.href = "mailto:a@b.c"; a.click();`],
       ['location.href = "tel:"', `location.href = "tel:+15555550100";`],
       ['window.open("mailto:", "_self")', `window.open("mailto:a@b.c", "_self");`],
+      ['location.href = "data:application/zip,x"', `location.href = "data:application/zip,x";`],
+      ['location.href = "/zip"', `location.href = "/zip";`],
     ] as const) {
       test(`${navigate} in ${where} keeps a setInterval ticking`, async () => {
         const h = harness(host);

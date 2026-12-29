@@ -412,6 +412,13 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         void request.frame().evaluate((url) => (globalThis as unknown as ShimGlobal).__tear?.cancelTimerNavigation(url), original.url()).catch(() => {});
       } catch { /* A popup's first request can fail before it has a frame. */ }
     });
+    context.on("download", (download) => {
+      if (this.context !== context) return;
+      // Playwright doesn't say which frame started the download; the shim ignores a URL that isn't its own pending navigation.
+      for (const frame of download.page().frames()) {
+        void frame.evaluate((url) => (globalThis as unknown as ShimGlobal).__tear?.cancelTimerNavigation(url), download.url()).catch(() => {});
+      }
+    });
     await context.route("**/*", (route) => (this.context === context ? this.serve(route) : route.abort("blockedbyclient").catch(() => {})));
     await context.routeWebSocket(/.*/, (ws) => {
       if (this.context === context) this.escape("WebSocket (native)", ws.url());
