@@ -275,7 +275,7 @@ pub fn check_labels(labels: &[Label]) -> Result<(), ProtocolError> {
     let mut seen = std::collections::BTreeSet::new();
     for label in labels {
         label.validate()?;
-        if !seen.insert((label.category_name().to_owned(), label.tag.clone())) {
+        if !seen.insert((label.category_name(), label.tag.as_str())) {
             return Err(malformed(format!(
                 "reply: label {:?} is given twice",
                 label.tag
@@ -813,7 +813,7 @@ impl<'de> Deserialize<'de> for Command {
     }
 }
 
-fn check_command(command: &Command, at: &str) -> Result<(), ProtocolError> {
+fn check_command(command: &Command, at: fmt::Arguments<'_>) -> Result<(), ProtocolError> {
     let check_non_empty = |value: &str, field: &str| {
         if value.is_empty() {
             Err(malformed(format!("{at}: '{field}' must not be empty")))
@@ -839,15 +839,10 @@ fn check_command(command: &Command, at: &str) -> Result<(), ProtocolError> {
             Ok(())
         }
         Command::Env { action } => {
-            validate_raw_json(action).map_err(|e| malformed(format!("{at}.env: {e}")))?;
-            let value: serde_json::Value = serde_json::from_str(action.get())
-                .map_err(|e| malformed(format!("{at}.env: {e}")))?;
-            let kind = value
-                .as_object()
-                .and_then(|o| o.get("kind"))
-                .and_then(serde_json::Value::as_str);
-            match kind {
-                Some(kind) if !kind.is_empty() => Ok(()),
+            match validate_raw_json_object_kind(action)
+                .map_err(|e| malformed(format!("{at}.env: {e}")))?
+            {
+                RootObjectKind::Object { kind: Some(kind) } if !kind.is_empty() => Ok(()),
                 _ => Err(malformed(format!(
                     "{at}.env: an env command needs a non-empty 'kind'"
                 ))),
@@ -859,8 +854,8 @@ fn check_command(command: &Command, at: &str) -> Result<(), ProtocolError> {
 pub(crate) fn check_commands(commands: &[Command]) -> Result<(), ProtocolError> {
     let mut sends = std::collections::BTreeSet::new();
     for (i, command) in commands.iter().enumerate() {
-        let at = format!("commands[{i}]");
-        check_command(command, &at)?;
+        let at = format_args!("commands[{i}]");
+        check_command(command, at)?;
         if let Command::Send { id, .. } = command {
             if !sends.insert(id) {
                 return Err(malformed(format!("{at}: send id {id:?} is given twice")));
@@ -1320,7 +1315,10 @@ pub(crate) fn check_id(id: u64) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-pub(crate) fn check_open_call(call: &OpenCall, at: &str) -> Result<(), ProtocolError> {
+pub(crate) fn check_open_call(
+    call: &OpenCall,
+    at: fmt::Arguments<'_>,
+) -> Result<(), ProtocolError> {
     for (field, value) in [
         ("id", call.id.as_str()),
         ("service", call.service.as_str()),
@@ -1345,8 +1343,8 @@ pub(crate) fn check_open_call(call: &OpenCall, at: &str) -> Result<(), ProtocolE
 fn check_calls(calls: &[OpenCall]) -> Result<(), ProtocolError> {
     let mut seen = std::collections::BTreeSet::new();
     for (i, call) in calls.iter().enumerate() {
-        let at = format!("calls[{i}]");
-        check_open_call(call, &at)?;
+        let at = format_args!("calls[{i}]");
+        check_open_call(call, at)?;
         if !seen.insert(&call.id) {
             return Err(malformed(format!(
                 "{at}: open call id {:?} is given twice",
@@ -1972,7 +1970,7 @@ impl Serialize for TimersRef<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(self.0.len()))?;
         for (k, v) in self.0 {
-            m.serialize_entry(k, &v.map(|n| n.to_string()))?;
+            m.serialize_entry(k, &v.map(Dec))?;
         }
         m.end()
     }
@@ -3236,13 +3234,49 @@ pub(crate) const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// A u64 as a decimal string, written into a 20-byte stack buffer without allocating.
+struct Dec(u64);
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+impl Serialize for Dec {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 20];
+        let mut n = self.0;
+        let mut i = buf.len();
+        while n >= 100 {
+            let r = (n % 100) as usize * 2;
+            n /= 100;
+            i -= 2;
+            buf[i] = DEC_DIGITS_LUT[r];
+            buf[i + 1] = DEC_DIGITS_LUT[r + 1];
+        }
+        if n >= 10 {
+            let r = n as usize * 2;
+            i -= 2;
+            buf[i] = DEC_DIGITS_LUT[r];
+            buf[i + 1] = DEC_DIGITS_LUT[r + 1];
+        } else {
+            i -= 1;
+            buf[i] = b'0' + n as u8;
+        }
+        let text = std::str::from_utf8(&buf[i..]).expect("ASCII decimal digits");
+        s.serialize_str(text)
+    }
+}
+
 /// A u64 as a strict decimal string.
 pub(crate) mod dec {
-    use super::parse_dec;
-    use serde::{de, Deserialize, Deserializer, Serializer};
+    use super::{parse_dec, Dec};
+    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&v.to_string())
+        Dec(*v).serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
@@ -3252,15 +3286,12 @@ pub(crate) mod dec {
 
 /// An optional field holding a strict decimal string.
 pub(crate) mod opt_dec {
-    use super::parse_dec;
-    use serde::{de, Deserialize, Deserializer, Serializer};
+    use super::{parse_dec, Dec};
+    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
     #[allow(clippy::ref_option)]
     pub fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
-        match v {
-            Some(n) => s.serialize_str(&n.to_string()),
-            None => s.serialize_none(),
-        }
+        v.map(Dec).serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -3272,12 +3303,12 @@ pub(crate) mod opt_dec {
 
 /// A required field holding a strict decimal string or `null`.
 mod req_opt_dec {
-    use super::parse_dec;
+    use super::{parse_dec, Dec};
     use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
     #[allow(clippy::ref_option)]
     pub fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
-        v.map(|n| n.to_string()).serialize(s)
+        v.map(Dec).serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -3935,6 +3966,46 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_command_says_which_one_it_is_and_why() {
+        let env = |action: &str| Command::Env {
+            action: raw(action),
+        };
+        let send = |id: &str| Command::Send {
+            host: "edge".into(),
+            action: raw("1"),
+            id: id.into(),
+        };
+        let encode = |second: Command| {
+            let mut reply = Reply::quiet(1);
+            reply.commands = vec![send("edge#1"), second];
+            encode_reply(&reply).map_err(|e| e.to_string())
+        };
+        let no_kind = "commands[1].env: an env command needs a non-empty 'kind'";
+        for (command, expected) in [
+            (
+                send("edge#1"),
+                r#"commands[1]: send id "edge#1" is given twice"#,
+            ),
+            (send(""), "commands[1]: 'id' must not be empty"),
+            (env(r#"{"kind":""}"#), no_kind),
+            (env(r#"{"kind":1}"#), no_kind),
+            (env(r#"{"by":{"kind":"advance"}}"#), no_kind),
+            (env(r#"[{"kind":"advance"}]"#), no_kind),
+            (
+                env(r#"{"kind":"advance","kind":"advance"}"#),
+                "commands[1].env: malformed frame: $.kind: duplicate JSON object key",
+            ),
+        ] {
+            assert_eq!(
+                encode(command).unwrap_err(),
+                format!("malformed frame: {expected}")
+            );
+        }
+        // An escaped 'kind' is still a 'kind'.
+        encode(env(r#"{"by":1,"\u006bind":"\u0061dvance"}"#)).unwrap();
     }
 
     #[test]

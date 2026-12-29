@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use tear_protocol::{
     encode_reply, encode_request, frame_lines, Command, DoneEntry, ErrorKind, Event, Label, Limits,
-    NodeInfo, Reply, ReplyError, ReplyOutcome, Request, StepSchedules, TurnBody,
+    NodeInfo, OpenCall, Reply, ReplyError, ReplyOutcome, Request, StepSchedules, TurnBody,
 };
 
 /// Counts this thread's allocations, so tests running side by side don't see each other's.
@@ -125,6 +125,93 @@ fn a_reply_is_encoded_without_copying_its_messages_results_and_commands() {
     );
 }
 
+/// A quiet reply with some of its fields filled in.
+fn reply_with(fill: impl FnOnce(&mut Reply)) -> Reply {
+    let mut reply = Reply::quiet(5);
+    fill(&mut reply);
+    reply
+}
+
+#[test]
+fn a_reply_is_encoded_without_allocating_for_each_command_timer_event_or_label() {
+    let commands = |command: fn(usize) -> Command| {
+        reply_with(|reply| reply.commands = (0..N).map(command).collect())
+    };
+    for (what, reply) in [
+        (
+            "sends",
+            commands(|i| Command::Send {
+                host: "b".into(),
+                action: raw(r#"{"kind":"ping"}"#),
+                id: format!("b#{i}"),
+            }),
+        ),
+        (
+            "service replies",
+            commands(|i| Command::ServiceReply {
+                service: "llm".into(),
+                call: format!("llm#{i}"),
+                part: raw(r#"{"kind":"end"}"#),
+            }),
+        ),
+        (
+            "environment changes",
+            commands(|i| Command::Env {
+                action: raw(&format!(r#"{{"kind":"advance","by":{{"ms":{i}}}}}"#)),
+            }),
+        ),
+        (
+            "timers",
+            reply_with(|reply| {
+                reply.timers = (0..N).map(|i| (format!("n{i}"), Some(i as u64))).collect();
+            }),
+        ),
+        (
+            "events",
+            reply_with(|reply| {
+                reply.events = (0..N)
+                    .map(|i| Event {
+                        node: "a".into(),
+                        name: "tick".into(),
+                        t_ns: i as u64,
+                        data: None,
+                    })
+                    .collect();
+            }),
+        ),
+        (
+            "labels",
+            // The most one reply may carry.
+            reply_with(|reply| {
+                reply.labels = (0..64).map(|i| Label::event(format!("l{i}"))).collect();
+            }),
+        ),
+    ] {
+        let (_, n) = allocations(|| encode_reply(&reply).unwrap());
+        assert!(n < N / 4, "{what}: {n} allocations");
+    }
+}
+
+#[test]
+fn a_request_is_encoded_without_allocating_for_each_open_call() {
+    let choices = Request::Choices {
+        now_ns: 1,
+        calls: (0..N)
+            .map(|i| OpenCall {
+                id: format!("llm#{i}"),
+                service: "llm".into(),
+                method: "POST".into(),
+                path: "/v1/chat".into(),
+                headers: [].into(),
+                body: raw("null"),
+                started: true,
+            })
+            .collect(),
+    };
+    let (_, n) = allocations(|| encode_request(1, &choices).unwrap());
+    assert!(n < N / 4, "{n} allocations for {N} calls");
+}
+
 #[test]
 fn a_frame_that_fits_is_its_own_line_uncopied() {
     let limits = Limits::default();
@@ -223,7 +310,12 @@ fn requests_and_replies_keep_their_bytes() {
     let mut pending = Reply::quiet(10);
     pending.outcome = ReplyOutcome::Pending;
     pending.next_timer_ns = Some(5);
-    pending.timers = vec![("a".into(), Some(5)), ("b".into(), None)];
+    pending.timers = vec![
+        ("a".into(), Some(5)),
+        ("b".into(), None),
+        ("c".into(), Some(0)),
+        ("d".into(), Some(u64::MAX)),
+    ];
     pending.events = vec![Event {
         node: "a".into(),
         name: "tick".into(),
@@ -252,7 +344,7 @@ fn requests_and_replies_keep_their_bytes() {
     assert_eq!(
         line(encode_reply(&pending).unwrap()),
         concat!(
-            r#"{"v":4,"id":10,"ok":true,"pending":true,"idle":true,"out":[],"nextTimerNs":"5","timers":{"a":"5","b":null},"#,
+            r#"{"v":4,"id":10,"ok":true,"pending":true,"idle":true,"out":[],"nextTimerNs":"5","timers":{"a":"5","b":null,"c":"0","d":"18446744073709551615"},"#,
             r#""events":[{"node":"a","name":"tick","tNs":"5"}],"done":[{"id":2,"error":"gone","stack":"at x"}],"#,
             r#""decisions":{"platform":{"decisions":[],"forced":0},"runtime":{"decisions":[],"forced":0}},"nodes":[],"#,
             r#""commands":[{"send":{"host":"b","action":{"kind":"ping"},"id":"b#1"}},{"serviceReply":{"service":"llm","call":"llm#1","part":{"kind":"end"}}}],"#,

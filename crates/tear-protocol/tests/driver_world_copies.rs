@@ -5,7 +5,8 @@ use serde_json::value::RawValue;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use tear_protocol::{
-    decode_driver_request, encode_driver_request, DriverRequest, Limits, Sent, World,
+    decode_driver_request, encode_driver_request, Delivery, DriverRequest, Event, Limits, OpenCall,
+    Sent, World,
 };
 
 /// Counts this thread's allocations, so tests running side by side don't see each other's.
@@ -96,6 +97,52 @@ fn a_driver_request_is_encoded_without_copying_its_world() {
             "{}: {n} allocations for {N} snapshots",
             request.op()
         );
+    }
+}
+
+#[test]
+fn a_world_is_encoded_without_allocating_for_each_call_event_or_delivery() {
+    let mut calls = world();
+    calls.calls = (0..N)
+        .map(|i| OpenCall {
+            id: format!("llm#{i}"),
+            service: "llm".into(),
+            method: "POST".into(),
+            path: "/v1/chat".into(),
+            headers: [].into(),
+            body: raw("null"),
+            started: true,
+        })
+        .collect();
+    let mut events = world();
+    events.events = (0..N)
+        .map(|i| Event {
+            node: "n0".into(),
+            name: "tick".into(),
+            t_ns: i as u64,
+            data: None,
+        })
+        .collect();
+    let mut deliveries = world();
+    deliveries.deliveries = (0..N)
+        .map(|i| Delivery {
+            from: "n0".into(),
+            to: "n1".into(),
+            label: "n0>n1:end".into(),
+            conn: format!("n0/{i}"),
+            kind: "end".into(),
+            t_ns: i as u64,
+            payload: raw(r#"{"kind":"end"}"#),
+        })
+        .collect();
+    for (what, world) in [
+        ("calls", calls),
+        ("events", events),
+        ("deliveries", deliveries),
+    ] {
+        let check = DriverRequest::Check { world };
+        let (_, n) = allocations(|| encode_driver_request(1, &check).unwrap());
+        assert!(n < N / 4, "{what}: {n} allocations");
     }
 }
 
