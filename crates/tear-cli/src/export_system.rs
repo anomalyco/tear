@@ -552,23 +552,19 @@ fn emit_service_step(
     Ok(())
 }
 
-/// With `skip_json_defaults`, leaves out the headers that a `json:` reply gets by itself: the
-/// length, and the content type when it is exactly the default.
-fn format_headers_ts(headers: &Headers, skip_json_defaults: bool) -> Option<String> {
+/// With the text of a `json:` reply, leaves out the headers that `openSystem` gives it by itself:
+/// the content type and the length, when they are exactly the defaults.
+fn format_headers_ts(headers: &Headers, json_text: Option<&str>) -> Option<String> {
     let entries: Vec<String> = headers
         .iter()
         .filter(|(k, v)| {
-            let lower = k.to_ascii_lowercase();
-            if skip_json_defaults && lower == "content-length" {
-                return false;
-            }
-            if skip_json_defaults
-                && lower == "content-type"
-                && matches!(v.values(), [one] if one == "application/json")
-            {
-                return false;
-            }
-            true
+            let Some(text) = json_text else { return true };
+            let default = match k.to_ascii_lowercase().as_str() {
+                "content-type" => "application/json".to_owned(),
+                "content-length" => text.len().to_string(),
+                _ => return true,
+            };
+            !matches!(v.values(), [one] if *one == default)
         })
         .map(|(k, v)| {
             let key = format_ts_key(k);
@@ -614,20 +610,16 @@ fn format_respond_spec(frame: &ExportServiceFrame) -> String {
     if let Some(status) = frame.status {
         fields.push(format!("status: {status}"));
     }
-    // `json:` only when the exported test sends the recorded bytes, as in local exports.
-    let parsed_json = if is_json_content_type(&frame.headers) {
-        frame
-            .body
-            .as_ref()
-            .and_then(Body::as_text)
-            .and_then(|t| js_stable_json(t.as_bytes()))
-    } else {
-        None
-    };
-    if let Some(hdrs) = format_headers_ts(&frame.headers, parsed_json.is_some()) {
+    // `json:` only when the exported test sends the recorded bytes, as in local exports. It always
+    // has a length, so a reply recorded without one is `body:`.
+    let text = frame.body.as_ref().and_then(Body::as_text).filter(|_| {
+        is_json_content_type(&frame.headers) && frame.headers.contains_key("content-length")
+    });
+    let json = text.and_then(|t| js_stable_json(t.as_bytes()));
+    if let Some(hdrs) = format_headers_ts(&frame.headers, text.filter(|_| json.is_some())) {
         fields.push(format!("headers: {hdrs}"));
     }
-    if let Some(json_val) = parsed_json {
+    if let Some(json_val) = json {
         fields.push(format!("json: {}", format_ts_value(&json_val)));
     } else if let Some(ref body) = frame.body {
         let non_empty = match body {
@@ -646,7 +638,7 @@ fn format_head_spec(frame: &ExportServiceFrame) -> String {
     if let Some(status) = frame.status {
         fields.push(format!("status: {status}"));
     }
-    if let Some(hdrs) = format_headers_ts(&frame.headers, false) {
+    if let Some(hdrs) = format_headers_ts(&frame.headers, None) {
         fields.push(format!("headers: {hdrs}"));
     }
     format!("{{ {} }}", fields.join(", "))
@@ -662,7 +654,7 @@ fn format_wire_frame(frame: &ExportServiceFrame) -> CliResult<String> {
             if let Some(status) = frame.status {
                 fields.push(format!("status: {status}"));
             }
-            if let Some(hdrs) = format_headers_ts(&frame.headers, false) {
+            if let Some(hdrs) = format_headers_ts(&frame.headers, None) {
                 fields.push(format!("headers: {hdrs}"));
             }
             Ok(format!("{{ {} }}", fields.join(", ")))
@@ -784,6 +776,7 @@ mod tests {
             "content-type".to_owned(),
             HeaderValue::from("application/json"),
         );
+        hdrs.insert("content-length".to_owned(), HeaderValue::from("22"));
         let mut s2 = base_step(2, "search", json!({ "kind": "deliver" }), "search/deliver");
         s2.service_step = Some(ExportServiceStep {
             service: "search".to_owned(),
@@ -981,19 +974,23 @@ mod tests {
 
     #[test]
     fn a_json_respond_is_a_literal_only_when_it_sends_the_recorded_reply() {
-        let spec = |content_type: &str, body: &str| {
+        let spec_with = |content_type: &str, lengths: &[&str], body: &str| {
             let mut headers = Headers::new();
             headers.insert("content-type".to_owned(), HeaderValue::from(content_type));
-            headers.insert(
-                "content-length".to_owned(),
-                HeaderValue::from(body.len().to_string().as_str()),
-            );
+            if let [first, more @ ..] = lengths {
+                let mut value = HeaderValue::from(*first);
+                more.iter().for_each(|length| value.push(*length));
+                headers.insert("content-length".to_owned(), value);
+            }
             format_respond_spec(&ExportServiceFrame {
                 kind: "respond",
                 status: Some(200),
                 headers,
                 body: Some(Body::text(body)),
             })
+        };
+        let spec = |content_type: &str, body: &str| {
+            spec_with(content_type, &[&body.len().to_string()], body)
         };
         let plain = "application/json";
         assert_eq!(
@@ -1007,6 +1004,25 @@ mod tests {
                     "{{ status: 200, headers: {{ \"content-type\": \"{typed}\" }}, json: {{ ok: true }} }}"
                 )
             );
+        }
+        // `json:` sends the body's own length: any other is kept, and a reply without one is `body:`.
+        for (lengths, expected) in [
+            (&["10"][..], r#"{ status: 200, json: { a: "é" } }"#),
+            (
+                &["9"],
+                r#"{ status: 200, headers: { "content-length": "9" }, json: { a: "é" } }"#,
+            ),
+            (
+                &["10", "10"],
+                r#"{ status: 200, headers: { "content-length": ["10", "10"] }, json: { a: "é" } }"#,
+            ),
+            (
+                &[],
+                r#"{ status: 200, headers: { "content-type": "application/json" }, body: "{\"a\":\"é\"}" }"#,
+            ),
+        ] {
+            let spec = spec_with(plain, lengths, "{\"a\":\"é\"}");
+            assert_eq!(spec, expected, "{lengths:?}");
         }
         for body in [
             r#"{"id":12345678901234567890}"#,

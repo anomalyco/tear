@@ -1820,14 +1820,15 @@ fn decode_chunked_body(buf: &[u8]) -> Option<DecodedChunkedBody> {
         let rest = &buf[pos..];
         let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
         let line = &rest[..line_end];
-        if has_bare_cr_lf(line) {
+        let line_text = std::str::from_utf8(line).ok()?;
+        let (hex, ext) = line_text.split_once(';').unwrap_or((line_text, ""));
+        if hex.is_empty()
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || !ext.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+        {
             return None;
         }
-        let hex = line.split(|&b| b == b';').next().unwrap_or(&[]);
-        if hex.is_empty() || !hex.iter().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let size = usize::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+        let size = usize::from_str_radix(hex, 16).ok()?;
         pos += line_end + 2;
         if size == 0 {
             let mut trailers = Vec::new();
@@ -2719,6 +2720,8 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\n0\n\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=1\nb=2\r\nabc\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=1\rb=2\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;\0\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;\xff\r\nabc\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: yes\nX-Other: 1\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n : 1\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n   : 1\r\n\r\n",

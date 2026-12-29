@@ -117,6 +117,32 @@ describe("ReplaySwitch service headers", () => {
     });
   });
 
+  test("a json reply has its length in bytes, unless its headers have one", () => {
+    const get = (conn: string): Message => ({
+      conn,
+      from: "app",
+      to: "api",
+      kind: "request",
+      method: "GET",
+      url: "http://api.tear.test/a",
+      headers: {},
+      body: null,
+    });
+    const sw = makeSwitch();
+    sw.absorb("app", "h", replyWith([get("c1"), get("c2"), get("c3")]));
+    const json = { a: "\u00e9" };
+    sw.replyService("api", "api#1", { kind: "respond", status: 200, json });
+    sw.replyService("api", "api#2", { kind: "respond", status: 200, headers: { "Content-Length": "99" }, json });
+    sw.replyService("api", "api#3", { status: 200, json });
+
+    const type = "application/json";
+    expect(sw.ready().map((item) => (sw.take(item).msg as { headers?: unknown }).headers)).toEqual([
+      { "content-type": type, "content-length": "10" },
+      { "content-type": type, "content-length": "99" },
+      { "content-type": type, "content-length": "10" },
+    ]);
+  });
+
   test("replyService parses raw HTTP text when headers is explicitly null", () => {
     const sw = makeSwitch();
     sw.absorb(

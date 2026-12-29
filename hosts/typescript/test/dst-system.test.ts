@@ -692,18 +692,79 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
     expect(() => sw.replyService("llm", "llm#1", { kind: "send", text: "\uFEFF3\r\nabc\r\n" })).toThrow("bad chunk size");
   });
 
-  test("a chunk size is trimmed of the white space the fabric trims, U+0085 included", () => {
+  test("a chunk size is read as the fabric reads it: hex, and an extension after ';'", () => {
     const sw = openCall();
     sw.replyService("llm", "llm#1", reply.sseHead());
-    sw.replyService("llm", "llm#1", { kind: "send", text: "\u0085 3\u2003\u0085\r\nabc\r\n" });
-    expect(appReceives(sw)).toEqual(streamed(200, "abc"));
+    sw.replyService("llm", "llm#1", { kind: "send", text: "03\r\nabc\r\nA;ext=1\r\n0123456789\r\n" });
+    expect(appReceives(sw)).toEqual(streamed(200, "abc0123456789"));
   });
 
-  test("a chunk size is read as the fabric reads it: hex, an optional '+', and an extension after ';'", () => {
+  test("a chunk size with a sign, white space or a control byte is refused, as the fabric refuses it", () => {
+    for (const size of ["+3", " 3", "3 ", "\t3", "3 ;a=1", "\u00853", "3;a\nb", "3;a\rb", "3;\x00", "3;a\x00b", "3;a=\x0b", "3;a=\x7f"]) {
+      const sw = openCall();
+      sw.replyService("llm", "llm#1", reply.sseHead());
+      expect(() => sw.replyService("llm", "llm#1", { kind: "send", text: size + "\r\nabc\r\n" })).toThrow(/llm#1.*bad chunk size/);
+    }
+  });
+
+  test("a trailer line needs a valid name and no bare CR or LF, as in the fabric", () => {
+    const respond = (lines: string) => {
+      const sw = openCall();
+      sw.replyService("llm", "llm#1", {
+        kind: "respond",
+        text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n" + lines + "\r\n\r\n",
+      });
+      return appReceives(sw);
+    };
+    for (const lines of ["X-Sum: 1", "X-Sum:", "x.y!z: 1\r\nX-Sum: a:b"]) {
+      expect(respond(lines)).toEqual([{ kind: "response", status: 200, body: { text: "abc" }, stream: undefined }]);
+    }
+    for (const lines of [": 1", " : 1", "X Y: 1", "X-Sum : 1", "X\u00e9: 1", "X-Sum: 1\r\n folded: 2", "X-Sum: 1\nX-Id: 2", "X-Sum: 1\rX-Id: 2"]) {
+      expect(() => respond(lines)).toThrow(/llm#1.*bad chunk trailer/);
+    }
+  });
+
+  test("a whole chunked response that is cut off or goes on is refused, as the fabric refuses it", () => {
+    for (const [chunks, error] of [
+      ["3\r\nabc\r\n5\r\nde", "inside a chunk"],
+      ["3\r\nabc\r\n0\r\n", "inside a chunk"],
+      ["3\r\nabc\r\n0\r\n\r\njunk", "after the last chunk"],
+      ["3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\njunk", "after the last chunk"],
+    ] as const) {
+      const sw = openCall();
+      const text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks;
+      expect(() => sw.replyService("llm", "llm#1", { kind: "respond", text })).toThrow(error);
+      expect(appReceives(sw)).toEqual([]);
+    }
+  });
+
+  test("only a final chunked Transfer-Encoding token dechunks", () => {
+    const framed = "3\r\nabc\r\n0\r\n\r\n";
+    for (const te of ["x-chunked", "chunked, gzip", "chun\u212aed"]) {
+      const sw = openCall();
+      sw.replyService("llm", "llm#1", {
+        kind: "respond",
+        text: `HTTP/1.1 200 OK\r\nTransfer-Encoding: ${te}\r\n\r\n${framed}`,
+      });
+      expect(appReceives(sw)).toEqual([{ kind: "response", status: 200, body: { text: framed }, stream: undefined }]);
+    }
+    for (const te of ["chunked", "CHUNKED", "gzip, chunked"]) {
+      const sw = openCall();
+      sw.replyService("llm", "llm#1", {
+        kind: "respond",
+        text: `HTTP/1.1 200 OK\r\nTransfer-Encoding: ${te}\r\n\r\n${framed}`,
+      });
+      expect(appReceives(sw)).toEqual([{ kind: "response", status: 200, body: { text: "abc" }, stream: undefined }]);
+    }
+  });
+
+  test("a streamed send refuses trailing bytes after the last chunk", () => {
     const sw = openCall();
     sw.replyService("llm", "llm#1", reply.sseHead());
-    sw.replyService("llm", "llm#1", { kind: "send", text: "+3\r\nabc\r\nA;ext=1\r\n0123456789\r\n" });
-    expect(appReceives(sw)).toEqual(streamed(200, "abc0123456789"));
+    expect(() =>
+      sw.replyService("llm", "llm#1", { kind: "send", text: "3\r\nabc\r\n0\r\n\r\njunk" }),
+    ).toThrow(/llm#1.*bytes after the last chunk/);
+    expect(appReceives(sw)).toEqual([{ kind: "response", status: 200, body: undefined, stream: true }]);
   });
 
   test("an empty body stays empty", () => {
