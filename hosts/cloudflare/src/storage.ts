@@ -170,14 +170,15 @@ export interface ListOptions {
   readonly limit?: number;
 }
 
-/** Reads each option once, wherever it's defined (a prototype or a getter too), and nothing else. */
-export function copyListOptions(o: ListOptions): { [K in keyof Required<ListOptions>]: ListOptions[K] } {
+/**
+ * Reads each option once, wherever it's defined (a prototype or a getter too), and nothing else:
+ * `startKey` and `endKey` only when `start` and `end` aren't set.
+ */
+export function copyListOptions(o: ListOptions): { [K in Exclude<keyof ListOptions, "startKey" | "endKey">]-?: ListOptions[K] } {
   return {
-    start: o.start,
-    startKey: o.startKey,
+    start: o.start ?? o.startKey,
     startAfter: o.startAfter,
-    end: o.end,
-    endKey: o.endKey,
+    end: o.end ?? o.endKey,
     prefix: o.prefix,
     reverse: o.reverse,
     limit: o.limit,

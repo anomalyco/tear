@@ -219,8 +219,8 @@ export class KvStore {
       async put(key, value, options = {}) {
         checkKey(key);
         // Read before anything is awaited: the options count as they are at the call.
-        const { expirationTtl, expiration: expirationAt } = options;
-        const metadata = options.metadata === undefined ? null : (JSON.stringify(options.metadata) ?? null);
+        const { expirationTtl, expiration: expirationAt, metadata: md } = options;
+        const metadata = md === undefined ? null : (JSON.stringify(md) ?? null);
         const bytes =
           typeof value === "string"
             ? encoder.encode(value)

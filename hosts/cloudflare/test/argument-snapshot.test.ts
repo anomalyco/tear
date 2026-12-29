@@ -158,6 +158,21 @@ describe("Durable Object storage", () => {
     expect(object.gate.storage).toBe(0);
   });
 
+  test("list(options) doesn't read startKey next to start, or endKey next to end", async () => {
+    await storage.put({ a: 1, b: 2, c: 3 });
+    const options = {
+      start: "b",
+      get startKey(): never {
+        throw new Error("startKey read");
+      },
+      end: "c",
+      get endKey(): never {
+        throw new Error("endKey read");
+      },
+    };
+    expect([...(await storage.list(options)).keys()]).toEqual(["b"]);
+  });
+
   test("an evicted object's operations report the eviction before reading their arguments", () => {
     const evicted = new GatedStorage(object, -1);
     expect(() => evicted.get(throwingKeys())).toThrow("evicted");
@@ -198,6 +213,25 @@ describe("KV", () => {
     metadata.n = 2;
     await done;
     expect((await kv.getWithMetadata("k")).metadata).toEqual({ n: 1 });
+  });
+
+  test("put reads each option once", async () => {
+    const kv = namespace();
+    const nowS = Number(T0 / 1_000_000_000n);
+    const reads: string[] = [];
+    const options = {
+      get expiration() {
+        reads.push("expiration");
+        return nowS + 200;
+      },
+      get metadata() {
+        reads.push("metadata");
+        return reads.filter((r) => r === "metadata").length;
+      },
+    };
+    await kv.put("k", "v", options);
+    expect((await kv.getWithMetadata("k")).metadata).toBe(1);
+    expect(reads).toEqual(["expiration", "metadata"]);
   });
 
   test("put of a stream stores the metadata as it was at the call", async () => {
