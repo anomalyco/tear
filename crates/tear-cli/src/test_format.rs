@@ -332,6 +332,10 @@ OPTIONS:
   --out <FILE>        Save the full JSON report to FILE
   -h, --help          Print human-readable help
 
+ENVIRONMENT:
+  TEAR_CALL_TIMEOUT_MS  Per-call host reply timeout in milliseconds (default: 10000, max: 86400000)
+  TEAR_OPEN_TIMEOUT_MS  First open timeout for a fresh host process in milliseconds (default: 120000)
+
 EXIT CODES:
   0  every test passed
   1  a test failed

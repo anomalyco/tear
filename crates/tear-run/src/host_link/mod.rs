@@ -306,11 +306,14 @@ pub(crate) enum ReaderMsg {
 }
 
 pub(crate) fn format_timeout(d: Duration) -> String {
-    if d.subsec_nanos() == 0 {
+    let base = if d.subsec_nanos() == 0 {
         format!("host timed out after {}s", d.as_secs())
     } else {
         format!("host timed out after {:.3}s", d.as_secs_f64())
-    }
+    };
+    format!(
+        "{base} (set TEAR_CALL_TIMEOUT_MS, or TEAR_OPEN_TIMEOUT_MS for open, to raise it)"
+    )
 }
 
 /// Reads newline-terminated frames from a host's output on a thread of its own, transparently
@@ -1791,6 +1794,18 @@ mod tests {
         assert_eq!(
             parse_call_timeout_ms(Some("99999999999999999999999999")),
             MAX_CALL_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn format_timeout_names_timeout_env_vars() {
+        assert_eq!(
+            format_timeout(Duration::from_secs(10)),
+            "host timed out after 10s (set TEAR_CALL_TIMEOUT_MS, or TEAR_OPEN_TIMEOUT_MS for open, to raise it)"
+        );
+        assert_eq!(
+            format_timeout(Duration::from_millis(250)),
+            "host timed out after 0.250s (set TEAR_CALL_TIMEOUT_MS, or TEAR_OPEN_TIMEOUT_MS for open, to raise it)"
         );
     }
 
