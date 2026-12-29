@@ -17,7 +17,7 @@ import { type HeaderMap, type Message, type NodeInfo, type Schedule, type Schedu
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
 import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
 import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
-import { fetchResetError } from "./http-reset.ts";
+import { fetchRefusedError, fetchResetError } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
 import { type SpawnApi, currentNetTarget, isBunRuntime, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
@@ -171,6 +171,7 @@ type Slot = () => Message[];
 interface ClientConn {
   readonly conn: string;
   readonly to: string;
+  readonly url: string;
   /** Whether it's a `HEAD` request: its response has no body, whatever the server sent. */
   readonly head: boolean;
   state: "waiting" | "streaming" | "closed";
@@ -880,7 +881,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     };
     let c!: ClientConn;
     const response = new Promise<Response>((resolve, reject) => {
-      c = { conn, to: route.name, head: req.method === "HEAD", state: "waiting", resolve, reject, sent: () => entry.msg !== null };
+      c = { conn, to: route.name, url: req.url, head: req.method === "HEAD", state: "waiting", resolve, reject, sent: () => entry.msg !== null };
     });
     this.clientConns.set(conn, c);
     if (signal !== undefined && signal !== null) {
@@ -1300,8 +1301,11 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         return;
       case "reset": {
         const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
-        const err = fetchResetError(`fetch failed: ${c.to} reset the connection (${m.reason})`, engine);
         const was = c.state;
+        const err =
+          was === "waiting" && m.refused === true
+            ? fetchRefusedError(`fetch failed: ${c.to} refused the connection (${m.reason})`, c.url, engine)
+            : fetchResetError(`fetch failed: ${c.to} reset the connection (${m.reason})`, engine);
         c.state = "closed";
         c.detach?.();
         if (was === "waiting") c.reject(err);
@@ -1342,7 +1346,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     if (handler === null) {
       s.state = "closed";
       this.serverConns.delete(m.conn);
-      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason: `${node} isn't serving (no Bun.serve)` });
+      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason: `${node} isn't serving (no Bun.serve)`, refused: true });
       return;
     }
     const init: RequestInit = { method: m.method, headers: webHeaders(m.headers), signal: s.abort.signal };

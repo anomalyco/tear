@@ -185,7 +185,7 @@ fn trace_message(
     }
     match &m.kind {
         MessageKind::Response { status, .. } => e["status"] = json!(status),
-        MessageKind::Reset { reason } | MessageKind::WsClose { reason, .. }
+        MessageKind::Reset { reason, .. } | MessageKind::WsClose { reason, .. }
             if !reason.is_empty() =>
         {
             e["reason"] = json!(reason);
@@ -1085,6 +1085,7 @@ impl<'c> Fabric<'c> {
             ReplyPart::End => out.push(msg(MessageKind::End)),
             ReplyPart::Cut => out.push(msg(MessageKind::Reset {
                 reason: "cut".to_owned(),
+                refused: false,
             })),
         }
         if ended
@@ -1197,6 +1198,7 @@ impl<'c> Fabric<'c> {
                         to: to.clone(),
                         kind: MessageKind::Reset {
                             reason: "cut".to_owned(),
+                            refused: false,
                         },
                     },
                     generation,

@@ -49,6 +49,7 @@ const messages: Message[] = [
   { ...base, kind: "chunk", body: { text: "data: {}\n\n" } },
   { ...base, kind: "end" },
   { ...base, kind: "reset", reason: "aborted" },
+  { ...base, kind: "reset", reason: "server isn't serving (no Bun.serve)", refused: true },
   { ...base, kind: "ws-open", url: "ws://server.tear.test/ws", protocols: ["chat"] },
   { ...base, kind: "ws-accept", protocol: "chat" },
   { ...base, kind: "ws-accept", protocol: null },

@@ -11,7 +11,7 @@ import { Readable } from "node:stream";
 import { inspect } from "node:util";
 import { httpDestination } from "../system/hooks.ts";
 import { NULL_BODY } from "./body.ts";
-import { isFetchReset } from "./http-reset.ts";
+import { isFetchReset, refusalOf } from "./http-reset.ts";
 
 type Module = "node:http" | "node:https";
 
@@ -478,7 +478,7 @@ export class TearClientRequest extends EventEmitter {
       (err: unknown) => {
         if (this.destroyed) return;
         this.detach();
-        const out = isFetchReset(err) ? resetError("socket hang up") : err instanceof Error ? err : new Error(String(err));
+        const out = refusalOf(err) ?? (isFetchReset(err) ? resetError("socket hang up") : err instanceof Error ? err : new Error(String(err)));
         this.emit("error", out);
         this.closeRequest();
       },

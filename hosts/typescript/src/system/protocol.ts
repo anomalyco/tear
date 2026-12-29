@@ -60,7 +60,7 @@ export type MessagePayload =
   | { readonly kind: "response"; readonly status: number; readonly headers: HeaderMap; readonly stream: true }
   | { readonly kind: "chunk"; readonly body: Body }
   | { readonly kind: "end" }
-  | { readonly kind: "reset"; readonly reason: string }
+  | { readonly kind: "reset"; readonly reason: string; readonly refused?: true }
   | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly cf?: true }
   | { readonly kind: "ws-accept"; readonly protocol: string | null }
   | { readonly kind: "ws-message"; readonly body: Body }
@@ -941,6 +941,10 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
       break;
     case "reset":
       out["reason"] = m.reason;
+      if (m.refused !== undefined) {
+        if (m.refused !== true) throw new ProtocolError("field 'refused' must be true when present");
+        out["refused"] = true;
+      }
       break;
     case "ws-open":
       Object.assign(out, { url: m.url, protocols: [...m.protocols] });
@@ -1235,7 +1239,7 @@ const MESSAGE_FIELDS: Record<MessageKind, readonly string[]> = {
   response: ["status", "headers", "body", "stream"],
   chunk: ["body"],
   end: [],
-  reset: ["reason"],
+  reset: ["reason", "refused"],
   "ws-open": ["url", "protocols", "cf"],
   "ws-accept": ["protocol"],
   "ws-message": ["body"],
@@ -1286,8 +1290,11 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
       }
       return { kind, body };
     }
-    case "reset":
-      return { kind, reason: r.str(o, "reason") };
+    case "reset": {
+      const refused = "refused" in o ? o["refused"] : undefined;
+      if (refused !== undefined && refused !== true) r.fail("'refused' must be true when present");
+      return { kind, reason: r.str(o, "reason"), ...(refused === true ? { refused: true as const } : {}) };
+    }
     case "ws-open": {
       const cf = "cf" in o ? o["cf"] : undefined;
       if (cf !== undefined && cf !== true) r.fail("'cf' must be true when present");
