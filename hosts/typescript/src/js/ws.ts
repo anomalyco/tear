@@ -82,8 +82,8 @@ function handshakeErrorOf(client: TearClientWebSocket): Error {
   return new Error(`Unexpected server response: ${failure}`);
 }
 
-/** Why a handshake failed: the status that answered it, nothing serving, or a cut connection. */
-type HandshakeFailure = number | "refused" | "cut";
+/** Why a handshake failed: the status that answered it, nothing serving, a cut connection, or the app's own `close()`. */
+type HandshakeFailure = number | "refused" | "cut" | "closed";
 
 type Frame = string | ArrayBufferLike | ArrayBufferView | Blob;
 type FrameKind = "ws-message" | "ws-ping" | "ws-pong";
@@ -342,6 +342,9 @@ class WsCloseEvent extends WsEvent {
 Object.defineProperty(WsCloseEvent, "name", { value: "CloseEvent" });
 makeGettersEnumerable(WsCloseEvent, "code", "reason", "wasClean");
 
+/** undici's `unsigned long`: unlike WebIDL's, it keeps a negative number's sign. */
+const undiciLong = (value: unknown): number => Math.trunc(Number(value)) % 2 ** 32 || 0;
+
 /** Stand-in for Node 24, where undici's `ErrorEvent` exists on `ev.constructor` but not as a global. */
 class FallbackErrorEvent extends Event {
   readonly #message: string;
@@ -369,8 +372,8 @@ class FallbackErrorEvent extends Event {
     const opts = init ?? {};
     this.#message = opts.message === undefined ? "" : String(opts.message);
     this.#filename = opts.filename === undefined ? "" : String(opts.filename);
-    this.#lineno = Number(opts.lineno) | 0;
-    this.#colno = Number(opts.colno) | 0;
+    this.#lineno = undiciLong(opts.lineno);
+    this.#colno = undiciLong(opts.colno);
     this.#error = opts.error;
   }
   get message(): string {
@@ -598,7 +601,7 @@ export class TearClientWebSocket extends EventTarget {
       case "ws-message": {
         if (this.readyState !== OPEN) return;
         const data = "text" in m.body ? m.body.text : binaryOf(m.body, this.binaryType);
-        this[INSTANCE].dispatchEvent(new MessageEvent("message", { data }));
+        this[INSTANCE].dispatchEvent(this.frameEvent("message", data));
         return;
       }
       case "ws-ping":
@@ -610,11 +613,11 @@ export class TearClientWebSocket extends EventTarget {
           kind: "ws-pong",
           ...(m.body === undefined ? {} : { body: m.body }),
         });
-        this[INSTANCE].dispatchEvent(new MessageEvent("ping", { data: bodyBuffer(m.body) }));
+        this[INSTANCE].dispatchEvent(this.frameEvent("ping", bodyBuffer(m.body)));
         return;
       case "ws-pong":
         if (this.readyState !== OPEN) return;
-        this[INSTANCE].dispatchEvent(new MessageEvent("pong", { data: bodyBuffer(m.body) }));
+        this[INSTANCE].dispatchEvent(this.frameEvent("pong", bodyBuffer(m.body)));
         return;
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
@@ -642,17 +645,24 @@ export class TearClientWebSocket extends EventTarget {
 
   /** The connection failed, or never opened. */
   private failed(): void {
-    const connecting = this.readyState === CONNECTING;
-    this.readyState = CLOSED;
+    const failure = this.readyState === CONNECTING ? this[FAILURE] : undefined;
     this[OUTGOING].drop();
-    this[INSTANCE].dispatchEvent(this.errorEvent(connecting ? this[FAILURE] : undefined));
+    this.lost(this.errorEvent(failure));
+  }
+
+  private lost(error: Event | null): void {
+    this.readyState = CLOSED;
+    if (error !== null) this[INSTANCE].dispatchEvent(error);
     this[INSTANCE].dispatchEvent(closeEvent(1006, "", false));
   }
 
-  /** The `error` event. `failure` is why the handshake failed, if that's what happened: Node's event never says. */
-  protected errorEvent(_failure?: HandshakeFailure): Event {
+  /** The `error` event, or null for none. `failure` is why the handshake failed, if that's what happened: Node's event never says. */
+  protected errorEvent(_failure?: HandshakeFailure): Event | null {
     return new NodeErrorEvent("error", { message: "", filename: "", lineno: 0, colno: 0, error: new TypeError("") });
   }
+
+  /** Whether returning `false` from an `on...` handler cancels a cancelable event (Bun does, Node doesn't). */
+  protected readonly cancelOnFalse: boolean = false;
 
   /** The trial ended: no more events. */
   drop(): void {
@@ -671,10 +681,12 @@ export class TearClientWebSocket extends EventTarget {
     this[OUTGOING].drop();
     this[OUTGOING].idle(() => {
       if (this.readyState === CLOSED) return; // dropped: the trial ended
-      this.readyState = CLOSED;
-      if (connecting) this[INSTANCE].dispatchEvent(this.errorEvent());
-      this[INSTANCE].dispatchEvent(closeEvent(1006, "", false));
+      this.lost(connecting ? this.errorEvent("closed") : null);
     });
+  }
+
+  private frameEvent(type: "message" | "ping" | "pong", data: unknown): MessageEvent {
+    return new MessageEvent(type, { data, origin: new URL(this.url).origin });
   }
 
   /** Sets an `on...` handler. It's a listener only while there is one: Node shows `currentTarget` to an event's first listener alone. */
@@ -689,7 +701,9 @@ export class TearClientWebSocket extends EventTarget {
   readonly #callHandler = (ev: Event): void => {
     const handler = this.#handlers.get(ev.type);
     try {
-      if (typeof handler === "function") handler.call(this[INSTANCE], ev);
+      if (typeof handler === "function" && handler.call(this[INSTANCE], ev) === false && this.cancelOnFalse) {
+        ev.preventDefault();
+      }
     } catch (err) {
       this.port.fail(err);
     }
@@ -698,6 +712,8 @@ export class TearClientWebSocket extends EventTarget {
 
 /** Adds Bun's `terminate()` and the close codes Bun takes besides the WebSocket API's. */
 export class TearBunClientWebSocket extends TearClientWebSocket {
+  protected override readonly cancelOnFalse = true;
+
   protected override checkCloseCode(code: number): void {
     if (!wireCloseCode(code)) {
       throw new DOMException(`The close code must be in 1000-1014, except 1004-1006, or in 3000-4999, got ${code}`, "InvalidAccessError");
@@ -710,10 +726,11 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
   }
 
   /** Bun says why in the event's message, and puts the code of a lost connection on its error. */
-  protected override errorEvent(failure?: HandshakeFailure): Event {
-    if (failure === undefined) return new Event("error");
+  protected override errorEvent(failure?: HandshakeFailure): Event | null {
+    if (failure === undefined) return null; // an open connection that's lost only closes
     const [reason, code] =
-      failure === "refused" ? ["Failed to connect", "ECONNREFUSED"]
+      failure === "closed" ? ["WebSocket is closed before the connection is established"]
+      : failure === "refused" ? ["Failed to connect", "ECONNREFUSED"]
       : failure === "cut" ? ["Connection ended", "ECONNRESET"]
       : [`Expected 101 status code: ${failure}`];
     const message = `WebSocket connection to '${withoutLogin(new URL(this.url).href)}' failed: ${reason}`;

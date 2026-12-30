@@ -2386,11 +2386,15 @@ function xhrText(body: ArrayBuffer, { xml, charset }: { xml: boolean; charset: s
   const mark = a === 0xef && b === 0xbb && c === 0xbf ? "utf-8" : a === 0xff && b === 0xfe ? "utf-16le" : a === 0xfe && b === 0xff ? "utf-16be" : "";
   let text = decode(mark || charset);
   if (text === null && xml && bytes.length >= 8) {
-    const start = new TextDecoder("latin1").decode(bytes.subarray(0, bytes.indexOf(0x3e) + 1));
-    const declared = XML_ENCODING.exec(start)?.[2];
-    if (declared !== undefined) text = decode(declared, true);
-    else if (/^<\0\?\0x\0/.test(start)) text = decode("utf-16le");
-    else if (/^\0<\0\?\0x/.test(start)) text = decode("utf-16be");
+    const latin1 = (end: number) => new TextDecoder("latin1").decode(bytes.subarray(0, end));
+    const start = latin1(6);
+    // UTF-16 shows in the first bytes, even if the declaration never ends.
+    if (start === "<\0?\0x\0") text = decode("utf-16le");
+    else if (start === "\0<\0?\0x") text = decode("utf-16be");
+    else if (start.startsWith("<?xml")) {
+      const declared = XML_ENCODING.exec(latin1(bytes.indexOf(0x3e) + 1))?.[2];
+      if (declared !== undefined) text = decode(declared, true);
+    }
   }
   return text ?? decode("utf-8")!;
 }

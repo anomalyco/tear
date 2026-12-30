@@ -1,6 +1,8 @@
 /** WebSockets in-band (plan §7.4, §14.2): the client `WebSocket`, `Bun.serve`'s handlers, and the `ws` shim. */
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import http from "node:http";
+import { type AddressInfo, createServer } from "node:net";
 import { constants } from "node:os";
 import { Readable } from "node:stream";
 import { js } from "../../src/js/index.ts";
@@ -10,7 +12,7 @@ import type { Message } from "../../src/system/index.ts";
 import type { WireMessage } from "../../src/system/protocol.ts";
 import { wrapWs } from "../../src/system/hooks.ts";
 import { logSubclass, SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
-import { drive, failed, json, msg, ok } from "./helpers.ts";
+import { URLS, drive, failed, json, msg, ok } from "./helpers.ts";
 
 let open: ReturnType<typeof drive>[] = [];
 afterEach(async () => {
@@ -135,15 +137,110 @@ describe("the client WebSocket", () => {
     expect((ok(await h.act({ kind: "log" })).result as unknown[]).at(-1)).toEqual(["close", 1001, "going away", true, 3]);
   });
 
-  test("a reset (a cut) closes it abnormally: error, then close with code 1006; later frames are dropped", async () => {
+  test("a reset (a cut) closes it abnormally: close with code 1006, and no error on Bun; later frames are dropped", async () => {
     const h = client();
     ok(await h.open());
     ok(await h.act({ kind: "connect" }));
     ok(await h.deliver(ws.accept("client/0", "server", "client")));
     ok(await h.deliver(ws.reset("client/0", "server", "client", "cut")));
     ok(await h.deliver(ws.text("client/0", "server", "client", "late")));
-    expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "", 1], ["error"], ["close", 1006, "", false, 3]]);
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "", 1], ["close", 1006, "", false, 3]]);
   });
+
+  test("Bun's global fires no error for an open connection that's lost, and says why for one the app closes while connecting", async () => {
+    const watch = (what: "lost" | "close" | "terminate", socket: WebSocket, log: unknown[], done = () => {}) => {
+      socket.onopen = () => log.push([what, "open"]);
+      socket.onerror = (e) => {
+        const { message, error } = e as ErrorEvent;
+        log.push([what, String(e), message.replace(socket.url, "URL"), (error as Error).message === message, "code" in (error as Error), socket.readyState]);
+      };
+      socket.onclose = (e) => {
+        log.push([what, e.code, e.reason, e.wasClean, socket.readyState]);
+        done();
+      };
+      if (what !== "lost") (socket as WebSocket & { terminate(): void })[what]();
+      log.push([what, "returned", socket.readyState]);
+    };
+    const real: unknown[] = [];
+    const server = createServer((sock) => {
+      sock.on("error", () => {});
+      sock.once("data", (head) => {
+        const key = /sec-websocket-key: (\S+)/i.exec(head.toString())![1];
+        const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+        sock.end(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+      });
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    for (const what of ["lost", "close", "terminate"] as const) await new Promise<void>((done) => watch(what, new WebSocket(url), real, done));
+    server.close();
+
+    const log: unknown[] = [];
+    const act = (_app: null, what: "lost" | "close" | "terminate") => watch(what, new WebSocket("ws://server.tear.test/"), log);
+    const h = track(drive(js<null, "lost" | "close" | "terminate">({ engine: "bun", runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    ok(await h.act("lost"));
+    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.reset("client/0", "server", "client")));
+    ok(await h.act("close"));
+    ok(await h.act("terminate"));
+    expect(log).toEqual(real);
+    const why = "WebSocket connection to 'URL' failed: WebSocket is closed before the connection is established";
+    expect(log).toEqual([
+      ["lost", "returned", 0],
+      ["lost", "open"],
+      ["lost", 1006, "", false, 3],
+      ...["close", "terminate"].flatMap((what) => [[what, "returned", 2], [what, "[object ErrorEvent]", why, true, false, 3], [what, 1006, "", false, 3]]),
+    ]);
+  });
+
+  // What Node 22, 24 and 26 and Bun 1.4.4 to 1.5.0 give for each.
+  for (const engine of ["bun", "node"] as const) {
+    test(`a message on ${engine}'s global has the server's origin`, async () => {
+      for (const [url, base, origin] of [
+        ["ws://server.tear.test/room?q=1", "http://server.tear.test", "ws://server.tear.test"],
+        ["ws://server.tear.test:80/", "http://server.tear.test", "ws://server.tear.test"],
+        ["ws://SERVER.tear.test:8080/", "http://server.tear.test:8080", "ws://server.tear.test:8080"],
+        ["ws://user:pass@server.tear.test:8080/", "http://server.tear.test:8080", "ws://server.tear.test:8080"],
+        ["ws://[::1]:8080/", "http://[::1]:8080", "ws://[::1]:8080"],
+        ["wss://server.tear.test:443/", "https://server.tear.test", "wss://server.tear.test"],
+        ["wss://server.tear.test:8443/", "https://server.tear.test:8443", "wss://server.tear.test:8443"],
+      ] as const) {
+        const log: unknown[] = [];
+        const act = () => {
+          const socket = new WebSocket(url);
+          for (const type of ["message", ...(engine === "bun" ? ["ping", "pong"] : [])]) {
+            socket.addEventListener(type, (ev) => log.push([type, (ev as MessageEvent).origin]));
+          }
+        };
+        const h = track(drive(js<null, null>({ engine, runtime: builtins(), start: () => null, act }), "client"));
+        ok(await h.open({ urls: { ...URLS, server: base } }));
+        ok(await h.act(null));
+        ok(await h.deliver(ws.accept("client/0", "server", "client")));
+        ok(await h.deliver(ws.text("client/0", "server", "client", "hi")));
+        ok(await h.deliver(ws.ping("client/0", "server", "client")));
+        ok(await h.deliver(ws.pong("client/0", "server", "client")));
+        expect(log).toEqual(["message", ...(engine === "bun" ? ["ping", "pong"] : [])].map((type) => [type, origin]));
+      }
+    });
+
+    test(`returning false from an on... handler cancels a cancelable event on Bun and not on Node (${engine})`, async () => {
+      const probe = (socket: WebSocket) =>
+        (["open", "message", "error", "close"] as const).map((type) => {
+          socket[`on${type}`] = () => false;
+          const ev = new Event(type, { cancelable: true });
+          const kept = socket.dispatchEvent(ev);
+          return [type, kept, ev.defaultPrevented];
+        });
+      const real = engine === "bun" ? probe(new WebSocket("ws://127.0.0.1:1/")) : null;
+      const act = () => probe(new WebSocket("ws://server.tear.test/"));
+      const h = track(drive(js<null, null>({ engine, runtime: builtins(), start: () => null, act }), "client"));
+      ok(await h.open());
+      const got = ok(await h.act(null)).result;
+      if (real !== null) expect(got).toEqual(real);
+      expect(got).toEqual(["open", "message", "error", "close"].map((type) => [type, engine !== "bun", engine === "bun"]));
+    });
+  }
 
   test("a reset before the accept fails the connection with 1006 and frees inFlight", async () => {
     const h = client();
@@ -227,7 +324,8 @@ describe("the client WebSocket", () => {
     ok(await h.act(null));
     ok(await h.deliver(ws.accept("client/0", "server", "client")));
     expect(failed(await h.deliver(ws.text("client/0", "server", "client", "hi"))).error.message).toContain("handler threw");
-    ok(await h.deliver(ws.reset("client/0", "server", "client")));
+    ok(await h.act(null));
+    ok(await h.deliver(ws.reset("client/1", "server", "client")));
     expect(log).toEqual(types.flatMap((type) => [`${type}: before`, [type, true, true, true, Event.AT_TARGET], `${type}: after`]));
   });
 
