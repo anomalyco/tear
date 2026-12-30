@@ -175,13 +175,108 @@ function exportedSpecifiers(pkg: string, pkgJsonPath: string): string[] {
   return specs;
 }
 
+function isFallbackTearSpecifier(specifier: string): boolean {
+  return (
+    specifier === "@anomaly/tear" ||
+    specifier.startsWith("@anomaly/tear/") ||
+    specifier === "@anomaly/tear-browser" ||
+    specifier.startsWith("@anomaly/tear-browser/") ||
+    specifier === "@anomaly/tear-cloudflare" ||
+    specifier.startsWith("@anomaly/tear-cloudflare/") ||
+    specifier.startsWith("@tear/")
+  );
+}
+
+function isFallbackResolveError(err: unknown): boolean {
+  const code = err !== null && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
+  return (
+    code === "ERR_MODULE_NOT_FOUND" ||
+    code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ||
+    code === "MODULE_NOT_FOUND"
+  );
+}
+
+interface NodeResolveContext {
+  parentURL?: string;
+  conditions?: string[];
+  importAttributes?: Record<string, string>;
+}
+
+interface NodeResolveResult {
+  url: string;
+  format?: string | null;
+  shortCircuit?: boolean;
+}
+
+type NodeNextResolve = (specifier: string, context?: NodeResolveContext) => NodeResolveResult;
+
+interface NodeModuleHooksApi {
+  registerHooks?: (hooks: {
+    resolve?: (specifier: string, context: NodeResolveContext, nextResolve: NodeNextResolve) => NodeResolveResult;
+  }) => void;
+  register?: (specifier: string, options?: { data?: unknown }) => void;
+}
+
+async function installNodeFallbackResolver(fallbackRoot: string): Promise<void> {
+  const fallbackParentUrl = pathToFileURL(join(fallbackRoot, "__tear_fallback__.mjs")).href;
+  const nodeModule = (await import("node:module")) as unknown as NodeModuleHooksApi;
+  if (typeof nodeModule.registerHooks === "function") {
+    nodeModule.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (!isFallbackTearSpecifier(specifier)) {
+          return nextResolve(specifier, context);
+        }
+        try {
+          return nextResolve(specifier, context);
+        } catch (err) {
+          if (context.parentURL === fallbackParentUrl || !isFallbackResolveError(err)) {
+            throw err;
+          }
+          return nextResolve(specifier, { ...context, parentURL: fallbackParentUrl });
+        }
+      },
+    });
+    return;
+  }
+  if (typeof nodeModule.register === "function") {
+    const loaderSource = [
+      "let fallbackParentUrl;",
+      "export function initialize(data) { fallbackParentUrl = data.fallbackParentUrl; }",
+      "export async function resolve(specifier, context, nextResolve) {",
+      "  if (!/^@(?:anomaly\\/tear(?:-(?:browser|cloudflare))?(?:\\/|$)|tear\\/)/.test(specifier)) {",
+      "    return nextResolve(specifier, context);",
+      "  }",
+      "  try {",
+      "    return await nextResolve(specifier, context);",
+      "  } catch (err) {",
+      "    const code = err && typeof err === 'object' ? err.code : undefined;",
+      "    if (",
+      "      context.parentURL === fallbackParentUrl ||",
+      "      (code !== 'ERR_MODULE_NOT_FOUND' && code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED' && code !== 'MODULE_NOT_FOUND')",
+      "    ) {",
+      "      throw err;",
+      "    }",
+      "    return nextResolve(specifier, { ...context, parentURL: fallbackParentUrl });",
+      "  }",
+      "}",
+    ].join("\n");
+    nodeModule.register(`data:text/javascript,${encodeURIComponent(loaderSource)}`, {
+      data: { fallbackParentUrl },
+    });
+  }
+}
+
 /**
- * When `mbt_cli` fell back from the test file's directory to `cwd`, registers a Bun runtime plugin
- * so bare imports of tear packages from the out-of-tree test file (and its helpers) resolve from
- * `fallbackRoot` whenever `fileDir` doesn't already resolve them locally.
+ * When `mbt_cli` fell back from the test file's directory to `cwd`, registers a runtime resolver
+ * hook (Bun plugin on Bun, `node:module` hook on Node) so bare imports of tear packages from the
+ * out-of-tree test file (and its helpers) resolve from `fallbackRoot` whenever `fileDir` doesn't
+ * already resolve them locally.
  */
-function installFallbackResolver(fallbackRoot: string, fileDir: string): void {
-  if (typeof Bun === "undefined") return;
+async function installFallbackResolver(fallbackRoot: string, fileDir: string): Promise<void> {
+  if (typeof Bun === "undefined") {
+    await installNodeFallbackResolver(fallbackRoot);
+    return;
+  }
   const targets = new Map<string, string>();
   for (const pkg of FALLBACK_PACKAGES) {
     const pkgJson = findPackageJson(pkg, fallbackRoot);
@@ -405,7 +500,7 @@ async function main(argv: string[]): Promise<void> {
   const file = resolve(rawFile);
   const fallbackRoot = process.env["TEAR_FALLBACK_ROOT"];
   if (fallbackRoot) {
-    installFallbackResolver(fallbackRoot, dirname(file));
+    await installFallbackResolver(fallbackRoot, dirname(file));
   }
   switch (cmd) {
     case "describe": {

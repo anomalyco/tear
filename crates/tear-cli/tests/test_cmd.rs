@@ -3603,3 +3603,111 @@ fn mbt_cli_fallback_runs_out_of_tree_test_importing_tear_offline() {
     );
     assert_eq!(pass_no_nm["status"], "pass", "{pass_no_nm}");
 }
+
+#[test]
+fn mbt_cli_fallback_runs_out_of_tree_node_system_host_offline() {
+    fn path_url(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let pkg = cwd.join("node_modules").join("@anomaly").join("tear");
+    std::fs::create_dir_all(&pkg).unwrap();
+
+    let root = repo_root();
+    let mbt_index = path_url(&root.join("mbt/typescript/src/index.ts"));
+    let mbt_cli = path_url(&root.join("mbt/typescript/src/cli.ts"));
+    let host_js = path_url(&root.join("hosts/typescript/src/js/index.ts"));
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"@anomaly/tear","type":"module","exports":{"./mbt":"./mbt.ts","./mbt/cli":"./cli.ts","./host/js":"./host-js.ts"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("mbt.ts"),
+        format!("export * from \"{mbt_index}\";\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("cli.ts"),
+        format!(
+            "import {{ runCli }} from \"{mbt_cli}\";\n\
+             if (import.meta.main) runCli(process.argv.slice(2));\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("host-js.ts"),
+        format!("export * from \"{host_js}\";\n"),
+    )
+    .unwrap();
+
+    let outside = tmp.path().join("outside-node-system");
+    std::fs::create_dir_all(outside.join("node_modules")).unwrap();
+    let sys_file = outside.join("pair.system.ts");
+    std::fs::write(
+        &sys_file,
+        r#"import { assert, choice, test } from "@anomaly/tear/mbt";
+import { js } from "@anomaly/tear/host/js";
+
+interface App {
+  count: number;
+  engine: string;
+}
+
+const worker = js<App, { op: "inc" }, { count: number; engine: string }>({
+  engine: "node",
+  start: () => ({
+    count: 0,
+    engine: typeof (globalThis as { Bun?: unknown }).Bun === "undefined" ? "node" : "bun",
+  }),
+  act(app) {
+    app.count += 1;
+    return { count: app.count, engine: app.engine };
+  },
+  observe: (app) => ({ count: app.count, engine: app.engine }),
+});
+
+export default test<{ worker: { op: "inc" } }, { count: number }>({
+  id: "node-fallback-system",
+  maxSteps: 3,
+  hosts: { worker },
+  state: () => ({ count: 0 }),
+  choices: () => [choice({ worker: { op: "inc" } })],
+  act(w, action) {
+    w.hosts.worker.send(action.worker);
+    w.state.count += 1;
+  },
+  check(w) {
+    const snap = w.snapshots.worker as { count: number; engine: string };
+    assert(snap.engine === "node", "runs-on-node", `expected node, got ${snap.engine}`);
+    assert(snap.count === w.state.count, "count-agrees", `${snap.count} != ${w.state.count}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let cache = tmp.path().join("bun-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let offline_env = [
+        ("BUN_CONFIG_REGISTRY", "http://127.0.0.1:1"),
+        ("BUN_INSTALL_CACHE_DIR", cache.to_str().unwrap()),
+    ];
+
+    let rep = json(
+        &run_tear_env(
+            &cwd,
+            &["test", sys_file.to_str().unwrap(), "--runs", "3"],
+            &offline_env,
+        ),
+        0,
+    );
+    assert_eq!(rep["status"], "pass", "{rep}");
+}

@@ -376,10 +376,8 @@ impl SystemFile {
                         for c in condition_args(&self.conditions) {
                             cmd = cmd.arg(c);
                         }
-                        if let Some(root) = &self.cli.fallback_root {
-                            cmd = cmd
-                                .arg("--no-install")
-                                .env("TEAR_FALLBACK_ROOT", root.to_string_lossy());
+                        if self.cli.fallback_root.is_some() {
+                            cmd = cmd.arg("--no-install");
                         }
                         for p in &h.preload {
                             cmd = cmd.arg("--preload").arg(p.to_string_lossy());
@@ -388,6 +386,9 @@ impl SystemFile {
                     }
                     HostEngine::Node => node_host_command(h, &self.conditions),
                 };
+                if let Some(root) = &self.cli.fallback_root {
+                    cmd = cmd.env("TEAR_FALLBACK_ROOT", root.to_string_lossy());
+                }
                 if h.ring2_only {
                     cmd = cmd.ring2_only();
                 }
