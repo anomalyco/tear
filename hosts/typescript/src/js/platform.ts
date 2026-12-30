@@ -341,6 +341,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const self = this;
     this.wsPort = {
       node: () => this.nodeName(),
+      trial: () => this.trial,
       send: (m) => (m instanceof Promise ? this.sendRead(m) : this.send(m)),
       fail: (err) => this.lateFailures.push(err),
     };
@@ -751,6 +752,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.bodies.clear();
     for (const s of this.serverConns.values()) s.state = "closed";
     this.serverConns.clear();
+    this.trial += 1; // a message still being read belongs to the trial that ended
     this.outbox = [];
     this.events = [];
     this.escapes = [];
@@ -1245,8 +1247,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.outbox.push(() => [m]);
   }
 
-  /** Keeps a place for a message still being read, which is the node's local I/O. Its sender handles a failed read. */
+  /**
+   * Keeps a place for a message still being read, which is the node's local I/O. Its sender handles
+   * a failed read. One read after its turn ended early goes out in a later turn of the same trial.
+   */
   private sendRead(m: Promise<Message | null>): void {
+    const { trial } = this;
     let read: Message | null = null;
     let drained = false;
     this.outbox.push(() => {
@@ -1257,7 +1263,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       (msg) => {
         if (msg === null) return;
         read = msg;
-        if (drained) this.send(msg);
+        if (drained && this.trial === trial) this.send(msg);
       },
       () => {},
     );

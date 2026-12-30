@@ -18,6 +18,8 @@ import { connectRefused } from "./http-reset.ts";
 /** What the sockets need from the platform. */
 export interface WsPort {
   node(): string;
+  /** The open trial's generation, which advances on teardown. */
+  trial?(): number;
   /** Sends `m`. One still being read keeps its place, and isn't sent if it comes to null. */
   send(m: Message | Promise<Message | null>): void;
   /** Reports a socket handler that threw (the request fails with it). */
@@ -147,7 +149,12 @@ function withBytes<T>(data: unknown, call: string, make: (data: unknown) => T): 
  * follows waits for it, as in `ws` and Node's `WebSocket`. On Bun nothing waits.
  */
 class Outgoing {
+  /** The `ws` shim's callbacks for the frames that wait. */
+  readonly callbacks: ((err?: Error) => void)[] = [];
+  /** Whether the `ws` shim saw a read fail. */
+  failed = false;
   private readonly port: WsPort;
+  private readonly trial: number;
   private readonly conn: string;
   private readonly to: string;
   private last: Promise<Message | null> | null = null; // the last message, while it waits
@@ -158,8 +165,14 @@ class Outgoing {
 
   constructor(port: WsPort, conn: string, to: string) {
     this.port = port;
+    this.trial = port.trial?.() ?? 0;
     this.conn = conn;
     this.to = to;
+  }
+
+  /** Whether the trial that opened this socket is still open. */
+  active(): boolean {
+    return (this.port.trial?.() ?? 0) === this.trial;
   }
 
   /** Sends a frame. If it has to wait, gives a promise of the message sent, or of null if it was dropped. */
@@ -205,7 +218,7 @@ class Outgoing {
   private send(make: () => Message | Promise<Message>): Promise<Message | null> | null {
     const { drops } = this;
     const made: Message | null | Promise<Message | null> =
-      this.last === null ? make() : this.last.then(() => (this.drops === drops ? make() : null));
+      this.last === null ? make() : this.last.then(() => (this.drops === drops && this.active() ? make() : null));
     if (!(made instanceof Promise)) {
       if (made !== null) this.port.send(made);
       return null;
@@ -215,7 +228,7 @@ class Outgoing {
         this.cancel = () => resolve(null);
       });
     }
-    const resolved = made.then((m) => (this.drops === drops ? m : null));
+    const resolved = made.then((m) => (this.drops === drops && this.active() ? m : null));
     resolved.catch(() => {}); // handled through `sent` before drop, ignored if read rejects after drop
     const sent = Promise.race([resolved, this.dropped]);
     const done = () => {
@@ -225,7 +238,7 @@ class Outgoing {
         this.dropped = null;
       }
     };
-    sent.then(done, done);
+    sent.then(done, () => {}); // a failed read stays the last, so what follows it fails too
     this.last = sent;
     this.port.send(sent);
     return sent;
@@ -370,7 +383,9 @@ export class TearClientWebSocket extends EventTarget {
     if (onBun) data = bunData(data, "send") as Frame;
     if (this.readyState === CONNECTING) throw new DOMException("WebSocket is not open: readyState 0 (CONNECTING)", "InvalidStateError");
     if (this.readyState !== OPEN) return;
-    this[OUTGOING].frame("ws-message", () => withBytes(data, "send", frameBody))?.catch((err: unknown) => this.port.fail(err));
+    this[OUTGOING].frame("ws-message", () => withBytes(data, "send", frameBody))?.catch((err: unknown) => {
+      if (this[OUTGOING].active()) this.port.fail(err);
+    });
   }
 
   close(code?: number, reason?: string): void {
@@ -451,6 +466,7 @@ export class TearClientWebSocket extends EventTarget {
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
         this.readyState = CLOSED;
+        this[OUTGOING].drop();
         // The closing handshake: echo the server's close.
         if (!initiated) this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "ws-close", code: m.code, reason: m.reason });
         this.fire(closeEvent(m.code, m.reason, true));
@@ -475,6 +491,7 @@ export class TearClientWebSocket extends EventTarget {
   private failed(): void {
     const connecting = this.readyState === CONNECTING;
     this.readyState = CLOSED;
+    this[OUTGOING].drop();
     this.fire(connecting ? this.handshakeError() : new Event("error"));
     this.fire(closeEvent(1006, "", false));
   }
@@ -779,11 +796,13 @@ export class TearServerWebSocket<Data = unknown> {
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
         this.readyState = CLOSED;
+        this[OUTGOING].drop();
         if (!initiated) this.port.send({ conn: this.conn, from: this.port.node(), to: this.peer, kind: "ws-close", code: m.code, reason: m.reason });
         return this.finish(m.code, m.reason);
       }
       case "reset":
         this.readyState = CLOSED;
+        this[OUTGOING].drop();
         return this.finish(1006, "");
       default:
         throw new SystemFailure("protocol", `a ${m.kind} from the client on WebSocket connection ${m.conn}`);
@@ -1060,21 +1079,33 @@ export class WsSocket extends EventEmitter {
 
   /** Sends a frame, then calls `done`. */
   private transmit(kind: FrameKind, body: () => Body | undefined | Promise<Body | undefined>, done?: (err?: Error) => void): void {
-    const finish = (...err: [Error?]) => {
-      if (done !== undefined) queueMicrotask(() => done(...err));
-    };
-    const waits = this.inner[OUTGOING].frame(kind, body);
-    if (waits === null) return finish();
+    const out = this.inner[OUTGOING];
+    const waits = out.frame(kind, body);
+    if (waits === null) {
+      if (done !== undefined) queueMicrotask(() => done());
+      return;
+    }
+    out.callbacks.push(done ?? (() => {}));
+    // Nothing is called once the trial has ended.
+    const soon = (call: () => void) =>
+      queueMicrotask(() => {
+        if (out.active()) call();
+      });
     waits.then(
-      (m) => (m === null ? finish(new Error("The socket was closed while the blob was being read")) : finish()),
+      (m) => {
+        if (out.failed) return;
+        const cb = out.callbacks.shift()!;
+        soon(() => (m === null ? cb(new Error("The socket was closed while the blob was being read")) : cb()));
+      },
       (err: Error) => {
-        finish(err);
-        if (this.inner[ABORTED]) return;
-        // As in ws, a Blob that can't be read is an error, then a close with 1006.
-        this.inner[OUTGOING].idle(() => {
-          if (this.inner[ABORTED]) return;
-          this.emit("error", err);
+        if (out.failed) return;
+        out.failed = true;
+        // As in ws, a Blob that can't be read fails every callback that waits, then those of what the
+        // callbacks send. The socket ends (1006) before `error` fires, since a listener may throw.
+        soon(() => {
+          for (const cb of out.callbacks) cb(err);
           this.inner[TERMINATE]?.();
+          this.emit("error", err);
         });
       },
     );

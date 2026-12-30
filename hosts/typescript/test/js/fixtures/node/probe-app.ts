@@ -305,6 +305,59 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       });
       return null;
     },
+    "ws unreadable blobs": async () => {
+      await writeFile(file, "kept");
+      const bad = await fs.openAsBlob(file);
+      await writeFile(file, "changed since");
+      const uses: Record<string, (s: WsWebSocket, told: (what: string, then?: () => void) => (err?: Error) => void) => void> = {
+        "callback sends": (s, told) => s.send(bad, told("bad", () => s.send("after", told("after")))),
+        "queued callbacks send": (s, told) => {
+          s.send(new Blob(["1"]), told("good"));
+          s.send(bad, told("bad", () => s.send("after", told("after", () => s.ping("ping", undefined, told("ping"))))));
+          s.send("2", told("queued"));
+        },
+        "callback closes": (s, told) => s.send(bad, told("bad", () => s.close(4000, "bye"))),
+        "callback retries later": (s, told) => s.send(bad, told("bad", () => queueMicrotask(() => s.send("retry", told("retry"))))),
+        "callback throws": (s, told) => {
+          s.send(bad, told("bad", () => {
+            throw new Error("callback threw");
+          }));
+          s.send("2", told("queued"));
+        },
+        "listener sends": (s, told) => {
+          s.on("error", () => s.send("late", told("late")));
+          s.send(bad);
+        },
+        "listener throws": (s, told) => {
+          s.on("error", () => {
+            throw new Error("listener threw");
+          });
+          s.send(bad, told("bad", () => s.send("after", told("after"))));
+        },
+        "no listener": (s) => s.send(bad),
+      };
+      const url = ctx.urls["server"]!.replace(/^http/, "ws");
+      for (const [name, use] of Object.entries(uses)) {
+        const start = (s: WsWebSocket) => {
+          if (name !== "no listener") s.on("error", (err) => log.push(["error", err.message, s.readyState]));
+          s.on("close", (code) => log.push(["close", code]));
+          use(s, (what, then) => (err) => {
+            log.push([what, err?.message ?? "sent", s.readyState]);
+            then?.();
+          });
+        };
+        new WebSocketServer({ path: `/${name}`.replaceAll(" ", "-") }).on("connection", start);
+        const s = new WsWebSocket(`${url}/${name}`.replaceAll(" ", "-"));
+        s.on("open", () => start(s));
+      }
+      const native = new WebSocket(`${url}/global`);
+      native.onopen = () => {
+        native.send(bad);
+        native.send("queued");
+      };
+      native.onmessage = (ev) => (ev.data === "close" ? native.close(4000, "bye") : native.send("later"));
+      return null;
+    },
     "ws file blobs": async () => {
       const url = ctx.urls["server"]!.replace(/^http/, "ws");
       const open = (path: string) =>
