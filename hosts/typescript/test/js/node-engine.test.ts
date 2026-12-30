@@ -13,6 +13,7 @@ import { Effect } from "effect";
 import { effectHost } from "../../src/effect/index.ts";
 import { CLOSING, OPEN } from "../../src/js/ws.ts";
 import type { Message, SystemReply, TearEffectLayers } from "../../src/system/index.ts";
+import { SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
 import { NODE, NODE_IMPORTS, T, URLS, json, msg, nodeImports, spawnNodeHost } from "./helpers.ts";
 
 const FIX = join(import.meta.dir, "fixtures", "node");
@@ -369,6 +370,20 @@ describe("a js({ engine: \"node\" }) host process", () => {
         [what, 1006, "", false],
       ]);
     }
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("an app's subclass of the global WebSocket is its own class, and a socket, as on real Node", async () => {
+    const h = probes();
+    okay(await h.open());
+    const [{ conn }] = okay(await h.act({ probe: "ws subclass" })).out as [Message];
+    const from = { conn, from: "server", to: "solo" };
+    okay(await h.deliver({ ...from, kind: "ws-accept", protocol: null }));
+    okay(await h.deliver({ ...from, kind: "ws-message", body: { text: "sub hi" } }));
+    okay(await h.deliver({ ...from, kind: "ws-close", code: 1000, reason: "bye" }));
+    expect(json(okay(await h.settle()).result)).toEqual(SUBCLASS_LOG);
     okay(await h.close());
     await h.exit();
     expect(await h.stderr).toBe("");

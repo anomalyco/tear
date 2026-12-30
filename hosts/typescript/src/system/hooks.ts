@@ -38,7 +38,7 @@ import { installIntlWatchHooks, rawReflectApply, rawWeakMapDelete, rawWeakMapGet
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
-import { TearBunClientWebSocket, TearClientWebSocket, type WebSocketInit } from "../js/ws.ts";
+import { TearBunClientWebSocket, TearClientWebSocket, type WebSocketInit, hookInherited, subclassInstance } from "../js/ws.ts";
 import { captureContext, isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
 import {
   clearVirtualFsWatchers,
@@ -1931,7 +1931,9 @@ function install(s: HookState): Saved[] {
         const init = typeof protocols === "object" && protocols !== null && !Array.isArray(protocols) ? protocols : {};
         const wanted = typeof protocols === "string" || Array.isArray(protocols) ? protocols : ((init["protocols"] ?? []) as string | string[]);
         const list = typeof wanted === "string" ? [wanted] : wanted;
-        return t.webSocket(String(url), list, new Headers((init["headers"] ?? undefined) as Record<string, string> | undefined), init);
+        const socket = t.webSocket(String(url), list, new Headers((init["headers"] ?? undefined) as Record<string, string> | undefined), init);
+        const plain = new.target === undefined || (new.target as unknown) === TearWebSocket;
+        return plain ? socket : subclassInstance(socket as TearClientWebSocket, new.target);
       }
       refuseOffTurn(c, "WebSocket", String(url));
       if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new WebSocket(${String(url)})`);
@@ -1939,6 +1941,8 @@ function install(s: HookState): Saved[] {
       return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], targetCtor);
     } as unknown as typeof WebSocket;
     Object.defineProperty(TearWebSocket, "prototype", { value: RawWebSocket.prototype, writable: false });
+    // Node knows an EventTarget by a static of its class, which a subclass inherits through this one.
+    Object.setPrototypeOf(TearWebSocket, EventTarget);
     Object.defineProperty(TearWebSocket, Symbol.hasInstance, {
       value(this: unknown, value: unknown): boolean {
         if (Function.prototype[Symbol.hasInstance].call(this, value)) return true;
@@ -1951,6 +1955,7 @@ function install(s: HookState): Saved[] {
       },
     });
     set(RawWebSocket.prototype, "constructor", TearWebSocket);
+    hookInherited(RawWebSocket.prototype);
     for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) {
       Object.defineProperty(TearWebSocket, k, { value: v, enumerable: true });
     }

@@ -9,6 +9,7 @@ import { builtins } from "../../src/builtins/index.ts";
 import type { Message } from "../../src/system/index.ts";
 import type { WireMessage } from "../../src/system/protocol.ts";
 import { wrapWs } from "../../src/system/hooks.ts";
+import { logSubclass, SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
 import { drive, failed, json, msg, ok } from "./helpers.ts";
 
 let open: ReturnType<typeof drive>[] = [];
@@ -493,6 +494,23 @@ describe("the client WebSocket", () => {
       expect(ok(await h.act({ kind: "connect" })).result).toEqual([true, false, false, false, false, false, false, false, false]);
       await h.close();
     }
+  });
+
+  test("an app's subclass of the global WebSocket is its own class, and a socket, as on real Bun", async () => {
+    const log: unknown[] = [];
+    let socket: WebSocket | null = null;
+    const act = () => void (socket = logSubclass("ws://server.tear.test/", log));
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    ok(await h.act(null));
+    const opened = ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    expect(json(opened.out)).toEqual([ws.text("client/0", "client", "server", "sub hi")]);
+    const closing = ok(await h.deliver(ws.text("client/0", "server", "client", "sub hi")));
+    expect(json(closing.out)).toEqual([ws.close("client/0", "client", "server", 1000, "bye")]);
+    ok(await h.deliver(ws.close("client/0", "server", "client", 1000, "bye")));
+    expect(log).toEqual(SUBCLASS_LOG);
+    await h.close();
+    expect(socket!.readyState).toBe(CLOSED); // it outlives the trial, as a plain socket does
   });
 
   test("the handshake carries the client's own headers, from the global and from ws", async () => {
