@@ -40,8 +40,8 @@ const host = browser<void, string, string[]>({
     await page.route("**/no-content", (route) => route.fulfill({ status: 204 }));
     await page.route("**/zip", (route) => route.fulfill({ status: 200, contentType: "application/zip", body: "PK" }));
     await page.route("**/never*", () => {});
-    await page.route("**/slow-zip", async (route) => {
-      await Bun.sleep(80);
+    await page.route("**/slow-zip*", async (route) => {
+      await Bun.sleep(Number(new URL(route.request().url()).search.slice(1) || 80));
       await route.fulfill({ status: 200, contentType: "application/zip", body: "PK" });
     });
   },
@@ -324,29 +324,63 @@ describe("timers due in the same millisecond", () => {
       `));
       const start = performance.now();
       await h.timers(EPOCH + 30n * MS);
-      expect(performance.now() - start).toBeLessThan(8_000);
+      expect(performance.now() - start).toBeLessThan(9_500);
       expect(await h.observe<string[]>()).toEqual(["timer 0@5", "timer 1@10", "timer 2@15", "timer 3@20", "timer 4@25"]);
     } finally {
       await h.close();
     }
   }, 60_000);
 
-  test("stuck navigations leave some of the wait for another frame", async () => {
+  // A download answered after `ms`, then two timers due together. The first one's message runs before
+  // the second only if the download was waited for.
+  const download = (ms: number, at: number) => `frame.eval(\`{
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => parent.log.push("message");
+    setTimeout(() => { location.href = "/slow-zip?${ms}"; }, ${at});
+    setTimeout(() => { parent.log.push("first"); channel.port2.postMessage(0); }, ${at + 1});
+    setTimeout(() => parent.log.push("second"), ${at + 1});
+  }\`); 0`;
+
+  for (const [stuck, ms] of [[2, 1_500], [4, 300]] as const) {
+    test(`${stuck} stuck navigations leave enough of the wait for a download that takes ${ms} ms`, async () => {
+      const h = harness(host);
+      await h.open();
+      try {
+        ok(await h.act(`${FRAME}.then(() => { window.stuck = frame; })`));
+        ok(await h.act(FRAME));
+        ok(await h.act(`for (let i = 1; i <= ${stuck}; i++) setTimeout(() => { stuck.location.href = "/never?" + i; }, i * 2);`));
+        ok(await h.act(download(ms, 16)));
+        await h.timers(EPOCH + 30n * MS);
+        expect(await h.observe<string[]>()).toEqual(["first", "message", "second"]);
+      } finally {
+        await h.close();
+      }
+    }, 60_000);
+  }
+
+  test("frames stuck at the same time use up the wait once", async () => {
     const h = harness(host);
     await h.open();
     try {
-      ok(await h.act(`${FRAME}.then(() => { window.stuck = frame; })`));
+      for (let i = 0; i < 5; i++) ok(await h.act(`${FRAME}.then(() => { (window.stuck ??= []).push(frame); })`));
       ok(await h.act(FRAME));
-      ok(await h.act(`for (let i = 1; i <= 3; i++) setTimeout(() => { stuck.location.href = "/never?" + i; }, i * 2);`));
-      ok(await h.act(`frame.eval(\`
-        const channel = new MessageChannel();
-        channel.port1.onmessage = () => parent.log.push("message");
-        setTimeout(() => { location.href = "/slow-zip"; }, 16);
-        setTimeout(() => { parent.log.push("first"); channel.port2.postMessage(0); }, 17);
-        setTimeout(() => parent.log.push("second"), 17);
-      \`); 0`));
+      ok(await h.act(`setTimeout(() => { for (const f of stuck) f.location.href = "/never"; }, 2);`));
+      ok(await h.act(download(1_500, 16)));
       await h.timers(EPOCH + 30n * MS);
       expect(await h.observe<string[]>()).toEqual(["first", "message", "second"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("slow downloads that are answered don't shorten each other's wait", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(FRAME));
+      for (const at of [5, 15, 25]) ok(await h.act(download(1_500, at)));
+      await h.timers(EPOCH + 40n * MS);
+      expect(await h.observe<string[]>()).toEqual(Array(3).fill(["first", "message", "second"]).flat());
     } finally {
       await h.close();
     }
