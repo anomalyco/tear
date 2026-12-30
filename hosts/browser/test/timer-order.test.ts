@@ -311,21 +311,22 @@ describe("timers due in the same millisecond", () => {
     }
   }, 60_000);
 
-  test("replacing a stuck navigation again and again ends before tear's call timeout", async () => {
+  test("replacing a stuck navigation again and again doesn't add up its waits", async () => {
     const h = harness(host);
     await h.open();
     try {
       ok(await h.act(FRAME));
       ok(await h.act(`
-        for (let i = 0; i < 5; i++) setTimeout(() => {
+        for (let i = 0; i < 8; i++) setTimeout(() => {
           say("timer " + i);
           frame.location.href = "/never?" + i;
         }, 5 + i * 5);
       `));
       const start = performance.now();
-      await h.timers(EPOCH + 30n * MS);
-      expect(performance.now() - start).toBeLessThan(9_500);
-      expect(await h.observe<string[]>()).toEqual(["timer 0@5", "timer 1@10", "timer 2@15", "timer 3@20", "timer 4@25"]);
+      await h.timers(EPOCH + 45n * MS);
+      // Eight full waits take 16 s. The waits stop at 9.5 s, and the rest is room for a busy machine.
+      expect(performance.now() - start).toBeLessThan(13_000);
+      expect(await h.observe<string[]>()).toEqual(Array.from({ length: 8 }, (_, i) => `timer ${i}@${5 + i * 5}`));
     } finally {
       await h.close();
     }
@@ -341,8 +342,8 @@ describe("timers due in the same millisecond", () => {
     setTimeout(() => parent.log.push("second"), ${at + 1});
   }\`); 0`;
 
-  for (const [stuck, ms] of [[2, 1_500], [4, 300]] as const) {
-    test(`${stuck} stuck navigations leave enough of the wait for a download that takes ${ms} ms`, async () => {
+  for (const [stuck, ms] of [[2, 1_500], [3, 1_500]] as const) {
+    test(`${stuck} stuck navigations don't cut short a download that takes ${ms} ms`, async () => {
       const h = harness(host);
       await h.open();
       try {
@@ -358,7 +359,35 @@ describe("timers due in the same millisecond", () => {
     }, 60_000);
   }
 
-  test("frames stuck at the same time use up the wait once", async () => {
+  const shortTimeout = process.env["TEAR_CALL_TIMEOUT_MS"] === "3000";
+  test.skipIf(shortTimeout)("an earlier advance's stuck navigation doesn't limit the waits under a short call timeout", async () => {
+    // The host reads the timeout when it loads, so the test below runs in a process of its own.
+    const child = Bun.spawn([process.execPath, "test", import.meta.path, "-t", "stuck in an earlier advance"], {
+      env: { ...process.env, TEAR_CALL_TIMEOUT_MS: "3000" }, stdout: "ignore", stderr: "pipe",
+    });
+    const output = await new Response(child.stderr).text();
+    expect(output).toContain(" 1 pass");
+    expect(await child.exited).toBe(0);
+  }, 60_000);
+
+  test.skipIf(!shortTimeout)("stuck in an earlier advance", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(`${FRAME}.then(() => { window.stuck = frame; })`));
+      ok(await h.act(FRAME));
+      ok(await h.act(`setTimeout(() => { stuck.location.href = "/never"; }, 2);`));
+      await h.timers(EPOCH + 10n * MS);
+      // Together these take longer than an advance with a stuck navigation may wait.
+      for (const at of [5, 15, 25]) ok(await h.act(download(1_200, at)));
+      await h.timers(EPOCH + 50n * MS);
+      expect(await h.observe<string[]>()).toEqual(Array(3).fill(["first", "message", "second"]).flat());
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("frames stuck at the same time share one wait", async () => {
     const h = harness(host);
     await h.open();
     try {
