@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import WebSocketDefault, { WebSocket as WsWebSocket, WebSocketServer } from "ws";
+import { logFailure } from "./ws-failure.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -219,6 +220,14 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       };
       sock.onclose = (ev) => log.push(["onclose", ev.code, ev.reason, ev.wasClean]);
       return { binaryType, earlyError };
+    },
+    "ws failures": () => {
+      const url = ctx.urls["server"]!.replace(/^http/, "ws");
+      for (const what of ["response", "cut", "refused", "lost", "closed"]) {
+        const socket = new WebSocket(url);
+        logFailure(what, socket, log);
+        if (what === "closed") socket.close();
+      }
     },
     "ws blobs": () => {
       const url = ctx.urls["server"]!.replace(/^http/, "ws");

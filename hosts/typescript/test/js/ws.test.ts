@@ -178,6 +178,34 @@ describe("the client WebSocket", () => {
     });
   }
 
+  // What Node 24 and 26's own WebSocket gives for each: an error that says nothing.
+  for (const [what, messages] of [
+    ["a response", [{ kind: "response", status: 403, headers: {}, body: { text: "no" } }]],
+    ["a streamed response", [{ kind: "response", status: 200, headers: {}, stream: true }]],
+    ["a reset", [{ kind: "reset", reason: "cut" }]],
+    ["nothing serving", [{ kind: "reset", reason: "server isn't serving", refused: true }]],
+    ["a cut once it's open", [{ kind: "ws-accept", protocol: null }, { kind: "reset", reason: "cut" }]],
+    ["its own close() while connecting", []],
+  ] as const) {
+    test(`Node's global gives an ErrorEvent with an empty TypeError for ${what}`, async () => {
+      const log: unknown[] = [];
+      const act = () => {
+        const socket = new WebSocket("ws://server.tear.test");
+        socket.onerror = (e) => {
+          const { message, error } = e as ErrorEvent;
+          log.push([e instanceof ErrorEvent, message, error instanceof TypeError, (error as Error).message, "cause" in (error as Error), socket.readyState]);
+        };
+        socket.onclose = (e) => log.push([e.code, e.reason, e.wasClean]);
+        if (messages.length === 0) socket.close();
+      };
+      const h = track(drive(js<null, null>({ engine: "node", runtime: builtins(), start: () => null, act }), "client"));
+      ok(await h.open());
+      ok(await h.act(null));
+      for (const m of messages) ok(await h.deliver({ conn: "client/0", from: "server", to: "client", ...m } as Message));
+      expect(log).toEqual([[true, "", true, "", false, CLOSED], [1006, "", false]]);
+    });
+  }
+
   test("Bun's reason leaves the URL's login out, but the socket's url keeps it", async () => {
     const log: unknown[] = [];
     const act = (_app: null, url: string) => {
@@ -2153,6 +2181,83 @@ describe("the ws package, shimmed", () => {
   test("the on… attributes are enumerable, as ws 8 defines them", () => {
     for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
       expect(Object.getOwnPropertyDescriptor(WsSocket.prototype, name)?.enumerable).toBe(true);
+    }
+  });
+
+  // What ws 8.23.4 gives on Node 22, 24 and 26, and Bun's own ws on 1.4.4, 1.4.5 and 1.5.0.
+  test("a socket's events are instances of ws's own classes, not the runtime's, and have only its fields", async () => {
+    let cleanSock: WsSocket | null = null;
+    let errSock: WsSocket | null = null;
+    const events: Event[] = [];
+    const wire = (s: WsSocket) => {
+      for (const type of ["open", "message", "error", "close"] as const) {
+        s[`on${type}`] = (ev: Event) => events.push(ev);
+        s.addEventListener(type, (ev) => events.push(ev));
+      }
+    };
+    const h = track(
+      drive(
+        js<null, "clean" | "fail">({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => {
+            if (a === "clean") {
+              cleanSock = new WsSocket("ws://server.tear.test/clean");
+              wire(cleanSock);
+            } else {
+              errSock = new WsSocket("ws://server.tear.test/fail");
+              wire(errSock);
+            }
+            return null;
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h.open());
+    const c1 = ok(await h.act("clean")).out[0]!.conn;
+    ok(await h.deliver(ws.accept(c1, "server", "client")));
+    ok(await h.deliver(ws.text(c1, "server", "client", "hi")));
+    ok(await h.deliver(ws.close(c1, "server", "client", 1000, "bye")));
+    const c2 = ok(await h.act("fail")).out[0]!.conn;
+    ok(await h.deliver({ conn: c2, from: "server", to: "client", kind: "response", status: 403, headers: {}, body: { text: "" } }));
+
+    const seen = events.map((ev) => {
+      const classes: string[] = [];
+      for (let p = Object.getPrototypeOf(ev) as object; p !== Object.prototype; p = Object.getPrototypeOf(p) as object) classes.push(p.constructor.name);
+      const fields: Record<string, unknown> = {};
+      for (const name in ev) fields[name] = ev[name as keyof Event];
+      return [classes, fields];
+    });
+    // Each listener gets an event of its own: open, message, clean close on c1; error, 1006 close on c2.
+    expect(new Set(events).size).toBe(10);
+    const errObj = (events[6] as unknown as { error: Error }).error;
+    expect(seen).toEqual(
+      [
+        [["Event"], { target: cleanSock, type: "open" }],
+        [["MessageEvent", "Event"], { target: cleanSock, type: "message", data: "hi" }],
+        [["CloseEvent", "Event"], { target: cleanSock, type: "close", code: 1000, reason: "bye", wasClean: true }],
+        [["ErrorEvent", "Event"], { target: errSock, type: "error", error: errObj, message: "Unexpected server response: 403" }],
+        [["CloseEvent", "Event"], { target: errSock, type: "close", code: 1006, reason: "", wasClean: false }],
+      ].flatMap((one) => [one, one]),
+    );
+    const [openEv, , msgEv, , closeEv, , errEv] = events;
+    // Reflective shape matches ws/lib/event-target.js: base inherits Function.prototype, per-field symbols, named getters, constructor defaults.
+    expect(Object.getPrototypeOf(openEv!.constructor)).toBe(Function.prototype);
+    expect([openEv, msgEv, errEv, closeEv].map((ev) => Object.getOwnPropertySymbols(ev!).length)).toEqual([2, 3, 4, 5]);
+    expect(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(msgEv!), "data")?.get?.name).toBe("get data");
+    const msgCopy = new (msgEv!.constructor as new (t: string) => { type: string; target: unknown; data: unknown })("message");
+    expect([msgCopy.type, msgCopy.target, msgCopy.data]).toEqual(["message", null, null]);
+    const closeCopy = new (closeEv!.constructor as new (t: string) => { code: number; reason: string; wasClean: boolean })("close");
+    expect([closeCopy.code, closeCopy.reason, closeCopy.wasClean]).toEqual([0, "", false]);
+    const errCopy = new (errEv!.constructor as new (t: string) => { error: unknown; message: string })("error");
+    expect([errCopy.error, errCopy.message]).toEqual([null, ""]);
+
+    for (const ev of events) {
+      expect([Event, MessageEvent, ErrorEvent, CloseEvent].filter((Class) => ev instanceof Class)).toEqual([]);
+      // The fields are getters on the classes.
+      expect([String(ev), JSON.stringify(ev), Object.getOwnPropertyNames(ev)]).toEqual(["[object Object]", "{}", []]);
+      expect(() => Object.assign(ev, { type: "other" })).toThrow(TypeError);
     }
   });
 

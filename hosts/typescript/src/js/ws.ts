@@ -42,6 +42,14 @@ const ABORTED: unique symbol = Symbol("tear.ws.aborted");
 export const WS_PACKAGE: unique symbol = Symbol("tear.ws.package");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
 const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
+const kCode: unique symbol = Symbol("kCode");
+const kData: unique symbol = Symbol("kData");
+const kError: unique symbol = Symbol("kError");
+const kMessage: unique symbol = Symbol("kMessage");
+const kReason: unique symbol = Symbol("kReason");
+const kTarget: unique symbol = Symbol("kTarget");
+const kType: unique symbol = Symbol("kType");
+const kWasClean: unique symbol = Symbol("kWasClean");
 
 /** What the `WebSocket` global's options object says beyond its headers and protocols. */
 export interface WebSocketInit {
@@ -256,22 +264,137 @@ function binaryOf(body: Extract<Body, { bytes: string }>, type: string): unknown
   return buf;
 }
 
+/** Marks each own prototype getter on `Cls` enumerable, as `ws` and WebIDL event classes define theirs. */
+function makeGettersEnumerable(Cls: { prototype: object }, ...names: string[]): void {
+  for (const name of names) Object.defineProperty(Cls.prototype, name, { enumerable: true });
+}
+
+/** The classes of `ws`'s events, on Node and on Bun. They're its own, so no event is an instance of the runtime's. */
+class WsEvent {
+  [kTarget]: unknown;
+  readonly [kType]: string;
+  constructor(type: string) {
+    this[kTarget] = null;
+    this[kType] = type;
+  }
+  get target(): unknown {
+    return this[kTarget];
+  }
+  get type(): string {
+    return this[kType];
+  }
+}
+Object.defineProperty(WsEvent, "name", { value: "Event" });
+makeGettersEnumerable(WsEvent, "target", "type");
+
+class WsMessageEvent extends WsEvent {
+  readonly [kData]: unknown;
+  constructor(type: string, options: { data?: unknown } = {}) {
+    super(type);
+    this[kData] = options.data === undefined ? null : options.data;
+  }
+  get data(): unknown {
+    return this[kData];
+  }
+}
+Object.defineProperty(WsMessageEvent, "name", { value: "MessageEvent" });
+makeGettersEnumerable(WsMessageEvent, "data");
+
+class WsErrorEvent extends WsEvent {
+  readonly [kError]: unknown;
+  readonly [kMessage]: string;
+  constructor(type: string, options: { error?: unknown; message?: string } = {}) {
+    super(type);
+    this[kError] = options.error === undefined ? null : options.error;
+    this[kMessage] = options.message === undefined ? "" : options.message;
+  }
+  get error(): unknown {
+    return this[kError];
+  }
+  get message(): string {
+    return this[kMessage];
+  }
+}
+Object.defineProperty(WsErrorEvent, "name", { value: "ErrorEvent" });
+makeGettersEnumerable(WsErrorEvent, "error", "message");
+
+class WsCloseEvent extends WsEvent {
+  readonly [kCode]: number;
+  readonly [kReason]: string;
+  readonly [kWasClean]: boolean;
+  constructor(type: string, options: { code?: number; reason?: string; wasClean?: boolean } = {}) {
+    super(type);
+    this[kCode] = options.code === undefined ? 0 : options.code;
+    this[kReason] = options.reason === undefined ? "" : options.reason;
+    this[kWasClean] = options.wasClean === undefined ? false : options.wasClean;
+  }
+  get code(): number {
+    return this[kCode];
+  }
+  get reason(): string {
+    return this[kReason];
+  }
+  get wasClean(): boolean {
+    return this[kWasClean];
+  }
+}
+Object.defineProperty(WsCloseEvent, "name", { value: "CloseEvent" });
+makeGettersEnumerable(WsCloseEvent, "code", "reason", "wasClean");
+
+/** Stand-in for Node 24, where undici's `ErrorEvent` exists on `ev.constructor` but not as a global. */
+class FallbackErrorEvent extends Event {
+  readonly #message: string;
+  readonly #filename: string;
+  readonly #lineno: number;
+  readonly #colno: number;
+  readonly #error: unknown;
+  constructor(
+    type: string,
+    init: {
+      bubbles?: boolean;
+      cancelable?: boolean;
+      composed?: boolean;
+      message?: string;
+      filename?: string;
+      lineno?: number;
+      colno?: number;
+      error?: unknown;
+    } = {},
+  ) {
+    super(type, init);
+    this.#message = init.message === undefined ? "" : String(init.message);
+    this.#filename = init.filename === undefined ? "" : String(init.filename);
+    this.#lineno = init.lineno ?? 0;
+    this.#colno = init.colno ?? 0;
+    this.#error = init.error;
+  }
+  get message(): string {
+    return this.#message;
+  }
+  get filename(): string {
+    return this.#filename;
+  }
+  get lineno(): number {
+    return this.#lineno;
+  }
+  get colno(): number {
+    return this.#colno;
+  }
+  get error(): unknown {
+    return this.#error;
+  }
+}
+Object.defineProperty(FallbackErrorEvent, "name", { value: "ErrorEvent" });
+Object.defineProperty(FallbackErrorEvent.prototype, Symbol.toStringTag, { value: "ErrorEvent", configurable: true });
+makeGettersEnumerable(FallbackErrorEvent, "message", "filename", "lineno", "colno", "error");
+
+/** The class of the `error` events of Node's `WebSocket`, which is a global from Node 26 on. */
+const NodeErrorEvent = (globalThis as { ErrorEvent?: typeof ErrorEvent }).ErrorEvent ?? (FallbackErrorEvent as unknown as typeof ErrorEvent);
+
 function closeEvent(code: number, reason: string, wasClean: boolean): Event {
   const C = (globalThis as { CloseEvent?: typeof CloseEvent }).CloseEvent;
   if (C !== undefined) return new C("close", { code, reason, wasClean });
   return Object.assign(new Event("close"), { code, reason, wasClean });
-}
-
-function errorEvent(error: unknown): Event {
-  const message = (error as Partial<Error> | undefined)?.message ?? "";
-  const E = (globalThis as { ErrorEvent?: typeof ErrorEvent }).ErrorEvent;
-  if (E !== undefined) return new E("error", { error, message });
-  return Object.assign(new Event("error"), { error, message });
-}
-
-function withTarget(ev: Event, target: object): Event {
-  Object.defineProperty(ev, "target", { value: target, configurable: true });
-  return ev;
 }
 
 function callDomListener(listener: WsDomListener, target: WsSocket, ev: Event): void {
@@ -279,10 +402,13 @@ function callDomListener(listener: WsDomListener, target: WsSocket, ev: Event): 
   else if (typeof listener.handleEvent === "function") listener.handleEvent(ev);
 }
 
-function domEventFor(type: WsDomEventType, args: unknown[]): Event {
+/** Builds a `ws` DOM event for `type` from what the socket emits. */
+function wsDomEvent(type: WsDomEventType, target: WsSocket, args: unknown[]): WsEvent {
+  let ev: WsEvent;
   switch (type) {
     case "open":
-      return new Event("open");
+      ev = new WsEvent("open");
+      break;
     case "message": {
       const [data, isBinary] = args;
       const value =
@@ -295,10 +421,12 @@ function domEventFor(type: WsDomEventType, args: unknown[]): Event {
               : ArrayBuffer.isView(data)
                 ? Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8")
                 : String(data);
-      return new MessageEvent("message", { data: value });
+      ev = new WsMessageEvent("message", { data: value });
+      break;
     }
     case "error":
-      return errorEvent(args[0]);
+      ev = new WsErrorEvent("error", { error: args[0], message: (args[0] as Partial<Error> | undefined)?.message ?? "" });
+      break;
     case "close": {
       const [code, reason] = args;
       const c = typeof code === "number" ? code : 1005;
@@ -308,9 +436,12 @@ function domEventFor(type: WsDomEventType, args: unknown[]): Event {
           : Buffer.isBuffer(reason)
             ? reason.toString("utf8")
             : String(reason);
-      return closeEvent(c, r, c !== 1006);
+      ev = new WsCloseEvent("close", { code: c, reason: r, wasClean: c !== 1006 });
+      break;
     }
   }
+  ev[kTarget] = target;
+  return ev;
 }
 
 function isWsDomEventType(type: string): type is WsDomEventType {
@@ -492,12 +623,13 @@ export class TearClientWebSocket extends EventTarget {
     const connecting = this.readyState === CONNECTING;
     this.readyState = CLOSED;
     this[OUTGOING].drop();
-    this.fire(connecting ? this.handshakeError() : new Event("error"));
+    this.fire(this.errorEvent(connecting ? this[FAILURE] : undefined));
     this.fire(closeEvent(1006, "", false));
   }
 
-  protected handshakeError(): Event {
-    return new Event("error");
+  /** The `error` event. `failure` is why the handshake failed, if that's what happened: Node's event never says. */
+  protected errorEvent(_failure?: HandshakeFailure): Event {
+    return new NodeErrorEvent("error", { message: "", filename: "", lineno: 0, colno: 0, error: new TypeError("") });
   }
 
   /** The trial ended: no more events. */
@@ -518,7 +650,7 @@ export class TearClientWebSocket extends EventTarget {
     this[OUTGOING].idle(() => {
       if (this.readyState === CLOSED) return; // dropped: the trial ended
       this.readyState = CLOSED;
-      if (connecting) this.fire(new Event("error"));
+      if (connecting) this.fire(this.errorEvent());
       this.fire(closeEvent(1006, "", false));
     });
   }
@@ -548,8 +680,8 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
   }
 
   /** Bun says why in the event's message, and puts the code of a lost connection on its error. */
-  protected override handshakeError(): Event {
-    const failure = this[FAILURE];
+  protected override errorEvent(failure?: HandshakeFailure): Event {
+    if (failure === undefined) return new Event("error");
     const [reason, code] =
       failure === "refused" ? ["Failed to connect", "ECONNREFUSED"]
       : failure === "cut" ? ["Connection ended", "ECONNRESET"]
@@ -1044,7 +1176,7 @@ export class WsSocket extends EventEmitter {
     }
     const wrapper = Object.assign(
       (...args: unknown[]) => {
-        callDomListener(listener, this, withTarget(domEventFor(type, args), this));
+        callDomListener(listener, this, wsDomEvent(type, this, args) as unknown as Event);
       },
       { [WS_LISTENER]: listener, [WS_FOR_ATTR]: forAttr },
     ) as WsEventWrapper;

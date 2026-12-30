@@ -277,6 +277,89 @@ describe("a js({ engine: \"node\" }) host process", () => {
     await h2.exit();
   });
 
+  test("the global WebSocket's error event is Node's own, however the connection failed", async () => {
+    const native = Bun.spawnSync({
+      cmd: [
+        NODE,
+        "--no-warnings",
+        "--input-type=module",
+        "-e",
+        `
+          import { createHash } from "node:crypto";
+          import { createServer } from "node:net";
+          import { logFailure } from ${JSON.stringify(pathToFileURL(join(FIX, "ws-failure.ts")).href)};
+          const log = [];
+          const server = createServer((sock) => {
+            sock.on("error", () => {});
+            let head = "";
+            const onData = (chunk) => {
+              head += chunk.toString("latin1");
+              if (!head.includes("\\r\\n\\r\\n")) return;
+              sock.off("data", onData);
+              const [, path, key] = /^GET .(\\w+)[^]*sec-websocket-key: (\\S+)/i.exec(head);
+              if (path === "response") sock.end("HTTP/1.1 403 Forbidden\\r\\ncontent-length: 0\\r\\n\\r\\n");
+              if (path === "cut") sock.end();
+              if (path !== "lost") return;
+              const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+              sock.end("HTTP/1.1 101 Switching Protocols\\r\\nupgrade: websocket\\r\\nconnection: Upgrade\\r\\nsec-websocket-accept: " + accept + "\\r\\n\\r\\n");
+            };
+            sock.on("data", onData);
+          });
+          const listen = () => new Promise((done) => server.listen(0, "127.0.0.1", () => done("ws://127.0.0.1:" + server.address().port)));
+          const run = (what, socket) => new Promise((done) => {
+            logFailure(what, socket, log);
+            socket.addEventListener("close", done);
+            if (what === "closed") socket.close();
+          });
+          const url = await listen();
+          for (const what of ["response", "cut", "lost", "closed"]) await run(what, new WebSocket(url + "/" + what));
+          await new Promise((done) => server.close(done));
+          await run("refused", new WebSocket(url));
+          console.log(JSON.stringify(log));
+        `,
+      ],
+      timeout: 4_000,
+    });
+    if (!native.success) throw new Error(`Native Node WebSocket probe failed (${native.exitCode}): ${native.stderr.toString()}`);
+    const log = JSON.parse(native.stdout.toString()) as unknown[][];
+    const of = (what: string, from: unknown[]) => (from as unknown[][]).filter(([w]) => w === what);
+
+    const h = probes();
+    okay(await h.open());
+    const conns = okay(await h.act({ probe: "ws failures" })).out.map((m) => m.conn);
+    const from = { from: "server", to: "solo" };
+    okay(await h.deliver({ ...from, conn: conns[0]!, kind: "response", status: 403, headers: {}, body: { text: "" } }));
+    okay(await h.deliver({ ...from, conn: conns[1]!, kind: "reset", reason: "cut" }));
+    okay(await h.deliver({ ...from, conn: conns[2]!, kind: "reset", reason: "solo isn't serving", refused: true }));
+    okay(await h.deliver({ ...from, conn: conns[3]!, kind: "ws-accept", protocol: null }));
+    okay(await h.deliver({ ...from, conn: conns[3]!, kind: "reset", reason: "cut" }));
+    const seen = json(okay(await h.settle()).result) as unknown[];
+    for (const what of ["response", "cut", "refused", "lost", "closed"]) {
+      expect(of(what, seen)).toEqual(of(what, log));
+      // Node 24 and 26 give the same event for each, with an error that says nothing.
+      expect(of(what, seen)).toEqual([
+        ...(what === "lost" ? [[what, "open"]] : []),
+        [
+          what,
+          "ErrorEvent",
+          "[object ErrorEvent]",
+          expect.anything(),
+          [],
+          true,
+          { message: "", filename: "", lineno: 0, colno: 0 },
+          { message: "", filename: "", lineno: 0, colno: 0, error: expect.anything() },
+          true,
+          [true, "TypeError", expect.arrayContaining(["message"])],
+          3,
+        ],
+        [what, 1006, "", false],
+      ]);
+    }
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   // What ws 8.23.4 and Node 22, 24 and 26 do over a real connection.
   test("a Blob goes out in its place, and what follows it waits until it's read, as in ws and Node", async () => {
     const h = probes();
