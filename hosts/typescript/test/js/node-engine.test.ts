@@ -348,9 +348,11 @@ describe("a js({ engine: \"node\" }) host process", () => {
     const seen = json(okay(await h.settle()).result) as unknown[];
     for (const what of ["response", "cut", "refused", "lost", "closed"]) {
       expect(of(what, seen)).toEqual(of(what, log));
+      const first = [true, true, 2];
+      const listener = what === "lost" ? [true, false, 0] : first; // behind a handler
       // Node 24 and 26 give the same event for each, with an error that says nothing.
       expect(of(what, seen)).toEqual([
-        ...(what === "lost" ? [[what, "open"]] : []),
+        ...(what === "lost" ? [[what, "onopen", first], [what, "open", listener], [what, "onerror", first]] : []),
         [
           what,
           "ErrorEvent",
@@ -365,8 +367,10 @@ describe("a js({ engine: \"node\" }) host process", () => {
           ["TypeError", "TypeError", "TypeError"],
           [true, "TypeError", expect.arrayContaining(["message"])],
           3,
+          listener,
         ],
-        [what, 1006, "", false],
+        ...(what === "lost" ? [[what, "onclose", first]] : []),
+        [what, 1006, "", false, listener],
       ]);
     }
     okay(await h.close());
