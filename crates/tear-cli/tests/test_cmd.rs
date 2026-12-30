@@ -3501,3 +3501,105 @@ fn mbt_cli_falls_back_to_cwd_and_prefers_file_dir() {
         "expected file dir's own copy to win:\n{msg}"
     );
 }
+
+#[test]
+fn mbt_cli_fallback_runs_out_of_tree_test_importing_tear_offline() {
+    fn path_url(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let pkg = cwd.join("node_modules").join("@anomaly").join("tear");
+    std::fs::create_dir_all(&pkg).unwrap();
+
+    // Point cwd's `@anomaly/tear` at this checkout's real `mbt/typescript` sources (no symlinks,
+    // so this runs without elevated privileges on Windows too).
+    let root = repo_root();
+    let mbt_index = path_url(&root.join("mbt/typescript/src/index.ts"));
+    let mbt_cli = path_url(&root.join("mbt/typescript/src/cli.ts"));
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"@anomaly/tear","type":"module","exports":{"./mbt":"./mbt.ts","./mbt/cli":"./cli.ts"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("mbt.ts"),
+        format!("export * from \"{mbt_index}\";\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("cli.ts"),
+        format!(
+            "import {{ runCli }} from \"{mbt_cli}\";\n\
+             if (import.meta.main) runCli(process.argv.slice(2));\n"
+        ),
+    )
+    .unwrap();
+
+    let counter_src = fixtures::COUNTER.replace("\"@tear/mbt\"", "\"@anomaly/tear/mbt\"");
+    assert!(
+        counter_src.contains("\"@anomaly/tear/mbt\""),
+        "fixture should import @anomaly/tear/mbt"
+    );
+
+    // Case 1: out-of-tree file with an empty `node_modules` beside it, completely offline.
+    let outside_empty_nm = tmp.path().join("outside-empty-nm");
+    std::fs::create_dir_all(outside_empty_nm.join("node_modules")).unwrap();
+    let file_empty_nm = outside_empty_nm.join("counter.tear.ts");
+    std::fs::write(&file_empty_nm, &counter_src).unwrap();
+
+    // Case 2: out-of-tree file with no `node_modules` at all, completely offline.
+    let outside_no_nm = tmp.path().join("outside-no-nm");
+    std::fs::create_dir_all(&outside_no_nm).unwrap();
+    let file_no_nm = outside_no_nm.join("counter.tear.ts");
+    std::fs::write(&file_no_nm, &counter_src).unwrap();
+
+    let cache = tmp.path().join("bun-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let offline_env = [
+        ("BUN_CONFIG_REGISTRY", "http://127.0.0.1:1"),
+        ("BUN_INSTALL_CACHE_DIR", cache.to_str().unwrap()),
+    ];
+
+    let pass_empty_nm = json(
+        &run_tear_env(
+            &cwd,
+            &["test", file_empty_nm.to_str().unwrap(), "--runs", "5"],
+            &offline_env,
+        ),
+        0,
+    );
+    assert_eq!(pass_empty_nm["status"], "pass", "{pass_empty_nm}");
+
+    let bug_empty_nm = json(
+        &run_tear_env(
+            &cwd,
+            &[
+                "test",
+                file_empty_nm.to_str().unwrap(),
+                "--plant-bug",
+                "--runs",
+                "20",
+            ],
+            &offline_env,
+        ),
+        1,
+    );
+    assert_eq!(bug_empty_nm["status"], "fail", "{bug_empty_nm}");
+
+    let pass_no_nm = json(
+        &run_tear_env(
+            &cwd,
+            &["test", file_no_nm.to_str().unwrap(), "--runs", "5"],
+            &offline_env,
+        ),
+        0,
+    );
+    assert_eq!(pass_no_nm["status"], "pass", "{pass_no_nm}");
+}

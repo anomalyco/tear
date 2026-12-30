@@ -92,9 +92,17 @@ fn try_mbt_cli_in(dir: &Path, conditions: &[String]) -> CliResult<CliResolve> {
     Ok(CliResolve::Found(PathBuf::from(cli)))
 }
 
+/// The resolved `@tear/mbt/cli` script and, when resolution fell back from the test file's
+/// directory to the current working directory, the fallback root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedCli {
+    pub(super) path: PathBuf,
+    pub(super) fallback_root: Option<PathBuf>,
+}
+
 /// `@tear/mbt/cli`, resolved from the test file's directory first (so a project's own copy always
 /// wins), falling back to the current working directory.
-fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
+fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<ResolvedCli> {
     let cwd = std::env::current_dir().ok().map(strip_verbatim);
     mbt_cli_with_fallback(dir, cwd.as_deref(), conditions)
 }
@@ -103,9 +111,14 @@ fn mbt_cli_with_fallback(
     dir: &Path,
     fallback: Option<&Path>,
     conditions: &[String],
-) -> CliResult<PathBuf> {
+) -> CliResult<ResolvedCli> {
     let first_err = match try_mbt_cli_in(dir, conditions)? {
-        CliResolve::Found(path) => return Ok(path),
+        CliResolve::Found(path) => {
+            return Ok(ResolvedCli {
+                path,
+                fallback_root: None,
+            });
+        }
         CliResolve::Missing(err) => err,
     };
 
@@ -118,7 +131,10 @@ fn mbt_cli_with_fallback(
     };
 
     match try_mbt_cli_in(cwd, conditions)? {
-        CliResolve::Found(path) => Ok(path),
+        CliResolve::Found(path) => Ok(ResolvedCli {
+            path,
+            fallback_root: Some(cwd.to_path_buf()),
+        }),
         CliResolve::Missing(second_err) => {
             let detail = if first_err.is_empty() {
                 second_err
@@ -137,7 +153,7 @@ fn mbt_cli_with_fallback(
 /// One command's successful lookups, with a fixed set of Bun export conditions.
 pub(super) struct MbtCliResolver<'a> {
     conditions: &'a [String],
-    paths: HashMap<PathBuf, PathBuf>,
+    paths: HashMap<PathBuf, ResolvedCli>,
 }
 
 impl<'a> MbtCliResolver<'a> {
@@ -153,7 +169,7 @@ impl<'a> MbtCliResolver<'a> {
     }
 
     /// Describes a canonical file and returns the runner to use for its later processes.
-    pub(super) fn describe(&mut self, file: &Path) -> CliResult<(PathBuf, Value)> {
+    pub(super) fn describe(&mut self, file: &Path) -> CliResult<(ResolvedCli, Value)> {
         let dir = file.parent().unwrap_or(Path::new("."));
         let cli = match self.paths.entry(dir.to_path_buf()) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -166,13 +182,22 @@ impl<'a> MbtCliResolver<'a> {
 
 /// Reads a file's declaration: `{tests}` for a test file, a system's declaration for
 /// `*.system.ts`, a component's for `*.tear.tsx`, or `{error, stack?}`.
-fn describe_file(file: &Path, dir: &Path, cli: &Path, conditions: &[String]) -> CliResult<Value> {
+fn describe_file(
+    file: &Path,
+    dir: &Path,
+    cli: &ResolvedCli,
+    conditions: &[String],
+) -> CliResult<Value> {
     let out = private_temp_dir("describe")
         .map_err(CliError::new)?
         .join(format!("{}.json", unique_suffix()));
-    let run = Command::new(bun())
-        .args(condition_args(conditions))
-        .arg(cli)
+    let mut cmd = Command::new(bun());
+    cmd.args(condition_args(conditions));
+    if let Some(root) = &cli.fallback_root {
+        cmd.arg("--no-install").env("TEAR_FALLBACK_ROOT", root);
+    }
+    let run = cmd
+        .arg(&cli.path)
         .arg("describe")
         .arg(file)
         .arg(&out)
@@ -208,7 +233,7 @@ pub(crate) struct TsFileWorker {
     /// The file as a replay command names it: relative to the working directory when it's under it.
     display_file: String,
     dir: PathBuf,
-    cli: PathBuf,
+    cli: ResolvedCli,
     /// Export conditions every Bun process gets (`--conditions`).
     conditions: Vec<String>,
     tests: Vec<TestInfo>,
@@ -271,7 +296,12 @@ impl TsFileWorker {
         for c in condition_args(&self.conditions) {
             cmd = cmd.arg(c);
         }
-        cmd.arg(self.cli.to_string_lossy())
+        if let Some(root) = &self.cli.fallback_root {
+            cmd = cmd
+                .arg("--no-install")
+                .env("TEAR_FALLBACK_ROOT", root.to_string_lossy());
+        }
+        cmd.arg(self.cli.path.to_string_lossy())
             .arg("host")
             .arg(self.file.to_string_lossy())
             .arg(test)
@@ -432,11 +462,19 @@ mod mbt_cli_tests {
 
         let expected = install_stub_anomaly_tear(&cwd_dir);
         let resolved = mbt_cli_with_fallback(&file_dir, Some(&cwd_dir), &[]).unwrap();
-        assert_eq!(canon(&resolved), canon(&expected));
+        assert_eq!(canon(&resolved.path), canon(&expected));
+        assert_eq!(
+            resolved.fallback_root.as_deref().map(canon),
+            Some(canon(&cwd_dir))
+        );
 
         let resolved_with_nm =
             mbt_cli_with_fallback(&file_dir_with_empty_nm, Some(&cwd_dir), &[]).unwrap();
-        assert_eq!(canon(&resolved_with_nm), canon(&expected));
+        assert_eq!(canon(&resolved_with_nm.path), canon(&expected));
+        assert_eq!(
+            resolved_with_nm.fallback_root.as_deref().map(canon),
+            Some(canon(&cwd_dir))
+        );
     }
 
     #[test]
@@ -451,7 +489,8 @@ mod mbt_cli_tests {
         let _fallback = install_stub_tear_mbt(&cwd_dir);
 
         let resolved = mbt_cli_with_fallback(&file_dir, Some(&cwd_dir), &[]).unwrap();
-        assert_eq!(canon(&resolved), canon(&own));
+        assert_eq!(canon(&resolved.path), canon(&own));
+        assert_eq!(resolved.fallback_root, None);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! its `recordDir`, and `<DIR>` gets the trial's `manifest.json` and a player (`tear view`).
 
 use super::component_build::{build_component, ComponentRef};
-use super::ts_worker::{bun, condition_args, display_path, node, MbtCliResolver};
+use super::ts_worker::{bun, condition_args, display_path, node, MbtCliResolver, ResolvedCli};
 use crate::output::{badge, badge_with_masked, shell_word, CliError, CliResult, Outcome, Verdict};
 use crate::recording;
 use crate::time_budget::{self, Budget};
@@ -128,7 +128,7 @@ pub(crate) struct SystemExportData {
 pub struct SystemFile {
     file: PathBuf,
     dir: PathBuf,
-    cli: PathBuf,
+    cli: ResolvedCli,
     decl: Declaration,
     /// Export conditions every Bun process gets (`--conditions`).
     conditions: Vec<String>,
@@ -376,6 +376,11 @@ impl SystemFile {
                         for c in condition_args(&self.conditions) {
                             cmd = cmd.arg(c);
                         }
+                        if let Some(root) = &self.cli.fallback_root {
+                            cmd = cmd
+                                .arg("--no-install")
+                                .env("TEAR_FALLBACK_ROOT", root.to_string_lossy());
+                        }
                         for p in &h.preload {
                             cmd = cmd.arg("--preload").arg(p.to_string_lossy());
                         }
@@ -393,7 +398,7 @@ impl SystemFile {
                     name: h.name.clone(),
                     nodes: h.nodes.clone(),
                     command: cmd
-                        .arg(self.cli.to_string_lossy())
+                        .arg(self.cli.path.to_string_lossy())
                         .arg("system-host")
                         .arg(self.file.to_string_lossy())
                         .arg(&h.name)
@@ -412,7 +417,12 @@ impl SystemFile {
         for c in condition_args(&self.conditions) {
             cmd = cmd.arg(c);
         }
-        cmd.arg(self.cli.to_string_lossy())
+        if let Some(root) = &self.cli.fallback_root {
+            cmd = cmd
+                .arg("--no-install")
+                .env("TEAR_FALLBACK_ROOT", root.to_string_lossy());
+        }
+        cmd.arg(self.cli.path.to_string_lossy())
             .arg("driver")
             .arg(self.file.to_string_lossy())
             .cwd(&self.dir)
@@ -768,7 +778,7 @@ impl SystemFile {
             }
             report["recording"] = rec;
         }
-        let tear_root = tear_install_root(&self.cli);
+        let tear_root = tear_install_root(&self.cli.path);
         normalize_report(&mut report, data.path(), &self.dir, tear_root.as_deref());
         report["status"] = json!(verdict.as_str());
         Ok((verdict, report))
@@ -931,7 +941,7 @@ impl SystemFile {
         if !self.conditions.is_empty() {
             manifest["conditions"] = json!(self.conditions);
         }
-        let tear_root = tear_install_root(&self.cli);
+        let tear_root = tear_install_root(&self.cli.path);
         normalize_report(&mut manifest, data_root, &self.dir, tear_root.as_deref());
         recording::write_manifest(dir, &manifest).map_err(CliError::new)?;
         let frames: u64 = artifacts
@@ -3736,7 +3746,10 @@ mod tests {
         let sys = SystemFile {
             file: PathBuf::from("app.system.ts"),
             dir: PathBuf::from("."),
-            cli: PathBuf::from("cli.ts"),
+            cli: ResolvedCli {
+                path: PathBuf::from("cli.ts"),
+                fallback_root: None,
+            },
             decl: decl(vec![json!({ "name": "app", "nodes": ["app"] })]).unwrap(),
             conditions: Vec::new(),
         };
@@ -4155,7 +4168,10 @@ mod tests {
         SystemFile {
             file: PathBuf::from("chat.system.ts"),
             dir: PathBuf::from("."),
-            cli: PathBuf::from("cli.ts"),
+            cli: ResolvedCli {
+                path: PathBuf::from("cli.ts"),
+                fallback_root: None,
+            },
             decl: Declaration {
                 test: TestInfo {
                     id: "chat".to_owned(),
