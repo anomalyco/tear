@@ -224,6 +224,11 @@ describe("encodings", () => {
       // UTF-16 shows in the declaration's bytes.
       [{ ct: "text/xml", body: le("<?xml?><a>é</a>") }, "<?xml?><a>é</a>"],
       [{ ct: "text/xml", as: "document", body: be("<?xml version='1.0'?><a>é</a>") }, "é"],
+      [{ ct: "text/xml", body: le("<?xml version='1.0' é") }, "<?xml version='1.0' é"],
+      [{ body: be("<?xml version='1.0' é") }, "<?xml version='1.0' é"],
+      // Chromium looks for it only once there are 8 bytes.
+      [{ ct: "text/xml", body: le("<?xy") }, "<?xy"],
+      [{ ct: "text/xml", body: le("<?xy").slice(0, -1) }, "<\0?\0x\0y"],
     ]);
   });
 
@@ -252,6 +257,8 @@ describe("encodings", () => {
       `<!doctype html><html><head><title>x</title><script>"</scriptx>"</script >${META}`, `<body><div>${META}`, `<noscript>${META}</noscript>`, `<!-- > --!>${META}`, `<!-->${META}`, `<?x>${META}`, `</1>${META}`, `a < b <${META}`,
       // After the head, it has 1024 characters.
       `<body>${"x".repeat(1017)}${META}`, `<head><script>${"x".repeat(5000)}</script>${META}`,
+      // The page is read in parts, the first of 1024 characters and the next of 4096. A tag can be cut between two.
+      `<title>${"x".repeat(1000)}</title>${META}`, `<title>${"x".repeat(5095)}</title>${META}`, `<script>${"x".repeat(5110)}</script>${META}`, `<title>${"x".repeat(30000)}</title>${META}`, `${META}<title>${"x".repeat(2000)}</title><meta charset=windows-1251>`,
       // HTML can have an XML declaration, but its <meta> goes first.
       '<?xml encoding="iso-8859-1"?>', `<?xml encoding="windows-1251"?>${META}`,
     ];
@@ -259,7 +266,7 @@ describe("encodings", () => {
       "<meta charset=utf-8>" + META, "<meta charset=utf-16le>", "<meta charset=latin1/>", "<meta charset=latin1 charset=nope>", "<metax charset=latin1>", "</meta charset=latin1>", "<x a='" + META + "'>", '<meta content="charset=latin1">', '<meta http-equiv=refresh content="charset=latin1">',
       "<meta http-equiv=content-type content=\"charset='latin1\">", "<meta http-equiv=content-type content='charset=;charset=latin1'>", "<meta charset='' http-equiv=content-type content='charset=latin1'>",
       `<!--${META}-->`, `<!-- -- >${META}-->`, `<![CDATA[${META}]]>`, `<title>${META}</title>`, `<style>${META}</style>`, `<textarea>${META}</textarea>`, `<iframe>${META}</iframe>`, `<script><!--<script></script>${META}--></script>`,
-      `<body>${"x".repeat(1018)}${META}`,
+      `<body>${"x".repeat(1018)}${META}`, `<title>${"x".repeat(1010)}${META}</title>`, `<!--${"x".repeat(1010)}${META}-->`, `<x a='${"x".repeat(1010)}${META}'>`,
     ];
     const got = await read([...found, ...missed].map(page));
     // Some of these pages have other text before the "é".
@@ -273,6 +280,17 @@ describe("encodings", () => {
       [{ ct: "text/html; charset=nope", as: "document", body }, "Ã©"],
       [{ ct: "application/xhtml+xml", as: "document", body }, "é"],
       ...(["", "text"] as const).map((as) => [{ ct: "text/html", as, body }, Buffer.from(body).toString()] as const),
+    ]);
+  });
+
+  test("a <meta> doesn't count in an HTML document that starts in UTF-16", async () => {
+    // In UTF-16, every two bytes of this `<meta>` are one character.
+    const LATIN1 = "<meta charset=latin1> ", ct = "text/html", as = "document";
+    const page = (f: typeof le) => [...f("<?x?><p>é"), ...latin1(LATIN1), ...f("é")];
+    await reads([
+      [{ ct, as, body: page(le) }, `é${Buffer.from(LATIN1).toString("utf16le")}é`],
+      [{ ct, as, body: page(be) }, `é${Buffer.from(LATIN1).swap16().toString("utf16le")}é`],
+      [{ ct, as, body: [le("<?x?><p>é"), [...latin1(LATIN1), ...le("é")]] }, `é${Buffer.from(LATIN1).toString("utf16le")}é`],
     ]);
   });
 
@@ -302,6 +320,7 @@ describe("encodings", () => {
       [doc(`<title>${E}</title><meta char`, `set=latin1><p>${E}`), "éÃ©"],
       [doc(`<title>${E}</title><meta charset=latin1`, `><p>${E}`, E), "éÃ©Ã©"],
       [doc(`<title>${E}</title><!-- <meta charset=latin1>`, `--><p>${E}`), "éé"],
+      [doc(`<title>${E}${"x".repeat(2000)}`, `</title><script>${"x".repeat(9000)}</script>${META}<p>${E}`), `é${"x".repeat(2000)}${"x".repeat(9000)}Ã©`],
       [doc(`<body>${"x".repeat(1000)}`, `${"x".repeat(18)}${META}<p>${E}`), `${"x".repeat(1018)}é`],
       [doc("<!do", `ctype html><title>${E}</title>${META}`), "Ã©"],
       [doc('<?xml encoding="iso', `-8859-1"?><p>${E}`), "Ã©"],
@@ -325,6 +344,7 @@ describe("encodings", () => {
       for (const k of ['exec', 'test']) RegExp.prototype[k] = bad;
       for (const k of ['includes', 'indexOf', 'find', 'some']) Array.prototype[k] = bad;
       for (const k of ['set', 'subarray', 'indexOf', 'slice']) Uint8Array.prototype[k] = bad;
+      for (const k of ['buffer', 'byteOffset']) Object.defineProperty(Object.getPrototypeOf(Uint8Array.prototype), k, { get: bad });
       TextDecoder.prototype.decode = DOMParser.prototype.parseFromString = Document.prototype.querySelector = Element.prototype.getAttribute = bad;
       Object.defineProperty(TextDecoder.prototype, 'encoding', { get: bad }); window.TextDecoder = window.DOMParser = bad;`;
     const cases: [Read, string][] = [

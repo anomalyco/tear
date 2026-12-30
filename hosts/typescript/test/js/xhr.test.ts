@@ -163,6 +163,31 @@ describe("js(): XMLHttpRequest text", () => {
     ]);
   });
 
+  test("XML in UTF-16 without a mark is read as UTF-16, even if its declaration never ends", async () => {
+    const OPEN = '<?xml version="1.0" é', LATIN1 = '<?xml encoding="iso-8859-1" é';
+    const ct = "text/xml", utf8 = (body: number[]) => Buffer.from(body).toString();
+    await reads([
+      ...["text/xml", "application/xml", "image/svg+xml", "application/rss+xml", "text/xml; charset=nope", "notamime", undefined].flatMap((ct) => [
+        [{ ct, body: le(OPEN) }, OPEN], [{ ct, body: be(OPEN) }, OPEN],
+      ] as const),
+      [{ ct: "text/plain", override: "text/xml", body: le(OPEN) }, OPEN],
+      [{ ct, body: be(LATIN1) }, LATIN1],
+      [{ ct, body: le(OPEN).slice(0, -1) }, OPEN.slice(0, -1)],
+      // "㸾" has the byte of a `>` twice.
+      [{ ct, body: le("<?xml 㸾 é") }, "<?xml 㸾 é"],
+      // Six bytes tell, but Chromium looks at them only when there are 8.
+      [{ ct, body: le("<?xy") }, "<?xy"],
+      [{ ct, body: be("<?xy") }, "<?xy"],
+      ...[
+        { ct, body: le("<?xy").slice(0, -1) }, { ct, body: be("<?x") }, { ct, body: le(` ${OPEN}`) }, { ct, body: be("<?XML é") }, { ct, body: le("<a é>") },
+        // Not XML, not asked for as XML, or in a charset of its own.
+        { ct: "text/plain", body: le(OPEN) }, { ct: "text/html", body: be(OPEN) }, { ct, as: "text", body: le(OPEN) }, { ct, override: "text/plain", body: le(OPEN) }, { ct: "text/xml; charset=utf-8", body: be(OPEN) },
+      ].map((c) => [c, utf8(c.body)] as const),
+      // The same in one byte for each character: without a `>`, there is no declaration.
+      [{ ct, body: [...latin1('<?xml encoding="iso-8859-1" '), ...E] }, LATIN1],
+    ]);
+  });
+
   test("responseText throws for non-text response types, and abort/open clear previous response state", async () => {
     for (const as of ["json", "arraybuffer", "blob"]) {
       const log = await run((xhr, out) => {

@@ -35,6 +35,7 @@
   const rawDecode = Function.prototype.call.bind(RealTextDecoder.prototype.decode);
   const rawEncoding = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(RealTextDecoder.prototype, "encoding").get);
   const rawSetBytes = Function.prototype.call.bind(RealUint8Array.prototype.set);
+  const [rawBuffer, rawByteOffset] = ["buffer", "byteOffset"].map((k) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(RealUint8Array.prototype), k).get));
   const RealDOMParser = W.DOMParser, rawParse = Function.prototype.call.bind(RealDOMParser.prototype.parseFromString);
   const rawQuery = Function.prototype.call.bind(Document.prototype.querySelector), rawGetAttribute = Function.prototype.call.bind(Element.prototype.getAttribute);
   const rawEtAdd = EventTarget.prototype.addEventListener, rawEtRem = EventTarget.prototype.removeEventListener;
@@ -2123,10 +2124,10 @@
   };
   /** The encoding of a byte order mark, which overrides every other one. */
   const markOf = (b) => b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? "utf-8" : b[0] === 0xff && b[1] === 0xfe ? "utf-16le" : b[0] === 0xfe && b[1] === 0xff ? "utf-16be" : "";
-  // One character for each byte, to look for markup in.
-  const latin1 = (bytes) => rawDecode(new RealTextDecoder("latin1"), bytes);
+  /** One character for each byte from `from` to `to`, to look for markup in. */
+  const latin1 = (bytes, from, to) => rawDecode(new RealTextDecoder("latin1"), new RealUint8Array(rawBuffer(bytes), rawByteOffset(bytes) + from, to - from));
   // The encoding in an XML declaration, which HTML can have too. Only the first `encoding` counts, even if it has no value.
-  const XML_ENCODING = /^<\?xml(?=[^>]*>)[^>]*?encoding(?:[^!-\x7f]*=[^!-\x7f]*(["'])([^\t\n\f\r >]*?)\1)?/;
+  const XML_ENCODING = /^<\?xml[^>]*?encoding(?:[^!-\x7f]*=[^!-\x7f]*(["'])([^\t\n\f\r >]*?)\1)?/;
 
   // The pieces of HTML a `<meta>` is looked for in. A chunk can end inside any of them, and then none of these match.
   const HTML_TEXT = /[^<]*/y;
@@ -2166,13 +2167,13 @@
   };
   /**
    * Looks for a `<meta>` that names an encoding where Chromium does: all through the head, and after it in the first 1024 characters.
-   * Takes the page in chunks, and gives the decoder, null if there's none, or undefined until it knows.
+   * Takes the page's bytes in chunks, and gives the decoder, null if there's none, or undefined until it knows.
    */
   const metaScanner = () => {
     let s = "", at = 0, past = 0, head = true, raw = "";
     const next = (re) => { re.lastIndex = at; const m = rawReExec(re, s); if (m !== null) at = re.lastIndex; return m; };
-    return (chunk) => {
-      s = rawStrSlice(s, at) + chunk; past += at; at = 0;
+    const scan = (text) => {
+      s = rawStrSlice(s, at) + text; past += at; at = 0;
       for (;;) {
         if (raw === "") next(HTML_TEXT);
         else { const end = rawTextEnd(s, at, raw); if (end >= 0) { at = end; raw = ""; } }
@@ -2192,6 +2193,16 @@
         if (opens && reTest(RAW_TAG, tag)) raw = tag;
         if (!reTest(HEAD_TAG, tag) && !(opens && (tag === "html" || tag === "head"))) head = false;
       }
+    };
+    // Most pages are settled near their start, so they're read in parts, each four times as long as the one before.
+    let size = 1024;
+    return (chunk) => {
+      let found;
+      for (let from = 0, to; found === undefined && from < chunk.length; from = to, size *= 4) {
+        to = from + size < chunk.length ? from + size : chunk.length;
+        found = scan(latin1(chunk, from, to));
+      }
+      return found;
     };
   };
   /** The content type and size of a request body, as `[type, bytes]`; a type is only sent if the page set none. */
@@ -2454,18 +2465,25 @@
         const { essence, charset } = this._mime();
         this._dec = decoderOf(markOf(bytes) || charset);
         if (this._dec === null) {
-          // Without a mark or a charset, XML and HTML name their own. Chromium waits for the whole declaration too.
+          // Without a mark or a charset, XML and HTML name their own. Chromium waits for 8 bytes, and for the whole declaration.
           const html = this._type === "document" && essence === "text/html", named = html || (this._type !== "text" && reTest(XML_TYPE, essence));
-          const start = named && this._loaded >= 8 ? latin1(bytes) : "";
-          if (named && !ended && (start === "" || reTest(/^<\?xml[^>]*$/, start))) return;
-          const declared = rawReExec(XML_ENCODING, start);
-          this._dec = (declared !== null && declared[2] !== undefined && decoderOf(declared[2], true))
-            || decoderOf(reTest(/^<\0\?\0x\0/, start) ? "utf-16le" : reTest(/^\0<\0\?\0x/, start) ? "utf-16be" : "utf-8");
-          if (html) this._meta = metaScanner();
+          if (named && !ended && this._loaded < 8) return;
+          const start = named && this._loaded >= 8 ? latin1(bytes, 0, 6) : "";
+          // UTF-16 shows in the first bytes, and then a `<meta>` doesn't count.
+          const utf16 = start === "<\0?\0x\0" ? "utf-16le" : start === "\0<\0?\0x" ? "utf-16be" : "";
+          let declared = null;
+          if (rawStrSlice(start, 0, 5) === "<?xml") {
+            let end = 5;
+            while (end < bytes.length && bytes[end] !== 0x3e) end++;
+            if (end < bytes.length) declared = rawReExec(XML_ENCODING, latin1(bytes, 0, end));
+            else if (!ended) return;
+          }
+          this._dec = (declared !== null && declared[2] !== undefined && decoderOf(declared[2], true)) || decoderOf(utf16 || "utf-8");
+          if (html && utf16 === "") this._meta = metaScanner();
         }
       }
       if (this._meta !== null && bytes !== undefined) {
-        const found = this._meta(latin1(bytes));
+        const found = this._meta(bytes);
         if (found !== undefined) this._meta = null;
         // What came before the chunk with the `<meta>` stays as it was read, as in Chromium.
         if (found) this._dec = found;
