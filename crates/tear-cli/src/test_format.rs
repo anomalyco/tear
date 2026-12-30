@@ -551,21 +551,179 @@ fn at(step: Option<usize>) -> String {
 }
 
 fn seed_line(seed: &tear_run::test::SeedReport) -> String {
-    let report = &seed.report;
-    let steps = report.total_steps;
-    match report.failure.as_ref().map(|f| f.replay_token.as_str()) {
-        Some(t) => format!(
-            "  seed {}: FAIL ({} runs, {steps} steps) token={t}",
-            seed.seed, seed.runs
-        ),
-        None if seed.runs == 0 => format!(
+    let steps = seed.report.total_steps;
+    if seed.runs == 0 {
+        format!(
             "  seed {}: unknown ({} runs, {steps} steps)",
             seed.seed, seed.runs
-        ),
-        None => format!(
+        )
+    } else {
+        format!(
             "  seed {}: pass ({} runs, {steps} steps)",
             seed.seed, seed.runs
-        ),
+        )
+    }
+}
+
+/// Formats a sorted, deduplicated slice of seeds into compact inclusive ranges using an en-dash
+/// (`–`), e.g. `[3]` -> `"seed 3"`, `[1, 2, 3, 4, 5]` -> `"seeds 1–5"`,
+/// `[1, 2, 4, 5, 7]` -> `"seeds 1–2, 4–5, 7"`.
+fn format_sorted_seed_list(unique: &[u64]) -> String {
+    if unique.is_empty() {
+        return String::new();
+    }
+    let mut ranges: Vec<String> = Vec::new();
+    let mut start = unique[0];
+    let mut end = unique[0];
+    for &seed in &unique[1..] {
+        if end.checked_add(1) == Some(seed) {
+            end = seed;
+        } else {
+            ranges.push(format_seed_range(start, end));
+            start = seed;
+            end = seed;
+        }
+    }
+    ranges.push(format_seed_range(start, end));
+    let label = if unique.len() == 1 { "seed" } else { "seeds" };
+    format!("{label} {}", ranges.join(", "))
+}
+
+#[cfg(test)]
+fn format_seed_list(seeds: &[u64]) -> String {
+    let mut unique: Vec<u64> = seeds.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    format_sorted_seed_list(&unique)
+}
+
+fn format_seed_range(start: u64, end: u64) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}\u{2013}{end}")
+    }
+}
+
+/// Formats a list of seeds together with their share of `total_seeds`,
+/// e.g. `"seeds 1–5 (5 of 5)"` or `"seed 3 (1 of 5)"`.
+pub(crate) fn format_seed_hits(seeds: &[u64], total_seeds: usize) -> String {
+    let mut unique: Vec<u64> = seeds.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    format!(
+        "{} ({} of {total_seeds})",
+        format_sorted_seed_list(&unique),
+        unique.len()
+    )
+}
+
+pub(crate) struct SeedFailureGroup<F> {
+    pub(crate) seeds: Vec<u64>,
+    pub(crate) shortest: F,
+    shortest_seed: u64,
+    shortest_steps: usize,
+}
+
+pub(crate) struct GroupedSeedFailures<F> {
+    pub(crate) groups: Vec<SeedFailureGroup<F>>,
+    pub(crate) passed_seeds: Vec<u64>,
+    pub(crate) unknown_seeds: Vec<u64>,
+}
+
+/// Groups per-seed failures by identity, keeping each group's shortest reproduction
+/// (breaking ties by smaller seed) and recording seeds with no failures as passed or unknown.
+pub(crate) fn group_seed_failures_by<'a, S, F, I>(
+    seeds: &'a [S],
+    seed_id: impl Fn(&S) -> Option<u64>,
+    seed_runs: impl Fn(&S) -> u64,
+    failures_of: impl Fn(&'a S) -> I,
+    steps_of: impl Fn(&F) -> usize,
+    same_identity: impl Fn(&F, &F) -> bool,
+) -> GroupedSeedFailures<F>
+where
+    I: IntoIterator<Item = F>,
+{
+    let mut groups: Vec<SeedFailureGroup<F>> = Vec::new();
+    let mut passed_seeds: Vec<u64> = Vec::new();
+    let mut unknown_seeds: Vec<u64> = Vec::new();
+    for seed in seeds {
+        let Some(seed_num) = seed_id(seed) else {
+            continue;
+        };
+        let mut had_failure = false;
+        for f in failures_of(seed) {
+            had_failure = true;
+            let steps_len = steps_of(&f);
+            if let Some(group) = groups.iter_mut().find(|g| same_identity(&g.shortest, &f)) {
+                if !group.seeds.contains(&seed_num) {
+                    group.seeds.push(seed_num);
+                }
+                if (steps_len, seed_num) < (group.shortest_steps, group.shortest_seed) {
+                    group.shortest = f;
+                    group.shortest_seed = seed_num;
+                    group.shortest_steps = steps_len;
+                }
+            } else {
+                groups.push(SeedFailureGroup {
+                    seeds: vec![seed_num],
+                    shortest: f,
+                    shortest_seed: seed_num,
+                    shortest_steps: steps_len,
+                });
+            }
+        }
+        if !had_failure {
+            if seed_runs(seed) == 0 {
+                unknown_seeds.push(seed_num);
+            } else {
+                passed_seeds.push(seed_num);
+            }
+        }
+    }
+    GroupedSeedFailures {
+        groups,
+        passed_seeds,
+        unknown_seeds,
+    }
+}
+
+fn seed_report_failures(report: &tear_mbt_core::guided::GuidedReport) -> Vec<&GuidedFailure> {
+    let mut out = Vec::new();
+    if report.failures.is_empty() {
+        if let Some(f) = &report.failure {
+            out.push(f);
+        }
+    } else {
+        out.extend(report.failures.iter());
+    }
+    out.extend(report.secondary_failures.iter());
+    out
+}
+
+fn append_batch_failures(
+    lines: &mut Vec<String>,
+    rep: &BatchReport,
+    target: &str,
+    id: &str,
+    suffix: &str,
+) {
+    let mut shown: Vec<&GuidedFailure> = Vec::new();
+    if let Some(f) = rep.failures.first().or(rep.failure.as_ref()) {
+        shown.push(f);
+    }
+    for f in rep.failures.iter().skip(1) {
+        shown.push(f);
+    }
+    for f in &rep.secondary_failures {
+        shown.push(f);
+    }
+    for (i, f) in shown.iter().enumerate() {
+        if i > 0 {
+            lines.push("  also found:".to_owned());
+        }
+        let command = replay_command(target, id, suffix, &f.replay_token);
+        lines.extend(failure_lines(f, &command));
     }
 }
 
@@ -638,24 +796,46 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
         lines.push(line);
     }
     if rep.seeds.len() > 1 {
-        lines.extend(rep.seeds.iter().map(seed_line));
-    }
-    let mut shown: Vec<&GuidedFailure> = Vec::new();
-    if let Some(f) = rep.failures.first().or(rep.failure.as_ref()) {
-        shown.push(f);
-    }
-    for f in rep.failures.iter().skip(1) {
-        shown.push(f);
-    }
-    for f in &rep.secondary_failures {
-        shown.push(f);
-    }
-    for (i, f) in shown.iter().enumerate() {
-        if i > 0 {
-            lines.push("  also found:".to_owned());
+        let grouped = group_seed_failures_by(
+            &rep.seeds,
+            |s| Some(s.seed),
+            |s| s.runs as u64,
+            |s| seed_report_failures(&s.report),
+            |f| f.steps.len(),
+            |a, b| a.origin == b.origin,
+        );
+        if !grouped.groups.is_empty() {
+            let total_seeds = rep.seeds.len();
+            for (i, group) in grouped.groups.iter().enumerate() {
+                if i > 0 {
+                    lines.push("  also found:".to_owned());
+                }
+                let command = replay_command(target, id, suffix, &group.shortest.replay_token);
+                let mut block = failure_lines(group.shortest, &command);
+                block[0].push_str(&format!(
+                    " \u{2014} {}",
+                    format_seed_hits(&group.seeds, total_seeds)
+                ));
+                lines.extend(block);
+            }
+            if !grouped.passed_seeds.is_empty() {
+                lines.push(format!(
+                    "  passed: {}",
+                    format_seed_hits(&grouped.passed_seeds, total_seeds)
+                ));
+            }
+            if !grouped.unknown_seeds.is_empty() {
+                lines.push(format!(
+                    "  unknown: {}",
+                    format_seed_hits(&grouped.unknown_seeds, total_seeds)
+                ));
+            }
+        } else {
+            lines.extend(rep.seeds.iter().map(seed_line));
+            append_batch_failures(&mut lines, rep, target, id, suffix);
         }
-        let command = replay_command(target, id, suffix, &f.replay_token);
-        lines.extend(failure_lines(f, &command));
+    } else {
+        append_batch_failures(&mut lines, rep, target, id, suffix);
     }
     if let Some(line) = early_stop_coverage {
         lines.push(line);
@@ -1305,5 +1485,525 @@ mod tests {
             "{human}"
         );
         assert!(!human.contains("coverage: not checked"), "{human}");
+    }
+
+    fn make_steps(n: usize) -> Vec<GuidedStep> {
+        (0..n)
+            .map(|i| GuidedStep {
+                index: i,
+                step: tear_mbt_core::tape_walk::TraceStep::Action(json!({ "op": "inc" })),
+                reply: None,
+                state: None,
+                events: Vec::new(),
+                snapshot: None,
+                failures: Vec::new(),
+                schedules: std::collections::BTreeMap::new(),
+                labels: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn make_failure(seed: u64, operator: &str, step_count: usize, token: &str) -> GuidedFailure {
+        GuidedFailure {
+            seed,
+            kind: GuidedFailureKind::Assert {
+                step: step_count.checked_sub(1),
+                phase: "check".to_owned(),
+                name: operator
+                    .strip_prefix("assert:")
+                    .unwrap_or(operator)
+                    .to_owned(),
+                message: format!("failed {operator}"),
+                expected: None,
+                observed: None,
+                pattern: None,
+                diffs: Vec::new(),
+            },
+            origin: FailureOrigin::new("counter", operator, "assert"),
+            steps: make_steps(step_count),
+            replay_token: token.to_owned(),
+            unshrunk_steps: step_count,
+            shrink_trials: 0,
+            run_index: 0,
+            step: step_count.checked_sub(1),
+            elapsed_ms: 0,
+        }
+    }
+
+    fn make_guided_report(
+        runs_executed: usize,
+        total_steps: usize,
+        failures: Vec<GuidedFailure>,
+    ) -> tear_mbt_core::guided::GuidedReport {
+        let failed_runs = usize::from(!failures.is_empty());
+        let failure = failures.first().cloned();
+        let last_replay_token = failure.as_ref().map(|f| f.replay_token.clone());
+        tear_mbt_core::guided::GuidedReport {
+            test_id: "counter".to_owned(),
+            runs_executed,
+            total_steps,
+            masked_bugs: std::collections::BTreeMap::new(),
+            masked_issues: std::collections::BTreeMap::new(),
+            masked_step: None,
+            failure,
+            failures,
+            secondary_failures: Vec::new(),
+            last_replay_token,
+            steps: Vec::new(),
+            boot_state: None,
+            boot_snapshot: None,
+            boot_labels: Vec::new(),
+            failed_runs,
+            occurrences: Vec::new(),
+            stopped_early: false,
+            stopped_on_failure: false,
+            labels: Vec::new(),
+            labels_dropped: 0,
+            labels_dropped_at_least: false,
+            coverage: Vec::new(),
+            coverage_verdict: None,
+            coverage_message: None,
+            coverage_replay_token: None,
+            actions: Vec::new(),
+            actions_dropped: 0,
+            actions_dropped_at_least: false,
+            actions_dropped_tags: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn make_batch(seeds: Vec<tear_run::test::SeedReport>) -> BatchReport {
+        let mut failures = Vec::new();
+        let mut runs_executed = 0;
+        let mut failed_runs = 0;
+        let mut total_steps = 0;
+        for s in &seeds {
+            runs_executed += s.report.runs_executed;
+            failed_runs += s.report.failed_runs;
+            total_steps += s.report.total_steps;
+            failures.extend(s.report.failures.iter().cloned());
+        }
+        let failure = seeds.iter().find_map(|s| s.report.failure.clone());
+        let last_replay_token = seeds
+            .iter()
+            .rev()
+            .find_map(|s| s.report.last_replay_token.clone());
+        BatchReport {
+            test_id: "counter".to_owned(),
+            seeds,
+            runs_executed,
+            runs_planned: runs_executed,
+            failed_runs,
+            total_steps,
+            masked_bugs: std::collections::BTreeMap::new(),
+            masked_issues: std::collections::BTreeMap::new(),
+            failure,
+            failures,
+            secondary_failures: Vec::new(),
+            occurrences: Vec::new(),
+            last_replay_token,
+            boot_state: None,
+            boot_snapshot: None,
+            stopped_early: false,
+            stopped_on_failure: false,
+            labels: Vec::new(),
+            labels_dropped: 0,
+            labels_dropped_at_least: false,
+            coverage: Vec::new(),
+            coverage_verdict: None,
+            coverage_message: None,
+            coverage_replay_token: None,
+            actions: Vec::new(),
+            actions_dropped: 0,
+            actions_dropped_at_least: false,
+            actions_dropped_tags: std::collections::BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn format_batch_groups_identical_failures_across_seeds_showing_shortest_repro_and_keeping_json_per_seed(
+    ) {
+        let batch = make_batch(vec![
+            tear_run::test::SeedReport {
+                seed: 1,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    5,
+                    vec![make_failure(1, "assert:count", 5, "tpbt1_s1")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 2,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    3,
+                    vec![make_failure(2, "assert:count", 3, "tpbt1_s2")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 3,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    2,
+                    vec![make_failure(3, "assert:count", 2, "tpbt1_s3")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 4,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    2,
+                    vec![make_failure(4, "assert:count", 2, "tpbt1_s4")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 5,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    4,
+                    vec![make_failure(5, "assert:count", 4, "tpbt1_s5")],
+                ),
+            },
+        ]);
+
+        let Outcome::Result {
+            verdict,
+            human,
+            json,
+        } = format_batch(&batch, "counter.tear.ts", " --plant-bug", &json!("planted"))
+        else {
+            panic!("expected Outcome::Result");
+        };
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(
+            human.contains("failed: assert:count (assert) — seeds 1–5 (5 of 5)"),
+            "{human}"
+        );
+        assert_eq!(human.matches("  failed: ").count(), 1, "{human}");
+        assert_eq!(human.matches("  replay: ").count(), 1, "{human}");
+        assert!(human.contains("--replay tpbt1_s3"), "{human}");
+        assert!(!human.contains("tpbt1_s1"), "{human}");
+        assert!(!human.contains("tpbt1_s4"), "{human}");
+        assert!(!human.contains("seed 1: FAIL"), "{human}");
+        assert!(human.contains("    2. inc"), "{human}");
+        assert!(!human.contains("    3. inc"), "{human}");
+
+        // --json must keep per-seed entries unchanged.
+        let json_seeds = json["seeds"].as_array().expect("seeds array");
+        assert_eq!(json_seeds.len(), 5, "{json}");
+        let tokens: Vec<&str> = json_seeds
+            .iter()
+            .map(|s| s["failure"]["replayToken"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tokens,
+            vec!["tpbt1_s1", "tpbt1_s2", "tpbt1_s3", "tpbt1_s4", "tpbt1_s5"]
+        );
+        assert_eq!(json_seeds[2]["seed"], 3);
+        assert_eq!(json_seeds[2]["runs"], 1);
+    }
+
+    #[test]
+    fn format_batch_keeps_distinct_failure_identities_separate_and_summarizes_passing_seeds() {
+        let batch = make_batch(vec![
+            tear_run::test::SeedReport {
+                seed: 1,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    4,
+                    vec![make_failure(1, "assert:count", 4, "tpbt1_a1")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 2,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    2,
+                    vec![make_failure(2, "assert:count", 2, "tpbt1_a2")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 3,
+                runs: 2,
+                report: make_guided_report(2, 10, Vec::new()),
+            },
+            tear_run::test::SeedReport {
+                seed: 4,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    1,
+                    vec![make_failure(4, "assert:neg", 1, "tpbt1_b4")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 5,
+                runs: 2,
+                report: make_guided_report(2, 8, Vec::new()),
+            },
+        ]);
+
+        let Outcome::Result {
+            verdict,
+            human,
+            json,
+        } = format_batch(&batch, "counter.tear.ts", " --plant-bug", &json!("planted"))
+        else {
+            panic!("expected Outcome::Result");
+        };
+        assert_eq!(verdict, Verdict::Fail);
+        let pos_a = human
+            .find("failed: assert:count (assert) — seeds 1–2 (2 of 5)")
+            .unwrap_or_else(|| panic!("missing group A:\n{human}"));
+        let pos_b = human
+            .find("failed: assert:neg (assert) — seed 4 (1 of 5)")
+            .unwrap_or_else(|| panic!("missing group B:\n{human}"));
+        assert!(pos_a < pos_b, "preserve first-seen order:\n{human}");
+        assert_eq!(human.matches("  replay: ").count(), 2, "{human}");
+        assert!(human.contains("--replay tpbt1_a2"), "{human}");
+        assert!(!human.contains("tpbt1_a1"), "{human}");
+        assert!(human.contains("--replay tpbt1_b4"), "{human}");
+        assert!(human.contains("  passed: seeds 3, 5 (2 of 5)"), "{human}");
+        assert!(!human.contains("seed 1: FAIL"), "{human}");
+        assert!(!human.contains("seed 3: pass"), "{human}");
+        assert_eq!(json["seeds"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn format_batch_keep_going_across_seeds_collects_all_identities_per_seed() {
+        let batch = make_batch(vec![
+            tear_run::test::SeedReport {
+                seed: 1,
+                runs: 2,
+                report: make_guided_report(
+                    2,
+                    5,
+                    vec![
+                        make_failure(1, "assert:count", 3, "tpbt1_a1"),
+                        make_failure(1, "assert:neg", 2, "tpbt1_b1"),
+                    ],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 2,
+                runs: 2,
+                report: make_guided_report(
+                    2,
+                    1,
+                    vec![make_failure(2, "assert:count", 1, "tpbt1_a2")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 3,
+                runs: 2,
+                report: make_guided_report(
+                    2,
+                    1,
+                    vec![make_failure(3, "assert:neg", 1, "tpbt1_b3")],
+                ),
+            },
+        ]);
+
+        let Outcome::Result { human, .. } =
+            format_batch(&batch, "counter.tear.ts", " --plant-bug", &json!("planted"))
+        else {
+            panic!("expected Outcome::Result");
+        };
+        assert!(
+            human.contains("failed: assert:count (assert) — seeds 1–2 (2 of 3)"),
+            "{human}"
+        );
+        assert!(
+            human.contains("failed: assert:neg (assert) — seeds 1, 3 (2 of 3)"),
+            "{human}"
+        );
+        assert!(human.contains("--replay tpbt1_a2"), "{human}");
+        assert!(human.contains("--replay tpbt1_b3"), "{human}");
+        assert_eq!(human.matches("  replay: ").count(), 2, "{human}");
+    }
+
+    #[test]
+    fn format_batch_all_passing_seeds_keeps_per_seed_pass_lines() {
+        let batch = make_batch(vec![
+            tear_run::test::SeedReport {
+                seed: 1,
+                runs: 2,
+                report: make_guided_report(2, 6, Vec::new()),
+            },
+            tear_run::test::SeedReport {
+                seed: 2,
+                runs: 2,
+                report: make_guided_report(2, 8, Vec::new()),
+            },
+        ]);
+
+        let Outcome::Result { verdict, human, .. } =
+            format_batch(&batch, "counter.tear.ts", "", &Value::Null)
+        else {
+            panic!("expected Outcome::Result");
+        };
+        assert_eq!(verdict, Verdict::Pass);
+        assert!(
+            human.contains("  seed 1: pass (2 runs, 6 steps)"),
+            "{human}"
+        );
+        assert!(
+            human.contains("  seed 2: pass (2 runs, 8 steps)"),
+            "{human}"
+        );
+    }
+
+    #[test]
+    fn format_seed_list_and_hits_compress_ranges_deterministically() {
+        assert_eq!(format_seed_list(&[]), "");
+        assert_eq!(format_seed_list(&[3]), "seed 3");
+        assert_eq!(format_seed_list(&[1, 2]), "seeds 1\u{2013}2");
+        assert_eq!(format_seed_list(&[1, 3]), "seeds 1, 3");
+        assert_eq!(format_seed_list(&[1, 2, 3, 4, 5]), "seeds 1\u{2013}5");
+        assert_eq!(
+            format_seed_list(&[7, 2, 5, 1, 4, 2]),
+            "seeds 1\u{2013}2, 4\u{2013}5, 7"
+        );
+        assert_eq!(
+            format_seed_list(&[u64::MAX - 1, u64::MAX]),
+            format!("seeds {}\u{2013}{}", u64::MAX - 1, u64::MAX)
+        );
+        assert_eq!(format_seed_hits(&[3], 5), "seed 3 (1 of 5)");
+        assert_eq!(
+            format_seed_hits(&[1, 2, 3, 4, 5], 5),
+            "seeds 1\u{2013}5 (5 of 5)"
+        );
+        assert_eq!(
+            format_seed_hits(&[1, 2, 4, 5, 7], 10),
+            "seeds 1\u{2013}2, 4\u{2013}5, 7 (5 of 10)"
+        );
+    }
+
+    #[test]
+    fn format_batch_notes_unknown_seeds_when_mixed_with_failures() {
+        let batch = make_batch(vec![
+            tear_run::test::SeedReport {
+                seed: 1,
+                runs: 1,
+                report: make_guided_report(
+                    1,
+                    2,
+                    vec![make_failure(1, "assert:count", 2, "tpbt1_s1")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 2,
+                runs: 2,
+                report: make_guided_report(2, 4, Vec::new()),
+            },
+            tear_run::test::SeedReport {
+                seed: 3,
+                runs: 0,
+                report: make_guided_report(0, 0, Vec::new()),
+            },
+        ]);
+
+        let Outcome::Result { verdict, human, .. } =
+            format_batch(&batch, "counter.tear.ts", "", &Value::Null)
+        else {
+            panic!("expected Outcome::Result");
+        };
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(
+            human.contains("failed: assert:count (assert) \u{2014} seed 1 (1 of 3)"),
+            "{human}"
+        );
+        assert!(human.contains("  passed: seed 2 (1 of 3)"), "{human}");
+        assert!(human.contains("  unknown: seed 3 (1 of 3)"), "{human}");
+    }
+
+    #[test]
+    fn format_batch_grouped_seeds_and_early_stop_coverage_prints_not_checked_after_grouped_failures(
+    ) {
+        use tear_mbt_core::CoverageStatus;
+
+        let mut batch = make_batch(vec![
+            tear_run::test::SeedReport {
+                seed: 1,
+                runs: 3,
+                report: make_guided_report(
+                    3,
+                    9,
+                    vec![make_failure(1, "assert:count", 4, "tpbt1_s1")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 2,
+                runs: 2,
+                report: make_guided_report(
+                    2,
+                    4,
+                    vec![make_failure(2, "assert:count", 2, "tpbt1_s2")],
+                ),
+            },
+            tear_run::test::SeedReport {
+                seed: 3,
+                runs: 10,
+                report: make_guided_report(10, 20, Vec::new()),
+            },
+        ]);
+        batch.runs_planned = 30;
+        batch.stopped_on_failure = true;
+        batch.coverage = vec![
+            CoverageOutcome {
+                label: "hit".to_owned(),
+                min_percent: 50.0,
+                trials: 13,
+                percent: 100.0,
+                status: CoverageStatus::Skipped,
+            },
+            CoverageOutcome {
+                label: "rare".to_owned(),
+                min_percent: 50.0,
+                trials: 0,
+                percent: 0.0,
+                status: CoverageStatus::Skipped,
+            },
+        ];
+
+        let Outcome::Result {
+            verdict,
+            human,
+            json,
+        } = format_batch(&batch, "counter.tear.ts", " --plant-bug", &json!("planted"))
+        else {
+            panic!("expected Outcome::Result");
+        };
+        assert_eq!(verdict, Verdict::Fail);
+        let failed_pos = human
+            .find("  failed: assert:count (assert) \u{2014} seeds 1\u{2013}2 (2 of 3)")
+            .expect(&human);
+        let replay_pos = human.find("  replay: tear test").expect(&human);
+        let passed_pos = human.find("  passed: seed 3 (1 of 3)").expect(&human);
+        let cov_pos = human
+            .find("  coverage: not checked (stopped after trial 15 of 30)")
+            .expect(&human);
+        assert!(
+            failed_pos < replay_pos && replay_pos < passed_pos && passed_pos < cov_pos,
+            "coverage line must follow grouped failure blocks:\n{human}"
+        );
+        assert!(human.contains("--replay tpbt1_s2"), "{human}");
+        assert!(!human.contains("tpbt1_s1"), "{human}");
+        assert!(!human.contains("coverage: FAIL"), "{human}");
+        assert!(!human.contains("coverage: skipped"), "{human}");
+        assert!(!human.contains("seed 1: FAIL"), "{human}");
+        // --json keeps per-seed entries unchanged.
+        let json_seeds = json["seeds"].as_array().expect("seeds array");
+        assert_eq!(json_seeds.len(), 3, "{json}");
+        assert_eq!(json_seeds[0]["failure"]["replayToken"], "tpbt1_s1");
+        assert_eq!(json_seeds[1]["failure"]["replayToken"], "tpbt1_s2");
+        assert!(json_seeds[2]["failure"].is_null());
+        assert!(json.get("coverageFailure").is_none(), "{json}");
     }
 }

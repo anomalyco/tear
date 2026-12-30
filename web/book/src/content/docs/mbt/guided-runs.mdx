@@ -23,20 +23,28 @@ This page covers the run itself: how a trial picks its actions, how many trials 
 tear test shop.tear.ts                        # 50 trials
 tear test shop.tear.ts --runs 200             # 200 trials from the base seed
 tear test shop.tear.ts --seed 7 --runs 50     # a different batch
-tear test shop.tear.ts --seeds 1..20 --runs 5 # 5 trials per seed, reported per seed
+tear test shop.tear.ts --seeds 1..20 --runs 5 # 5 trials per seed, failures grouped by identity
 ```
 
 - **`--runs N`** (default 50) runs `N` trials. With `--seed S`, trial `i`'s seed is derived from `S` and `i`, the same derivation property-based testing uses for its runs, so neighbouring base seeds share no trials. The `seed=` in a failure is that trial's own seed.
-- **`--seeds A..B`** runs `--runs` trials (default 50) for each seed from `A` to `B` inclusive, and lists each:
+- **`--seeds A..B`** runs `--runs` trials (default 50) for each seed from `A` to `B` inclusive. When seeds fail, human output groups them by failure identity—showing each distinct failure's shortest reproduction and replay token once along with the seeds that hit it—while `--json` still reports every seed separately:
 
 ```text
 $ tear test examples/rare-path-ts/rare-path.tear.ts --plant-bug --seeds 1..30 --runs 1
 FAIL test rare-path-ts (examples/rare-path-ts/rare-path.tear.ts) — 28/30 passed, 2 failed (706 steps)
-  seed 1: pass (1 runs, 24 steps)
-  …
-  seed 10: FAIL (1 runs, 11 steps) token=tpbt1_VFBCVAEBAAAAAAAAAAoGAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAQUAAAAAAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAgUAAAAAOiCVFQ
-  seed 11: pass (1 runs, 24 steps)
-  …
+  failed: assert:reply@/committed (assert) — seeds 10, 29 (2 of 30)
+    reply assertion reply failed at step 6: reply to store/Abort (sent in step 6): expected { committed: 1, chunks: 0 }, observed { committed: 0, chunks: 0 }
+    expected: {"committed":1,"chunks":0}
+    observed: {"committed":0,"chunks":0}
+    at /committed: expected 1, observed 0
+    shrunk from 11 to 6 steps in 53 trials
+  steps:
+    1. Begin
+       …
+    6. Abort
+       …
+  replay: tear test examples/rare-path-ts/rare-path.tear.ts --test rare-path-ts --plant-bug --replay tpbt1_VFBCVAEBAAAAAAAAAAoGAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAQUAAAAAAAADAAAAAAAABAABAAIAAgAAAQEAAQAAAgUAAAAAOiCVFQ
+  passed: seeds 1–9, 11–28, 30 (28 of 30)
 ```
 
 - **`--max-steps N`** caps a trial. Without it, a test's own `maxSteps` is used, else 32. `--max-steps 0` is the same as leaving it out, for a system too (whose default is its `maxSteps`, else 12). `N` can be at most 16384, the most steps a replay token holds; a larger value is a usage error (exit 3).

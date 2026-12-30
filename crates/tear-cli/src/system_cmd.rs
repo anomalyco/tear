@@ -1912,6 +1912,16 @@ fn early_stop_coverage_line(opts: &SystemOpts, r: &Value) -> Option<String> {
     stopped_on_failure.then(|| crate::test_format::coverage_not_checked_line(executed, planned))
 }
 
+fn system_seed_failures(seed: &Value) -> Vec<&Value> {
+    if let Some(arr) = seed["failures"].as_array().filter(|a| !a.is_empty()) {
+        return arr.iter().collect();
+    }
+    if !seed["failure"].is_null() {
+        return vec![&seed["failure"]];
+    }
+    Vec::new()
+}
+
 fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> String {
     let mut lines = Vec::new();
     let early_stop_coverage = early_stop_coverage_line(opts, r);
@@ -1984,68 +1994,114 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
             lines.push(line);
         }
     }
-    let f = &r["failure"];
-    let failures = r["failures"].as_array().map_or(&[][..], Vec::as_slice);
-    if r["keepGoing"] == json!(true) && !failures.is_empty() {
-        let failed = r["failedRuns"].as_u64().unwrap_or(0);
-        let distinct = format!(
-            "{} distinct {}",
-            failures.len(),
-            if failures.len() == 1 {
-                "failure"
-            } else {
-                "failures"
+    let grouped_seeds = r["seeds"]
+        .as_array()
+        .filter(|seeds| seeds.len() > 1)
+        .map(|seeds| {
+            let grouped = crate::test_format::group_seed_failures_by(
+                seeds,
+                |s| s["seed"].as_u64(),
+                |s| s["runs"].as_u64().unwrap_or(1),
+                system_seed_failures,
+                |f| f["steps"].as_array().map_or(usize::MAX, Vec::len),
+                |a, b| {
+                    let oa = &a["origin"];
+                    let ob = &b["origin"];
+                    !oa.is_null() && !ob.is_null() && oa == ob
+                },
+            );
+            (seeds.len(), grouped)
+        })
+        .filter(|(_, grouped)| !grouped.groups.is_empty());
+
+    if let Some((total_seeds, grouped)) = grouped_seeds {
+        for (i, group) in grouped.groups.iter().enumerate() {
+            if i > 0 {
+                lines.push("  also found:".to_owned());
             }
-        );
-        lines.push(format!(
-            "  {distinct} in {failed} failing trials (--keep-going):"
-        ));
-        let occurrences = r["occurrences"].as_array().map_or(&[][..], Vec::as_slice);
-        for (i, f) in failures.iter().enumerate() {
-            let n = occurrences
-                .iter()
-                .filter(|o| o["origin"] == f["origin"])
-                .count();
-            lines.push(format!("  [{}/{}] in {n} trials:", i + 1, failures.len()));
-            lines.extend(failure_lines(sys, opts, f, None));
+            let mut block = failure_lines(sys, opts, group.shortest, None);
+            block[0].push_str(&format!(
+                " \u{2014} {}",
+                crate::test_format::format_seed_hits(&group.seeds, total_seeds)
+            ));
+            lines.extend(block);
         }
-    } else if !f.is_null() {
-        lines.extend(failure_lines(sys, opts, f, r["steps"].as_array()));
-    } else if what == "shrink" && verdict == Verdict::Unknown {
-        lines.push("  the token passes; nothing to shrink".to_owned());
-    } else if let Some(steps) = r["steps"].as_array() {
-        lines.push(format!("  replayed {} steps; no failure", steps.len()));
-        // Steps are only listed on a passing replay when one collected labels, so output
-        // without labels stays as short as before.
-        if steps
-            .iter()
-            .any(|s| crate::test_format::json_label_names(&s["labels"]).is_some())
-        {
-            lines.push("  steps:".to_owned());
-            for s in steps {
-                lines.extend(system_step_lines(s));
+        if !grouped.passed_seeds.is_empty() {
+            lines.push(format!(
+                "  passed: {}",
+                crate::test_format::format_seed_hits(&grouped.passed_seeds, total_seeds)
+            ));
+        }
+        if !grouped.unknown_seeds.is_empty() {
+            lines.push(format!(
+                "  unknown: {}",
+                crate::test_format::format_seed_hits(&grouped.unknown_seeds, total_seeds)
+            ));
+        }
+    } else {
+        let f = &r["failure"];
+        let failures = r["failures"].as_array().map_or(&[][..], Vec::as_slice);
+        if r["keepGoing"] == json!(true) && !failures.is_empty() {
+            let failed = r["failedRuns"].as_u64().unwrap_or(0);
+            let distinct = format!(
+                "{} distinct {}",
+                failures.len(),
+                if failures.len() == 1 {
+                    "failure"
+                } else {
+                    "failures"
+                }
+            );
+            lines.push(format!(
+                "  {distinct} in {failed} failing trials (--keep-going):"
+            ));
+            let occurrences = r["occurrences"].as_array().map_or(&[][..], Vec::as_slice);
+            for (i, f) in failures.iter().enumerate() {
+                let n = occurrences
+                    .iter()
+                    .filter(|o| o["origin"] == f["origin"])
+                    .count();
+                lines.push(format!("  [{}/{}] in {n} trials:", i + 1, failures.len()));
+                lines.extend(failure_lines(sys, opts, f, None));
+            }
+        } else if !f.is_null() {
+            lines.extend(failure_lines(sys, opts, f, r["steps"].as_array()));
+        } else if what == "shrink" && verdict == Verdict::Unknown {
+            lines.push("  the token passes; nothing to shrink".to_owned());
+        } else if let Some(steps) = r["steps"].as_array() {
+            lines.push(format!("  replayed {} steps; no failure", steps.len()));
+            // Steps are only listed on a passing replay when one collected labels, so output
+            // without labels stays as short as before.
+            if steps
+                .iter()
+                .any(|s| crate::test_format::json_label_names(&s["labels"]).is_some())
+            {
+                lines.push("  steps:".to_owned());
+                for s in steps {
+                    lines.extend(system_step_lines(s));
+                }
+            }
+        }
+        if let Some(seeds) = r["seeds"].as_array() {
+            for seed in seeds {
+                lines.push(format!(
+                    "  seed {}: {} ({} runs, {} steps)",
+                    seed["seed"],
+                    if !seed["failure"].is_null() {
+                        "FAIL"
+                    } else if seed["runs"].as_u64() == Some(0) {
+                        "unknown"
+                    } else {
+                        "pass"
+                    },
+                    seed["runs"],
+                    seed["totalSteps"]
+                ));
             }
         }
     }
     if let Some(line) = early_stop_coverage {
         lines.push(line);
-    }
-    if let Some(seeds) = r["seeds"].as_array() {
-        for seed in seeds {
-            lines.push(format!(
-                "  seed {}: {} ({} runs, {} steps)",
-                seed["seed"],
-                if !seed["failure"].is_null() {
-                    "FAIL"
-                } else if seed["runs"].as_u64() == Some(0) {
-                    "unknown"
-                } else {
-                    "pass"
-                },
-                seed["runs"],
-                seed["totalSteps"]
-            ));
-        }
     }
     if let Some(masked) = r["maskedBugs"].as_object().filter(|m| !m.is_empty()) {
         let issues = r["maskedIssues"].as_object();
@@ -4093,5 +4149,296 @@ mod tests {
             system_verdict(&SystemMode::Shrink("t".into()), &shrink_passing, false),
             Verdict::Fail
         );
+    }
+
+    fn dummy_system_file() -> SystemFile {
+        SystemFile {
+            file: PathBuf::from("chat.system.ts"),
+            dir: PathBuf::from("."),
+            cli: PathBuf::from("cli.ts"),
+            decl: Declaration {
+                test: TestInfo {
+                    id: "chat".to_owned(),
+                    hosts: vec!["a".to_owned(), "b".to_owned()],
+                    ..TestInfo::default()
+                },
+                hosts: Vec::new(),
+                services: Vec::new(),
+                links: BTreeMap::new(),
+                component: None,
+                horizon_ms: 1000,
+                epoch_ns: "0".to_owned(),
+            },
+            conditions: Vec::new(),
+        }
+    }
+
+    fn sys_failure(seed: u64, operator: &str, steps: usize, token: &str) -> Value {
+        let step_values: Vec<Value> = (0..steps)
+            .map(|i| json!({ "tag": "a/send", "action": { "a": { "n": i } } }))
+            .collect();
+        json!({
+            "origin": { "property": "chat", "operator": operator, "verdict": "assert" },
+            "kind": { "kind": "assert", "phase": "check", "message": format!("boom {operator}") },
+            "runIndex": 0,
+            "seed": seed,
+            "replayToken": token,
+            "unshrunkSteps": steps,
+            "shrinkTrials": 0,
+            "steps": step_values,
+        })
+    }
+
+    #[test]
+    fn human_groups_identical_system_failures_across_seeds_showing_shortest_repro() {
+        let sys = dummy_system_file();
+        let opts = SystemOpts::parse(SystemMode::Explore, &s(&["--seeds", "1..5"])).unwrap();
+        let f1 = sys_failure(1, "assert:order", 4, "tpbt1_s1");
+        let f2 = sys_failure(2, "assert:order", 3, "tpbt1_s2");
+        let f3 = sys_failure(3, "assert:order", 1, "tpbt1_s3");
+        let f4 = sys_failure(4, "assert:order", 1, "tpbt1_s4");
+        let f5 = sys_failure(5, "assert:order", 2, "tpbt1_s5");
+        let report = json!({
+            "operation": "test",
+            "runs": 5,
+            "failedRuns": 5,
+            "totalSteps": 11,
+            "masked": false,
+            "maskedBugs": {},
+            "maskedIssues": {},
+            "failure": f1,
+            "seeds": [
+                { "seed": 1, "runs": 1, "totalSteps": 4, "failure": f1 },
+                { "seed": 2, "runs": 1, "totalSteps": 3, "failure": f2 },
+                { "seed": 3, "runs": 1, "totalSteps": 1, "failure": f3 },
+                { "seed": 4, "runs": 1, "totalSteps": 1, "failure": f4 },
+                { "seed": 5, "runs": 1, "totalSteps": 2, "failure": f5 },
+            ],
+        });
+
+        let out = human(&sys, &opts, &report, Verdict::Fail);
+        assert!(
+            out.contains("failed: assert:order (assert) — seeds 1–5 (5 of 5)"),
+            "{out}"
+        );
+        assert_eq!(out.matches("  failed: ").count(), 1, "{out}");
+        assert_eq!(out.matches("  replay: ").count(), 1, "{out}");
+        assert!(out.contains("--replay tpbt1_s3"), "{out}");
+        assert!(!out.contains("tpbt1_s1"), "{out}");
+        assert!(!out.contains("tpbt1_s4"), "{out}");
+        assert!(!out.contains("seed 1: FAIL"), "{out}");
+        assert_eq!(out.matches("    a/send ").count(), 1, "{out}");
+        assert_eq!(report["seeds"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn human_keeps_distinct_system_failure_identities_separate_and_notes_passing_seeds() {
+        let sys = dummy_system_file();
+        let opts = SystemOpts::parse(SystemMode::Explore, &s(&["--seeds", "1..5"])).unwrap();
+        let f1 = sys_failure(1, "assert:order", 3, "tpbt1_a1");
+        let f2 = sys_failure(2, "assert:order", 1, "tpbt1_a2");
+        let f4 = sys_failure(4, "assert:dup", 2, "tpbt1_b4");
+        let report = json!({
+            "operation": "test",
+            "runs": 7,
+            "failedRuns": 3,
+            "totalSteps": 18,
+            "masked": false,
+            "maskedBugs": {},
+            "maskedIssues": {},
+            "failure": f1,
+            "seeds": [
+                { "seed": 1, "runs": 1, "totalSteps": 3, "failure": f1 },
+                { "seed": 2, "runs": 1, "totalSteps": 1, "failure": f2 },
+                { "seed": 3, "runs": 2, "totalSteps": 6, "failure": null },
+                { "seed": 4, "runs": 1, "totalSteps": 2, "failure": f4 },
+                { "seed": 5, "runs": 2, "totalSteps": 6, "failure": null },
+            ],
+        });
+
+        let out = human(&sys, &opts, &report, Verdict::Fail);
+        let pos_a = out
+            .find("failed: assert:order (assert) — seeds 1–2 (2 of 5)")
+            .unwrap_or_else(|| panic!("missing group A:\n{out}"));
+        let pos_b = out
+            .find("failed: assert:dup (assert) — seed 4 (1 of 5)")
+            .unwrap_or_else(|| panic!("missing group B:\n{out}"));
+        assert!(pos_a < pos_b, "{out}");
+        assert_eq!(out.matches("  replay: ").count(), 2, "{out}");
+        assert!(out.contains("--replay tpbt1_a2"), "{out}");
+        assert!(!out.contains("tpbt1_a1"), "{out}");
+        assert!(out.contains("--replay tpbt1_b4"), "{out}");
+        assert!(out.contains("  passed: seeds 3, 5 (2 of 5)"), "{out}");
+        assert!(!out.contains("seed 1: FAIL"), "{out}");
+        assert!(!out.contains("seed 3: pass"), "{out}");
+    }
+
+    #[test]
+    fn human_groups_system_keep_going_failures_across_seeds() {
+        let sys = dummy_system_file();
+        let opts = SystemOpts::parse(
+            SystemMode::Explore,
+            &s(&["--seeds", "1..3", "--keep-going"]),
+        )
+        .unwrap();
+        let f1a = sys_failure(1, "assert:order", 3, "tpbt1_a1");
+        let f1b = sys_failure(1, "assert:dup", 2, "tpbt1_b1");
+        let f2a = sys_failure(2, "assert:order", 1, "tpbt1_a2");
+        let f3b = sys_failure(3, "assert:dup", 1, "tpbt1_b3");
+        let report = json!({
+            "operation": "test",
+            "runs": 6,
+            "failedRuns": 4,
+            "totalSteps": 10,
+            "masked": false,
+            "maskedBugs": {},
+            "maskedIssues": {},
+            "failure": f1a,
+            "seeds": [
+                { "seed": 1, "runs": 2, "totalSteps": 5, "keepGoing": true, "failure": f1a, "failures": [f1a, f1b] },
+                { "seed": 2, "runs": 2, "totalSteps": 2, "keepGoing": true, "failure": f2a, "failures": [f2a] },
+                { "seed": 3, "runs": 2, "totalSteps": 3, "keepGoing": true, "failure": f3b, "failures": [f3b] },
+            ],
+        });
+
+        let out = human(&sys, &opts, &report, Verdict::Fail);
+        assert!(
+            out.contains("failed: assert:order (assert) — seeds 1–2 (2 of 3)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("failed: assert:dup (assert) — seeds 1, 3 (2 of 3)"),
+            "{out}"
+        );
+        assert!(out.contains("--replay tpbt1_a2"), "{out}");
+        assert!(out.contains("--replay tpbt1_b3"), "{out}");
+        assert_eq!(out.matches("  replay: ").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn human_keeps_per_seed_lines_when_all_system_seeds_pass() {
+        let sys = dummy_system_file();
+        let opts = SystemOpts::parse(SystemMode::Explore, &s(&["--seeds", "1..2"])).unwrap();
+        let report = json!({
+            "operation": "test",
+            "runs": 4,
+            "failedRuns": 0,
+            "totalSteps": 12,
+            "masked": false,
+            "maskedBugs": {},
+            "maskedIssues": {},
+            "failure": null,
+            "seeds": [
+                { "seed": 1, "runs": 2, "totalSteps": 6, "failure": null },
+                { "seed": 2, "runs": 2, "totalSteps": 6, "failure": null },
+            ],
+        });
+
+        let out = human(&sys, &opts, &report, Verdict::Pass);
+        assert!(out.contains("  seed 1: pass (2 runs, 6 steps)"), "{out}");
+        assert!(out.contains("  seed 2: pass (2 runs, 6 steps)"), "{out}");
+    }
+
+    #[test]
+    fn human_does_not_merge_system_failures_without_origin() {
+        let sys = dummy_system_file();
+        let opts = SystemOpts::parse(SystemMode::Explore, &s(&["--seeds", "1..2"])).unwrap();
+        let f1 = json!({
+            "origin": null,
+            "kind": { "kind": "assert", "phase": "check", "message": "first failure" },
+            "replayToken": "tpbt1_first",
+            "steps": [{ "tag": "a/send", "action": { "a": 1 } }],
+        });
+        let f2 = json!({
+            "origin": null,
+            "kind": { "kind": "assert", "phase": "reply", "message": "second failure" },
+            "replayToken": "tpbt1_second",
+            "steps": [{ "tag": "a/send", "action": { "a": 2 } }],
+        });
+        let report = json!({
+            "operation": "test",
+            "runs": 2,
+            "failedRuns": 2,
+            "totalSteps": 2,
+            "masked": false,
+            "maskedBugs": {},
+            "maskedIssues": {},
+            "failure": f1,
+            "seeds": [
+                { "seed": 1, "runs": 1, "totalSteps": 1, "failure": f1 },
+                { "seed": 2, "runs": 1, "totalSteps": 1, "failure": f2 },
+            ],
+        });
+
+        let out = human(&sys, &opts, &report, Verdict::Fail);
+        assert_eq!(out.matches("  failed: ").count(), 2, "{out}");
+        assert_eq!(out.matches("  replay: ").count(), 2, "{out}");
+        assert!(out.contains("seed 1 (1 of 2)"), "{out}");
+        assert!(out.contains("seed 2 (1 of 2)"), "{out}");
+        assert!(out.contains("--replay tpbt1_first"), "{out}");
+        assert!(out.contains("--replay tpbt1_second"), "{out}");
+        assert!(out.contains("first failure"), "{out}");
+        assert!(out.contains("second failure"), "{out}");
+    }
+
+    #[test]
+    fn human_grouped_system_seeds_and_early_stop_coverage_prints_not_checked_after_grouped_failures(
+    ) {
+        let sys = dummy_system_file();
+        let opts = SystemOpts::parse(
+            SystemMode::Explore,
+            &s(&["--seeds", "1..3", "--runs", "10"]),
+        )
+        .unwrap();
+        let f1 = sys_failure(1, "assert:order", 4, "tpbt1_s1");
+        let f2 = sys_failure(2, "assert:order", 1, "tpbt1_s2");
+        let report = json!({
+            "operation": "test",
+            "runs": 15,
+            "failedRuns": 2,
+            "totalSteps": 30,
+            "masked": false,
+            "maskedBugs": {},
+            "maskedIssues": {},
+            "failure": f1,
+            "seeds": [
+                { "seed": 1, "runs": 3, "totalSteps": 6, "failure": f1 },
+                { "seed": 2, "runs": 2, "totalSteps": 4, "failure": f2 },
+                { "seed": 3, "runs": 10, "totalSteps": 20, "failure": null },
+            ],
+            "labels": [
+                { "tag": "hit", "trials": 13, "steps": 13, "percent": 100.0 },
+                { "tag": "rare", "trials": 0, "steps": 0, "percent": 0.0 },
+            ],
+            "coverage": [
+                { "label": "hit", "minPercent": 50.0, "trials": 13, "percent": 100.0, "status": "skipped" },
+                { "label": "rare", "minPercent": 50.0, "trials": 0, "percent": 0.0, "status": "skipped" },
+            ],
+        });
+
+        let out = human(&sys, &opts, &report, Verdict::Fail);
+        let failed_pos = out
+            .find("  failed: assert:order (assert) \u{2014} seeds 1\u{2013}2 (2 of 3)")
+            .expect(&out);
+        let replay_pos = out.find("  replay: tear test").expect(&out);
+        let passed_pos = out.find("  passed: seed 3 (1 of 3)").expect(&out);
+        let cov_pos = out
+            .find("  coverage: not checked (stopped after trial 15 of 30)")
+            .expect(&out);
+        assert!(
+            failed_pos < replay_pos && replay_pos < passed_pos && passed_pos < cov_pos,
+            "coverage line must follow grouped failure blocks:\n{out}"
+        );
+        assert!(out.contains("--replay tpbt1_s2"), "{out}");
+        assert!(!out.contains("tpbt1_s1"), "{out}");
+        assert!(!out.contains("coverage: FAIL"), "{out}");
+        assert!(!out.contains("coverage: skipped"), "{out}");
+        assert!(!out.contains("seed 1: FAIL"), "{out}");
+        // --json keeps per-seed entries unchanged.
+        let json_seeds = report["seeds"].as_array().expect("seeds array");
+        assert_eq!(json_seeds.len(), 3);
+        assert_eq!(json_seeds[0]["failure"]["replayToken"], "tpbt1_s1");
+        assert_eq!(json_seeds[1]["failure"]["replayToken"], "tpbt1_s2");
+        assert!(json_seeds[2]["failure"].is_null());
     }
 }

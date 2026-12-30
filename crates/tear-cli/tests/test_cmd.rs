@@ -590,7 +590,9 @@ fn a_seed_range_runs_runs_trials_per_seed() {
     assert_eq!(human.status.code(), Some(1), "{}", said(&human));
     let text = String::from_utf8_lossy(&human.stdout).into_owned();
     assert!(text.contains("0/3 passed"), "{text}");
-    assert!(text.contains("seed 1: FAIL (1 runs"), "{text}");
+    assert!(text.contains("seeds 1\u{2013}3 (3 of 3)"), "{text}");
+    assert_eq!(text.matches("  replay: ").count(), 1, "{text}");
+    assert!(!text.contains("seed 1: FAIL"), "{text}");
 
     let both = project.tear(&["test", "counter.tear.ts", "--seed", "1", "--seeds", "1..2"]);
     assert_eq!(both.status.code(), Some(3), "{}", said(&both));
