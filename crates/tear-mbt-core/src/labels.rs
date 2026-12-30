@@ -77,7 +77,7 @@ pub struct LabelSummary {
 }
 
 /// Whether one declared cover requirement is met by the run's passing trials, or skipped when
-/// no trial passed.
+/// no trial passed or the batch stopped early at its first failure without `--keep-going`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverageStatus {
     Met,
@@ -567,6 +567,26 @@ impl CoverageTracker {
             verdict,
             message,
             replay_token,
+        }
+    }
+
+    /// Records declared cover counts without evaluating pass/fail thresholds (used when a batch
+    /// stopped early at its first failure without `--keep-going`). Every requirement is marked
+    /// [`CoverageStatus::Skipped`] and the verdict is left unset so the original failure stays
+    /// the run's failure.
+    pub fn finalize_skipped(&self, aggregate: &LabelAggregate) -> CoverageReport {
+        if !self.enabled() {
+            return CoverageReport::default();
+        }
+        let mut results = evaluate_coverage(&self.requirements, aggregate);
+        for outcome in &mut results {
+            outcome.status = CoverageStatus::Skipped;
+        }
+        CoverageReport {
+            results,
+            verdict: None,
+            message: None,
+            replay_token: None,
         }
     }
 }

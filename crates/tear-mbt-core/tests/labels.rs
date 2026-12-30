@@ -348,10 +348,12 @@ fn coverage_status_skips_when_zero_passing_trials() {
 struct Labeled {
     max_steps: u32,
     steps: usize,
+    trial: usize,
     collect: bool,
     boot: bool,
     two_step: bool,
     fail_at: Option<usize>,
+    fail_on_trial: Option<usize>,
     cover: Option<Vec<CoverRequirement>>,
     labels: Vec<Label>,
 }
@@ -361,10 +363,12 @@ impl Default for Labeled {
         Self {
             max_steps: 4,
             steps: 0,
+            trial: 0,
             collect: false,
             boot: false,
             two_step: false,
             fail_at: None,
+            fail_on_trial: None,
             cover: None,
             labels: Vec::new(),
         }
@@ -391,6 +395,7 @@ impl FakeApp for Labeled {
         _bug: Option<&str>,
     ) -> Result<tear_mbt_core::run::Opened, HostError> {
         self.steps = 0;
+        self.trial += 1;
         self.labels.clear();
         Ok(tear_mbt_core::run::Opened {
             state: Some(json!({ "steps": 0 })),
@@ -421,6 +426,9 @@ impl FakeApp for Labeled {
         }
         if self.two_step && self.steps >= 2 {
             self.labels.push(Label::event("two-step"));
+        }
+        if self.fail_on_trial.is_some_and(|t| self.trial == t) && self.steps >= 1 {
+            return vec![single::named("third", "third trial failed")];
         }
         if self.fail_at.is_some_and(|at| self.steps >= at) {
             self.labels.push(Label::event("failing"));
@@ -667,6 +675,74 @@ fn guided_zero_passing_trials_reports_cover_without_verdict() {
     assert_eq!(report.coverage_verdict, None);
     assert!(report.coverage_message.is_none());
     assert!(report.coverage_replay_token.is_none());
+}
+
+#[test]
+fn guided_early_stop_failure_skips_coverage_unless_keep_going_or_all_trials_ran() {
+    let make_app = || Labeled {
+        max_steps: 1,
+        collect: true,
+        boot: true,
+        fail_on_trial: Some(3),
+        cover: Some(vec![
+            CoverRequirement {
+                label: "boot".to_owned(),
+                min_percent: 50.0,
+            },
+            CoverRequirement {
+                label: "rare".to_owned(),
+                min_percent: 50.0,
+            },
+            CoverRequirement {
+                label: "never".to_owned(),
+                min_percent: 0.0,
+            },
+        ]),
+        ..Default::default()
+    };
+
+    // Without --keep-going, stopping at trial 3 of 10 skips coverage evaluation.
+    let early = run_labeled(make_app(), 10, 1);
+    assert_eq!(early.runs_executed, 3);
+    assert_eq!(early.failed_runs, 1);
+    assert!(early.failure.is_some());
+    assert!(
+        early
+            .coverage
+            .iter()
+            .all(|c| c.status == CoverageStatus::Skipped),
+        "{:?}",
+        early.coverage
+    );
+    assert_eq!(early.coverage_verdict, None);
+    assert!(early.coverage_message.is_none());
+    assert!(early.coverage_replay_token.is_none());
+
+    // With --keep-going, all 10 trials run and coverage is evaluated over the 9 passing trials.
+    let keep_cfg = GuidedConfig::new()
+        .with_test("labeled")
+        .with_seed(5)
+        .with_runs(10)
+        .with_max_steps(1)
+        .with_keep_going()
+        .without_shrinking();
+    let mut keep_host = Adapter::new(make_app());
+    let kept = run_guided(&mut keep_host, &keep_cfg);
+    assert_eq!(kept.runs_executed, 10);
+    assert_eq!(kept.failed_runs, 1);
+    assert_eq!(kept.coverage[0].status, CoverageStatus::Met);
+    assert_eq!(kept.coverage[1].status, CoverageStatus::Insufficient);
+    assert_eq!(kept.coverage[2].status, CoverageStatus::Insufficient);
+    assert_eq!(kept.coverage_verdict, Some(CoverageVerdict::Fail));
+
+    // Without --keep-going, when the failure happens on the last planned trial (3 of 3),
+    // every trial ran so coverage is still evaluated.
+    let full = run_labeled(make_app(), 3, 1);
+    assert_eq!(full.runs_executed, 3);
+    assert_eq!(full.failed_runs, 1);
+    assert_eq!(full.coverage[0].status, CoverageStatus::Met);
+    assert_eq!(full.coverage[1].status, CoverageStatus::Insufficient);
+    assert_eq!(full.coverage_verdict, Some(CoverageVerdict::Fail));
 }
 
 #[test]

@@ -624,10 +624,11 @@ impl SystemFile {
                     .any(|r| !r.labels.is_empty() || !r.coverage.is_empty())
                     || (seed_reports.is_empty() && !rc.cover.is_empty())
                 {
+                    let stopped_on_failure = seed_reports.iter().any(|r| r.stopped_on_failure);
                     let merged = if seed_reports.is_empty() {
                         empty_system_label_report(&rc.cover)
                     } else {
-                        merge_system_label_reports(&seed_reports)
+                        merge_system_label_reports(&seed_reports, stopped_on_failure)
                     };
                     crate::test_format::insert_label_report_fields(
                         &mut out,
@@ -1162,7 +1163,7 @@ fn empty_system_label_report(cover: &[CoverRequirement]) -> MergedLabels {
     }
 }
 
-fn merge_system_label_reports(reports: &[SystemReport]) -> MergedLabels {
+fn merge_system_label_reports(reports: &[SystemReport], stopped_on_failure: bool) -> MergedLabels {
     let passing: Vec<usize> = reports
         .iter()
         .map(|r| r.runs_executed.saturating_sub(r.failed_runs))
@@ -1207,7 +1208,11 @@ fn merge_system_label_reports(reports: &[SystemReport]) -> MergedLabels {
             } else {
                 trials as f64 / total as f64 * 100.0
             };
-            let status = coverage_status(total, trials, req.min_percent);
+            let status = if stopped_on_failure {
+                CoverageStatus::Skipped
+            } else {
+                coverage_status(total, trials, req.min_percent)
+            };
             CoverageOutcome {
                 label: req.label.clone(),
                 min_percent: req.min_percent,
@@ -1217,7 +1222,7 @@ fn merge_system_label_reports(reports: &[SystemReport]) -> MergedLabels {
             }
         })
         .collect();
-    if total == 0 {
+    if stopped_on_failure || total == 0 {
         return MergedLabels {
             labels,
             dropped,
@@ -1869,8 +1874,47 @@ fn failure_json(f: &SystemFailure) -> Value {
     })
 }
 
+/// When an exploring system run without `--keep-going` stopped early at a failure before every
+/// planned trial ran, returns the single `coverage: not checked (...)` summary line to print
+/// after the `failed:` block instead of the per-rule list.
+fn early_stop_coverage_line(opts: &SystemOpts, r: &Value) -> Option<String> {
+    if opts.mode != SystemMode::Explore || opts.keep_going {
+        return None;
+    }
+    let has_cover = r
+        .get("coverage")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_cover {
+        return None;
+    }
+    let runs_per_seed = opts.runs.max(1);
+    let planned = match opts.seeds {
+        Some((first, last)) => usize::try_from(last.saturating_sub(first).saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(runs_per_seed),
+        None => runs_per_seed,
+    };
+    let executed = usize::try_from(r["runs"].as_u64()?).ok()?;
+    if executed == 0 || executed >= planned {
+        return None;
+    }
+    let stopped_on_failure = match r["seeds"].as_array() {
+        Some(seeds) => seeds.iter().any(|s| {
+            !s["failure"].is_null()
+                && s["runs"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .is_some_and(|n| n > 0 && n < runs_per_seed)
+        }),
+        None => !r["failure"].is_null(),
+    };
+    stopped_on_failure.then(|| crate::test_format::coverage_not_checked_line(executed, planned))
+}
+
 fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> String {
     let mut lines = Vec::new();
+    let early_stop_coverage = early_stop_coverage_line(opts, r);
     let what = match r["operation"].as_str() {
         Some("replay") => "replay",
         Some("shrink") => "shrink",
@@ -1894,8 +1938,10 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
             " — stale token: the test's choices changed, so it can't replay; run tear test for a new one",
         );
     }
-    if let Some(message) = r["coverageFailure"]["message"].as_str() {
-        head.push_str(&format!(" — {message}"));
+    if early_stop_coverage.is_none() {
+        if let Some(message) = r["coverageFailure"]["message"].as_str() {
+            head.push_str(&format!(" — {message}"));
+        }
     }
     lines.push(head);
     if let Some(names) = crate::test_format::json_label_names(&r["bootLabels"]) {
@@ -1917,8 +1963,10 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
             passing,
             witness_command,
         ));
-        if let Some(coverage) = r.get("coverage") {
-            lines.extend(crate::test_format::coverage_summary_lines(coverage));
+        if early_stop_coverage.is_none() {
+            if let Some(coverage) = r.get("coverage") {
+                lines.extend(crate::test_format::coverage_summary_lines(coverage));
+            }
         }
         if let Some(dropped) = r.get("labelsDropped").filter(|v| !v.is_null()) {
             let at_least = r["labelsDroppedAtLeast"] == json!(true);
@@ -1978,6 +2026,9 @@ fn human(sys: &SystemFile, opts: &SystemOpts, r: &Value, verdict: Verdict) -> St
                 lines.extend(system_step_lines(s));
             }
         }
+    }
+    if let Some(line) = early_stop_coverage {
+        lines.push(line);
     }
     if let Some(seeds) = r["seeds"].as_array() {
         for seed in seeds {
@@ -3369,6 +3420,7 @@ mod tests {
             masked_issues: BTreeMap::new(),
             last_token: String::new(),
             stopped_early: false,
+            stopped_on_failure: false,
             labels,
             labels_dropped: 0,
             labels_dropped_at_least: false,
@@ -3496,7 +3548,7 @@ mod tests {
         );
         second.runs_executed = 2;
         second.failed_runs = 0;
-        let merged = merge_system_label_reports(&[first, second]);
+        let merged = merge_system_label_reports(&[first, second], false);
         assert_eq!(merged.labels.len(), 1, "{:?}", merged.labels);
         let a = &merged.labels[0];
         assert_eq!((a.trials, a.steps), (3, 5));
@@ -3586,7 +3638,7 @@ mod tests {
             rep.failed_runs = 1;
             rep
         };
-        let merged = merge_system_label_reports(&[make_failed_seed(), make_failed_seed()]);
+        let merged = merge_system_label_reports(&[make_failed_seed(), make_failed_seed()], false);
         assert_eq!(merged.coverage.len(), 2);
         assert!(merged
             .coverage
@@ -3621,6 +3673,240 @@ mod tests {
             system_verdict(&SystemMode::Explore, &out, true),
             Verdict::Fail
         );
+    }
+
+    #[test]
+    fn system_human_early_stop_failure_prints_not_checked_after_failed_block() {
+        let sys = SystemFile {
+            file: PathBuf::from("app.system.ts"),
+            dir: PathBuf::from("."),
+            cli: PathBuf::from("cli.ts"),
+            decl: decl(vec![json!({ "name": "app", "nodes": ["app"] })]).unwrap(),
+            conditions: Vec::new(),
+        };
+        let failure = json!({
+            "origin": { "property": "t", "operator": "assert:boom", "verdict": "assert" },
+            "kind": { "kind": "assert", "phase": "check", "message": "boom" },
+            "replayToken": "tpbt1_demo",
+            "steps": [],
+        });
+        let early_report = json!({
+            "operation": "test",
+            "runs": 3,
+            "failedRuns": 1,
+            "totalSteps": 6,
+            "failure": failure,
+            "labels": [
+                { "tag": "hit", "trials": 2, "steps": 2, "percent": 100.0 },
+                { "tag": "rare", "trials": 0, "steps": 0, "percent": 0.0 },
+            ],
+            "coverage": [
+                { "label": "hit", "minPercent": 50.0, "trials": 2, "percent": 100.0, "status": "skipped" },
+                { "label": "rare", "minPercent": 50.0, "trials": 0, "percent": 0.0, "status": "skipped" },
+            ],
+        });
+
+        // Early stop at trial 3 of 100 without --keep-going prints the failed block, then one
+        // `coverage: not checked (stopped after trial 3 of 100)` line instead of per-rule lines.
+        let early_opts = SystemOpts::parse(SystemMode::Explore, &s(&["--runs", "100"])).unwrap();
+        let text = human(&sys, &early_opts, &early_report, Verdict::Fail);
+        let failed_pos = text.find("  failed: assert:boom").expect(&text);
+        let replay_pos = text.find("  replay: tear test").expect(&text);
+        let cov_line = "  coverage: not checked (stopped after trial 3 of 100)";
+        let cov_pos = text.find(cov_line).expect(&text);
+        assert!(
+            failed_pos < replay_pos && replay_pos < cov_pos,
+            "coverage line must follow the failed block:\n{text}"
+        );
+        assert!(!text.contains("coverage: FAIL"), "{text}");
+        assert!(!text.contains("coverage: PASS"), "{text}");
+        assert!(!text.contains("coverage: skipped"), "{text}");
+        assert!(!text.contains("coverage not met"), "{text}");
+        assert_eq!(
+            system_verdict(&SystemMode::Explore, &early_report, true),
+            Verdict::Fail
+        );
+
+        // With --keep-going, per-rule coverage still prints as before.
+        let full_fail_report = json!({
+            "operation": "test",
+            "runs": 3,
+            "failedRuns": 1,
+            "totalSteps": 6,
+            "failure": early_report["failure"],
+            "labels": early_report["labels"],
+            "coverage": [
+                { "label": "hit", "minPercent": 50.0, "trials": 2, "percent": 100.0, "status": "met" },
+                { "label": "rare", "minPercent": 50.0, "trials": 0, "percent": 0.0, "status": "insufficient" },
+            ],
+            "coverageFailure": {
+                "verdict": "insufficientCoverage",
+                "message": "coverage not met after 2 passing trials: rare in 0.0% of trials, needs 50% (never hit)",
+            },
+        });
+        let keep_opts =
+            SystemOpts::parse(SystemMode::Explore, &s(&["--runs", "100", "--keep-going"])).unwrap();
+        let kept = human(&sys, &keep_opts, &full_fail_report, Verdict::Fail);
+        assert!(kept.contains("coverage: PASS hit"), "{kept}");
+        assert!(kept.contains("coverage: FAIL rare"), "{kept}");
+        assert!(!kept.contains("coverage: not checked"), "{kept}");
+
+        // When every trial ran (3 of 3), coverage works as before.
+        let full_opts = SystemOpts::parse(SystemMode::Explore, &s(&["--runs", "3"])).unwrap();
+        let full = human(&sys, &full_opts, &full_fail_report, Verdict::Fail);
+        assert!(full.contains("coverage: PASS hit"), "{full}");
+        assert!(full.contains("coverage: FAIL rare"), "{full}");
+        assert!(!full.contains("coverage: not checked"), "{full}");
+
+        // When --runs 1 fails on trial 1 of 1 (0 passing trials, every trial ran), #486's
+        // `coverage: skipped (no passing trials)` stays intact.
+        let one_fail_report = json!({
+            "operation": "test",
+            "runs": 1,
+            "failedRuns": 1,
+            "totalSteps": 1,
+            "failure": early_report["failure"],
+            "labels": [{ "tag": "rare", "trials": 0, "steps": 0, "percent": 0.0 }],
+            "coverage": [
+                { "label": "rare", "minPercent": 50.0, "trials": 0, "percent": 0.0, "status": "skipped" },
+            ],
+        });
+        let one_opts = SystemOpts::parse(SystemMode::Explore, &s(&["--runs", "1"])).unwrap();
+        let one = human(&sys, &one_opts, &one_fail_report, Verdict::Fail);
+        assert!(
+            one.contains("coverage: skipped (no passing trials)"),
+            "{one}"
+        );
+        assert!(!one.contains("coverage: not checked"), "{one}");
+
+        // Time-budget early stop without failure still shows per-rule coverage.
+        let time_report = json!({
+            "operation": "test",
+            "runs": 3,
+            "failedRuns": 0,
+            "totalSteps": 6,
+            "failure": null,
+            "timeBudgetReached": true,
+            "labels": early_report["labels"],
+            "coverage": full_fail_report["coverage"],
+            "coverageFailure": full_fail_report["coverageFailure"],
+        });
+        let time_text = human(&sys, &early_opts, &time_report, Verdict::Fail);
+        assert!(time_text.contains("coverage: FAIL rare"), "{time_text}");
+        assert!(!time_text.contains("coverage: not checked"), "{time_text}");
+
+        // Multi-seed sweep where seed 1 stopped early on failure (3 of 10) and seed 2 ran all 10:
+        // total 13 of 20.
+        let multi_opts = SystemOpts::parse(
+            SystemMode::Explore,
+            &s(&["--seeds", "1..2", "--runs", "10"]),
+        )
+        .unwrap();
+        let multi_report = json!({
+            "operation": "test",
+            "runs": 13,
+            "failedRuns": 1,
+            "totalSteps": 26,
+            "failure": early_report["failure"],
+            "seeds": [
+                { "seed": 1, "runs": 3, "totalSteps": 6, "failure": early_report["failure"] },
+                { "seed": 2, "runs": 10, "totalSteps": 20, "failure": null },
+            ],
+            "labels": early_report["labels"],
+            "coverage": early_report["coverage"],
+        });
+        let multi = human(&sys, &multi_opts, &multi_report, Verdict::Fail);
+        let multi_failed = multi.find("  failed: assert:boom").expect(&multi);
+        let multi_cov = multi
+            .find("  coverage: not checked (stopped after trial 13 of 20)")
+            .expect(&multi);
+        assert!(multi_failed < multi_cov, "{multi}");
+        assert!(!multi.contains("coverage: FAIL"), "{multi}");
+        assert!(!multi.contains("coverage: skipped"), "{multi}");
+
+        // Multi-seed sweep where seed 1 ran all 10 of 10 (failing on trial 10) and seed 2 hit
+        // time budget without failing: NOT a failure early-stop, so per-rule coverage prints.
+        let multi_time_report = json!({
+            "operation": "test",
+            "runs": 13,
+            "failedRuns": 1,
+            "totalSteps": 26,
+            "failure": early_report["failure"],
+            "timeBudgetReached": true,
+            "seeds": [
+                { "seed": 1, "runs": 10, "totalSteps": 20, "failure": early_report["failure"] },
+                { "seed": 2, "runs": 3, "totalSteps": 6, "failure": null, "timeBudgetReached": true },
+            ],
+            "labels": early_report["labels"],
+            "coverage": full_fail_report["coverage"],
+            "coverageFailure": full_fail_report["coverageFailure"],
+        });
+        let multi_time = human(&sys, &multi_opts, &multi_time_report, Verdict::Fail);
+        assert!(multi_time.contains("coverage: FAIL rare"), "{multi_time}");
+        assert!(
+            !multi_time.contains("coverage: not checked"),
+            "{multi_time}"
+        );
+
+        // Merging system seeds with stopped_on_failure=true marks all cover outcomes skipped and
+        // leaves verdict/message unset even when passing trials exist.
+        let mut s1 = system_report(
+            vec![summary("hit", 2, 2, 1, 1)],
+            vec![
+                CoverageOutcome {
+                    label: "hit".to_owned(),
+                    min_percent: 50.0,
+                    trials: 2,
+                    percent: 100.0,
+                    status: CoverageStatus::Skipped,
+                },
+                CoverageOutcome {
+                    label: "rare".to_owned(),
+                    min_percent: 50.0,
+                    trials: 0,
+                    percent: 0.0,
+                    status: CoverageStatus::Skipped,
+                },
+            ],
+            None,
+            None,
+            None,
+        );
+        s1.runs_executed = 3;
+        s1.failed_runs = 1;
+        s1.stopped_on_failure = true;
+        let mut s2 = system_report(
+            vec![summary("hit", 10, 10, 2, 1)],
+            vec![
+                CoverageOutcome {
+                    label: "hit".to_owned(),
+                    min_percent: 50.0,
+                    trials: 10,
+                    percent: 100.0,
+                    status: CoverageStatus::Met,
+                },
+                CoverageOutcome {
+                    label: "rare".to_owned(),
+                    min_percent: 50.0,
+                    trials: 0,
+                    percent: 0.0,
+                    status: CoverageStatus::Insufficient,
+                },
+            ],
+            Some(CoverageVerdict::Fail),
+            Some("coverage not met"),
+            None,
+        );
+        s2.runs_executed = 10;
+        let merged_early = merge_system_label_reports(&[s1, s2], true);
+        assert!(merged_early
+            .coverage
+            .iter()
+            .all(|c| c.status == CoverageStatus::Skipped));
+        assert_eq!(merged_early.coverage[0].trials, 12);
+        assert_eq!(merged_early.verdict, None);
+        assert!(merged_early.message.is_none());
+        assert!(merged_early.token.is_none());
     }
 
     #[test]

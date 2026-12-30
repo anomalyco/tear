@@ -517,6 +517,9 @@ pub struct GuidedReport {
     /// The batch stopped for its stop callback before it ran every trial.
     #[serde(default)]
     pub stopped_early: bool,
+    /// A failure without `--keep-going` stopped the batch before it ran every planned trial.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped_on_failure: bool,
     /// Collected labels over passing trials, in PBT table order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<LabelSummary>,

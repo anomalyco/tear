@@ -439,6 +439,8 @@ pub struct SystemReport {
     pub last_token: String,
     /// The batch stopped for its stop callback before it ran every trial.
     pub stopped_early: bool,
+    /// A failure without `--keep-going` stopped the batch before it ran every planned trial.
+    pub stopped_on_failure: bool,
     /// Collected labels over passing trials, in PBT table order.
     pub labels: Vec<LabelSummary>,
     /// Distinct dropped labels when the 256-key cap was reached.
@@ -792,6 +794,7 @@ impl SystemBatch {
                 masked_issues: BTreeMap::new(),
                 last_token: String::new(),
                 stopped_early: false,
+                stopped_on_failure: false,
                 labels: Vec::new(),
                 labels_dropped: 0,
                 labels_dropped_at_least: false,
@@ -841,6 +844,14 @@ impl SystemBatch {
     pub fn stopped_early(&self) -> bool {
         let failure_stop = !self.keep_going && !self.found.is_empty();
         self.next < self.runs && !self.stopped && !failure_stop && self.should_stop()
+    }
+
+    /// Whether a failure without `--keep-going` stopped the batch before its last trial.
+    pub fn stopped_on_failure(&self) -> bool {
+        !self.keep_going
+            && !self.found.is_empty()
+            && self.report.runs_executed > 0
+            && self.report.runs_executed < self.runs
     }
 
     pub fn points(&self) -> BatchPoints {
@@ -1011,12 +1022,17 @@ async fn conclude(
 ) -> SystemReport {
     let mut report = batch.report.clone();
     report.stopped_early = batch.stopped_early();
+    report.stopped_on_failure = batch.stopped_on_failure();
     if let Some((seed, tape)) = &batch.last_pass {
         report.last_token = encode_stateful(*seed, tape);
     } else if let Some(last) = report.occurrences.last() {
         report.last_token.clone_from(&last.replay_token);
     }
-    let coverage = batch.coverage.finalize(&batch.labels);
+    let coverage = if report.stopped_on_failure {
+        batch.coverage.finalize_skipped(&batch.labels)
+    } else {
+        batch.coverage.finalize(&batch.labels)
+    };
     report.labels = batch.labels.summaries();
     report.labels_dropped = batch.labels.labels_dropped();
     report.labels_dropped_at_least = batch.labels.labels_dropped_at_least();

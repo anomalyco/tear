@@ -232,6 +232,12 @@ pub fn label_summary_lines(
     lines
 }
 
+/// The single human summary line for declared cover requirements when a batch stopped early at
+/// its first failure without `--keep-going`.
+pub fn coverage_not_checked_line(executed: usize, planned: usize) -> String {
+    format!("  coverage: not checked (stopped after trial {executed} of {planned})")
+}
+
 /// The human summary of declared cover requirements.
 pub fn coverage_summary_lines(coverage: &Value) -> Vec<String> {
     let Some(coverage) = coverage.as_array() else {
@@ -588,6 +594,11 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
     } else {
         ""
     };
+    let early_stop_coverage = (rep.stopped_on_failure
+        && !rep.coverage.is_empty()
+        && rep.runs_executed > 0
+        && rep.runs_executed < rep.runs_planned)
+        .then(|| coverage_not_checked_line(rep.runs_executed, rep.runs_planned));
     let mut head = format!(
         "{} test {id} ({target}) — {passed}/{} passed, {} failed ({} steps){budget}",
         badge_with_masked(verdict, masked),
@@ -595,7 +606,7 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
         rep.failed_runs,
         rep.total_steps
     );
-    if rep.coverage_verdict == Some(CoverageVerdict::Fail) {
+    if early_stop_coverage.is_none() && rep.coverage_verdict == Some(CoverageVerdict::Fail) {
         if let Some(message) = &rep.coverage_message {
             head.push_str(&format!(" — {message}"));
         }
@@ -608,7 +619,9 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
         lines.extend(label_summary_lines(&labels_value, passed, |token| {
             replay_command(target, id, suffix, token)
         }));
-        lines.extend(coverage_summary_lines(&coverage_value));
+        if early_stop_coverage.is_none() {
+            lines.extend(coverage_summary_lines(&coverage_value));
+        }
         if rep.labels_dropped > 0 {
             lines.push(format!(
                 "  labels dropped: {}{}",
@@ -643,6 +656,9 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
         }
         let command = replay_command(target, id, suffix, &f.replay_token);
         lines.extend(failure_lines(f, &command));
+    }
+    if let Some(line) = early_stop_coverage {
+        lines.push(line);
     }
     if masked {
         let parts: Vec<String> = rep
@@ -1098,5 +1114,196 @@ mod tests {
                 "  steps:".to_owned(),
             ]
         );
+    }
+
+    fn sample_failure() -> GuidedFailure {
+        GuidedFailure {
+            seed: 1,
+            kind: GuidedFailureKind::Assert {
+                step: Some(0),
+                phase: "check".to_owned(),
+                name: "boom".to_owned(),
+                message: "boom".to_owned(),
+                expected: None,
+                observed: None,
+                pattern: None,
+                diffs: Vec::new(),
+            },
+            origin: FailureOrigin {
+                property: "t".to_owned(),
+                operator: "assert:boom".to_owned(),
+                verdict: "assert".to_owned(),
+            },
+            steps: Vec::new(),
+            replay_token: "tpbt1_demo".to_owned(),
+            unshrunk_steps: 1,
+            shrink_trials: 0,
+            run_index: 2,
+            step: Some(0),
+            elapsed_ms: 0,
+        }
+    }
+
+    fn sample_batch(
+        runs_executed: usize,
+        runs_planned: usize,
+        failed_runs: usize,
+        stopped_on_failure: bool,
+        coverage: Vec<CoverageOutcome>,
+        coverage_verdict: Option<CoverageVerdict>,
+        coverage_message: Option<&str>,
+    ) -> BatchReport {
+        let failure = (failed_runs > 0).then(sample_failure);
+        let failures = failure.iter().cloned().collect();
+        BatchReport {
+            test_id: "t".to_owned(),
+            seeds: Vec::new(),
+            runs_executed,
+            runs_planned,
+            failed_runs,
+            total_steps: runs_executed * 2,
+            masked_bugs: std::collections::BTreeMap::new(),
+            masked_issues: std::collections::BTreeMap::new(),
+            failure,
+            failures,
+            secondary_failures: Vec::new(),
+            occurrences: Vec::new(),
+            last_replay_token: Some("tpbt1_demo".to_owned()),
+            boot_state: None,
+            boot_snapshot: None,
+            stopped_early: false,
+            stopped_on_failure,
+            labels: Vec::new(),
+            labels_dropped: 0,
+            labels_dropped_at_least: false,
+            coverage,
+            coverage_verdict,
+            coverage_message: coverage_message.map(str::to_owned),
+            coverage_replay_token: None,
+            actions: Vec::new(),
+            actions_dropped: 0,
+            actions_dropped_at_least: false,
+            actions_dropped_tags: std::collections::BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn format_batch_early_stop_failure_prints_not_checked_after_failed_block() {
+        use tear_mbt_core::CoverageStatus;
+
+        let skipped_cov = vec![
+            CoverageOutcome {
+                label: "hit".to_owned(),
+                min_percent: 50.0,
+                trials: 2,
+                percent: 100.0,
+                status: CoverageStatus::Skipped,
+            },
+            CoverageOutcome {
+                label: "rare".to_owned(),
+                min_percent: 50.0,
+                trials: 0,
+                percent: 0.0,
+                status: CoverageStatus::Skipped,
+            },
+        ];
+
+        // Stopped at trial 3 of 100 without --keep-going: print failed block, then one
+        // `coverage: not checked (stopped after trial 3 of 100)` line.
+        let early = sample_batch(3, 100, 1, true, skipped_cov.clone(), None, None);
+        let Outcome::Result {
+            verdict,
+            human,
+            json,
+        } = format_batch(&early, "t.tear.ts", "", &Value::Null)
+        else {
+            panic!("expected Result");
+        };
+        assert_eq!(verdict, Verdict::Fail);
+        let failed_pos = human.find("  failed: assert:boom").expect(&human);
+        let replay_pos = human.find("  replay: tear test").expect(&human);
+        let cov_line = "  coverage: not checked (stopped after trial 3 of 100)";
+        let cov_pos = human.find(cov_line).expect(&human);
+        assert!(
+            failed_pos < replay_pos && replay_pos < cov_pos,
+            "coverage line must follow the failed block:\n{human}"
+        );
+        assert!(!human.contains("coverage: FAIL"), "{human}");
+        assert!(!human.contains("coverage: PASS"), "{human}");
+        assert!(!human.contains("coverage: skipped"), "{human}");
+        assert!(!human.contains("coverage not met"), "{human}");
+        assert_eq!(json["status"], "fail");
+        assert!(json.get("coverageFailure").is_none(), "{json}");
+        assert_eq!(json["coverage"][0]["status"], "skipped", "{json}");
+        assert_eq!(json["coverage"][1]["status"], "skipped", "{json}");
+
+        // Without cover rules, an early-stop failure prints no coverage line at all.
+        let no_cover = sample_batch(3, 100, 1, true, Vec::new(), None, None);
+        let Outcome::Result { human, json, .. } =
+            format_batch(&no_cover, "t.tear.ts", "", &Value::Null)
+        else {
+            panic!("expected Result");
+        };
+        assert!(!human.contains("coverage:"), "{human}");
+        assert!(json.get("coverage").is_none(), "{json}");
+
+        // With --keep-going or when every trial ran (stopped_on_failure == false), per-rule
+        // coverage still prints as before.
+        let full_cov = vec![
+            CoverageOutcome {
+                label: "hit".to_owned(),
+                min_percent: 50.0,
+                trials: 2,
+                percent: 100.0,
+                status: CoverageStatus::Met,
+            },
+            CoverageOutcome {
+                label: "rare".to_owned(),
+                min_percent: 50.0,
+                trials: 0,
+                percent: 0.0,
+                status: CoverageStatus::Insufficient,
+            },
+        ];
+        let full = sample_batch(
+            3,
+            3,
+            1,
+            false,
+            full_cov,
+            Some(CoverageVerdict::Fail),
+            Some(
+                "coverage not met after 2 passing trials: rare in 0.0% of trials, needs 50% (never hit)",
+            ),
+        );
+        let Outcome::Result { human, json, .. } =
+            format_batch(&full, "t.tear.ts", "", &Value::Null)
+        else {
+            panic!("expected Result");
+        };
+        assert!(human.contains("coverage: PASS hit"), "{human}");
+        assert!(human.contains("coverage: FAIL rare"), "{human}");
+        assert!(
+            human.contains("coverage not met after 2 passing trials:"),
+            "{human}"
+        );
+        assert!(!human.contains("coverage: not checked"), "{human}");
+        assert_eq!(
+            json["coverageFailure"]["verdict"], "insufficientCoverage",
+            "{json}"
+        );
+
+        // When every trial ran (1 of 1) with 0 passing trials, #486's `skipped (no passing
+        // trials)` line stays intact.
+        let zero_pass = sample_batch(1, 1, 1, false, skipped_cov, None, None);
+        let Outcome::Result { human, .. } = format_batch(&zero_pass, "t.tear.ts", "", &Value::Null)
+        else {
+            panic!("expected Result");
+        };
+        assert!(
+            human.contains("coverage: skipped (no passing trials)"),
+            "{human}"
+        );
+        assert!(!human.contains("coverage: not checked"), "{human}");
     }
 }

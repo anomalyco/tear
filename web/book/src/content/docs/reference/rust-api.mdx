@@ -180,7 +180,7 @@ impl<'a, S> World<'a, S> {
 
 `tear_host` re-exports `Label` (`{ tag, category: Option<String> }`) and `CoverRequirement` (`{ label: String, min_percent: f64 }`) from `tear-protocol`. A label's `tag` is non-empty, up to 1024 bytes; its optional `category` is non-empty, up to 256 bytes, and is `None` for the default `events` category (never `Some("events")`).
 
-Declare cover requirements in `TestInfo.cover`: each `CoverRequirement` names a label in the default `events` category and a `min_percent` from 0 to 100. Cover is a plain observed threshold over the batch's passing trials: a requirement fails when fewer than `min_percent`% of passing trials hit its label, and `0` means at least one passing trial must hit it. A run with no passing trials reports its cover outcomes as skipped without a passing or failing verdict. Reports list collected labels with their passing-trial count, step count and replay witness token, and cover outcomes in declaration order.
+Declare cover requirements in `TestInfo.cover`: each `CoverRequirement` names a label in the default `events` category and a `min_percent` from 0 to 100. Cover is a plain observed threshold over the batch's passing trials: a requirement fails when fewer than `min_percent`% of passing trials hit its label, and `0` means at least one passing trial must hit it. A run with no passing trials, or one without `--keep-going` that stops early at its first failure, reports its cover outcomes as skipped without a passing or failing verdict. Reports list collected labels with their passing-trial count, step count and replay witness token, and cover outcomes in declaration order.
 
 ## Hosts
 

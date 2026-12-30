@@ -483,3 +483,127 @@ fn system_mixed_pass_and_fail_evaluates_cover_on_passing_trials_only() {
         .as_deref()
         .is_some_and(|m| m.starts_with("coverage not met after 1 passing trials:")));
 }
+
+#[test]
+fn system_early_stop_failure_skips_coverage_unless_keep_going_or_all_trials_ran() {
+    let sys = system();
+    let cover = vec![
+        CoverRequirement {
+            label: "hit".to_owned(),
+            min_percent: 50.0,
+        },
+        CoverRequirement {
+            label: "rare".to_owned(),
+            min_percent: 50.0,
+        },
+        CoverRequirement {
+            label: "never".to_owned(),
+            min_percent: 0.0,
+        },
+    ];
+    struct FailOnThird {
+        trial: usize,
+    }
+    impl SystemAdapter for FailOnThird {
+        fn answer(&mut self, need: SystemNeed) -> SystemReply {
+            match need {
+                SystemNeed::Open { .. } | SystemNeed::Close { .. } => {
+                    Ok(SystemAnswer::Host(HostReply::quiet()))
+                }
+                SystemNeed::Settle { .. } => Ok(SystemAnswer::Host(HostReply {
+                    result: Some(json!({})),
+                    ..HostReply::quiet()
+                })),
+                SystemNeed::DriverOpen { .. } => {
+                    self.trial += 1;
+                    plain()
+                }
+                SystemNeed::DriverReply { .. } | SystemNeed::DriverClose => plain(),
+                SystemNeed::DriverChoices { .. } => result(&json!({ "choices": [] })),
+                SystemNeed::DriverCheck { .. } => {
+                    if self.trial == 3 {
+                        Ok(SystemAnswer::Driver(DriverReply {
+                            id: 0,
+                            outcome: DriverReplyOutcome::Failed(tear_protocol::ReplyError {
+                                kind: tear_protocol::ErrorKind::Assert,
+                                message: "third trial fails".to_owned(),
+                                stack: None,
+                                phase: None,
+                                failure: Some(tear_protocol::FailureWire {
+                                    name: Some("third".to_owned()),
+                                    message: "third trial fails".to_owned(),
+                                    expected: None,
+                                    observed: None,
+                                    pattern: None,
+                                    known_bug: false,
+                                    issue: None,
+                                }),
+                            }),
+                            state: None,
+                            labels: Vec::new(),
+                        }))
+                    } else {
+                        labeled(vec![Label::event("hit")])
+                    }
+                }
+                other => panic!("unexpected need {other:?}"),
+            }
+        }
+    }
+
+    // Without --keep-going, stopping at trial 3 of 10 leaves coverage unchecked.
+    let mut early_cfg = rc();
+    early_cfg.runs = 10;
+    early_cfg.keep_going = false;
+    early_cfg.cover = cover.clone();
+    let early = drive_system(
+        explore_system(&sys, &early_cfg),
+        &mut FailOnThird { trial: 0 },
+    );
+    assert_eq!(early.runs_executed, 3);
+    assert_eq!(early.failed_runs, 1);
+    assert!(early.failure.is_some());
+    assert!(
+        early
+            .coverage
+            .iter()
+            .all(|c| c.status == CoverageStatus::Skipped),
+        "{:?}",
+        early.coverage
+    );
+    assert_eq!(early.coverage_verdict, None);
+    assert!(early.coverage_message.is_none());
+    assert!(early.coverage_replay_token.is_none());
+
+    // With --keep-going, all 10 trials run and coverage is evaluated over the 9 passing trials.
+    let mut keep_cfg = rc();
+    keep_cfg.runs = 10;
+    keep_cfg.keep_going = true;
+    keep_cfg.cover = cover.clone();
+    let kept = drive_system(
+        explore_system(&sys, &keep_cfg),
+        &mut FailOnThird { trial: 0 },
+    );
+    assert_eq!(kept.runs_executed, 10);
+    assert_eq!(kept.failed_runs, 1);
+    assert_eq!(kept.coverage[0].status, CoverageStatus::Met);
+    assert_eq!(kept.coverage[1].status, CoverageStatus::Insufficient);
+    assert_eq!(kept.coverage[2].status, CoverageStatus::Insufficient);
+    assert_eq!(kept.coverage_verdict, Some(CoverageVerdict::Fail));
+
+    // Without --keep-going, when the failure happens on the last planned trial (3 of 3),
+    // every trial ran so coverage is still evaluated.
+    let mut full_cfg = rc();
+    full_cfg.runs = 3;
+    full_cfg.keep_going = false;
+    full_cfg.cover = cover;
+    let full = drive_system(
+        explore_system(&sys, &full_cfg),
+        &mut FailOnThird { trial: 0 },
+    );
+    assert_eq!(full.runs_executed, 3);
+    assert_eq!(full.failed_runs, 1);
+    assert_eq!(full.coverage[0].status, CoverageStatus::Met);
+    assert_eq!(full.coverage[1].status, CoverageStatus::Insufficient);
+    assert_eq!(full.coverage_verdict, Some(CoverageVerdict::Fail));
+}
