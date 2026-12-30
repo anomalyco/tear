@@ -36,14 +36,15 @@ function pathOf(url: string): string {
 /**
  * Whether Bun parses the `import(` at `start` as a runtime import: a probe put there shows up in
  * its scan. A type (`typeof import("x")`) always has a literal path, so for one of those only the
- * path is swapped, which leaves a type a type. Anything else gets the probe in front.
+ * path is swapped, which leaves a type a type. Anything else gets the probe in front, behind a `~`
+ * so that it can't parse as a call after `?.`.
  */
 function isRuntimeImport(source: string, start: number, loader: Loader): boolean {
   const literal = LITERAL_IMPORT.exec(source.slice(start));
   const probe =
     literal !== null
       ? `${source.slice(0, start)}${literal[1]}${literal[2]}${PROBE}${literal[2]}${source.slice(start + literal[0].length)}`
-      : `${source.slice(0, start)}(import("${PROBE}"),0)+${source.slice(start)}`;
+      : `${source.slice(0, start)}~import("${PROBE}")+${source.slice(start)}`;
   try {
     let t = transpilers.get(loader);
     if (t === undefined) transpilers.set(loader, (t = new Bun.Transpiler({ loader })));

@@ -13,6 +13,7 @@ const cases: [string, string, string][] = [
   ["template text", "const s = `import(\"x\")`;", "const s = `import(\"x\")`;"],
   ["template interpolation", 'const s = `${import("x")}`;', `const s = \`\${${H}("x")}\`;`],
   ["property call", `const r = obj.import(x);`, `const r = obj.import(x);`],
+  ["optional property call", `const r = obj?.import(x);`, `const r = obj?.import(x);`],
   ["method named import", `class A { import(x) { return x; } }`, `class A { import(x) { return x; } }`],
   ["object method named import", `const o = { import(x) { return x; } };`, `const o = { import(x) { return x; } };`],
   ["typeof import type", `type X = typeof import("x");`, `type X = typeof import("x");`],
