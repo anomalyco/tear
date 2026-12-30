@@ -1,12 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { analyzeComponentSource, extractBrowserSlice, extractHostSlice } from "../src/ast-split.ts";
 import { componentEntry, describeComponent, isComponentFile, normalizeBuild } from "../src/component.ts";
 
 const SRC = join(import.meta.dir, "..", "src");
 const MBT = join(SRC, "index.ts");
+const absSlash = (p: string) => resolve(p).replaceAll("\\", "/");
+const fileUrl = (p: string) => pathToFileURL(resolve(p)).href;
 
 describe("ast-split", () => {
   test("handles import * as, default imports, multiline imports, import type, and CSS side-effect imports", () => {
@@ -70,8 +73,8 @@ export default test({
     expect(bSlice.code).toContain("export function mount");
     expect(bSlice.code).toContain("helperForMount");
     expect(bSlice.code).toContain('import * as React from "react";');
-    expect(bSlice.code).toContain('import DefaultWidget from "/proj/tests/widgets/DefaultWidget";');
-    expect(bSlice.code).toContain('import "/proj/tests/styles.css";');
+    expect(bSlice.code).toContain(`import DefaultWidget from "${absSlash("/proj/tests/widgets/DefaultWidget")}";`);
+    expect(bSlice.code).toContain(`import "${absSlash("/proj/tests/styles.css")}";`);
     expect(bSlice.code).toContain('import "@/theme.css";');
     expect(bSlice.code).toContain('import type { MountContext } from "@tear/browser";');
     expect(bSlice.code).not.toContain("browser,");
@@ -109,7 +112,7 @@ export default test({ id: "reexp", hosts: { app }, choices: () => [] });
     expect(analysis.hasMount).toBe(true);
 
     const bSlice = extractBrowserSlice(src, filePath);
-    expect(bSlice.code).toContain('export { mount } from "/proj/tests/editor.mount.tsx";');
+    expect(bSlice.code).toContain(`export { mount } from "${absSlash("/proj/tests/editor.mount.tsx")}";`);
     expect(bSlice.code).not.toContain("@tear/mbt");
 
     const hSlice = extractHostSlice(src, filePath);
@@ -146,7 +149,7 @@ export default test({ id: "x", hosts: { app }, choices: () => [] });
     );
     expect(viteOptsSpec.kind).toBe("vite");
     if (viteOptsSpec.kind === "vite") {
-      expect(viteOptsSpec.config).toBe("/proj/vite.tear.config.ts");
+      expect(viteOptsSpec.config).toBe(resolve("/proj", "vite.tear.config.ts"));
       expect(viteOptsSpec.excludePlugins).toEqual(["vite-plugin-pwa", "@sentry/vite-plugin"]);
     }
     expect(() => normalizeBuild({ vite: { configFile: "vite.tear.ts" } as never }, "/proj")).toThrow(
@@ -162,7 +165,7 @@ export default test({ id: "x", hosts: { app }, choices: () => [] });
     expect(normalizeBuild({ command: "npm run bundle", cwd: "sub" }, "/proj")).toEqual({
       kind: "command",
       shell: "npm run bundle",
-      cwd: "/proj/sub",
+      cwd: resolve("/proj", "sub"),
     });
   });
 
@@ -282,8 +285,8 @@ const app = host({ open: () => 0, act: () => 0 });
 export default test({ id: "dec", hosts: { app }, choices: () => [] });
 `;
     const bSlice = extractBrowserSlice(src, "/proj/dec.tear.tsx");
-    expect(bSlice.code).toContain('import { traced } from "/proj/dec";');
-    expect(bSlice.code).toContain('import { paramDec } from "/proj/param-dec";');
+    expect(bSlice.code).toContain(`import { traced } from "${absSlash("/proj/dec")}";`);
+    expect(bSlice.code).toContain(`import { paramDec } from "${absSlash("/proj/param-dec")}";`);
     expect(bSlice.code).toContain("function localDec(target: unknown) { return target; }");
     expect(bSlice.code).toContain("@traced");
     expect(bSlice.code).toContain("@paramDec arg: string");
@@ -350,7 +353,7 @@ export default test({ id: "multi", hosts: { app }, choices: () => [] });
     expect(bSlice.code).not.toContain("secret");
 
     const hSlice = extractHostSlice(src, filePath);
-    expect(hSlice.code).toContain('from "file:///proj/secret"');
+    expect(hSlice.code).toContain(`from "${fileUrl("/proj/secret")}"`);
     expect(hSlice.code).toContain("const hostOnly = secret();");
     expect(hSlice.code).toContain('let hostLet = "H";');
     expect(hSlice.code).toContain('export const exportedHost = "EH";');
@@ -438,12 +441,12 @@ export default test({ id: "using-scope", hosts: { app }, choices: () => [] });
     const filePath = "/proj/using-scope.tear.tsx";
 
     const bSlice = extractBrowserSlice(src, filePath);
-    expect(bSlice.code).toContain('import { thing } from "/proj/thing";');
+    expect(bSlice.code).toContain(`import { thing } from "${absSlash("/proj/thing")}";`);
     expect(bSlice.code).toContain("using thing = acquireThing();");
     expect(bSlice.code).toContain("for (using thing of acquireMany())");
 
     const hSlice = extractHostSlice(src, filePath);
-    expect(hSlice.code).toContain('import { thing } from "file:///proj/thing";');
+    expect(hSlice.code).toContain(`import { thing } from "${fileUrl("/proj/thing")}";`);
     expect(hSlice.code).toContain("using thing = acquireThing();");
     expect(hSlice.code).toContain("for (using thing of acquireMany())");
   });
@@ -467,7 +470,7 @@ const app = host({ open: () => helper() + nestedHelper(), act: () => 0 });
 export default test({ id: "using-shadow", hosts: { app }, choices: () => [] });
 `;
     const bSlice = extractBrowserSlice(src, "/proj/using-shadow.tear.tsx");
-    expect(bSlice.code).not.toContain('from "/proj/thing"');
+    expect(bSlice.code).not.toContain(`from "${absSlash("/proj/thing")}"`);
     expect(bSlice.code).toContain("using thing = acquireThing();");
   });
 
