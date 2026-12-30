@@ -3420,3 +3420,294 @@ fn a_concurrency_wider_than_the_test_declares_is_refused_before_any_trial() {
         "--concurrency 2 under a declared 3: {run}"
     );
 }
+
+#[test]
+fn mbt_cli_falls_back_to_cwd_and_prefers_file_dir() {
+    fn write_stub_tear(root: &Path, marker: &str) {
+        let pkg = root.join("node_modules").join("@anomaly").join("tear");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@anomaly/tear","exports":{"./mbt/cli":"./cli.ts"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("cli.ts"),
+            format!(
+                "import {{ writeFileSync }} from \"node:fs\";\n\
+                 writeFileSync(process.argv[4], JSON.stringify({{ error: \"{marker}\" }}));\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn clean_canonical(p: &Path) -> std::path::PathBuf {
+        let c = std::fs::canonicalize(p).unwrap();
+        #[cfg(windows)]
+        {
+            let s = c.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if !rest.starts_with("UNC\\") {
+                    return std::path::PathBuf::from(rest);
+                }
+            }
+        }
+        c
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file_dir = tmp.path().join("outside");
+    let cwd_dir = tmp.path().join("project");
+    let empty_cwd = tmp.path().join("empty-cwd");
+    std::fs::create_dir_all(&file_dir).unwrap();
+    std::fs::create_dir_all(&cwd_dir).unwrap();
+    std::fs::create_dir_all(&empty_cwd).unwrap();
+
+    let test_file = file_dir.join("sample.tear.ts");
+    std::fs::write(&test_file, "export default {};\n").unwrap();
+    write_stub_tear(&cwd_dir, "STUB_CLI_FROM_CWD");
+
+    // 1. Neither directory has @anomaly/tear: error names both directories.
+    let neither = run_tear(&empty_cwd, &["test", test_file.to_str().unwrap()]);
+    assert!(!neither.status.success());
+    let msg = said(&neither);
+    let canon_file_dir = clean_canonical(&file_dir);
+    let canon_empty_cwd = clean_canonical(&empty_cwd);
+    assert!(
+        msg.contains(&canon_file_dir.display().to_string()),
+        "expected file dir {} in error:\n{msg}",
+        canon_file_dir.display()
+    );
+    assert!(
+        msg.contains(&canon_empty_cwd.display().to_string()),
+        "expected cwd {} in error:\n{msg}",
+        canon_empty_cwd.display()
+    );
+
+    // 2. File's dir has no @anomaly/tear, cwd does: falls back to cwd.
+    let fallback = run_tear(&cwd_dir, &["test", test_file.to_str().unwrap()]);
+    let msg = said(&fallback);
+    assert!(
+        msg.contains("STUB_CLI_FROM_CWD"),
+        "expected cwd fallback cli to run:\n{msg}"
+    );
+
+    // 3. Both file's dir and cwd have @anomaly/tear: file's dir always wins.
+    write_stub_tear(&file_dir, "STUB_CLI_FROM_FILE_DIR");
+    let own = run_tear(&cwd_dir, &["test", test_file.to_str().unwrap()]);
+    let msg = said(&own);
+    assert!(
+        msg.contains("STUB_CLI_FROM_FILE_DIR"),
+        "expected file dir's own copy to win:\n{msg}"
+    );
+}
+
+#[test]
+fn mbt_cli_fallback_runs_out_of_tree_test_importing_tear_offline() {
+    fn path_url(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let pkg = cwd.join("node_modules").join("@anomaly").join("tear");
+    std::fs::create_dir_all(&pkg).unwrap();
+
+    // Point cwd's `@anomaly/tear` at this checkout's real `mbt/typescript` sources (no symlinks,
+    // so this runs without elevated privileges on Windows too).
+    let root = repo_root();
+    let mbt_index = path_url(&root.join("mbt/typescript/src/index.ts"));
+    let mbt_cli = path_url(&root.join("mbt/typescript/src/cli.ts"));
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"@anomaly/tear","type":"module","exports":{"./mbt":"./mbt.ts","./mbt/cli":"./cli.ts"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("mbt.ts"),
+        format!("export * from \"{mbt_index}\";\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("cli.ts"),
+        format!(
+            "import {{ runCli }} from \"{mbt_cli}\";\n\
+             if (import.meta.main) runCli(process.argv.slice(2));\n"
+        ),
+    )
+    .unwrap();
+
+    let counter_src = fixtures::COUNTER.replace("\"@tear/mbt\"", "\"@anomaly/tear/mbt\"");
+    assert!(
+        counter_src.contains("\"@anomaly/tear/mbt\""),
+        "fixture should import @anomaly/tear/mbt"
+    );
+
+    // Case 1: out-of-tree file with an empty `node_modules` beside it, completely offline.
+    let outside_empty_nm = tmp.path().join("outside-empty-nm");
+    std::fs::create_dir_all(outside_empty_nm.join("node_modules")).unwrap();
+    let file_empty_nm = outside_empty_nm.join("counter.tear.ts");
+    std::fs::write(&file_empty_nm, &counter_src).unwrap();
+
+    // Case 2: out-of-tree file with no `node_modules` at all, completely offline.
+    let outside_no_nm = tmp.path().join("outside-no-nm");
+    std::fs::create_dir_all(&outside_no_nm).unwrap();
+    let file_no_nm = outside_no_nm.join("counter.tear.ts");
+    std::fs::write(&file_no_nm, &counter_src).unwrap();
+
+    let cache = tmp.path().join("bun-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let offline_env = [
+        ("BUN_CONFIG_REGISTRY", "http://127.0.0.1:1"),
+        ("BUN_INSTALL_CACHE_DIR", cache.to_str().unwrap()),
+    ];
+
+    let pass_empty_nm = json(
+        &run_tear_env(
+            &cwd,
+            &["test", file_empty_nm.to_str().unwrap(), "--runs", "5"],
+            &offline_env,
+        ),
+        0,
+    );
+    assert_eq!(pass_empty_nm["status"], "pass", "{pass_empty_nm}");
+
+    let bug_empty_nm = json(
+        &run_tear_env(
+            &cwd,
+            &[
+                "test",
+                file_empty_nm.to_str().unwrap(),
+                "--plant-bug",
+                "--runs",
+                "20",
+            ],
+            &offline_env,
+        ),
+        1,
+    );
+    assert_eq!(bug_empty_nm["status"], "fail", "{bug_empty_nm}");
+
+    let pass_no_nm = json(
+        &run_tear_env(
+            &cwd,
+            &["test", file_no_nm.to_str().unwrap(), "--runs", "5"],
+            &offline_env,
+        ),
+        0,
+    );
+    assert_eq!(pass_no_nm["status"], "pass", "{pass_no_nm}");
+}
+
+#[test]
+fn mbt_cli_fallback_runs_out_of_tree_node_system_host_offline() {
+    fn path_url(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let pkg = cwd.join("node_modules").join("@anomaly").join("tear");
+    std::fs::create_dir_all(&pkg).unwrap();
+
+    let root = repo_root();
+    let mbt_index = path_url(&root.join("mbt/typescript/src/index.ts"));
+    let mbt_cli = path_url(&root.join("mbt/typescript/src/cli.ts"));
+    let host_js = path_url(&root.join("hosts/typescript/src/js/index.ts"));
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"@anomaly/tear","type":"module","exports":{"./mbt":"./mbt.ts","./mbt/cli":"./cli.ts","./host/js":"./host-js.ts"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("mbt.ts"),
+        format!("export * from \"{mbt_index}\";\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("cli.ts"),
+        format!(
+            "import {{ runCli }} from \"{mbt_cli}\";\n\
+             if (import.meta.main) runCli(process.argv.slice(2));\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("host-js.ts"),
+        format!("export * from \"{host_js}\";\n"),
+    )
+    .unwrap();
+
+    let outside = tmp.path().join("outside-node-system");
+    std::fs::create_dir_all(outside.join("node_modules")).unwrap();
+    let sys_file = outside.join("pair.system.ts");
+    std::fs::write(
+        &sys_file,
+        r#"import { assert, choice, test } from "@anomaly/tear/mbt";
+import { js } from "@anomaly/tear/host/js";
+
+interface App {
+  count: number;
+  engine: string;
+}
+
+const worker = js<App, { op: "inc" }, { count: number; engine: string }>({
+  engine: "node",
+  start: () => ({
+    count: 0,
+    engine: typeof (globalThis as { Bun?: unknown }).Bun === "undefined" ? "node" : "bun",
+  }),
+  act(app) {
+    app.count += 1;
+    return { count: app.count, engine: app.engine };
+  },
+  observe: (app) => ({ count: app.count, engine: app.engine }),
+});
+
+export default test<{ worker: { op: "inc" } }, { count: number }>({
+  id: "node-fallback-system",
+  maxSteps: 3,
+  hosts: { worker },
+  state: () => ({ count: 0 }),
+  choices: () => [choice({ worker: { op: "inc" } })],
+  act(w, action) {
+    w.hosts.worker.send(action.worker);
+    w.state.count += 1;
+  },
+  check(w) {
+    const snap = w.snapshots.worker as { count: number; engine: string };
+    assert(snap.engine === "node", "runs-on-node", `expected node, got ${snap.engine}`);
+    assert(snap.count === w.state.count, "count-agrees", `${snap.count} != ${w.state.count}`);
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let cache = tmp.path().join("bun-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let offline_env = [
+        ("BUN_CONFIG_REGISTRY", "http://127.0.0.1:1"),
+        ("BUN_INSTALL_CACHE_DIR", cache.to_str().unwrap()),
+    ];
+
+    let rep = json(
+        &run_tear_env(
+            &cwd,
+            &["test", sys_file.to_str().unwrap(), "--runs", "3"],
+            &offline_env,
+        ),
+        0,
+    );
+    assert_eq!(rep["status"], "pass", "{rep}");
+}
