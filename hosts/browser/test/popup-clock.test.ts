@@ -4,7 +4,10 @@
  * commands the host sends over CDP.
  */
 import { afterAll, expect, test } from "bun:test";
-import type { Page } from "playwright-core";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Page, Route } from "playwright-core";
 import { browser, closeSharedBrowser } from "../src/index.ts";
 import { EPOCH, MS, harness, ok } from "./helpers.ts";
 
@@ -18,6 +21,8 @@ const clock = {
   resumes: 0,
   last: null as Session | null,
   dropFrom: null as Session | null,
+  /** Awaited before each step, once a test sets it. */
+  beforeStep: null as ((session: Session) => Promise<void>) | null,
   /** What each window shows when a step starts, once a test sets it. */
   shown: null as number[][] | null,
 };
@@ -38,7 +43,7 @@ const host = browser<void, string, string[]>({
     "late.html": `<!doctype html><script>window.log = opener.log; ${SAY} onload = () => say("load"); setTimeout(() => say("timer"), 0);</script>`,
     "reload.html": `<!doctype html><script>window.log = opener.log; ${SAY} say("doc"); onload = () => say("load");
       if (!sessionStorage.reloaded) { sessionStorage.reloaded = 1; setTimeout(() => location.reload(), 7); }</script>`,
-    "own.html": `<!doctype html><script>localStorage.opened = Date.now() - ${Number(EPOCH / MS)};</script>`,
+    "own.html": `<!doctype html><script>window.opened = Date.now() - ${Number(EPOCH / MS)};</script>`,
   },
   start: async (page) => {
     trialPage = page;
@@ -55,6 +60,7 @@ const host = browser<void, string, string[]>({
       clock.last = this;
       if (params.budget < 1) return send.call(this, method, params); // A pulse may never expire.
       if (this === clock.dropFrom) return;
+      if (clock.beforeStep !== null) await clock.beforeStep(this);
       clock.stepping.add(this);
       const done = () => void clock.stepping.delete(this);
       if (clock.shown !== null) {
@@ -81,6 +87,18 @@ const OPEN = `new Promise((resolve) => {
 })`;
 
 const OPEN_NOOPENER = `void open("/child.html", "_blank", "noopener")`;
+
+/** Holds a popup's request for own.html. The returned function answers it and gives the time the popup starts at. */
+async function holdOwn(): Promise<() => Promise<number>> {
+  const context = trialPage!.context();
+  const requested = Promise.withResolvers<Route>();
+  await context.route("**/own.html", (route) => requested.resolve(route));
+  return async () => {
+    const [popup] = await Promise.all([context.waitForEvent("page"), requested.promise.then((route) => route.fallback())]);
+    await popup.waitForLoadState();
+    return popup.evaluate(() => (globalThis as unknown as { opened: number }).opened);
+  };
+}
 
 test("a page and its popups advance one at a time, and every timer fires on time", async () => {
   const h = harness(host);
@@ -172,24 +190,45 @@ test("a popup that only changes its URL doesn't resume the clock", async () => {
   }
 }, 60_000);
 
-// Chromium can create the popup before the host hears of it, so a few can still start at the old time.
-test("noopener popups opened during a step rarely start at the old time", async () => {
-  let old = 0;
-  for (let run = 0; run < 15; run++) {
+// The popup's request is held until the page's step ends: one answered sooner can still start at the old time.
+test("a noopener popup that loads during a step starts at the new time", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    ok(await h.act(OPEN_NOOPENER));
+    await h.timers(EPOCH + 5n * MS);
+    const other = clock.last; // The open popup's session: it steps once every window shows the new time.
+    const load = await holdOwn();
+    const opened: number[] = [];
+    clock.beforeStep = async (session) => {
+      if (session === other && opened.length === 0) opened.push(await load());
+    };
+    ok(await h.act(`setTimeout(() => open("/own.html", "_blank", "noopener"), 10); 0`));
+    await h.timers(EPOCH + 20n * MS);
+    expect(opened).toEqual([15]);
+  } finally {
+    clock.beforeStep = null;
+    await h.close();
+  }
+}, 60_000);
+
+for (const record of [false, true]) {
+  test(`a popup that loads after ${record ? "a recorded" : "an"} observe starts at the page's time`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tear-popup-clock-"));
     const h = harness(host);
-    await h.open();
+    await h.open(record ? { recordDir: dir } : {});
     try {
-      ok(await h.act(OPEN));
-      ok(await h.act(`setTimeout(() => open("/own.html", "_blank", "noopener"), 10); 0`));
-      await h.timers(EPOCH + 20n * MS);
-      ok(await h.act(`log.push(localStorage.opened ?? "not yet")`));
-      if ((await h.observe<string[]>())[0] === "0") old += 1;
+      const load = await holdOwn();
+      ok(await h.act(`void open("/own.html", "_blank", "noopener")`, EPOCH + 10n * MS));
+      h.now = EPOCH + 20n * MS; // Another host's turn moved tear's clock, so the page is observed later than it last ran.
+      await h.observe();
+      expect(await load()).toBe(10);
     } finally {
       await h.close();
+      rmSync(dir, { recursive: true, force: true });
     }
-  }
-  expect(old).toBeLessThan(6);
-}, 60_000);
+  }, 60_000);
+}
 
 test("a step that never ends fails the turn and names the popup", async () => {
   const h = harness(host);

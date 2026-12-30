@@ -1373,6 +1373,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
           .evaluate(([v, b]: readonly [string | null, number]) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(v, b) ?? null, [prevTopPin, baseVirtualMs] as const)
           .catch(() => null);
         this.clockUnpinned = prevTopPin === null ? { virtualMs: baseVirtualMs, rawMs: typeof topRaw === "number" ? topRaw : baseVirtualMs } : null;
+        this.pinnedNs = prevTopPin;
         for (const [f, v] of prevOtherPins) {
           await this.inFrame<void, readonly [string | null, number]>(
             f,
