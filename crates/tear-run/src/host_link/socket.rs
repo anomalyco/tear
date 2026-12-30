@@ -821,9 +821,7 @@ impl HostLink for SocketLink {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
-    #[cfg(unix)]
     use tear_protocol::{encode_hello, Hello};
 
     /// A host that dialed in for describe: the open that reuses its connection is still its
@@ -930,6 +928,7 @@ mod tests {
         shutdown(&host);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_send_to_a_unix_host_that_stopped_reading_times_out() {
         let dir = tempfile::tempdir().unwrap();
