@@ -51,25 +51,35 @@ pub(super) fn condition_args(conditions: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `@tear/mbt/cli`, resolved from the test file's directory like the file's own imports.
-fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
+fn canonical_dir(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir)
+        .map(strip_verbatim)
+        .unwrap_or_else(|_| dir.to_path_buf())
+}
+
+enum CliResolve {
+    Found(PathBuf),
+    Missing(String),
+}
+
+fn try_mbt_cli_in(dir: &Path, conditions: &[String]) -> CliResult<CliResolve> {
     const SCRIPT: &str = "const cli = (specs, base) => { for (const s of specs) { try { return Bun.resolveSync(s, base); } catch {} } return null; };\
         const found = cli(['@anomaly/tear/mbt/cli', '@tear/mbt/cli'], process.cwd());\
         if (!found) throw new Error('cannot resolve @anomaly/tear/mbt/cli or @tear/mbt/cli');\
         console.log(found);";
+    // `--no-install` goes after `-e SCRIPT` so `--conditions=...` and `-e` keep their positions
+    // and Bun does not auto-install from npm/cache instead of letting us fall back to cwd.
     let out = Command::new(bun())
         .args(condition_args(conditions))
-        .args(["-e", SCRIPT])
+        .args(["-e", SCRIPT, "--no-install"])
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| CliError::new(format!("can't run bun for TypeScript tests: {e}")))?;
     if !out.status.success() {
-        return Err(CliError::new(format!(
-            "{} needs @anomaly/tear installed (bun add -d @anomaly/tear): {}",
-            dir.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+        return Ok(CliResolve::Missing(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let cli = text.trim();
@@ -79,7 +89,49 @@ fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
             dir.display()
         )));
     }
-    Ok(PathBuf::from(cli))
+    Ok(CliResolve::Found(PathBuf::from(cli)))
+}
+
+/// `@tear/mbt/cli`, resolved from the test file's directory first (so a project's own copy always
+/// wins), falling back to the current working directory.
+fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
+    let cwd = std::env::current_dir().ok().map(strip_verbatim);
+    mbt_cli_with_fallback(dir, cwd.as_deref(), conditions)
+}
+
+fn mbt_cli_with_fallback(
+    dir: &Path,
+    fallback: Option<&Path>,
+    conditions: &[String],
+) -> CliResult<PathBuf> {
+    let first_err = match try_mbt_cli_in(dir, conditions)? {
+        CliResolve::Found(path) => return Ok(path),
+        CliResolve::Missing(err) => err,
+    };
+
+    let fallback = fallback.filter(|cwd| canonical_dir(cwd) != canonical_dir(dir));
+    let Some(cwd) = fallback else {
+        return Err(CliError::new(format!(
+            "{} needs @anomaly/tear installed (bun add -d @anomaly/tear): {first_err}",
+            dir.display()
+        )));
+    };
+
+    match try_mbt_cli_in(cwd, conditions)? {
+        CliResolve::Found(path) => Ok(path),
+        CliResolve::Missing(second_err) => {
+            let detail = if first_err.is_empty() {
+                second_err
+            } else {
+                first_err
+            };
+            Err(CliError::new(format!(
+                "{} (or current directory {}) needs @anomaly/tear installed (bun add -d @anomaly/tear): {detail}",
+                dir.display(),
+                cwd.display()
+            )))
+        }
+    }
 }
 
 /// One command's successful lookups, with a fixed set of Bun export conditions.
@@ -330,5 +382,131 @@ mod private_dir_tests {
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
         let err = private_dir_in(tmp.path(), "hosts").unwrap_err();
         assert!(err.contains("isn't a private directory"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod mbt_cli_tests {
+    use super::{mbt_cli_with_fallback, strip_verbatim};
+    use std::path::{Path, PathBuf};
+
+    fn install_stub_anomaly_tear(root: &Path) -> PathBuf {
+        let pkg = root.join("node_modules").join("@anomaly").join("tear");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@anomaly/tear","exports":{"./mbt/cli":"./cli.ts"}}"#,
+        )
+        .unwrap();
+        let cli = pkg.join("cli.ts");
+        std::fs::write(&cli, "export {};\n").unwrap();
+        cli
+    }
+
+    fn install_stub_tear_mbt(root: &Path) -> PathBuf {
+        let pkg = root.join("node_modules").join("@tear").join("mbt");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@tear/mbt","exports":{"./cli":"./cli.ts"}}"#,
+        )
+        .unwrap();
+        let cli = pkg.join("cli.ts");
+        std::fs::write(&cli, "export {};\n").unwrap();
+        cli
+    }
+
+    fn canon(p: &Path) -> PathBuf {
+        strip_verbatim(std::fs::canonicalize(p).unwrap())
+    }
+
+    #[test]
+    fn falls_back_to_cwd_when_file_dir_has_no_tear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_dir = tmp.path().join("outside");
+        let file_dir_with_empty_nm = tmp.path().join("outside-empty-nm");
+        let cwd_dir = tmp.path().join("project");
+        std::fs::create_dir_all(&file_dir).unwrap();
+        std::fs::create_dir_all(file_dir_with_empty_nm.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+
+        let expected = install_stub_anomaly_tear(&cwd_dir);
+        let resolved = mbt_cli_with_fallback(&file_dir, Some(&cwd_dir), &[]).unwrap();
+        assert_eq!(canon(&resolved), canon(&expected));
+
+        let resolved_with_nm =
+            mbt_cli_with_fallback(&file_dir_with_empty_nm, Some(&cwd_dir), &[]).unwrap();
+        assert_eq!(canon(&resolved_with_nm), canon(&expected));
+    }
+
+    #[test]
+    fn prefers_file_dir_over_cwd_when_both_have_tear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_dir = tmp.path().join("project-a");
+        let cwd_dir = tmp.path().join("project-b");
+        std::fs::create_dir_all(&file_dir).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+
+        let own = install_stub_tear_mbt(&file_dir);
+        let _fallback = install_stub_tear_mbt(&cwd_dir);
+
+        let resolved = mbt_cli_with_fallback(&file_dir, Some(&cwd_dir), &[]).unwrap();
+        assert_eq!(canon(&resolved), canon(&own));
+    }
+
+    #[test]
+    fn error_names_both_dirs_when_neither_resolves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_dir = tmp.path().join("outside");
+        let cwd_dir = tmp.path().join("project");
+        std::fs::create_dir_all(&file_dir).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+
+        let err = mbt_cli_with_fallback(&file_dir, Some(&cwd_dir), &[]).unwrap_err();
+        let file_dir_str = file_dir.display().to_string();
+        let cwd_dir_str = cwd_dir.display().to_string();
+        assert!(
+            err.message.contains(&file_dir_str),
+            "expected file dir {file_dir_str} in error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains(&cwd_dir_str),
+            "expected cwd {cwd_dir_str} in error: {}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("needs @anomaly/tear installed (bun add -d @anomaly/tear)"),
+            "expected install hint in error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn error_does_not_repeat_dir_when_cwd_matches_file_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("same");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let same_via_dot = dir.join(".");
+        let err = mbt_cli_with_fallback(&dir, Some(&same_via_dot), &[]).unwrap_err();
+        let dir_str = dir.display().to_string();
+        let header = err
+            .message
+            .split("needs @anomaly/tear installed")
+            .next()
+            .unwrap_or("");
+        assert_eq!(
+            header.matches(&dir_str).count(),
+            1,
+            "expected directory to appear once in header, got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("or current directory"),
+            "did not expect fallback wording when dir == cwd, got: {}",
+            err.message
+        );
     }
 }

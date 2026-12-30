@@ -3420,3 +3420,84 @@ fn a_concurrency_wider_than_the_test_declares_is_refused_before_any_trial() {
         "--concurrency 2 under a declared 3: {run}"
     );
 }
+
+#[test]
+fn mbt_cli_falls_back_to_cwd_and_prefers_file_dir() {
+    fn write_stub_tear(root: &Path, marker: &str) {
+        let pkg = root.join("node_modules").join("@anomaly").join("tear");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@anomaly/tear","exports":{"./mbt/cli":"./cli.ts"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("cli.ts"),
+            format!(
+                "import {{ writeFileSync }} from \"node:fs\";\n\
+                 writeFileSync(process.argv[4], JSON.stringify({{ error: \"{marker}\" }}));\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn clean_canonical(p: &Path) -> std::path::PathBuf {
+        let c = std::fs::canonicalize(p).unwrap();
+        #[cfg(windows)]
+        {
+            let s = c.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if !rest.starts_with("UNC\\") {
+                    return std::path::PathBuf::from(rest);
+                }
+            }
+        }
+        c
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file_dir = tmp.path().join("outside");
+    let cwd_dir = tmp.path().join("project");
+    let empty_cwd = tmp.path().join("empty-cwd");
+    std::fs::create_dir_all(&file_dir).unwrap();
+    std::fs::create_dir_all(&cwd_dir).unwrap();
+    std::fs::create_dir_all(&empty_cwd).unwrap();
+
+    let test_file = file_dir.join("sample.tear.ts");
+    std::fs::write(&test_file, "export default {};\n").unwrap();
+    write_stub_tear(&cwd_dir, "STUB_CLI_FROM_CWD");
+
+    // 1. Neither directory has @anomaly/tear: error names both directories.
+    let neither = run_tear(&empty_cwd, &["test", test_file.to_str().unwrap()]);
+    assert!(!neither.status.success());
+    let msg = said(&neither);
+    let canon_file_dir = clean_canonical(&file_dir);
+    let canon_empty_cwd = clean_canonical(&empty_cwd);
+    assert!(
+        msg.contains(&canon_file_dir.display().to_string()),
+        "expected file dir {} in error:\n{msg}",
+        canon_file_dir.display()
+    );
+    assert!(
+        msg.contains(&canon_empty_cwd.display().to_string()),
+        "expected cwd {} in error:\n{msg}",
+        canon_empty_cwd.display()
+    );
+
+    // 2. File's dir has no @anomaly/tear, cwd does: falls back to cwd.
+    let fallback = run_tear(&cwd_dir, &["test", test_file.to_str().unwrap()]);
+    let msg = said(&fallback);
+    assert!(
+        msg.contains("STUB_CLI_FROM_CWD"),
+        "expected cwd fallback cli to run:\n{msg}"
+    );
+
+    // 3. Both file's dir and cwd have @anomaly/tear: file's dir always wins.
+    write_stub_tear(&file_dir, "STUB_CLI_FROM_FILE_DIR");
+    let own = run_tear(&cwd_dir, &["test", test_file.to_str().unwrap()]);
+    let msg = said(&own);
+    assert!(
+        msg.contains("STUB_CLI_FROM_FILE_DIR"),
+        "expected file dir's own copy to win:\n{msg}"
+    );
+}
