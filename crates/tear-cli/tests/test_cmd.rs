@@ -1476,6 +1476,50 @@ await serveTests([{ id: "m", get maxSteps() { return limit(); }, hosts: { app },
     assert!(lines[1].contains("host.ts:4:"), "{err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_host_stack_that_starts_with_the_message_shows_the_message_once() {
+    let project = Project::new();
+    // A host with no helper, whose errors carry the whole `Error.stack`: the message, then the frames.
+    project.write(
+        "host.ts",
+        r#"import { createReadStream, writeSync } from "node:fs";
+import { createInterface } from "node:readline";
+const [read, write] = process.env.TEAR_CHANNEL_FDS!.split(",").map(Number) as [number, number];
+const none = { decisions: [] };
+const rest = { idle: true, out: [], nextTimerNs: null, timers: {}, events: [], done: [], decisions: { platform: none, runtime: none }, nodes: [] };
+const results: Record<string, unknown> = { describe: { tests: [{ id: "raw", hosts: ["app"] }] }, choices: { choices: [{ action: "go" }] } };
+const error = { kind: "defect", message: "no limit\nis set", stack: "Error: no limit\r\nis set\r\n\r\n    at limit (app.ts:4:9)\r\n    at no limit (app.ts:9:1)" };
+for await (const line of createInterface({ input: createReadStream("", { fd: read }) })) {
+  const { id, op } = JSON.parse(line);
+  const reply = op === process.argv[2] ? { ok: false, error } : { ok: true, result: results[op] };
+  writeSync(write, JSON.stringify({ v: 4, id, ...reply, ...rest }) + "\n");
+}
+"#,
+    );
+    let run = |fail_in: &str| {
+        let host = format!("{} host.ts {fail_in}", support::bun());
+        project.tear_human(&["test", "--host", &host, "--runs", "1"])
+    };
+
+    let out = run("describe");
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: describe (id 1): host error (defect): no limit\nis set\n  at limit (app.ts:4:9)\n  at no limit (app.ts:9:1)\n"
+    );
+
+    let out = run("act");
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains(
+            "host error (defect): no limit\nis set\n      at limit (app.ts:4:9)\n      at no limit (app.ts:9:1)\n  steps:"
+        ),
+        "{report}"
+    );
+}
+
 #[test]
 fn a_host_inherits_the_parent_environment_and_passes_through_listed_variables() {
     let root = repo_root();

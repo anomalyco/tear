@@ -87,7 +87,7 @@ Commands that write `--out` check the destination before doing any work. They ex
 
 **JSON output** (`--json`) is one line. Reports have a `verdict` field (`"pass"`, `"fail"`, `"unknown"` or `"error"`) and usually an `operation` field naming the command.
 
-**Errors** (a bad argument, a missing file, a build that failed, a host that couldn't start) go to stderr starting with `error: <message>`, followed by indented cause or stack lines when present, even with `--json`. Nothing is written to stdout.
+**Errors** (a bad argument, a missing file, a build that failed, a host that couldn't start) go to stderr, even with `--json`, and nothing is written to stdout. They start with `error: <message>`. Each cause, if any, follows on an unindented `caused by:` line, then the stack frames, if any, one per line and indented two spaces.
 
 | Exit code | Verdict | Meaning |
 |---|---|---|

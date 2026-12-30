@@ -15,7 +15,9 @@
 
 use super::component_build::{build_component, ComponentRef};
 use super::ts_worker::{bun, condition_args, display_path, node, MbtCliResolver};
-use crate::output::{badge, badge_with_masked, shell_word, CliError, CliResult, Outcome, Verdict};
+use crate::output::{
+    badge, badge_with_masked, shell_word, stack_lines, CliError, CliResult, Outcome, Verdict,
+};
 use crate::recording;
 use crate::time_budget::{self, Budget};
 use serde::Deserialize;
@@ -2303,12 +2305,12 @@ fn failure_head(f: &Value) -> Vec<String> {
             }
         }
         Some("error") => {
-            if let Some(message) = k["message"].as_str().filter(|m| !m.is_empty()) {
+            let message = k["message"].as_str().unwrap_or("");
+            if !message.is_empty() {
                 lines.push(format!("    {message}"));
             }
-            if let Some(stack) = k["stack"].as_str() {
-                lines.extend(stack.lines().map(|l| format!("      {}", l.trim())));
-            }
+            let stack = stack_lines(message, k["stack"].as_str());
+            lines.extend(stack.iter().map(|l| format!("      {l}")));
         }
         Some("unhookedTraffic") => {
             lines.push(format!(
@@ -2369,9 +2371,8 @@ fn failure_head(f: &Value) -> Vec<String> {
             let mut said = error.lines();
             lines.push(format!("    {node}: {}", said.next().unwrap_or("")));
             lines.extend(said.map(|l| format!("      {l}")));
-            if let Some(stack) = k["stack"].as_str() {
-                lines.extend(stack.lines().map(|l| format!("      {}", l.trim())));
-            }
+            let stack = stack_lines(error, k["stack"].as_str());
+            lines.extend(stack.iter().map(|l| format!("      {l}")));
         }
         Some("pendingAct") => {
             lines.push(format!(
@@ -3091,6 +3092,31 @@ mod tests {
                 "  failed: webgpu-refused:web (webgpuRefused)",
                 "    web",
                 "    the page used WebGPU (navigator.gpu), which webgpu: \"refuse\" refuses",
+            ])
+        );
+    }
+
+    #[test]
+    fn a_failure_prints_a_stack_header_that_repeats_its_message_once() {
+        let stack = "Error: one\r\ntwo\r\n\r\n    at boom (app/main.ts:3:9)\r\n";
+        let error = json!({
+            "origin": { "operator": "error:act", "verdict": "error" },
+            "kind": { "kind": "error", "step": 0, "phase": "act", "message": "one\ntwo", "stack": stack },
+        });
+        assert_eq!(
+            failure_head(&error)[1..],
+            s(&["    one\ntwo", "      at boom (app/main.ts:3:9)"])
+        );
+        let node = json!({
+            "origin": { "operator": "node:web", "verdict": "nodeFailed" },
+            "kind": { "kind": "nodeFailed", "step": 0, "node": "web", "error": "defect: one\ntwo", "stack": stack },
+        });
+        assert_eq!(
+            failure_head(&node)[1..],
+            s(&[
+                "    web: defect: one",
+                "      two",
+                "      at boom (app/main.ts:3:9)",
             ])
         );
     }

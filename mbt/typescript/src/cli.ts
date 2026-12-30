@@ -15,7 +15,7 @@
  * DOM-only code in `mount()`'s imports never runs in Bun.
  */
 
-import { dirname, resolve, sep } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { serveTests } from "@tear/host";
 import { raw, serveSystem, thrownStack } from "@tear/host/system";
@@ -33,18 +33,18 @@ import {
   type ProcessHost,
 } from "./hosts.ts";
 import { isLocalTest, isTest, testInfo, type Test, type TestInfo } from "./test.ts";
-import { formatError } from "./util.ts";
+import { formatError, framesOutside } from "./util.ts";
 
 function message(err: unknown): string {
   return formatError(err);
 }
 
 /** This package's directory: a frame in it says nothing about the file being read. */
-const OWN = dirname(fileURLToPath(import.meta.url)) + sep;
+const OWN = dirname(fileURLToPath(import.meta.url));
 
 /** Where a file threw while it was read, or `undefined` when it was refused rather than threw. */
 function fileStack(err: unknown): string | undefined {
-  const frames = (thrownStack(err) ?? "").split("\n").filter((f) => f !== "" && !f.includes(OWN));
+  const frames = framesOutside(OWN, thrownStack(err) ?? "");
   return frames.length === 0 ? undefined : frames.join("\n");
 }
 

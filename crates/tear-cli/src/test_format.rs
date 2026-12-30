@@ -1,6 +1,6 @@
 //! Human-readable and JSON reports of `tear test` runs: batches, replays and shrinks.
 
-use crate::output::{badge, badge_with_masked, Outcome, Verdict};
+use crate::output::{badge, badge_with_masked, stack_lines, Outcome, Verdict};
 use serde_json::{json, Value};
 use tear_mbt_core::guided::{GuidedFailure, GuidedFailureKind, GuidedStep, StepFailure};
 use tear_mbt_core::test::{action_label, Label};
@@ -498,9 +498,8 @@ pub fn failure_lines(f: &GuidedFailure, command: &str) -> Vec<String> {
             stack,
         } => {
             lines.push(format!("    {phase} error {}: {message}", at(*step)));
-            if let Some(stack) = stack {
-                lines.extend(stack.lines().map(|l| format!("      {}", l.trim())));
-            }
+            let stack = stack_lines(message, stack.as_deref());
+            lines.extend(stack.iter().map(|l| format!("      {l}")));
         }
     }
     if f.unshrunk_steps > f.steps.len() {
@@ -1249,12 +1248,12 @@ mod tests {
 
     #[test]
     fn failure_lines_prints_error_stack_when_present() {
-        let make = |stack: Option<&str>| GuidedFailure {
+        let make = |message: &str, stack: Option<&str>| GuidedFailure {
             seed: 1,
             kind: GuidedFailureKind::Error {
                 step: Some(0),
                 phase: "act".to_owned(),
-                message: "boom".to_owned(),
+                message: message.to_owned(),
                 stack: stack.map(str::to_owned),
             },
             origin: FailureOrigin {
@@ -1271,9 +1270,10 @@ mod tests {
             elapsed_ms: 0,
         };
         let with_stack = failure_lines(
-            &make(Some(
-                "  at boom (app/test.ts:4:7)\n  at run (app/test.ts:9:3)",
-            )),
+            &make(
+                "boom",
+                Some("  at boom (app/test.ts:4:7)\n  at run (app/test.ts:9:3)"),
+            ),
             "tear test t --replay tpbt1_demo",
         );
         assert_eq!(
@@ -1285,7 +1285,24 @@ mod tests {
                 "      at run (app/test.ts:9:3)".to_owned(),
             ]
         );
-        let without_stack = failure_lines(&make(None), "tear test t --replay tpbt1_demo");
+        let host = "act (id 5): host error (defect): boom";
+        let with_header = failure_lines(
+            &make(
+                host,
+                Some("Error: boom\r\n\r\n    at f (app/test.ts:4:7)\r\n"),
+            ),
+            "tear test t --replay tpbt1_demo",
+        );
+        assert_eq!(
+            with_header[..4],
+            vec![
+                "  failed: error:act (error)".to_owned(),
+                format!("    act error at step 1: {host}"),
+                "      at f (app/test.ts:4:7)".to_owned(),
+                "  steps:".to_owned(),
+            ]
+        );
+        let without_stack = failure_lines(&make("boom", None), "tear test t --replay tpbt1_demo");
         assert_eq!(
             without_stack[..3],
             vec![
