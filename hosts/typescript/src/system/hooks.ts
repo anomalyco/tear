@@ -1937,14 +1937,14 @@ function install(s: HookState): Saved[] {
         const instance = Reflect.construct(EventTarget, [], new.target) as EventTarget;
         socket[INSTANCE] = instance;
         inBandSockets.set(instance, socket);
-        anyInBand = true;
+        routeAccessors();
         return instance;
       }
       refuseOffTurn(c, "WebSocket", String(url));
       if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new WebSocket(${String(url)})`);
       return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], new.target ?? TearWebSocket);
     } as unknown as typeof WebSocket;
-    const proto = socketPrototype(RawWebSocket.prototype);
+    const { proto, routeAccessors } = socketPrototype(RawWebSocket.prototype);
     set(proto, "constructor", TearWebSocket);
     Object.defineProperty(TearWebSocket, "prototype", { value: proto, writable: false });
     // Node knows an EventTarget by a static of its class, which a subclass inherits through this one.
@@ -3259,31 +3259,37 @@ function trackBlob<T extends Blob>(blob: T, path: string): T {
 
 /** The in-band socket behind each instance of an app's own subclass of the `WebSocket` global. */
 const inBandSockets = new WeakMap<object, TearClientWebSocket>();
-/** Whether there has been one: until then, real sockets skip the look-up, which costs more than their own getters. */
-let anyInBand = false;
 
-const socketPrototypes = new WeakMap<object, object>();
+interface SocketPrototype {
+  readonly proto: object;
+  /** Called for each in-band instance of a subclass. Until the first, the accessors are native, which is much faster for real sockets. */
+  readonly routeAccessors: () => void;
+}
+
+const socketPrototypes = new WeakMap<object, SocketPrototype>();
+const NO_ARGS: unknown[] = [];
 
 /**
  * The prototype of the hooked `WebSocket`, and so of the real sockets it makes. What a subclass's
  * instance inherits, `super` calls included, is its in-band socket's, or native without one. One per
  * native prototype, so an app's classes and patches carry over between trials.
  */
-function socketPrototype(native: object): object {
+function socketPrototype(native: object): SocketPrototype {
   const known = socketPrototypes.get(native);
   if (known !== undefined) return known;
   const proto = Object.create(native) as object;
+  const routes: (() => void)[] = [];
   // What a node's socket has. The rest, like Bun's `ping`, stays native.
   for (const key of ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "terminate"]) {
     const descriptor = Object.getOwnPropertyDescriptor(native, key);
     if (descriptor === undefined) continue;
     const inBand = (self: object): object | undefined => {
-      if (!anyInBand) return undefined;
       const socket = rawReflectApply(rawWeakMapGet, inBandSockets, [self]) as TearClientWebSocket | undefined;
       return socket !== undefined && key in socket ? socket : undefined;
     };
-    const { get } = descriptor;
+    const { get, set } = descriptor;
     if (get === undefined) {
+      // Routed from the start: an app's patch may keep the method it replaces, and call it on any instance.
       const method = {
         [key](this: object, ...args: unknown[]): unknown {
           const socket = inBand(this);
@@ -3291,21 +3297,28 @@ function socketPrototype(native: object): object {
           return rawReflectApply(Reflect.get(socket ?? native, key) as AnyFn, socket ?? this, args);
         },
       };
-      descriptor.value = method[key];
+      descriptor.value = Object.defineProperty(method[key]!, "length", { value: (descriptor.value as AnyFn).length });
+      Object.defineProperty(proto, key, descriptor);
     } else {
+      Object.defineProperty(proto, key, descriptor);
       descriptor.get = function (this: object): unknown {
         const socket = inBand(this);
-        return socket === undefined ? rawReflectApply(get, this, []) : Reflect.get(socket, key);
+        return socket === undefined ? rawReflectApply(get, this, NO_ARGS) : Reflect.get(socket, key);
       };
       descriptor.set &&= function (this: object, value: unknown): void {
         const socket = inBand(this);
         Reflect.set(socket ?? native, key, value, socket ?? this);
       };
+      routes.push(() => {
+        const now = Object.getOwnPropertyDescriptor(proto, key);
+        // Not over what an app or a spy put there.
+        if (now?.get === get && now?.set === set) Object.defineProperty(proto, key, descriptor);
+      });
     }
-    Object.defineProperty(proto, key, descriptor);
   }
-  socketPrototypes.set(native, proto);
-  return proto;
+  const made = { proto, routeAccessors: () => routes.forEach((route) => route()) };
+  socketPrototypes.set(native, made);
+  return made;
 }
 
 type BlobClass = new (parts?: Iterable<unknown>, ...rest: unknown[]) => Blob;
