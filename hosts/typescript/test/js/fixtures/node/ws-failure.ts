@@ -8,7 +8,12 @@ export function logFailure(what: string, socket: WebSocket, log: unknown[]): voi
       return (e as Error).name;
     }
   };
-  socket.addEventListener("open", () => log.push([what, "open"]));
+  const at = (ev: Event) => [ev.target === socket, ev.currentTarget === socket, ev.eventPhase];
+  // Node shows only an event's first listener where it is, so the other sockets have no handlers.
+  if (what === "lost") {
+    for (const type of ["open", "error", "close"] as const) socket[`on${type}`] = (ev: Event) => log.push([what, `on${type}`, at(ev)]);
+  }
+  socket.addEventListener("open", (ev) => log.push([what, "open", at(ev)]));
   socket.addEventListener("error", (ev) => {
     const { message, filename, lineno, colno, error } = ev as ErrorEvent;
     const C = ev.constructor as new (...args: unknown[]) => ErrorEvent;
@@ -39,7 +44,8 @@ export function logFailure(what: string, socket: WebSocket, log: unknown[]): voi
       ],
       [error instanceof TypeError, String(error), Object.getOwnPropertyNames(error)],
       socket.readyState,
+      at(ev),
     ]);
   });
-  socket.addEventListener("close", (ev) => log.push([what, ev.code, ev.reason, ev.wasClean]));
+  socket.addEventListener("close", (ev) => log.push([what, ev.code, ev.reason, ev.wasClean, at(ev)]));
 }

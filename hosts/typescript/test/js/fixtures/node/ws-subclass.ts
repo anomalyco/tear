@@ -22,12 +22,12 @@ export function logSubclass(url: string, log: unknown[]): WebSocket {
   const s = new Sub(url);
   log.push([s instanceof Sub, s instanceof WebSocket, Object.getPrototypeOf(s) === Sub.prototype, s.constructor === Sub]);
   log.push([s.readyState, s.url === `${url}#sub`, s.closed, s.deliver(), Object.keys(s).sort()]);
-  s.onopen = function () {
+  s.addEventListener("open", (ev) => log.push(["open", ev.target === s, s.readyState]));
+  s.onopen = function (ev) {
     s.binaryType = "arraybuffer";
     s.send("hi");
-    log.push(["onopen", this === s, s.binaryType, s.sent]);
+    log.push(["onopen", this === s, ev.target === s, s.binaryType, s.sent]);
   };
-  s.addEventListener("open", (ev) => log.push(["open", ev.target === s, s.readyState]));
   s.onmessage = (ev) => {
     log.push(["message", ev.data]);
     s.close(1000, "bye");
@@ -40,8 +40,8 @@ export function logSubclass(url: string, log: unknown[]): WebSocket {
 export const SUBCLASS_LOG = [
   [true, true, true, true],
   [0, true, "the app's", "the app's", ["closed", "onclose", "sent"]],
-  ["onopen", true, "arraybuffer", 1],
   ["open", true, 1],
+  ["onopen", true, true, "arraybuffer", 1],
   ["message", "sub hi"],
   ["close", 1000],
   ["closed", 1000, "bye", true, 3],

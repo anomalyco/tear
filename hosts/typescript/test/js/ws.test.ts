@@ -207,6 +207,30 @@ describe("the client WebSocket", () => {
     });
   }
 
+  // As on Bun 1.4.5's own WebSocket. Node's is in node-engine.test.ts.
+  test("an on... handler is a listener in the place it was set, and a throw doesn't stop the ones after it", async () => {
+    const log: unknown[] = [];
+    const types = ["open", "message", "error", "close"] as const;
+    const act = () => {
+      const socket = new WebSocket("ws://server.tear.test");
+      for (const type of types) {
+        socket.addEventListener(type, () => log.push(`${type}: before`));
+        socket[`on${type}`] = function (this: WebSocket, ev: Event) {
+          log.push([type, this === socket, ev.target === socket, ev.currentTarget === socket, ev.eventPhase]);
+          if (type === "message") throw new Error("handler threw");
+        };
+        socket.addEventListener(type, () => log.push(`${type}: after`));
+      }
+    };
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    ok(await h.act(null));
+    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    expect(failed(await h.deliver(ws.text("client/0", "server", "client", "hi"))).error.message).toContain("handler threw");
+    ok(await h.deliver(ws.reset("client/0", "server", "client")));
+    expect(log).toEqual(types.flatMap((type) => [`${type}: before`, [type, true, true, true, Event.AT_TARGET], `${type}: after`]));
+  });
+
   test("Bun's reason leaves the URL's login out, but the socket's url keeps it", async () => {
     const log: unknown[] = [];
     const act = (_app: null, url: string) => {

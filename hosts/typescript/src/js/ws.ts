@@ -482,10 +482,11 @@ export class TearClientWebSocket extends EventTarget {
   readonly extensions = "";
   readonly bufferedAmount = 0;
   binaryType: "nodebuffer" | "arraybuffer" | "blob";
-  onopen: ((ev: Event) => unknown) | null = null;
-  onmessage: ((ev: MessageEvent) => unknown) | null = null;
-  onerror: ((ev: Event) => unknown) | null = null;
-  onclose: ((ev: Event) => unknown) | null = null;
+  declare onopen: ((ev: Event) => unknown) | null;
+  declare onmessage: ((ev: MessageEvent) => unknown) | null;
+  declare onerror: ((ev: Event) => unknown) | null;
+  declare onclose: ((ev: Event) => unknown) | null;
+  readonly #handlers = new Map<string, unknown>(); // what the app set `on...` to, by event type
   [ABORTED] = false; // aborted by this side
   [FAILURE]: HandshakeFailure = "cut"; // read once the handshake failed
   [INSTANCE]: EventTarget = this; // the socket the app has, which its events fire on
@@ -495,6 +496,21 @@ export class TearClientWebSocket extends EventTarget {
   readonly conn: string;
   readonly to: string;
   readonly url: string;
+
+  static {
+    for (const type of ["open", "message", "error", "close"]) {
+      Object.defineProperty(this.prototype, `on${type}`, {
+        configurable: true,
+        enumerable: true,
+        get(this: TearClientWebSocket) {
+          return this.#handlers.get(type) ?? null;
+        },
+        set(this: TearClientWebSocket, value: unknown) {
+          this.#setHandler(type, value);
+        },
+      });
+    }
+  }
 
   constructor(
     port: WsPort,
@@ -577,12 +593,12 @@ export class TearClientWebSocket extends EventTarget {
         if (this.readyState !== CONNECTING) return;
         this.readyState = OPEN;
         this.protocol = m.protocol ?? "";
-        this.fire(new Event("open"));
+        this[INSTANCE].dispatchEvent(new Event("open"));
         return;
       case "ws-message": {
         if (this.readyState !== OPEN) return;
         const data = "text" in m.body ? m.body.text : binaryOf(m.body, this.binaryType);
-        this.fire(new MessageEvent("message", { data }));
+        this[INSTANCE].dispatchEvent(new MessageEvent("message", { data }));
         return;
       }
       case "ws-ping":
@@ -594,11 +610,11 @@ export class TearClientWebSocket extends EventTarget {
           kind: "ws-pong",
           ...(m.body === undefined ? {} : { body: m.body }),
         });
-        this.fire(new MessageEvent("ping", { data: bodyBuffer(m.body) }));
+        this[INSTANCE].dispatchEvent(new MessageEvent("ping", { data: bodyBuffer(m.body) }));
         return;
       case "ws-pong":
         if (this.readyState !== OPEN) return;
-        this.fire(new MessageEvent("pong", { data: bodyBuffer(m.body) }));
+        this[INSTANCE].dispatchEvent(new MessageEvent("pong", { data: bodyBuffer(m.body) }));
         return;
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
@@ -606,7 +622,7 @@ export class TearClientWebSocket extends EventTarget {
         this[OUTGOING].drop();
         // The closing handshake: echo the server's close.
         if (!initiated) this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "ws-close", code: m.code, reason: m.reason });
-        this.fire(closeEvent(m.code, m.reason, true));
+        this[INSTANCE].dispatchEvent(closeEvent(m.code, m.reason, true));
         return;
       }
       case "response":
@@ -629,8 +645,8 @@ export class TearClientWebSocket extends EventTarget {
     const connecting = this.readyState === CONNECTING;
     this.readyState = CLOSED;
     this[OUTGOING].drop();
-    this.fire(this.errorEvent(connecting ? this[FAILURE] : undefined));
-    this.fire(closeEvent(1006, "", false));
+    this[INSTANCE].dispatchEvent(this.errorEvent(connecting ? this[FAILURE] : undefined));
+    this[INSTANCE].dispatchEvent(closeEvent(1006, "", false));
   }
 
   /** The `error` event. `failure` is why the handshake failed, if that's what happened: Node's event never says. */
@@ -656,20 +672,28 @@ export class TearClientWebSocket extends EventTarget {
     this[OUTGOING].idle(() => {
       if (this.readyState === CLOSED) return; // dropped: the trial ended
       this.readyState = CLOSED;
-      if (connecting) this.fire(this.errorEvent());
-      this.fire(closeEvent(1006, "", false));
+      if (connecting) this[INSTANCE].dispatchEvent(this.errorEvent());
+      this[INSTANCE].dispatchEvent(closeEvent(1006, "", false));
     });
   }
 
-  private fire(ev: Event): void {
-    const prop = (this as unknown as Record<string, unknown>)[`on${ev.type}`];
+  /** Sets an `on...` handler. It's a listener only while there is one: Node shows `currentTarget` to an event's first listener alone. */
+  #setHandler(type: string, value: unknown): void {
+    const handler = Object(value) === value ? value : null;
+    this.#handlers.set(type, handler);
+    // One that replaces another goes behind the other listeners on Node, and keeps its place on Bun.
+    if (!onBun || handler === null) super.removeEventListener.call(this[INSTANCE], type, this.#callHandler);
+    if (handler !== null) super.addEventListener.call(this[INSTANCE], type, this.#callHandler);
+  }
+
+  readonly #callHandler = (ev: Event): void => {
+    const handler = this.#handlers.get(ev.type);
     try {
-      if (typeof prop === "function") (prop as (e: Event) => void).call(this[INSTANCE], ev);
-      this[INSTANCE].dispatchEvent(ev);
+      if (typeof handler === "function") handler.call(this[INSTANCE], ev);
     } catch (err) {
       this.port.fail(err);
     }
-  }
+  };
 }
 
 /** Adds Bun's `terminate()` and the close codes Bun takes besides the WebSocket API's. */
