@@ -38,7 +38,7 @@ import { installIntlWatchHooks, rawReflectApply, rawWeakMapDelete, rawWeakMapGet
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
-import { TearBunClientWebSocket, TearClientWebSocket, type WebSocketInit, hookInherited, subclassInstance } from "../js/ws.ts";
+import { INSTANCE, TearBunClientWebSocket, TearClientWebSocket, type WebSocketInit } from "../js/ws.ts";
 import { captureContext, isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
 import {
   clearVirtualFsWatchers,
@@ -1931,31 +1931,36 @@ function install(s: HookState): Saved[] {
         const init = typeof protocols === "object" && protocols !== null && !Array.isArray(protocols) ? protocols : {};
         const wanted = typeof protocols === "string" || Array.isArray(protocols) ? protocols : ((init["protocols"] ?? []) as string | string[]);
         const list = typeof wanted === "string" ? [wanted] : wanted;
-        const socket = t.webSocket(String(url), list, new Headers((init["headers"] ?? undefined) as Record<string, string> | undefined), init);
-        const plain = new.target === undefined || (new.target as unknown) === TearWebSocket;
-        return plain ? socket : subclassInstance(socket as TearClientWebSocket, new.target);
+        const socket = t.webSocket(String(url), list, new Headers((init["headers"] ?? undefined) as Record<string, string> | undefined), init) as TearClientWebSocket;
+        if (new.target === undefined || (new.target as unknown) === TearWebSocket) return socket;
+        // An object apart, so the subclass's members never replace the socket's own.
+        const instance = Reflect.construct(EventTarget, [], new.target) as EventTarget;
+        socket[INSTANCE] = instance;
+        inBandSockets.set(instance, socket);
+        return instance;
       }
       refuseOffTurn(c, "WebSocket", String(url));
       if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new WebSocket(${String(url)})`);
       const targetCtor = (new.target as unknown) === (TearWebSocket as unknown) || new.target === undefined ? RawWebSocket : new.target;
       return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], targetCtor);
     } as unknown as typeof WebSocket;
-    Object.defineProperty(TearWebSocket, "prototype", { value: RawWebSocket.prototype, writable: false });
+    const proto = socketPrototype(RawWebSocket.prototype);
+    set(proto, "constructor", TearWebSocket);
+    Object.defineProperty(TearWebSocket, "prototype", { value: proto, writable: false });
     // Node knows an EventTarget by a static of its class, which a subclass inherits through this one.
     Object.setPrototypeOf(TearWebSocket, EventTarget);
     Object.defineProperty(TearWebSocket, Symbol.hasInstance, {
       value(this: unknown, value: unknown): boolean {
         if (Function.prototype[Symbol.hasInstance].call(this, value)) return true;
         if (this !== TearWebSocket || typeof value !== "object" || value === null) return false;
-        if (value === TearBunClientWebSocket.prototype) return false;
+        if (value === proto || value === TearBunClientWebSocket.prototype) return false;
         for (let p = Object.getPrototypeOf(value); p !== null; p = Object.getPrototypeOf(p)) {
-          if (p === TearClientWebSocket.prototype) return true;
+          if (p === RawWebSocket.prototype || p === TearClientWebSocket.prototype) return true;
         }
         return false;
       },
     });
     set(RawWebSocket.prototype, "constructor", TearWebSocket);
-    hookInherited(RawWebSocket.prototype);
     for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) {
       Object.defineProperty(TearWebSocket, k, { value: v, enumerable: true });
     }
@@ -3246,6 +3251,51 @@ function trackBlob<T extends Blob>(blob: T, path: string): T {
     });
   });
   return blob;
+}
+
+/** The in-band socket behind each instance of an app's own subclass of the `WebSocket` global. */
+const inBandSockets = new WeakMap<object, TearClientWebSocket>();
+
+const socketPrototypes = new WeakMap<object, object>();
+
+/**
+ * The hooked `WebSocket`'s prototype, which only its subclasses' instances have: a plain real socket
+ * keeps the `native` one. What an instance inherits, `super` calls included, is its in-band socket's,
+ * or native without one. One per native prototype, since an instance may outlive its trial.
+ */
+function socketPrototype(native: object): object {
+  const known = socketPrototypes.get(native);
+  if (known !== undefined) return known;
+  const proto = Object.create(native) as object;
+  // What a node's socket has. The rest, like Bun's `ping`, stays native.
+  for (const key of ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "terminate"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(native, key);
+    if (descriptor === undefined) continue;
+    const inBand = (self: object): object | undefined => {
+      const socket = rawReflectApply(rawWeakMapGet, inBandSockets, [self]) as TearClientWebSocket | undefined;
+      return socket !== undefined && key in socket ? socket : undefined;
+    };
+    if (descriptor.get === undefined) {
+      descriptor.value = new Proxy(descriptor.value as AnyFn, {
+        apply(_method, self: object, args) {
+          const socket = inBand(self);
+          return rawReflectApply(Reflect.get(socket ?? native, key) as AnyFn, socket ?? self, args);
+        },
+      });
+    } else {
+      descriptor.get = function (this: object): unknown {
+        const socket = inBand(this);
+        return Reflect.get(socket ?? native, key, socket ?? this);
+      };
+      descriptor.set &&= function (this: object, value: unknown): void {
+        const socket = inBand(this);
+        Reflect.set(socket ?? native, key, value, socket ?? this);
+      };
+    }
+    Object.defineProperty(proto, key, descriptor);
+  }
+  socketPrototypes.set(native, proto);
+  return proto;
 }
 
 type BlobClass = new (parts?: Iterable<unknown>, ...rest: unknown[]) => Blob;

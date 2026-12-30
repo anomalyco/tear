@@ -38,7 +38,7 @@ const OUTGOING: unique symbol = Symbol("tear.ws.outgoing");
 const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
 const CLOSE: unique symbol = Symbol("tear.ws.close");
 const ABORTED: unique symbol = Symbol("tear.ws.aborted");
-const INSTANCE: unique symbol = Symbol("tear.ws.instance");
+export const INSTANCE: unique symbol = Symbol("tear.ws.instance");
 /** Set on the options of a socket the `ws` shim opens, which writes its headers as `ws` does. */
 export const WS_PACKAGE: unique symbol = Symbol("tear.ws.package");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
@@ -699,46 +699,6 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
 
   terminate(): void {
     this[TERMINATE]();
-  }
-}
-
-/** The in-band socket behind each instance of an app's own subclass of the `WebSocket` global. */
-const behind = new WeakMap<object, TearClientWebSocket>();
-
-/**
- * An instance of the app's `Sub` over `socket`. They're two objects, so `Sub`'s members never replace
- * the socket's own. Events do go through the instance's `dispatchEvent`, which `Sub` may override.
- */
-export function subclassInstance(socket: TearClientWebSocket, Sub: Function): object {
-  const instance = Reflect.construct(EventTarget, [], Sub) as EventTarget;
-  socket[INSTANCE] = instance;
-  behind.set(instance, socket);
-  return instance;
-}
-
-const hooked = new WeakSet<object>();
-
-/**
- * Makes what a subclass inherits from `WebSocket.prototype`, `super` calls included, the in-band
- * socket's on its instances. It's never undone, since an instance may outlive its trial.
- */
-export function hookInherited(proto: object): void {
-  if (hooked.has(proto)) return;
-  hooked.add(proto);
-  const hook = (fn: Function, inBand: (socket: Record<string, unknown>, args: unknown[]) => unknown) =>
-    new Proxy(fn, {
-      apply(target, self, args) {
-        const socket = behind.get(self);
-        return socket === undefined ? Reflect.apply(target, self, args) : inBand(socket as unknown as Record<string, unknown>, args);
-      },
-    }) as () => unknown;
-  for (const [key, native] of Object.entries(Object.getOwnPropertyDescriptors(proto))) {
-    const { get, set, value } = native;
-    if (get !== undefined) {
-      Object.defineProperty(proto, key, { ...native, get: hook(get, (socket) => socket[key]), set: set && hook(set, (socket, [v]) => void (socket[key] = v)) });
-    } else if (typeof value === "function" && key !== "constructor") {
-      Object.defineProperty(proto, key, { ...native, value: hook(value, (socket, args) => Reflect.apply(socket[key] as Function, socket, args)) });
-    }
   }
 }
 
