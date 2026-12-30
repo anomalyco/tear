@@ -3261,7 +3261,8 @@ const socketPrototypes = new WeakMap<object, object>();
 /**
  * The hooked `WebSocket`'s prototype, which only its subclasses' instances have: a plain real socket
  * keeps the `native` one. What an instance inherits, `super` calls included, is its in-band socket's,
- * or native without one. One per native prototype, since an instance may outlive its trial.
+ * or native without one. One per native prototype, so an app's classes and patches carry over between
+ * trials.
  */
 function socketPrototype(native: object): object {
   const known = socketPrototypes.get(native);
