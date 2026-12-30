@@ -106,10 +106,10 @@ pub fn parse_listen_target(raw: &str) -> Result<ListenTarget, String> {
             "--listen {raw}: tcp:// needs an address like 127.0.0.1:0"
         ));
     }
-    // A value with a path separator (or a leading `.`/`~`) names a socket path, never a
-    // `HOST:PORT`: `/tmp/tear:1` is a file called `tear:1` in /tmp, not a TCP listener on a
-    // host called `/tmp/tear`. Only a value with no path in it can be an address.
-    let pathish = rest.contains('/') || rest.starts_with('~') || rest.starts_with('.');
+    // A value with a path separator (`/` or `\`), a leading `.`/`~`, or a Windows drive prefix
+    // (like `D:`) names a socket path, never `HOST:PORT`, unless prefixed with `tcp://`:
+    // `/tmp/tear:1` and `D:\tmp\tear:1` are paths, not TCP listeners.
+    let pathish = !tcp_prefixed && names_a_path(rest);
     if !pathish {
         if let Ok(addr) = rest.parse::<SocketAddr>() {
             if !addr.ip().is_loopback() {
@@ -152,6 +152,17 @@ pub fn parse_listen_target(raw: &str) -> Result<ListenTarget, String> {
              like 127.0.0.1:0 (or tcp://127.0.0.1:PORT)"
         ))
     }
+}
+
+/// Whether the value names a socket path rather than an address.
+fn names_a_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    text.contains('/')
+        || text.contains('\\')
+        || text.starts_with('~')
+        || text.starts_with('.')
+        || drive_prefix
 }
 
 fn loopback_only(what: &str) -> String {
@@ -944,6 +955,36 @@ mod tests {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             },
         );
+    }
+
+    #[test]
+    fn names_a_path_matches_host_helpers() {
+        for path in [
+            "/tmp/tear:1",
+            "./a:1",
+            "../a:1",
+            ".tear:1",
+            "~/tear:1",
+            r"D:\tmp\tear:1",
+            r"C:\Users\me\a:1234",
+            r"dir\tear:1",
+            "D:tear:1",
+            "D:1234",
+            "D:99999",
+            "d:1234",
+            "a:1234",
+        ] {
+            assert!(names_a_path(path), "{path}");
+        }
+        for addr in [
+            "127.0.0.1:9000",
+            "[::1]:9000",
+            "localhost:9000",
+            "192.168.1.1:1",
+            "\u{00e9}:1234",
+        ] {
+            assert!(!names_a_path(addr), "{addr}");
+        }
     }
 
     /// The same over TCP: a phone that stops reading must not wedge the run either.

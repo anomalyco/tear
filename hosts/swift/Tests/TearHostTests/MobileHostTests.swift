@@ -368,6 +368,17 @@ final class MobileHostTests: XCTestCase {
         XCTAssertEqual(try parseTearTarget("127.0.0.1:9000"), .tcp(host: "127.0.0.1", port: 9000))
         XCTAssertEqual(try parseTearTarget("[::1]:9000"), .tcp(host: "::1", port: 9000))
         XCTAssertEqual(try parseTearTarget("tcp://[::1]:9000"), .tcp(host: "::1", port: 9000))
+        XCTAssertEqual(
+            try parseTearTarget("[0:0:0:0:0:0:0:1]:80"), .tcp(host: "0:0:0:0:0:0:0:1", port: 80)
+        )
+        XCTAssertEqual(
+            try parseTearTarget("tcp://[0:0:0:0:0:0:0:1]:80"),
+            .tcp(host: "0:0:0:0:0:0:0:1", port: 80)
+        )
+        XCTAssertEqual(
+            try parseTearTarget("[0000:0000:0000:0000:0000:0000:0000:0001]:80"),
+            .tcp(host: "0000:0000:0000:0000:0000:0000:0000:0001", port: 80)
+        )
         XCTAssertEqual(try parseTearTarget("localhost:9000"), .tcp(host: "localhost", port: 9000))
         XCTAssertEqual(try parseTearTarget("/tmp/tear.sock"), .unix(path: "/tmp/tear.sock"))
         XCTAssertEqual(try parseTearTarget("unix:///tmp/tear.sock"), .unix(path: "/tmp/tear.sock"))
@@ -397,9 +408,13 @@ final class MobileHostTests: XCTestCase {
         }
         for refused in [
             "tcp://D:1234",
+            "0127.0.0.1:80",
+            "tcp://0127.0.0.1:80",
+            "127.00.0.1:80",
             "192.168.1.1:1",
             "tcp://example.com:80",
             "[::2]:9000",
+            "[::ffff:127.0.0.1]:80",
         ] {
             XCTAssertThrowsError(try parseTearTarget(refused), refused) { error in
                 XCTAssertTrue(String(describing: error).contains("loopback"), "\(refused): \(error)")

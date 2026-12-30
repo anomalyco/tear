@@ -121,6 +121,19 @@ class TransportTest {
         assertEquals(HostTarget.Unix("a:b"), parseTarget("a:b"))
         assertEquals(HostTarget.Unix("C:\\tmp\\tear.sock"), parseTarget("C:\\tmp\\tear.sock"))
         assertEquals(HostTarget.Unix("/tmp/host.sock"), parseTarget("unix:///tmp/host.sock"))
+        for (path in listOf(
+            "D:\\tmp\\tear:1",
+            "C:\\Users\\me\\a:1234",
+            "dir\\tear:1",
+            "D:tear:1",
+            "D:1234",
+            "d:1234",
+            "D:99999",
+            "a:1234",
+            ".tear:1",
+        )) {
+            assertEquals("path $path", HostTarget.Unix(path), parseTarget(path))
+        }
     }
 
     @Test
@@ -130,6 +143,11 @@ class TransportTest {
             "8.8.8.8:9000/",
             "example.com:80",
             "tcp://example.com:80",
+            "tcp://D:1234",
+            "\u00e9:1234",
+            "0127.0.0.1:80",
+            "tcp://0127.0.0.1:80",
+            "127.00.0.1:80",
             "10.0.2.2:9000",
             "tcp://10.0.2.2:9000",
             "0.0.0.0:9000",

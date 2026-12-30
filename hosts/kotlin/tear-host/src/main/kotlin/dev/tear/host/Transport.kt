@@ -45,9 +45,10 @@ public sealed class HostTarget {
  * loopback address and `localhost`. TCP targets are loopback-only, matching the Rust and
  * TypeScript helpers: `127.0.0.0/8`, `[::1]` and `localhost` connect; any other host or a
  * malformed port is refused with an [IllegalArgumentException] naming it. A value with a path
- * separator (or starting with `.` or `~`) is a Unix socket path, so `/tmp/tear:1` and
- * `~tear:9000` are files unless they have a `tcp://` prefix. One trailing slash is stripped
- * before a TCP address is parsed, so `127.0.0.1:9000/` is TCP.
+ * separator, starting with `.` or `~`, or starting with a Windows drive prefix (like `D:`) is a
+ * Unix socket path, so `/tmp/tear:1`, `~tear:9000` and `D:\tmp\tear:1` are files unless they have
+ * a `tcp://` prefix. One trailing slash is stripped before a TCP address is parsed, so
+ * `127.0.0.1:9000/` is TCP.
  */
 public fun parseTarget(raw: String): HostTarget {
     val text = raw.trim()
@@ -77,11 +78,8 @@ private fun namesPath(text: String): Boolean =
         text.startsWith('~') ||
         isWindowsDrivePrefix(text)
 
-private fun isWindowsDrivePrefix(text: String): Boolean {
-    if (text.length < 2 || !text[0].isLetter() || text[1] != ':') return false
-    if (text.length == 2) return true
-    return text[2] == '\\' || text[2] == '/'
-}
+private fun isWindowsDrivePrefix(text: String): Boolean =
+    text.length >= 2 && (text[0] in 'A'..'Z' || text[0] in 'a'..'z') && text[1] == ':'
 
 private fun namesHostPort(text: String): Boolean {
     val colon = text.lastIndexOf(':')
@@ -147,6 +145,7 @@ private fun isLoopbackIpv4(host: String): Boolean {
     val octets = IntArray(4)
     for ((index, part) in parts.withIndex()) {
         if (part.isEmpty() || !part.all { it in '0'..'9' }) return false
+        if (part.length > 1 && part[0] == '0') return false
         val value = part.toIntOrNull() ?: return false
         if (value !in 0..255) return false
         octets[index] = value

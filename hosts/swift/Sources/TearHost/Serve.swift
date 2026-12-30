@@ -238,21 +238,34 @@ private func looksLikeHostPort(_ raw: String) -> Bool {
     return !host.isEmpty
 }
 
-private func isLoopbackHost(_ host: String) -> Bool {
-    if host == "::1" || (host.utf8.allSatisfy({ $0 < 0x80 }) && host.lowercased() == "localhost") {
-        return true
-    }
+private func isDecimalIPv4WithoutLeadingZeros(_ host: String) -> Bool {
     let parts = host.split(separator: ".", omittingEmptySubsequences: false)
     guard parts.count == 4 else { return false }
-    var firstOctet: UInt8 = 0
-    for (index, part) in parts.enumerated() {
+    for part in parts {
         guard !part.isEmpty,
             part.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
-            let octet = UInt8(part)
+            !(part.utf8.count > 1 && part.utf8.first == UInt8(ascii: "0"))
         else { return false }
-        if index == 0 { firstOctet = octet }
     }
-    return firstOctet == 127
+    return true
+}
+
+private func isLoopbackHost(_ host: String) -> Bool {
+    if host.utf8.allSatisfy({ $0 < 0x80 }) && host.lowercased() == "localhost" {
+        return true
+    }
+    guard !host.utf8.contains(0) else { return false }
+    var addr4 = in_addr()
+    if isDecimalIPv4WithoutLeadingZeros(host), inet_pton(AF_INET, host, &addr4) == 1 {
+        return withUnsafeBytes(of: &addr4) { $0[0] == 127 }
+    }
+    var addr6 = in6_addr()
+    if inet_pton(AF_INET6, host, &addr6) == 1 {
+        return withUnsafeBytes(of: &addr6) { bytes in
+            bytes.count == 16 && bytes.prefix(15).allSatisfy({ $0 == 0 }) && bytes[15] == 1
+        }
+    }
+    return false
 }
 
 private func parseTCPHostPort(_ text: String, _ raw: String) throws -> TearTarget {
@@ -283,7 +296,7 @@ private func parseTCPHostPort(_ text: String, _ raw: String) throws -> TearTarge
     }
     guard isLoopbackHost(host) else {
         throw HostError(
-            "TEAR_SOCKET \(raw): a host dials a loopback address only "
+            "target '\(raw)': a host dials a loopback address only "
                 + "(127.0.0.1:PORT, [::1]:PORT or localhost:PORT); "
                 + "reach another machine with adb reverse or a tunnel"
         )
