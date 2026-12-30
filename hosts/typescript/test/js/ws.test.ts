@@ -562,8 +562,8 @@ describe("the client WebSocket", () => {
       // ws writes headers from its options too; the global WebSocket has no such options.
       expect((await sent(true, url, { origin: "https://app.test", auth: "bob:s@c" })).headers).toEqual({ origin: "https://app.test", ...basic });
       expect((await sent(false, url, { origin: "https://app.test", auth: "bob:s@c" })).headers).toEqual({});
-      // A login in the URL: Node's global leaves it out. The app's own header wins.
-      expect((await sent(true, login)).headers).toEqual(basic);
+      // A login in the URL: Node's global leaves it out, and Bun's ws leaves it percent-encoded. The app's own header wins.
+      expect((await sent(true, login)).headers).toEqual(engine === "bun" ? { authorization: `Basic ${Buffer.from("bob:s%40c").toString("base64")}` } : basic);
       expect((await sent(false, login)).headers).toEqual(engine === "bun" ? basic : {});
       for (const ws of [false, true]) expect((await sent(ws, login, { headers: { Authorization: "Bearer t" } })).headers).toEqual({ authorization: "Bearer t" });
       // Node's global writes its own Host.
@@ -579,6 +579,146 @@ describe("the client WebSocket", () => {
       if (engine === "bun") expect(missing.out).toMatchObject([{ headers: { "x-b": "1" } }]);
       else expect(missing).toMatchObject({ out: [], result: 'TypeError: Invalid value "undefined" for header "x-a"' });
       await h.close();
+    }
+  });
+
+  describe("ws's handshake", () => {
+    // As an app imports it, so the host's engine decides.
+    const mod = { WebSocket: class extends WsSocket {} };
+    wrapWs(mod);
+    type Args = [protocols?: unknown, options?: unknown];
+    const connect = (url: string, args: Args) => new mod.WebSocket(url, ...(args as []));
+
+    /** What each of `cases` sends: its `ws-open`, or the error it throws instead. */
+    async function opened(engine: "node" | "bun", cases: (() => unknown)[]) {
+      const act = (_app: null, i: number) => {
+        try {
+          return void cases[i]!();
+        } catch (err) {
+          return String(err);
+        }
+      };
+      const h = track(drive(js<null, number>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      const all: (Extract<Message, { kind: "ws-open" }> | string)[] = [];
+      for (const i of cases.keys()) {
+        const { out, result } = ok(await h.act(i));
+        expect(out).toHaveLength(typeof result === "string" ? 0 : 1);
+        all.push(typeof result === "string" ? result : (out[0] as Extract<Message, { kind: "ws-open" }>));
+      }
+      await h.close();
+      return all;
+    }
+
+    const header = { headers: { "Sec-WebSocket-Protocol": "h" } };
+    const asked: [Args, string[]][] = [
+      [[{ protocols: "chat" }], ["chat"]],
+      [[{ protocols: ["a", "b"] }], ["a", "b"]],
+      [[undefined, { protocols: ["a", "b"] }], ["a", "b"]],
+      [[{ protocols: ["a", "A", "!#$%&'*+-.^_`|~09"] }], ["a", "A", "!#$%&'*+-.^_`|~09"]],
+      [[{ protocols: [] }], []],
+      [[{ protocols: undefined }], []],
+      [[{ protocol: "p" }], []],
+      // The argument wins, an empty one too, and options that come second are the only ones.
+      [["x", { protocols: "a" }], ["x"]],
+      [[["x", "y"], { protocols: "a" }], ["x", "y"]],
+      [[[], { protocols: "a" }], []],
+      [[{}, { protocols: "a" }], []],
+      // Both win over the header, unless they ask for none.
+      [[{ protocols: "a", ...header }], ["a"]],
+      [[undefined, { protocols: ["a", "b"], ...header }], ["a", "b"]],
+      [[{ protocols: [], ...header }], ["h"]],
+    ];
+    const refused = ["", null, 5, "a,b", "a b", " a", "a/b", "caf\u00e9", "a\r\nx: 1", ["a", "a"], ["a", ""], ["a,b"], [5], [["a"]]];
+
+    for (const engine of ["node", "bun"] as const) {
+      test(`asks for the subprotocols in its argument, or else in its options (${engine})`, async () => {
+        const all = await opened(engine, asked.map(([args]) => () => connect("ws://server.tear.test/x", args)));
+        expect(all.map((m) => (typeof m === "string" ? m : m.protocols))).toEqual(asked.map(([, want]) => want));
+      });
+
+      test(`throws for a subprotocol that isn't a token or is there twice, and connects nothing (${engine})`, async () => {
+        // A Set is taken for options as the argument, and for one subprotocol in the options.
+        const forms = [...refused.flatMap((p): Args[] => [[p], [{ protocols: p }], [undefined, { protocols: p }], [p, { protocols: "a" }]]), [{ protocols: new Set(["a"]) }] as Args];
+        const all = await opened(engine, forms.map((args) => () => connect("ws://server.tear.test/x", args)));
+        expect(all).toEqual(forms.map(() => "SyntaxError: An invalid or duplicated subprotocol was specified"));
+      });
+    }
+
+    test("sends the URL's login percent-decoded on Node, and as the URL has it on Bun", async () => {
+      const logins = [
+        // in the URL, decoded, as the URL has it
+        ["bob:secret", "bob:secret", "bob:secret"],
+        ["bob:s%40c", "bob:s@c", "bob:s%40c"],
+        ["b%3Aob:s%25c%20d", "b:ob:s%c d", "b%3Aob:s%25c%20d"],
+        ["bob:caf\u00e9", "bob:caf\u00e9", "bob:caf%C3%A9"],
+        ["bob%20x", "bob x:", "bob%20x:"],
+        [":s%40c", ":s@c", ":s%40c"],
+      ] as const;
+      const at = (login: string) => `ws://${login}@server.tear.test/x`;
+      const authorization = (all: Awaited<ReturnType<typeof opened>>) =>
+        all.map((m) => {
+          const value = typeof m === "string" ? m : m.headers?.["authorization"];
+          return typeof value === "string" && value.startsWith("Basic ") ? Buffer.from(value.slice(6), "base64").toString() : value;
+        });
+      for (const engine of ["node", "bun"] as const) {
+        const want = logins.map(([, decoded, raw]) => (engine === "bun" ? raw : decoded));
+        expect(authorization(await opened(engine, logins.map(([login]) => () => connect(at(login), []))))).toEqual(want);
+        // It wins over `auth`, which goes out as it is, and loses to the app's header.
+        expect(authorization(await opened(engine, logins.map(([login]) => () => connect(at(login), [{ auth: "al:p%40" }]))))).toEqual(want);
+        expect(
+          authorization(
+            await opened(engine, [
+              () => connect("ws://server.tear.test/x", [{ auth: "al:p%40" }]),
+              () => connect(at("bob:s%40c"), [{ headers: { Authorization: "Bearer t" } }]),
+            ]),
+          ),
+        ).toEqual(["al:p%40", "Bearer t"]);
+        // Bun's global decodes it, unlike Bun's ws. Node's leaves it out.
+        expect(authorization(await opened(engine, logins.map(([login]) => () => void new WebSocket(at(login)))))).toEqual(
+          logins.map(([, decoded]) => (engine === "bun" ? decoded : undefined)),
+        );
+      }
+    });
+  });
+
+  test("ws's protocol is the one the server chose, on both sides, and empty until then", async () => {
+    let socket: WsSocket | null = null;
+    const c = track(
+      drive(
+        js<null, { protocols: string[] }>({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => (socket = new WsSocket("ws://server.tear.test/x", a)).protocol,
+          observe: () => socket?.protocol,
+        }),
+        "client",
+      ),
+    );
+    ok(await c.open());
+    const seen: string[] = [];
+    const s = track(
+      drive(
+        js<null, null>({
+          runtime: builtins(),
+          start: () => {
+            new WsServer({ port: 80, handleProtocols: (offered) => [...offered].at(-1)! }).on("connection", (peer: WsSocket) => seen.push(peer.protocol));
+            return null;
+          },
+          act: () => null,
+        }),
+        "server",
+      ),
+    );
+    ok(await s.open());
+    for (const [protocols, chosen] of [[["a", "b"], "b"], [[], ""]] as const) {
+      const { out, result } = ok(await c.act({ protocols }));
+      expect(result).toBe("");
+      const accept = ok(await s.deliver(out[0] as Message)).out[0] as Message;
+      expect(accept).toMatchObject({ kind: "ws-accept", protocol: chosen || null });
+      ok(await c.deliver(accept));
+      expect(ok(await c.settle()).result).toBe(chosen);
+      expect(seen.pop()).toBe(chosen);
     }
   });
 

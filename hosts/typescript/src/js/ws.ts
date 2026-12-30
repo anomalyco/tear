@@ -49,11 +49,11 @@ export interface WebSocketInit {
   readonly [WS_PACKAGE]?: true;
 }
 
-/** The `authorization` header for the login in `url`, or null without one. */
-export function basicAuth(url: string): string | null {
+/** The `authorization` header for the login in `url`, percent-decoded unless `decode` says otherwise, or null without one. */
+export function basicAuth(url: string, decode: (part: string) => string = unescape): string | null {
   if (!URL.canParse(url)) return null;
   const { username, password } = new URL(url);
-  return username || password ? basic(`${unescape(username)}:${unescape(password)}`) : null;
+  return username || password ? basic(`${decode(username)}:${decode(password)}`) : null;
 }
 
 /** `url` as the server sees it: without a login. */
@@ -829,6 +829,20 @@ interface WsClientOptions {
   headers?: Record<string, string | number | readonly string[] | undefined>;
   origin?: string;
   auth?: string;
+  protocols?: string | string[];
+}
+
+/** The subprotocols `ws` asks for, given `wanted`. It throws for one that isn't a token, or is there twice. */
+function wsProtocols(wanted: string | string[] | undefined): string[] {
+  const list = wanted === undefined ? [] : Array.isArray(wanted) ? wanted : [wanted];
+  const seen = new Set<string>();
+  for (const p of list) {
+    if (typeof p !== "string" || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p) || seen.has(p)) {
+      throw new SyntaxError("An invalid or duplicated subprotocol was specified");
+    }
+    seen.add(p);
+  }
+  return list;
 }
 
 /** A `ws`-style socket over an in-band connection (server side, or wrapping a client). */
@@ -845,6 +859,7 @@ export class WsSocket extends EventEmitter {
   binaryType = "nodebuffer";
   private readonly inner: {
     readyState: number;
+    readonly protocol: string | null;
     readonly [ABORTED]: boolean;
     readonly [OUTGOING]: Outgoing;
     close(code?: number, reason?: string): void;
@@ -860,10 +875,10 @@ export class WsSocket extends EventEmitter {
       return;
     }
     const WS = globalThis.WebSocket as unknown as new (url: string, protocols?: string | string[] | object) => TearClientWebSocket;
-    // As ws reads its arguments: the options may come second.
+    // As ws reads its arguments: the options may come second, and their protocols count if the argument isn't there.
     const second = typeof protocols === "object" && protocols !== null && !Array.isArray(protocols);
-    const asked = second ? undefined : (protocols as string | string[] | undefined);
     const opts = (second ? (protocols as WsClientOptions) : options) ?? {};
+    const asked = wsProtocols(second || protocols === undefined ? opts.protocols : (protocols as string | string[]));
     const headers = new Headers();
     for (const [k, v] of Object.entries(opts.headers ?? {})) {
       if (v === undefined) {
@@ -873,10 +888,11 @@ export class WsSocket extends EventEmitter {
       headers.delete(k);
       for (const one of [v].flat()) headers.append(k, String(one));
     }
-    // Its protocols argument and its options win over the headers, and a login loses to one.
-    if (asked != null && asked.length > 0) headers.delete("sec-websocket-protocol");
+    // Its protocols and its options win over the headers, and a login loses to one.
+    if (asked.length > 0) headers.delete("sec-websocket-protocol");
     if (opts.origin) headers.set("origin", opts.origin);
-    const login = basicAuth(String(address)) ?? (opts.auth ? basic(opts.auth) : null);
+    // Bun's ws sends the URL's login as the URL has it, still percent-encoded.
+    const login = basicAuth(String(address), engine === "bun" ? String : unescape) ?? (opts.auth ? basic(opts.auth) : null);
     if (login !== null && !headers.has("authorization")) headers.set("authorization", login);
     const client = new WS(String(address), { protocols: asked, headers, [WS_PACKAGE]: true });
     this.inner = client;
@@ -908,6 +924,11 @@ export class WsSocket extends EventEmitter {
   get readyState(): number {
     const state = this.inner.readyState;
     return state === CLOSED && this.closePending ? CLOSING : state;
+  }
+
+  /** The subprotocol the server chose, or "" without one. */
+  get protocol(): string {
+    return this.inner.protocol ?? "";
   }
 
   get onopen(): ((ev: Event) => unknown) | null {
