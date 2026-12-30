@@ -294,14 +294,18 @@ export async function openChannel(): Promise<Channel> {
     const socket = createConnection({ host, port, allowHalfOpen: true });
     const releaseKeepAlive = () => {};
     const queue: string[] = [];
-    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    let waiter:
+      | { resolve: (r: IteratorResult<string>) => void; reject: (err: Error) => void }
+      | undefined;
     let ended = false;
+    let socketError: Error | undefined;
+    let errorReported = false;
     let buf = "";
     const pushLine = (line: string) => {
       if (waiter !== undefined) {
         const w = waiter;
         waiter = undefined;
-        w({ value: line, done: false });
+        w.resolve({ value: line, done: false });
       } else {
         queue.push(line);
       }
@@ -318,11 +322,33 @@ export async function openChannel(): Promise<Channel> {
       if (waiter !== undefined) {
         const w = waiter;
         waiter = undefined;
-        w({ value: undefined, done: true });
+        w.resolve({ value: undefined, done: true });
+      }
+    };
+    const fail = (err: Error) => {
+      if (socketError !== undefined) return;
+      socketError = err;
+      ended = true;
+      releaseKeepAlive();
+      // Discard any unterminated fragment rather than emitting a truncated line on error.
+      buf = "";
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        errorReported = true;
+        w.reject(err);
+      }
+    };
+    const onSocketError = (err: Error) => {
+      if (isPeerHangupError(err)) {
+        finish();
+      } else {
+        fail(err);
       }
     };
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
+      if (ended) return;
       buf += chunk;
       let nl: number;
       while ((nl = buf.indexOf("\n")) >= 0) {
@@ -335,21 +361,31 @@ export async function openChannel(): Promise<Channel> {
     socket.once("end", finish);
     socket.once("close", finish);
     await new Promise<void>((resolve, reject) => {
-      socket.once("connect", () => {
+      const onConnectError = (err: Error) => {
+        socket.off("connect", onConnect);
+        reject(err);
+      };
+      const onConnect = () => {
+        socket.off("error", onConnectError);
+        socket.on("error", onSocketError);
         socket.setNoDelay(true);
         resolve();
-      });
-      socket.once("error", reject);
+      };
+      socket.once("connect", onConnect);
+      socket.once("error", onConnectError);
     });
-    socket.once("error", finish);
     lines = {
       [Symbol.asyncIterator]() {
         return {
           next(): Promise<IteratorResult<string>> {
             if (queue.length > 0) return Promise.resolve({ value: queue.shift()!, done: false });
+            if (socketError !== undefined && !errorReported) {
+              errorReported = true;
+              return Promise.reject(socketError);
+            }
             if (ended) return Promise.resolve({ value: undefined, done: true });
-            return new Promise((resolve) => {
-              waiter = resolve;
+            return new Promise((resolve, reject) => {
+              waiter = { resolve, reject };
             });
           },
         };
@@ -359,6 +395,15 @@ export async function openChannel(): Promise<Channel> {
       socket.write(frame);
     };
     done = () => {
+      if (socketError !== undefined) {
+        if (!socket.destroyed) socket.destroy();
+        if (!errorReported) {
+          errorReported = true;
+          return Promise.reject(socketError);
+        }
+        return;
+      }
+      socket.off("error", onSocketError);
       finish();
       return flushSocketEnd(socket);
     };

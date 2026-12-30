@@ -1,0 +1,271 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, Socket, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { openChannel } from "../src/channel.ts";
+
+async function withChannelEnv<T>(
+  env: Record<string, string | undefined>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const keys = ["TEAR_CHANNEL_FDS", "TEAR_CHANNEL_ADDR", "TEAR_SOCKET", "TEAR_SOCKET_TOKEN"];
+  const saved = new Map<string, string | undefined>();
+  for (const k of keys) {
+    saved.set(k, process.env[k]);
+    delete process.env[k];
+  }
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined) process.env[k] = v;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+async function openCapturedAddrChannel(addr: string): Promise<{
+  channel: Awaited<ReturnType<typeof openChannel>>;
+  socket: Socket;
+}> {
+  let captured: Socket | undefined;
+  const origSetNoDelay = Socket.prototype.setNoDelay;
+  Socket.prototype.setNoDelay = function (this: Socket, noDelay?: boolean) {
+    if (captured === undefined) captured = this;
+    return origSetNoDelay.call(this, noDelay);
+  };
+  try {
+    const channel = await withChannelEnv({ TEAR_CHANNEL_ADDR: addr }, () => openChannel());
+    if (captured === undefined) throw new Error("expected TEAR_CHANNEL_ADDR to open a TCP socket");
+    return { channel, socket: captured };
+  } finally {
+    Socket.prototype.setNoDelay = origSetNoDelay;
+  }
+}
+
+function errnoError(code: string, message = `read ${code}`): NodeJS.ErrnoException {
+  return Object.assign(new Error(message), { code });
+}
+
+describe("TEAR_CHANNEL_ADDR socket error handling (#510)", () => {
+  test("non-hangup error while awaiting next() rejects lines and discards partial buffered line", async () => {
+    const peers: Socket[] = [];
+    const srv = createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on("error", () => {});
+      peers.push(sock);
+      sock.write("first\npartial-unterminated");
+    });
+    await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+    const { port } = srv.address() as AddressInfo;
+    try {
+      const { channel, socket } = await openCapturedAddrChannel(`127.0.0.1:${port}`);
+      try {
+        const iter = channel.lines[Symbol.asyncIterator]();
+        expect(await iter.next()).toEqual({ value: "first", done: false });
+
+        // Wait briefly so any remaining bytes of the initial write sit in `buf`.
+        await new Promise((res) => setTimeout(res, 20));
+
+        const pending = iter.next();
+        socket.destroy(errnoError("ETIMEDOUT"));
+
+        await expect(pending).rejects.toThrow("read ETIMEDOUT");
+      } finally {
+        await channel.done();
+      }
+    } finally {
+      for (const p of peers) p.destroy();
+      srv.close();
+    }
+  });
+
+  test("non-hangup error before next() drains queued complete lines, drops partial buf, then rejects", async () => {
+    const peers: Socket[] = [];
+    const srv = createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on("error", () => {});
+      peers.push(sock);
+      sock.write("queued-1\nqueued-2\nhalf-frame");
+    });
+    await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+    const { port } = srv.address() as AddressInfo;
+    try {
+      const { channel, socket } = await openCapturedAddrChannel(`127.0.0.1:${port}`);
+      try {
+        const iter = channel.lines[Symbol.asyncIterator]();
+        expect(await iter.next()).toEqual({ value: "queued-1", done: false });
+
+        // Allow both the error and subsequent close event to fire before the next pull.
+        await new Promise((res) => setTimeout(res, 20));
+        socket.destroy(errnoError("EIO"));
+        await new Promise((res) => setTimeout(res, 20));
+
+        expect(await iter.next()).toEqual({ value: "queued-2", done: false });
+        await expect(iter.next()).rejects.toThrow("read EIO");
+      } finally {
+        await channel.done();
+      }
+    } finally {
+      for (const p of peers) p.destroy();
+      srv.close();
+    }
+  });
+
+  for (const code of ["ECONNRESET", "EPIPE"] as const) {
+    test(`${code} is still treated as peer hang-up and ends lines cleanly`, async () => {
+      const peers: Socket[] = [];
+      const srv = createServer({ allowHalfOpen: true }, (sock) => {
+        sock.on("error", () => {});
+        peers.push(sock);
+        sock.write("hello\n");
+      });
+      await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+      const { port } = srv.address() as AddressInfo;
+      try {
+        const { channel, socket } = await openCapturedAddrChannel(`127.0.0.1:${port}`);
+        try {
+          const iter = channel.lines[Symbol.asyncIterator]();
+          expect(await iter.next()).toEqual({ value: "hello", done: false });
+
+          const pending = iter.next();
+          socket.destroy(errnoError(code));
+
+          expect(await pending).toEqual({ value: undefined, done: true });
+        } finally {
+          await channel.done();
+        }
+      } finally {
+        for (const p of peers) p.destroy();
+        srv.close();
+      }
+    });
+  }
+
+  async function runServeChannelSubprocess(opts: {
+    readonly code: string;
+    readonly mode: "while-waiting" | "before-next" | "after-half-close";
+  }): Promise<{ exitCode: number; stderr: string }> {
+    const dir = mkdtempSync(join(tmpdir(), "tear-addr-err-"));
+    const channelUrl = pathToFileURL(join(import.meta.dir, "..", "src", "channel.ts")).href;
+    const scriptPath = join(dir, "host.ts");
+    writeFileSync(
+      scriptPath,
+      [
+        `import { Socket } from "node:net";`,
+        `import { serveChannel } from ${JSON.stringify(channelUrl)};`,
+        `let channelSocket: Socket | undefined;`,
+        `const origSetNoDelay = Socket.prototype.setNoDelay;`,
+        `Socket.prototype.setNoDelay = function (this: Socket, noDelay?: boolean) {`,
+        `  if (channelSocket === undefined) channelSocket = this;`,
+        `  return origSetNoDelay.call(this, noDelay);`,
+        `};`,
+        `const err = Object.assign(new Error(${JSON.stringify(`read ${opts.code}`)}), { code: ${JSON.stringify(opts.code)} });`,
+        `await serveChannel(async (lines, write) => {`,
+        `  for await (const line of lines) {`,
+        `    write(line + "\\n");`,
+        ...(opts.mode === "while-waiting"
+          ? [
+              `    if (line === "go") {`,
+              `      setTimeout(() => channelSocket?.destroy(err), 30);`,
+              `    }`,
+            ]
+          : opts.mode === "before-next"
+            ? [
+                `    if (line === "go") {`,
+                `      channelSocket?.destroy(err);`,
+                `      await new Promise((r) => setTimeout(r, 20));`,
+                `    }`,
+              ]
+            : []),
+        `  }`,
+        ...(opts.mode === "after-half-close"
+          ? [
+              `  channelSocket?.destroy(err);`,
+              `  await new Promise((r) => setTimeout(r, 20));`,
+            ]
+          : []),
+        `});`,
+      ].join("\n"),
+    );
+
+    const peers: Socket[] = [];
+    const srv = createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on("error", () => {});
+      peers.push(sock);
+      sock.write("go\n");
+      if (opts.mode === "after-half-close") {
+        sock.end();
+      }
+    });
+    await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+    const { port } = srv.address() as AddressInfo;
+
+    try {
+      const env: Record<string, string | undefined> = { ...process.env };
+      delete env["TEAR_CHANNEL_FDS"];
+      delete env["TEAR_CHANNEL_ADDR"];
+      delete env["TEAR_SOCKET"];
+      delete env["TEAR_SOCKET_TOKEN"];
+      env["TEAR_CHANNEL_ADDR"] = `127.0.0.1:${port}`;
+
+      const proc = Bun.spawn(["bun", scriptPath], {
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { exitCode, stderr };
+    } finally {
+      for (const p of peers) p.destroy();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("serveChannel() reports non-hangup error to stderr and exits 1 (while awaiting next line)", async () => {
+    const { exitCode, stderr } = await runServeChannelSubprocess({
+      code: "ETIMEDOUT",
+      mode: "while-waiting",
+    });
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("read ETIMEDOUT");
+  });
+
+  test("serveChannel() reports non-hangup error to stderr and exits 1 (error before next pull)", async () => {
+    const { exitCode, stderr } = await runServeChannelSubprocess({
+      code: "EIO",
+      mode: "before-next",
+    });
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("read EIO");
+  });
+
+  test("serveChannel() reports non-hangup error after peer half-close before done() and exits 1", async () => {
+    const { exitCode, stderr } = await runServeChannelSubprocess({
+      code: "ETIMEDOUT",
+      mode: "after-half-close",
+    });
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("read ETIMEDOUT");
+  });
+
+  for (const code of ["ECONNRESET", "EPIPE"] as const) {
+    test(`serveChannel() exits 0 with empty stderr on mid-session ${code}`, async () => {
+      const { exitCode, stderr } = await runServeChannelSubprocess({
+        code,
+        mode: "while-waiting",
+      });
+      expect(exitCode).toBe(0);
+      expect(stderr).toBe("");
+    });
+  }
+});
