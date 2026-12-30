@@ -706,6 +706,70 @@ describe("builtins(): timer failure drains and round limits", () => {
     }
   });
 
+  test("advance purge: previous node purged while waiting clears active handler", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => void setTimeout(() => {}, 5), T0);
+      rt.enter("b");
+      const move = rt.advance("a", T0 + 5n * MS);
+      rt.purge("b");
+      await move;
+      expect(currentTimeHandler()).toBeNull();
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("advance purge: nested advance restores outer node then clears purged current", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    let bHandler!: ReturnType<typeof currentTimeHandler>;
+    let firedHandler!: ReturnType<typeof currentTimeHandler>;
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => void setTimeout(() => {}, 5), T0);
+      await rt.run("b", () => {
+        setTimeout(() => {
+          void rt.advance("a", T0 + 5n * MS);
+          void Promise.resolve().then(() => rt.purge("c"));
+        }, 5);
+        setTimeout(() => {
+          firedHandler = currentTimeHandler();
+        }, 10);
+      }, T0);
+      bHandler = currentTimeHandler();
+      rt.enter("c");
+      await rt.advance("b", T0 + 10n * MS);
+      expect(firedHandler).toBe(bHandler);
+      expect(currentTimeHandler()).toBeNull();
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("advance purge: one runtime restores another runtime's active handler", async () => {
+    const rt1 = builtins();
+    const rt2 = builtins();
+    const clock = createVirtualClock(T0);
+    rt1.install(1n, clock);
+    rt2.install(2n, clock);
+    try {
+      await rt1.run("a", () => void setTimeout(() => {}, 5), T0);
+      rt1.enter("b");
+      rt2.enter("x");
+      const x = currentTimeHandler();
+      const move = rt1.advance("a", T0 + 5n * MS);
+      rt1.purge("b");
+      await move;
+      expect(currentTimeHandler()).toBe(x);
+    } finally {
+      rt2.uninstall();
+      rt1.uninstall();
+    }
+  });
+
   // Each move starts next to a promise chain, which finishes before the timer it would fire.
   const soon = async (then: () => void) => {
     for (let i = 0; i < 20; i++) await null;

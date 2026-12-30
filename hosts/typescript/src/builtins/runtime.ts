@@ -859,7 +859,10 @@ export class BuiltinsRuntime implements RuntimeAdapter {
       n.failures = outer;
       n.cursorNs = previous;
       tearShm()?.writeRealtimeNs(previous ?? target);
-      if (active() === n && this.current === current) enter(resume);
+      if (active() === n) {
+        if (this.current === current) enter(resume);
+        else if (this.current === null) enter(resume === current ? null : resume);
+      }
       n.endMove();
     }
   }
