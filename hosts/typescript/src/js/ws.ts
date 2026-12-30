@@ -350,7 +350,7 @@ class FallbackErrorEvent extends Event {
   readonly #error: unknown;
   constructor(
     type: string,
-    init: {
+    init?: {
       bubbles?: boolean;
       cancelable?: boolean;
       composed?: boolean;
@@ -359,14 +359,18 @@ class FallbackErrorEvent extends Event {
       lineno?: number;
       colno?: number;
       error?: unknown;
-    } = {},
+    } | null,
   ) {
-    super(type, init);
-    this.#message = init.message === undefined ? "" : String(init.message);
-    this.#filename = init.filename === undefined ? "" : String(init.filename);
-    this.#lineno = init.lineno ?? 0;
-    this.#colno = init.colno ?? 0;
-    this.#error = init.error;
+    if (arguments.length < 1) {
+      throw new TypeError("ErrorEvent constructor: 1 argument required, but 0 found.");
+    }
+    super(type, init as never);
+    const opts = init ?? {};
+    this.#message = opts.message === undefined ? "" : String(opts.message);
+    this.#filename = opts.filename === undefined ? "" : String(opts.filename);
+    this.#lineno = Number(opts.lineno) | 0;
+    this.#colno = Number(opts.colno) | 0;
+    this.#error = opts.error;
   }
   get message(): string {
     return this.#message;

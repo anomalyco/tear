@@ -1,19 +1,24 @@
 /** Logs what an app can see of a global `WebSocket`'s `open`, `error` and `close` events. Runs on Node with tear and without. */
 export function logFailure(what: string, socket: WebSocket, log: unknown[]): void {
+  const errName = (fn: () => unknown): string | null => {
+    try {
+      fn();
+      return null;
+    } catch (e) {
+      return (e as Error).name;
+    }
+  };
   socket.addEventListener("open", () => log.push([what, "open"]));
   socket.addEventListener("error", (ev) => {
     const { message, filename, lineno, colno, error } = ev as ErrorEvent;
-    const copy = new (ev.constructor as new (t: string) => ErrorEvent)("error");
+    const C = ev.constructor as new (...args: unknown[]) => ErrorEvent;
+    const copy = new C("error", null);
+    const coerced = new C("error", { lineno: "5", colno: Number.NaN });
     const messageGet = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ev), "message")?.get;
-    let badReceiver = false;
-    try {
-      messageGet?.call({});
-    } catch (e) {
-      badReceiver = e instanceof TypeError;
-    }
     log.push([
       what,
-      ev.constructor.name,
+      C.name,
+      C.length,
       String(ev),
       typeof ErrorEvent === "undefined" ? "no global" : ev instanceof ErrorEvent,
       Object.keys(ev),
@@ -26,7 +31,12 @@ export function logFailure(what: string, socket: WebSocket, log: unknown[]): voi
         colno: copy.colno,
         error: copy.error === undefined ? "undefined" : copy.error === null ? "null" : copy.error,
       },
-      badReceiver,
+      [coerced.lineno, coerced.colno],
+      [
+        errName(() => new C()),
+        errName(() => new C("error", 42)),
+        errName(() => messageGet?.call({})),
+      ],
       [error instanceof TypeError, String(error), Object.getOwnPropertyNames(error)],
       socket.readyState,
     ]);
