@@ -464,6 +464,7 @@ let saved: {
   caches: unknown;
 } | null = null;
 let savedSocketPrototype: {
+  proto: Record<string, unknown>; // the one patched: tear's hooks give `WebSocket` another
   close: unknown;
   serializeAttachment: unknown;
   deserializeAttachment: unknown;
@@ -479,6 +480,7 @@ function installSocketPrototype(): void {
   const proto = WebSocket.prototype as unknown as Record<string, unknown>;
   if (savedSocketPrototype !== null) return;
   savedSocketPrototype = {
+    proto,
     close: proto["close"],
     serializeAttachment: proto["serializeAttachment"],
     deserializeAttachment: proto["deserializeAttachment"],
@@ -516,8 +518,8 @@ function installSocketPrototype(): void {
 
 function uninstallSocketPrototype(): void {
   if (savedSocketPrototype === null) return;
-  const proto = WebSocket.prototype as unknown as Record<string, unknown>;
-  for (const [key, value] of Object.entries(savedSocketPrototype)) {
+  const { proto, ...members } = savedSocketPrototype;
+  for (const [key, value] of Object.entries(members)) {
     if (value === undefined) delete proto[key];
     else proto[key] = value;
   }

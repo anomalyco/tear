@@ -1937,12 +1937,12 @@ function install(s: HookState): Saved[] {
         const instance = Reflect.construct(EventTarget, [], new.target) as EventTarget;
         socket[INSTANCE] = instance;
         inBandSockets.set(instance, socket);
+        anyInBand = true;
         return instance;
       }
       refuseOffTurn(c, "WebSocket", String(url));
       if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new WebSocket(${String(url)})`);
-      const targetCtor = (new.target as unknown) === (TearWebSocket as unknown) || new.target === undefined ? RawWebSocket : new.target;
-      return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], targetCtor);
+      return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], new.target ?? TearWebSocket);
     } as unknown as typeof WebSocket;
     const proto = socketPrototype(RawWebSocket.prototype);
     set(proto, "constructor", TearWebSocket);
@@ -3259,14 +3259,15 @@ function trackBlob<T extends Blob>(blob: T, path: string): T {
 
 /** The in-band socket behind each instance of an app's own subclass of the `WebSocket` global. */
 const inBandSockets = new WeakMap<object, TearClientWebSocket>();
+/** Whether there has been one: until then, real sockets skip the look-up, which costs more than their own getters. */
+let anyInBand = false;
 
 const socketPrototypes = new WeakMap<object, object>();
 
 /**
- * The hooked `WebSocket`'s prototype, which only its subclasses' instances have: a plain real socket
- * keeps the `native` one. What an instance inherits, `super` calls included, is its in-band socket's,
- * or native without one. One per native prototype, so an app's classes and patches carry over between
- * trials.
+ * The prototype of the hooked `WebSocket`, and so of the real sockets it makes. What a subclass's
+ * instance inherits, `super` calls included, is its in-band socket's, or native without one. One per
+ * native prototype, so an app's classes and patches carry over between trials.
  */
 function socketPrototype(native: object): object {
   const known = socketPrototypes.get(native);
@@ -3277,20 +3278,24 @@ function socketPrototype(native: object): object {
     const descriptor = Object.getOwnPropertyDescriptor(native, key);
     if (descriptor === undefined) continue;
     const inBand = (self: object): object | undefined => {
+      if (!anyInBand) return undefined;
       const socket = rawReflectApply(rawWeakMapGet, inBandSockets, [self]) as TearClientWebSocket | undefined;
       return socket !== undefined && key in socket ? socket : undefined;
     };
-    if (descriptor.get === undefined) {
-      descriptor.value = new Proxy(descriptor.value as AnyFn, {
-        apply(_method, self: object, args) {
-          const socket = inBand(self);
-          return rawReflectApply(Reflect.get(socket ?? native, key) as AnyFn, socket ?? self, args);
+    const { get } = descriptor;
+    if (get === undefined) {
+      const method = {
+        [key](this: object, ...args: unknown[]): unknown {
+          const socket = inBand(this);
+          // Read on each call: `native` may be patched after this, as `cloudflare()` patches `close`.
+          return rawReflectApply(Reflect.get(socket ?? native, key) as AnyFn, socket ?? this, args);
         },
-      });
+      };
+      descriptor.value = method[key];
     } else {
       descriptor.get = function (this: object): unknown {
         const socket = inBand(this);
-        return Reflect.get(socket ?? native, key, socket ?? this);
+        return socket === undefined ? rawReflectApply(get, this, []) : Reflect.get(socket, key);
       };
       descriptor.set &&= function (this: object, value: unknown): void {
         const socket = inBand(this);
