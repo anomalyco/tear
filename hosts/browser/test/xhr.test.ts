@@ -143,6 +143,201 @@ describe("byte order marks", () => {
   });
 });
 
+describe("encodings", () => {
+  const latin1 = (s: string) => [...Buffer.from(s, "latin1")];
+  const le = (s: string) => [...Buffer.from(s, "utf16le")];
+  const be = (s: string) => [...Buffer.from(s, "utf16le").swap16()];
+  const LE = [0xff, 0xfe], BE = [0xfe, 0xff], UTF8 = [0xef, 0xbb, 0xbf];
+  // "é" in UTF-8. Read as iso-8859-1 it's "Ã©", as windows-1251 "Г©", and as koi8-r "ц╘".
+  const E = "\xc3\xa9", XML = '<?xml version="1.0" encoding="iso-8859-1"?>', META = '<meta charset="iso-8859-1">';
+
+  interface Read { ct?: string; as?: "" | "text" | "document" | "json"; override?: string; body: number[] | number[][] }
+  /** The text a page reads from each response, or the text of its document. A body in chunks is streamed. */
+  async function read(cases: Read[], before = ""): Promise<unknown[]> {
+    const code = cases.map((c, i) => `{ const x = new XMLHttpRequest(); x.open('GET', S + '/${i}'); x.responseType = '${c.as ?? ""}';
+      ${c.override === undefined ? "" : `x.overrideMimeType(${JSON.stringify(c.override)});`}
+      x.onload = () => { log[${i}] = x.response instanceof Document ? x.response.documentElement.textContent : x.response; }; x.send(); }`).join("\n");
+    return run(code + before, async (h) => {
+      const sent = h.sent.slice() as unknown as { conn: string; url: string }[];
+      for (const { conn, url } of sent) {
+        const { ct, body } = cases[Number(new URL(url).pathname.slice(1))]!;
+        const headers: Record<string, string> = ct === undefined ? {} : { "content-type": ct };
+        const bytes = (b: number[]) => ({ bytes: Buffer.from(b).toString("base64") });
+        if (!Array.isArray(body[0])) { await h.deliver({ conn, kind: "response", status: 200, headers, body: bytes(body as number[]) }); continue; }
+        await h.deliver({ conn, kind: "response", status: 200, headers, stream: true });
+        for (const b of body as number[][]) await h.deliver({ conn, kind: "chunk", body: bytes(b) });
+        await h.deliver({ conn, kind: "end" });
+      }
+    });
+  }
+  /** Checks `[case, expected]` pairs in one page. */
+  async function reads(cases: (readonly [Read, unknown])[]) {
+    const got = await read(cases.map(([c]) => c));
+    expect(cases.map(([c], i) => [c, got[i]])).toEqual(cases.map(([c, e]) => [c, e]));
+  }
+
+  test("half a UTF-16 character at the end is dropped", async () => {
+    const LE16 = "text/plain; charset=utf-16le", BE16 = "text/plain; charset=utf-16be";
+    await reads([
+      [{ ct: LE16, body: [...le("hé"), 0x21] }, "hé"],
+      [{ ct: BE16, body: [...be("hé"), 0x21] }, "hé"],
+      [{ ct: "text/plain; charset=utf-16", as: "text", body: [...le("hé"), 0x21] }, "hé"],
+      [{ ct: "text/plain", body: [...LE, ...le("hé"), 0x21] }, "hé"],
+      [{ ct: "text/plain", body: [...BE, ...be("hé"), 0x21] }, "hé"],
+      [{ ct: "text/plain", override: LE16, body: [...le("hé"), 0x21] }, "hé"],
+      [{ ct: LE16, body: [0x68] }, ""],
+      [{ ct: LE16, body: [...LE, 0x68] }, ""],
+      [{ ct: LE16, body: [[...le("h"), 0xe9], [0x00, 0x21]] }, "hé"],
+      [{ ct: "text/html; charset=utf-16le", as: "document", body: [...le("<p>hé"), 0x21] }, "hé"],
+      [{ ct: "text/xml; charset=utf-16be", as: "document", body: [...be("<a>hé</a>"), 0x21] }, "hé"],
+      // So is half a surrogate pair, but not one inside the text.
+      [{ ct: LE16, body: le("h👋").slice(0, -2) }, "h"],
+      [{ ct: BE16, body: be("h👋").slice(0, -1) }, "h"],
+      [{ ct: LE16, body: [...le("h👋").slice(0, -2), ...le("i")] }, "h�i"],
+      // Other encodings keep a U+FFFD for theirs.
+      [{ ct: "text/plain", body: [0x68, 0xc3] }, "h�"],
+      [{ ct: "text/plain; charset=shift_jis", body: [0x68, 0x82] }, "h�"],
+    ]);
+  });
+
+  test("XML without a mark or a charset is read as its declaration says", async () => {
+    const a = (decl: string) => latin1(`${decl}<a>${E}</a>`), text = (decl: string, e: string) => `${decl}<a>${e}</a>`;
+    await reads([
+      ...["text/xml", "application/xml", "Image/SVG+XML", "application/rss+xml", "text/xml; charset=nope", "notamime", undefined].flatMap((ct) => [
+        [{ ct, body: a(XML) }, text(XML, "Ã©")], [{ ct, as: "document", body: a(XML) }, "Ã©"],
+      ] as const),
+      [{ ct: "text/plain", override: "text/xml", body: a(XML) }, text(XML, "Ã©")],
+      [{ ct: "text/xml; charset=koi8-r", override: "text/xml; charset=nope", body: a(XML) }, text(XML, "Ã©")],
+      // Not XML, or not asked for as XML.
+      [{ ct: "text/plain", body: a(XML) }, text(XML, "é")],
+      [{ ct: "a/+xml", body: a(XML) }, text(XML, "é")],
+      [{ ct: "text/html", body: a(XML) }, text(XML, "é")],
+      [{ ct: "text/xml", override: "text/plain", body: a(XML) }, text(XML, "é")],
+      [{ ct: "text/xml", as: "text", body: a(XML) }, text(XML, "é")],
+      [{ ct: "text/xml", as: "json", body: latin1(`"${E}"`) }, "é"],
+      // How it can be written.
+      ...([
+        ["<?xml version='1.0' encoding='windows-1251'?>", "Г©"], ['<?xml encoding\n=\t"windows-1251" ?>', "Г©"], ['<?xml version="1.0" encoding="LATIN1">', "Ã©"],
+        ['<?xml encoding="utf-16"?>', "é"], ['<?xml encoding="nope"?>', "é"], ['<?xml encoding=" iso-8859-1 "?>', "é"], ["<?xml encoding=iso-8859-1?>", "é"], ['<?xml ENCODING="iso-8859-1"?>', "é"],
+        ['<?xml a="encoding" encoding="iso-8859-1"?>', "é"], [' <?xml encoding="iso-8859-1"?>', "é"], ['<?XML encoding="iso-8859-1"?>', "é"], ['<?xml a=">" encoding="iso-8859-1"?>', "é"],
+      ] as const).map(([decl, e]) => [{ ct: "text/xml", body: a(decl) }, text(decl, e)] as const),
+      // UTF-16 shows in the declaration's bytes.
+      [{ ct: "text/xml", body: le("<?xml?><a>é</a>") }, "<?xml?><a>é</a>"],
+      [{ ct: "text/xml", as: "document", body: be("<?xml version='1.0'?><a>é</a>") }, "é"],
+    ]);
+  });
+
+  test("text of XML waits for the whole declaration", async () => {
+    const code = "const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.onreadystatechange = () => log.push(x.readyState + ' ' + x.responseText); x.send();";
+    const stream = (...chunks: string[]) => run(code, async (h) => {
+      await h.deliver({ conn: "web/0", kind: "response", status: 200, headers: { "content-type": "text/xml" }, stream: true });
+      for (const c of chunks) await h.deliver({ conn: "web/0", kind: "chunk", body: { bytes: Buffer.from(c, "latin1").toString("base64") } });
+      await h.deliver({ conn: "web/0", kind: "end" });
+    });
+    const DECL = '<?xml encoding="iso-8859-1"?>';
+    expect(await stream("<?xml enc", 'oding="iso-8859-1"', "?><a>", E)).toEqual(["2 ", "3 ", "3 ", `3 ${DECL}<a>`, `3 ${DECL}<a>Ã©`, `4 ${DECL}<a>Ã©`]);
+    // Without one, it waits for 8 bytes.
+    expect(await stream("<a>", "b</a", ">")).toEqual(["2 ", "3 ", "3 ", "3 <a>b</a>", "4 <a>b</a>"]);
+    expect(await stream("<a/>", "")).toEqual(["2 ", "3 ", "4 <a/>"]);
+    // A mark settles it.
+    expect(await stream("\xef\xbb\xbf<?", "xml")).toEqual(["2 ", "3 <?", "3 <?xml", "4 <?xml"]);
+  });
+
+  test("an HTML document without a mark or a charset is read as its <meta> says", async () => {
+    const page = (html: string) => ({ ct: "text/html", as: "document", body: latin1(`${html}<p>${E}`) }) as const;
+    const found = [
+      META, "<META CHARSET=' latin1 '>", "<meta/charset=latin1 />", `<meta a=">" charset\n=\tlatin1>`, "<meta charset=nope><meta charset=latin1>", "<meta charset=x-user-defined>", "<meta charset=windows-1251 charset=latin1>", '<meta a="b"charset="iso&#45;8859-1">',
+      '<meta http-equiv="content-type" content="text/html; charset=iso-8859-1">', "<meta content='CHARSET = \"latin1\"' http-equiv=Content-Type>", "<meta http-equiv=content-type content='charset; charset=latin1;x'>", "<meta charset=latin1 http-equiv=content-type content='charset=windows-1251'>",
+      // Where it can stand.
+      `<!doctype html><html><head><title>x</title><script>"</scriptx>"</script >${META}`, `<body><div>${META}`, `<noscript>${META}</noscript>`, `<!-- > --!>${META}`, `<!-->${META}`, `<?x>${META}`, `</1>${META}`, `a < b <${META}`,
+      // After the head, it has 1024 characters.
+      `<body>${"x".repeat(1017)}${META}`, `<head><script>${"x".repeat(5000)}</script>${META}`,
+      // HTML can have an XML declaration, but its <meta> goes first.
+      '<?xml encoding="iso-8859-1"?>', `<?xml encoding="windows-1251"?>${META}`,
+    ];
+    const missed = [
+      "<meta charset=utf-8>" + META, "<meta charset=utf-16le>", "<meta charset=latin1/>", "<meta charset=latin1 charset=nope>", "<metax charset=latin1>", "</meta charset=latin1>", "<x a='" + META + "'>", '<meta content="charset=latin1">', '<meta http-equiv=refresh content="charset=latin1">',
+      "<meta http-equiv=content-type content=\"charset='latin1\">", "<meta http-equiv=content-type content='charset=;charset=latin1'>", "<meta charset='' http-equiv=content-type content='charset=latin1'>",
+      `<!--${META}-->`, `<!-- -- >${META}-->`, `<![CDATA[${META}]]>`, `<title>${META}</title>`, `<style>${META}</style>`, `<textarea>${META}</textarea>`, `<iframe>${META}</iframe>`, `<script><!--<script></script>${META}--></script>`,
+      `<body>${"x".repeat(1018)}${META}`,
+    ];
+    const got = await read([...found, ...missed].map(page));
+    // Some of these pages have other text before the "é".
+    expect([...found, ...missed].map((html, i) => [html, /Ã©$|é$/.exec(String(got[i]))?.[0]])).toEqual([...found.map((html) => [html, "Ã©"]), ...missed.map((html) => [html, "é"])]);
+  });
+
+  test("a <meta> counts only in an HTML document", async () => {
+    const body = latin1(`<html>${META.replace(">", "/>")}<p>${E}</p></html>`);
+    await reads([
+      [{ ct: "text/plain", as: "document", override: "text/html", body }, "Ã©"],
+      [{ ct: "text/html; charset=nope", as: "document", body }, "Ã©"],
+      [{ ct: "application/xhtml+xml", as: "document", body }, "é"],
+      ...(["", "text"] as const).map((as) => [{ ct: "text/html", as, body }, Buffer.from(body).toString()] as const),
+    ]);
+  });
+
+  test("a mark goes before overrideMimeType(), the header's charset, and what the text says", async () => {
+    const xml = (e: string) => `${XML}<a>${e}</a>`, html = (e: string) => `${META}<p>${e}</p>`;
+    const KOI = "ц╘", utf8 = (s: string) => [...Buffer.from(s)];
+    for (const [ct, make] of [["text/xml", xml], ["text/html", html]] as const) {
+      const as = "document", header = `${ct}; charset=windows-1251`, override = `${ct}; charset=koi8-r`;
+      await reads([
+        [{ ct: header, as, override, body: [...UTF8, ...utf8(make("é"))] }, "é"],
+        [{ ct: header, as, override, body: [...LE, ...le(make("é"))] }, "é"],
+        [{ ct, as, body: [...BE, ...be(make("é"))] }, "é"],
+        [{ ct: header, as, override, body: utf8(make("é")) }, KOI],
+        [{ ct: header, as, body: utf8(make("é")) }, "Г©"],
+        [{ ct: `${ct}; charset=utf-8`, as, body: utf8(make("é")) }, "é"],
+        // A charset that isn't one doesn't fall back to the header's.
+        [{ ct: header, as, override: `${ct}; charset=nope`, body: utf8(make("é")) }, "Ã©"],
+        [{ ct, as, body: utf8(make("é")) }, "Ã©"],
+      ]);
+    }
+  });
+
+  test("a <meta> in a later chunk changes the text from that chunk on", async () => {
+    const doc = (...chunks: string[]) => ({ ct: "text/html", as: "document", body: chunks.map(latin1) }) as const;
+    await reads([
+      [doc(`<title>${E}</title>`, `${META}<p>${E}`), "éÃ©"],
+      [doc(`<title>${E}</title><meta char`, `set=latin1><p>${E}`), "éÃ©"],
+      [doc(`<title>${E}</title><meta charset=latin1`, `><p>${E}`, E), "éÃ©Ã©"],
+      [doc(`<title>${E}</title><!-- <meta charset=latin1>`, `--><p>${E}`), "éé"],
+      [doc(`<body>${"x".repeat(1000)}`, `${"x".repeat(18)}${META}<p>${E}`), `${"x".repeat(1018)}é`],
+      [doc("<!do", `ctype html><title>${E}</title>${META}`), "Ã©"],
+      [doc('<?xml encoding="iso', `-8859-1"?><p>${E}`), "Ã©"],
+    ]);
+  });
+
+  test("an encoding browsers don't decode gives one U+FFFD", async () => {
+    await reads([
+      [{ ct: "text/plain; charset=iso-2022-kr", body: latin1("hello") }, "�"],
+      [{ ct: "text/plain; charset=iso-2022-kr", body: [latin1("hel"), latin1("lo")] }, "�"],
+      [{ ct: "text/plain; charset=iso-2022-kr", body: [] }, ""],
+      [{ ct: "text/xml", body: latin1('<?xml encoding="hz-gb-2312"?><a/>') }, "�"],
+      [{ ct: "text/html", as: "document", body: latin1("<meta charset=replacement>hello") }, "�"],
+    ]);
+  });
+
+  test("a page's changes to built-in prototypes don't reach the decoding", async () => {
+    const broken = `
+      const bad = () => { throw new Error('changed by the page'); };
+      for (const k of ['slice', 'indexOf', 'includes', 'match', 'matchAll', 'replace', 'split', 'trim', 'toLowerCase']) String.prototype[k] = bad;
+      for (const k of ['exec', 'test']) RegExp.prototype[k] = bad;
+      for (const k of ['includes', 'indexOf', 'find', 'some']) Array.prototype[k] = bad;
+      for (const k of ['set', 'subarray', 'indexOf', 'slice']) Uint8Array.prototype[k] = bad;
+      TextDecoder.prototype.decode = DOMParser.prototype.parseFromString = Document.prototype.querySelector = Element.prototype.getAttribute = bad;
+      Object.defineProperty(TextDecoder.prototype, 'encoding', { get: bad }); window.TextDecoder = window.DOMParser = bad;`;
+    const cases: [Read, string][] = [
+      [{ ct: "text/plain; charset=utf-16le", body: [...le("hé"), 0x21] }, "hé"],
+      [{ ct: "text/xml", body: latin1(`${XML}<a>${E}</a>`) }, `${XML}<a>Ã©</a>`],
+      [{ ct: "text/xml", as: "document", body: latin1(`${XML}<a>${E}</a>`) }, "Ã©"],
+      [{ ct: "text/html", as: "document", body: latin1(`<title>x</title><meta charset="iso&#45;8859-1"><p>${E}`) }, "xÃ©"],
+      [{ ct: "text/html", as: "document", body: [latin1("<script></script>"), latin1(`<meta http-equiv=content-type content="charset=latin1"><p>${E}`)] }, "Ã©"],
+    ];
+    expect(await read(cases.map(([c]) => c), broken)).toEqual(cases.map(([, e]) => e));
+  });
+});
+
 describe("events and states", () => {
   test("a response fires every state and progress event, with its length", async () => {
     const code = "const x = new XMLHttpRequest(); trace(x); x.open('GET', S + '/p'); x.send(); log.push('sent');";
@@ -155,7 +350,7 @@ describe("events and states", () => {
   test("a streamed response can be read while it loads, characters cut between chunks included", async () => {
     const code = "const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.onreadystatechange = () => log.push(x.readyState + ' ' + x.responseText); x.onprogress = (e) => log.push(e.loaded); x.send();";
     const log = await run(code, async (h) => {
-      await h.deliver({ conn: "web/0", kind: "response", status: 200, headers: {}, stream: true });
+      await h.deliver({ conn: "web/0", kind: "response", status: 200, headers: { "content-type": "text/plain" }, stream: true });
       await h.deliver({ conn: "web/0", kind: "chunk", body: { bytes: Buffer.from([0x61, 0x62, 0xc3]).toString("base64") } });
       await h.deliver({ conn: "web/0", kind: "chunk", body: { bytes: Buffer.from([0xa9]).toString("base64") } });
       await h.deliver({ conn: "web/0", kind: "end" });

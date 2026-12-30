@@ -2335,6 +2335,56 @@ let tearXhr: unknown;
 /** Response headers a script never reads through XMLHttpRequest (forbidden response-header names). */
 const HIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
 
+// The text of a body follows Chromium, as `browser()`'s XMLHttpRequest does (`hosts/browser/src/page/shim.js`).
+
+const MIME_ESSENCE = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/;
+/** A type `overrideMimeType()` takes: every parameter needs a value, and only spaces and tabs can stand around it. */
+const MEDIA_TYPE = /^[ \t]*[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+[ \t]*(;[ \t]*[\w!#$%&'*+.^`{|}~\x7f-]+[ \t]*=[ \t]*([\w!#$%&'*+.^`{|}~\x7f-]+|"(\\[^]|[^"\\])*")[ \t]*)*$/;
+/** The encoding in an XML declaration. Only the first `encoding` counts, even if it has no value. */
+const XML_ENCODING = /^<\?xml[^>]*?encoding(?:[^!-\x7f]*=[^!-\x7f]*(["'])([^\t\n\f\r >]*?)\1)?/;
+
+/** Encodings browsers know but don't decode: a whole body becomes one U+FFFD. TextDecoder refuses the names. */
+const REPLACEMENT = /^(csiso2022kr|hz-gb-2312|iso-2022-(cn(-ext)?|kr)|replacement)$/i;
+
+/** Whether a response is XML, as one with no type or a broken one is, and the charset it names. */
+function xhrMime(own: string | null, override: string | null): { xml: boolean; charset: string } {
+  const essence = (override ?? own ?? "").split(";")[0]!.trim().toLowerCase();
+  // Chromium finds no charset in an overriding type that starts with the word, and then keeps the response's own.
+  let charset = (override !== null && !/^charset/i.test(override) && /[\0- ;]charset[\0- ]*=[\0- "']*([^\0- "';]*)/i.exec(override)?.[1]) || "";
+  for (const p of (own ?? "").split(";").slice(1)) charset ||= /^\s*charset\s*=\s*"?([^"\s]+)/i.exec(p)?.[1] ?? "";
+  return { xml: !MIME_ESSENCE.test(essence) || /^(text|application)\/xml$|[^/]\+xml$/.test(essence), charset };
+}
+
+/** Decodes a body by its byte order mark, then by its charset, then by its XML declaration if it's `xml`, then as UTF-8. */
+function xhrText(body: ArrayBuffer, { xml, charset }: { xml: boolean; charset: string }): string {
+  const bytes = new Uint8Array(body);
+  const decode = (name: string, inText = false): string | null => {
+    if (REPLACEMENT.test(name)) return bytes.length === 0 ? "" : "\ufffd";
+    let d: TextDecoder;
+    try {
+      d = new TextDecoder(name as ConstructorParameters<typeof TextDecoder>[0]);
+    } catch {
+      return null;
+    }
+    const utf16 = d.encoding.startsWith("utf-16");
+    // A declaration that could be read so far isn't in UTF-16, whatever it says.
+    if (utf16 && inText) return decode("utf-8");
+    // Half a UTF-16 character at the end is dropped, where a flushed TextDecoder gives U+FFFD.
+    return d.decode(bytes, { stream: utf16 });
+  };
+  const [a, b, c] = bytes;
+  const mark = a === 0xef && b === 0xbb && c === 0xbf ? "utf-8" : a === 0xff && b === 0xfe ? "utf-16le" : a === 0xfe && b === 0xff ? "utf-16be" : "";
+  let text = decode(mark || charset);
+  if (text === null && xml && bytes.length >= 8) {
+    const start = new TextDecoder("latin1").decode(bytes.subarray(0, bytes.indexOf(0x3e) + 1));
+    const declared = XML_ENCODING.exec(start)?.[2];
+    if (declared !== undefined) text = decode(declared, true);
+    else if (/^<\0\?\0x\0/.test(start)) text = decode("utf-16le");
+    else if (/^\0<\0\?\0x/.test(start)) text = decode("utf-16be");
+  }
+  return text ?? decode("utf-8")!;
+}
+
 function makeXhr(): unknown {
   const UNSENT = 0;
   const OPENED = 1;
@@ -2358,7 +2408,6 @@ function makeXhr(): unknown {
     responseURL = "";
     responseType: "" | "text" | "json" | "arraybuffer" | "blob" = "";
     response: unknown = "";
-    responseText = "";
     timeout = 0;
     withCredentials = false;
     readonly upload = new EventTarget();
@@ -2372,9 +2421,11 @@ function makeXhr(): unknown {
     onprogress: ((ev: Event) => unknown) | null = null;
     private method = "GET";
     private url = "";
-    private readonly requestHeaders = new Headers();
+    private requestHeaders = new Headers();
     private responseHeaders: Headers | null = null;
+    private text = "";
     private controller: AbortController | null = null;
+    private override: string | null = null;
 
     constructor() {
       super();
@@ -2382,8 +2433,32 @@ function makeXhr(): unknown {
       watched(c, "unhooked-traffic", "new XMLHttpRequest()");
     }
 
+    get responseText(): string {
+      if (this.responseType !== "" && this.responseType !== "text") {
+        throw new DOMException(
+          `The value is only accessible if the object's 'responseType' is '' or 'text' (was '${this.responseType}').`,
+          "InvalidStateError",
+        );
+      }
+      return this.text;
+    }
+
+    private clearResponse(): void {
+      this.status = 0;
+      this.statusText = "";
+      this.responseURL = "";
+      this.responseHeaders = null;
+      this.text = "";
+      this.response = this.responseType === "" || this.responseType === "text" ? "" : null;
+    }
+
     open(method: string, url: string | URL, async = true): void {
       if (async === false) throw new DOMException("synchronous XMLHttpRequest isn't supported under tear", "InvalidAccessError");
+      const prev = this.controller;
+      this.controller = null;
+      prev?.abort(new DOMException("The operation was aborted.", "AbortError"));
+      this.clearResponse();
+      this.requestHeaders = new Headers();
       this.method = method.toUpperCase();
       this.url = String(url);
       this.readyState = OPENED;
@@ -2410,7 +2485,11 @@ function makeXhr(): unknown {
       return out;
     }
 
-    overrideMimeType(_mime: string): void {}
+    overrideMimeType(mime: string): void {
+      if (this.readyState >= LOADING) throw new DOMException("overrideMimeType once the response is loading", "InvalidStateError");
+      const type = String(mime);
+      this.override = MEDIA_TYPE.test(type) ? type : "application/octet-stream";
+    }
 
     send(body?: RequestInit["body"]): void {
       if (this.readyState !== OPENED) throw new DOMException("send before open", "InvalidStateError");
@@ -2428,8 +2507,8 @@ function makeXhr(): unknown {
       const onError = (err: unknown): void => {
         if (this.controller !== controller) return;
         this.controller = null;
+        this.clearResponse();
         this.readyState = DONE;
-        this.status = 0;
         this.fire("readystatechange");
         this.fire(err instanceof DOMException && err.name === "AbortError" ? "abort" : "error");
         this.fire("loadend");
@@ -2455,8 +2534,12 @@ function makeXhr(): unknown {
           return;
         }
         if (this.controller !== controller) return;
-        const text = new TextDecoder().decode(buf);
-        this.responseText = this.responseType === "" || this.responseType === "text" ? text : "";
+        const isText = this.responseType === "" || this.responseType === "text";
+        const mime = xhrMime(res.headers.get("content-type"), this.override);
+        // JSON is always UTF-8, and `"text"` takes no notice of an XML declaration.
+        const text = isText ? xhrText(buf, { ...mime, xml: mime.xml && this.responseType === "" }) : new TextDecoder().decode(buf);
+        this.controller = null;
+        this.text = isText ? text : "";
         this.response =
           this.responseType === "json"
             ? safeJson(text)
@@ -2475,15 +2558,19 @@ function makeXhr(): unknown {
 
     abort(): void {
       const c = this.controller;
-      if (c === null) return;
-      this.controller = null;
-      c.abort(new DOMException("The operation was aborted.", "AbortError"));
-      this.readyState = DONE;
-      this.status = 0;
-      this.fire("readystatechange");
-      this.fire("abort");
-      this.fire("loadend");
-      this.readyState = UNSENT;
+      if (c !== null) {
+        this.controller = null;
+        c.abort(new DOMException("The operation was aborted.", "AbortError"));
+        this.clearResponse();
+        this.readyState = DONE;
+        this.fire("readystatechange");
+        this.fire("abort");
+        this.fire("loadend");
+        this.readyState = UNSENT;
+      } else if (this.readyState === DONE) {
+        this.clearResponse();
+        this.readyState = UNSENT;
+      }
     }
 
     private fire(type: string): void {

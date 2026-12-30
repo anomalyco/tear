@@ -33,6 +33,10 @@
   const rawStrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
   const RealTextDecoder = W.TextDecoder, RealUint8Array = W.Uint8Array;
   const rawDecode = Function.prototype.call.bind(RealTextDecoder.prototype.decode);
+  const rawEncoding = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(RealTextDecoder.prototype, "encoding").get);
+  const rawSetBytes = Function.prototype.call.bind(RealUint8Array.prototype.set);
+  const RealDOMParser = W.DOMParser, rawParse = Function.prototype.call.bind(RealDOMParser.prototype.parseFromString);
+  const rawQuery = Function.prototype.call.bind(Document.prototype.querySelector), rawGetAttribute = Function.prototype.call.bind(Element.prototype.getAttribute);
   const rawEtAdd = EventTarget.prototype.addEventListener, rawEtRem = EventTarget.prototype.removeEventListener;
   const reTest = (re, s) => rawReExec(re, s) !== null;
   const reMatchAll = (re, s) => {
@@ -2104,12 +2108,91 @@
     let more = true;
     return reReplace(CHARSET, type, (m) => (more &&= m[2] !== "") ? m[1] + "UTF-8" : m[0]);
   };
-  // A byte order mark overrides the declared charset, as in Chromium.
-  const decoderOf = (charset, bytes) => {
-    const mark = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? "utf-8"
-      : bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
-      : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : charset;
-    try { return new RealTextDecoder(mark); } catch { return new RealTextDecoder(); }
+  const XML_TYPE = /^(text|application)\/xml$|[^/]\+xml$/;
+  // Browsers know these encodings but don't decode them: a whole body becomes one U+FFFD. TextDecoder refuses the names.
+  const REPLACEMENT = /^[\t\n\f\r ]*(csiso2022kr|hz-gb-2312|iso-2022-(cn(-ext)?|kr)|replacement)[\t\n\f\r ]*$/i;
+  /** Decodes chunks in the encoding of that name, or null if there's none. With `inText`, the text itself named it, so it can't be UTF-16. */
+  const decoderOf = (name, inText = false) => {
+    if (reTest(REPLACEMENT, name)) { let read = false; return (bytes) => read || !bytes?.length ? "" : (read = true, "\ufffd"); }
+    let d;
+    try { d = new RealTextDecoder(name); } catch { return null; }
+    const utf16 = reTest(/^utf-16/, rawEncoding(d));
+    if (utf16 && inText) return decoderOf("utf-8");
+    // Chromium drops half a UTF-16 character at the end, where a flushed TextDecoder gives U+FFFD.
+    return (bytes, ended) => rawDecode(d, bytes, { stream: utf16 || !ended });
+  };
+  /** The encoding of a byte order mark, which overrides every other one. */
+  const markOf = (b) => b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? "utf-8" : b[0] === 0xff && b[1] === 0xfe ? "utf-16le" : b[0] === 0xfe && b[1] === 0xff ? "utf-16be" : "";
+  // One character for each byte, to look for markup in.
+  const latin1 = (bytes) => rawDecode(new RealTextDecoder("latin1"), bytes);
+  // The encoding in an XML declaration, which HTML can have too. Only the first `encoding` counts, even if it has no value.
+  const XML_ENCODING = /^<\?xml(?=[^>]*>)[^>]*?encoding(?:[^!-\x7f]*=[^!-\x7f]*(["'])([^\t\n\f\r >]*?)\1)?/;
+
+  // The pieces of HTML a `<meta>` is looked for in. A chunk can end inside any of them, and then none of these match.
+  const HTML_TEXT = /[^<]*/y;
+  const HTML_TOKEN = /<(?![a-z!/?]|$)|<!--(?:-?>|[^]*?--!?>)|<(?:!(?!--)|\?|\/[^a-z>])[^>]*>|<\/>|<(\/?)([a-z][^\t\n\f\r />]*)/iy;
+  const HTML_ATTR = /[\t\n\f\r /]*(?:(>)|([^\t\n\f\r />][^\t\n\f\r />=]*)(?=[\t\n\f\r />=])(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|(?![\t\n\f\r "'])([^\t\n\f\r >]*))|(?![\t\n\f\r ]*=)))/y;
+  const RAW_MARK = /<!--(-*>)?|-->|<(\/?)([a-z]+)(?=[\t\n\f\r />])/gi;
+  const RAW_TAG = /^(iframe|noembed|noframes|script|style|textarea|title|xmp)$/;
+  const HEAD_TAG = /^(base|link|meta|noscript|object|script|style|title)$/;
+  const META_CHARSET = /charset[\0- ]*=[\0- ]*(?:"([^"]*)"|'([^']*)'|([^\0- "';]*))/i;
+  /** Where the end tag of the `tag` element whose text starts at `at` is, or -1. */
+  const rawTextEnd = (s, at, tag) => {
+    // Inside `<!--` in a script, `<script>` opens one that `</script>` closes first.
+    let comment = false, nested = false;
+    RAW_MARK.lastIndex = at;
+    for (let m; (m = rawReExec(RAW_MARK, s)) !== null;) {
+      if (m[3] === undefined) { comment = m[0] !== "-->" && m[1] === undefined; nested &&= comment; }
+      else if (rawStrLower(m[3]) !== tag) continue;
+      else if (m[2] === "") nested = comment && tag === "script";
+      else if (nested) nested = false;
+      else return m.index;
+    }
+    return -1;
+  };
+  /** The encoding a `<meta>` names. */
+  const metaCharset = (attrs) => {
+    let charset, content = "", pragma = false;
+    for (let i = 0; i < attrs.length; i++) {
+      const a = attrs[i], name = rawStrLower(a[2]);
+      let value = a[3] ?? a[4] ?? a[5] ?? "";
+      if (rawStrIncludes(value, "&")) value = rawGetAttribute(rawQuery(rawParse(new RealDOMParser(), "<p " + a[0] + ">", "text/html"), "p"), name);
+      if (name === "charset") charset = value;
+      else if (name === "http-equiv") pragma ||= rawStrLower(value) === "content-type";
+      else if (name === "content") { const m = rawReExec(META_CHARSET, value); content = m === null ? "" : m[1] ?? m[2] ?? m[3]; }
+    }
+    const name = charset ?? (pragma ? content : "");
+    return reTest(/^[\t\n\f\r ]*x-user-defined[\t\n\f\r ]*$/i, name) ? "windows-1252" : name;
+  };
+  /**
+   * Looks for a `<meta>` that names an encoding where Chromium does: all through the head, and after it in the first 1024 characters.
+   * Takes the page in chunks, and gives the decoder, null if there's none, or undefined until it knows.
+   */
+  const metaScanner = () => {
+    let s = "", at = 0, past = 0, head = true, raw = "";
+    const next = (re) => { re.lastIndex = at; const m = rawReExec(re, s); if (m !== null) at = re.lastIndex; return m; };
+    return (chunk) => {
+      s = rawStrSlice(s, at) + chunk; past += at; at = 0;
+      for (;;) {
+        if (raw === "") next(HTML_TEXT);
+        else { const end = rawTextEnd(s, at, raw); if (end >= 0) { at = end; raw = ""; } }
+        if (!head && past + (raw === "" ? at : s.length) >= 1024) return null;
+        const start = at, attrs = [], token = raw === "" ? next(HTML_TOKEN) : null;
+        if (token === null) return undefined;
+        if (token[2] === undefined) continue;
+        let a;
+        while ((a = next(HTML_ATTR)) !== null && a[1] === undefined) attrs[attrs.length] = a;
+        if (a === null) { at = start; return undefined; }
+        const tag = rawStrLower(token[2]), opens = token[1] === "";
+        if (opens && tag === "plaintext") return null;
+        if (opens && tag === "meta") {
+          const found = decoderOf(metaCharset(attrs), true);
+          if (found !== null) return found;
+        }
+        if (opens && reTest(RAW_TAG, tag)) raw = tag;
+        if (!reTest(HEAD_TAG, tag) && !(opens && (tag === "html" || tag === "head"))) head = false;
+      }
+    };
   };
   /** The content type and size of a request body, as `[type, bytes]`; a type is only sent if the page set none. */
   const bodyInfo = (body) => {
@@ -2193,7 +2276,7 @@
     }
     _clear() {
       this.status = 0; this.statusText = ""; this.responseURL = ""; this._rh = new RealHeaders();
-      this._chunks = []; this._loaded = 0; this._total = 0; this._text = ""; this._dec = null; this._memo = null;
+      this._chunks = []; this._loaded = 0; this._total = 0; this._text = ""; this._dec = null; this._meta = null; this._memo = null;
     }
     /** Forgets the request in flight; with a `reason`, its peer is told. */
     _drop(reason) {
@@ -2244,21 +2327,19 @@
       return this._memo;
     }
     _bytes() {
-      const all = new Uint8Array(this._loaded); let off = 0;
-      for (const c of this._chunks) { all.set(c, off); off += c.length; }
+      const all = new RealUint8Array(this._loaded);
+      for (let i = 0, off = 0; i < this._chunks.length; off += this._chunks[i++].length) rawSetBytes(all, this._chunks[i], off);
       return all;
     }
     _document() {
       if (this.readyState !== 4 || this._loaded === 0) return null;
       if (this._memo === null) {
-        const { essence, charset } = this._mime(), html = essence === "text/html";
+        const { essence } = this._mime(), html = essence === "text/html";
         // Without a type, `responseXML` is for XML only.
-        if (html ? this._type === "" : !reTest(/^(text|application)\/xml$|\+xml$/, essence)) return null;
-        const bytes = this._bytes();
-        const text = decoderOf(charset, bytes).decode(bytes);
-        const as = html || ["text/xml", "application/xhtml+xml", "image/svg+xml"].includes(essence) ? essence : "application/xml";
-        const doc = new DOMParser().parseFromString(text, as);
-        this._memo = { doc: !html && doc.querySelector("parsererror") !== null ? null : doc };
+        if (html ? this._type === "" : !reTest(XML_TYPE, essence)) return null;
+        const as = html || reTest(/^(text\/xml|application\/xhtml\+xml|image\/svg\+xml)$/, essence) ? essence : "application/xml";
+        const doc = rawParse(new RealDOMParser(), this._text, as);
+        this._memo = { doc: !html && rawQuery(doc, "parsererror") !== null ? null : doc };
       }
       return this._memo.doc;
     }
@@ -2365,17 +2446,35 @@
       if (whole) this._end(req);
     }
     _decode(ended, bytes) {
-      if (this._type !== "" && this._type !== "text") return;
+      if (this._type !== "" && this._type !== "text" && this._type !== "document") return;
       if (this._dec === null) {
         // Chromium waits for 3 bytes before decoding, so a mark split over chunks is seen.
         if (!ended && this._loaded < 3) return;
-        bytes = this._bytes(); this._dec = decoderOf(this._mime().charset, bytes);
+        bytes = this._bytes();
+        const { essence, charset } = this._mime();
+        this._dec = decoderOf(markOf(bytes) || charset);
+        if (this._dec === null) {
+          // Without a mark or a charset, XML and HTML name their own. Chromium waits for the whole declaration too.
+          const html = this._type === "document" && essence === "text/html", named = html || (this._type !== "text" && reTest(XML_TYPE, essence));
+          const start = named && this._loaded >= 8 ? latin1(bytes) : "";
+          if (named && !ended && (start === "" || reTest(/^<\?xml[^>]*$/, start))) return;
+          const declared = rawReExec(XML_ENCODING, start);
+          this._dec = (declared !== null && declared[2] !== undefined && decoderOf(declared[2], true))
+            || decoderOf(reTest(/^<\0\?\0x\0/, start) ? "utf-16le" : reTest(/^\0<\0\?\0x/, start) ? "utf-16be" : "utf-8");
+          if (html) this._meta = metaScanner();
+        }
       }
-      this._text += this._dec.decode(bytes, { stream: !ended });
+      if (this._meta !== null && bytes !== undefined) {
+        const found = this._meta(latin1(bytes));
+        if (found !== undefined) this._meta = null;
+        // What came before the chunk with the `<meta>` stays as it was read, as in Chromium.
+        if (found) this._dec = found;
+      }
+      this._text += this._dec(bytes, ended);
     }
     _data(req, bytes) {
       if (this._req !== req || bytes.length === 0) return;
-      this._chunks.push(bytes); this._loaded += bytes.length; this.readyState = 3;
+      this._chunks[this._chunks.length] = bytes; this._loaded += bytes.length; this.readyState = 3;
       this._decode(false, bytes);
       this._state(3);
       if (this._req === req) this._progress("progress");
