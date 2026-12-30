@@ -29,7 +29,10 @@ async function withChannelEnv<T>(
   }
 }
 
-async function openCapturedAddrChannel(addr: string): Promise<{
+async function openCapturedAddrChannel(
+  addr: string,
+  envKey: "TEAR_CHANNEL_ADDR" | "TEAR_SOCKET" = "TEAR_CHANNEL_ADDR",
+): Promise<{
   channel: Awaited<ReturnType<typeof openChannel>>;
   socket: Socket;
 }> {
@@ -40,8 +43,8 @@ async function openCapturedAddrChannel(addr: string): Promise<{
     return origSetNoDelay.call(this, noDelay);
   };
   try {
-    const channel = await withChannelEnv({ TEAR_CHANNEL_ADDR: addr }, () => openChannel());
-    if (captured === undefined) throw new Error("expected TEAR_CHANNEL_ADDR to open a TCP socket");
+    const channel = await withChannelEnv({ [envKey]: addr }, () => openChannel());
+    if (captured === undefined) throw new Error(`expected ${envKey} to open a TCP socket`);
     return { channel, socket: captured };
   } finally {
     Socket.prototype.setNoDelay = origSetNoDelay;
@@ -411,4 +414,107 @@ describe("TEAR_CHANNEL_ADDR socket error handling (#510)", () => {
       srv.close();
     }
   });
+
+  for (const envKey of ["TEAR_CHANNEL_ADDR", "TEAR_SOCKET"] as const) {
+    test(`${envKey} done() is idempotent when called twice after a flush timeout`, async () => {
+      const peers: Socket[] = [];
+      const srv = createServer({ pauseOnConnect: true }, (sock) => {
+        sock.on("error", () => {});
+        peers.push(sock);
+      });
+      await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+      const { port } = srv.address() as AddressInfo;
+      try {
+        const channel = await withChannelEnv({ [envKey]: `127.0.0.1:${port}` }, () => openChannel());
+        // Fill socket buffers with 16 MiB so socket.end() hits the 1s flush timeout and destroys.
+        const chunk = "x".repeat(256 * 1024);
+        for (let i = 0; i < 64; i++) channel.write(chunk);
+
+        await channel.done();
+        await new Promise((res) => setTimeout(res, 30));
+        // A second done() (e.g. from a finally block) must resolve cleanly, not reject with
+        // ECANCELED / Socket is closed left in socket.errored by the timeout's destroy().
+        await expect(Promise.resolve(channel.done())).resolves.toBeUndefined();
+      } finally {
+        for (const p of peers) p.destroy();
+        srv.close();
+      }
+    });
+
+    test(`${envKey} repeated done() on a closed socket does not accumulate listeners or warn`, async () => {
+      const peers: Socket[] = [];
+      const srv = createServer({ allowHalfOpen: true }, (sock) => {
+        sock.on("error", () => {});
+        peers.push(sock);
+      });
+      await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+      const { port } = srv.address() as AddressInfo;
+      const warnings: string[] = [];
+      const onWarning = (w: Error) => {
+        warnings.push(`${w.name}: ${w.message}`);
+      };
+      process.on("warning", onWarning);
+      try {
+        const { channel, socket } = await openCapturedAddrChannel(`127.0.0.1:${port}`, envKey);
+        await channel.done();
+        await new Promise((res) => setTimeout(res, 20));
+        const errorListenersAfterFirst = socket.listenerCount("error");
+        const closeListenersAfterFirst = socket.listenerCount("close");
+
+        for (let i = 0; i < 15; i++) {
+          await channel.done();
+        }
+
+        expect(socket.listenerCount("error")).toBeLessThanOrEqual(errorListenersAfterFirst);
+        expect(socket.listenerCount("close")).toBeLessThanOrEqual(closeListenersAfterFirst);
+        expect(warnings.filter((w) => w.includes("MaxListenersExceededWarning"))).toEqual([]);
+      } finally {
+        process.off("warning", onWarning);
+        for (const p of peers) p.destroy();
+        srv.close();
+      }
+    });
+
+    test(`${envKey} done() rejects once on non-hangup error and resolves on subsequent calls`, async () => {
+      const peers: Socket[] = [];
+      const srv = createServer({ allowHalfOpen: true }, (sock) => {
+        sock.on("error", () => {});
+        peers.push(sock);
+      });
+      await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+      const { port } = srv.address() as AddressInfo;
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        // Sequential: first rejects, second (e.g. finally) resolves without re-rejecting.
+        const firstRun = await openCapturedAddrChannel(`127.0.0.1:${port}`, envKey);
+        firstRun.socket.destroy(errnoError("ETIMEDOUT"));
+        await expect(firstRun.channel.done()).rejects.toThrow("read ETIMEDOUT");
+        await expect(Promise.resolve(firstRun.channel.done())).resolves.toBeUndefined();
+
+        // Concurrent: first rejects, second waits for the same flush and resolves cleanly.
+        const secondRun = await openCapturedAddrChannel(`127.0.0.1:${port}`, envKey);
+        secondRun.socket.destroy(errnoError("EIO"));
+        const [r1, r2] = await Promise.allSettled([
+          Promise.resolve(secondRun.channel.done()),
+          Promise.resolve(secondRun.channel.done()),
+        ]);
+        expect(r1.status).toBe("rejected");
+        if (r1.status === "rejected") {
+          expect(String(r1.reason)).toContain("read EIO");
+        }
+        expect(r2).toEqual({ status: "fulfilled", value: undefined });
+
+        await new Promise((res) => setTimeout(res, 30));
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+        for (const p of peers) p.destroy();
+        srv.close();
+      }
+    });
+  }
 });

@@ -150,6 +150,28 @@ function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Pr
   });
 }
 
+/**
+ * Makes a channel flush/close idempotent: the first call runs `start` and observes its result
+ * (including any rejection); later calls wait for the same flush to settle and resolve without
+ * re-entering `flushSocketEnd`, attaching duplicate listeners, or re-rejecting an error that
+ * has already been reported.
+ */
+function memoizeFlush(start: () => Promise<void>): () => Promise<void> {
+  let first: Promise<void> | undefined;
+  let settled: Promise<void> | undefined;
+  return () => {
+    if (first === undefined) {
+      first = start();
+      return first;
+    }
+    settled ??= first.then(
+      () => {},
+      () => {},
+    );
+    return settled;
+  };
+}
+
 /** Internal dial helper that also exposes a bounded async flush for `serveChannel`. */
 async function dialInternal(
   target: string,
@@ -176,6 +198,10 @@ async function dialInternal(
   if (token) hello["token"] = token;
   socket.write(JSON.stringify(hello) + "\n");
   const rl = createInterface({ input: socket, crlfDelay: Infinity });
+  const flushClose = memoizeFlush(() => {
+    rl.close();
+    return flushSocketEnd(socket);
+  });
   return {
     lines: rl,
     write: (frame) => {
@@ -185,10 +211,7 @@ async function dialInternal(
       rl.close();
       socket.end();
     },
-    flushClose: () => {
-      rl.close();
-      return flushSocketEnd(socket);
-    },
+    flushClose,
   };
 }
 
@@ -409,19 +432,19 @@ export async function openChannel(): Promise<Channel> {
     write = (frame) => {
       socket.write(frame);
     };
-    done = () => {
+    done = memoizeFlush(() => {
       if (socketError !== undefined) {
         if (!socket.destroyed) socket.destroy();
         if (!errorReported) {
           errorReported = true;
           return Promise.reject(socketError);
         }
-        return;
+        return Promise.resolve();
       }
       socket.off("error", onSocketError);
       finish();
       return flushSocketEnd(socket);
-    };
+    });
     preemptClose = true;
     preemptDelayMs = DEFAULT_CHANNEL_PREEMPT_DELAY_MS;
   } else if (socketPath) {
