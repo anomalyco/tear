@@ -268,4 +268,147 @@ describe("TEAR_CHANNEL_ADDR socket error handling (#510)", () => {
       expect(stderr).toBe("");
     });
   }
+
+  test("real peer RST followed by write() and done() exits 0 without unhandled ECONNRESET", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tear-addr-rst-"));
+    const channelUrl = pathToFileURL(join(import.meta.dir, "..", "src", "channel.ts")).href;
+    const scriptPath = join(dir, "rst-write-done.ts");
+    const peers: Socket[] = [];
+    const srv = createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on("error", () => {});
+      peers.push(sock);
+      sock.setEncoding("utf8");
+      sock.write("go\n");
+      let buf = "";
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        if (buf.includes("ready\n")) {
+          sock.resetAndDestroy();
+        }
+      });
+    });
+    try {
+      writeFileSync(
+        scriptPath,
+        [
+          `import { openChannel } from ${JSON.stringify(channelUrl)};`,
+          `const ch = await openChannel();`,
+          `const iter = ch.lines[Symbol.asyncIterator]();`,
+          `await iter.next();`,
+          `ch.write("ready\\n");`,
+          // Wait synchronously so the peer's real TCP RST lands before write() + done().
+          `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);`,
+          `ch.write("final\\n");`,
+          `await ch.done();`,
+          // Drain ticks so any unhandled trailing socket error would crash the child.
+          `await new Promise((r) => setTimeout(r, 50));`,
+        ].join("\n"),
+      );
+      await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+      const { port } = srv.address() as AddressInfo;
+
+      const env: Record<string, string | undefined> = { ...process.env };
+      delete env["TEAR_CHANNEL_FDS"];
+      delete env["TEAR_CHANNEL_ADDR"];
+      delete env["TEAR_SOCKET"];
+      delete env["TEAR_SOCKET_TOKEN"];
+      env["TEAR_CHANNEL_ADDR"] = `127.0.0.1:${port}`;
+
+      const proc = Bun.spawn(["bun", scriptPath], {
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    } finally {
+      for (const p of peers) p.destroy();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("socket.destroy(ECONNRESET) immediately before done() resolves cleanly without unhandled error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tear-addr-destroy-reset-"));
+    const channelUrl = pathToFileURL(join(import.meta.dir, "..", "src", "channel.ts")).href;
+    const scriptPath = join(dir, "destroy-reset-done.ts");
+    const peers: Socket[] = [];
+    const srv = createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on("error", () => {});
+      peers.push(sock);
+    });
+    try {
+      writeFileSync(
+        scriptPath,
+        [
+          `import { Socket } from "node:net";`,
+          `import { openChannel } from ${JSON.stringify(channelUrl)};`,
+          `let sock: Socket | undefined;`,
+          `const origSetNoDelay = Socket.prototype.setNoDelay;`,
+          `Socket.prototype.setNoDelay = function (this: Socket, noDelay?: boolean) {`,
+          `  if (sock === undefined) sock = this;`,
+          `  return origSetNoDelay.call(this, noDelay);`,
+          `};`,
+          `const ch = await openChannel();`,
+          `Socket.prototype.setNoDelay = origSetNoDelay;`,
+          `sock!.destroy(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));`,
+          `await ch.done();`,
+          `await new Promise((r) => setTimeout(r, 50));`,
+        ].join("\n"),
+      );
+      await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+      const { port } = srv.address() as AddressInfo;
+
+      const env: Record<string, string | undefined> = { ...process.env };
+      delete env["TEAR_CHANNEL_FDS"];
+      delete env["TEAR_CHANNEL_ADDR"];
+      delete env["TEAR_SOCKET"];
+      delete env["TEAR_SOCKET_TOKEN"];
+      env["TEAR_CHANNEL_ADDR"] = `127.0.0.1:${port}`;
+
+      const proc = Bun.spawn(["bun", scriptPath], {
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    } finally {
+      for (const p of peers) p.destroy();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("socket.destroy(ETIMEDOUT) immediately before done() rejects done() without unhandled error", async () => {
+    const peers: Socket[] = [];
+    const srv = createServer({ allowHalfOpen: true }, (sock) => {
+      sock.on("error", () => {});
+      peers.push(sock);
+    });
+    await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+    const { port } = srv.address() as AddressInfo;
+    try {
+      const { channel, socket } = await openCapturedAddrChannel(`127.0.0.1:${port}`);
+      socket.destroy(errnoError("ETIMEDOUT"));
+      await expect(channel.done()).rejects.toThrow("read ETIMEDOUT");
+      // Drain ticks to ensure the queued error event does not surface as uncaught.
+      await new Promise((res) => setTimeout(res, 30));
+    } finally {
+      for (const p of peers) p.destroy();
+      srv.close();
+    }
+  });
 });

@@ -88,17 +88,30 @@ function isPeerHangupError(err: Error): boolean {
  */
 function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    if (socket.destroyed || socket.writableEnded) {
-      resolve();
-      return;
-    }
     let settled = false;
     let timedOut = false;
+    let reportedError: Error | undefined;
     let timer: ReturnType<typeof raw.setTimeout> | undefined;
     const onTrailingError = (err: Error) => {
-      if (timedOut || isPeerHangupError(err)) return;
+      if (timedOut || isPeerHangupError(err) || err === reportedError) return;
       throw err;
     };
+    const attachTrailingError = () => {
+      socket.on("error", onTrailingError);
+      socket.once("close", () => socket.off("error", onTrailingError));
+    };
+    const nonHangupError = (err: Error | null | undefined): Error | undefined => {
+      if (err == null || isPeerHangupError(err)) return undefined;
+      return err;
+    };
+    if (socket.destroyed || socket.writableEnded) {
+      const err = nonHangupError(socket.errored);
+      reportedError = err;
+      attachTrailingError();
+      if (err !== undefined) reject(err);
+      else resolve();
+      return;
+    }
     const finish = (err?: Error, closed = false) => {
       if (settled) return;
       settled = true;
@@ -106,11 +119,12 @@ function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Pr
         raw.clearTimeout(timer);
         timer = undefined;
       }
-      if (!closed && !socket.destroyed) {
-        // Absorb only expected peer hang-ups (or errors after our own timeout destroy) during
-        // teardown; let any other unexpected socket error surface rather than swallowing it.
-        socket.on("error", onTrailingError);
-        socket.once("close", () => socket.off("error", onTrailingError));
+      reportedError = err;
+      if (!closed) {
+        // Absorb only expected peer hang-ups (or errors after our own timeout destroy, or an
+        // error already rejected through `done()`) until `close` is actually emitted; let any
+        // other unexpected socket error surface rather than swallowing it.
+        attachTrailingError();
       }
       socket.off("error", onError);
       socket.off("close", onClose);
@@ -118,11 +132,10 @@ function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Pr
       else resolve();
     };
     const onError = (err: Error) => {
-      if (isPeerHangupError(err)) finish();
-      else finish(err);
+      finish(nonHangupError(err));
     };
     const onClose = () => {
-      finish(undefined, true);
+      finish(nonHangupError(socket.errored), true);
     };
     timer = raw.setTimeout(() => {
       timedOut = true;
@@ -131,7 +144,9 @@ function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Pr
     }, timeoutMs);
     socket.once("error", onError);
     socket.once("close", onClose);
-    socket.end(() => finish());
+    socket.end((err?: Error | null) => {
+      finish(nonHangupError(err) ?? nonHangupError(socket.errored));
+    });
   });
 }
 
