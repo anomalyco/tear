@@ -201,6 +201,9 @@ impl SystemHosts {
     pub fn with_timeouts(mut self, call: Duration, open: Duration) -> Self {
         self.call_timeout = call;
         self.open_timeout = open;
+        for host in &mut self.hosts {
+            host.link.set_call_timeout(call);
+        }
         if let Some(driver) = self.driver.as_mut() {
             driver.set_call_timeout(call);
         }

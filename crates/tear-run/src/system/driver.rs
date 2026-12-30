@@ -45,11 +45,13 @@ impl DriverProcess {
     #[must_use]
     pub fn with_call_timeout(mut self, d: Duration) -> Self {
         self.call_timeout = d;
+        self.link.set_call_timeout(d);
         self
     }
 
     pub fn set_call_timeout(&mut self, d: Duration) {
         self.call_timeout = d;
+        self.link.set_call_timeout(d);
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
