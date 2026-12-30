@@ -67,7 +67,7 @@ A host that never shows up ends the run with `no host dialed 127.0.0.1:37421 wit
 | `[::1]:9000` | A loopback TCP listener on `[::1]`, bound as written | `TEAR_SOCKET=[::1]:9000`, with the printed `TEAR_SOCKET_TOKEN` |
 | `127.0.0.1:0` | A loopback TCP listener on a free port | The bare `127.0.0.1:PORT` tear prints, with the printed `TEAR_SOCKET_TOKEN` |
 
-A value is a path, never an address, when it has a path separator or starts with `.` or `~`: `/tmp/tear:1` is a socket file named `tear:1`. Only a value with no path in it is read as `HOST:PORT`, and the `tcp://` prefix is accepted on the way out but never printed.
+Unless prefixed with `tcp://`, a value is a path, never an address, when it has a path separator (`/` or `\`), starts with `.` or `~`, or starts with a Windows drive prefix (such as `D:`): `/tmp/tear:1` and `D:\tmp\tear:1` are socket paths, not `HOST:PORT`. Only a value with no path in it is read as `HOST:PORT`, and the `tcp://` prefix is accepted on the way out but never printed.
 
 TCP listening is **loopback only**: `127.0.0.1`, `localhost` and `[::1]` are accepted, and `0.0.0.0`, `::`, any other address or any other name is refused before binding. A path is bound as the path it names. Loopback keeps the listener off the network; the token keeps it from anything else on the machine, so reach a device through a reverse forward (`adb reverse`) rather than listening on a network. tear sets `TCP_NODELAY` on an accepted connection before it reads the hello, so a request and its reply aren't held back by Nagle's algorithm, and it binds the resolved literal rather than the name, so DNS can't move the listener between the check and the bind.
 

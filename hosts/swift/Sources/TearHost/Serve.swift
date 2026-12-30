@@ -211,36 +211,82 @@ private func stripped(_ raw: String, _ prefix: String) -> String? {
     return String(raw.dropFirst(prefix.count))
 }
 
+private func hasWindowsDrivePrefix(_ text: String) -> Bool {
+    var bytes = text.utf8.makeIterator()
+    guard let first = bytes.next(), let second = bytes.next() else { return false }
+    let isASCIILetter = (first >= UInt8(ascii: "A") && first <= UInt8(ascii: "Z"))
+        || (first >= UInt8(ascii: "a") && first <= UInt8(ascii: "z"))
+    return isASCIILetter && second == UInt8(ascii: ":")
+}
+
+/// Whether the value names a socket path rather than a `HOST:PORT` address.
+private func namesAPath(_ raw: String) -> Bool {
+    raw.contains("/")
+        || raw.contains("\\")
+        || raw.hasPrefix(".")
+        || raw.hasPrefix("~")
+        || hasWindowsDrivePrefix(raw)
+}
+
 private func looksLikeHostPort(_ raw: String) -> Bool {
+    if namesAPath(raw) { return false }
     if raw.hasPrefix("[") { return true }
     guard let colon = raw.lastIndex(of: ":") else { return false }
     let port = raw[raw.index(after: colon)...]
     guard !port.isEmpty, port.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
     let host = raw[..<colon]
-    return !host.isEmpty && !host.contains("/")
+    return !host.isEmpty
+}
+
+private func isLoopbackHost(_ host: String) -> Bool {
+    if host == "::1" || (host.utf8.allSatisfy({ $0 < 0x80 }) && host.lowercased() == "localhost") {
+        return true
+    }
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4 else { return false }
+    var firstOctet: UInt8 = 0
+    for (index, part) in parts.enumerated() {
+        guard !part.isEmpty,
+            part.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+            let octet = UInt8(part)
+        else { return false }
+        if index == 0 { firstOctet = octet }
+    }
+    return firstOctet == 127
 }
 
 private func parseTCPHostPort(_ text: String, _ raw: String) throws -> TearTarget {
+    let host: String
+    let port: UInt16
     if text.hasPrefix("[") {
         guard let close = text.firstIndex(of: "]") else {
             throw HostError("TCP target '\(raw)' has no closing ']'")
         }
-        let host = String(text[text.index(after: text.startIndex)..<close])
+        host = String(text[text.index(after: text.startIndex)..<close])
         let rest = text[text.index(after: close)...]
         guard !host.isEmpty else { throw HostError("TCP target '\(raw)' has no host") }
         guard rest.hasPrefix(":") else { throw HostError("TCP target '\(raw)' needs host:port") }
-        guard let port = UInt16(rest.dropFirst()), port != 0 else {
+        guard let parsedPort = UInt16(rest.dropFirst()), parsedPort != 0 else {
             throw HostError("TCP target '\(raw)' needs a port")
         }
-        return .tcp(host: host, port: port)
+        port = parsedPort
+    } else {
+        guard let colon = text.lastIndex(of: ":"), !text[..<colon].contains("/") else {
+            throw HostError("TCP target '\(raw)' needs host:port")
+        }
+        host = String(text[..<colon])
+        guard !host.isEmpty else { throw HostError("TCP target '\(raw)' has no host") }
+        guard let parsedPort = UInt16(text[text.index(after: colon)...]), parsedPort != 0 else {
+            throw HostError("TCP target '\(raw)' needs a port")
+        }
+        port = parsedPort
     }
-    guard let colon = text.lastIndex(of: ":"), !text[..<colon].contains("/") else {
-        throw HostError("TCP target '\(raw)' needs host:port")
-    }
-    let host = String(text[..<colon])
-    guard !host.isEmpty else { throw HostError("TCP target '\(raw)' has no host") }
-    guard let port = UInt16(text[text.index(after: colon)...]), port != 0 else {
-        throw HostError("TCP target '\(raw)' needs a port")
+    guard isLoopbackHost(host) else {
+        throw HostError(
+            "TEAR_SOCKET \(raw): a host dials a loopback address only "
+                + "(127.0.0.1:PORT, [::1]:PORT or localhost:PORT); "
+                + "reach another machine with adb reverse or a tunnel"
+        )
     }
     return .tcp(host: host, port: port)
 }
@@ -256,7 +302,10 @@ public func parseTearTarget(_ raw: String) throws -> TearTarget {
         guard !rest.isEmpty else { throw HostError("socket target '\(raw)' has no path") }
         return .unix(path: rest.hasPrefix("/") ? rest : "/" + rest)
     }
-    if raw.hasPrefix("/") || raw.hasPrefix("./") || raw.hasPrefix("../") || raw.hasPrefix("~") {
+    // A value with a path separator (`/` or `\`), a leading `.`/`~`, or a Windows drive prefix
+    // (like `D:`) is a socket path, not `HOST:PORT`: `/tmp/tear:1` and `D:\tmp\tear:1` are paths,
+    // and must dial as such.
+    if namesAPath(raw) {
         return .unix(path: raw)
     }
     if looksLikeHostPort(raw) {

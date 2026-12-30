@@ -378,6 +378,35 @@ final class MobileHostTests: XCTestCase {
         XCTAssertThrowsError(try parseTearTarget(""))
     }
 
+    func testParsesPathsWithPortsAndWindowsPrefixesAsUnixTargets() throws {
+        for path in [
+            "/tmp/tear:1",
+            "./a:1",
+            "../a:1",
+            ".tear:1",
+            "~/tear:1",
+            #"D:\tmp\tear:1"#,
+            #"C:\Users\me\a:1234"#,
+            #"dir\tear:1"#,
+            "D:tear:1",
+            "D:1234",
+            "D:99999",
+            "d:1234",
+        ] {
+            XCTAssertEqual(try parseTearTarget(path), .unix(path: path), path)
+        }
+        for refused in [
+            "tcp://D:1234",
+            "192.168.1.1:1",
+            "tcp://example.com:80",
+            "[::2]:9000",
+        ] {
+            XCTAssertThrowsError(try parseTearTarget(refused), refused) { error in
+                XCTAssertTrue(String(describing: error).contains("loopback"), "\(refused): \(error)")
+            }
+        }
+    }
+
     // MARK: - TCP
 
     func testLoopbackTCPConnectAndServeRunsAWholeTrial() throws {
