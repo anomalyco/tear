@@ -18,7 +18,10 @@ export function logFailure(what: string, socket: WebSocket, log: unknown[]): voi
     const { message, filename, lineno, colno, error } = ev as ErrorEvent;
     const C = ev.constructor as new (...args: unknown[]) => ErrorEvent;
     const copy = new C("error", null);
-    const coerced = new C("error", { lineno: "5", colno: Number.NaN });
+    const coerced = ["5", Number.NaN, -1, 5.9, 2 ** 31, 2 ** 32 - 1, 2 ** 32].map((v) => {
+      const e = new C("error", { lineno: v, colno: v });
+      return [e.lineno, e.colno];
+    });
     const messageGet = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ev), "message")?.get;
     log.push([
       what,
@@ -36,7 +39,7 @@ export function logFailure(what: string, socket: WebSocket, log: unknown[]): voi
         colno: copy.colno,
         error: copy.error === undefined ? "undefined" : copy.error === null ? "null" : copy.error,
       },
-      [coerced.lineno, coerced.colno],
+      coerced,
       [
         errName(() => new C()),
         errName(() => new C("error", 42)),

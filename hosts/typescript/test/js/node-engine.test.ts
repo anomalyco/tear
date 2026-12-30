@@ -363,7 +363,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
           true,
           { message: "", filename: "", lineno: 0, colno: 0 },
           { message: "", filename: "", lineno: 0, colno: 0, error: "undefined" },
-          [5, 0],
+          [5, 0, -1, 5, 2147483648, 4294967295, 0].map((n) => [n, n]), // unlike on Bun, -1 stays -1
           ["TypeError", "TypeError", "TypeError"],
           [true, "TypeError", expect.arrayContaining(["message"])],
           3,
