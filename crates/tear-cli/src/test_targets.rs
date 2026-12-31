@@ -184,9 +184,9 @@ impl PartialEq for Target {
     }
 }
 
-/// Splits a host command into words, as a POSIX shell would for the quoting in `cmd`: single
-/// quotes are literal, double quotes honour `\\\"` and `\\\\`, and a backslash outside quotes
-/// escapes the next character.
+/// Splits a host command into words: single quotes are literal; on Unix, double quotes honour
+/// `\"` and `\\` and a backslash outside quotes escapes the next character; on Windows,
+/// backslashes outside quotes are literal and inside double quotes `\` only escapes `"`.
 pub fn split_shell_words(cmd: &str) -> CliResult<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -220,7 +220,10 @@ pub fn split_shell_words(cmd: &str) -> CliResult<Vec<String>> {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
+                            #[cfg(not(windows))]
                             Some(ch @ ('"' | '\\')) => word.push(ch),
+                            #[cfg(windows)]
+                            Some('"') => word.push('"'),
                             Some(ch) => {
                                 word.push('\\');
                                 word.push(ch);
@@ -240,6 +243,7 @@ pub fn split_shell_words(cmd: &str) -> CliResult<Vec<String>> {
                     }
                 }
             }
+            #[cfg(not(windows))]
             '\\' => {
                 has_word = true;
                 match chars.next() {
@@ -331,8 +335,63 @@ mod tests {
             split_shell_words(r#"sh -c "echo \"hi\" ""#).unwrap(),
             ["sh", "-c", "echo \"hi\" "]
         );
+        #[cfg(not(windows))]
         assert_eq!(split_shell_words(r"a\ b c").unwrap(), ["a b", "c"]);
         assert!(split_shell_words("'open").is_err());
         assert!(split_shell_words("   ").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_commands_keep_backslashes_literal() {
+        assert_eq!(
+            split_shell_words(r"C:\work\app\target\debug\my_host.exe").unwrap(),
+            [r"C:\work\app\target\debug\my_host.exe"]
+        );
+        assert_eq!(
+            split_shell_words(r"node -e 'console.log(process.argv[1])' C:\work\app\host.ts")
+                .unwrap(),
+            [
+                "node",
+                "-e",
+                "console.log(process.argv[1])",
+                r"C:\work\app\host.ts",
+            ]
+        );
+        assert_eq!(
+            split_shell_words(r"node 'C:\work\app\host.ts'").unwrap(),
+            ["node", r"C:\work\app\host.ts"]
+        );
+        assert_eq!(
+            split_shell_words(r"C:\work\app\host.exe --dir C:\work\data\").unwrap(),
+            [r"C:\work\app\host.exe", "--dir", r"C:\work\data\"]
+        );
+        assert_eq!(
+            split_shell_words(r"\\server\share\host.exe").unwrap(),
+            [r"\\server\share\host.exe"]
+        );
+        assert_eq!(
+            split_shell_words(r#""\\server\share\my host.exe" --flag"#).unwrap(),
+            [r"\\server\share\my host.exe", "--flag"]
+        );
+        assert_eq!(
+            split_shell_words(r#""C:\Program Files\My App\host.exe" --dir "C:\My Data\run""#)
+                .unwrap(),
+            [
+                r"C:\Program Files\My App\host.exe",
+                "--dir",
+                r"C:\My Data\run"
+            ]
+        );
+        assert_eq!(
+            split_shell_words(r#"sh -c "echo \"hi\" C:\work\app""#).unwrap(),
+            ["sh", "-c", r#"echo "hi" C:\work\app"#]
+        );
+        assert_eq!(
+            split_shell_words(r"C:\work\a\ b").unwrap(),
+            [r"C:\work\a\", "b"]
+        );
+        assert!(split_shell_words(r#""unterminated\""#).is_err());
+        assert!(split_shell_words(r#""unterminated\"#).is_err());
     }
 }
