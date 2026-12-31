@@ -1056,6 +1056,290 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     }
   });
 
+  test("a failed expect shows what Headers, URLSearchParams, FormData, Blob and File hold", () => {
+    const failed = (run: () => void) => {
+      try {
+        run();
+      } catch (err) {
+        if (err instanceof TestFailure) return err.failure;
+        throw err;
+      }
+      throw new Error("the values are equal");
+    };
+    const equal = (observed: unknown, expected: unknown) => failed(() => tearExpect(observed, "value").toEqual(expected));
+    const filled = <T extends { append(name: string, value: string): void }>(into: T, ...entries: [string, unknown][]) => {
+      for (const [name, value] of entries) into.append(name, value as string);
+      return into;
+    };
+    const form = (...entries: [string, unknown][]) => filled(new FormData(), ...entries);
+    const headers = (...entries: [string, unknown][]) => filled(new Headers(), ...entries);
+
+    // Repeated keys that only differ in how they interleave.
+    const [aba, aab]: [string, unknown][][] = [[["a", "1"], ["b", "2"], ["a", "3"]], [["a", "1"], ["a", "3"], ["b", "2"]]];
+    for (const [kind, of] of [["FormData", form], ["URLSearchParams", (...entries: [string, unknown][]) => filled(new URLSearchParams(), ...entries)]] as const) {
+      const message = `expected ${kind} { 'a' => '1', 'b' => '2', 'a' => '3' }, observed ${kind} { 'a' => '1', 'a' => '3', 'b' => '2' }`;
+      expect(equal(of(...aab!), of(...aba!))).toEqual({ name: "value", message, expected: aba, observed: aab });
+    }
+
+    expect(equal(headers(["X-Id", "1"], ["accept", "*/*"]), headers(["x-id", "2"]))).toEqual({
+      name: "value",
+      message: "expected Headers { 'x-id' => '2' }, observed Headers { 'accept' => '*/*', 'x-id' => '1' }",
+      expected: { "x-id": "2" },
+      observed: { accept: "*/*", "x-id": "1" },
+    });
+    // Two cookies, and one whose value has a comma.
+    expect(equal(headers(["set-cookie", "a=1, b=2"]), headers(["set-cookie", "a=1"], ["set-cookie", "b=2"]))).toEqual({
+      name: "value",
+      message: "expected Headers { 'set-cookie' => 'a=1', 'set-cookie' => 'b=2' }, observed Headers { 'set-cookie' => 'a=1, b=2' }",
+      expected: { "set-cookie": ["a=1", "b=2"] },
+      observed: { "set-cookie": ["a=1, b=2"] },
+    });
+
+    const file = (name: string, text: string) => new File([text], name, { type: "text/csv" });
+    expect(equal(form(["f", file("a.csv", "x")]), form(["f", file("b.csv", "xy")]))).toEqual({
+      name: "value",
+      message: "expected FormData { 'f' => File { name: 'b.csv', size: 2, type: 'text/csv' } }, observed FormData { 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' } }",
+      expected: [["f", { name: "b.csv", size: 2, type: "text/csv" }]],
+      observed: [["f", { name: "a.csv", size: 1, type: "text/csv" }]],
+    });
+    expect(equal(new Blob(["x"]), new Blob(["xy"]))).toMatchObject({
+      message: "expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '' }",
+      expected: { size: 2, type: "" },
+      observed: { size: 1, type: "" },
+    });
+
+    // Inside objects, arrays and class instances, and in a toMatch pattern.
+    class Reply {
+      #id: string;
+      status = 200;
+      headers: Headers;
+      constructor(id: string) {
+        this.#id = id;
+        this.headers = headers(["x-id", id]);
+      }
+      toJSON() {
+        return { id: this.#id };
+      }
+    }
+    class Price {
+      #cents = 5;
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return this.#cents + " cents";
+      }
+    }
+    const nested = (n: string) => ({ forms: [form(["a", n])], reply: new Reply(n), price: new Price() });
+    const text = (n: string) => `{ forms: [ FormData { 'a' => '${n}' } ], reply: Reply { status: 200, headers: Headers { 'x-id' => '${n}' } }, price: 5 cents }`;
+    expect(equal(nested("1"), nested("2"))).toEqual({
+      name: "value",
+      message: `expected ${text("2")}, observed ${text("1")}`,
+      expected: { forms: [[["a", "2"]]], reply: { id: "2" }, price: {} },
+      observed: { forms: [[["a", "1"]]], reply: { id: "1" }, price: {} },
+    });
+    expect(failed(() => tearExpect({ ok: true, form: form(...aab!) }, "value").toMatch({ form: form(...aba!) }))).toMatchObject({
+      message: "observed { ok: true, form: FormData { 'a' => '1', 'a' => '3', 'b' => '2' } } does not match pattern { form: FormData { 'a' => '1', 'b' => '2', 'a' => '3' } }",
+      pattern: { form: aba },
+      observed: { ok: true, form: aab },
+    });
+
+    // A cycle still prints as one, and a getter runs once: for the JSON, not for the message.
+    const cycle = (n: string) => {
+      const node: Record<string, unknown> = { form: form(["a", n]) };
+      node["self"] = node;
+      return node;
+    };
+    expect(equal({ n: 1, node: cycle("1") }, { n: 2, node: cycle("1") }).observed).toBe("{ n: 1, node: <ref *1> { form: FormData { 'a' => '1' }, self: [Circular *1] } }");
+    let reads = 0;
+    const counted = Object.defineProperty({ form: form(["a", "1"]) }, "reads", { enumerable: true, get: () => ++reads });
+    expect(equal(counted, {})).toMatchObject({ message: "expected {}, observed { form: FormData { 'a' => '1' }, reads: [Getter] }", observed: { form: [["a", "1"]], reads: 1 } });
+    expect(reads).toBe(1);
+
+    // Too deep to copy: printed as it was before.
+    let deep: unknown = form(["a", "1"]);
+    for (let i = 0; i < 30_000; i++) deep = [deep];
+    expect(equal([1, deep], [2, deep]).message).toBe("expected [ 2, [ [ [ [ [ [ [Array] ] ] ] ] ] ] ], observed [ 1, [ [ [ [ [ [ [Array] ] ] ] ] ] ] ]");
+
+    // Only the tag, or entries that aren't pairs: shown as they are, and nothing else is thrown.
+    const claims = (n: number, more = {}) => ({ [Symbol.toStringTag]: "Headers", n, ...more });
+    expect(equal(claims(1), claims(2))).toMatchObject({ expected: { n: 2 }, observed: { n: 1 } });
+    const odd = (n: number) => claims(n, { *[Symbol.iterator]() { yield n; } });
+    expect(equal(odd(1), odd(2))).toMatchObject({ expected: { n: 2 }, observed: { n: 1 } });
+    expect(equal(odd(1), odd(2)).message).toStartWith("expected { n: 2, Symbol(Symbol.toStringTag): 'Headers'");
+
+    // A non-pair iterator without own enumerable fields still fails toEqual/toMatch as before.
+    const bareOdd = (n: number) => ({ [Symbol.toStringTag]: "Headers", *[Symbol.iterator]() { yield n; } });
+    expect(equal(bareOdd(1), bareOdd(2)).name).toBe("value");
+    expect(failed(() => tearExpect(bareOdd(1), "value").toMatch(bareOdd(2))).name).toBe("value");
+
+    // User custom inspect and toJSON on web built-in subclasses are preserved.
+    class Masked extends Headers {
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return "MASKED";
+      }
+      override toJSON() {
+        return { masked: "yes" };
+      }
+    }
+    expect(equal(new Masked({ "x-test": "a" }), new Masked({ "x-test": "b" }))).toEqual({
+      name: "value",
+      message: "expected MASKED, observed MASKED",
+      expected: { masked: "yes" },
+      observed: { masked: "yes" },
+    });
+
+    // Subclasses that also define Symbol.toStringTag on their prototype keep custom formatting too.
+    class TaggedMasked extends Headers {
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return "TAGGED_MASKED";
+      }
+      override toJSON() {
+        return { masked: "tagged" };
+      }
+    }
+    Object.defineProperty(TaggedMasked.prototype, Symbol.toStringTag, { value: "Headers" });
+    expect(equal(new TaggedMasked({ "x-test": "a" }), new TaggedMasked({ "x-test": "b" }))).toEqual({
+      name: "value",
+      message: "expected TAGGED_MASKED, observed TAGGED_MASKED",
+      expected: { masked: "tagged" },
+      observed: { masked: "tagged" },
+    });
+
+    // Colliding own properties on Headers/Blob/File keep both the built-in value and the own property in JSON.
+    const collideH = (val: string) => Object.assign(headers(["extra", val]), { extra: 3 });
+    expect(equal(collideH("a"), collideH("b"))).toMatchObject({
+      expected: { headers: { extra: "b" }, extra: { extra: 3 } },
+      observed: { headers: { extra: "a" }, extra: { extra: 3 } },
+    });
+    const shadowedBlob = Object.defineProperty(new Blob(["x"]), "size", { value: 3, enumerable: true });
+    expect(equal(shadowedBlob, new Blob(["xy"]))).toMatchObject({
+      observed: { blob: { size: 1, type: "" }, extra: { size: 3 } },
+    });
+    const shadowedFile = Object.defineProperty(file("real.csv", "x"), "name", { value: "fake.csv", enumerable: true });
+    expect(equal(shadowedFile, file("other.csv", "x"))).toMatchObject({
+      observed: { file: { name: "real.csv", size: 1, type: "text/csv" }, extra: { name: "fake.csv" } },
+    });
+
+    // A Blob subclass tagged "File" with name/lastModified getters still keeps its custom inspect/toJSON.
+    class MaskedFileBlob extends Blob {
+      get name() {
+        return "secret.txt";
+      }
+      get lastModified() {
+        return 1;
+      }
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return "MASKED_FILE_BLOB";
+      }
+      toJSON() {
+        return { masked: "file-blob" };
+      }
+    }
+    Object.defineProperty(MaskedFileBlob.prototype, Symbol.toStringTag, { value: "File" });
+    expect(equal(new MaskedFileBlob(["x"]), new MaskedFileBlob(["xy"]))).toEqual({
+      name: "value",
+      message: "expected MASKED_FILE_BLOB, observed MASKED_FILE_BLOB",
+      expected: { masked: "file-blob" },
+      observed: { masked: "file-blob" },
+    });
+
+    // Self-referential web built-ins print [Circular] instead of overflowing or repeating getter reads.
+    const cyclicBlob = new Blob(["x"]) as Blob & { self?: unknown };
+    let cyclicReads = 0;
+    Object.defineProperty(cyclicBlob, "name", { enumerable: true, get: () => `c${++cyclicReads}` });
+    cyclicBlob.self = cyclicBlob;
+    expect(equal(cyclicBlob, new Blob(["xy"])).message).toBe("expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '', name: [Getter], self: [Circular] }");
+    expect(cyclicReads).toBe(2);
+
+    // A self-deleting toJSON() on a web built-in subclass is still honored in JSON payloads.
+    class SelfDeletingBlob extends Blob {
+      get name() {
+        return "secret.txt";
+      }
+      get lastModified() {
+        return 1;
+      }
+    }
+    Object.defineProperty(SelfDeletingBlob.prototype, Symbol.toStringTag, { value: "File" });
+    const selfDeleting = new SelfDeletingBlob(["x"]) as SelfDeletingBlob & { toJSON?: () => unknown };
+    selfDeleting.toJSON = function () {
+      delete this.toJSON;
+      return { masked: "once" };
+    };
+    expect(equal({ b: selfDeleting }, { b: new Blob(["xy"]) }).observed).toEqual({ b: { masked: "once" } });
+    // Non-enumerable array elements with a self-deleting toJSON() are honored too.
+    const nonEnumHdr = headers(["authorization", "secret"]) as unknown as { toJSON?: () => unknown };
+    nonEnumHdr.toJSON = function () {
+      delete this.toJSON;
+      return { masked: true };
+    };
+    const nonEnumArr = Object.defineProperty([] as unknown[], 0, { value: nonEnumHdr });
+    expect(equal(nonEnumArr, []).observed).toEqual([{ masked: true }]);
+
+    // Prototype-level self-deleting toJSON() at the root too.
+    class SelfDeletingProtoBlob extends Blob {
+      toJSON() {
+        delete (SelfDeletingProtoBlob.prototype as { toJSON?: unknown }).toJSON;
+        return { masked: "proto" };
+      }
+    }
+    expect(equal(new SelfDeletingProtoBlob(["x"]), new Blob(["xy"])).observed).toEqual({ masked: "proto" });
+
+    // An enumerable own "__proto__" property on a web built-in is preserved in JSON payloads.
+    const protoBlob = Object.defineProperty(new Blob(["x"]), "__proto__", { value: 42, enumerable: true, configurable: true });
+    const protoObserved = equal(protoBlob, new Blob(["xy"])).observed as Record<string, unknown>;
+    expect(Object.getOwnPropertyDescriptor(protoObserved, "__proto__")?.value).toBe(42);
+
+    // Own enumerable properties on web built-ins stay visible in both message and JSON.
+    const taggedBlob = (extra: number) => Object.assign(new Blob(["x"]), { extra });
+    expect(equal(taggedBlob(1), taggedBlob(2))).toEqual({
+      name: "value",
+      message: "expected Blob { size: 1, type: '', extra: 2 }, observed Blob { size: 1, type: '', extra: 1 }",
+      expected: { size: 1, type: "", extra: 2 },
+      observed: { size: 1, type: "", extra: 1 },
+    });
+    const taggedForm = (extra: number) => Object.assign(form(["a", "1"]), { extra });
+    expect(equal(taggedForm(1), taggedForm(2))).toEqual({
+      name: "value",
+      message: "expected FormData { 'a' => '1', extra: 2 }, observed FormData { 'a' => '1', extra: 1 }",
+      expected: { entries: [["a", "1"]], extra: 2 },
+      observed: { entries: [["a", "1"]], extra: 1 },
+    });
+
+    // A revoked Proxy inside a null-prototype object stays an assertion failure, never a TypeError.
+    const rev = Proxy.revocable({}, {});
+    rev.revoke();
+    const nullWithRevoked = Object.assign(Object.create(null) as Record<string, unknown>, { p: rev.proxy });
+    expect(equal(nullWithRevoked, {}).name).toBe("value");
+
+    // Passing comparisons do not read Symbol.toStringTag extra times, and a Blob's own name getter runs once.
+    let tagReads = 0;
+    const tagObj = () => ({
+      get [Symbol.toStringTag]() {
+        tagReads++;
+        return "Custom";
+      },
+    });
+    tearExpect(tagObj(), "same").toEqual(tagObj());
+    expect(tagReads).toBe(2);
+
+    // One read in hiddenContent during comparison, zero in preview, one in jsonSafe (same 2 reads as dev).
+    let nameReads = 0;
+    const countedBlob = Object.defineProperty(new Blob(["x"]), "name", { enumerable: true, get: () => `b${++nameReads}` });
+    expect(equal({ b: countedBlob }, { b: new Blob(["xy"]) })).toMatchObject({
+      message: "expected { b: Blob { size: 2, type: '' } }, observed { b: Blob { size: 1, type: '', name: [Getter] } }",
+      observed: { b: { size: 1, type: "", name: "b2" } },
+    });
+    expect(nameReads).toBe(2);
+
+    // Array custom properties, sparse arrays, and shared objects reached at deep then shallow depths.
+    const arrExtra = Object.assign([1, 2], { extra: form(["a", "1"]) });
+    expect(equal(arrExtra, []).message).toContain("FormData { 'a' => '1' }");
+    const sparse = new Array<unknown>(200);
+    sparse[100] = form(["a", "1"]);
+    expect(equal(sparse, []).message).toContain("FormData { 'a' => '1' }");
+    const shared = { inner: { fd: form(["a", "1"]) } };
+    expect(equal({ deep: [[[[[[shared]]]]]], shallow: shared }, {}).message).toContain("FormData { 'a' => '1' }");
+  });
+
   test("an unnamed act failure takes the action's tag", async () => {
     const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
       kind: "tear-test",

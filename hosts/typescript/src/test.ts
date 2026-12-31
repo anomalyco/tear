@@ -340,13 +340,250 @@ export function isTestFailure(err: unknown): err is TestFailure {
 
 const MAX_PREVIEW = 2_000;
 
+/** A web built-in's kind and what it holds: its entries in order, or a Blob's or File's fields. */
+type WebContent = { kind: "Headers" | "URLSearchParams" | "FormData"; held: [string, unknown][] } | { kind: "Blob" | "File"; held: object };
+
+const INSPECT_DEPTH = 6;
+const INSPECT_ARRAY_LIMIT = 100;
+
+const NATIVE_INSPECT = new Set(
+  [Headers, URLSearchParams, FormData, Blob, File]
+    .map((ctor) => (ctor.prototype as unknown as Record<PropertyKey, unknown>)[util.inspect.custom])
+    .filter((fn): fn is unknown => typeof fn === "function"),
+);
+const NATIVE_TO_JSON = new Set(
+  [Headers, URLSearchParams, FormData, Blob, File]
+    .map((ctor) => (ctor.prototype as unknown as Record<PropertyKey, unknown>)["toJSON"])
+    .filter((fn): fn is unknown => typeof fn === "function"),
+);
+
+const blobSizeGetter = Object.getOwnPropertyDescriptor(Blob.prototype, "size")?.get;
+const blobTypeGetter = Object.getOwnPropertyDescriptor(Blob.prototype, "type")?.get;
+const fileNameGetter = Object.getOwnPropertyDescriptor(File.prototype, "name")?.get;
+
+/** Whether `proto` is one of the native web built-in prototypes (for cross-realm built-in methods). */
+function isBuiltinWebProto(proto: object, fn: unknown): boolean {
+  const parent = Object.getPrototypeOf(proto) as object | null;
+  if (parent === null || Object.getPrototypeOf(parent) !== null) return false;
+  const tag = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag)?.value;
+  if (tag !== "Headers" && tag !== "URLSearchParams" && tag !== "FormData" && tag !== "Blob") return false;
+  return typeof fn === "function" && Function.prototype.toString.call(fn).includes("[native code]");
+}
+
+/** Whether `value` has a user-defined override for `key` (not a built-in prototype method), without invoking getters. */
+function hasCustomMethod(value: object, key: PropertyKey, nativeMethods: ReadonlySet<unknown>): boolean {
+  try {
+    let proto: object | null = value;
+    while (proto !== null) {
+      const desc = Object.getOwnPropertyDescriptor(proto, key);
+      if (desc !== undefined) {
+        if (!("value" in desc)) return true;
+        if (typeof desc.value !== "function" || nativeMethods.has(desc.value)) return false;
+        return proto === value || !isBuiltinWebProto(proto, desc.value);
+      }
+      proto = Object.getPrototypeOf(proto) as object | null;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+/** Own enumerable data-and-accessor descriptors on `value` for preserving extra properties on web built-ins. */
+function ownEnumerableKeys(value: object): string[] {
+  try {
+    return Object.keys(value);
+  } catch {
+    return [];
+  }
+}
+
+/** What a Headers, URLSearchParams, FormData, Blob or File holds for failure display; undefined for anything else. */
+function webContent(value: unknown): WebContent | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  try {
+    // Not instanceof, which misses these from another realm.
+    const kind = Object.prototype.toString.call(value).slice(8, -1);
+    if (kind === "Headers" || kind === "URLSearchParams" || kind === "FormData") {
+      const held: [string, unknown][] = [];
+      for (const entry of value as Iterable<unknown>) {
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") return undefined;
+        held.push([entry[0], entry[1]]);
+      }
+      return { kind, held };
+    }
+    // Node tags a File as File, Bun as Blob. Read via prototype getters so shadowing own properties don't mask them.
+    if (kind === "Blob" || kind === "File") {
+      const size = blobSizeGetter !== undefined ? blobSizeGetter.call(value) : (value as Blob).size;
+      const type = blobTypeGetter !== undefined ? blobTypeGetter.call(value) : (value as Blob).type;
+      if (typeof size !== "number" || typeof type !== "string") return undefined;
+      let name: unknown;
+      try {
+        name = fileNameGetter !== undefined ? fileNameGetter.call(value) : undefined;
+      } catch {
+        name = undefined;
+      }
+      return typeof name === "string" ? { kind: "File", held: { name, size, type } } : { kind: "Blob", held: { size, type } };
+    }
+  } catch {
+    // A prototype, a revoked Proxy, or an object that only claims the tag: shown by its keys.
+  }
+  return undefined;
+}
+
+/** Whether `one` is an object or array `printable` recurses into (skipping custom-inspect and built-ins). */
+function isPlainContainer(one: object): boolean {
+  try {
+    return (Array.isArray(one) || Object.prototype.toString.call(one) === "[object Object]") && !(util.inspect.custom in one);
+  } catch {
+    return false;
+  }
+}
+
+function isArrayIndex(key: PropertyKey): boolean {
+  if (typeof key !== "string") return false;
+  const n = Number(key);
+  return Number.isInteger(n) && n >= 0 && String(n) === key;
+}
+
+/** Fast read-only scan for any web built-in within what `util.inspect` prints, returning hits and their ancestor containers. */
+function findWebContent(value: unknown): { found: Map<object, WebContent>; ancestors: Set<object> } | null {
+  const found = new Map<object, WebContent>();
+  const ancestors = new Set<object>();
+  const seen = new Map<object, number>();
+  const walk = (one: unknown, depth: number): boolean => {
+    if (typeof one !== "object" || one === null) return false;
+    if (found.has(one)) return true;
+    const prev = seen.get(one);
+    if (prev !== undefined && prev <= depth) return ancestors.has(one);
+    seen.set(one, depth);
+    if (!hasCustomMethod(one, util.inspect.custom, NATIVE_INSPECT)) {
+      const web = webContent(one);
+      if (web !== undefined) {
+        found.set(one, web);
+        return true;
+      }
+    }
+    if (depth > INSPECT_DEPTH || !isPlainContainer(one)) return false;
+    let hit = false;
+    try {
+      if (Array.isArray(one)) {
+        let items = 0;
+        for (const key of Reflect.ownKeys(one)) {
+          if (isArrayIndex(key)) {
+            if (items >= INSPECT_ARRAY_LIMIT) continue;
+            items++;
+          } else if (key === "length") {
+            continue;
+          }
+          const desc = Object.getOwnPropertyDescriptor(one, key);
+          if (desc !== undefined && "value" in desc && walk(desc.value, depth + 1)) hit = true;
+        }
+      } else {
+        for (const key of Reflect.ownKeys(one)) {
+          const desc = Object.getOwnPropertyDescriptor(one, key);
+          if (desc !== undefined && "value" in desc && walk(desc.value, depth + 1)) hit = true;
+        }
+      }
+    } catch {
+      // A revoked Proxy or throwing trap: leave untouched.
+    }
+    if (hit) ancestors.add(one);
+    return hit;
+  };
+  walk(value, 0);
+  return found.size > 0 ? { found, ancestors } : null;
+}
+
+/** util.inspect on one line, with what web built-ins hold. */
+function inspected(value: unknown, visiting?: Set<object>): string {
+  return util.inspect(printable(value, visiting), { depth: INSPECT_DEPTH, maxArrayLength: INSPECT_ARRAY_LIMIT, breakLength: Infinity, compact: true });
+}
+
+/** Formats own enumerable properties on a web built-in without invoking getters or recursing into cycles. */
+function extraPropsText(orig: object, visiting: Set<object>): string[] {
+  const extras: string[] = [];
+  for (const key of ownEnumerableKeys(orig)) {
+    const desc = Object.getOwnPropertyDescriptor(orig, key);
+    if (desc === undefined) continue;
+    let shown: string;
+    if (!("value" in desc)) {
+      shown = "[Getter]";
+    } else if (typeof desc.value === "object" && desc.value !== null && visiting.has(desc.value)) {
+      shown = "[Circular]";
+    } else {
+      shown = inspected(desc.value, visiting);
+    }
+    extras.push(`${key}: ${shown}`);
+  }
+  return extras;
+}
+
+/** A web built-in as a message shows it: FormData { 'a' => '1', 'b' => '2', 'a' => '3' }. */
+function webText(orig: object, web: WebContent, visiting: Set<object>): string {
+  visiting.add(orig);
+  try {
+    const extras = extraPropsText(orig, visiting);
+    if (!Array.isArray(web.held)) {
+      if (extras.length === 0) return web.kind + " " + inspected(web.held, visiting);
+      const base = Object.entries(web.held).map(([k, v]) => `${k}: ${inspected(v, visiting)}`);
+      return `${web.kind} { ${[...base, ...extras].join(", ")} }`;
+    }
+    const entries = web.held.map(([key, one]) => inspected(key, visiting) + " => " + inspected(one, visiting));
+    const parts = [...entries, ...extras];
+    return parts.length === 0 ? web.kind + " {}" : web.kind + " { " + parts.join(", ") + " }";
+  } finally {
+    visiting.delete(orig);
+  }
+}
+
+/**
+ * value, or a copy of only the containers holding web built-ins, with those replaced by their
+ * text: Bun inspects a Headers, FormData or Blob as empty, and Node groups a FormData's repeated keys.
+ */
+function printable(value: unknown, visiting = new Set<object>()): unknown {
+  const scan = findWebContent(value);
+  if (scan === null) return value;
+  const { found, ancestors } = scan;
+  const copies = new Map<object, object>();
+  const copy = (one: unknown): unknown => {
+    if (typeof one !== "object" || one === null) return one;
+    const web = found.get(one);
+    if (web !== undefined) {
+      const text = webText(one, web, visiting);
+      return { [util.inspect.custom]: () => text };
+    }
+    if (!ancestors.has(one)) return one;
+    const done = copies.get(one);
+    if (done !== undefined) return done;
+    visiting.add(one);
+    try {
+      const out: object = Array.isArray(one) ? [] : {};
+      copies.set(one, out);
+      const own = Object.getOwnPropertyDescriptors(one) as Record<PropertyKey, PropertyDescriptor>;
+      // A getter stays one, so it doesn't run.
+      for (const key of Reflect.ownKeys(own)) if ("value" in own[key]!) own[key]!.value = copy(own[key]!.value);
+      return Object.defineProperties(Object.setPrototypeOf(out, Object.getPrototypeOf(one)), own);
+    } catch {
+      return one;
+    } finally {
+      visiting.delete(one);
+    }
+  };
+  return copy(value);
+}
+
 /** A value as a failure message shows it: compact, and never longer than a screenful. */
 function preview(value: unknown): string {
   let text: string;
   try {
-    text = util.inspect(value, { depth: 6, breakLength: Infinity, compact: true });
+    text = inspected(value);
   } catch {
-    text = String(value);
+    try {
+      text = String(value);
+    } catch {
+      text = "[unprintable]";
+    }
   }
   // Half a character can't be sent to tear, so none is kept and the cut doesn't make one.
   const clean = (text as string & { toWellFormed(): string }).toWellFormed();
@@ -355,13 +592,112 @@ function preview(value: unknown): string {
   return clean.slice(0, last >= 0xd800 && last <= 0xdbff ? MAX_PREVIEW - 1 : MAX_PREVIEW) + "…";
 }
 
+/** Copies own enumerable properties of `orig` onto `target`, keeping `__proto__` as a data property and deferring getters. */
+function copyOwnEnumerable(target: Record<string, unknown>, orig: object, keys: string[]): Record<string, unknown> {
+  for (const key of keys) {
+    const desc = Object.getOwnPropertyDescriptor(orig, key);
+    if (desc === undefined || !desc.enumerable) continue;
+    Object.defineProperty(
+      target,
+      key,
+      "value" in desc
+        ? { value: desc.value, enumerable: true, writable: true, configurable: true }
+        : { get: desc.get ? () => desc.get!.call(orig) : undefined, enumerable: true, configurable: true },
+    );
+  }
+  return target;
+}
+
+/** Records a custom `toJSON` on `one` before `JSON.stringify` runs it (so self-deleting `toJSON()` is still honored). */
+function markCustomToJson(one: unknown, customToJson: WeakSet<object>): void {
+  if (typeof one === "object" && one !== null && hasCustomMethod(one, "toJSON", NATIVE_TO_JSON)) {
+    customToJson.add(one);
+  }
+}
+
+/** Marks direct object children of `out` that carry a custom `toJSON` before `JSON.stringify` visits them. */
+function scanCustomToJson(out: object, customToJson: WeakSet<object>): void {
+  try {
+    const isArr = Array.isArray(out);
+    for (const key of isArr ? Object.getOwnPropertyNames(out) : Object.keys(out)) {
+      if (isArr && key === "length") continue;
+      const desc = Object.getOwnPropertyDescriptor(out, key);
+      if (desc !== undefined && "value" in desc) markCustomToJson(desc.value, customToJson);
+    }
+  } catch {
+    // A revoked Proxy or throwing trap: leave untouched.
+  }
+}
+
+/** Formats a web built-in's JSON payload, preserving own enumerable properties (including `__proto__`) without overwriting built-in fields. */
+function webJsonPayload(orig: object, web: WebContent): unknown {
+  const keys = ownEnumerableKeys(orig);
+  if (web.kind === "Headers") {
+    // The shape of Bun's own Headers.toJSON. Only set-cookie can repeat.
+    const cookies = web.held.filter(([name]) => name === "set-cookie").map(([, cookie]) => cookie);
+    const base: Record<string, unknown> = { ...Object.fromEntries(web.held), ...(cookies.length > 0 ? { "set-cookie": cookies } : {}) };
+    if (keys.length === 0) return base;
+    return keys.some((k) => Object.prototype.hasOwnProperty.call(base, k))
+      ? { headers: base, extra: copyOwnEnumerable({}, orig, keys) }
+      : copyOwnEnumerable(base, orig, keys);
+  }
+  if (!Array.isArray(web.held)) {
+    const base: Record<string, unknown> = { ...(web.held as Record<string, unknown>) };
+    if (keys.length === 0) return base;
+    return keys.some((k) => Object.prototype.hasOwnProperty.call(base, k))
+      ? { [web.kind.toLowerCase()]: base, extra: copyOwnEnumerable({}, orig, keys) }
+      : copyOwnEnumerable(base, orig, keys);
+  }
+  if (keys.length === 0) return web.held;
+  return keys.includes("entries")
+    ? { entries: web.held, extra: copyOwnEnumerable({}, orig, keys) }
+    : copyOwnEnumerable({ entries: web.held }, orig, keys);
+}
+
 /**
  * A failed assertion's value as the failure carries it, serialized once so a toJSON or getter
  * runs once: its preview when tear can't take it (a bigint, a cycle, half a character).
  */
 function jsonSafe(value: unknown): unknown {
   try {
-    const text = JSON.stringify(value);
+    const stack: object[] = [];
+    const stackWeb: (object | null)[] = [];
+    const activeWeb = new Set<object>();
+    const customToJson = new WeakSet<object>();
+    markCustomToJson(value, customToJson);
+    const text = JSON.stringify(value, function (this: object, key: string, current: unknown): unknown {
+      if (typeof current !== "object" || current === null) return current;
+      while (stack.length > 0 && stack[stack.length - 1] !== this) {
+        stack.pop();
+        const popped = stackWeb.pop();
+        if (popped !== null && popped !== undefined) activeWeb.delete(popped);
+      }
+      // Bun's toJSON, which groups repeated keys, has already run on current: the built-in is what this holds.
+      let raw: unknown;
+      try {
+        raw = Object.getOwnPropertyDescriptor(this, key)?.value;
+      } catch {
+        raw = undefined;
+      }
+      const orig = typeof raw === "object" && raw !== null ? raw : current;
+      let out: unknown = current;
+      let expandedWeb: object | null = null;
+      if (!customToJson.has(orig) && !hasCustomMethod(orig, "toJSON", NATIVE_TO_JSON)) {
+        const web = webContent(orig);
+        if (web !== undefined) {
+          if (activeWeb.has(orig)) throw new TypeError("Converting circular structure to JSON");
+          out = webJsonPayload(orig, web);
+          expandedWeb = orig;
+        }
+      }
+      if (typeof out === "object" && out !== null) {
+        stack.push(out);
+        stackWeb.push(expandedWeb);
+        if (expandedWeb !== null) activeWeb.add(expandedWeb);
+        scanCustomToJson(out, customToJson);
+      }
+      return out;
+    });
     return text === undefined ? undefined : JSON.parse(unicodeOnly(text));
   } catch {
     return preview(value);
