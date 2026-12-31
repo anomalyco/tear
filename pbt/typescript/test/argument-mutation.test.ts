@@ -199,9 +199,9 @@ describe("copyShared", () => {
     }
     const tagged = Buffer.from([1, 2, 3]);
     Object.setPrototypeOf(tagged, Tagged.prototype);
-    const taggedCopy = copyShared(tagged) as Tagged;
+    const taggedCopy = copyShared(tagged);
     expect(taggedCopy).toBe(tagged);
-    expect(taggedCopy.tag()).toBe("tagged");
+    expect((taggedCopy as Tagged).tag()).toBe("tagged");
   });
 
   test("shares detached buffers, shared memory and objects with another type's prototype", () => {
