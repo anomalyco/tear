@@ -1578,7 +1578,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
             s.ended = true;
             return;
           }
-          s.parts.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBuffer));
+          s.parts.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk instanceof Uint8Array ? chunk : ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : new Uint8Array(chunk as ArrayBuffer));
           pump();
         },
         (err: unknown) => {

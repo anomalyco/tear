@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
+import { runInNewContext } from "node:vm";
 import { js } from "../../src/js/index.ts";
 import { effect } from "../../src/effect/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
@@ -19,6 +20,10 @@ const cp = () => require("node:child_process") as CP;
 
 const SHELL_URLS = { ...URLS, shell: "http://shell.tear.test" };
 const SPAWN_URL = "http://shell.tear.test/spawn";
+
+/** "ab" in a buffer of another realm (tear refuses `node:vm` inside a trial) and in a shared one. */
+const BUFFERS = { foreign: runInNewContext("Uint8Array.of(97, 98).buffer") as ArrayBuffer, shared: new SharedArrayBuffer(2) };
+new Uint8Array(BUFFERS.shared).set([97, 98]);
 
 type A = { kind: string; [k: string]: unknown };
 
@@ -34,10 +39,11 @@ const SCRIPTS: Record<string, (app: App, a: A) => unknown> = {
   "bun-run": (app, a) => {
     const opts = { ...((a["opts"] ?? {}) as Record<string, unknown>) };
     // Actions arrive as JSON: the stdin data is made here.
-    const input = a["input"] as { text?: string; bytes?: number[]; blob?: string } | undefined;
+    const input = a["input"] as { text?: string; bytes?: number[]; blob?: string; buffer?: keyof typeof BUFFERS } | undefined;
     if (input?.text !== undefined) opts["stdin"] = new TextEncoder().encode(input.text);
     if (input?.bytes !== undefined) opts["stdin"] = new Uint8Array(input.bytes);
     if (input?.blob !== undefined) opts["stdin"] = new Blob([input.blob]);
+    if (input?.buffer !== undefined) opts["stdin"] = BUFFERS[input.buffer];
     const p = Bun.spawn(a["cmd"] as string[], opts as never);
     app.procs.set((a["name"] as string) ?? "p", p);
     (async () => {
@@ -46,6 +52,10 @@ const SCRIPTS: Record<string, (app: App, a: A) => unknown> = {
       app.log.push(["done", out, err, code, p.exitCode, p.signalCode, p.killed]);
     })().catch((e: NodeJS.ErrnoException) => app.log.push(["error", e.code, e.message]));
     return p.pid;
+  },
+  "bun-write": () => {
+    const { stdin } = Bun.spawn(["cat"], { stdin: "pipe" });
+    return Object.values(BUFFERS).map((b) => stdin.write(b));
   },
   "bun-object": (app, a) => {
     const p = Bun.spawn({ cmd: a["cmd"] as string[], stdout: "pipe", stderr: "pipe" });
@@ -281,6 +291,11 @@ describe("js({ spawn }): Bun.spawn through the switch", () => {
     expect(json(sent.out)).toEqual([spawnRequest("client/0", { cmd: ["sh", "-c", "cat"], cwd: "/repo", env: { ALPHA: "a", ZED: "1" }, stdin: "hello" })]);
     const bin = ok(await h.act({ kind: "bun-run", cmd: ["xxd"], input: { bytes: [0xff, 0x00, 0xfe] } }));
     expect(json(bin.out)).toEqual([spawnRequest("client/1", { cmd: ["xxd"], stdinBytes: Buffer.from([0xff, 0x00, 0xfe]).toString("base64") })]);
+    for (const [i, buffer] of Object.keys(BUFFERS).entries()) {
+      const sent = ok(await h.act({ kind: "bun-run", cmd: ["cat"], input: { buffer } }));
+      expect(json(sent.out)).toEqual([spawnRequest(`client/${i + 2}`, { cmd: ["cat"], stdin: "ab" })]);
+    }
+    expect(ok(await h.act({ kind: "bun-write" })).result).toEqual([2, 2]);
   });
 
   test("a stdin starting with a UTF-8 BOM keeps its bytes", async () => {
