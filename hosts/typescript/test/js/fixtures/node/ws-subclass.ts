@@ -82,6 +82,8 @@ export function logWsSubclass(WebSocket: any, url: string, log: unknown[]): any[
     const seen: unknown[] = [name, s instanceof WebSocket, s.readyState, s.binaryType];
     log.push(seen);
     s.on("open", () => {
+      s.pause?.(); // tear's socket has neither
+      s.resume?.();
       s.send("hi");
       seen.push(["open", s.readyState, s.own?.() ?? "ws's"]);
     });

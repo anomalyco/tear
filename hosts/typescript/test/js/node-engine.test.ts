@@ -669,6 +669,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
           connectionMatchesSocket: true,
           complete: true,
           httpVersion: "1.1",
+          socketIsHooked: true,
         },
       ],
       ["srv:onmessage", "string", "hey"],

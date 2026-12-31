@@ -1775,7 +1775,7 @@ describe("the ws package, shimmed", () => {
     expect(inBand).toEqual(WS_SUBCLASS_LOG);
     await h.close();
 
-    // Real sockets, an accepted one and one of the default import too, have the prototype an app spies on.
+    // Real sockets, an accepted one and those of the default import too, have the prototype an app spies on.
     const server: any = new mod.WebSocketServer({ port: 0, host: "127.0.0.1" });
     server.on("connection", (s: WsSocket) => s.on("message", (data: Buffer) => s.send(String(data))));
     await once(server, "listening");
@@ -1785,11 +1785,15 @@ describe("the ws package, shimmed", () => {
     await Promise.all(logWsSubclass(mod.WebSocket, url, real).map((s) => once(s, "close")));
     expect(real).toEqual(WS_SUBCLASS_LOG);
     expect(send).toHaveBeenCalledTimes(6);
-    const other = new (mod.default as any)(url);
-    await once(other, "open");
-    other.send("x");
-    expect(send).toHaveBeenCalledTimes(7);
-    other.terminate();
+    const Default = mod.default as any;
+    for (const Class of [Default, class extends Default {}] as any[]) {
+      const s = new Class(url);
+      await once(s, "open");
+      s.send("x");
+      expect(send.mock.contexts.includes(s)).toBe(true);
+      s.terminate();
+    }
+    expect(Default.prototype === mod.WebSocket.prototype).toBe(true);
     send.mockRestore();
     server.close();
   });

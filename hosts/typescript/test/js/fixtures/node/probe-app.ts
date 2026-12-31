@@ -503,6 +503,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
             connectionMatchesSocket: req.connection === req.socket,
             complete: req.complete,
             httpVersion: req.httpVersion,
+            socketIsHooked: Object.getPrototypeOf(socket) === WsWebSocket.prototype,
           },
         ]);
         socket.onmessage = (ev) => log.push(["srv:onmessage", typeof ev.data, ev.data]);

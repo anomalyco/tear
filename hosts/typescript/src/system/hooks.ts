@@ -3274,17 +3274,20 @@ interface SocketPrototype {
 }
 
 const socketPrototypes = new WeakMap<object, SocketPrototype>();
-const NO_ARGS: unknown[] = [];
 
 /**
  * The prototype of a hooked `WebSocket`, the global or `ws`'s, and so of the real sockets it makes.
  * Its `keys` are those of the instance's `inBand` socket, `super` calls included, or native without
- * one. One per native prototype, so an app's classes and patches carry over between trials.
+ * one. One per native prototype, so an app's classes and patches carry over between trials. For the
+ * global it's an object over native, which uninstalling leaves as it was. For `ws`, which stays
+ * wrapped, `proto` is native itself.
  */
-function socketPrototype(native: object, keys: readonly string[], inBand: (self: object) => object | undefined): SocketPrototype {
+function socketPrototype(native: object, keys: readonly string[], inBand: (self: object) => object | undefined, proto = Object.create(native) as object): SocketPrototype {
   const known = socketPrototypes.get(native);
   if (known !== undefined) return known;
-  const proto = Object.create(native) as object;
+  // Whether to run what a route replaced, as reading the key again would find the route, or an app's
+  // patch a second time. In-band sockets are on `native` too without the `ws` package.
+  const replaced = (socket: object | undefined) => proto === native && (socket === undefined || Object.prototype.isPrototypeOf.call(native, socket));
   const routes: (() => void)[] = [];
   for (const key of keys) {
     const descriptor = Object.getOwnPropertyDescriptor(native, key);
@@ -3294,10 +3297,11 @@ function socketPrototype(native: object, keys: readonly string[], inBand: (self:
       // Routed from the start: an app's patch may keep the method it replaces, and call it on any instance.
       const method = {
         [key](this: object, ...args: unknown[]): unknown {
-          const socket = inBand(this);
-          if (socket !== undefined && key in socket) return rawReflectApply(Reflect.get(socket, key) as AnyFn, socket, args);
+          let socket = inBand(this);
+          if (socket !== undefined && !(key in socket)) socket = undefined;
           // Read on each call: `native` may be patched after this, as `cloudflare()` patches `close`.
-          return rawReflectApply(Reflect.get(native, key) as AnyFn, this, args);
+          const run = replaced(socket) ? value : Reflect.get(socket ?? native, key);
+          return rawReflectApply(run as AnyFn, socket ?? this, args);
         },
       };
       descriptor.value = Object.defineProperty(method[key]!, "length", { value: value.length });
@@ -3306,11 +3310,13 @@ function socketPrototype(native: object, keys: readonly string[], inBand: (self:
       Object.defineProperty(proto, key, descriptor);
       descriptor.get = function (this: object): unknown {
         const socket = inBand(this);
-        return socket === undefined ? rawReflectApply(get, this, NO_ARGS) : Reflect.get(socket, key);
+        if (socket === undefined) return get.call(this);
+        return replaced(socket) ? get.call(socket) : Reflect.get(socket, key);
       };
       descriptor.set &&= function (this: object, value: unknown): void {
         const socket = inBand(this);
-        Reflect.set(socket ?? native, key, value, socket ?? this);
+        if (socket === undefined || replaced(socket)) set!.call(socket ?? this, value);
+        else Reflect.set(socket, key, value);
       };
       routes.push(() => {
         const now = Object.getOwnPropertyDescriptor(proto, key);
@@ -4268,14 +4274,7 @@ const WS_SOCKET: unique symbol = Symbol("tear.ws.socket");
 export function wrapWs(m: Mod): void {
   if (WRAPPED_WS.has(m)) return;
   WRAPPED_WS.add(m);
-  const RawSocket = (m["WebSocket"] ?? class {}) as new (...args: unknown[]) => object;
-  const native = RawSocket.prototype as object;
-  const { proto, routeAccessors } = socketPrototype(
-    native,
-    Object.getOwnPropertyNames(native).filter((key) => key !== "constructor"),
-    (self) => (self as { [WS_SOCKET]?: WsSocket })[WS_SOCKET],
-  );
-  const wrap = (key: string, make: (t: NetTarget) => ((args: unknown[], target: Function) => object) | undefined, api: string, checks: readonly string[] = []) => {
+  const wrap = (key: string, make: (t: NetTarget) => ((args: unknown[], target: Function | undefined) => object) | undefined, api: string, checks: readonly string[] = []) => {
     const Raw = m[key] as (new (...args: unknown[]) => object) | undefined;
     if (typeof Raw !== "function") return;
     const Wrapped = function (this: unknown, ...args: unknown[]) {
@@ -4288,20 +4287,13 @@ export function wrapWs(m: Mod): void {
         // The stand-in isn't an instance of the app's subclass, so it would skip a check made there.
         const own = checks.find((name) => new.target !== undefined && (new.target.prototype as Mod)[name] !== (Raw.prototype as Mod)[name]);
         if (own !== undefined) throw t.escape(api, `a subclass's ${own}() (not hooked: it would never check a client)`);
-        return f(args, new.target ?? Wrapped);
+        return f(args, new.target);
       }
       refuseOffTurn(c, api, String(args[0] ?? "a server"));
       if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new ${api}()`);
-      return Reflect.construct(Raw, args, new.target ?? Wrapped);
+      return Reflect.construct(Raw, args, new.target === Wrapped || new.target === undefined ? Raw : new.target);
     };
-    Object.defineProperty(Wrapped, "prototype", { value: Raw === RawSocket ? proto : Raw.prototype, writable: false });
-    Object.defineProperty(Wrapped, Symbol.hasInstance, {
-      value(this: unknown, value: unknown): boolean {
-        if (this !== Wrapped) return Function.prototype[Symbol.hasInstance].call(this, value);
-        // Also what the unhooked class made, as Bun's default import does, and a node's plain sockets.
-        return value !== proto && (value instanceof Raw || (Raw === RawSocket && value instanceof WsSocket));
-      },
-    });
+    Object.defineProperty(Wrapped, "prototype", { value: Raw.prototype, writable: false });
     try {
       Object.defineProperty(Raw.prototype, "constructor", { value: Wrapped, writable: true, configurable: true });
     } catch {
@@ -4315,12 +4307,9 @@ export function wrapWs(m: Mod): void {
   if (typeof m === "function") {
     const RawBase = Object.getPrototypeOf(m) as (new (...args: unknown[]) => object) | null;
     if (typeof RawBase === "function" && RawBase !== Function.prototype) {
-      // The real sockets `m` makes itself, for a server or as the default import, have the hooked prototype too.
-      const Hooked = function () {};
-      Hooked.prototype = proto;
       const GuardedBase = function (this: unknown, ...args: unknown[]) {
         blocked("ws WebSocket (default import)", "a WebSocket (use named { WebSocket } or globalThis.WebSocket)");
-        return Reflect.construct(RawBase, args, new.target === (m as unknown) ? Hooked : (new.target ?? RawBase));
+        return Reflect.construct(RawBase, args, new.target ?? RawBase);
       };
       GuardedBase.prototype = RawBase.prototype;
       Object.setPrototypeOf(GuardedBase, RawBase);
@@ -4329,22 +4318,34 @@ export function wrapWs(m: Mod): void {
   }
   wrap("WebSocketServer", (t) => t.wsServer?.bind(t), "ws WebSocketServer", ["shouldHandle", "handleUpgrade"]);
   wrap("Server", (t) => t.wsServer?.bind(t), "ws WebSocketServer", ["shouldHandle", "handleUpgrade"]);
-  const client = (t: NetTarget) =>
-    t.wsClient &&
-    ((args: unknown[], target: Function) => {
-      const socket = t.wsClient!(args) as WsSocket;
-      if (target.prototype === proto) {
-        // Without the package `native` is the shim's own, and an app's patches of the hooked one reach the socket too.
-        return Object.getPrototypeOf(socket) === native ? (Object.setPrototypeOf(socket, proto) as object) : socket;
-      }
-      // An object apart, so the app's members never replace the socket's own.
-      const instance = Reflect.construct(EventEmitter, [], target) as EventEmitter;
-      Object.defineProperty(instance, WS_SOCKET, { value: socket, configurable: true });
-      socket[INSTANCE] = instance;
-      routeAccessors();
-      return instance;
+  const native = (m["WebSocket"] as Mod | undefined)?.["prototype"] as Mod | undefined;
+  if (native !== undefined) {
+    const keys = Object.getOwnPropertyNames(native).filter((key) => key !== "constructor");
+    const { routeAccessors } = socketPrototype(native, keys, (self) => (self as { [WS_SOCKET]?: WsSocket })[WS_SOCKET], native);
+    const client = (t: NetTarget) =>
+      t.wsClient &&
+      ((args: unknown[], target: Function | undefined) => {
+        const socket = t.wsClient!(args) as WsSocket;
+        if (target === undefined || target.prototype === native) return socket;
+        // An object apart, so the app's members never replace the socket's own.
+        const instance = Reflect.construct(EventEmitter, [], target) as EventEmitter & Mod;
+        Object.defineProperty(instance, WS_SOCKET, { value: socket, configurable: true });
+        // The socket has neither, and `ws`'s own would throw here: `s.pause?.()` skips them, as on the socket.
+        for (const key of ["pause", "resume"]) {
+          if (instance[key] === native[key]) Object.defineProperty(instance, key, { value: undefined, writable: true, configurable: true });
+        }
+        socket[INSTANCE] = instance;
+        routeAccessors();
+        return instance;
+      });
+    wrap("WebSocket", client, "ws WebSocket");
+    Object.defineProperty(m["WebSocket"], Symbol.hasInstance, {
+      value(this: Function, value: unknown): boolean {
+        // A node's plain socket too, which isn't on the package's prototype.
+        return Function.prototype[Symbol.hasInstance].call(this, value) || (this.prototype === native && value instanceof WsSocket);
+      },
     });
-  wrap("WebSocket", client, "ws WebSocket");
+  }
   const wsCtor = m["WebSocket"] as Mod | undefined;
   if (typeof wsCtor === "function") {
     for (const k of [
