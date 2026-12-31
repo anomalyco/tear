@@ -1329,6 +1329,69 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     const protoObserved = equal(protoBlob, new Blob(["xy"])).observed as Record<string, unknown>;
     expect(Object.getOwnPropertyDescriptor(protoObserved, "__proto__")?.value).toBe(42);
 
+    // Deep chains of web built-ins respect remaining inspect depth instead of overflowing the stack.
+    let blobChain: Blob & { next?: unknown } = new Blob(["x"]);
+    for (let i = 0; i < 2_000; i++) {
+      const next = new Blob(["x"]) as Blob & { next?: unknown };
+      next.next = blobChain;
+      blobChain = next;
+    }
+    const chainMsg = equal(blobChain, new Blob(["xy"])).message;
+    expect(chainMsg).toContain("next: [Blob]");
+    expect(chainMsg).not.toContain("[object Blob]");
+
+    // A web built-in at depth 7 collapses to [FormData] instead of falling through to native inspection.
+    const d7Form = form(["f", file("a.csv", "x")]);
+    const atD7 = { d0: { d1: { d2: { d3: { d4: { d5: { d6: d7Form } } } } } } };
+    expect(equal(atD7, {}).message).toBe(
+      "expected {}, observed { d0: { d1: { d2: { d3: { d4: { d5: { d6: [FormData] } } } } } } }",
+    );
+
+    // Shared containers render at each occurrence's own depth (whether visited deep-first or shallow-first).
+    let shortChain: Blob & { next?: unknown } = new Blob(["x"]);
+    for (let i = 0; i < 4; i++) {
+      const next = new Blob(["x"]) as Blob & { next?: unknown };
+      next.next = shortChain;
+      shortChain = next;
+    }
+    const sharedChain = { b: shortChain };
+    const deepFirstMsg = equal({ deep: { a: { b: { c: { d: sharedChain } } } }, shallow: sharedChain }, {}).message;
+    const shallowFirstMsg = equal({ shallow: sharedChain, deep: { a: { b: { c: { d: sharedChain } } } } }, {}).message;
+    expect(deepFirstMsg).toContain("deep: { a: { b: { c: { d: { b: Blob { size: 1, type: '', next: [Blob] } } } } } }");
+    expect(deepFirstMsg).toContain("shallow: { b: Blob { size: 1, type: '', next: Blob { size: 1, type: '', next: Blob {");
+    expect(shallowFirstMsg).toContain("deep: { a: { b: { c: { d: { b: Blob { size: 1, type: '', next: [Blob] } } } } } }");
+    expect(shallowFirstMsg).toContain("shallow: { b: Blob { size: 1, type: '', next: Blob { size: 1, type: '', next: Blob {");
+
+    // Non-array Object.create(Array.prototype) and functions with toJSON() still pass through the web replacer.
+    let fakeLenReads = 0;
+    const fakeArr = Object.create(Array.prototype) as Record<string, unknown>;
+    Object.defineProperty(fakeArr, "length", { enumerable: true, get: () => { fakeLenReads++; return 0; } });
+    fakeArr["blob"] = new Blob(["x"]);
+    expect(equal(fakeArr, {}).observed).toEqual({ length: 0, blob: { size: 1, type: "" } });
+    expect(fakeLenReads).toBe(1);
+    const fnWithBlob = Object.assign(() => {}, { toJSON: () => ({ b: new Blob(["xy"]) }) });
+    expect(equal({ fn: fnWithBlob }, {}).observed).toEqual({ fn: { b: { size: 2, type: "" } } });
+
+    // Empty FormData, URLSearchParams, and Headers still preserve own enumerable properties on Bun and Node.
+    expect(equal(Object.assign(new FormData(), { extra: 1 }), new FormData())).toEqual({
+      name: "value",
+      message: "expected FormData {}, observed FormData { extra: 1 }",
+      expected: {},
+      observed: { extra: 1 },
+    });
+    expect(equal(Object.assign(new URLSearchParams(), { extra: 1 }), new URLSearchParams())).toEqual({
+      name: "value",
+      message: "expected URLSearchParams {}, observed URLSearchParams { extra: 1 }",
+      expected: {},
+      observed: { extra: 1 },
+    });
+    expect(equal(Object.assign(new Headers(), { extra: 1 }), new Headers())).toEqual({
+      name: "value",
+      message: "expected Headers {}, observed Headers { extra: 1 }",
+      expected: {},
+      observed: { extra: 1 },
+    });
+
     // Own enumerable properties on web built-ins stay visible in both message and JSON.
     const taggedBlob = (extra: number) => Object.assign(new Blob(["x"]), { extra });
     expect(equal(taggedBlob(1), taggedBlob(2))).toEqual({
