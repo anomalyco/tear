@@ -164,5 +164,18 @@ for (const native of [true, false]) {
         await h.act("own");
       })).toEqual(["\uFFFD!", 11, true, 3]);
     });
+
+    test("an accessor at a prototype's `0` doesn't reach the bytes a page sends", async () => {
+      // 0x8001 bytes are two strings without the native functions, so two first bytes. Playwright's own code in
+      // the page writes to index 0 too, so the setter only meddles with numbers.
+      const n = 0x8001, view = `window.view = new Uint8Array(${n}).map((_, i) => i * 167 + (i >> 8));`;
+      for (const proto of ["Array", "Object"]) for (const meddle of ["value ^= 1;", "throw new Error('changed by the page');"]) {
+        const accessor = `{ const { defineProperty } = Object, own = { configurable: true, enumerable: true, writable: true };
+          defineProperty(${proto}.prototype, 0, { configurable: true, get() {}, set(value) { if (typeof value === 'number') { ${meddle} } defineProperty(this, 0, { ...own, value }); } }); }\n`;
+        const got = await send(["view"], view + accessor);
+        // Compared as one boolean: a diff of 32 KB says nothing.
+        expect([proto, meddle, got.map(([api, [sent]]) => [api, Bun.deepEquals(sent, body(bytes(n)))])]).toEqual([proto, meddle, SENDS.map(([api]) => [api, true])]);
+      }
+    });
   });
 }

@@ -31,7 +31,7 @@
   const rawStrEndsWith = Function.prototype.call.bind(String.prototype.endsWith);
   const rawStrSlice = Function.prototype.call.bind(String.prototype.slice);
   const rawStrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
-  const RealArray = W.Array, RealTextDecoder = W.TextDecoder, RealUint8Array = W.Uint8Array;
+  const RealTextDecoder = W.TextDecoder, RealUint8Array = W.Uint8Array;
   const rawDecode = Function.prototype.call.bind(RealTextDecoder.prototype.decode);
   const rawEncoding = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(RealTextDecoder.prototype, "encoding").get);
   const rawSetBytes = Function.prototype.call.bind(RealUint8Array.prototype.set);
@@ -1971,7 +1971,7 @@
     const total = rawByteLength(bytes);
     for (let from = 0, left; (left = total - from) > 0; from += 0x8000) {
       const n = left < 0x8000 ? left : 0x8000;
-      const chunk = new RealArray(n);
+      const chunk = { __proto__: null, length: n }; // No array: a page can put a setter on the prototype's `0`.
       for (let i = 0; i < n; i++) chunk[i] = bytes[from + i];
       s += rawFromCharCodes(chunk);
     }
@@ -2366,7 +2366,7 @@
       return all;
     }
     _document() {
-      if (this.readyState !== 4 || this._loaded === 0) return null;
+      if (this.readyState !== 4 || this.status === 0) return null; // An empty body can be a document; a failed request has none.
       if (this._memo === null) {
         const { essence } = this._mime(), html = essence === "text/html";
         // Without a type, `responseXML` is for XML only.

@@ -5,7 +5,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { browser, closeSharedBrowser } from "../src/index.ts";
-import { type Harness, beforeShim, harness } from "./helpers.ts";
+import { type Harness, MS, beforeShim, harness } from "./helpers.ts";
 
 afterAll(() => closeSharedBrowser());
 
@@ -65,6 +65,45 @@ describe("response types", () => {
       expect(await run(get(type), answer(contentType, body))).toEqual(expected);
     });
   }
+
+  test("an empty body is an empty HTML document, but no XML one", async () => {
+    const DOC = "document <html><head></head><body></body></html>", XML = ["text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"];
+    const cases: [type: string, status: number, contentType: string | null, override: string | null, body: number[], expected: string | null][] = [];
+    const MARKS = [[0xef, 0xbb, 0xbf], [0xff, 0xfe], [0xfe, 0xff]];
+    for (const body of [[], [0x20], [0x20, 0x09, 0x0d, 0x0a], ...MARKS, [...MARKS[0]!, 0x20], [...MARKS[1]!, 0x20, 0], [...MARKS[2]!, 0, 0x20]]) {
+      cases.push(["document", 200, "text/html", null, body, DOC], ["document", 200, "Text/HTML; charset=utf-8", null, body, DOC], ["", 200, "text/html", null, body, null]);
+      for (const type of ["document", ""]) for (const xml of XML) cases.push([type, 200, xml, null, body, null]);
+      // The type that counts is the page's own, if it set one.
+      cases.push(["document", 200, "text/xml", "text/html", body, DOC], ["document", 200, null, "text/html", body, DOC], ["", 200, "text/xml", "text/html", body, null]);
+      cases.push(["document", 200, "text/html", "text/xml", body, null], ["document", 200, "text/plain", null, body, null], ["document", 200, null, null, body, null]);
+    }
+    for (const status of [204, 205, 304, 404, 500]) cases.push(["document", status, "text/html", null, [], DOC], ["document", status, "text/xml", null, [], null], ["", status, "text/html", null, [], null]);
+
+    // Each is read twice, as the same document. Half of them come as a single streamed chunk.
+    const code = cases.map(([type, , , override], i) => `{ const x = new XMLHttpRequest(); x.open('GET', S + '/${i}'); x.responseType = '${type}'; ${override === null ? "" : `x.overrideMimeType('${override}');`}
+      x.onload = () => { log[${i}] = [x.status, show(x.responseXML), x.responseXML === x.responseXML, x.responseType === '' || x.response === x.responseXML]; }; x.send(); }`).join("\n");
+    const log = await run(code, async (h) => {
+      for (const { conn, url } of h.sent.slice() as unknown as { conn: string; url: string }[]) {
+        const i = Number(new URL(url).pathname.slice(1)), [, status, contentType, , bytes] = cases[i]!;
+        const head = { conn, kind: "response", status, headers: contentType === null ? {} : { "content-type": contentType } }, body = { bytes: Buffer.from(bytes).toString("base64") };
+        if (i % 2 === 0) { await h.deliver({ ...head, body }); continue; }
+        await h.deliver({ ...head, stream: true });
+        await h.deliver({ conn, kind: "chunk", body });
+        await h.deliver({ conn, kind: "end" });
+      }
+    });
+    expect(cases.map((c, i) => [...c, log[i]])).toEqual(cases.map((c) => [...c, [c[1], c[5], true, true]]));
+  });
+
+  test("a request that failed has no document, whatever its type", async () => {
+    const code = `for (const end of ['reset', 'timeout', 'abort']) { const x = new XMLHttpRequest(); x.open('GET', S + '/' + end); x.overrideMimeType('text/html'); x.responseType = 'document';
+      x.onloadend = () => log.push([end, x.readyState, x.response, x.responseXML]); if (end === 'timeout') x.timeout = 50; x.send(); if (end === 'abort') x.abort(); }`;
+    const log = await run(code, async (h) => {
+      await h.deliver({ conn: "web/0", kind: "reset", reason: "gone" });
+      await h.timers(h.now + 50n * MS);
+    });
+    expect(log).toEqual([["abort", 4, null, null], ["reset", 4, null, null], ["timeout", 4, null, null]]);
+  });
 
   for (const [mime, expected] of [["notamime", "application/octet-stream"], ["a b/c", "application/octet-stream"], ["Image/PNG", "image/png"]] as const) {
     test(`overrideMimeType("${mime}") makes a blob of ${expected}`, async () => {
@@ -639,6 +678,16 @@ describe("requests", () => {
 
 describe("local URLs", () => {
   const BLOB = "const u = URL.createObjectURL(new Blob(['{\"a\":1}'], { type: 'application/json' })); window.x = new XMLHttpRequest();";
+
+  test("an empty file is an empty HTML document", async () => {
+    const h = harness(host());
+    await h.open();
+    await h.act(`(async () => { for (const url of [URL.createObjectURL(new Blob([], { type: 'text/html' })), 'data:text/html,', 'data:text/xml,']) await new Promise((r) => {
+      const x = new XMLHttpRequest(); x.open('GET', url); x.responseType = 'document'; x.onload = () => log.push(show(x.response)); x.onloadend = r; x.send(); }); })()`);
+    const DOC = "document <html><head></head><body></body></html>";
+    expect(await h.observe<unknown[]>()).toEqual([DOC, DOC, null]);
+    await h.close();
+  });
 
   test("have their type, headers and events", async () => {
     const h = harness(host());
