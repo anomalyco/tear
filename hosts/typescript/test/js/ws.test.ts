@@ -2046,6 +2046,8 @@ describe("the ws package, shimmed", () => {
 
   test("an app's subclass of Bun's own ws WebSocket is its own class, and a proxied class or socket still works, in a node and out", async () => {
     const mod = await import("ws");
+    const { get, set } = Object.getOwnPropertyDescriptor(mod.WebSocket.prototype, "binaryType")!;
+    expect([get!.name, set!.name]).toEqual(["get binaryType", "set binaryType"]);
     const inBand: unknown[] = [];
     const act = () => void logWsSubclass(mod.WebSocket, "ws://server.tear.test/", inBand);
     const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null, act }), "client"));

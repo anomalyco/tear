@@ -1,5 +1,8 @@
 /** Opens an app's own subclass of the global `WebSocket` and logs what the app sees of it. Runs on Node and Bun, with tear and without. */
 export function logSubclass(url: string, log: unknown[]): WebSocket {
+  // An app's wrapper, there before the first subclass socket.
+  const { get, set, ...rest } = Object.getOwnPropertyDescriptor(WebSocket.prototype, "binaryType")!;
+  Object.defineProperty(WebSocket.prototype, "binaryType", { ...rest, get() { return get!.call(this); }, set(type) { set!.call(this, type); } });
   class Sub extends WebSocket {
     sent = 0;
     closed = "the app's"; // tear's socket has a `closed` too
