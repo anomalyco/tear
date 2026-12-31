@@ -3264,8 +3264,8 @@ function trackBlob<T extends Blob>(blob: T, path: string): T {
 /** The in-band socket behind each instance of an app's own subclass of the `WebSocket` global. */
 const inBandSockets = new WeakMap<object, TearClientWebSocket>();
 const inBandSocket = (self: object) => rawReflectApply(rawWeakMapGet, inBandSockets, [self]) as TearClientWebSocket | undefined;
-/** What a node's socket has. The rest, like Bun's `ping`, stays native. */
-const SOCKET_KEYS = ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "terminate"];
+/** What a node's socket has. The rest, like Bun's `pause`, stays native. */
+const SOCKET_KEYS = ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "ping", "pong", "terminate"];
 
 interface SocketPrototype {
   readonly proto: object;

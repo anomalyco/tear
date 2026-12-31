@@ -1532,11 +1532,16 @@ export class ReplaySwitch {
       return;
     }
     if (typeof p["status"] === "number" || typeof p["json"] !== "undefined" || typeof p["text"] === "string" || typeof p["body"] === "string") {
+      const own = p["headers"];
       const headers = normalizeHeaders(
-        typeof p["headers"] === "object" && p["headers"] !== null
-          ? (p["headers"] as Readonly<Record<string, HeaderValue>>)
+        typeof own === "object" && own !== null && !Array.isArray(own)
+          ? (own as Readonly<Record<string, HeaderValue>>)
           : undefined,
       );
+      // Match servicePart/responsePart: plain responses don't carry Transfer-Encoding or caller framing headers.
+      delete headers["content-length"];
+      delete headers["transfer-encoding"];
+      delete headers["connection"];
       let body: Body;
       if (typeof p["json"] !== "undefined") {
         body = jsonBody(p["json"], headers);

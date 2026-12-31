@@ -54,8 +54,9 @@ export function response(status: number, body: string, headers: ReplyHeaders = {
 
 /**
  * A response as a test writes it: the status, one body (`json` or `text`, or neither for an
- * empty one), and any headers. `w.services.<name>.reply(call, part)` accepts one of these as
- * well as a {@link ReplyPart}.
+ * empty one), and any headers but `Content-Length`, `Transfer-Encoding` and `Connection`, which
+ * are left out: tear frames the body. `w.services.<name>.reply(call, part)` accepts one of these
+ * as well as a {@link ReplyPart}.
  */
 export interface ResponseSpec {
   readonly status: number;
@@ -76,10 +77,11 @@ export function responsePart(spec: ResponseSpec): ReplyPart {
   if (spec.json !== undefined && spec.text !== undefined) {
     throw new Error("a response has 'json' or 'text', not both");
   }
+  const own = spec.headers;
   const headers: Record<string, string | string[]> = {};
-  for (const [key, value] of Object.entries(spec.headers ?? {})) {
-    // Dropped on purpose: a plain response always lets response() write these two.
-    if (key.toLowerCase() === "content-length" || key.toLowerCase() === "connection") continue;
+  for (const [key, value] of Object.entries(typeof own === "object" && own !== null && !Array.isArray(own) ? own : {})) {
+    // Dropped on purpose: response() frames a plain response, always with its Content-Length.
+    if (["content-length", "transfer-encoding", "connection"].includes(key.toLowerCase())) continue;
     headers[key] = typeof value === "string" ? value : [...value];
   }
   let body = "";

@@ -600,10 +600,11 @@ function servicePart(part: unknown): unknown {
     throw new Failed("defect", "a service reply part kind is respond, send, end or cut");
   }
   const status = typeof p["status"] === "number" ? p["status"] : 200;
+  const own = p["headers"];
   const headers: Record<string, unknown> = {};
-  for (const [name, value] of Object.entries((p["headers"] ?? {}) as Record<string, unknown>)) {
-    // The two set below: with a second Content-Length, HTTP clients refuse the response.
-    if (!["content-length", "connection"].includes(name.toLowerCase())) headers[name] = value;
+  for (const [name, value] of Object.entries(typeof own === "object" && own !== null && !Array.isArray(own) ? own : {})) {
+    // Framed below: HTTP clients refuse a second Content-Length, or a Transfer-Encoding beside it.
+    if (!["content-length", "transfer-encoding", "connection"].includes(name.toLowerCase())) headers[name] = value;
   }
   let body = "";
   if (typeof p["json"] !== "undefined") {

@@ -1311,6 +1311,258 @@ describe("the client WebSocket", () => {
   });
 });
 
+/** Bun's global `WebSocket`, whose `ping()` and `pong()` take any value. */
+type BunSocket = WebSocket & Record<"ping" | "pong", (...data: unknown[]) => unknown>;
+
+describe("ping() and pong() on Bun's global WebSocket", () => {
+  /** A real Bun server that logs the control frames it gets, and pings the client with each message. */
+  function realServer(frames: string[][]) {
+    const log = (kind: string) => (_ws: unknown, data: Buffer) => void frames.push([kind, data.toString("base64")]);
+    return Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+      websocket: { message: (ws, data) => void ws.ping(data), ping: log("ws-ping"), pong: log("ws-pong") },
+    });
+  }
+
+  /** Waits for `socket`'s next event of this type. */
+  const next = (socket: WebSocket, type: string) => new Promise((done) => socket.addEventListener(type, done, { once: true }));
+
+  /** A `js()` node on Bun whose acts run what they're given. */
+  function runner() {
+    let run: () => unknown = () => null;
+    const h = track(drive(js<null, null>({ engine: "bun", runtime: builtins(), start: () => null, act: () => run() }), "client"));
+    return { h, act: async (call: () => unknown) => ((run = call), ok(await h.act(null))) };
+  }
+
+  for (const kind of ["a plain socket", "a subclass's"] as const) {
+    test(`send what they do on real Bun, in every state (${kind})`, async () => {
+      const make = (url: string) => new (kind === "a plain socket" ? WebSocket : class Sub extends WebSocket {})(url) as BunSocket;
+      const payloads = (): unknown[][] => {
+        const rab = new ArrayBuffer(2, { maxByteLength: 4 });
+        new Uint8Array(rab).set([0x61, 0x62]);
+        const shrunkRab = new ArrayBuffer(4, { maxByteLength: 4 });
+        const shrunkDv = new DataView(shrunkRab, 2, 2);
+        shrunkRab.resize(1);
+        const overridden = Uint8Array.of(0x61, 0x62);
+        Object.defineProperty(overridden, "byteLength", { value: 1 });
+        Object.defineProperty(overridden, "buffer", {
+          get() {
+            throw new Error("overridden buffer");
+          },
+        });
+        return [
+          [], [undefined], [null], [""], ["h\u00e9"], ["\ud800"], [0], [false], [5n], [{}], [[1, 2]], [new String("s")], [Symbol("s")], ["data", "more"],
+          [{ toString: () => "own" }],
+          [{ toString: () => { throw new RangeError("the app's own"); } }],
+          [new Uint8Array([9, 1, 255, 9]).subarray(1, 3)], [new DataView(new ArrayBuffer(2))], [new Uint8Array([1, 2]).buffer], [new Uint8Array(0)], [overridden],
+          [new SharedArrayBuffer(2)], [new Uint8Array(new SharedArrayBuffer(2))],
+          [rab], [new Uint8Array(rab)], [new Uint8Array(rab, 0, 1)], [new DataView(rab)], [shrunkDv],
+          [new Blob(["a", new Uint8Array([0, 255])])], [new Blob([])], [new File(["f"], "f")], [Bun.file(import.meta.path)],
+          ["x".repeat(125)], ["x".repeat(126)], ["\u00e9".repeat(63)], [new Uint8Array(126)], [new Blob(["x".repeat(126)])],
+        ];
+      };
+      /** What each call returns or throws. */
+      const calls = (socket: BunSocket) =>
+        (["ping", "pong"] as const).flatMap((name) =>
+          payloads().map((data) => {
+            try {
+              return String(socket[name](...data));
+            } catch (err) {
+              const { name: type, code, message } = err as Error & { code?: unknown };
+              // tear words these two its own way.
+              return [type, code, ...(type === "InvalidStateError" || message.startsWith("Cannot convert") ? [] : [message])].join(" ");
+            }
+          }),
+        );
+
+      const realFrames: string[][] = [];
+      const server = realServer(realFrames);
+      const real: string[][] = [];
+      try {
+        const socket = make(`ws://127.0.0.1:${server.port}/`);
+        real.push(calls(socket));
+        await next(socket, "open");
+        real.push(calls(socket));
+        const answered = next(socket, "ping");
+        socket.send("done");
+        await answered;
+        socket.close();
+        real.push(calls(socket));
+        await next(socket, "close");
+        real.push(calls(socket));
+      } finally {
+        server.stop(true);
+      }
+
+      const { h, act } = runner();
+      ok(await h.open());
+      let socket: BunSocket;
+      const results: unknown[] = [(await act(() => calls((socket = make("ws://server.tear.test/"))))).result];
+      ok(await h.deliver(ws.accept("client/0", "server", "client")));
+      const { result, out } = await act(() => calls(socket));
+      const closing = await act(() => (socket.close(), calls(socket)));
+      results.push(result, closing.result);
+      ok(await h.deliver(ws.close("client/0", "server", "client", 1005)));
+      const closed = await act(() => calls(socket));
+      results.push(closed.result);
+
+      expect(results).toEqual(real);
+      expect(closing.out.map((m) => m.kind)).toEqual(["ws-close"]);
+      expect(closed.out).toEqual([]);
+      const frames = out.map((m) => [m.kind, (m as { body?: { bytes: string } }).body?.bytes ?? ""]);
+      expect(frames).toEqual(realFrames.filter(([, data]) => data !== Buffer.from("done").toString("base64")));
+      expect(frames).toHaveLength(2 * 23); // the other 14 of the 37 throw
+      expect(new Set(real[1])).toEqual(
+        new Set([
+          "undefined",
+          "TypeError ",
+          "RangeError  the app's own",
+          "RangeError  The data size must not be greater than 125 bytes. Received 126 bytes.",
+          ...["ping", "pong"].flatMap((name) => [
+            `TypeError ERR_INVALID_ARG_TYPE Argument 1 ('data') to WebSocket.${name} must be an instance of ArrayBuffer`,
+            `TypeError ERR_INVALID_ARG_TYPE Argument 1 ('data') to WebSocket.${name} must be an instance of ArrayBufferView`,
+            `Error  ${name} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`,
+          ]),
+        ]),
+      );
+    });
+  }
+
+  test("go out in the order of the calls, and a ping's or pong's data is of the socket's binaryType", async () => {
+    const types = ["nodebuffer", "arraybuffer", "blob"] as const;
+    const log: unknown[] = [];
+    const watch = (socket: BunSocket) => {
+      for (const type of ["ping", "pong"] as const) {
+        socket.addEventListener(type, async (ev) => {
+          const { data } = ev as unknown as MessageEvent;
+          log.push([type, socket.binaryType, (data as object).constructor.name, await new Response(data).text()]);
+        });
+      }
+      return socket;
+    };
+    const server = realServer([]);
+    try {
+      const socket = watch(new WebSocket(`ws://127.0.0.1:${server.port}/`) as BunSocket);
+      await next(socket, "open");
+      for (const type of types) {
+        socket.binaryType = type as WebSocket["binaryType"];
+        const answers = [next(socket, "pong"), next(socket, "ping")];
+        socket.ping("mine");
+        await answers[0];
+        socket.send("theirs");
+        await answers[1];
+      }
+      // A Blob is read on its own time.
+      while (log.length < 6) await new Promise((done) => setTimeout(done, 1));
+      socket.close();
+    } finally {
+      server.stop(true);
+    }
+    const real = log.splice(0);
+
+    const { h, act } = runner();
+    ok(await h.open());
+    let socket: BunSocket;
+    await act(() => void (socket = watch(new WebSocket("ws://server.tear.test/") as BunSocket)));
+    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    for (const type of types) {
+      const { out } = await act(() => {
+        socket.binaryType = type as WebSocket["binaryType"];
+        socket.send("before");
+        socket.ping("mine");
+        socket.pong(new Uint8Array([1]));
+        socket.send("after");
+      });
+      const mine = { bytes: Buffer.from("mine").toString("base64") };
+      expect(json(out)).toEqual([
+        ws.text("client/0", "client", "server", "before"),
+        ws.ping("client/0", "client", "server", mine),
+        ws.pong("client/0", "client", "server", { bytes: "AQ==" }),
+        ws.text("client/0", "client", "server", "after"),
+      ]);
+      ok(await h.deliver(ws.pong("client/0", "server", "client", mine)));
+      ok(await h.deliver(ws.ping("client/0", "server", "client", { bytes: Buffer.from("theirs").toString("base64") })));
+    }
+    expect(log).toEqual(real);
+    expect(log).toEqual(
+      types.flatMap((type) => {
+        const name = { nodebuffer: "Buffer", arraybuffer: "ArrayBuffer", blob: "Blob" }[type];
+        return [["pong", type, name, "mine"], ["ping", type, name, "theirs"]];
+      }),
+    );
+  });
+
+  test("Node's global keeps Buffer on control events and ServerWebSocket still accepts resizable buffers", async () => {
+    const nodeLog: string[] = [];
+    const nodeClient = track(
+      drive(
+        js<null, null>({
+          engine: "node",
+          runtime: builtins(),
+          start: () => null,
+          act: () => {
+            const socket = new WebSocket("ws://server.tear.test/");
+            for (const type of ["ping", "pong"] as const) {
+              socket.addEventListener(type, (ev) => {
+                const { data } = ev as unknown as MessageEvent;
+                nodeLog.push(`${type}:${Buffer.isBuffer(data)}:${Buffer.isBuffer(data) ? data.toString("utf8") : String(data)}`);
+              });
+            }
+            return socket.binaryType;
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await nodeClient.open());
+    const opened = ok(await nodeClient.act(null));
+    expect(opened.result).toBe("blob");
+    ok(await nodeClient.deliver(ws.accept("client/0", "server", "client")));
+    ok(await nodeClient.deliver(ws.ping("client/0", "server", "client", { bytes: Buffer.from("hi").toString("base64") })));
+    ok(await nodeClient.deliver(ws.pong("client/0", "server", "client", { bytes: Buffer.from("ok").toString("base64") })));
+    expect(nodeLog).toEqual(["ping:true:hi", "pong:true:ok"]);
+
+    let serverWs: { ping(data?: unknown): number } | undefined;
+    const srv = track(
+      drive(
+        js<null, null>({
+          engine: "bun",
+          runtime: builtins(),
+          start: () => {
+            Bun.serve({
+              port: 3000,
+              fetch: (req, s) => (s.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+              websocket: {
+                open(s) {
+                  serverWs = s as unknown as { ping(data?: unknown): number };
+                },
+                message() {},
+              },
+            });
+            return null;
+          },
+          act: () => {
+            const rab = new ArrayBuffer(2, { maxByteLength: 4 });
+            new Uint8Array(rab).set([0x61, 0x62]);
+            return [serverWs!.ping(rab), serverWs!.ping(new Uint8Array(rab))];
+          },
+        }),
+        "server",
+      ),
+    );
+    ok(await srv.open());
+    ok(await srv.deliver(ws.open("c/0", "client", "server", "http://server.tear.test:3000/")));
+    const res = ok(await srv.act(null));
+    expect(res.result).toEqual([2, 2]);
+    expect(res.out.map((m) => [m.kind, (m as { body?: { bytes: string } }).body?.bytes])).toEqual([
+      ["ws-ping", "YWI="],
+      ["ws-ping", "YWI="],
+    ]);
+  });
+});
+
 describe("Bun.serve's websocket handlers", () => {
   function server(opts: { refuse?: boolean } = {}) {
     const log: unknown[] = [];
@@ -1961,25 +2213,28 @@ describe("the ws package, shimmed", () => {
     ]);
   });
 
-  test("the WebSocket global has no public ping or pong methods", async () => {
-    const h = track(
-      drive(
-        js<null, unknown>({
-          runtime: builtins(),
-          start: () => null,
-          act: () => {
-            const ws = new WebSocket("ws://server.tear.test/live") as unknown as Record<string, unknown>;
-            return [typeof ws["ping"], typeof ws["pong"]];
-          },
-        }),
-        "client",
-      ),
-    );
-    ok(await h.open());
-    const act = ok(await h.act({}));
-    expect(json(act.out)).toMatchObject([{ kind: "ws-open", url: "ws://server.tear.test/live" }]);
-    expect(act.result).toEqual(["undefined", "undefined"]);
-  });
+  for (const [engine, type] of [["bun", "function"], ["node", "undefined"]] as const) {
+    test(`the WebSocket global has ${engine === "bun" ? "" : "no "}public ping and pong methods on ${engine}`, async () => {
+      const h = track(
+        drive(
+          js<null, unknown>({
+            engine,
+            runtime: builtins(),
+            start: () => null,
+            act: () => {
+              const ws = new WebSocket("ws://server.tear.test/live") as unknown as Record<string, unknown>;
+              return [typeof ws["ping"], typeof ws["pong"]];
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const act = ok(await h.act({}));
+      expect(json(act.out)).toMatchObject([{ kind: "ws-open", url: "ws://server.tear.test/live" }]);
+      expect(act.result).toEqual([type, type]);
+    });
+  }
 
   test("the ws client sends control frames and emits ping/pong events", async () => {
     const log: unknown[] = [];
