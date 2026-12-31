@@ -548,6 +548,18 @@ describe("EffectHostScheduler in a concurrent round", () => {
     const got = await round([{ id: "x" }, { id: "bad", fails: true }]);
     expect(got).toMatchObject({ steps: { a: [] }, replied: [], errors: ["bad failed"] });
   }, 2_000);
+
+  test("a host's own round says how many calls to wait for when it makes fewer at once", async () => {
+    const got = await round([{ id: "x" }, { id: "y" }], {
+      async round(app, jobs) {
+        app.sched.expectCalls(1);
+        const out: unknown[] = [];
+        for (const job of jobs) out.push(await work(app, job.id));
+        return out;
+      },
+    });
+    expect(got).toMatchObject({ steps: { a: ["x:start", "x:end", "y:start", "y:end"] }, replied: ["x", "y"], errors: [] });
+  }, 2_000);
 });
 
 describe("EffectHostScheduler.settle with owed calls", () => {

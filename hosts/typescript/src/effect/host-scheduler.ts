@@ -93,8 +93,8 @@ const microtasks = async (n = 4): Promise<void> => {
  *
  * Return it from `Host.scheduler` and the host library drives it: `begin(schedule)` on each step,
  * `settle(due)` before `observe`, `log()` on every reply and `teardown()` at `close`. Your
- * `act` runs the step's effects with `run(effect)` (a round's calls start together once all of
- * them have arrived).
+ * `act` runs the step's effects with `run(effect)` (a round's calls start together once every
+ * call that can still arrive has: see {@link EffectHostScheduler.expectCalls}).
  * When no fiber can run: open I/O (wrapped in `io`) is awaited up to a deadline; with none open,
  * the virtual clock moves to the next timer (unless `autoAdvance` is off). Before each choice
  * between runnable fibers, open I/O is drained first, so what completes in the background joins
@@ -108,6 +108,8 @@ export class EffectHostScheduler implements HostScheduler {
   private readonly pendingIo = new Map<number, OpenIo>();
   private nextIo = 1;
   private running: Running[] = [];
+  /** How many calls `run` waits for before it starts them. */
+  private expected = 1;
   private readonly maxQuanta: number;
   private readonly ioDeadlineMs: number;
   private readonly settleHorizonNs: bigint;
@@ -163,6 +165,17 @@ export class EffectHostScheduler implements HostScheduler {
   begin(schedule: Schedule | undefined, continuation = false): void {
     this.steps.begin(schedule, continuation);
     this.running = [];
+    this.expected = this.steps.expectedCalls();
+  }
+
+  /**
+   * Sets how many calls `run` waits for in a concurrent round. The library passes the number of
+   * this host's acts that haven't ended. A host whose own `round` makes fewer calls at once sets it
+   * itself, for example `expectCalls(1)` before running one effect at a time.
+   */
+  expectCalls(calls: number): void {
+    this.expected = calls;
+    if (this.running.length >= calls) void this.startCalls();
   }
 
   /**
@@ -238,8 +251,8 @@ export class EffectHostScheduler implements HostScheduler {
   }
 
   /**
-   * Forks `effect` and runs the scheduler until it completes (with a round, until every call of
-   * the round has arrived and completed). Throws when it can't complete: no fiber runnable, no
+   * Forks `effect` and runs the scheduler until it completes (with a round, until every call
+   * it waits for has arrived and completed). Throws when it can't complete: no fiber runnable, no
    * timer pending and no I/O arriving before the deadline. With `autoAdvance` off, an effect
    * waiting on a timer that isn't due (or on something tear hasn't delivered) isn't stuck: the
    * scheduler returns control once quiet and the promise stays pending until a later turn.
@@ -263,21 +276,24 @@ export class EffectHostScheduler implements HostScheduler {
       },
     );
     this.running.push(entry);
-    if (this.running.length >= this.steps.expectedCalls()) {
-      const batch = this.running;
-      this.running = [];
-      const out = await this.pump(() => batch.every((e) => e.done), { advanceTimers: this.autoAdvance, due: [] });
-      if (!out.done && !(out.reason === "idle" && !this.autoAdvance)) {
-        const why =
-          out.reason === "io"
-            ? `I/O still open after ${this.ioDeadlineMs}ms: ${out.pendingIo.join(", ")}`
-            : out.reason === "quanta"
-              ? `no result after ${this.maxQuanta} scheduler quanta`
-              : "no fiber runnable, no timer pending and no I/O open";
-        for (const e of batch) if (!e.done) e.fail(new Error(`effect is blocked: ${why}`));
-      }
-    }
+    if (this.running.length >= this.expected) await this.startCalls();
     return Promise.race([result, entry.blocked]);
+  }
+
+  /** Runs the scheduler until the calls that have arrived complete, or fails those that can't. */
+  private async startCalls(): Promise<void> {
+    const batch = this.running;
+    this.running = [];
+    const out = await this.pump(() => batch.every((e) => e.done), { advanceTimers: this.autoAdvance, due: [] });
+    if (!out.done && !(out.reason === "idle" && !this.autoAdvance)) {
+      const why =
+        out.reason === "io"
+          ? `I/O still open after ${this.ioDeadlineMs}ms: ${out.pendingIo.join(", ")}`
+          : out.reason === "quanta"
+            ? `no result after ${this.maxQuanta} scheduler quanta`
+            : "no fiber runnable, no timer pending and no I/O open";
+      for (const e of batch) if (!e.done) e.fail(new Error(`effect is blocked: ${why}`));
+    }
   }
 
   /**

@@ -107,6 +107,13 @@ export interface HostScheduler {
   beginStep?(): void;
   /** Starts a request; `continuation` is true for a later request of the same step (its turn). */
   begin(schedule: Schedule | undefined, continuation?: boolean): void;
+  /**
+   * How many of a concurrent round's calls can still arrive at this host: its share of the round
+   * before the first act, then one fewer each time an act ends. Optional: only a scheduler that
+   * waits for a round's calls to start them together needs it, since the schedule's `calls` counts
+   * the actions of every host.
+   */
+  expectCalls?(calls: number): void;
   log(): ScheduleLog;
   /** Cheap scheduling progress counters; defaults to reading `log()` when absent. */
   progress?(): SchedulerProgress;
@@ -1707,6 +1714,11 @@ export class LocalTrial {
         [...groups].map(async ([name, batch]) => {
           if (this.closed) return;
           const entry = this.byName.get(name)!;
+          let unfinished = batch.length;
+          const expectCalls = () => {
+            for (const scheduler of entry.schedulers) scheduler.expectCalls?.(unfinished);
+          };
+          expectCalls();
           if (batch.length > 1 && entry.host.round !== undefined) {
             const values = await this.executor.run(name, () => entry.host.round!(entry.app, batch.map((b) => b.action), entry.ctx), false);
             if (this.closed) return;
@@ -1724,6 +1736,8 @@ export class LocalTrial {
                     if (this.closed) return;
                     const reply = await entry.host.act(entry.app, item.action, entry.ctx);
                     if (this.closed) return;
+                    unfinished--;
+                    expectCalls();
                     out.push({ sent: item.sent, reply: wireValue(reply) });
                   }),
                 );
