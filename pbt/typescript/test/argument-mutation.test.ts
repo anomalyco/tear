@@ -158,6 +158,24 @@ describe("copyShared", () => {
     expect(copyShared(named).byteLength).toBe(8);
   });
 
+  test("copies a Node Buffer as a Buffer, not shared with the original", () => {
+    const value = { bytes: Buffer.from([1, 2, 3]) };
+    const copy = copyShared(value);
+    expect(Buffer.isBuffer(copy.bytes)).toBe(true);
+    expect(copy.bytes).not.toBe(value.bytes);
+    copy.bytes[0] = 7;
+    expect(value.bytes[0]).toBe(1);
+    expect(copy.bytes.toString("hex")).toBe("070203");
+
+    const buffer = new ArrayBuffer(4);
+    const over = { buffer, bytes: Buffer.from(buffer, 1, 2), view: new Uint8Array(buffer) };
+    const overCopy = copyShared(over);
+    expect(overCopy.bytes.buffer).toBe(overCopy.buffer);
+    overCopy.bytes[0] = 9;
+    expect(overCopy.view[1]).toBe(9);
+    expect(new Uint8Array(buffer)).toEqual(new Uint8Array(4));
+  });
+
   test("shares detached buffers, shared memory and objects with another type's prototype", () => {
     const detached = new Uint8Array(4);
     structuredClone(detached.buffer, { transfer: [detached.buffer] });

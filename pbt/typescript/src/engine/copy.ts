@@ -1,6 +1,12 @@
 const TYPED_ARRAY: unknown = Object.getPrototypeOf(Uint8Array.prototype);
 
 /**
+ * Node's `Buffer`, where the runtime has one. It is a `Uint8Array` subclass, so its prototype
+ * sits one level below the typed array prototypes and the view check in `copyObject` misses it.
+ */
+const BufferCtor = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+
+/**
  * Plain objects and dense arrays inside a snapshot whose fields are all ordinary, so a spread or
  * `slice()` copies them whole. Checking every field costs far more than the copy. Nobody else holds
  * a snapshot, so what was checked stays true.
@@ -85,6 +91,12 @@ function copyObject(value: object, seen: Map<object, unknown>): object {
   if (proto === ArrayBuffer.prototype) {
     // A slice can't be resized, so a resizable buffer is shared.
     return keep((value as { resizable?: boolean }).resizable ? value : (value as ArrayBuffer).slice(0));
+  }
+  if (BufferCtor !== undefined && value instanceof BufferCtor) {
+    const buffer = copyShared(value.buffer, seen);
+    // The buffer is shared memory, or couldn't be copied.
+    if (buffer === value.buffer) return keep(value);
+    return keep(BufferCtor.from(buffer, value.byteOffset, value.byteLength));
   }
   if (proto === DataView.prototype || Object.getPrototypeOf(proto) === TYPED_ARRAY) {
     const view = value as DataView | Uint8Array;
