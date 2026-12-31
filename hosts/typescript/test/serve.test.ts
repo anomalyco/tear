@@ -901,6 +901,30 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect(high[5]).toMatchObject({ error: { kind: "assert", failure: { name: "stale", message: "known bug: stale (TICKET-1)", knownBug: true, issue: "TICKET-1" } } });
   });
 
+  test("a failed expect keeps its name when its values or message can't be sent as they are", async () => {
+    const cycle = (v: number) => {
+      const node: Record<string, unknown> = { v };
+      node.self = node;
+      return node;
+    };
+    const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "unencodable",
+      hosts: { app: counter() },
+      choices: () => [],
+      act(_w, action) {
+        if (action === "bigint") tearExpect({ total: 10n }, "balance").toEqual({ total: 11n });
+        if (action === "cycle") tearExpect<unknown>(cycle(1), "node").toMatch({ v: 2 });
+        // The message is cut at 2,000 characters, here inside the emoji.
+        if (action === "cut") tearExpect("x".repeat(1998) + "👋", "title").toEqual("");
+      },
+    };
+    const got = await run([t], [open(1), act(2, "bigint"), act(3, "cycle"), act(4, "cut")]);
+    expect(got[1]).toMatchObject({ error: { kind: "assert", failure: { name: "balance", expected: "{ total: 11n }", observed: "{ total: 10n }" } } });
+    expect(got[2]).toMatchObject({ error: { kind: "assert", failure: { name: "node", pattern: { v: 2 } } } });
+    expect(got[3]).toMatchObject({ error: { kind: "assert", failure: { name: "title", expected: "" } } });
+  });
+
   test("expect compares Maps, Sets, Dates and other built-ins by content", () => {
     const fails = (actual: unknown, expected: unknown) => {
       for (const [a, b] of [[actual, expected], [expected, actual]]) {
