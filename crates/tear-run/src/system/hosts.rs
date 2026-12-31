@@ -4,7 +4,7 @@ use super::driver::DriverProcess;
 use super::transcript::{hash as transcript_hash, write_data_root, Divergence, Transcript};
 use crate::host_link::{
     default_call_timeout, encode_close_frame, with_timeout_hint, HostCommand, HostLink,
-    ProcessLink, CALL_TIMEOUT_ENV,
+    ProcessLink, CALL_TIMEOUT_ENV, MAX_CALL_TIMEOUT,
 };
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -196,14 +196,11 @@ impl SystemHosts {
     }
 
     /// How long a host has for each reply (default 10 s) and for `open` (default 30 s, a first
-    /// start included).
+    /// start included), each at most 24 h.
     #[must_use]
     pub fn with_timeouts(mut self, call: Duration, open: Duration) -> Self {
-        self.call_timeout = call;
-        self.open_timeout = open;
-        for host in &mut self.hosts {
-            host.link.set_call_timeout(call);
-        }
+        self.call_timeout = call.min(MAX_CALL_TIMEOUT);
+        self.open_timeout = open.min(MAX_CALL_TIMEOUT);
         if let Some(driver) = self.driver.as_mut() {
             driver.set_call_timeout(call);
         }
@@ -380,6 +377,7 @@ impl SystemHosts {
             }
         };
         let mut send_res = Ok(());
+        h.link.set_write_timeout(timeout);
         for chunk in &wire_chunks {
             if let Err(err) = h.link.send(chunk) {
                 send_res = Err(err);
@@ -1044,6 +1042,58 @@ mod tests {
         let hosts = hosts.with_record_dir("/rec");
         assert_eq!(hosts.record_dir("a"), Some(PathBuf::from("/rec/a")));
         assert_eq!(hosts.record_dir("b c"), Some(PathBuf::from("/rec/b_c")));
+    }
+
+    #[test]
+    fn timeouts_above_the_maximum_are_clamped() {
+        let hosts = SystemHosts::new(vec![spec("a")], ["a"], Path::new("/t"))
+            .with_timeouts(Duration::MAX, Duration::MAX);
+        assert_eq!(hosts.call_timeout, MAX_CALL_TIMEOUT);
+        assert_eq!(hosts.open_timeout, MAX_CALL_TIMEOUT);
+    }
+
+    /// A host may take longer than a call to read its open. A later write to it, and every write
+    /// to the driver, gets the call timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_gets_the_open_timeout_to_read_its_open() {
+        let dir = tempfile::tempdir().unwrap();
+        // More than a pipe holds: writing a frame with it takes a process that reads.
+        let big = "x".repeat(256 * 1024);
+        let host = SystemHostSpec {
+            nodes: vec![big.clone()],
+            command: crate::host_link::late_host(),
+            ..spec("a")
+        };
+        let mut hosts = SystemHosts::new(vec![host], ["a"], dir.path())
+            .with_timeouts(Duration::from_millis(100), Duration::from_secs(30))
+            .with_driver(DriverProcess::new(
+                HostCommand::new("sleep").arg("30").ring2_only(),
+            ));
+        hosts
+            .answer(SystemNeed::Open {
+                host: "a".to_owned(),
+                seed: 1,
+                now_ns: 0,
+                nodes: Vec::new(),
+                bug: None,
+            })
+            .expect("the host reads its open after longer than a call");
+        let act = SystemNeed::Act {
+            id: 1,
+            node: big.clone(),
+            action: Value::Null,
+            now_ns: 0,
+            schedules: BTreeMap::new(),
+        };
+        let driver_open = SystemNeed::DriverOpen {
+            seed: 1,
+            bug: Some(big),
+        };
+        for need in [act, driver_open] {
+            let problem = hosts.answer(need).expect_err("it never reads this");
+            assert!(problem.contains("no write for 0.1s"), "{problem}");
+        }
     }
 
     /// Its `dataDir` would be the shared directory, wiped when it opens.

@@ -2,10 +2,10 @@
 //! with its stdout and stderr kept as the trial's log.
 
 #[cfg(unix)]
-use super::MAX_CALL_TIMEOUT;
+use super::format_write_timeout;
 use super::{
     default_call_timeout, format_timeout, is_valid_close_reply, spawn_frame_reader, HostLink,
-    ReaderMsg, Standins, CLOSE_GRACE_TIMEOUT,
+    ReaderMsg, Standins, CLOSE_GRACE_TIMEOUT, MAX_CALL_TIMEOUT,
 };
 use crate::channel::ChannelWriter;
 use std::collections::BTreeMap;
@@ -332,9 +332,8 @@ pub struct ProcessLink {
     /// Whether the running process has answered an open since it started.
     opened: bool,
     /// How long a write to the host may block before it counts as a hang-up.
-    /// Refreshed by each trial's open (or `set_call_timeout` for system hosts and drivers).
     #[cfg_attr(not(unix), allow(dead_code))]
-    call_timeout: Duration,
+    write_timeout: Duration,
     standins: Standins,
     stderr: Arc<Mutex<StderrTail>>,
     stderr_drain: Arc<StderrDrain>,
@@ -377,7 +376,7 @@ impl ProcessLink {
             spawns: 0,
             reused: false,
             opened: false,
-            call_timeout: default_call_timeout(),
+            write_timeout: default_call_timeout(),
             standins: Standins::default(),
             stderr: Arc::new(Mutex::new(StderrTail::new(STDERR_CAP_BYTES))),
             stderr_drain: Arc::new(StderrDrain::new(-1, Vec::new())),
@@ -431,11 +430,6 @@ impl ProcessLink {
     /// skip only Linux `unshare()`. Accepted but ignored on other platforms.
     pub fn set_no_namespaces(&mut self, enabled: bool) {
         self.no_namespaces = enabled;
-    }
-
-    /// Sets how long a write to the host may block before it counts as a hang-up.
-    pub(crate) fn set_call_timeout(&mut self, timeout: Duration) {
-        self.call_timeout = timeout;
     }
 
     /// Whether the most recent `start` reused an already-running warm host process.
@@ -1038,13 +1032,8 @@ impl HostLink for ProcessLink {
             .as_mut()
             .ok_or("the host's channel is closed")?;
         #[cfg(unix)]
-        let write_result = {
-            let timeout = self.call_timeout;
-            let deadline = Instant::now()
-                .checked_add(timeout.min(MAX_CALL_TIMEOUT))
-                .unwrap_or_else(Instant::now);
-            write_all_before_deadline(to_host, frame, deadline)
-        };
+        let write_result =
+            write_all_before_deadline(to_host, frame, Instant::now() + self.write_timeout);
         #[cfg(not(unix))]
         let write_result = to_host.write_all(frame).and_then(|()| to_host.flush());
         if let Err(err) = write_result {
@@ -1053,11 +1042,10 @@ impl HostLink for ProcessLink {
                 err.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ) {
-                let timeout = self.call_timeout;
                 let _ = self.stop(Duration::ZERO);
                 return Err(format!(
-                    "host hung up: no write for {:.1}s (it stopped reading)",
-                    timeout.as_secs_f64()
+                    "host hung up: no write for {} (it stopped reading)",
+                    format_write_timeout(self.write_timeout)
                 ));
             }
             return Err(match self.stop(Duration::from_millis(200)) {
@@ -1066,6 +1054,10 @@ impl HostLink for ProcessLink {
             });
         }
         Ok(())
+    }
+
+    fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout.min(MAX_CALL_TIMEOUT);
     }
 
     /// A round's frames in one write, so they reach the host together.
@@ -1163,7 +1155,7 @@ impl HostLink for ProcessLink {
     }
 
     fn opened(&mut self, call_timeout: Duration) -> Result<(), String> {
-        self.call_timeout = call_timeout;
+        self.set_write_timeout(call_timeout);
         self.opened = true;
         Ok(())
     }
@@ -1733,6 +1725,28 @@ mod tests {
         let err = io::Error::from_raw_os_error(libc::ENOENT);
         let message = spawn_error(std::path::Path::new("bun"), &err, &sandbox);
         assert_eq!(message, format!("failed to spawn \"bun\": {err}"));
+    }
+
+    /// The deadline and the error both come from this value, so they name the same timeout.
+    #[test]
+    fn a_write_timeout_above_the_maximum_is_clamped() {
+        let mut link = ProcessLink::new(HostCommand::new("true"));
+        link.opened(Duration::MAX).expect("any timeout is taken");
+        assert_eq!(link.write_timeout, MAX_CALL_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_small_positive_write_timeout_is_not_reported_as_zero() {
+        let mut link = ProcessLink::new(HostCommand::new("sleep").arg("30").ring2_only());
+        link.start(0, None).expect("starts the host process");
+        link.set_write_timeout(Duration::from_millis(20));
+        let frame = vec![b'x'; 64 * 1024];
+        let problem = (0..256)
+            .find_map(|_| link.send(&frame).err())
+            .expect("the pipe fills up");
+        assert!(problem.contains("no write for 0.020s"), "{problem}");
+        assert!(!link.running(), "a timed-out write must stop the host");
     }
 
     #[cfg(unix)]

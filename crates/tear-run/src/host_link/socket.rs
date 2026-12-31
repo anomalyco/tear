@@ -16,8 +16,8 @@
 //! passed it the descriptors, and that channel has no hello.)
 
 use super::{
-    format_timeout, is_valid_close_reply, spawn_frame_reader, HostLink, ReaderMsg, Standins,
-    CLOSE_GRACE_TIMEOUT, DEFAULT_CALL_TIMEOUT,
+    format_timeout, format_write_timeout, is_valid_close_reply, spawn_frame_reader, HostLink,
+    ReaderMsg, Standins, CLOSE_GRACE_TIMEOUT, DEFAULT_CALL_TIMEOUT, MAX_CALL_TIMEOUT,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -299,6 +299,8 @@ impl TimedRead for Stream {
 struct Connection {
     name: String,
     stream: Stream,
+    /// The write timeout `stream` has now.
+    write_timeout: Option<Duration>,
     rx: Receiver<ReaderMsg>,
     in_flight: Arc<AtomicUsize>,
 }
@@ -318,8 +320,7 @@ pub struct SocketLink {
     token: String,
     accept_timeout: Duration,
     /// How long a write to the connected host may block before it counts as a hang-up.
-    /// Refreshed by each trial's open.
-    call_timeout: Duration,
+    write_timeout: Duration,
     conn: Option<Connection>,
     /// Whether the connected host has answered an open since it dialed in.
     opened: bool,
@@ -340,7 +341,7 @@ impl SocketLink {
             expect: None,
             token,
             accept_timeout: Duration::from_secs(30),
-            call_timeout: DEFAULT_CALL_TIMEOUT,
+            write_timeout: DEFAULT_CALL_TIMEOUT,
             conn: None,
             opened: false,
             accepted: 0,
@@ -554,11 +555,6 @@ impl SocketLink {
             }
         }
         stream.set_read_timeout(None).map_err(|e| e.to_string())?;
-        // A host that stops reading must not wedge the run: a write that can't finish in a
-        // call's time is a hang-up, the same as one refused.
-        stream
-            .set_write_timeout(Some(self.call_timeout))
-            .map_err(|e| e.to_string())?;
         if !reader.buffer().is_empty() {
             return Err("frames sent before the hello was answered".to_owned());
         }
@@ -568,6 +564,7 @@ impl SocketLink {
         Ok(Connection {
             name: hello.name,
             stream,
+            write_timeout: None,
             rx,
             in_flight,
         })
@@ -592,7 +589,10 @@ impl SocketLink {
             return;
         };
         let deadline = Instant::now() + grace;
-        let _ = conn.stream.set_write_timeout(Some(grace));
+        if conn.stream.set_write_timeout(Some(grace)).is_err() {
+            return;
+        }
+        conn.write_timeout = Some(grace);
         if conn
             .stream
             .write_all(close_frame)
@@ -684,7 +684,18 @@ impl HostLink for SocketLink {
 
     fn send(&mut self, frame: &[u8]) -> Result<(), String> {
         let name = self.name();
+        let timeout = self.write_timeout;
         let conn = self.conn.as_mut().ok_or("no host is connected")?;
+        // A host that stops reading must not wedge the run: install the request's write timeout
+        // before writing, and retire the connection rather than falling through to an unbounded
+        // write if the socket refuses it (including macOS EINVAL after the peer hung up).
+        if conn.write_timeout != Some(timeout) {
+            if let Err(e) = conn.stream.set_write_timeout(Some(timeout)) {
+                self.hang_up();
+                return Err(format!("{name} hung up: {e}"));
+            }
+            conn.write_timeout = Some(timeout);
+        }
         if let Err(e) = conn
             .stream
             .write_all(frame)
@@ -694,18 +705,22 @@ impl HostLink for SocketLink {
                 e.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             );
-            let timeout = self.call_timeout;
             self.hang_up();
             return Err(if timed_out {
                 format!(
-                    "{name} hung up: no write for {:.1}s (it stopped reading)",
-                    timeout.as_secs_f64()
+                    "{name} hung up: no write for {} (it stopped reading)",
+                    format_write_timeout(timeout)
                 )
             } else {
                 format!("{name} hung up: {e}")
             });
         }
         Ok(())
+    }
+
+    fn set_write_timeout(&mut self, timeout: Duration) {
+        // A socket has no zero timeout.
+        self.write_timeout = timeout.clamp(Duration::from_millis(1), MAX_CALL_TIMEOUT);
     }
 
     /// A round's frames in one write, so they reach the host together.
@@ -775,12 +790,7 @@ impl HostLink for SocketLink {
     }
 
     fn opened(&mut self, call_timeout: Duration) -> Result<(), String> {
-        self.call_timeout = call_timeout;
-        if let Some(conn) = self.conn.as_ref() {
-            conn.stream
-                .set_write_timeout(Some(call_timeout))
-                .map_err(|e| e.to_string())?;
-        }
+        self.set_write_timeout(call_timeout);
         self.opened = true;
         Ok(())
     }
@@ -960,5 +970,53 @@ mod tests {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             },
         );
+    }
+
+    /// A write timeout out of range is brought into it before it is used, so the error names the
+    /// timeout the socket had.
+    #[test]
+    fn a_write_timeout_out_of_range_is_clamped_in_the_error_too() {
+        for (asked, used, expected_text) in [
+            (Duration::MAX, MAX_CALL_TIMEOUT, "no write for 86400.0s"),
+            (
+                Duration::ZERO,
+                Duration::from_millis(1),
+                "no write for 0.001s",
+            ),
+            (
+                Duration::from_nanos(1),
+                Duration::from_millis(1),
+                "no write for 0.001s",
+            ),
+        ] {
+            let mut link = SocketLink::listen_addr("127.0.0.1:0".parse().unwrap())
+                .unwrap()
+                .accept_timeout(Duration::from_secs(5));
+            let mut host = TcpStream::connect(link.local_addr().unwrap()).expect("dials");
+            host.write_all(&encode_hello(&Hello::host("main").with_token(link.token())))
+                .expect("says hello");
+            link.start(0, None).expect("takes the host");
+            link.opened(asked).expect("any timeout is taken");
+            link.send(b"\n").expect("the socket has room");
+            let conn = link.conn.as_ref().expect("a host is connected");
+            assert_eq!(conn.write_timeout, Some(used), "the socket took it");
+            // Shorten it on the socket alone, so the test doesn't wait a day.
+            conn.stream
+                .set_write_timeout(Some(Duration::from_millis(20)))
+                .expect("the socket is open");
+            // The host never reads. It hangs up in the end, so a write that does wait fails.
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(5));
+                drop(host);
+            });
+            let frame = vec![b'x'; 256 * 1024];
+            let problem = (0..256)
+                .find_map(|_| link.send(&frame).err())
+                .expect("the socket fills up");
+            assert!(
+                problem.contains(expected_text),
+                "asked for {asked:?}, expected {expected_text:?}: {problem}"
+            );
+        }
     }
 }

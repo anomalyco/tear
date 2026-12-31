@@ -3,7 +3,7 @@
 
 use crate::host_link::{
     default_call_timeout, encode_close_frame, with_timeout_hint, HostCommand, HostLink,
-    ProcessLink, CALL_TIMEOUT_ENV,
+    ProcessLink, CALL_TIMEOUT_ENV, MAX_CALL_TIMEOUT,
 };
 use std::time::Duration;
 use tear_mbt_core::system::{SystemAnswer, SystemNeed, SystemReply};
@@ -41,17 +41,15 @@ impl DriverProcess {
         }
     }
 
-    /// How long to wait for each reply (default 10 s).
+    /// How long to wait for each reply (default 10 s, at most 24 h).
     #[must_use]
     pub fn with_call_timeout(mut self, d: Duration) -> Self {
-        self.call_timeout = d;
-        self.link.set_call_timeout(d);
+        self.set_call_timeout(d);
         self
     }
 
     pub fn set_call_timeout(&mut self, d: Duration) {
-        self.call_timeout = d;
-        self.link.set_call_timeout(d);
+        self.call_timeout = d.min(MAX_CALL_TIMEOUT);
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -164,6 +162,7 @@ impl DriverProcess {
             }
         };
         let mut sent = Ok(());
+        self.link.set_write_timeout(self.call_timeout);
         for chunk in &chunks {
             if let Err(e) = self.link.send(chunk) {
                 sent = Err(e);
@@ -214,5 +213,16 @@ impl DriverProcess {
                 tail.len()
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_timeout_above_the_maximum_is_clamped() {
+        let driver = DriverProcess::new(HostCommand::new("true")).with_call_timeout(Duration::MAX);
+        assert_eq!(driver.call_timeout, MAX_CALL_TIMEOUT);
     }
 }
