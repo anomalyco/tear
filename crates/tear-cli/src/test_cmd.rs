@@ -213,7 +213,10 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     if opts.listen.is_some() && plans.len() != 1 {
         return Err(CliError::new("--listen takes one test"));
     }
-    check_mode_flags(&opts, matches!(plans[0].kind, PlanKind::System(_)))?;
+    let all_systems = plans
+        .iter()
+        .all(|plan| matches!(plan.kind, PlanKind::System(_)));
+    check_mode_flags(&opts, all_systems)?;
     for plan in &plans {
         if let PlanKind::Ts { test, .. }
         | PlanKind::Crate { test, .. }

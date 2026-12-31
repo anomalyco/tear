@@ -1781,6 +1781,27 @@ fn usage_errors_name_the_flag_and_the_command() {
 }
 
 #[test]
+fn twice_refuses_mixed_system_and_single_host_targets_in_either_order() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    project.install("explore.system.ts", fixtures::SYSTEM);
+
+    for (first, second) in [
+        ("counter.tear.ts", "explore.system.ts"),
+        ("explore.system.ts", "counter.tear.ts"),
+    ] {
+        let out = project.tear(&["test", first, second, "--runs", "1", "--twice"]);
+        let text = said(&out);
+        assert_eq!(out.status.code(), Some(3), "{first}, {second}: {text}");
+        assert!(out.stdout.is_empty(), "{text}");
+        assert!(
+            text.contains("--twice compares a replayed trial or a system run"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn a_pct_depth_above_max_is_a_usage_error_before_running() {
     let project = Project::new();
     project.install("counter.tear.ts", fixtures::COUNTER);
