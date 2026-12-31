@@ -4,7 +4,7 @@ import { js } from "../../../../src/js/index.ts";
 import type { Probes } from "./probe-app.ts";
 
 // Of another realm. Made here because tear refuses `node:vm` inside a trial.
-const foreign: ArrayBuffer = runInNewContext("Uint8Array.of(52).buffer");
+const foreign: Uint8Array = runInNewContext("Uint8Array.of(52)");
 
 await js<Probes, { probe: string }>({
   engine: "node",

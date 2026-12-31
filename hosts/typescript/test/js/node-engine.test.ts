@@ -88,6 +88,18 @@ describe("a js({ engine: \"node\" }) host process", () => {
     await h.exit();
   });
 
+  test("node:http takes another realm's Uint8Array, and refuses other buffers before the head goes out, as real Node does", async () => {
+    const h = probes();
+    okay(await h.open());
+    const served = okay(await h.deliver({ conn: "c1", from: "client", to: "solo", kind: "request", method: "GET", url: "http://solo.tear.test/foreign", headers: {}, body: null }));
+    expect(served.out).toMatchObject([{ kind: "response", status: 500, body: { text: "4" } }]);
+    const sent = okay(await h.act({ probe: "http foreign" }));
+    expect(sent.result).toBe("ERR_INVALID_ARG_TYPE");
+    expect(sent.out).toMatchObject([{ kind: "request", body: { text: "4" } }]);
+    okay(await h.close());
+    await h.exit();
+  });
+
   test("timer callbacks and AbortSignal.timeout's listeners run in the async context the timer was set in", async () => {
     const h = probes();
     okay(await h.open());
