@@ -938,6 +938,18 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     passes(new Headers({ "X-Id": "1", accept: "*/*" }), new Headers({ accept: "*/*", "x-id": "1" }));
     passes(new URLSearchParams("q=1&p=%20"), new URLSearchParams("q=1&p=+"));
     passes(form("a"), form("a"));
+    const upload = (name: string, text: string, type = "text/plain") => {
+      const data = new FormData();
+      data.set("file", new File([text], name, { type }));
+      return data;
+    };
+    fails(upload("a.txt", "x"), upload("b.txt", "x"));
+    fails(upload("a.txt", "x"), upload("a.txt", "xy"));
+    fails(upload("a.txt", "x"), upload("a.txt", "x", "text/csv"));
+    passes(upload("a.txt", "x"), upload("a.txt", "x"));
+    fails(new Blob(["x"]), new Blob(["xy"]));
+    // The tag alone gives no entries to read, so these are plain objects and nothing throws.
+    for (const tag of ["Headers", "URLSearchParams", "FormData", "Blob", "File"]) passes({ [Symbol.toStringTag]: tag }, {});
     fails(Uint8Array.of(1).buffer, Uint8Array.of(2).buffer);
     fails(new Map([["a", undefined]]), new Map([["b", undefined]]));
     // Their own properties count too.
@@ -983,7 +995,7 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     passes(new Date(1), runInNewContext("new Date(1)"));
     passes(new Map([["a", { n: 1 }]]), runInNewContext("new Map([['a', { n: 1 }]])"));
 
-    for (const value of [new Set(["a"]), new Map([["a", 1]]), new Date(1), new Error("a")]) {
+    for (const value of [new Set(["a"]), new Map([["a", 1]]), new Date(1), new Error("a"), Headers.prototype, URLSearchParams.prototype, FormData.prototype]) {
       expect(() => tearExpect<unknown>(value, "value").toEqual({})).toThrow(TestFailure);
       expect(() => tearExpect<unknown>({}, "value").toEqual(value)).toThrow(TestFailure);
     }

@@ -366,7 +366,16 @@ function hiddenContent(value: object): unknown[] | undefined {
   // Not instanceof, which misses these from another realm.
   const tag = Object.prototype.toString.call(value);
   if (tag === "[object URL]") return ["url", (value as URL).href];
-  if (tag === "[object Headers]" || tag === "[object URLSearchParams]" || tag === "[object FormData]") return [tag, [...(value as Iterable<unknown>)]];
+  try {
+    if (tag === "[object Headers]" || tag === "[object URLSearchParams]" || tag === "[object FormData]") return [tag, [...(value as Iterable<unknown>)]];
+    // Node tags a File as File, Bun as Blob. The bytes can't be read without waiting.
+    if (tag === "[object Blob]" || tag === "[object File]") {
+      const { size, type, name } = value as File;
+      if (typeof size === "number") return ["blob", size, type, name];
+    }
+  } catch {
+    // A prototype, or an object that only claims the tag: compared by its keys.
+  }
   return undefined;
 }
 
