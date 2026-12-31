@@ -3,22 +3,14 @@
 //! races found, replayed and shrunk, --twice, --jobs, env.restart, the hosts' shared directory,
 //! per-stream --schedule, recording and tear view --info, and the Node and Effect host fixtures.
 //! The systems are under tests/fixtures/systems*/.
+mod support;
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::symlink_dir;
 
 const TEAR_BIN: &str = env!("CARGO_BIN_EXE_tear");
-
-fn symlink_dir(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(src, dst)
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_dir(src, dst)
-    }
-}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
