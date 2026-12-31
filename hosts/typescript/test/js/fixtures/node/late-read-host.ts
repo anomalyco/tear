@@ -12,7 +12,18 @@ let settle!: (how: How) => void;
 class Held extends Blob {
   override arrayBuffer(): Promise<ArrayBuffer> {
     return new Promise((resolve, reject) => {
-      settle = (how) => (how === "resolve" ? resolve(new ArrayBuffer(1)) : reject(new Error("unreadable")));
+      settle = (how) => {
+        if (how !== "resolve") return reject(new Error("unreadable"));
+        const buf = new ArrayBuffer(1);
+        Object.defineProperty(buf, "byteLength", {
+          get() {
+            // If tear inspects the resolved buffer after its trial ended, this leaks into the next trial's outbox.
+            new WebSocket("ws://server.tear.test/stale-bytes");
+            return 1;
+          },
+        });
+        resolve(buf);
+      };
     });
   }
 }

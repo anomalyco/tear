@@ -7,7 +7,7 @@ import { constants } from "node:os";
 import { Readable } from "node:stream";
 import { getSystemErrorMap } from "node:util";
 import { js } from "../../src/js/index.ts";
-import { CLOSED, CLOSING, OPEN, SocketArguments, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
+import { CLOSED, CLOSING, CONNECTING, OPEN, SocketArguments, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import type { Message } from "../../src/system/index.ts";
 import type { WireMessage } from "../../src/system/protocol.ts";
@@ -2703,8 +2703,65 @@ describe("the ws package, shimmed", () => {
     expect(ok(await hBun.act({})).result).toBe(true);
   });
 
-  test("protocol, readyState and the on… attributes are enumerable, as ws 8 defines them", () => {
-    for (const name of ["protocol", "readyState", "onopen", "onmessage", "onerror", "onclose"]) {
+  // What ws 8.23.4 and Node's global give on Node 24 and 26, and Bun's own ws and global on 1.4.4, 1.4.5 and 1.5.0.
+  test("a client's url is its address in full, login included, whatever its state, and a ws server's socket has none", async () => {
+    const changed = new URL("ws://server.tear.test/page");
+    const addresses: [address: string | URL, url: string][] = [
+      ["ws://server.tear.test/page", "ws://server.tear.test/page"],
+      ["ws://server.tear.test", "ws://server.tear.test/"],
+      ["ws://server.tear.test?a=b", "ws://server.tear.test/?a=b"],
+      ["ws://SERVER.tear.test/a/../b c", "ws://server.tear.test/b%20c"],
+      ["ws://us%40er:p%20s@server.tear.test", "ws://us%40er:p%20s@server.tear.test/"],
+      [new URL("ws://server.tear.test/page"), "ws://server.tear.test/page"],
+      [changed, "ws://server.tear.test/page"],
+    ];
+    for (const engine of ["node", "bun"] as const) {
+      for (const kind of ["ws", "global"] as const) {
+        let socket!: WsSocket | WebSocket;
+        const seen: unknown[] = [];
+        const see = () => seen.push([socket.readyState, socket.url]);
+        const act = (_app: null, i: number) => {
+          const [address] = addresses[i]!;
+          changed.pathname = "/page";
+          socket = kind === "ws" ? new WsSocket(address, undefined, undefined, engine) : new WebSocket(address);
+          changed.pathname = "/since";
+          see();
+          socket.onopen = () => {
+            see();
+            socket.close();
+            see();
+          };
+          if (socket instanceof WsSocket) socket.on("error", () => {});
+          socket.onclose = see;
+        };
+        const h = track(drive(js<null, number>({ engine, runtime: builtins(), start: () => null, act }), "client"));
+        ok(await h.open());
+        for (const [i, [, url]] of addresses.entries()) {
+          for (const refused of [false, true]) {
+            seen.length = 0;
+            const { conn } = ok(await h.act(i)).out[0]!;
+            if (refused) ok(await h.deliver({ conn, from: "server", to: "client", kind: "response", status: 401, headers: {}, body: { text: "no" } }));
+            else {
+              ok(await h.deliver(ws.accept(conn, "server", "client")));
+              ok(await h.deliver(ws.close(conn, "server", "client")));
+            }
+            const states = refused ? [CONNECTING, CLOSED] : [CONNECTING, OPEN, CLOSING, CLOSED];
+            expect({ engine, kind, i, seen }).toEqual({ engine, kind, i, seen: states.map((state) => [state, url]) });
+          }
+        }
+      }
+    }
+
+    let served: WsSocket | null = null;
+    const start = () => void new WsServer({ port: 8080 }).on("connection", (s: WsSocket) => (served = s));
+    const h = track(drive(js<void, null>({ runtime: builtins(), start, act: () => null }), "server"));
+    ok(await h.open());
+    ok(await h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/page")));
+    expect(["url" in served!, served!.url, WsSocket.prototype.url]).toEqual([true, undefined, undefined]);
+  });
+
+  test("protocol, readyState, url and the on… attributes are enumerable, as ws 8 defines them", () => {
+    for (const name of ["protocol", "readyState", "url", "onopen", "onmessage", "onerror", "onclose"]) {
       expect(Object.getOwnPropertyDescriptor(WsSocket.prototype, name)?.enumerable).toBe(true);
     }
   });

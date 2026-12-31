@@ -514,8 +514,43 @@ describe("a js({ engine: \"node\" }) host process", () => {
     const conn = connOf("global");
     expect(await seen(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }))).toMatchObject({ sent: [], failed: expect.stringContaining(unread) });
     const say = (text: string) => h.deliver({ conn, from: "server", to: "solo", kind: "ws-message", body: { text } });
-    expect((await say("more")).out).toEqual([]);
+    expect(okay(await say("more")).out).toEqual([]);
     expect(okay(await say("close")).out.map((m) => m.kind)).toEqual(["ws-close"]);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  // What Node 24.20.0 and 26.12.1 do over a real connection.
+  test("Node's global WebSocket reads a Blob when it's sent, and reports one it can't read once, as on real Node", async () => {
+    const h = probes();
+    okay(await h.open());
+    const opens = okay(await h.act({ probe: "global unreadable blobs" })).out as Extract<Message, { kind: "ws-open" }>[];
+    /** What goes out at each of a socket's steps, and the Blob whose error fails that turn. */
+    const cases: Record<string, [sent: string[], unread: string | null][]> = {
+      queued: [[["0", "1"], "a"]],
+      later: [[[], "b"], [[], null], [[], null], [[], null], [["ws-close"], null]],
+      "more blobs": [[[], "c"], [[], "d"], [[], null], [[], "e"]],
+      closed: [[["ws-close"], "f"]],
+      "closed first": [[["ws-close"], null], [[], "held"]],
+      "as passed": [[["0", "1", "3"], null]],
+      "close in toString": [[["ws-close"], "h"]],
+      "close in blob": [[["ws-close"], null]],
+    };
+    for (const [name, steps] of Object.entries(cases)) {
+      const { conn } = opens.find((m) => decodeURI(new URL(m.url).pathname) === `/${name}`)!;
+      okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+      for (const [i, [sent, unread]] of steps.entries()) {
+        const r = await h.act({ probe: name });
+        const out = r.out.map((m) => {
+          const { kind, body } = m as { kind: string; body?: { text?: string; bytes?: string } };
+          return body === undefined ? kind : (body.text ?? Buffer.from(body.bytes!, "base64").toString());
+        });
+        const failed = r.ok ? null : r.error.message.split("\n")[0];
+        expect({ name, i, out, failed }).toEqual({ name, i, out: sent, failed: unread && expect.stringContaining(`can't read ${unread}`) });
+      }
+    }
+    expect(okay(await h.settle()).result).toEqual(["a", "b", "c", "d", "e", "f", "held", "g", "h", "converted while closing", "i"]);
     okay(await h.close());
     await h.exit();
     expect(await h.stderr).toBe("");
@@ -580,6 +615,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(init.result).toEqual({
       binaryType: "nodebuffer",
       earlyError: "false:Error:WebSocket is not open: readyState 0 (CONNECTING)",
+      url: "ws://server.tear.test/api",
     });
     const conn = init.out[0]!.conn;
     okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));

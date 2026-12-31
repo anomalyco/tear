@@ -203,6 +203,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
     },
     "ws api": () => {
       const sock = new WsWebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/api`) as unknown as WsWebSocket & {
+        readonly url: string;
         binaryType: string;
         addEventListener(type: string, fn: (ev: unknown) => void, opts?: { once?: boolean }): void;
         removeEventListener(type: string, fn: (ev: unknown) => void): void;
@@ -234,7 +235,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
         log.push(["onmessage", typeof d, Buffer.isBuffer(d)]);
       };
       sock.onclose = (ev) => log.push(["onclose", ev.code, ev.reason, ev.wasClean]);
-      return { binaryType, earlyError };
+      return { binaryType, earlyError, url: sock.url };
     },
     "ws failures": () => {
       const url = ctx.urls["server"]!.replace(/^http/, "ws");
@@ -388,6 +389,87 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
         native.send("queued");
       };
       native.onmessage = (ev) => (ev.data === "close" ? native.close(4000, "bye") : native.send("later"));
+      return null;
+    },
+    "global unreadable blobs": () => {
+      const reading = (name: string, read: () => Promise<ArrayBuffer>) => Object.assign(new Blob([name]), { arrayBuffer: () => (log.push(name), read()) });
+      const bad = (name: string) => reading(name, () => Promise.reject(new Error(`can't read ${name}`)));
+      let fail!: () => void;
+      const held = reading("held", () => new Promise((_, reject) => (fail = () => reject(new Error("can't read held")))));
+      const uses: Record<string, ((s: WebSocket) => void)[]> = {
+        queued: [
+          (s) => {
+            s.send("0");
+            s.send(new Blob(["1"]));
+            s.send(bad("a"));
+            s.send("2");
+            s.send(new Blob(["3"]));
+            queueMicrotask(() => s.send("4"));
+            setImmediate(() => s.send("5"));
+            setTimeout(() => s.send("6"), 0);
+          },
+        ],
+        later: [(s) => s.send(bad("b")), (s) => s.send("1"), (s) => s.send(Uint8Array.of(2)), (s) => s.send(new Blob(["3"])), (s) => s.close(4000, "bye")],
+        "more blobs": [(s) => s.send(bad("c")), (s) => s.send(bad("d")), (s) => s.send("1"), (s) => s.send(bad("e"))],
+        closed: [
+          (s) => {
+            s.send(bad("f"));
+            s.close(4000, "bye");
+            s.send(bad("never read"));
+          },
+        ],
+        "closed first": [
+          (s) => {
+            s.send(held);
+            s.close(4000, "bye");
+          },
+          () => fail(),
+        ],
+        "as passed": [
+          (s) => {
+            const bytes = Buffer.from("1");
+            s.send(new Blob(["0"]));
+            s.send(bytes);
+            bytes.write("2");
+            s.send(reading("g", async () => Uint8Array.of(51).buffer));
+          },
+        ],
+        "close in toString": [
+          (s) => {
+            s.send(bad("h"));
+            s.send({
+              toString() {
+                s.close(4000, "bye");
+                return "x";
+              },
+            } as unknown as string);
+            try {
+              s.send({
+                toString() {
+                  throw new RangeError("converted while closing");
+                },
+              } as unknown as string);
+            } catch (err) {
+              log.push((err as Error).message);
+            }
+          },
+        ],
+        "close in blob": [
+          (s) => {
+            s.send(
+              reading("i", () => {
+                s.close(4000, "bye");
+                return Promise.resolve(Uint8Array.of(88).buffer);
+              }),
+            );
+          },
+        ],
+      };
+      const url = ctx.urls["server"]!.replace(/^http/, "ws");
+      for (const [name, steps] of Object.entries(uses)) {
+        const s = new WebSocket(`${url}/${name}`);
+        probes[name] = () => steps.shift()!(s);
+      }
       return null;
     },
     "ws file blobs": async () => {

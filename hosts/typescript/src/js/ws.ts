@@ -261,8 +261,15 @@ function bunData(data: unknown, call: string): unknown {
 }
 
 /** `make` of `data`, or of a Blob's bytes: at once on Bun, and once they're read on Node. */
-function withBytes<T>(data: unknown, call: string, make: (data: unknown) => T): T | Promise<T> {
-  return data instanceof Blob && !onBun ? data.arrayBuffer().then(make) : make(bunData(data, call));
+function withBytes<T>(
+  data: unknown,
+  call: string,
+  make: (data: unknown) => T,
+  active?: () => boolean,
+): T | undefined | Promise<T | undefined> {
+  return data instanceof Blob && !onBun
+    ? data.arrayBuffer().then((bytes) => (active !== undefined && !active() ? undefined : make(bytes)))
+    : make(bunData(data, call));
 }
 
 /**
@@ -639,7 +646,7 @@ export class TearClientWebSocket extends EventTarget {
     this.port = port;
     this.conn = conn;
     this.to = to;
-    this.url = asked.url;
+    this.url = new URL(asked.url).href;
     this.#asked = asked;
     this[OUTGOING] = new Outgoing(port, conn, to);
     this.binaryType = binaryType;
@@ -648,12 +655,21 @@ export class TearClientWebSocket extends EventTarget {
 
   send(data: Frame): void {
     // Bun looks at the data before the state: it refuses a file's Blob on a closing socket too.
+    // Node converts non-binary arguments before checking readyState, per WebIDL.
     if (onBun) data = bunData(data, "send") as Frame;
+    else if (typeof data !== "string" && !(data instanceof Blob) && !isBufferSource(data)) data = domString(data);
     if (this.readyState === CONNECTING) throw new DOMException("WebSocket is not open: readyState 0 (CONNECTING)", "InvalidStateError");
     if (this.readyState !== OPEN) return;
-    this[OUTGOING].frame("ws-message", () => withBytes(data, "send", frameBody))?.catch((err: unknown) => {
-      if (this[OUTGOING].active()) this.port.fail(err);
-    });
+    // Node reads a Blob right away and reports a failed read once, even if the socket has closed since. What's
+    // sent after it is dropped without an error.
+    const outgoing = this[OUTGOING];
+    const body = withBytes(data, "send", frameBody, () => outgoing.active());
+    if (body instanceof Promise) {
+      body.catch((err: unknown) => {
+        if (outgoing.active()) this.port.fail(err);
+      });
+    }
+    if (this.readyState === OPEN) outgoing.frame("ws-message", () => body);
   }
 
   close(code?: number, reason?: string): void {
@@ -863,7 +879,7 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
       : failure === "no protocol" ? ["Missing client protocol"]
       : failure === "wrong protocol" || failure === "unasked protocol" ? ["Mismatch client protocol"]
       : [`Expected 101 status code: ${failure}`];
-    const message = `WebSocket connection to '${withoutLogin(new URL(this.url).href)}' failed: ${reason}`;
+    const message = `WebSocket connection to '${withoutLogin(this.url)}' failed: ${reason}`;
     const error = Object.assign(new Error(message), code !== undefined && { code });
     return new ErrorEvent("error", { message, error });
   }
@@ -1167,6 +1183,7 @@ export class WsSocket extends EventEmitter {
   readonly bufferedAmount = 0;
   binaryType = "nodebuffer";
   private readonly inner: {
+    readonly url?: string;
     readyState: number;
     readonly protocol: string | null;
     readonly [ABORTED]: boolean;
@@ -1261,6 +1278,11 @@ export class WsSocket extends EventEmitter {
     return this.inner.protocol ?? "";
   }
 
+  /** The address a client connects to. A server's socket has none. */
+  get url(): string | undefined {
+    return this.inner?.url;
+  }
+
   get onopen(): ((ev: Event) => unknown) | null {
     return this.getOn("open") as ((ev: Event) => unknown) | null;
   }
@@ -1322,7 +1344,11 @@ export class WsSocket extends EventEmitter {
     // ws converts the data before it looks whether the socket is still open, so bad data always throws.
     const body = data instanceof Blob ? null : wsBody(data, options);
     if (!this.checkSendState(done)) return;
-    this.transmit("ws-message", () => body ?? withBytes(data, "send", (bytes) => wsBody(bytes, options)), done);
+    this.transmit(
+      "ws-message",
+      () => body ?? withBytes(data, "send", (bytes) => wsBody(bytes, options), () => this.inner[OUTGOING].active()),
+      done,
+    );
   }
 
   close(code?: number, reason?: string | Buffer): void {
@@ -1417,13 +1443,18 @@ export class WsSocket extends EventEmitter {
     this.transmit(
       kind,
       () =>
-        withBytes(data, kind === "ws-ping" ? "ping" : "pong", (bytes) => {
-          const body = controlBody(bytes);
-          if (body !== undefined && frameSize(body) > 125) {
-            throw new RangeError("The data size must not be greater than 125 bytes");
-          }
-          return body;
-        }),
+        withBytes(
+          data,
+          kind === "ws-ping" ? "ping" : "pong",
+          (bytes) => {
+            const body = controlBody(bytes);
+            if (body !== undefined && frameSize(body) > 125) {
+              throw new RangeError("The data size must not be greater than 125 bytes");
+            }
+            return body;
+          },
+          () => this.inner[OUTGOING].active(),
+        ),
       done,
     );
   }
@@ -1464,7 +1495,7 @@ export class WsSocket extends EventEmitter {
 }
 
 // ws 8 defines these enumerable; class accessors aren't.
-makeGettersEnumerable(WsSocket, "protocol", "readyState", "onopen", "onmessage", "onerror", "onclose");
+makeGettersEnumerable(WsSocket, "protocol", "readyState", "url", "onopen", "onmessage", "onerror", "onclose");
 
 /** What a `ws` `WebSocketServer` needs from the platform. */
 export interface WsServerHost {
