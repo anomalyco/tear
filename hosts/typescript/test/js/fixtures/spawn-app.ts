@@ -56,6 +56,14 @@ export function create() {
       return child.pid;
     },
     "kill group": () => process.kill(-sleeper!.pid!, "SIGTERM"),
+    "probe sleeper": () => {
+      try {
+        return process.kill(sleeper!.pid!, 0);
+      } catch (e) {
+        const { code, errno, syscall } = e as NodeJS.ErrnoException;
+        return { code, errno, syscall };
+      }
+    },
     // Swallowed: the request still fails.
     "kill -1": () => swallow(() => process.kill(-1, "SIGTERM")),
     "kill 0": () => swallow(() => process.kill(0, "SIGTERM")),

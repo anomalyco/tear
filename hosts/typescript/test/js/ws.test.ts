@@ -5,6 +5,7 @@ import http from "node:http";
 import { type AddressInfo, createServer } from "node:net";
 import { constants } from "node:os";
 import { Readable } from "node:stream";
+import { getSystemErrorMap } from "node:util";
 import { js } from "../../src/js/index.ts";
 import { CLOSED, CLOSING, OPEN, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
@@ -2106,7 +2107,13 @@ describe("the ws package, shimmed", () => {
       "nothing serving",
       { kind: "reset", reason: "server isn't serving", refused: true },
       "connect ECONNREFUSED 127.0.0.1:80",
-      { code: "ECONNREFUSED", errno: -constants.errno.ECONNREFUSED, syscall: "connect", address: "127.0.0.1", port: 80 },
+      {
+        code: "ECONNREFUSED",
+        errno: [...getSystemErrorMap()].find(([, [name]]) => name === "ECONNREFUSED")?.[0] ?? -constants.errno.ECONNREFUSED,
+        syscall: "connect",
+        address: "127.0.0.1",
+        port: 80,
+      },
     ],
   ] as const) {
     test(`a connection refused with ${what} fails with ws's error`, async () => {

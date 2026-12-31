@@ -74,6 +74,7 @@ const DELIVERED: &[&str] = &[
     r#"{"seq":"5","conn":"tui/0","from":"server","to":"tui","kind":"end"}"#,
     r#"{"seq":"15","conn":"tui/5","from":"server","to":"tui","kind":"response","status":200,"headers":{"content-type":"text/plain","set-cookie":["a=1; Path=/","b=2; HttpOnly"]},"body":{"text":"ok"}}"#,
     r#"{"seq":"6","conn":"server/2","from":"llm","to":"server","kind":"reset","reason":"cut"}"#,
+    r#"{"seq":"21","conn":"tui/8","from":"server","to":"tui","kind":"reset","reason":"server isn't serving (no Bun.serve)","refused":true}"#,
     r#"{"seq":"7","conn":"tui/3","from":"tui","to":"server","kind":"ws-open","url":"ws://server.tear.test/ws","protocols":[]}"#,
     r#"{"seq":"8","conn":"tui/3","from":"server","to":"tui","kind":"ws-accept","protocol":"chat"}"#,
     r#"{"seq":"9","conn":"tui/3","from":"server","to":"tui","kind":"ws-message","body":{"text":"pong ☃"}}"#,

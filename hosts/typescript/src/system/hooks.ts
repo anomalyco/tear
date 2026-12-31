@@ -32,6 +32,7 @@ import { getEventListeners } from "node:events";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
 import { SystemFailure } from "./contract.ts";
+import { libuvErrno } from "./errno.ts";
 import { nodeLoader, setDeterministicRuntimeActive, syncBuiltinESMExports } from "./runtime-state.ts";
 import { raw, stashInternal } from "./raw.ts";
 import { installIntlWatchHooks, rawReflectApply, rawWeakMapDelete, rawWeakMapGet, rawWeakMapSet } from "./intl-watch.ts";
@@ -901,7 +902,7 @@ function nextVirtualChildPid(handler: TimeHandler): number {
 function makeEsrchError(): NodeJS.ErrnoException {
   const err = new Error("kill ESRCH") as NodeJS.ErrnoException;
   err.code = "ESRCH";
-  err.errno = -3;
+  err.errno = libuvErrno("ESRCH");
   err.syscall = "kill";
   return err;
 }

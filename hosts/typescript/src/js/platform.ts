@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { type ActOutcome, type PlatformAdapter, type Ran, type RuntimeAdapter, SystemFailure, type VirtualClock } from "../system/contract.ts";
+import { libuvErrno } from "../system/errno.ts";
 import { importApp } from "../system/preload.ts";
 import { nodeLoader } from "../system/runtime-state.ts";
 import { raw, rawMacrotask } from "../system/raw.ts";
@@ -926,7 +927,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       return true;
     }
     if (this.exitedPids.has(target)) {
-      throw Object.assign(new Error(`kill ESRCH ${pid}`), { code: "ESRCH", errno: -3, syscall: "kill" });
+      throw Object.assign(new Error(`kill ESRCH ${pid}`), { code: "ESRCH", errno: libuvErrno("ESRCH"), syscall: "kill" });
     }
     return false;
   }

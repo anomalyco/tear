@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { fetchRefusedError, refusalOf } from "../../src/js/http-reset.ts";
 import type { Message } from "../../src/system/index.ts";
-import { NODE, T, URLS, msg, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
+import { NODE, NODE_IMPORTS, T, URLS, msg, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
 
 const FETCH_RESET = join(import.meta.dir, "fixtures", "fetch-reset.ts");
+const WINDOWS_ERRNO = join(import.meta.dir, "fixtures", "windows-errno-preload.ts");
 for (const [engine, bin, spawn] of [["node", NODE, spawnNodeHost], ["bun", "bun", spawnHost]] as const) {
   test(`${engine}: a fetch whose peer resets the connection fails with the engine's error code (#314)`, async () => {
     const native = JSON.parse(execFileSync(bin, [FETCH_RESET, "native"], { encoding: "utf8" })).seen;
@@ -45,6 +47,32 @@ for (const [engine, bin, spawn] of [["node", NODE, spawnNodeHost], ["bun", "bun"
       for (const host of Object.values(hosts)) ok(await host.send({ op: "close" }));
     } finally {
       for (const host of Object.values(hosts)) await host.exit();
+    }
+  });
+
+  test(`${engine}: a refused request has libuv's errno on Windows (#314)`, async () => {
+    const h = engine === "bun"
+      ? spawnHost(FETCH_RESET, [], undefined, [WINDOWS_ERRNO])
+      : spawnNodeHost(FETCH_RESET, [], undefined, ["--import", pathToFileURL(WINDOWS_ERRNO).href, ...NODE_IMPORTS]);
+    let seq = 0n;
+    try {
+      ok(await h.send({ op: "open", seed: 1n, nowNs: T, nodes: ["client"], urls: URLS, dataDir: "/tmp", bug: null, restart: false }));
+      const requests = ok(await h.send({ op: "act", node: "client", nowNs: T, action: "refused", schedules: {} })).out;
+      for (const { conn } of requests) {
+        const deliver = { conn, from: "server", to: "client", kind: "reset", reason: "server isn't serving", refused: true, seq: ++seq } as const;
+        ok(await h.send({ op: "turn", node: "client", nowNs: T, deliver, schedules: {} }));
+      }
+      const refused = { code: "ECONNREFUSED", errno: -4078, syscall: "connect", address: "127.0.0.1", port: "PORT" };
+      const fetched = engine === "bun" ? { code: "ECONNREFUSED", cause: null } : { cause: refused };
+      expect(ok(await h.send({ op: "act", node: "client", nowNs: T, action: "seen", schedules: {} })).result).toMatchObject({
+        "fetch GET": fetched,
+        "fetch POST": fetched,
+        "http GET": [refused, "close"],
+        "http POST": [refused, "close"],
+      });
+      ok(await h.send({ op: "close" }));
+    } finally {
+      await h.exit();
     }
   });
 

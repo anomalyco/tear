@@ -1,4 +1,4 @@
-import { constants } from "node:os";
+import { libuvErrno } from "../system/errno.ts";
 
 /** Errors a peer reset rejects a switch `fetch` with: marked structurally, so node:http can tell them apart. */
 const resets = new WeakSet<object>();
@@ -53,7 +53,7 @@ function refusalEndpoint(url: string): { address: string; port: number } {
 export function connectRefused(url: string) {
   const at = refusalEndpoint(url);
   return Object.assign(new Error(`connect ECONNREFUSED ${at.address}:${at.port}`), {
-    errno: -constants.errno.ECONNREFUSED,
+    errno: libuvErrno("ECONNREFUSED"),
     code: "ECONNREFUSED",
     syscall: "connect",
     ...at,
