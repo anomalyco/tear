@@ -11,7 +11,7 @@
 import { EventEmitter } from "node:events";
 import { unescape } from "node:querystring";
 import { SystemFailure } from "../system/contract.ts";
-import { handshakeHeaders } from "../system/headers.ts";
+import { handshakeHeaders, protocolsOf } from "../system/headers.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
 import { connectRefused } from "./http-reset.ts";
 
@@ -39,8 +39,6 @@ const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
 const CLOSE: unique symbol = Symbol("tear.ws.close");
 const ABORTED: unique symbol = Symbol("tear.ws.aborted");
 export const INSTANCE: unique symbol = Symbol("tear.ws.instance");
-/** Set on the options of a socket the `ws` shim opens, which writes its headers as `ws` does. */
-export const WS_PACKAGE: unique symbol = Symbol("tear.ws.package");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
 const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
 const kCode: unique symbol = Symbol("kCode");
@@ -52,17 +50,15 @@ const kTarget: unique symbol = Symbol("kTarget");
 const kType: unique symbol = Symbol("kType");
 const kWasClean: unique symbol = Symbol("kWasClean");
 
-/** What the `WebSocket` global's options object says beyond its headers and protocols. */
-export interface WebSocketInit {
-  readonly protocol?: string;
-  readonly [WS_PACKAGE]?: true;
-}
+/** The bytes a part of a URL stands for, which may not be UTF-8. */
+const urlBytes = (part: string): Buffer =>
+  Buffer.from(part.replace(/%([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))), "latin1");
 
-/** The `authorization` header for the login in `url`, percent-decoded unless `decode` says otherwise, or null without one. */
-export function basicAuth(url: string, decode: (part: string) => string = unescape): string | null {
+/** The `authorization` header for the login in `url`, as the bytes it stands for unless `decode` says otherwise, or null without one. */
+function basicAuth(url: string, decode: (part: string) => Buffer = urlBytes): string | null {
   if (!URL.canParse(url)) return null;
   const { username, password } = new URL(url);
-  return username || password ? basic(`${decode(username)}:${decode(password)}`) : null;
+  return username || password ? basic(Buffer.concat([decode(username), Buffer.from(":"), decode(password)])) : null;
 }
 
 /** `url` as the server sees it: without a login. */
@@ -71,7 +67,116 @@ function withoutLogin(url: string): string {
   return Object.assign(new URL(url), { username: "", password: "" }).href;
 }
 
-const basic = (login: string): string => `Basic ${Buffer.from(login).toString("base64")}`;
+const basic = (login: Buffer): string => `Basic ${login.toString("base64")}`;
+
+const isObject = (value: unknown): value is object => Object(value) === value;
+
+/** The spaces HTTP allows around a header's value. */
+const SPACES = /^[ \t]+|[ \t]+$/g;
+
+/** What a socket asks its server for. */
+export class SocketArguments {
+  readonly url: string;
+  readonly headers: Headers;
+  readonly protocols: readonly string[];
+  /** The subprotocols the server may choose from. */
+  readonly offered: readonly string[];
+  /** Whether the server has to choose one. */
+  readonly mustChoose: boolean;
+  /** What the client drops from the server's choice before it looks at it. */
+  readonly dropped: RegExp;
+
+  constructor(url: string, headers: Headers, protocols: readonly string[], offered = protocols, mustChoose = offered.length > 0, dropped = SPACES) {
+    this.url = url;
+    this.headers = headers;
+    this.protocols = protocols;
+    this.offered = offered;
+    this.mustChoose = mustChoose;
+    this.dropped = dropped;
+  }
+}
+
+/** The arguments of the `WebSocket` global, read and refused as the engine does it. The order shows, since reading one can run the app's code. */
+export function socketArguments(engine: "bun" | "node", address: unknown, second: unknown): SocketArguments {
+  if (second instanceof SocketArguments) return second; // the `ws` shim has read its own
+  const bun = engine === "bun";
+  let url = bun ? `${address as string}` : "";
+  // Node takes an object for a sequence even if its iterator is null, and then throws.
+  const isOptions = isObject(second) && (bun ? iteratorOf(second) == null : !(Symbol.iterator in second));
+  const options = (isOptions ? second : {}) as { headers?: unknown; protocols?: unknown; protocol?: unknown };
+  const pairs = headerPairs(engine, options.headers);
+  let asked = isOptions ? options.protocols : second;
+  // Among the options, Bun takes a null for nothing, and then reads `protocol`.
+  if (isOptions && bun) asked = asked ?? options.protocol ?? undefined;
+  const own = asked === undefined ? [] : domStrings(engine, asked);
+  if (!bun) url = `${address as string}`;
+  checkProtocols(engine, own);
+  const headers = new Headers(pairs);
+  if (bun) {
+    const login = basicAuth(url);
+    if (login !== null && !headers.has("authorization")) headers.set("authorization", login);
+  } else headers.delete("host"); // it writes its own
+  const header = headers.get("sec-websocket-protocol");
+  // Asked for in the header too, and unchecked there: Bun sends the header's alone, and Node both.
+  if (bun) return new SocketArguments(url, headers, header === null ? own : protocolsOf(header));
+  const all = [...protocolsOf(header), ...own];
+  return new SocketArguments(url, headers, all, all, own.length > 0, /^[ \t]+/);
+}
+
+const iteratorOf = (value: object): unknown => (value as Partial<Iterable<unknown>>)[Symbol.iterator];
+
+/** `value` as WebIDL's `DOMString or sequence<DOMString>`. */
+function domStrings(engine: "bun" | "node", value: unknown): string[] {
+  return isObject(value) && (engine === "bun" || Symbol.iterator in value) ? sequence(engine, value, domString) : [domString(value)];
+}
+
+const domString = (value: unknown): string => `${value as string}`; // unlike String(), throws for a symbol
+
+/** `value` as a WebIDL `sequence`: each item is converted before the next is asked for. */
+function sequence<T>(engine: "bun" | "node", value: unknown, convert: (one: unknown) => T, iterator = isObject(value) ? iteratorOf(value) : undefined): T[] {
+  if (typeof iterator !== "function") throw new TypeError("Type error");
+  const all = iterator.call(value) as Iterator<unknown>;
+  const out: T[] = [];
+  // Node never calls `return()` on it.
+  for (const one of { [Symbol.iterator]: () => (engine === "bun" ? all : { next: () => all.next() }) }) out.push(convert(one));
+  return out;
+}
+
+/** `value` as WebIDL's `HeadersInit`. Whether these are good names and values is for `new Headers()` to say. */
+function headerPairs(engine: "bun" | "node", value: unknown): [string, string][] {
+  if (value === undefined || value === null) return [];
+  if (!isObject(value)) throw new TypeError("Type error");
+  const iterator = iteratorOf(value);
+  if (iterator !== undefined && iterator !== null) return sequence(engine, value, (pair) => sequence(engine, pair, byteString) as [string, string], iterator);
+  return Object.keys(value).map((name) => [name, byteString((value as Record<string, unknown>)[name])]);
+}
+
+function byteString(value: unknown): string {
+  const text = domString(value);
+  if (/[^\0-\xff]/.test(text)) throw new TypeError("Type error");
+  return text;
+}
+
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/** Throws the engine's error for a subprotocol that isn't a token, or else for the first that's there twice, in any case. */
+function checkProtocols(engine: "bun" | "node", protocols: readonly string[]): void {
+  const invalid = protocols.find((p) => !TOKEN.test(p));
+  const seen = new Set<string>();
+  const twice = protocols.find((p) => seen.size === seen.add(p.toLowerCase()).size);
+  if (invalid === undefined && twice === undefined) return;
+  if (engine === "node") throw new DOMException("Invalid Sec-WebSocket-Protocol value", "SyntaxError");
+  if (invalid === undefined) throw new SyntaxError(`WebSocket protocols contain duplicates: '${twice}'`);
+  const shown = invalid.replace(/[^ -~]|\\/g, (c) => (c === "\\" ? "\\\\" : `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`));
+  throw new SyntaxError(`Wrong protocol for WebSocket '${shown}'`);
+}
+
+/** What `ws` says of a subprotocol its client refuses. */
+const REFUSED_PROTOCOL = {
+  "no protocol": "Server sent no subprotocol",
+  "wrong protocol": "Server sent an invalid subprotocol",
+  "unasked protocol": "Server sent a subprotocol but none was requested",
+} as const;
 
 /** The error `ws` gives for a handshake that failed. */
 function handshakeErrorOf(client: TearClientWebSocket): Error {
@@ -79,11 +184,12 @@ function handshakeErrorOf(client: TearClientWebSocket): Error {
   const failure = client[FAILURE];
   if (failure === "refused") return connectRefused(client.url);
   if (failure === "cut") return Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  if (failure in REFUSED_PROTOCOL) return new Error(REFUSED_PROTOCOL[failure as keyof typeof REFUSED_PROTOCOL]);
   return new Error(`Unexpected server response: ${failure}`);
 }
 
-/** Why a handshake failed: the status that answered it, nothing serving, a cut connection, or the app's own `close()`. */
-type HandshakeFailure = number | "refused" | "cut" | "closed";
+/** Why a handshake failed: the status that answered it, nothing serving, a cut connection, the app's own `close()`, or the server's subprotocol. */
+type HandshakeFailure = number | "refused" | "cut" | "closed" | keyof typeof REFUSED_PROTOCOL;
 
 type Frame = string | ArrayBufferLike | ArrayBufferView | Blob;
 type FrameKind = "ws-message" | "ws-ping" | "ws-pong";
@@ -496,6 +602,7 @@ export class TearClientWebSocket extends EventTarget {
   readonly [OUTGOING]: Outgoing;
 
   private readonly port: WsPort;
+  readonly #asked: SocketArguments;
   readonly conn: string;
   readonly to: string;
   readonly url: string;
@@ -519,19 +626,18 @@ export class TearClientWebSocket extends EventTarget {
     port: WsPort,
     conn: string,
     to: string,
-    url: string,
-    protocols: readonly string[],
+    asked: SocketArguments,
     binaryType: TearClientWebSocket["binaryType"],
-    headers = new Headers(),
   ) {
     super();
     this.port = port;
     this.conn = conn;
     this.to = to;
-    this.url = url;
+    this.url = asked.url;
+    this.#asked = asked;
     this[OUTGOING] = new Outgoing(port, conn, to);
     this.binaryType = binaryType;
-    port.send({ conn, from: port.node(), to, kind: "ws-open", url: withoutLogin(url), protocols: [...protocols], ...handshakeHeaders(headers) });
+    port.send({ conn, from: port.node(), to, kind: "ws-open", url: withoutLogin(asked.url), protocols: [...asked.protocols], ...handshakeHeaders(asked.headers) });
   }
 
   send(data: Frame): void {
@@ -594,8 +700,16 @@ export class TearClientWebSocket extends EventTarget {
     switch (m.kind) {
       case "ws-accept":
         if (this.readyState !== CONNECTING) return;
+        const chosen = m.protocol?.replace(this.#asked.dropped, "") ?? null;
+        const failure = this.protocolFailure(chosen);
+        if (failure !== null) {
+          this[FAILURE] = failure;
+          this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "reset", reason: "subprotocol" });
+          this.failed();
+          return;
+        }
         this.readyState = OPEN;
-        this.protocol = m.protocol ?? "";
+        this.protocol = chosen ?? "";
         this[INSTANCE].dispatchEvent(new Event("open"));
         return;
       case "ws-message": {
@@ -641,6 +755,14 @@ export class TearClientWebSocket extends EventTarget {
         return;
     }
     throw new SystemFailure("protocol", `a ${m.kind} on WebSocket connection ${m.conn}`);
+  }
+
+  /** What's wrong with the subprotocol the server chose, or null if nothing is. */
+  private protocolFailure(chosen: string | null): HandshakeFailure | null {
+    const { offered, mustChoose } = this.#asked;
+    if (chosen === null) return mustChoose ? "no protocol" : null;
+    if (offered.includes(chosen)) return null;
+    return offered.length > 0 ? "wrong protocol" : "unasked protocol";
   }
 
   /** The connection failed, or never opened. */
@@ -732,6 +854,8 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
       failure === "closed" ? ["WebSocket is closed before the connection is established"]
       : failure === "refused" ? ["Failed to connect", "ECONNREFUSED"]
       : failure === "cut" ? ["Connection ended", "ECONNRESET"]
+      : failure === "no protocol" ? ["Missing client protocol"]
+      : failure === "wrong protocol" || failure === "unasked protocol" ? ["Mismatch client protocol"]
       : [`Expected 101 status code: ${failure}`];
     const message = `WebSocket connection to '${withoutLogin(new URL(this.url).href)}' failed: ${reason}`;
     const error = Object.assign(new Error(message), code !== undefined && { code });
@@ -1016,12 +1140,12 @@ function wsProtocols(wanted: string | string[] | undefined): string[] {
   const list = wanted === undefined ? [] : Array.isArray(wanted) ? wanted : [wanted];
   const seen = new Set<string>();
   for (const p of list) {
-    if (typeof p !== "string" || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p) || seen.has(p)) {
+    if (typeof p !== "string" || !TOKEN.test(p) || seen.has(p)) {
       throw new SyntaxError("An invalid or duplicated subprotocol was specified");
     }
     seen.add(p);
   }
-  return list;
+  return [...seen];
 }
 
 /** A `ws`-style socket over an in-band connection (server side, or wrapping a client). */
@@ -1053,27 +1177,43 @@ export class WsSocket extends EventEmitter {
       this.inner = address.server;
       return;
     }
-    const WS = globalThis.WebSocket as unknown as new (url: string, protocols?: string | string[] | object) => TearClientWebSocket;
+    const WS = globalThis.WebSocket as unknown as new (url: string, asked: SocketArguments) => TearClientWebSocket;
     // As ws reads its arguments: the options may come second, and their protocols count if the argument isn't there.
     const second = typeof protocols === "object" && protocols !== null && !Array.isArray(protocols);
     const opts = (second ? (protocols as WsClientOptions) : options) ?? {};
-    const asked = wsProtocols(second || protocols === undefined ? opts.protocols : (protocols as string | string[]));
+    const wanted = second || protocols === undefined ? opts.protocols : (protocols as string | string[]);
+    const given = opts.headers ?? {};
+    const auth = opts.auth;
+    const origin = opts.origin;
+    const url = String(address);
+    const own = Object.entries(given);
+    const asked = wsProtocols(wanted);
     const headers = new Headers();
-    for (const [k, v] of Object.entries(opts.headers ?? {})) {
+    let authorization: unknown;
+    for (const [k, v] of own) {
+      const lower = k.toLowerCase();
+      if ((engine === "node" ? k === "Sec-WebSocket-Protocol" : lower === "sec-websocket-protocol") && asked.length > 0) continue;
+      if ((engine === "node" ? k === "Origin" : lower === "origin") && origin) continue;
       if (v === undefined) {
         if (engine === "node") throw Object.assign(new TypeError(`Invalid value "undefined" for header "${k}"`), { code: "ERR_HTTP_INVALID_HEADER_VALUE" });
         continue;
       }
+      if (lower === "authorization") authorization = v;
       headers.delete(k);
-      for (const one of [v].flat()) headers.append(k, String(one));
+      // Bun's ws joins an array, which makes a null in it empty.
+      const values = !Array.isArray(v) ? [v] : engine === "bun" && v.length > 0 ? [v.join(", ")] : v;
+      for (const one of values) headers.append(k, `${one as string}`);
     }
     // Its protocols and its options win over the headers, and a login loses to one.
-    if (asked.length > 0) headers.delete("sec-websocket-protocol");
-    if (opts.origin) headers.set("origin", opts.origin);
+    const inHeader = protocolsOf(headers.get("sec-websocket-protocol"));
+    headers.delete("sec-websocket-protocol");
+    if (origin) headers.set("origin", origin);
     // Bun's ws sends the URL's login as the URL has it, still percent-encoded.
-    const login = basicAuth(String(address), engine === "bun" ? String : unescape) ?? (opts.auth ? basic(opts.auth) : null);
-    if (login !== null && !headers.has("authorization")) headers.set("authorization", login);
-    const client = new WS(String(address), { protocols: asked, headers, [WS_PACKAGE]: true });
+    const login = basicAuth(url, (part) => Buffer.from(engine === "bun" ? part : unescape(part))) ?? (auth ? basic(Buffer.from(auth)) : null);
+    // On Node, an empty header loses to it.
+    if (login !== null && (engine === "bun" ? authorization === undefined : !authorization)) headers.set("authorization", login);
+    // ws looks for an answer to its own protocols, whatever a header asked for.
+    const client = new WS(url, new SocketArguments(url, headers, asked.length > 0 ? asked : inHeader, asked));
     this.inner = client;
     client.binaryType = "nodebuffer";
     this.closePending = true;
@@ -1093,8 +1233,13 @@ export class WsSocket extends EventEmitter {
     });
     client.addEventListener("close", (ev) => {
       const e = ev as unknown as { code: number; reason: string };
-      this.closePending = false;
-      this.emit("close", e.code, Buffer.from(e.reason));
+      const close = () => {
+        this.closePending = false;
+        this.emit("close", e.code, Buffer.from(e.reason));
+      };
+      // Over a subprotocol, ws on Node destroys the TCP socket, whose own `close` comes after the event loop's immediates.
+      if (engine === "node" && client[FAILURE] in REFUSED_PROTOCOL) setImmediate(close);
+      else close();
     });
     client.addEventListener("ping", (ev) => this.emit("ping", (ev as MessageEvent).data));
     client.addEventListener("pong", (ev) => this.emit("pong", (ev as MessageEvent).data));
@@ -1313,9 +1458,7 @@ export class WsSocket extends EventEmitter {
 }
 
 // ws 8 defines these enumerable; class accessors aren't.
-for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
-  Object.defineProperty(WsSocket.prototype, name, { enumerable: true });
-}
+makeGettersEnumerable(WsSocket, "protocol", "readyState", "onopen", "onmessage", "onerror", "onclose");
 
 /** What a `ws` `WebSocketServer` needs from the platform. */
 export interface WsServerHost {
@@ -1364,9 +1507,8 @@ export class WsServer extends EventEmitter {
   /** The protocol the server picks from the client's offer. */
   pick(protocols: readonly string[], req: unknown): string | null {
     if (protocols.length === 0) return null;
-    const chosen = this.options.handleProtocols?.(new Set(protocols), req);
-    if (chosen === false) return null;
-    return chosen ?? protocols[0]!;
+    const chosen: unknown = this.options.handleProtocols ? this.options.handleProtocols(new Set(protocols), req) : protocols[0];
+    return chosen ? String(chosen) : null;
   }
 
   /** An accepted connection: wraps it and emits `connection`. */

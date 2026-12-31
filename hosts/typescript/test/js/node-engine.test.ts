@@ -13,6 +13,7 @@ import { Effect } from "effect";
 import { effectHost } from "../../src/effect/index.ts";
 import { CLOSING, OPEN } from "../../src/js/ws.ts";
 import type { Message, SystemReply, TearEffectLayers } from "../../src/system/index.ts";
+import { HANDSHAKES, type realHandshakes } from "./fixtures/node/ws-protocols.ts";
 import { SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
 import { NODE, NODE_IMPORTS, T, URLS, json, msg, nodeImports, spawnNodeHost } from "./helpers.ts";
 
@@ -373,6 +374,35 @@ describe("a js({ engine: \"node\" }) host process", () => {
         ...(what === "lost" ? [[what, "onclose", first]] : []),
         [what, 1006, "", false, listener],
       ]);
+    }
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("the global WebSocket reads its protocols and checks the server's answer as real Node does", async () => {
+    const script = `
+      import { realHandshakes } from ${JSON.stringify(pathToFileURL(join(FIX, "ws-protocols.ts")).href)};
+      console.log(JSON.stringify(await realHandshakes()));
+      process.exit(0);
+    `;
+    const native = Bun.spawnSync({ cmd: [NODE, "--no-warnings", "--input-type=module", "-e", script], timeout: 4_000 });
+    if (!native.success) throw new Error(`Native Node WebSocket probe failed (${native.exitCode}): ${native.stderr.toString()}`);
+    const real = JSON.parse(native.stdout.toString()) as Awaited<ReturnType<typeof realHandshakes>>;
+
+    const h = probes();
+    okay(await h.open());
+    const opens = okay(await h.act({ probe: "ws handshakes" })).out as Extract<Message, { kind: "ws-open" }>[];
+    const asked: Record<string, string> = {};
+    for (const { conn, url, protocols } of opens) {
+      const i = Number(new URL(url).pathname.slice(1));
+      asked[i] = protocols.join(", ");
+      okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: HANDSHAKES[i]![1] ?? null }));
+    }
+    const logs = json(okay(await h.settle()).result) as unknown[][];
+    for (const [i, [protocols]] of HANDSHAKES.entries()) {
+      const label = `${i} ${protocols}`;
+      expect({ label, asked: asked[i], log: logs[i] }).toEqual({ label, ...real[i] } as never);
     }
     okay(await h.close());
     await h.exit();

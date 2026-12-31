@@ -39,7 +39,7 @@ import { installIntlWatchHooks, rawReflectApply, rawWeakMapDelete, rawWeakMapGet
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
-import { INSTANCE, TearBunClientWebSocket, TearClientWebSocket, type WebSocketInit } from "../js/ws.ts";
+import { INSTANCE, type SocketArguments, TearBunClientWebSocket, TearClientWebSocket, socketArguments } from "../js/ws.ts";
 import { captureContext, isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
 import {
   clearVirtualFsWatchers,
@@ -136,8 +136,10 @@ export interface NetTarget {
   fetch(input: Request | string | URL, init: RequestInit | undefined): Promise<Response>;
   /** `Bun.serve(options)`: registers the node's inbound side and returns a stand-in server. */
   captureServe(options: unknown): unknown;
-  /** `new WebSocket(url, protocols)`: an in-band client socket, or throws an escape. */
-  webSocket?(url: string, protocols: string[], headers?: Headers, init?: WebSocketInit): object;
+  /** The engine whose `WebSocket` global the node has; without one, the runtime's. */
+  engine?(): "bun" | "node";
+  /** `new WebSocket()`, its arguments read: an in-band client socket, or throws an escape. */
+  webSocket?(asked: SocketArguments): object;
   /** `node:http(s)` `request`/`get`: an in-band `ClientRequest`, or throws an escape. */
   httpRequest?(module: "node:http" | "node:https", get: boolean, args: unknown[]): unknown;
   /** `node:http(s)` `createServer`: a stand-in server whose `listen` binds nothing. */
@@ -1924,15 +1926,17 @@ function install(s: HookState): Saved[] {
   if (RawWebSocket !== undefined) {
     const TearWebSocket = function WebSocket(this: unknown, url: string | URL, protocols?: string | string[] | Record<string, unknown>): unknown {
       const c = h();
-      watched(c, "unhooked-traffic", `new WebSocket(${String(url)})`);
       const t = currentNetTarget();
+      // The real one reads its own arguments.
+      if (t === null && (c === null ? state().targets.size === 0 : c.mode !== "watch" && hasRing1TrafficPolicy())) {
+        return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], new.target ?? TearWebSocket);
+      }
+      // Bad arguments throw whatever the destination, and open nothing: they aren't an escape.
+      const asked = socketArguments(t?.engine?.() ?? (isBunRuntime ? "bun" : "node"), url, protocols);
+      watched(c, "unhooked-traffic", `new WebSocket(${asked.url})`);
       if (t !== null) {
-        if (t.webSocket === undefined) throw t.escape("WebSocket", String(url));
-        // Bun and Node (undici) also take an options object: `{ headers, protocols }`.
-        const init = typeof protocols === "object" && protocols !== null && !Array.isArray(protocols) ? protocols : {};
-        const wanted = typeof protocols === "string" || Array.isArray(protocols) ? protocols : ((init["protocols"] ?? []) as string | string[]);
-        const list = typeof wanted === "string" ? [wanted] : wanted;
-        const socket = t.webSocket(String(url), list, new Headers((init["headers"] ?? undefined) as Record<string, string> | undefined), init) as TearClientWebSocket;
+        if (t.webSocket === undefined) throw t.escape("WebSocket", asked.url);
+        const socket = t.webSocket(asked) as TearClientWebSocket;
         if (new.target === undefined || (new.target as unknown) === TearWebSocket) return socket;
         // An object apart, so the subclass's members never replace the socket's own.
         const instance = Reflect.construct(EventTarget, [], new.target) as EventTarget;
@@ -1941,9 +1945,8 @@ function install(s: HookState): Saved[] {
         routeAccessors();
         return instance;
       }
-      refuseOffTurn(c, "WebSocket", String(url));
-      if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new WebSocket(${String(url)})`);
-      return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], new.target ?? TearWebSocket);
+      refuseOffTurn(c, "WebSocket", asked.url);
+      throw escapeOn(c!, "unhooked-traffic", `new WebSocket(${asked.url})`);
     } as unknown as typeof WebSocket;
     const { proto, routeAccessors } = socketPrototype(RawWebSocket.prototype);
     set(proto, "constructor", TearWebSocket);

@@ -15,6 +15,7 @@ import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import WebSocketDefault, { WebSocket as WsWebSocket, WebSocketServer } from "ws";
 import { logFailure } from "./ws-failure.ts";
+import { HANDSHAKES, shake } from "./ws-protocols.ts";
 import { logSubclass } from "./ws-subclass.ts";
 
 const require = createRequire(import.meta.url);
@@ -241,6 +242,13 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
         const socket = new WebSocket(url);
         logFailure(what, socket, log);
         if (what === "closed") socket.close();
+      }
+    },
+    "ws handshakes": () => {
+      for (const i of HANDSHAKES.keys()) {
+        const own: unknown[] = [];
+        log.push(own);
+        void shake(`${ctx.urls["server"]!.replace(/^http/, "ws")}/${i}`, i, own);
       }
     },
     "ws subclass": () => void logSubclass(`${ctx.urls["server"]!.replace(/^http/, "ws")}/`, log),

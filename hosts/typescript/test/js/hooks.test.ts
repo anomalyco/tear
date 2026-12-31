@@ -5,7 +5,7 @@ import { Effect, Layer } from "effect";
 import { js } from "../../src/js/index.ts";
 import { effect, effectHost } from "../../src/effect/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
-import { hooksInstalled, installHooks, uninstallHooks } from "../../src/system/hooks.ts";
+import { type TimeHandler, hooksInstalled, installHooks, setTimeHandler, uninstallHooks } from "../../src/system/hooks.ts";
 import { raw } from "../../src/system/index.ts";
 import { Driver } from "../effect-system/helpers.ts";
 import { MS, T, drive, failed, json, ok } from "./helpers.ts";
@@ -180,6 +180,28 @@ describe("holders share the table and the last one restores it", () => {
     } finally {
       send.mockRestore();
       uninstallHooks(holder);
+    }
+  });
+
+  test("with a runtime in charge, only a ring1 traffic policy lets a WebSocket out, and never from a run that's watched", () => {
+    for (const [mode, trafficPolicy, thrown, kinds] of [
+      ["patch", "ring1", "SyntaxError", []], // the real one's, for the URL
+      ["patch", "escape", "SystemFailure", ["unhooked-traffic"]],
+      ["watch", "ring1", "SystemFailure", ["unhooked-traffic"]],
+    ] as const) {
+      const holder = {};
+      const escapes: string[] = [];
+      installHooks(holder, { trafficPolicy });
+      setTimeHandler({ mode, owner: holder, escape: ({ kind }) => void escapes.push(kind) } as Partial<TimeHandler> as TimeHandler);
+      let name = "";
+      try {
+        new WebSocket("nope");
+      } catch (err) {
+        name = (err as Error).name;
+      } finally {
+        uninstallHooks(holder);
+      }
+      expect({ mode, trafficPolicy, name, escapes }).toEqual({ mode, trafficPolicy, name: thrown, escapes: [...kinds] });
     }
   });
 

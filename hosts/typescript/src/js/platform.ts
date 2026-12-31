@@ -16,7 +16,7 @@ import { isRing1Active } from "../system/tear-shm.ts";
 import { thrownMessage } from "../system/thrown.ts";
 import { type HeaderMap, type Message, type NodeInfo, type Schedule, type ScheduleLog, type SystemEvent, type SystemOpenRequest, type WireMessage, emptyLog } from "../system/protocol.ts";
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
-import { headerMapOf, headerOf, protocolsOf, webHeaders } from "../system/headers.ts";
+import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
 import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
 import { fetchRefusedError, fetchResetError } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
@@ -28,8 +28,7 @@ import { type HttpPort, TearHttpServer, clientRequest, incoming } from "./node-h
 import { builtins } from "../builtins/runtime.ts";
 import {
   type BunWebSocketHandlers,
-  WS_PACKAGE,
-  type WebSocketInit,
+  type SocketArguments,
   type WsPort,
   type WsServerHost,
   WsServer,
@@ -38,7 +37,6 @@ import {
   TearClientWebSocket,
   TearServerWebSocket,
   Topics,
-  basicAuth,
   setWsServerHostLookup,
   wsServerHandlers,
 } from "./ws.ts";
@@ -1072,25 +1070,15 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.handler = { kind: "node", server };
   }
 
-  /** `new WebSocket(url, protocols)` in-band, or an escape for a destination outside the system. */
-  webSocket(url: string, protocols: string[], headers = new Headers(), init: WebSocketInit = {}): object {
-    const route = this.route(url);
-    if (route === undefined || !/^wss?:/.test(url)) throw this.escape("WebSocket", url);
+  /** `new WebSocket()` in-band, or an escape for a destination outside the system. */
+  webSocket(asked: SocketArguments): object {
+    const route = this.route(asked.url);
+    if (route === undefined || !/^wss?:/.test(asked.url)) throw this.escape("WebSocket", asked.url);
     const conn = `${this.nodeName()}/${this.nextConn++}`;
-    const engine = this.engine();
-    if (engine === "bun") {
-      // Only Bun reads a single `protocol` and the URL's login.
-      if (protocols.length === 0 && init.protocol) protocols = [init.protocol];
-      const login = basicAuth(url);
-      if (login !== null && !headers.has("authorization")) headers.set("authorization", login);
-    } else if (init[WS_PACKAGE] !== true) headers.delete("host"); // Node's global writes its own.
-    // Asked for in the header and as an argument: Bun sends the header's, Node both.
-    const inHeader = protocolsOf(headers.get("sec-websocket-protocol"));
-    if (inHeader.length > 0) protocols = engine === "node" ? [...inHeader, ...protocols] : inHeader;
     const ws =
-      engine === "node"
-        ? new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, "blob", headers)
-        : new TearBunClientWebSocket(this.wsPort, conn, route.name, url, protocols, "nodebuffer", headers);
+      this.engine() === "node"
+        ? new TearClientWebSocket(this.wsPort, conn, route.name, asked, "blob")
+        : new TearBunClientWebSocket(this.wsPort, conn, route.name, asked, "nodebuffer");
     this.wsClients.set(conn, ws);
     return ws;
   }
@@ -1106,7 +1094,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   /** The configured engine; without one, that of the runtime this host runs on. */
-  private engine(): "bun" | "node" {
+  engine(): "bun" | "node" {
     return this.options.engine ?? (isBunRuntime ? "bun" : "node");
   }
 

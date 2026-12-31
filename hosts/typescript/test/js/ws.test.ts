@@ -7,11 +7,12 @@ import { constants } from "node:os";
 import { Readable } from "node:stream";
 import { getSystemErrorMap } from "node:util";
 import { js } from "../../src/js/index.ts";
-import { CLOSED, CLOSING, OPEN, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
+import { CLOSED, CLOSING, OPEN, SocketArguments, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import type { Message } from "../../src/system/index.ts";
 import type { WireMessage } from "../../src/system/protocol.ts";
-import { wrapWs } from "../../src/system/hooks.ts";
+import { suspendTimeHandler, wrapWs } from "../../src/system/hooks.ts";
+import { HANDSHAKES, realHandshakes, shake } from "./fixtures/node/ws-protocols.ts";
 import { logSubclass, SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
 import { URLS, drive, failed, json, msg, ok } from "./helpers.ts";
 
@@ -117,13 +118,13 @@ describe("the client WebSocket", () => {
     const h = client();
     ok(await h.open());
     ok(await h.act({ kind: "connect" }));
-    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.accept("client/0", "server", "client", "chat.v1")));
     const closing = ok(await h.act({ kind: "close", code: 4001 }));
     expect(json(closing.out)).toEqual([{ conn: "client/0", from: "client", to: "server", kind: "ws-close", code: 4001, reason: "bye" }]);
     const echoed = ok(await h.deliver(ws.close("client/0", "server", "client", 4001, "bye")));
     expect(echoed.out).toEqual([]);
     expect(ok(await h.act({ kind: "log" })).result).toEqual([
-      ["open", "", 1],
+      ["open", "chat.v1", 1],
       ["close", 4001, "bye", true, 3],
     ]);
   });
@@ -132,7 +133,7 @@ describe("the client WebSocket", () => {
     const h = client();
     ok(await h.open());
     ok(await h.act({ kind: "connect" }));
-    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.accept("client/0", "server", "client", "chat.v1")));
     const r = ok(await h.deliver(ws.close("client/0", "server", "client", 1001, "going away")));
     expect(json(r.out)).toEqual([{ conn: "client/0", from: "client", to: "server", kind: "ws-close", code: 1001, reason: "going away" }]);
     expect((ok(await h.act({ kind: "log" })).result as unknown[]).at(-1)).toEqual(["close", 1001, "going away", true, 3]);
@@ -142,10 +143,10 @@ describe("the client WebSocket", () => {
     const h = client();
     ok(await h.open());
     ok(await h.act({ kind: "connect" }));
-    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.accept("client/0", "server", "client", "chat.v1")));
     ok(await h.deliver(ws.reset("client/0", "server", "client", "cut")));
     ok(await h.deliver(ws.text("client/0", "server", "client", "late")));
-    expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "", 1], ["close", 1006, "", false, 3]]);
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "chat.v1", 1], ["close", 1006, "", false, 3]]);
   });
 
   test("Bun's global fires no error for an open connection that's lost, and says why for one the app closes while connecting", async () => {
@@ -364,7 +365,7 @@ describe("the client WebSocket", () => {
       const attempt = (code?: unknown, reason?: unknown): unknown => {
         const out: Message[] = [];
         const port = { node: () => "client", send: (m: Message) => void out.push(m), fail: () => {} };
-        const socket = new Client(port, "client/0", "server", "ws://server.tear.test/", [], "blob");
+        const socket = new Client(port, "client/0", "server", new SocketArguments("ws://server.tear.test/", new Headers(), []), "blob");
         socket.deliver({ ...ws.accept("client/0", "server", "client"), seq: 0n } as WireMessage);
         try {
           socket.close(code as number, reason as string);
@@ -696,6 +697,129 @@ describe("the client WebSocket", () => {
     }
   });
 
+  test("the global WebSocket reads its protocols and checks the server's answer as real Bun does", async () => {
+    const real = await realHandshakes();
+    const logs = HANDSHAKES.map((): unknown[] => []);
+    const act = (_app: null, i: number) => void shake("ws://server.tear.test/x", i, logs[i]!);
+    const h = track(drive(js<null, number>({ runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    for (const [i, [protocols, answer]] of HANDSHAKES.entries()) {
+      const [open] = ok(await h.act(i)).out as Extract<Message, { kind: "ws-open" }>[];
+      if (open !== undefined) ok(await h.deliver(ws.accept(open.conn, "server", "client", answer)));
+      const label = `${i} ${protocols}`;
+      expect({ label, asked: open?.protocols.join(", "), log: logs[i] }).toEqual({ label, ...real[i] } as never);
+    }
+  });
+
+  test("the configured engine decides how a global WebSocket reads its arguments, whatever runs the host", async () => {
+    const cases: [arg: () => unknown, node: string[] | string, bun: string[] | string][] = [
+      [() => ({ protocols: null }), ["null"], []],
+      [() => ({ protocols: null, protocol: "p" }), ["null"], ["p"]],
+      [() => ({ protocol: "p" }), [], ["p"]],
+      [() => ({ protocol: "a b" }), [], "SyntaxError"],
+      [() => ({ protocols: ["p"], headers: { "Sec-WebSocket-Protocol": "h" } }), ["h", "p"], ["h"]],
+      [() => ({ protocols: ["p"], headers: { "Sec-WebSocket-Protocol": "" } }), ["p"], []],
+      [() => ({ [Symbol.iterator]: null, protocols: ["p"] }), "TypeError", ["p"]],
+      [() => ({ protocols: new Date(0) }), "SyntaxError", "TypeError"],
+    ];
+    for (const engine of ["node", "bun"] as const) {
+      const act = (_app: null, i: number) => {
+        try {
+          return void new WebSocket("ws://server.tear.test/x", cases[i]![0]() as string[]);
+        } catch (err) {
+          return (err as Error).name;
+        }
+      };
+      const h = track(drive(js<null, number>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      for (const [i, [arg, node, bun]] of cases.entries()) {
+        const { out, result } = ok(await h.act(i));
+        expect([String(arg), result ?? (out[0] as Extract<Message, { kind: "ws-open" }>).protocols]).toEqual([String(arg), engine === "node" ? node : bun]);
+      }
+      await h.close();
+    }
+  });
+
+  test("bad arguments throw before the destination is looked at, so they're no escape, and take no connection", async () => {
+    const bad: [args: unknown[], name: string][] = [
+      [["bad token"], "SyntaxError"],
+      [[["a", "A"]], "SyntaxError"],
+      [[[Symbol("s")]], "TypeError"],
+      [[{ headers: { "a b": "bad name" } }], "TypeError"],
+      [[{ get headers() { throw new RangeError("the app's own"); } }], "RangeError"],
+    ];
+    for (const engine of ["node", "bun"] as const) {
+      const attempt = ([url, i]: [string, number]) => {
+        try {
+          return void new WebSocket(url, ...(bad[i]?.[0] as [string] | undefined ?? []));
+        } catch (err) {
+          return (err as Error).name;
+        }
+      };
+      const act = (_app: null, a: [string, number]) => attempt(a);
+      const h = track(drive(js<null, [string, number]>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      for (const url of ["ws://127.0.0.1:1/", "ws://server.tear.test/x"]) {
+        for (const [i, [, name]] of bad.entries()) {
+          const { out, result } = ok(await h.act([url, i]));
+          expect({ url, i, out, result }).toEqual({ url, i, out: [], result: name });
+          expect(attempt([url, i])).toBe(name); // between turns, too
+        }
+      }
+      expect(ok(await h.act(["ws://server.tear.test/x", -1])).out).toMatchObject([{ kind: "ws-open", conn: "client/0" }]);
+      expect(failed(await h.act(["ws://127.0.0.1:1/", -1])).error.kind).toBe("unhooked-traffic");
+      // Good ones between turns are, with no runtime's clock in charge too.
+      const resume = suspendTimeHandler();
+      expect(attempt(["ws://server.tear.test/x", -1])).toBe("SystemFailure");
+      resume();
+      expect(failed(await h.act(["ws://server.tear.test/x", 0])).error.kind).toBe("unhooked-traffic");
+      await h.close();
+    }
+  });
+
+  for (const engine of ["node", "bun"] as const) {
+    test(`a global WebSocket fails as the configured engine's does for a bad subprotocol, its own or the server's (${engine})`, async () => {
+      const log: unknown[] = [];
+      const act = (_app: null, protocols: string[]) => {
+        try {
+          const socket = new WebSocket("ws://server.tear.test/x", protocols);
+          socket.onopen = () => log.push("open");
+          socket.onerror = (ev) => log.push([(ev as ErrorEvent).message, socket.readyState, socket.protocol]);
+          socket.onclose = (ev) => log.push([ev.code, ev.reason, ev.wasClean, socket.readyState]);
+          return null;
+        } catch (err) {
+          return [err instanceof DOMException, String(err)];
+        }
+      };
+      const h = track(drive(js<null, string[]>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      const bun = engine === "bun";
+      const invalid = [true, "SyntaxError: Invalid Sec-WebSocket-Protocol value"];
+      for (const [protocols, error] of [
+        [["a b"], "SyntaxError: Wrong protocol for WebSocket 'a b'"],
+        [["a", "A"], "SyntaxError: WebSocket protocols contain duplicates: 'A'"],
+      ] as const) {
+        const { out, result } = ok(await h.act(protocols));
+        expect({ out, result }).toEqual({ out: [], result: bun ? [false, error] : invalid });
+      }
+      // Node 24 breaks on an answer to nothing (an uncaught TypeError of undici's); Node 26 fails the handshake.
+      for (const [protocols, answer, why] of [
+        [[], "a", "Mismatch"],
+        [["a"], "b", "Mismatch"],
+        [["a"], null, "Missing"],
+        [["a"], " ", "Mismatch"],
+      ] as const) {
+        const { conn } = ok(await h.act(protocols)).out[0]!;
+        const { out } = ok(await h.deliver(ws.accept(conn, "server", "client", answer)));
+        expect(json(out)).toEqual([ws.reset(conn, "client", "server", "subprotocol")]); // so the server's side closes too
+        const message = bun ? `WebSocket connection to 'ws://server.tear.test/x' failed: ${why} client protocol` : "";
+        expect(log.splice(0)).toEqual([[message, CLOSED, ""], [1006, "", false, CLOSED]]);
+        ok(await h.deliver(ws.text(conn, "server", "client", "late"))); // on its way already: dropped
+      }
+      expect(log).toEqual([]);
+    });
+  }
+
   test("the handshake's headers are the ones each engine's client and ws write", async () => {
     type Init = { headers?: Record<string, unknown>; origin?: string; auth?: string; protocol?: string };
     const url = "ws://server.tear.test/x";
@@ -814,6 +938,226 @@ describe("the client WebSocket", () => {
       });
     }
 
+    // What ws 8.23.4 does on Node 24 and 26, and Bun's own ws on 1.4.4, 1.4.5 and 1.5.0.
+    for (const engine of ["node", "bun"] as const) {
+      test(`fails unless the server answers with a subprotocol it asked for (${engine})`, async () => {
+        const [none, wrong, unasked] = ["Server sent no subprotocol", "Server sent an invalid subprotocol", "Server sent a subprotocol but none was requested"];
+        const cases: [args: Args, answer: string | null, error?: string][] = [
+          [[], null],
+          [[], "a", unasked],
+          [[], "", unasked],
+          [["a"], "a"],
+          [[["a", "b"]], "b"],
+          [[["a", "b"]], null, none],
+          [[["a", "b"]], "c", wrong],
+          [[["a", "b"]], "A", wrong],
+          [[["a", "b"]], "a, b", wrong],
+          [[["a", "b"]], "", wrong],
+          [[["a", "b"]], " \ta\t "],
+          [[["a", "b"]], " ", wrong],
+          [[["a", "b"]], "a\u00a0", wrong],
+          [[{ protocols: "a", ...header }], "a"],
+          [[{ protocols: "a", ...header }], "h", wrong],
+          // What only a header asks for doesn't count.
+          [[header], null],
+          [[header], "h", unasked],
+        ];
+        const log: unknown[] = [];
+        const act = (_app: null, i: number) => {
+          const socket = connect("ws://server.tear.test/x", cases[i]![0]);
+          const state = () => [socket.readyState, socket.protocol];
+          socket.on("open", () => log.push(["open", ...state()]));
+          socket.on("error", (err: Error) => log.push([String(err), Object.keys(err), ...state()]));
+          socket.on("close", (code: number, reason: Buffer) => log.push(["close", code, reason.toString(), ...state()]));
+        };
+        const h = track(drive(js<null, number>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+        ok(await h.open());
+        for (const [i, [args, answer, error]] of cases.entries()) {
+          const { conn } = ok(await h.act(i)).out[0]!;
+          const { out } = ok(await h.deliver(ws.accept(conn, "server", "client", answer)));
+          const failure = [[`Error: ${error}`, [], CLOSING, ""], ["close", 1006, "", CLOSED, ""]];
+          expect({ args, answer, log: log.splice(0), out: json(out) }).toEqual({
+            args,
+            answer,
+            log: error === undefined ? [["open", OPEN, answer?.trim() ?? ""]] : failure,
+            out: error === undefined ? [] : [ws.reset(conn, "client", "server", "subprotocol")],
+          });
+        }
+      });
+    }
+
+    test("keeps the subprotocols it was given, whatever the app does to the array next", async () => {
+      const forms: ((list: string[]) => Args)[] = [
+        (list) => [list],
+        (list) => [{ protocols: list }],
+        (list) => [undefined, { protocols: list }],
+        // It reads the array only once the headers' getters have run.
+        (list) => ((list[0] = "z"), [list, { headers: { get x() { return (list[0] = "a"), "1"; } } }]),
+      ];
+      for (const engine of ["node", "bun"] as const) {
+        const log: string[] = [];
+        const act = (_app: null, i: number) => {
+          const list = ["a"];
+          const socket = connect("ws://server.tear.test/x", forms[i]!(list));
+          list[0] = "b";
+          list.push("c");
+          socket.on("open", () => log.push(`open ${socket.protocol}`));
+          socket.on("error", (err: Error) => log.push(err.message));
+        };
+        const h = track(drive(js<null, number>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+        ok(await h.open());
+        for (const i of forms.keys()) {
+          for (const [answer, end] of [["a", "open a"], ["b", "Server sent an invalid subprotocol"]] as const) {
+            const { conn, protocols } = ok(await h.act(i)).out[0] as Extract<Message, { kind: "ws-open" }>;
+            ok(await h.deliver(ws.accept(conn, "server", "client", answer)));
+            expect({ engine, i, protocols, log: log.splice(0) }).toEqual({ engine, i, protocols: ["a"], log: [end] });
+          }
+        }
+        await h.close();
+      }
+    });
+
+    test("reads its address once, snapshots options before stringifying it, and skips overridden headers", async () => {
+      const log: string[] = [];
+      const read = <T>(name: string, value: T): T => (log.push(name), value);
+      let currentAuth = "u:1";
+      const address = {
+        toString: () => {
+          currentAuth = "u:2";
+          return log.includes("address") ? read("address again", "nope") : read("address", "ws://server.tear.test/x");
+        },
+      };
+      const options = (protocols: string) => ({
+        get protocols() { return read("protocols", protocols); },
+        get headers() { return read("headers", { get x() { return read("x", "1"); } }); },
+        get auth() { return read("auth", currentAuth); },
+        get origin() { return read("origin", "https://o"); },
+      });
+      for (const engine of ["node", "bun"] as const) {
+        currentAuth = "u:1";
+        const [sent, refused, overridden, lowerProto, lowerOrigin] = await opened(engine, [
+          () => connect(address as unknown as string, [options("a")]),
+          () => connect("ws://server.tear.test/x", [options("a b")]),
+          () => connect("ws://server.tear.test/x", [
+            "a",
+            {
+              origin: "https://o",
+              headers: {
+                "Sec-WebSocket-Protocol": Symbol() as unknown as string,
+                Origin: Symbol() as unknown as string,
+              },
+            },
+          ]),
+          () => connect("ws://server.tear.test/x", [
+            "a",
+            { headers: { "sec-websocket-protocol": undefined as unknown as string } },
+          ]),
+          () => connect("ws://server.tear.test/x", [
+            { origin: "https://o", headers: { origin: Symbol() as unknown as string } },
+          ]),
+        ]);
+        expect(sent).toMatchObject({
+          url: "ws://server.tear.test/x",
+          protocols: ["a"],
+          headers: { x: "1", origin: "https://o", authorization: `Basic ${Buffer.from("u:1").toString("base64")}` },
+        });
+        expect(refused).toBe("SyntaxError: An invalid or duplicated subprotocol was specified"); // once it has read them all
+        expect(overridden).toMatchObject({
+          url: "ws://server.tear.test/x",
+          protocols: ["a"],
+          headers: { origin: "https://o" },
+        });
+        if (engine === "node") {
+          expect(lowerProto).toBe('TypeError: Invalid value "undefined" for header "sec-websocket-protocol"');
+          expect(String(lowerOrigin)).toStartWith("TypeError:");
+        } else {
+          expect(lowerProto).toMatchObject({ url: "ws://server.tear.test/x", protocols: ["a"] });
+          expect(lowerOrigin).toMatchObject({ url: "ws://server.tear.test/x", headers: { origin: "https://o" } });
+        }
+        expect(log.splice(0)).toEqual(["protocols", "headers", "auth", "origin", "address", "x", "protocols", "headers", "auth", "origin", "x"]);
+      }
+    });
+
+    // Over a subprotocol, ws on Node waits for the TCP socket to close. For the rest it doesn't, nor does Bun's ws.
+    test("closes after what an error listener starts on Node if the subprotocol is why, and before it otherwise", async () => {
+      const failures: [answer: (conn: string) => Message, late: boolean][] = [
+        [(conn) => ws.accept(conn, "server", "client", "b"), true],
+        [(conn) => ws.accept(conn, "server", "client"), true],
+        [(conn) => ({ conn, from: "server", to: "client", kind: "response", status: 403, headers: {}, body: { text: "" } }), false],
+        [(conn) => ws.reset(conn, "server", "client"), false],
+      ];
+      for (const engine of ["node", "bun"] as const) {
+        const log: string[] = [];
+        const act = () => {
+          const socket = connect("ws://server.tear.test/x", ["a"]);
+          const note = (what: string) => log.push(`${what} ${socket.readyState}`);
+          socket.on("close", () => note("close"));
+          socket.on("error", () => {
+            note("error");
+            socket.send("xyz", (err?: Error) => {
+              note(`sent: ${err?.message}`);
+              socket.ping("p", undefined, () => note("pinged"));
+            });
+            setImmediate(() => note("immediate"));
+          });
+        };
+        const h = track(drive(js<null, null>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+        ok(await h.open());
+        for (const [answer, late] of failures) {
+          const { conn } = ok(await h.act(null)).out[0]!;
+          ok(await h.deliver(answer(conn)));
+          const own = (state: number) => [`sent: WebSocket is not open: readyState 2 (CLOSING) ${state}`, `pinged ${state}`, `immediate ${state}`];
+          const [error, close] = [`error ${CLOSING}`, `close ${CLOSED}`];
+          expect({ engine, late, log: log.splice(0) }).toEqual({ engine, late, log: engine === "node" && late ? [error, ...own(CLOSING), close] : [error, close, ...own(CLOSED)] });
+        }
+        await h.close();
+      }
+    });
+
+    test("sends the login in place of an empty Authorization header on Node, and the empty header on Bun", async () => {
+      const login = "ws://bob:s%40c@server.tear.test/x";
+      const plain = "ws://server.tear.test/x";
+      const basic = (s: string) => `Basic ${Buffer.from(s).toString("base64")}`;
+      const cases: [url: string, options: object, node: string | undefined, bun: string | undefined][] = [
+        [login, { headers: { Authorization: "" } }, basic("bob:s@c"), ""],
+        // An array is a header, an empty one too. Bun joins it.
+        [login, { headers: { Authorization: [] } }, undefined, undefined],
+        [login, { headers: { Authorization: [""] } }, "", ""],
+        [login, { headers: { Authorization: [null] } }, "null", ""],
+        [login, { headers: { Authorization: [undefined] } }, "undefined", ""],
+        [login, { headers: { Authorization: ["a", null, "b"] } }, "a, null, b", "a, , b"],
+        [plain, { headers: { Authorization: [] }, auth: "al:p" }, undefined, undefined],
+        [login, { headers: { authorization: "" } }, basic("bob:s@c"), ""],
+        [login, { headers: { Authorization: null } }, basic("bob:s@c"), "null"],
+        [login, { headers: { Authorization: "Bearer t", authorization: "" } }, basic("bob:s@c"), ""],
+        [login, { headers: { Authorization: "", authorization: "Bearer t" } }, "Bearer t", "Bearer t"],
+        [login, { headers: { Authorization: "Bearer t" } }, "Bearer t", "Bearer t"],
+        [plain, { headers: { Authorization: "" }, auth: "al:p" }, basic("al:p"), ""],
+        [plain, { headers: { Authorization: "" } }, "", ""],
+      ];
+      for (const engine of ["node", "bun"] as const) {
+        const all = await opened(engine, cases.map(([url, options]) => () => connect(url, [options])));
+        expect(all.map((m) => (typeof m === "string" ? m : m.headers?.["authorization"]))).toEqual(cases.map(([, , node, bun]) => (engine === "bun" ? bun : node)));
+      }
+    });
+
+    test("a login that isn't UTF-8 goes out as its bytes from Bun's global, and as U+FFFD from Node's ws", async () => {
+      const cases = [
+        // in the URL, from Bun's global, from Node's ws
+        ["u:%ff", "u:\xff", "u:\ufffd"],
+        ["%ff:p", "\xff:p", "\ufffd:p"],
+        ["u:%c3%a9%80", "u:\xc3\xa9\x80", "u:\u00e9\ufffd"],
+        ["u:%ed%a0%80", "u:\xed\xa0\x80", "u:\ufffd\ufffd\ufffd"],
+        ["u:%25%zz%4", "u:%%zz%4", "u:%%zz%4"],
+      ] as const;
+      const at = (login: string) => `ws://${login}@server.tear.test/x`;
+      const hex = (all: Awaited<ReturnType<typeof opened>>) =>
+        all.map((m) => Buffer.from(String((m as Extract<Message, { kind: "ws-open" }>).headers?.["authorization"]).replace("Basic ", ""), "base64").toString("hex"));
+      expect(hex(await opened("bun", cases.map(([login]) => () => void new WebSocket(at(login)))))).toEqual(cases.map(([, bytes]) => Buffer.from(bytes, "latin1").toString("hex")));
+      expect(hex(await opened("bun", cases.map(([login]) => () => connect(at(login), []))))).toEqual(cases.map(([login]) => Buffer.from(login).toString("hex")));
+      expect(hex(await opened("node", cases.map(([login]) => () => connect(at(login), []))))).toEqual(cases.map(([, , text]) => Buffer.from(text).toString("hex")));
+    });
+
     test("sends the URL's login percent-decoded on Node, and as the URL has it on Bun", async () => {
       const logins = [
         // in the URL, decoded, as the URL has it
@@ -888,6 +1232,40 @@ describe("the client WebSocket", () => {
       ok(await c.deliver(accept));
       expect(ok(await c.settle()).result).toBe(chosen);
       expect(seen.pop()).toBe(chosen);
+    }
+  });
+
+  // As ws 8.23.4 and Bun's own ws do.
+  test("a WebSocketServer answers with what handleProtocols returns, and with the first subprotocol only without one", async () => {
+    let calls = 0;
+    const returns = (value: unknown) => () => (calls++, value as string);
+    const cases: [handler: (() => string) | undefined, answer: string | null][] = [
+      [undefined, "a"],
+      [returns("b"), "b"],
+      [returns("c"), "c"], // not offered: the client refuses it
+      [returns(" a\t"), " a\t"], // as it is: the client's parser drops the spaces
+      [returns(undefined), null],
+      [returns(null), null],
+      [returns(false), null],
+      [returns(""), null],
+    ];
+    const chosen: string[] = [];
+    const start = () => {
+      for (const [i, [handleProtocols]] of cases.entries()) {
+        new WsServer({ path: `/${i}`, ...(handleProtocols && { handleProtocols }) }).on("connection", (peer: WsSocket) => chosen.push(peer.protocol));
+      }
+      return null;
+    };
+    const h = track(drive(js<null, null>({ runtime: builtins(), start, act: () => null }), "server"));
+    ok(await h.open());
+    for (const [i, [handler, answer]] of cases.entries()) {
+      for (const [offered, want] of [[["a", "b"], answer], [[], null]] as const) {
+        const before = calls;
+        const { out } = ok(await h.deliver(ws.open(`c/${i}-${offered.length}`, "c", "server", `ws://server.tear.test/${i}`, [...offered])));
+        expect(out).toMatchObject([{ kind: "ws-accept", protocol: want }]);
+        expect(chosen.splice(0)).toEqual([want ?? ""]);
+        expect(calls - before).toBe(handler !== undefined && offered.length > 0 ? 1 : 0);
+      }
     }
   });
 
@@ -2325,8 +2703,8 @@ describe("the ws package, shimmed", () => {
     expect(ok(await hBun.act({})).result).toBe(true);
   });
 
-  test("the on… attributes are enumerable, as ws 8 defines them", () => {
-    for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
+  test("protocol, readyState and the on… attributes are enumerable, as ws 8 defines them", () => {
+    for (const name of ["protocol", "readyState", "onopen", "onmessage", "onerror", "onclose"]) {
       expect(Object.getOwnPropertyDescriptor(WsSocket.prototype, name)?.enumerable).toBe(true);
     }
   });
@@ -2546,7 +2924,7 @@ describe("the ws package, shimmed", () => {
         const peer = side === "client" ? "server" : "client";
         let inner: TearBunClientWebSocket | TearServerWebSocket;
         if (side === "client") {
-          inner = new TearBunClientWebSocket(port, "c/0", "server", "ws://server.tear.test/", [], "blob");
+          inner = new TearBunClientWebSocket(port, "c/0", "server", new SocketArguments("ws://server.tear.test/", new Headers(), []), "blob");
           inner.deliver({ ...ws.accept("c/0", "server", "client"), seq: 0n } as WireMessage);
           inner.onclose = (ev) => log.push([(ev as CloseEvent).code, (ev as CloseEvent).reason]);
           inner.terminate();
