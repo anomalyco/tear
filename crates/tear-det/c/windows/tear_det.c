@@ -81,7 +81,7 @@ static tear_shm_t g_default_shm = {
     .vpid         = 4242,
     .vppid        = 4241,
     .vpid_alloc   = 4243,
-    .vtid_alloc   = 1,
+    .vtid_alloc   = TEAR_VTID_BASE,
 };
 static volatile tear_shm_t *g_shm = &g_default_shm;
 static int64_t g_real_start_ft;

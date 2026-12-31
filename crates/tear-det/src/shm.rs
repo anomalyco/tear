@@ -22,6 +22,10 @@ pub const TEAR_SHM_PID_MAP_LEN: usize = 32;
 pub const TEAR_SHM_TCP_MAP_LEN: usize = 64;
 /// Number of entries in the dynamic loopback port allowlist.
 pub const TEAR_SHM_ALLOW_PORTS_LEN: usize = 16;
+/// Lowest virtual TID allocated by the Linux thread shim.
+pub const TEAR_VTID_BASE: u64 = 0x4000_0000;
+/// Highest virtual TID allocated before wrapping back to [`TEAR_VTID_BASE`].
+pub const TEAR_VTID_MAX: u64 = 0x7fff_ffff;
 
 /// Dynamic `net_strict` value: inherit from `TEAR_NET_STRICT` environment variable.
 pub const TEAR_NET_STRICT_UNSET: u32 = 0;
@@ -530,7 +534,7 @@ impl TearShm {
         raw.vpid.store(4242, Ordering::SeqCst);
         raw.vppid.store(4241, Ordering::SeqCst);
         raw.vpid_alloc.store(4243, Ordering::SeqCst);
-        raw.vtid_alloc.store(1, Ordering::SeqCst);
+        raw.vtid_alloc.store(TEAR_VTID_BASE, Ordering::SeqCst);
         Ok(shm)
     }
 
@@ -593,7 +597,7 @@ impl TearShm {
     /// Resets `TEAR_SHM` for a new trial: sets `epoch_ns`, `realtime_ns`, `seed`,
     /// resets `rng_counter`, `priv_rng_counter`, `active_slot`, and `next_timer_ns`,
     /// resets the PID/TID allocators per trial (`vpid_alloc` to current `vpid` + 1,
-    /// `vtid_alloc` to 1, `pid_map` cleared except for a live root mapping, and
+    /// `vtid_alloc` to [`TEAR_VTID_BASE`], `pid_map` cleared except for a live root mapping, and
     /// per-node slot RNG counters to 0 while preserving slot seeds), and wakes
     /// waiters. The current `vpid` is preserved; callers that assign a new root
     /// vpid after this call (via [`Self::set_vpid`]) re-derive `vpid_alloc`
@@ -618,7 +622,7 @@ impl TearShm {
         let vpid = raw.vpid.load(Ordering::SeqCst);
         raw.vpid_alloc
             .store(vpid.saturating_add(1), Ordering::SeqCst);
-        raw.vtid_alloc.store(1, Ordering::SeqCst);
+        raw.vtid_alloc.store(TEAR_VTID_BASE, Ordering::SeqCst);
         let root_real_pid = raw.root_real_pid.load(Ordering::SeqCst);
         let live_root_real_pid = if root_real_pid != 0
             && root_real_pid <= u64::from(u32::MAX)
