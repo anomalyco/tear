@@ -38,6 +38,8 @@ const host = browser<void, (page: Page) => Promise<unknown>, string[]>({
   observe,
 });
 
+type Session = { send(method: string, params?: object): Promise<unknown> };
+
 const openPopup = async (page: Page, features = "") => {
   const popup = page.context().waitForEvent("page");
   await page.evaluate(`void open("/", "_blank", "${features}")`);
@@ -179,6 +181,54 @@ test.skipIf(process.platform === "darwin")("a key press in a popup in the act th
     }
   }
   expect(seen[1]).toEqual(seen[0]!);
+}, 60_000);
+
+test("a popup reported after its act failed still takes the next act's key press", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    const r = await h.act(async (page: Page) => { await page.click("#popup"); throw new Error("act failed"); });
+    expect(r.ok ? "ok" : r.error.message).toContain("act failed");
+    ok(await h.act((page: Page) => popupOf(page).press("#post", "Enter")));
+    expect(await h.observe<string[]>()).toEqual(["message"]);
+  } finally {
+    await h.close();
+  }
+}, 60_000);
+
+// macOS draws no frame of tear's own for a new popup.
+test.skipIf(process.platform === "darwin")("a popup that closes while its first frame is drawn gets no more commands", async () => {
+  const h = harness(host);
+  await h.open();
+  let restore = () => {};
+  try {
+    let main: Session | null = null;
+    let closed: Session | null = null;
+    const late: string[] = [];
+    ok(await h.act(async (page: Page) => {
+      const cdp = await page.context().newCDPSession(page);
+      const proto = Object.getPrototypeOf(cdp) as Session;
+      const send = proto.send;
+      restore = () => { proto.send = send; };
+      proto.send = async function (this: Session, method, params) {
+        if (this === closed) late.push(method);
+        if (method !== "HeadlessExperimental.beginFrame") return send.call(this, method, params);
+        main ??= this;
+        if (this === main || closed !== null) return send.call(this, method, params);
+        await popupOf(page).close();
+        closed = this;
+        return send.call(this, method, params);
+      };
+      await cdp.detach();
+    }));
+    ok(await h.act((page: Page) => page.click("#popup")));
+    await h.timers(h.now + 10n * MS);
+    expect(closed).not.toBeNull();
+    expect(late).toEqual([]);
+  } finally {
+    restore();
+    await h.close();
+  }
 }, 60_000);
 
 test("an act that fails after a click keeps its own error", async () => {

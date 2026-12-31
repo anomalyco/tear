@@ -640,6 +640,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       // Timers stay held for this frame, as they are for the frames of a slower act.
       if (!box.failed) await this.releaseHeldTasks();
     } finally {
+      this.hookRunning = false;
       await this.setCeilingAll(this.virtualMs, false).catch(() => {});
     }
     if (box.failed) throw box.error;
@@ -655,10 +656,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.hookRunning = false;
     if (beginFrameControlEnabled()) {
       await this.pulsePinned(this.now()).catch(() => {});
-      for (const cdp of [this.cdp, ...this.popupCdps.values()]) if (cdp !== null) await this.plainFrame(cdp);
+      if (this.cdp !== null) await this.plainFrame(this.cdp);
+      for (const [popup, pCdp] of this.popupCdps) if (!popup.isClosed()) await this.plainFrame(pCdp);
     } else {
       await this.popupsReady();
-      const waiting = new Set([this.livePage(), ...this.popupCdps.keys()]);
+      const waiting = new Set([this.livePage(), ...this.popupCdps.keys()].filter((w) => !w.isClosed()));
       const frames = Promise.all(Array.from(waiting, (w) =>
         w.evaluate(() => (globalThis as unknown as ShimGlobal).__tearWaitFrame?.()).catch(() => {}).finally(() => waiting.delete(w)),
       ));
@@ -1088,8 +1090,6 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         return;
       }
       this.popupCdps.set(popup, pCdp);
-      // Playwright can report a popup after the hook that opened it has ended, too late for that hook's frame.
-      if (!this.hookRunning && beginFrameControlEnabled()) await this.plainFrame(pCdp);
       popup.once("close", () => {
         const s = this.popupCdps.get(popup);
         if (s !== undefined) {
@@ -1105,6 +1105,9 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const pinStr = this.pinnedNs ?? (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
       await popup.evaluate((v: string) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(v), pinStr).catch(() => {});
     }
+    // Playwright can report a popup after the hook that opened it has ended, too late for that hook's frame.
+    const cdp = this.popupCdps.get(popup);
+    if (cdp !== undefined && !this.hookRunning && beginFrameControlEnabled()) await this.plainFrame(cdp);
   }
 
   /** Arms due rAF callbacks (<= upToMs) on the main page, its subframes, and BeginFrame-controlled popups. */
