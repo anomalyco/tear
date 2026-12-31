@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { type ClientRequest, createServer, request, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { createConnection } from "node:net";
 import { join } from "node:path";
@@ -25,10 +25,31 @@ export interface Probes {
   run(probe: string): unknown;
 }
 
-export function create(ctx: { dataDir: string; urls: Readonly<Record<string, string>> }, foreign: ArrayBuffer): Probes {
+export function create(ctx: { dataDir: string; urls: Readonly<Record<string, string>> }, foreign: Uint8Array): Probes {
   const log: unknown[] = [];
   const file = join(ctx.dataDir, "note.txt");
+  /** Sends a buffer of another realm, which Node refuses, then a `Uint8Array` of one; returns the refusal's code. */
+  const sendForeign = (to: ClientRequest | ServerResponse) => {
+    let code: unknown;
+    try {
+      to.write(foreign.buffer as never);
+    } catch (err) {
+      code = (err as { code?: unknown }).code;
+      if ("statusCode" in to) to.statusCode = 500;
+    }
+    to.end(foreign);
+    return code;
+  };
   createServer((req, res) => {
+    if (req.url === "/foreign") return void sendForeign(res);
+    if (req.url === "/encoding") {
+      try {
+        res.write("ab", "bogus" as never);
+      } catch (err) {
+        res.end(`${(err as { code?: unknown }).code}, headersSent ${res.headersSent}`);
+      }
+      return;
+    }
     res.setHeader("set-cookie", ["a=1; Path=/", "b=2; Path=/"]);
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(`hello ${req.url}`);
@@ -57,6 +78,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       fs.closeSync(fd);
       return { viaPromises, viaCallback, bytesRead, exists: fs.existsSync(file) };
     },
+    "http foreign": () => sendForeign(request(`${ctx.urls["server"]}/upload`, { method: "POST" })),
     "fetch stream": () => {
       const body = new ReadableStream<Uint8Array>({
         start(c) {
@@ -433,7 +455,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
             s.send(bytes);
             bytes.write("2");
             s.send(reading("g", async () => Uint8Array.of(51).buffer));
-            s.send(foreign);
+            s.send(foreign.buffer);
             s.send(new SharedArrayBuffer(1));
             s.send(new Uint8Array(new SharedArrayBuffer(1)));
           },
