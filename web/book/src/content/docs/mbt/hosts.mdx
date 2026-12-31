@@ -187,6 +187,7 @@ A local host that runs its app's tasks itself returns a scheduler from `schedule
 
 - `beginStep()` (optional) once per step, before its act, for the state a step keeps across its requests; the db gates reset connection ids and wait edges here, because an act and its turn share them;
 - `begin(schedule, continuation)` for each request that drives the step (its act, then its turn), with that stream's schedule; `continuation` is `true` for the turn, which keeps the step's demotions and, under the same strategy, its change points and draws (`StepScheduler.begin` takes the same flag);
+- `expectCalls(n)` (optional) in a concurrent step, for a scheduler that waits for a round's calls so that they start together: how many acts of this host haven't ended, before the first act and again each time one ends (the schedule's `calls` counts the actions of every host);
 - `pause()` / `resume()` (optional) around a request: the trial pauses every scheduler when a request's reply is written and resumes it before the next request, so a choice point is never taken in the gap where its log would be lost (a statement the app starts after an act's reply is chosen in the turn instead);
 - `log()` after each request, for the decisions to send;
 - `settle()` before the app counts as quiet;
@@ -283,6 +284,7 @@ class WalletApp {
 scheduler: (app) => app.sched,
 ```
 
+- **In a concurrent step**, the effects start together once every act of this host that hasn't ended has called `run`. A host with its own `round` that makes fewer calls at once, such as one effect after the other, calls `sched.expectCalls(1)` first; otherwise `run` waits for one call per action and the step times out.
 - **`sched.io(effect, key)`** and **`sched.ioPromise(run, key)`** tell the scheduler about work waiting on the outside world, so a step doesn't look stuck while a call is in flight.
 - **`sched.localIo(run, key)`** counts local work (`fs.promises`, SQLite, WebCrypto) as open until it settles, so a choice point never depends on disk speed.
 - **`autoAdvance`** moves the clock to the next sleep when nothing can run. In a process host tear owns the clock instead, and the scheduler only fires timers already due.
