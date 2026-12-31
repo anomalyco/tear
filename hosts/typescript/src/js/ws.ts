@@ -524,13 +524,13 @@ function closeEvent(code: number, reason: string, wasClean: boolean): Event {
   return Object.assign(new Event("close"), { code, reason, wasClean });
 }
 
-function callDomListener(listener: WsDomListener, target: WsSocket, ev: Event): void {
+function callDomListener(listener: WsDomListener, target: EventEmitter, ev: Event): void {
   if (typeof listener === "function") listener.call(target, ev);
   else if (typeof listener.handleEvent === "function") listener.handleEvent(ev);
 }
 
 /** Builds a `ws` DOM event for `type` from what the socket emits. */
-function wsDomEvent(type: WsDomEventType, target: WsSocket, args: unknown[]): WsEvent {
+function wsDomEvent(type: WsDomEventType, target: EventEmitter, args: unknown[]): WsEvent {
   let ev: WsEvent;
   switch (type) {
     case "open":
@@ -1182,6 +1182,7 @@ export class WsSocket extends EventEmitter {
   readonly CLOSED = CLOSED;
   readonly bufferedAmount = 0;
   binaryType = "nodebuffer";
+  [INSTANCE]: EventEmitter = this; // the socket the app has, which its events fire on
   private readonly inner: {
     readonly url?: string;
     readyState: number;
@@ -1243,29 +1244,29 @@ export class WsSocket extends EventEmitter {
     let opened = false;
     client.addEventListener("open", () => {
       opened = true;
-      this.emit("open");
+      this[INSTANCE].emit("open");
     });
     client.addEventListener("message", (ev) => {
       const data = (ev as MessageEvent).data as unknown;
-      this.emit("message", typeof data === "string" ? Buffer.from(data) : data, typeof data !== "string");
+      this[INSTANCE].emit("message", typeof data === "string" ? Buffer.from(data) : data, typeof data !== "string");
     });
     // Like ws: a failed handshake is an error; a dropped connection is only a close (1006).
     client.addEventListener("error", () => {
       if (opened) return;
-      this.emit("error", handshakeErrorOf(client));
+      this[INSTANCE].emit("error", handshakeErrorOf(client));
     });
     client.addEventListener("close", (ev) => {
       const e = ev as unknown as { code: number; reason: string };
       const close = () => {
         this.closePending = false;
-        this.emit("close", e.code, Buffer.from(e.reason));
+        this[INSTANCE].emit("close", e.code, Buffer.from(e.reason));
       };
       // Over a subprotocol, ws on Node destroys the TCP socket, whose own `close` comes after the event loop's immediates.
       if (engine === "node" && client[FAILURE] in REFUSED_PROTOCOL) setImmediate(close);
       else close();
     });
-    client.addEventListener("ping", (ev) => this.emit("ping", (ev as MessageEvent).data));
-    client.addEventListener("pong", (ev) => this.emit("pong", (ev as MessageEvent).data));
+    client.addEventListener("ping", (ev) => this[INSTANCE].emit("ping", (ev as MessageEvent).data));
+    client.addEventListener("pong", (ev) => this[INSTANCE].emit("pong", (ev as MessageEvent).data));
   }
 
   get readyState(): number {
@@ -1328,10 +1329,10 @@ export class WsSocket extends EventEmitter {
   }
 
   removeEventListener(type: string, listener: WsDomListener | null | undefined): void {
-    for (const w of this.listeners(type)) {
+    for (const w of this[INSTANCE].listeners(type)) {
       const wrapped = w as Partial<WsEventWrapper>;
       if (wrapped[WS_LISTENER] === listener && !wrapped[WS_FOR_ATTR]) {
-        this.removeListener(type, w as (...args: unknown[]) => void);
+        this[INSTANCE].removeListener(type, w as (...args: unknown[]) => void);
         return;
       }
     }
@@ -1377,7 +1378,7 @@ export class WsSocket extends EventEmitter {
   }
 
   private getOn(type: WsDomEventType): WsDomListener | null {
-    for (const w of this.listeners(type)) {
+    for (const w of this[INSTANCE].listeners(type)) {
       const wrapped = w as Partial<WsEventWrapper>;
       if (wrapped[WS_FOR_ATTR] && wrapped[WS_LISTENER] !== undefined) return wrapped[WS_LISTENER];
     }
@@ -1385,27 +1386,27 @@ export class WsSocket extends EventEmitter {
   }
 
   private setOn(type: WsDomEventType, fn: unknown): void {
-    for (const w of this.listeners(type)) {
-      if ((w as Partial<WsEventWrapper>)[WS_FOR_ATTR]) this.removeListener(type, w as (...args: unknown[]) => void);
+    for (const w of this[INSTANCE].listeners(type)) {
+      if ((w as Partial<WsEventWrapper>)[WS_FOR_ATTR]) this[INSTANCE].removeListener(type, w as (...args: unknown[]) => void);
     }
     if (typeof fn === "function") this.addDomListener(type, fn as WsDomListener, false, true);
   }
 
   private addDomListener(type: WsDomEventType, listener: WsDomListener, once: boolean, forAttr: boolean): void {
     if (!forAttr) {
-      for (const w of this.listeners(type)) {
+      for (const w of this[INSTANCE].listeners(type)) {
         const wrapped = w as Partial<WsEventWrapper>;
         if (wrapped[WS_LISTENER] === listener && !wrapped[WS_FOR_ATTR]) return;
       }
     }
     const wrapper = Object.assign(
       (...args: unknown[]) => {
-        callDomListener(listener, this, wsDomEvent(type, this, args) as unknown as Event);
+        callDomListener(listener, this[INSTANCE], wsDomEvent(type, this[INSTANCE], args) as unknown as Event);
       },
       { [WS_LISTENER]: listener, [WS_FOR_ATTR]: forAttr },
     ) as WsEventWrapper;
-    if (once) this.once(type, wrapper);
-    else this.on(type, wrapper);
+    if (once) this[INSTANCE].once(type, wrapper);
+    else this[INSTANCE].on(type, wrapper);
   }
 
   private refuseConnecting(): void {
@@ -1487,13 +1488,15 @@ export class WsSocket extends EventEmitter {
         soon(() => {
           for (const cb of out.callbacks) cb(err);
           this.inner[TERMINATE]?.();
-          this.emit("error", err);
+          this[INSTANCE].emit("error", err);
         });
       },
     );
   }
 }
 
+// An app's own subclass inherits these: its instances don't have the socket's fields.
+Object.assign(WsSocket.prototype, { CONNECTING, OPEN, CLOSING, CLOSED, bufferedAmount: 0, binaryType: "nodebuffer" });
 // ws 8 defines these enumerable; class accessors aren't.
 makeGettersEnumerable(WsSocket, "protocol", "readyState", "url", "onopen", "onmessage", "onerror", "onclose");
 

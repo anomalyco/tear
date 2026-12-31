@@ -46,3 +46,55 @@ export const SUBCLASS_LOG = [
   ["close", 1000],
   ["closed", 1000, "bye", true, 3],
 ];
+
+/**
+ * Opens three sockets of the `ws` package: from an app's own subclass, from a proxied class, and a
+ * proxied one. Logs what the app sees of each. Runs on Node and Bun, with tear and without.
+ */
+export function logWsSubclass(WebSocket: any, url: string, log: unknown[]): any[] {
+  class Sub extends WebSocket {
+    sent = 0;
+    inner = "the app's"; // tear's socket has one too
+    get readyState(): number {
+      return super.readyState;
+    }
+    send(data: string): void {
+      this.sent++;
+      super.send(`sub ${data}`);
+    }
+    emit(event: string, ...args: unknown[]): boolean {
+      return super.emit(event, ...(event === "message" ? [`${args[0]}, emitted`, args[1]] : args));
+    }
+    own(): unknown[] {
+      return [this instanceof Sub, Object.getPrototypeOf(this) === Sub.prototype, this.sent, this.inner];
+    }
+  }
+  const { close } = Sub.prototype as any; // inherited, and wrapped as an app's instrumentation does
+  (Sub.prototype as any).close = function (code: number, reason: string) {
+    close.call(this, code, `${reason}, wrapped`);
+  };
+  const sockets: Record<string, any> = {
+    subclass: new (Sub as any)(url),
+    "proxied class": new (new Proxy(WebSocket, {}))(url),
+    "proxied socket": new Proxy(new WebSocket(url), {}),
+  };
+  return Object.entries(sockets).map(([name, s]) => {
+    const seen: unknown[] = [name, s instanceof WebSocket, s.readyState, s.binaryType];
+    log.push(seen);
+    s.on("open", () => {
+      s.send("hi");
+      seen.push(["open", s.readyState, s.own?.() ?? "ws's"]);
+    });
+    s.onmessage = (ev: MessageEvent) => seen.push(["onmessage", ev.data, ev.target === s]);
+    s.on("message", () => s.close(1000, "bye"));
+    s.on("close", (code: number, reason: Buffer) => seen.push(["close", code, String(reason), s.readyState]));
+    return s;
+  });
+}
+
+/** What it logs with `ws` 8.23.4 on Node and with Bun's own, with a server that echoes. */
+export const WS_SUBCLASS_LOG = [
+  ["subclass", true, 0, "nodebuffer", ["open", 1, [true, true, 1, "the app's"]], ["onmessage", "sub hi, emitted", true], ["close", 1000, "bye, wrapped", 3]],
+  ["proxied class", true, 0, "nodebuffer", ["open", 1, "ws's"], ["onmessage", "hi", true], ["close", 1000, "bye", 3]],
+  ["proxied socket", true, 0, "nodebuffer", ["open", 1, "ws's"], ["onmessage", "hi", false], ["close", 1000, "bye", 3]],
+];

@@ -16,7 +16,7 @@ import { promisify } from "node:util";
 import WebSocketDefault, { WebSocket as WsWebSocket, WebSocketServer } from "ws";
 import { logFailure } from "./ws-failure.ts";
 import { HANDSHAKES, shake } from "./ws-protocols.ts";
-import { logSubclass } from "./ws-subclass.ts";
+import { logSubclass, logWsSubclass } from "./ws-subclass.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -253,6 +253,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       }
     },
     "ws subclass": () => void logSubclass(`${ctx.urls["server"]!.replace(/^http/, "ws")}/`, log),
+    "ws package subclass": () => void logWsSubclass(WebSocketDefault, `${ctx.urls["server"]!.replace(/^http/, "ws")}/`, log),
     "ws blobs": () => {
       const url = ctx.urls["server"]!.replace(/^http/, "ws");
       const sent = (what: string) => (err?: Error) => log.push([what, err?.message ?? "sent"]);

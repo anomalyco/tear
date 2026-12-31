@@ -1,6 +1,7 @@
 /** WebSockets in-band (plan §7.4, §14.2): the client `WebSocket`, `Bun.serve`'s handlers, and the `ws` shim. */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import http from "node:http";
 import { type AddressInfo, createServer } from "node:net";
 import { constants } from "node:os";
@@ -13,7 +14,7 @@ import type { Message } from "../../src/system/index.ts";
 import type { WireMessage } from "../../src/system/protocol.ts";
 import { suspendTimeHandler, wrapWs } from "../../src/system/hooks.ts";
 import { HANDSHAKES, realHandshakes, shake } from "./fixtures/node/ws-protocols.ts";
-import { logSubclass, SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
+import { logSubclass, logWsSubclass, SUBCLASS_LOG, WS_SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
 import { URLS, drive, failed, json, msg, ok } from "./helpers.ts";
 
 let open: ReturnType<typeof drive>[] = [];
@@ -1758,6 +1759,39 @@ describe("the ws package, shimmed", () => {
     await h.close();
     open = [];
     expect(mod.WebSocketServer.name).not.toBe("WsServer");
+  });
+
+  test("an app's subclass of Bun's own ws WebSocket is its own class, and a proxied class or socket still works, in a node and out", async () => {
+    const mod = await import("ws");
+    const inBand: unknown[] = [];
+    const act = () => void logWsSubclass(mod.WebSocket, "ws://server.tear.test/", inBand);
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    for (const { conn } of ok(await h.act(null)).out) {
+      const [sent] = ok(await h.deliver(ws.accept(conn, "server", "client"))).out as [Extract<Message, { kind: "ws-message" }>];
+      const [closing] = ok(await h.deliver({ ...sent, from: "server", to: "client" })).out as [Extract<Message, { kind: "ws-close" }>];
+      ok(await h.deliver({ ...closing, from: "server", to: "client" }));
+    }
+    expect(inBand).toEqual(WS_SUBCLASS_LOG);
+    await h.close();
+
+    // Real sockets, an accepted one and one of the default import too, have the prototype an app spies on.
+    const server: any = new mod.WebSocketServer({ port: 0, host: "127.0.0.1" });
+    server.on("connection", (s: WsSocket) => s.on("message", (data: Buffer) => s.send(String(data))));
+    await once(server, "listening");
+    const send = spyOn(mod.WebSocket.prototype, "send");
+    const real: unknown[] = [];
+    const url = `ws://127.0.0.1:${server.address().port}/`;
+    await Promise.all(logWsSubclass(mod.WebSocket, url, real).map((s) => once(s, "close")));
+    expect(real).toEqual(WS_SUBCLASS_LOG);
+    expect(send).toHaveBeenCalledTimes(6);
+    const other = new (mod.default as any)(url);
+    await once(other, "open");
+    other.send("x");
+    expect(send).toHaveBeenCalledTimes(7);
+    other.terminate();
+    send.mockRestore();
+    server.close();
   });
 
   describe("the app's own connection checks don't run here, so they're refused, not skipped", () => {
