@@ -316,7 +316,7 @@ describe("Phase 2A Effect Fixes (T06, T55, T81) & TEAR_SHM Watch", () => {
       probe,
       `
 import { Database } from "bun:sqlite";
-import * as Effect from "effect/Effect";
+import * as Effect from ${JSON.stringify(Bun.resolveSync("effect/Effect", import.meta.dir))};
 import { effect, effectHost } from ${JSON.stringify(join(import.meta.dir, "../src/effect/index.ts"))};
 import { SystemHostDispatcher, TEAR_EPOCH_NS, isRing1Active, rawMacrotask } from ${JSON.stringify(join(import.meta.dir, "../src/system/index.ts"))};
 
@@ -410,6 +410,9 @@ console.log(JSON.stringify({
         TEAR_TIMER_MODE: "off",
         TZ: "UTC",
         LC_ALL: "C",
+        // As tear starts Bun. With JIT threads, the main thread can wait for a JavaScriptCore lock they
+        // hold, and that wait reads CLOCK_REALTIME: the watch then blames the app.
+        BUN_JSC_enableConcurrentJIT: "0",
       },
       stdout: "pipe",
       stderr: "pipe",
