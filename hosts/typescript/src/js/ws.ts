@@ -671,6 +671,7 @@ export class TearClientWebSocket extends EventTarget {
   declare onclose: ((ev: Event) => unknown) | null;
   readonly #handlers = new Map<string, unknown>(); // what the app set `on...` to, by event type
   [ABORTED] = false; // aborted by this side
+  #lost = false; // it closed with 1006
   [FAILURE]: HandshakeFailure = "cut"; // read once the handshake failed
   [INSTANCE]: EventTarget = this; // the socket the app has, which its events fire on
   readonly [OUTGOING]: Outgoing;
@@ -742,7 +743,7 @@ export class TearClientWebSocket extends EventTarget {
     if (size > 123) throw this.longReason(size);
     // Node writes the close frame ahead of a Blob it's still reading, so the peer never takes what waited.
     this[OUTGOING].drop();
-    this[CLOSE](wire, text);
+    this[CLOSE](wire, text, this.failsInClose);
   }
 
   protected longReason(size: number): Error {
@@ -755,11 +756,11 @@ export class TearClientWebSocket extends EventTarget {
     }
   }
 
-  /** `close()` without the WebSocket API's checks: the `ws` package has its own. */
-  [CLOSE](code?: number, reason?: string): void {
+  /** `close()` without the WebSocket API's checks: the `ws` package has its own, and gives its events after the call. */
+  [CLOSE](code?: number, reason?: string, failNow = false): void {
     if (this.readyState === CLOSING || this.readyState === CLOSED) return;
     if (this.readyState === CONNECTING) {
-      this.abort("aborted");
+      this.abort("aborted", failNow);
       return;
     }
     this.readyState = CLOSING;
@@ -773,7 +774,7 @@ export class TearClientWebSocket extends EventTarget {
 
   /** Whether a delivery on this connection still matters (crossing messages are dropped). */
   get closed(): boolean {
-    return this.readyState === CLOSED;
+    return this.readyState === CLOSED || this.#lost;
   }
 
   /** A message from the server on this connection. */
@@ -855,6 +856,7 @@ export class TearClientWebSocket extends EventTarget {
   }
 
   private lost(error: Event | null): void {
+    this.#lost = true;
     this.readyState = CLOSED;
     if (error !== null) this[INSTANCE].dispatchEvent(error);
     this[INSTANCE].dispatchEvent(closeEvent(1006, "", false));
@@ -873,14 +875,17 @@ export class TearClientWebSocket extends EventTarget {
   /** Whether returning `false` from an `on...` handler cancels a cancelable event (Bun does, Node doesn't). */
   protected readonly cancelOnFalse: boolean = false;
 
+  /** Whether `close()` while connecting gives its events before it returns (Node does, Bun doesn't). */
+  protected readonly failsInClose: boolean = true;
+
   /** The trial ended: no more events. */
   drop(): void {
     this.readyState = CLOSED;
     this[OUTGOING].drop();
   }
 
-  /** Closes abnormally: the peer gets a reset, and the app sees 1006 once the caller returns. */
-  private abort(reason: string): void {
+  /** Closes abnormally: the peer gets a reset, and the app sees 1006 once the caller returns, or at once with `now`. */
+  private abort(reason: string, now = false): void {
     if (this[ABORTED]) return;
     const node = this.port.node();
     const connecting = this.readyState === CONNECTING;
@@ -888,6 +893,11 @@ export class TearClientWebSocket extends EventTarget {
     this.readyState = CLOSING;
     this.port.send({ conn: this.conn, from: node, to: this.to, kind: "reset", reason });
     this[OUTGOING].drop();
+    if (now) {
+      this.lost(this.errorEvent("closed"));
+      this.readyState = CLOSING; // Node sets it last, and it stays
+      return;
+    }
     this[OUTGOING].idle(() => {
       if (this.readyState === CLOSED) return; // dropped: the trial ended
       this.lost(connecting ? this.errorEvent("closed") : null);
@@ -922,6 +932,7 @@ export class TearClientWebSocket extends EventTarget {
 /** Adds Bun's `ping()`, `pong()` and `terminate()`, and the close codes Bun takes besides the WebSocket API's. */
 export class TearBunClientWebSocket extends TearClientWebSocket {
   protected override readonly cancelOnFalse = true;
+  protected override readonly failsInClose = false;
 
   protected override controlData(body: Body | undefined): unknown {
     return binaryOf(body, this.binaryType);

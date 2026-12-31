@@ -1,3 +1,16 @@
+/** Closes a global `WebSocket` that's connecting, twice, and logs where its events come. Runs on Node with tear and without. */
+export function closeConnecting(what: string, socket: WebSocket, log: unknown[]): void {
+  queueMicrotask(() => log.push([what, "microtask", socket.readyState]));
+  socket.close(3001, "bye");
+  log.push([what, "closed", socket.readyState]);
+  socket.send("dropped");
+  socket.send(new Blob(["dropped"]));
+  socket.close();
+  socket.addEventListener("error", () => log.push([what, "late error"]));
+  socket.addEventListener("close", () => log.push([what, "late close"]));
+  setImmediate(() => log.push([what, "immediate", socket.readyState]));
+}
+
 /** Logs what an app can see of a global `WebSocket`'s `open`, `error` and `close` events. Runs on Node with tear and without. */
 export function logFailure(what: string, socket: WebSocket, log: unknown[]): void {
   const errName = (fn: () => unknown): string | null => {

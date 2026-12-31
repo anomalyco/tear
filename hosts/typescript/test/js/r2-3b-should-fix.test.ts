@@ -43,6 +43,33 @@ describe("SF1: node:http and the unanswered-at-quiet check", () => {
     expect(ok(await h.settle()).result).toBe("observed");
   });
 
+  test("a request is flagged beside a client WebSocket closed while connecting, which stays CLOSING on Node", async () => {
+    let socket: WebSocket | undefined;
+    const h = track(
+      drive(
+        js<null, unknown>({
+          engine: "node",
+          runtime: builtins(),
+          start: async () => {
+            const http = await import("node:http");
+            http
+              .createServer(() => {
+                socket = new WebSocket("ws://client.tear.test/");
+                socket.close();
+              })
+              .listen(8080);
+            return null;
+          },
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/hang")));
+    expect(socket?.readyState).toBe(WebSocket.CLOSING);
+    expect(failed(await h.settle()).error.message).toContain("client/0 still unanswered at quiet");
+  });
+
   function nodeServer(log: unknown[]) {
     return track(
       drive(

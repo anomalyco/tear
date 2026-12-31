@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import WebSocketDefault, { WebSocket as WsWebSocket, WebSocketServer } from "ws";
-import { logFailure } from "./ws-failure.ts";
+import { closeConnecting, logFailure } from "./ws-failure.ts";
 import { HANDSHAKES, shake } from "./ws-protocols.ts";
 import { logSubclass, logWsSubclass } from "./ws-subclass.ts";
 
@@ -264,7 +264,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       for (const what of ["response", "cut", "refused", "lost", "closed"]) {
         const socket = new WebSocket(url);
         logFailure(what, socket, log);
-        if (what === "closed") socket.close();
+        if (what === "closed") closeConnecting(what, socket, log);
       }
     },
     "ws handshakes": () => {
