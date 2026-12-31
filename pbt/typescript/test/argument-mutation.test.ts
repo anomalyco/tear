@@ -180,7 +180,10 @@ describe("copyShared", () => {
     // on its own, so a draw does not copy the whole pool.
     const pooled = Buffer.from(new ArrayBuffer(64), 10, 3);
     pooled.set([4, 5, 6]);
-    const pooledCopy = copyShared(pooled);
+    const seen = new Map<object, unknown>();
+    const pooledCopy = copyShared(pooled, seen);
+    // The backing store itself is never copied or cached for a pooled Buffer.
+    expect(seen.has(pooled.buffer)).toBe(false);
     expect(Buffer.isBuffer(pooledCopy)).toBe(true);
     expect(pooledCopy).not.toBe(pooled);
     expect(pooledCopy.buffer.byteLength).toBe(3);

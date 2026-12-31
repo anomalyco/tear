@@ -94,17 +94,24 @@ function copyObject(value: object, seen: Map<object, unknown>): object {
   }
   if (BufferCtor !== undefined && proto === BufferCtor.prototype) {
     const bytes = value as Buffer;
-    const buffer = copyShared(bytes.buffer, seen);
-    // The buffer is shared memory, or couldn't be copied.
-    if (buffer === bytes.buffer) return keep(value);
-    if (bytes.byteLength !== bytes.buffer.byteLength) {
+    const backing = bytes.buffer;
+    if (bytes.byteLength !== backing.byteLength && seen.get(backing) === undefined) {
       // A view into a larger backing store, such as Node's pool: copy only this
-      // Buffer's bytes, so each draw does not copy the whole pool. Sibling views
-      // over the pool are not kept aliased, unlike the whole-buffer case below.
+      // Buffer's bytes, decided before the backing store is copied, so each draw
+      // does not copy the whole pool. Sibling views over the pool are not kept
+      // aliased, unlike the whole-buffer case below. Shared memory, detached and
+      // resizable buffers stay shared, as in the ArrayBuffer branch above.
+      const shared = typeof SharedArrayBuffer !== "undefined" && backing instanceof SharedArrayBuffer;
+      if (shared || (backing as { detached?: boolean }).detached || (backing as { resizable?: boolean }).resizable) {
+        return keep(value);
+      }
       const out = new ArrayBuffer(bytes.byteLength);
       new Uint8Array(out).set(bytes);
       return keep(BufferCtor.from(out));
     }
+    const buffer = copyShared(backing, seen);
+    // The buffer is shared memory, or couldn't be copied.
+    if (buffer === backing) return keep(value);
     return keep(BufferCtor.from(buffer, bytes.byteOffset, bytes.byteLength));
   }
   if (proto === DataView.prototype || Object.getPrototypeOf(proto) === TYPED_ARRAY) {
