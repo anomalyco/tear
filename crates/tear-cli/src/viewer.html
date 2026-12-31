@@ -1075,14 +1075,24 @@ function failureView(f, m) {
   }
   if (m && m.verdict === "pass" && m.status === "fail") lines.push("The recorded trial passed; the run failed as a batch.");
   const stackLines = typeof k.stack === "string" ? k.stack.split(/[\r\n]/).map((l) => l.trim()).filter(Boolean) : [];
-  const messageLines = typeof k.message === "string" ? k.message.split(/[\r\n]/).map((l) => l.trim()).filter(Boolean) : [];
+  const message = typeof k.message === "string" && k.message ? k.message : k.error;
+  const messageLines = typeof message === "string" ? message.split(/[\r\n]/).map((l) => l.trim()).filter(Boolean) : [];
+  // Match the CLI's ends_with_header rule: a host prefix can precede the first message line,
+  // but a distinct error type and all stack frames must remain visible.
+  const endsWithHeader = (said, header) => {
+    if (said === header || said.endsWith(": " + header)) return true;
+    if (!header.startsWith("Error: ")) return false;
+    const rest = header.slice("Error: ".length);
+    if (said === rest) return true;
+    if (!said.endsWith(": " + rest)) return false;
+    const before = said.slice(0, -(rest.length + 2));
+    return !before.split(": ").pop().endsWith("Error");
+  };
   let repeated = 0;
   for (const messageLine of messageLines) {
     const header = stackLines[repeated];
     if (!header || header.startsWith("at ")) break;
-    // The generic Error: prefix adds no information when the same message is already shown.
-    // Other error types and frames are meaningful, even when they end in the same text.
-    if (header !== messageLine && (repeated !== 0 || header !== "Error: " + messageLine)) break;
+    if (repeated === 0 ? !endsWithHeader(messageLine, header) : header !== messageLine) break;
     repeated++;
   }
   const stack = stackLines.slice(repeated).join("\n");

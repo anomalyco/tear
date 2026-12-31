@@ -90,6 +90,24 @@ for (const [name, message, stack, expected] of [
   });
 }
 
+for (const [name, kind, message, stack, expected] of [
+  ["prefixed host message", "error", "act (id 5): host error (defect): no limit\nis set", "Error: no limit\nis set\n  at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["prefixed plain header", "error", "host error: boom", "boom\n  at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["different type after prefix", "error", "host error: RangeError: boom", "Error: boom\n  at run (app/test.ts:9:3)", "Error: boom\nat run (app/test.ts:9:3)"],
+  ["partial suffix", "error", "host error: notboom", "Error: boom\n  at run (app/test.ts:9:3)", "Error: boom\nat run (app/test.ts:9:3)"],
+  ["plain node failure", "nodeFailed", "boom", "Error: boom\n  at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["prefixed node failure", "nodeFailed", "defect: one\ntwo", "Error: one\ntwo\n  at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["node failure with a different type", "nodeFailed", "defect: RangeError: boom", "Error: boom\n  at run (app/test.ts:9:3)", "Error: boom\nat run (app/test.ts:9:3)"],
+] as const) {
+  test("failure card stack: " + name, async () => {
+    const failure = kind === "nodeFailed" ? { kind, error: message, stack } : { kind, message, stack };
+    const doc = await player({ status: "fail", steps: [], failure: { kind: failure } });
+    const card = doc.querySelector(".fail-card")!;
+    expect(card.querySelector("p")!.textContent).toBe(message);
+    expect(card.querySelector("pre")?.textContent ?? null).toBe(expected);
+  });
+}
+
 for (const [manifest, step] of [
   [{ hosts: ["app"], steps: [{ index: 0, timers: { worker: 2 } }] }, "0"],
   [{ steps: [], boot: { timers: { worker: 2 } } }, "-1"],
