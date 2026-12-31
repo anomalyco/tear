@@ -6,6 +6,7 @@ import { type AddressInfo, createServer } from "node:net";
 import { constants } from "node:os";
 import { Readable } from "node:stream";
 import { getSystemErrorMap } from "node:util";
+import { runInNewContext } from "node:vm";
 import { js } from "../../src/js/index.ts";
 import { CLOSED, CLOSING, CONNECTING, OPEN, SocketArguments, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
@@ -45,6 +46,11 @@ const ws = {
   }),
   reset: (conn: string, from: string, to: string, reason = "cut"): Message => ({ conn, from, to, kind: "reset", reason }),
 };
+
+/** The bytes of "ab" in buffers of another realm, made here because tear refuses `node:vm` inside a trial. */
+const [foreignBuffer, foreignShared] = ["ArrayBuffer", "SharedArrayBuffer"].map((type) =>
+  runInNewContext(`const buffer = new ${type}(2); new Uint8Array(buffer).set([97, 98]); buffer`),
+) as [ArrayBuffer, SharedArrayBuffer];
 
 describe("the client WebSocket", () => {
   function client() {
@@ -476,7 +482,7 @@ describe("the client WebSocket", () => {
     });
   });
 
-  test("send supports string, ArrayBuffer, sliced TypedArray and Blob", async () => {
+  test("send supports string, ArrayBuffer (another realm's too), sliced TypedArray and Blob", async () => {
     let socket: WebSocket | null = null;
     const h = track(
       drive(
@@ -495,6 +501,7 @@ describe("the client WebSocket", () => {
               const backing = new Uint8Array([9, 4, 5, 6, 9]);
               socket!.send(backing.subarray(1, 4));
               socket!.send(new Blob([new Uint8Array([7])]));
+              socket!.send(foreignBuffer);
             }
             if (a.kind === "close") socket!.close();
             // Bun can't read a file at once, and says so whatever the socket's state.
@@ -520,6 +527,7 @@ describe("the client WebSocket", () => {
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([1, 2, 3]).toString("base64") } },
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([4, 5, 6]).toString("base64") } },
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([7]).toString("base64") } },
+      { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from("ab").toString("base64") } },
     ]);
     for (const [kind, sent] of [["send-file", []], ["close", ["ws-close"]]] as const) {
       const refused = ok(await h.act({ kind }));
@@ -1338,12 +1346,19 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
   for (const kind of ["a plain socket", "a subclass's"] as const) {
     test(`send what they do on real Bun, in every state (${kind})`, async () => {
       const make = (url: string) => new (kind === "a plain socket" ? WebSocket : class Sub extends WebSocket {})(url) as BunSocket;
-      const payloads = (): unknown[][] => {
+      /** What send() refuses too. */
+      const refused = (): unknown[][] => {
         const rab = new ArrayBuffer(2, { maxByteLength: 4 });
         new Uint8Array(rab).set([0x61, 0x62]);
         const shrunkRab = new ArrayBuffer(4, { maxByteLength: 4 });
         const shrunkDv = new DataView(shrunkRab, 2, 2);
         shrunkRab.resize(1);
+        return [
+          [new SharedArrayBuffer(2)], [new Uint8Array(new SharedArrayBuffer(2))],
+          [rab], [new Uint8Array(rab)], [new Uint8Array(rab, 0, 1)], [new DataView(rab)], [shrunkDv], [Bun.file(import.meta.path)],
+        ];
+      };
+      const payloads = (): unknown[][] => {
         const overridden = Uint8Array.of(0x61, 0x62);
         Object.defineProperty(overridden, "byteLength", { value: 1 });
         Object.defineProperty(overridden, "buffer", {
@@ -1355,19 +1370,18 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
           [], [undefined], [null], [""], ["h\u00e9"], ["\ud800"], [0], [false], [5n], [{}], [[1, 2]], [new String("s")], [Symbol("s")], ["data", "more"],
           [{ toString: () => "own" }],
           [{ toString: () => { throw new RangeError("the app's own"); } }],
-          [new Uint8Array([9, 1, 255, 9]).subarray(1, 3)], [new DataView(new ArrayBuffer(2))], [new Uint8Array([1, 2]).buffer], [new Uint8Array(0)], [overridden],
-          [new SharedArrayBuffer(2)], [new Uint8Array(new SharedArrayBuffer(2))],
-          [rab], [new Uint8Array(rab)], [new Uint8Array(rab, 0, 1)], [new DataView(rab)], [shrunkDv],
-          [new Blob(["a", new Uint8Array([0, 255])])], [new Blob([])], [new File(["f"], "f")], [Bun.file(import.meta.path)],
+          [new Uint8Array([9, 1, 255, 9]).subarray(1, 3)], [new DataView(new ArrayBuffer(2))], [new Uint8Array([1, 2]).buffer], [foreignBuffer], [new Uint8Array(0)], [overridden],
+          ...refused(),
+          [new Blob(["a", new Uint8Array([0, 255])])], [new Blob([])], [new File(["f"], "f")],
           ["x".repeat(125)], ["x".repeat(126)], ["\u00e9".repeat(63)], [new Uint8Array(126)], [new Blob(["x".repeat(126)])],
         ];
       };
       /** What each call returns or throws. */
       const calls = (socket: BunSocket) =>
-        (["ping", "pong"] as const).flatMap((name) =>
-          payloads().map((data) => {
+        (["ping", "pong", "send"] as const).flatMap((name) =>
+          (name === "send" ? refused() : payloads()).map((data) => {
             try {
-              return String(socket[name](...data));
+              return String((socket[name] as BunSocket["ping"])(...data));
             } catch (err) {
               const { name: type, code, message } = err as Error & { code?: unknown };
               // tear words these two its own way.
@@ -1412,14 +1426,14 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
       expect(closed.out).toEqual([]);
       const frames = out.map((m) => [m.kind, (m as { body?: { bytes: string } }).body?.bytes ?? ""]);
       expect(frames).toEqual(realFrames.filter(([, data]) => data !== Buffer.from("done").toString("base64")));
-      expect(frames).toHaveLength(2 * 23); // the other 14 of the 37 throw
+      expect(frames).toHaveLength(2 * 24); // the other 14 of the 38 throw
       expect(new Set(real[1])).toEqual(
         new Set([
           "undefined",
           "TypeError ",
           "RangeError  the app's own",
           "RangeError  The data size must not be greater than 125 bytes. Received 126 bytes.",
-          ...["ping", "pong"].flatMap((name) => [
+          ...["ping", "pong", "send"].flatMap((name) => [
             `TypeError ERR_INVALID_ARG_TYPE Argument 1 ('data') to WebSocket.${name} must be an instance of ArrayBuffer`,
             `TypeError ERR_INVALID_ARG_TYPE Argument 1 ('data') to WebSocket.${name} must be an instance of ArrayBufferView`,
             `Error  ${name} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`,
@@ -1829,7 +1843,7 @@ describe("Bun.serve's websocket handlers", () => {
   });
 
   // What Bun 1.4.4, 1.4.5 and 1.5.0 do over a real connection.
-  test("Bun.serve's sockets send a Blob's bytes in the order of the calls, or throw, as Bun does", async () => {
+  test("Bun.serve's sockets send the bytes of a Blob or another realm's buffer in the order of the calls, or throw, as Bun does", async () => {
     type Send = "ping" | "pong" | "send" | "sendBinary";
     type Socket = Record<Send, (data: unknown) => number> & Record<"publish" | "publishBinary", (topic: string, data: unknown) => number> & { close(): void };
     let sock: Socket | null = null;
@@ -1889,6 +1903,10 @@ describe("Bun.serve's websocket handlers", () => {
     for (const name of ["send", "sendBinary"] as const) expect(await attempt(() => sock![name](parts()))).toEqual([4, ["a/0", "ws-message", "a\0\xffb"]]);
     for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("room", parts()))).toEqual([4, ["b/0", "ws-message", "a\0\xffb"]]);
     expect((await attempt(() => server!.publish("room", parts()))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", "a\0\xffb"]));
+    for (const data of [foreignBuffer, foreignShared]) {
+      expect(await attempt(() => sock!.ping(data))).toEqual([2, ["a/0", "ws-ping", "ab"]]);
+      expect(await attempt(() => sock!.send(data))).toEqual([2, ["a/0", "ws-message", "ab"]]);
+    }
     expect(await attempt(() => [sock!.ping(new Blob(["1"])), sock!.sendBinary(Buffer.from("2")), sock!.pong(new Blob(["3"]))])).toEqual([
       [1, 1, 1],
       ["a/0", "ws-ping", "1"],

@@ -25,7 +25,7 @@ export interface Probes {
   run(probe: string): unknown;
 }
 
-export function create(ctx: { dataDir: string; urls: Readonly<Record<string, string>> }): Probes {
+export function create(ctx: { dataDir: string; urls: Readonly<Record<string, string>> }, foreign: ArrayBuffer): Probes {
   const log: unknown[] = [];
   const file = join(ctx.dataDir, "note.txt");
   createServer((req, res) => {
@@ -432,6 +432,9 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
             s.send(bytes);
             bytes.write("2");
             s.send(reading("g", async () => Uint8Array.of(51).buffer));
+            s.send(foreign);
+            s.send(new SharedArrayBuffer(1));
+            s.send(new Uint8Array(new SharedArrayBuffer(1)));
           },
         ],
         "close in toString": [

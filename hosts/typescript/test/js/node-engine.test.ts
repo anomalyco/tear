@@ -533,7 +533,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
       "more blobs": [[[], "c"], [[], "d"], [[], null], [[], "e"]],
       closed: [[["ws-close"], "f"]],
       "closed first": [[["ws-close"], null], [[], "held"]],
-      "as passed": [[["0", "1", "3"], null]],
+      "as passed": [[["0", "1", "3", "4", "[object SharedArrayBuffer]", "0"], null]],
       "close in toString": [[["ws-close"], "h"]],
       "close in blob": [[["ws-close"], null]],
     };

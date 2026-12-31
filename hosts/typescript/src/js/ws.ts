@@ -214,7 +214,7 @@ function bodyBuffer(body: Body | undefined) {
 }
 
 function isBufferSource(data: unknown): data is ArrayBufferLike | ArrayBufferView {
-  return data instanceof ArrayBuffer || data instanceof SharedArrayBuffer || ArrayBuffer.isView(data);
+  return types.isAnyArrayBuffer(data) || ArrayBuffer.isView(data);
 }
 
 const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as {
@@ -261,6 +261,17 @@ function controlBody(data: unknown): Body | undefined {
   return data === undefined || data === null ? undefined : { bytes: wsBytes(data).toString("base64") };
 }
 
+/** Throws as Bun's global `WebSocket` does for a shared or resizable buffer, or a view on one. */
+function refuseShared(data: unknown, call: string): void {
+  const view = ArrayBuffer.isView(data);
+  const backing = view ? viewBuffer(data) : data;
+  const resizable = types.isArrayBuffer(backing) && Boolean(arrayBufferResizable?.call(backing));
+  if (types.isSharedArrayBuffer(backing) || resizable) {
+    const message = `Argument 1 ('data') to WebSocket.${call} must be an instance of ArrayBuffer${view ? "View" : ""}`;
+    throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+}
+
 /** `body`, unless it's more than Bun lets a ping or pong carry. */
 function bunControl(body: Body | undefined): Body | undefined {
   const size = body === undefined ? 0 : frameSize(body);
@@ -271,7 +282,7 @@ function bunControl(body: Body | undefined): Body | undefined {
 /** A frame as a message body: text stays text, everything else is bytes. */
 export function frameBody(data: unknown): Body {
   if (typeof data === "string") return { text: data };
-  if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) return { bytes: Buffer.from(data).toString("base64") };
+  if (types.isAnyArrayBuffer(data)) return { bytes: Buffer.from(data).toString("base64") };
   if (ArrayBuffer.isView(data)) return { bytes: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64") };
   return { text: String(data) };
 }
@@ -698,9 +709,9 @@ export class TearClientWebSocket extends EventTarget {
 
   send(data: Frame): void {
     // Bun looks at the data before the state: it refuses a file's Blob on a closing socket too.
-    // Node converts non-binary arguments before checking readyState, per WebIDL.
+    // Node converts non-binary arguments before checking readyState, per WebIDL: shared memory and views on it too.
     if (onBun) data = bunData(data, "send") as Frame;
-    else if (typeof data !== "string" && !(data instanceof Blob) && !isBufferSource(data)) data = domString(data);
+    else if (typeof data !== "string" && !(data instanceof Blob) && !types.isArrayBuffer(ArrayBuffer.isView(data) ? viewBuffer(data) : data)) data = domString(data);
     if (!canSend(this)) return;
     // Node reads a Blob right away and reports a failed read once, even if the socket has closed since. What's
     // sent after it is dropped without an error.
@@ -935,6 +946,11 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
     return new ErrorEvent("error", { message, error });
   }
 
+  override send(data: Frame): void {
+    refuseShared(data, "send");
+    super.send(data);
+  }
+
   ping(data?: unknown): void {
     this.#sendControl("ping", data);
   }
@@ -949,13 +965,7 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
 
   /** Bun converts the data before it looks at the socket's state, and checks its size after that. */
   #sendControl(name: "ping" | "pong", data: unknown): void {
-    const view = ArrayBuffer.isView(data);
-    const backing = view ? viewBuffer(data) : data;
-    const resizable = types.isArrayBuffer(backing) && Boolean(arrayBufferResizable?.call(backing));
-    if (types.isSharedArrayBuffer(backing) || resizable) {
-      const message = `Argument 1 ('data') to WebSocket.${name} must be an instance of ArrayBuffer${view ? "View" : ""}`;
-      throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
-    }
+    refuseShared(data, name);
     const payload = bunData(data, name) ?? undefined;
     const body = controlBody(payload === undefined || isBufferSource(payload) ? payload : domString(payload));
     if (!canSend(this)) return;
