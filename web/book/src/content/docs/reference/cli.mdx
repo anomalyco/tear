@@ -452,7 +452,7 @@ tear det exec [--shm <path>] [--home <dir>] [--data-dir <dir>] [--shared-dir <di
               [--timer-mode <off|external|auto>] [--seed <u64>] [--vpid <u64>] [--no-namespaces] -- <prog> [args...]
 ```
 
-`env` prints the environment (`TZ`, `LC_ALL`, `OPENSSL_*`, the engine's flags, `TEAR_SEED`, `TEAR_TIMER_MODE`, `TEAR_NET_STRICT`), the resolved `libtear_det` and `libtear_audit` paths, and the engine arguments to prepend. With `--json`, the same as one object with `tearBin`, `platform`, `detLib`, `auditLib`, `env`, `prependArgs` and `verdict`.
+`env` prints the environment (`TZ`, `LC_ALL`, `OPENSSL_*`, Bun's `BUN_JSC_*` flags for every engine, the engine's own flags, `TEAR_SEED`, `TEAR_TIMER_MODE`, `TEAR_NET_STRICT`), the resolved `libtear_det` and `libtear_audit` paths, and the engine arguments to prepend. With `--json`, the same as one object with `tearBin`, `platform`, `detLib`, `auditLib`, `env`, `prependArgs` and `verdict`.
 
 `exec` applies the same settings and replaces itself with the command, keeping open descriptors. `--shm` names the 4 KiB shared-memory file; `--home`, `--data-dir`, `--tmp` and `--shared-dir` isolate the app's directories; `--vpid` sets the root virtual PID (2 to `i32::MAX`, needs `--shm`); `--no-namespaces` skips Linux user, network and UTS namespaces.
 

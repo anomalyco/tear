@@ -280,18 +280,22 @@ impl DetEnv {
             }
         };
 
+        // Bun's JSC flags, whatever `cfg.engine` is: a symlink such as `bun-1.4.5` or a script that
+        // execs Bun isn't detected as Bun. Only Bun reads these names (JavaScriptCore elsewhere
+        // reads `JSC_*`).
+        env.push(("BUN_JSC_forceWeakRandomSeed".into(), "1".into()));
+        env.push(("BUN_JSC_forcedWeakRandomSeed".into(), seed32.to_string()));
+        env.push(("BUN_JSC_enableConcurrentJIT".into(), "0".into()));
+        env.push(("BUN_JSC_numberOfDFGCompilerThreads".into(), "0".into()));
+        env.push(("BUN_JSC_numberOfFTLCompilerThreads".into(), "0".into()));
+        env.push(("BUN_JSC_numberOfBaselineCompilerThreads".into(), "0".into()));
+        env.push(("BUN_JSC_numberOfGCMarkers".into(), "1".into()));
+        env.push(("BUN_GC_TIMER_DISABLE".into(), "1".into()));
+
         // Ring 2 engine-specific flags
         match cfg.engine {
             EngineKind::Bun => {
-                // All 8 deterministic JSC env vars (per arch-review-report.md §1.2)
-                env.push(("BUN_JSC_forceWeakRandomSeed".into(), "1".into()));
-                env.push(("BUN_JSC_forcedWeakRandomSeed".into(), seed32.to_string()));
-                env.push(("BUN_JSC_enableConcurrentJIT".into(), "0".into()));
-                env.push(("BUN_JSC_numberOfDFGCompilerThreads".into(), "0".into()));
-                env.push(("BUN_JSC_numberOfFTLCompilerThreads".into(), "0".into()));
-                env.push(("BUN_JSC_numberOfBaselineCompilerThreads".into(), "0".into()));
-                env.push(("BUN_JSC_numberOfGCMarkers".into(), "1".into()));
-                env.push(("BUN_GC_TIMER_DISABLE".into(), "1".into()));
+                // Other programs read this one too, so it stays with a detected Bun.
                 env.push(("DO_NOT_TRACK".into(), "1".into()));
                 #[cfg(target_os = "macos")]
                 if cfg.enable_preload {
