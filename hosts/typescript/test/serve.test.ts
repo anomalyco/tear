@@ -1074,11 +1074,12 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     const form = (...entries: [string, unknown][]) => filled(new FormData(), ...entries);
     const headers = (...entries: [string, unknown][]) => filled(new Headers(), ...entries);
 
-    // Repeated keys that only differ in how they interleave.
+    // Repeated keys that only differ in how they interleave: order shows in the message, grouped object stays in JSON.
     const [aba, aab]: [string, unknown][][] = [[["a", "1"], ["b", "2"], ["a", "3"]], [["a", "1"], ["a", "3"], ["b", "2"]]];
+    const groupedAba = { a: ["1", "3"], b: "2" };
     for (const [kind, of] of [["FormData", form], ["URLSearchParams", (...entries: [string, unknown][]) => filled(new URLSearchParams(), ...entries)]] as const) {
       const message = `expected ${kind} { 'a' => '1', 'b' => '2', 'a' => '3' }, observed ${kind} { 'a' => '1', 'a' => '3', 'b' => '2' }`;
-      expect(equal(of(...aab!), of(...aba!))).toEqual({ name: "value", message, expected: aba, observed: aab });
+      expect(equal(of(...aab!), of(...aba!))).toEqual({ name: "value", message, expected: groupedAba, observed: groupedAba });
     }
 
     expect(equal(headers(["X-Id", "1"], ["accept", "*/*"]), headers(["x-id", "2"]))).toEqual({
@@ -1099,8 +1100,15 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect(equal(form(["f", file("a.csv", "x")]), form(["f", file("b.csv", "xy")]))).toEqual({
       name: "value",
       message: "expected FormData { 'f' => File { name: 'b.csv', size: 2, type: 'text/csv' } }, observed FormData { 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' } }",
-      expected: [["f", { name: "b.csv", size: 2, type: "text/csv" }]],
-      observed: [["f", { name: "a.csv", size: 1, type: "text/csv" }]],
+      expected: { f: { name: "b.csv", size: 2, type: "text/csv" } },
+      observed: { f: { name: "a.csv", size: 1, type: "text/csv" } },
+    });
+    expect(equal(form(["f", file("a.csv", "x")], ["f", file("c.csv", "xyz")]), form(["f", file("b.csv", "xy")]))).toEqual({
+      name: "value",
+      message:
+        "expected FormData { 'f' => File { name: 'b.csv', size: 2, type: 'text/csv' } }, observed FormData { 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' }, 'f' => File { name: 'c.csv', size: 3, type: 'text/csv' } }",
+      expected: { f: { name: "b.csv", size: 2, type: "text/csv" } },
+      observed: { f: [{ name: "a.csv", size: 1, type: "text/csv" }, { name: "c.csv", size: 3, type: "text/csv" }] },
     });
     expect(equal(new Blob(["x"]), new Blob(["xy"]))).toMatchObject({
       message: "expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '' }",
@@ -1132,13 +1140,13 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect(equal(nested("1"), nested("2"))).toEqual({
       name: "value",
       message: `expected ${text("2")}, observed ${text("1")}`,
-      expected: { forms: [[["a", "2"]]], reply: { id: "2" }, price: {} },
-      observed: { forms: [[["a", "1"]]], reply: { id: "1" }, price: {} },
+      expected: { forms: [{ a: "2" }], reply: { id: "2" }, price: {} },
+      observed: { forms: [{ a: "1" }], reply: { id: "1" }, price: {} },
     });
     expect(failed(() => tearExpect({ ok: true, form: form(...aab!) }, "value").toMatch({ form: form(...aba!) }))).toMatchObject({
       message: "observed { ok: true, form: FormData { 'a' => '1', 'a' => '3', 'b' => '2' } } does not match pattern { form: FormData { 'a' => '1', 'b' => '2', 'a' => '3' } }",
-      pattern: { form: aba },
-      observed: { ok: true, form: aab },
+      pattern: { form: groupedAba },
+      observed: { ok: true, form: groupedAba },
     });
 
     // A cycle still prints as one, and a getter runs once: for the JSON, not for the message.
@@ -1150,7 +1158,7 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect(equal({ n: 1, node: cycle("1") }, { n: 2, node: cycle("1") }).observed).toBe("{ n: 1, node: <ref *1> { form: FormData { 'a' => '1' }, self: [Circular *1] } }");
     let reads = 0;
     const counted = Object.defineProperty({ form: form(["a", "1"]) }, "reads", { enumerable: true, get: () => ++reads });
-    expect(equal(counted, {})).toMatchObject({ message: "expected {}, observed { form: FormData { 'a' => '1' }, reads: [Getter] }", observed: { form: [["a", "1"]], reads: 1 } });
+    expect(equal(counted, {})).toMatchObject({ message: "expected {}, observed { form: FormData { 'a' => '1' }, reads: [Getter] }", observed: { form: { a: "1" }, reads: 1 } });
     expect(reads).toBe(1);
 
     // Too deep to copy: printed as it was before.
@@ -1241,13 +1249,36 @@ describe("serveTestsOn: a test host over its local hosts", () => {
       observed: { masked: "file-blob" },
     });
 
-    // Self-referential web built-ins print [Circular] instead of overflowing or repeating getter reads.
+    // Self-referential and indirectly cyclic web built-ins print [Circular] without overflowing or repeating getters.
     const cyclicBlob = new Blob(["x"]) as Blob & { self?: unknown };
     let cyclicReads = 0;
     Object.defineProperty(cyclicBlob, "name", { enumerable: true, get: () => `c${++cyclicReads}` });
     cyclicBlob.self = cyclicBlob;
     expect(equal(cyclicBlob, new Blob(["xy"])).message).toBe("expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '', name: [Getter], self: [Circular] }");
     expect(cyclicReads).toBe(2);
+
+    const indirectBlob = new Blob(["x"]) as Blob & { h?: unknown; self?: unknown };
+    indirectBlob.h = { b: indirectBlob };
+    indirectBlob.self = indirectBlob;
+    expect(equal(indirectBlob, new Blob(["xy"])).message).toBe(
+      "expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '', h: { b: [Circular] }, self: [Circular] }",
+    );
+    expect(equal({ wrap: indirectBlob }, { wrap: new Blob(["xy"]) }).message).toBe(
+      "expected { wrap: Blob { size: 2, type: '' } }, observed { wrap: Blob { size: 1, type: '', h: { b: [Circular] }, self: [Circular] } }",
+    );
+    const holderBlob = new Blob(["x"]) as Blob & { holder?: unknown };
+    holderBlob.holder = { b: holderBlob };
+    expect(equal(holderBlob, new Blob(["xy"])).message).toBe(
+      "expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '', holder: { b: [Circular] } }",
+    );
+    const containerCycle: { b?: unknown } = {};
+    const backBlob = new Blob(["x"]) as Blob & { o?: unknown; wrap?: unknown };
+    containerCycle.b = backBlob;
+    backBlob.o = containerCycle;
+    backBlob.wrap = { o: containerCycle };
+    expect(equal(containerCycle, {}).message).toBe(
+      "expected {}, observed { b: Blob { size: 1, type: '', o: [Circular], wrap: { o: [Circular] } } }",
+    );
 
     // A self-deleting toJSON() on a web built-in subclass is still honored in JSON payloads.
     class SelfDeletingBlob extends Blob {
@@ -1265,14 +1296,24 @@ describe("serveTestsOn: a test host over its local hosts", () => {
       return { masked: "once" };
     };
     expect(equal({ b: selfDeleting }, { b: new Blob(["xy"]) }).observed).toEqual({ b: { masked: "once" } });
-    // Non-enumerable array elements with a self-deleting toJSON() are honored too.
-    const nonEnumHdr = headers(["authorization", "secret"]) as unknown as { toJSON?: () => unknown };
+    // Non-enumerable array elements and web built-ins with extras + self-deleting toJSON() are honored too.
+    const nonEnumHdr = Object.assign(headers(["authorization", "secret"]), { extra: 7 }) as unknown as { toJSON?: () => unknown };
     nonEnumHdr.toJSON = function () {
       delete this.toJSON;
       return { masked: true };
     };
     const nonEnumArr = Object.defineProperty([] as unknown[], 0, { value: nonEnumHdr });
     expect(equal(nonEnumArr, []).observed).toEqual([{ masked: true }]);
+    const extraFormMask = Object.assign(form(["foo", "real"]), { extra: 7 }) as unknown as { toJSON?: () => unknown };
+    Object.defineProperty(extraFormMask, "toJSON", {
+      configurable: true,
+      writable: true,
+      value(this: { toJSON?: () => unknown }) {
+        delete this.toJSON;
+        return { masked: "form" };
+      },
+    });
+    expect(equal(extraFormMask, form()).observed).toEqual({ masked: "form" });
 
     // Prototype-level self-deleting toJSON() at the root too.
     class SelfDeletingProtoBlob extends Blob {
@@ -1296,12 +1337,18 @@ describe("serveTestsOn: a test host over its local hosts", () => {
       expected: { size: 1, type: "", extra: 2 },
       observed: { size: 1, type: "", extra: 1 },
     });
-    const taggedForm = (extra: number) => Object.assign(form(["a", "1"]), { extra });
+    const taggedForm = (extra: number) => Object.assign(form(["a", "1"], ["f", file("a.csv", "x")]), { extra });
     expect(equal(taggedForm(1), taggedForm(2))).toEqual({
       name: "value",
-      message: "expected FormData { 'a' => '1', extra: 2 }, observed FormData { 'a' => '1', extra: 1 }",
-      expected: { entries: [["a", "1"]], extra: 2 },
-      observed: { entries: [["a", "1"]], extra: 1 },
+      message:
+        "expected FormData { 'a' => '1', 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' }, extra: 2 }, observed FormData { 'a' => '1', 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' }, extra: 1 }",
+      expected: { a: "1", f: { name: "a.csv", size: 1, type: "text/csv" }, extra: 2 },
+      observed: { a: "1", f: { name: "a.csv", size: 1, type: "text/csv" }, extra: 1 },
+    });
+    const collidingForm = (val: string) => Object.assign(form(["extra", val]), { extra: 3 });
+    expect(equal(collidingForm("a"), collidingForm("b"))).toMatchObject({
+      expected: { formdata: { extra: "b" }, extra: { extra: 3 } },
+      observed: { formdata: { extra: "a" }, extra: { extra: 3 } },
     });
 
     // A revoked Proxy inside a null-prototype object stays an assertion failure, never a TypeError.
@@ -1330,12 +1377,30 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     });
     expect(nameReads).toBe(2);
 
-    // Array custom properties, sparse arrays, and shared objects reached at deep then shallow depths.
+    // Array custom properties, sparse arrays, reordered Proxy ownKeys, and shared objects reached at deep then shallow depths.
     const arrExtra = Object.assign([1, 2], { extra: form(["a", "1"]) });
     expect(equal(arrExtra, []).message).toContain("FormData { 'a' => '1' }");
     const sparse = new Array<unknown>(200);
     sparse[100] = form(["a", "1"]);
     expect(equal(sparse, []).message).toContain("FormData { 'a' => '1' }");
+    const reorderedBase = Object.assign(Array.from({ length: 101 }, (_, i) => i), { extra: form(["a", "1"], ["b", "2"], ["a", "3"]) });
+    const reorderedProxy = new Proxy(reorderedBase, {
+      ownKeys(target) {
+        return [...Reflect.ownKeys(target).filter((k) => k !== "length"), "length"];
+      },
+    });
+    expect(equal(reorderedProxy, []).message).toContain("FormData { 'a' => '1', 'b' => '2', 'a' => '3' }");
+    let pastLimitTagReads = 0;
+    const pastLimitBase = Array.from({ length: 102 }, (_, i) =>
+      i === 0 ? 1n : i === 101 ? { get [Symbol.toStringTag]() { pastLimitTagReads++; return "Late"; } } : i,
+    );
+    const lengthFirstProxy = new Proxy(pastLimitBase, {
+      ownKeys(target) {
+        return ["length", ...Reflect.ownKeys(target).filter((k) => k !== "length")];
+      },
+    });
+    equal(lengthFirstProxy, []);
+    expect(pastLimitTagReads).toBe(0);
     const shared = { inner: { fd: form(["a", "1"]) } };
     expect(equal({ deep: [[[[[[shared]]]]]], shallow: shared }, {}).message).toContain("FormData { 'a' => '1' }");
   });
