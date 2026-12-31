@@ -24,6 +24,12 @@ const SPAWN_URL = "http://shell.tear.test/spawn";
 /** "ab" in a buffer of another realm (tear refuses `node:vm` inside a trial) and in a shared one. */
 const BUFFERS = { foreign: runInNewContext("Uint8Array.of(97, 98).buffer") as ArrayBuffer, shared: new SharedArrayBuffer(2) };
 new Uint8Array(BUFFERS.shared).set([97, 98]);
+/** A detached buffer of another realm, and a view on one of this realm. */
+const DETACHED = [runInNewContext("new ArrayBuffer(2)") as ArrayBuffer, new DataView(new ArrayBuffer(2))];
+for (const data of DETACHED) {
+  const buffer = (ArrayBuffer.isView(data) ? data.buffer : data) as ArrayBuffer;
+  structuredClone(buffer, { transfer: [buffer] });
+}
 
 type A = { kind: string; [k: string]: unknown };
 
@@ -39,11 +45,12 @@ const SCRIPTS: Record<string, (app: App, a: A) => unknown> = {
   "bun-run": (app, a) => {
     const opts = { ...((a["opts"] ?? {}) as Record<string, unknown>) };
     // Actions arrive as JSON: the stdin data is made here.
-    const input = a["input"] as { text?: string; bytes?: number[]; blob?: string; buffer?: keyof typeof BUFFERS } | undefined;
+    const input = a["input"] as { text?: string; bytes?: number[]; blob?: string; buffer?: keyof typeof BUFFERS; detached?: number } | undefined;
     if (input?.text !== undefined) opts["stdin"] = new TextEncoder().encode(input.text);
     if (input?.bytes !== undefined) opts["stdin"] = new Uint8Array(input.bytes);
     if (input?.blob !== undefined) opts["stdin"] = new Blob([input.blob]);
     if (input?.buffer !== undefined) opts["stdin"] = BUFFERS[input.buffer];
+    if (input?.detached !== undefined) opts["stdin"] = DETACHED[input.detached];
     const p = Bun.spawn(a["cmd"] as string[], opts as never);
     app.procs.set((a["name"] as string) ?? "p", p);
     (async () => {
@@ -294,6 +301,10 @@ describe("js({ spawn }): Bun.spawn through the switch", () => {
     for (const [i, buffer] of Object.keys(BUFFERS).entries()) {
       const sent = ok(await h.act({ kind: "bun-run", cmd: ["cat"], input: { buffer } }));
       expect(json(sent.out)).toEqual([spawnRequest(`client/${i + 2}`, { cmd: ["cat"], stdin: "ab" })]);
+    }
+    for (const detached of DETACHED.keys()) {
+      const sent = ok(await h.act({ kind: "bun-run", cmd: ["cat"], input: { detached } }));
+      expect(json(sent.out)).toEqual([spawnRequest(`client/${detached + 4}`, { cmd: ["cat"], stdin: "" })]);
     }
     expect(ok(await h.act({ kind: "bun-write" })).result).toEqual([2, 2]);
   });

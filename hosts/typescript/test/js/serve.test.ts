@@ -33,6 +33,11 @@ function server() {
           if (url.pathname === "/hello") return Response.json({ hello: await req.text() });
           if (url.pathname === "/views") {
             const start = (c: ReadableStreamDefaultController) => {
+              // Detached before it's read: Bun sends nothing for it, and goes on.
+              const detached = new ArrayBuffer(2);
+              c.enqueue(new DataView(detached));
+              c.enqueue(detached);
+              structuredClone(detached, { transfer: [detached] });
               c.enqueue(new DataView(new TextEncoder().encode("-ab-").buffer, 1, 2));
               c.enqueue(new Uint16Array(new Uint8Array([99, 100]).buffer));
               c.close();
