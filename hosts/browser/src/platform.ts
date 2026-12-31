@@ -257,6 +257,9 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private frameTickSeq = 0;
   /** Whether a `start` or `act` hook is running. */
   private hookRunning = false;
+  private lastFrame: Promise<unknown> = Promise.resolve();
+  /** The running hook's wheel and touch events that wait for a displayed frame. */
+  private waitingInputs = new Set<Promise<unknown>>();
   private app: App | undefined;
   private started = false;
   private nextTimer: bigint | null = null;
@@ -470,7 +473,9 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const extra = typeof o.initScript === "function" ? o.initScript(this.ctx) : o.initScript;
     if (extra !== undefined) await context.addInitScript({ content: extra });
 
+    if (beginFrameControlEnabled()) this.watchTouch(context);
     const page = await context.newPage();
+    if (beginFrameControlEnabled()) this.watchWheel(page);
     this.pageRef = page;
     const cdp = await context.newCDPSession(page);
     this.cdp = cdp;
@@ -479,6 +484,10 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.frameTickSeq = 0;
     context.on("page", (popup) => {
       if (this.context !== context || popup === this.pageRef) return;
+      if (beginFrameControlEnabled()) {
+        this.watchWheel(popup);
+        this.drawBeforeInput(popup);
+      }
       const init = this.configurePopupPage(context, popup).finally(() => {
         this.popupInits.delete(init);
       });
@@ -497,7 +506,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       policy: "pause",
       initialVirtualTime: this.virtualMs / 1000,
     })) as { virtualTimeTicksBase?: number };
-    this.baseFrameTicksMs = Math.ceil(vtRes.virtualTimeTicksBase ?? 0) + 1000;
+    // Behind that clock: during a scroll Chromium waits until a frame is a few ms old, and the clock is paused.
+    this.baseFrameTicksMs = Math.ceil(vtRes.virtualTimeTicksBase ?? 0) - 100;
 
     const path = typeof o.url === "function" ? o.url(this.ctx) : (o.url ?? "/");
     const target = new URL(path, this.appUrl());
@@ -577,18 +587,28 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       },
     );
     const started = Date.now();
+    const timedOut = new SystemFailure("defect", `browser(): ${hook} on ${node} didn't finish in ${ACT_TIMEOUT_MS} ms`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Chromium can leave a frame unanswered, so waiting for frames ends with the hook's time.
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        this.lastFrame = Promise.resolve();
+        reject(timedOut);
+      }, ACT_TIMEOUT_MS);
+    });
+    timeout.catch(() => {});
     let last: PageState | null = null;
     let stillSince = started;
     try {
       while (!box.done) {
         await this.pulsePinned(this.now()).catch(() => {});
         if (box.done) break;
-        if (beginFrameControlEnabled() && this.cdp !== null) await this.plainFrame(this.cdp);
+        if (beginFrameControlEnabled()) await Promise.race([this.plainFrames(), timeout]);
         await Promise.race([p, realDelay(ACT_POLL_MS)]);
         if (box.done) break;
         if (Date.now() - started > ACT_TIMEOUT_MS) {
           p.catch(() => {});
-          throw new SystemFailure("defect", `browser(): ${hook} on ${node} didn't finish in ${ACT_TIMEOUT_MS} ms`);
+          throw timedOut;
         }
         let now: PageState | null;
         try {
@@ -638,8 +658,10 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         }
       }
       // Timers stay held for this frame, as they are for the frames of a slower act.
-      if (!box.failed) await this.releaseHeldTasks();
+      if (!box.failed) await this.releaseHeldTasks(timeout);
     } finally {
+      clearTimeout(timer);
+      this.waitingInputs = new Set();
       this.hookRunning = false;
       await this.setCeilingAll(this.virtualMs, false).catch(() => {});
     }
@@ -652,12 +674,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
    * (`DeferRendererTasksAfterInput`). The clock is paused, so draw that frame once the hook ends. It syncs no
    * animations and runs no rAF callbacks: `advance()` does that at the stops where they are due.
    */
-  private async releaseHeldTasks(): Promise<void> {
+  private async releaseHeldTasks(timeout: Promise<never>): Promise<void> {
     this.hookRunning = false;
     if (beginFrameControlEnabled()) {
       await this.pulsePinned(this.now()).catch(() => {});
-      if (this.cdp !== null) await this.plainFrame(this.cdp);
-      for (const [popup, pCdp] of this.popupCdps) if (!popup.isClosed()) await this.plainFrame(pCdp);
+      await Promise.race([this.plainFrames(), timeout]);
     } else {
       await this.popupsReady();
       const waiting = new Set([this.livePage(), ...this.popupCdps.keys()].filter((w) => !w.isClosed()));
@@ -676,10 +697,99 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     await this.pulsePinned(this.now()).catch(() => {});
   }
 
+  /** Draws a plain frame in the page and each popup. */
+  private async plainFrames(): Promise<void> {
+    if (this.cdp !== null) await this.plainFrame(this.cdp);
+    for (const [popup, pCdp] of this.popupCdps) if (!popup.isClosed()) await this.plainFrame(pCdp);
+  }
+
   private async plainFrame(cdp: CDPSession): Promise<void> {
     this.frameTickSeq += 1;
     const frameTimeTicks = this.baseFrameTicksMs + this.virtualElapsedMs + this.frameTickSeq * 0.01;
-    await cdp.send("HeadlessExperimental.beginFrame", { frameTimeTicks, noDisplayUpdates: true }).catch(() => {});
+    await this.beginFrame(cdp, { frameTimeTicks, noDisplayUpdates: this.waitingInputs.size === 0 }).catch(() => {});
+  }
+
+  /** Draws one frame at a time: Chromium's GPU process exits when frames of two windows overlap. */
+  private beginFrame(cdp: CDPSession, options: { frameTimeTicks: number; noDisplayUpdates?: boolean; screenshot?: { format: "png" } }): Promise<{ screenshotData?: string }> {
+    const frame = this.lastFrame.then(() => cdp.send("HeadlessExperimental.beginFrame", options));
+    this.lastFrame = frame.catch(() => {});
+    return frame;
+  }
+
+  /**
+   * Chromium passes a wheel or touch event on only after a displayed frame. A displayed frame also runs view transitions
+   * and reports paint timings, which would depend on how long an act takes, so plain frames are displayed only while one waits.
+   */
+  private async whileDisplayed<T>(input: Promise<T>): Promise<T> {
+    const inputs = this.waitingInputs;
+    inputs.add(input);
+    try {
+      return await input;
+    } finally {
+      inputs.delete(input);
+    }
+  }
+
+  private watchWheel(page: Page): void {
+    const wheel = page.mouse.wheel.bind(page.mouse);
+    page.mouse.wheel = (deltaX, deltaY) => {
+      const inputs = this.waitingInputs;
+      return this.whileDisplayed(wheel(deltaX, deltaY).then(() => this.commitScroll(page, inputs)));
+    };
+  }
+
+  /**
+   * Until a displayed frame commits a scroll, Chromium scrolls by the same distance again at every frame.
+   * `inputs` is replaced when its hook ends, which ends this too.
+   */
+  private async commitScroll(page: Page, inputs: Set<Promise<unknown>>): Promise<void> {
+    let committed = false;
+    const commit = page.evaluate(() => (globalThis as unknown as ShimGlobal).__tearWaitCompositorCommit?.()).catch(() => {}).finally(() => { committed = true; });
+    while (!committed && inputs === this.waitingInputs) {
+      await this.plainFrames();
+      if (!committed) await Promise.race([commit, realDelay(8)]);
+    }
+  }
+
+  /** `browser()` has no touch option, so tests send touches over CDP. */
+  private watchTouch(context: PwContext): void {
+    const newSession = context.newCDPSession.bind(context);
+    context.newCDPSession = async (target) => {
+      const session = await newSession(target);
+      const page = "mainFrame" in target ? target : target.page();
+      const proto = Object.getPrototypeOf(session) as { send(method: string, params?: object): Promise<never> };
+      session.send = (method: string, params?: object) => {
+        const sent = proto.send.call(session, method, params);
+        if (method !== "Input.dispatchTouchEvent") return sent;
+        const inputs = this.waitingInputs;
+        const moved = (params as { type?: string }).type === "touchMove";
+        return this.whileDisplayed(moved ? sent.then((r) => this.commitScroll(page, inputs).then(() => r)) : sent);
+      };
+      return session;
+    };
+  }
+
+  /**
+   * Chromium drops input to a new window until its first frame. A locator's click waits for frames by itself, but a key
+   * press and `page.mouse` don't, so the popup's first action, key press or mouse input waits here for one.
+   */
+  private drawBeforeInput(popup: Page): void {
+    let drawn: Promise<void> | null = null;
+    const draw = () => (drawn ??= this.popupsReady().then(async () => {
+      const cdp = this.popupCdps.get(popup);
+      if (cdp !== undefined) await this.plainFrame(cdp);
+    }));
+    void popup.addLocatorHandler(popup.locator(":root"), draw, { times: 1, noWaitAfter: true }).catch(() => {});
+    for (const [device, names] of [[popup.keyboard, ["down", "press", "type"]], [popup.mouse, ["move", "down", "click", "wheel"]]] as const) {
+      const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<void>>;
+      for (const name of names) {
+        const send = methods[name]!.bind(device);
+        methods[name] = async (...args) => {
+          await draw();
+          await send(...args);
+        };
+      }
+    }
   }
 
   async deliver(node: string, item: WireMessage | "timers", _schedule: Schedule | undefined): Promise<void> {
@@ -1317,7 +1427,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     if (beginFrameControlEnabled()) {
       this.frameTickSeq += 1;
       const ticks = this.baseFrameTicksMs + this.virtualElapsedMs + this.frameTickSeq * 0.01;
-      const res = await cdp.send("HeadlessExperimental.beginFrame", {
+      const res = await this.beginFrame(cdp, {
         frameTimeTicks: ticks,
         ...(capturePng ? { screenshot: { format: "png" } } : allowDisplayUpdates ? {} : { noDisplayUpdates: true }),
       });
@@ -1330,8 +1440,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         const handledPopups = new Set<Page>();
         for (const [p, pCdp] of this.popupCdps) {
           if (p.isClosed()) continue;
-          const ok = await pCdp
-            .send("HeadlessExperimental.beginFrame", popupOpts)
+          const ok = await this.beginFrame(pCdp, popupOpts)
             .then(() => true)
             .catch(() => false);
           if (ok) handledPopups.add(p);

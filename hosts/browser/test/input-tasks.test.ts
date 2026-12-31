@@ -1,6 +1,7 @@
 /**
  * After a real click or key press, Chromium holds most of a page's tasks until its next frame, or for 50 ms.
  * tear's clock is paused, so an act or start hook ends with a frame, and observe sees what the input queued.
+ * Some input also needs frames while the act runs: the wheel, touch, and any input to a popup.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import type { Page } from "playwright-core";
@@ -12,7 +13,7 @@ afterAll(() => closeSharedBrowser());
 const files = {
   "index.html": `<!doctype html><script>window.log = opener?.log ?? parent.log ?? [];</script>
 <a id="link" href="#/done">link</a><button id="post">post</button><button id="file">file</button><button id="peer">peer</button>
-<button id="timer">timer</button><button id="all">all</button><button id="all-file">all and file</button><button id="throw">throw</button><button id="plain">plain</button><button id="popup">popup</button>
+<button id="timer">timer</button><button id="all">all</button><button id="all-file">all and file</button><button id="throw">throw</button><button id="plain">plain</button><button id="popup">popup</button><button id="transition">transition</button><button id="wheel">wheel</button><button id="touch">touch</button>
 <script>
 addEventListener("hashchange", () => log.push("hashchange"));
 addEventListener("message", () => log.push("message"));
@@ -27,6 +28,9 @@ on("all-file", () => { all(); fetch("/file.txt").then(() => log.push("file")); }
 on("throw", () => scheduler.postTask(() => { throw new Error("page task failed"); }));
 on("plain", () => log.push("click"));
 on("popup", () => void open("/"));
+on("transition", () => document.startViewTransition(() => log.push("transition")));
+document.getElementById("wheel").addEventListener("wheel", all, { once: true });
+document.getElementById("touch").addEventListener("touchend", all);
 </script>`,
   "file.txt": "file",
 };
@@ -46,6 +50,43 @@ const openPopup = async (page: Page, features = "") => {
   await (await popup).waitForLoadState();
 };
 const popupOf = (page: Page) => page.context().pages()[1]!;
+const touch = async (page: Page, moves: number[] = [], pause = 0) => {
+  const { x, y } = (await page.locator("#touch").boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  const send = (type: "touchStart" | "touchMove" | "touchEnd", ...by: number[]) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: by.map((b) => ({ x: x + 5, y: y + 5 + b })) });
+  await send("touchStart", 0);
+  for (const by of moves) {
+    await Bun.sleep(pause);
+    await send("touchMove", by);
+  }
+  await Bun.sleep(pause);
+  await send("touchEnd");
+};
+const tall = "document.body.style.height = '5000px'";
+/** Passes every CDP message of `page` through `via` until the returned function is called. */
+const intercept = async (page: Page, via: (method: string, send: () => Promise<unknown>, params?: object) => Promise<unknown>) => {
+  const proto = Object.getPrototypeOf(await page.context().newCDPSession(page)) as Session;
+  const { send } = proto;
+  proto.send = function (method, params) { return via(method, () => send.call(this, method, params), params); };
+  return () => { proto.send = send; };
+};
+/** The log after one act that ends at once, and after one that goes on for 400 ms. */
+const fastAndSlow = async (run: (page: Page) => Promise<unknown>, before?: (page: Page) => Promise<unknown>) => {
+  const seen: string[][] = [];
+  for (const ms of [0, 400]) {
+    const h = harness(host);
+    await h.open();
+    try {
+      if (before !== undefined) ok(await h.act(before));
+      ok(await h.act(async (page: Page) => { await run(page); await Bun.sleep(ms); }));
+      seen.push(await h.observe<string[]>());
+    } finally {
+      await h.close();
+    }
+  }
+  return seen;
+};
 
 describe("tasks queued by real input run before observe", () => {
   for (const [name, run, log] of [
@@ -163,6 +204,62 @@ describe("tasks queued by real input run before observe", () => {
   }, 60_000);
 });
 
+test("the mouse wheel", async () => {
+  const wheel = async (page: Page) => { await page.evaluate(tall); await page.hover("#wheel"); await page.mouse.wheel(0, 40); };
+  expect(await fastAndSlow(wheel)).toEqual(Array(2).fill(["message", "task", "timer"]));
+}, 60_000);
+
+test("one turn of the wheel scrolls once in a fast and a slow act", async () => {
+  const scrolled: unknown[] = [];
+  for (const ms of [0, 400]) {
+    const h = harness(browser<void, null, number>({ files, observe: (page) => page.evaluate("scrollY"), act: async (page) => {
+      await page.evaluate(tall);
+      await page.mouse.wheel(0, 40);
+      await Bun.sleep(ms);
+    } }));
+    await h.open();
+    try {
+      ok(await h.act(null));
+      scrolled.push(await h.observe());
+    } finally {
+      await h.close();
+    }
+  }
+  expect(scrolled).toEqual([40, 40]);
+}, 60_000);
+
+// Without the delay below, a move usually comes before the frame that waits for it. On macOS, Chromium stops answering
+// touch moves after a pause while the clock is paused, and without one the distance varies.
+test.skipIf(process.platform === "darwin")("a touch that scrolls the page scrolls as far with and without pauses", async () => {
+  const scrolled: unknown[] = [];
+  for (const ms of [0, 400]) {
+    const h = harness(browser<void, null, number>({ files, observe: (page) => page.evaluate("scrollY"), act: async (page) => {
+      await page.evaluate(tall);
+      const restore = await intercept(page, async (method, send, params) => {
+        if ((params as { type?: string })?.type === "touchMove") await Bun.sleep(150);
+        return send();
+      });
+      await touch(page, [-20, -40, -60], ms).finally(restore);
+    } }));
+    await h.open();
+    try {
+      ok(await h.act(null));
+      scrolled.push(await h.observe());
+    } finally {
+      await h.close();
+    }
+  }
+  expect(scrolled).toEqual([45, 45]);
+}, 90_000);
+
+test("a touch", async () => {
+  expect(await fastAndSlow(touch)).toEqual(Array(2).fill(["message", "task", "timer"]));
+}, 60_000);
+
+test("a click in a popup", async () => {
+  expect(await fastAndSlow((page) => popupOf(page).click("#all"), openPopup)).toEqual(Array(2).fill(["message", "task", "timer"]));
+}, 60_000);
+
 // On macOS the popup draws by itself, so there a slow act's key press can arrive and a fast one's be lost.
 test.skipIf(process.platform === "darwin")("a key press in a popup in the act that opens it does the same in a fast and a slow act", async () => {
   const seen: string[][] = [];
@@ -180,7 +277,104 @@ test.skipIf(process.platform === "darwin")("a key press in a popup in the act th
       await h.close();
     }
   }
-  expect(seen[1]).toEqual(seen[0]!);
+  expect(seen).toEqual([["message"], ["message"]]);
+}, 60_000);
+
+test.skipIf(process.platform === "darwin")("page.keyboard in a popup in the act that opens it", async () => {
+  const run = async (page: Page) => {
+    await openPopup(page);
+    await popupOf(page).evaluate("document.getElementById('post').focus()");
+    await popupOf(page).keyboard.press("Enter");
+  };
+  expect(await fastAndSlow(run)).toEqual([["message"], ["message"]]);
+}, 60_000);
+
+test.skipIf(process.platform === "darwin")("page.mouse in a popup in the act that opens it", async () => {
+  const run = async (page: Page) => {
+    const { x, y } = (await page.locator("#post").boundingBox())!;
+    await openPopup(page);
+    await popupOf(page).mouse.click(x + 5, y + 5);
+  };
+  expect(await fastAndSlow(run)).toEqual([["message"], ["message"]]);
+}, 60_000);
+
+// Overlapping frames make Chromium's GPU process exit.
+test.skipIf(process.platform === "darwin")("a popup's first frame waits for the one being drawn", async () => {
+  const h = harness(host);
+  await h.open();
+  let restore = () => {};
+  try {
+    let drawing = 0;
+    let most = 0;
+    ok(await h.act(async (page: Page) => {
+      restore = await intercept(page, async (method, send) => {
+        if (method !== "HeadlessExperimental.beginFrame") return send();
+        most = Math.max(most, ++drawing);
+        try {
+          await Bun.sleep(50);
+          return await send();
+        } finally {
+          drawing -= 1;
+        }
+      });
+      await openPopup(page);
+      await popupOf(page).press("#post", "Enter");
+    }));
+    expect(most).toBe(1);
+  } finally {
+    restore();
+    await h.close();
+  }
+}, 60_000);
+
+describe.skipIf(process.platform === "darwin")("an act that times out while it waits for a frame leaves nothing running", () => {
+  for (const [name, run] of [
+    ["during the act", async (_page, hold) => { hold(); await Bun.sleep(300); }],
+    ["at its end", async (_page, hold) => { await Bun.sleep(300); hold(); }],
+    ["for a scroll", async (page) => {
+      await page.evaluate("addEventListener('wheel', () => void document.startViewTransition(() => new Promise(() => {})), { once: true })");
+      await page.mouse.wheel(0, 40);
+    }],
+  ] as [string, (page: Page, hold: () => void) => Promise<unknown>][]) test(name, async () => {
+    const h = harness(host);
+    await h.open();
+    let restore = () => {};
+    try {
+      let held = false;
+      let frames = 0;
+      const r = await h.act(async (page: Page) => {
+        restore = await intercept(page, (method, send) => {
+          if (method !== "HeadlessExperimental.beginFrame") return send();
+          frames += 1;
+          return held ? new Promise(() => {}) : send();
+        });
+        await run(page, () => { held = true; });
+      });
+      expect(r.ok ? "ok" : r.error.message).toContain("act on web didn't finish in 30000 ms");
+      held = false;
+      await Bun.sleep(100);
+      frames = 0;
+      await Bun.sleep(300);
+      expect(frames).toBe(0);
+      if (name !== "for a scroll") {
+        ok(await h.act((page: Page) => page.click("#post")));
+        expect(await h.observe<string[]>()).toEqual(["message"]);
+      }
+      await h.close();
+      await h.open();
+      ok(await h.act((page: Page) => page.click("#post")));
+      expect(await h.observe<string[]>()).toEqual(["message"]);
+    } finally {
+      restore();
+      await h.close();
+    }
+  }, 90_000);
+});
+
+// On macOS the callback comes first in both acts.
+test.skipIf(process.platform === "darwin")("a view transition's callback comes after a 0 ms timer in a fast and a slow act", async () => {
+  const run = async (page: Page) => { await page.click("#timer"); await page.evaluate("document.getElementById('transition').click()"); };
+  expect(await fastAndSlow(run)).toEqual(Array(2).fill(["timer", "transition"]));
 }, 60_000);
 
 test("a popup reported after its act failed still takes the next act's key press", async () => {
