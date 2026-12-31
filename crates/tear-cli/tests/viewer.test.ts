@@ -70,6 +70,26 @@ test("a failure card shows where the error was thrown", async () => {
   expect(card.querySelector("pre")).toBeNull();
 });
 
+for (const [name, message, stack, expected] of [
+  ["plain header", "boom", "boom\n  at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["generic Error header", "boom", "Error: boom\n  at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["typed header already shown", "TypeError: boom", "TypeError: boom\n  at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["multiline", "one\r\ntwo", "Error: one\r\ntwo\r\n  at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["header only", "boom", "Error: boom", null],
+  ["different error type", "boom", "TypeError: boom\n  at run (app/test.ts:9:3)", "TypeError: boom\nat run (app/test.ts:9:3)"],
+  ["different error text", "boom", "Error: other\n  at run (app/test.ts:9:3)", "Error: other\nat run (app/test.ts:9:3)"],
+  ["different type already shown", "TypeError: boom", "Error: boom\n  at run (app/test.ts:9:3)", "Error: boom\nat run (app/test.ts:9:3)"],
+  ["matching frame is not a header", "at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)", "at run (app/test.ts:9:3)"],
+  ["distinct cause remains", "boom", "Error: boom\nCaused by: other\n  at run (app/test.ts:9:3)", "Caused by: other\nat run (app/test.ts:9:3)"],
+] as const) {
+  test("failure card stack: " + name, async () => {
+    const doc = await player({ status: "fail", steps: [], failure: { kind: { kind: "error", message, stack } } });
+    const card = doc.querySelector(".fail-card")!;
+    expect(card.querySelector("p")!.textContent).toBe(message);
+    expect(card.querySelector("pre")?.textContent ?? null).toBe(expected);
+  });
+}
+
 for (const [manifest, step] of [
   [{ hosts: ["app"], steps: [{ index: 0, timers: { worker: 2 } }] }, "0"],
   [{ steps: [], boot: { timers: { worker: 2 } } }, "-1"],

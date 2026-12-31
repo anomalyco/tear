@@ -1074,7 +1074,18 @@ function failureView(f, m) {
     if (expected !== undefined && k.observed !== undefined) rows.push(["expected", JSON.stringify(expected)], ["observed", JSON.stringify(k.observed)]);
   }
   if (m && m.verdict === "pass" && m.status === "fail") lines.push("The recorded trial passed; the run failed as a batch.");
-  const stack = typeof k.stack === "string" ? k.stack.split("\n").map((l) => l.trim()).filter(Boolean).join("\n") : "";
+  const stackLines = typeof k.stack === "string" ? k.stack.split(/[\r\n]/).map((l) => l.trim()).filter(Boolean) : [];
+  const messageLines = typeof k.message === "string" ? k.message.split(/[\r\n]/).map((l) => l.trim()).filter(Boolean) : [];
+  let repeated = 0;
+  for (const messageLine of messageLines) {
+    const header = stackLines[repeated];
+    if (!header || header.startsWith("at ")) break;
+    // The generic Error: prefix adds no information when the same message is already shown.
+    // Other error types and frames are meaningful, even when they end in the same text.
+    if (header !== messageLine && (repeated !== 0 || header !== "Error: " + messageLine)) break;
+    repeated++;
+  }
+  const stack = stackLines.slice(repeated).join("\n");
   return { title, lines, stack, rows };
 }
 
