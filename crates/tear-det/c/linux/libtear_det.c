@@ -159,7 +159,12 @@ static pid_t g_my_vpid = 4242;
 static pid_t g_my_vppid = 4241;
 static uid_t g_real_uid = 0;
 static gid_t g_real_gid = 0;
-static __thread bool tls_is_main = false;
+// The pthread_mutex_lock hook reads these. Any other TLS model can call malloc on a thread's first
+// read, which would recurse without end in an allocator that locks a mutex. It's also slower.
+#define TEAR_HOT_TLS __attribute__((tls_model("initial-exec")))
+static __thread bool tls_is_main TEAR_HOT_TLS = false;
+static __thread const pthread_mutex_t *tls_last_mutex TEAR_HOT_TLS = NULL;
+static __thread uint32_t tls_last_mutex_rt_reads TEAR_HOT_TLS = 0;
 static __thread uint8_t tls_in_sync_wait = 0;
 static __thread uint8_t tls_is_runtime_daemon = 0;
 static __thread uint8_t tls_daemon_clock_reads = 0;
@@ -172,7 +177,12 @@ static __thread pid_t tls_pending_fork_vpid = 0;
 static volatile uint32_t g_main_child_rng_seq = 0;
 static volatile uint32_t g_bg_rng_tid_seq = 0;
 static uintptr_t g_ldso_lo = 0, g_ldso_hi = 0;
-#define CNT_MAIN_RT_CLK() do { if (tls_is_main && !tls_in_sync_wait) __atomic_add_fetch(&g_shm->cnt_main_realtime_clock, 1, __ATOMIC_RELAXED); } while (0)
+#define CNT_MAIN_RT_CLK() do { \
+    if (tls_is_main && !tls_in_sync_wait) { \
+        __atomic_add_fetch(&g_shm->cnt_main_realtime_clock, 1, __ATOMIC_RELAXED); \
+        tls_last_mutex_rt_reads++; \
+    } \
+} while (0)
 #define CNT_MAIN_RND()    do { if (tls_is_main) __atomic_add_fetch(&g_shm->cnt_main_rand, 1, __ATOMIC_RELAXED); } while (0)
 static inline bool is_passthrough(void) {
     return __atomic_load_n(&g_shm->mode, __ATOMIC_RELAXED) == TEAR_MODE_PASSTHROUGH;
@@ -5392,9 +5402,93 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
     return rc;
 }
 
+// WTF::ParkingLot, which every contended JavaScriptCore lock waits in, locks a mutex, reads
+// CLOCK_REALTIME to check its timeout, then waits on a condition with that mutex (#587). Such a
+// read isn't the app's, so the wait takes it back. The hooks below note the last mutex the main
+// thread asked for and forget the reads made before it. Waiting needs the mutex locked, so at a
+// wait on that same mutex, the reads left were made while holding it, unless it was locked again
+// through a call these hooks don't see. Another mutex locked in between leaves the read counted.
+// Native code that reads the clock for itself while holding a mutex it then waits on looks the
+// same, so that read is missed.
+static inline void note_main_lock(const pthread_mutex_t *mutex) {
+    if (__builtin_expect(tls_is_main, 0)) {
+        tls_last_mutex = mutex;
+        tls_last_mutex_rt_reads = 0;
+    }
+}
+
+static void take_back_wait_clock_reads(const pthread_mutex_t *mutex) {
+    if (!tls_is_main || tls_last_mutex != mutex || tls_last_mutex_rt_reads == 0) return;
+    uint64_t reads = tls_last_mutex_rt_reads;
+    tls_last_mutex_rt_reads = 0;
+    // A trial reset can zero the counter in between: never take it below zero.
+    uint64_t prev = __atomic_load_n(&g_shm->cnt_main_realtime_clock, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&g_shm->cnt_main_realtime_clock, &prev, prev > reads ? prev - reads : 0,
+                                        true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+static int (*real_pml)(pthread_mutex_t *);
+static int (*real_pmtl)(pthread_mutex_t *);
+static int (*real_pmtdl)(pthread_mutex_t *, const struct timespec *);
+static int (*real_pmcl)(pthread_mutex_t *, clockid_t, const struct timespec *);
+static int (*real_pcw)(pthread_cond_t *, pthread_mutex_t *);
+static int (*real_pctw)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+
+// x86_64 glibc has two pthread_cond_* ABIs, and dlsym(RTLD_NEXT) returned the old one (2.2.5)
+// before glibc 2.36, which can't share a condition with the signal calls the app is linked to.
+static void *real_cond_sym(const char *name) {
+#if defined(__x86_64__)
+    void *sym = dlvsym(RTLD_NEXT, name, "GLIBC_2.3.2");
+    if (sym) return sym;
+#endif
+    return dlsym(RTLD_NEXT, name);
+}
+
+// The constructor calls this: dlsym takes the loader's lock, so a first lookup on a thread that a
+// dlopen is waiting for would deadlock. The hooks call it only if they run before the constructor.
+static void resolve_lock_calls(void) {
+    real_pmtl = (int (*)(pthread_mutex_t *))dlsym(RTLD_NEXT, "pthread_mutex_trylock");
+    real_pmtdl = (int (*)(pthread_mutex_t *, const struct timespec *))dlsym(RTLD_NEXT, "pthread_mutex_timedlock");
+    real_pmcl = (int (*)(pthread_mutex_t *, clockid_t, const struct timespec *))dlsym(RTLD_NEXT, "pthread_mutex_clocklock");
+    real_pcw = (int (*)(pthread_cond_t *, pthread_mutex_t *))real_cond_sym("pthread_cond_wait");
+    real_pctw = (int (*)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *))real_cond_sym("pthread_cond_timedwait");
+    real_pml = (int (*)(pthread_mutex_t *))dlsym(RTLD_NEXT, "pthread_mutex_lock");
+}
+
+int pthread_mutex_lock(pthread_mutex_t *mutex) {
+    if (__builtin_expect(!real_pml, 0)) resolve_lock_calls();
+    note_main_lock(mutex);
+    return real_pml(mutex);
+}
+
+int pthread_mutex_trylock(pthread_mutex_t *mutex) {
+    if (__builtin_expect(!real_pmtl, 0)) resolve_lock_calls();
+    note_main_lock(mutex);
+    return real_pmtl(mutex);
+}
+
+int pthread_mutex_timedlock(pthread_mutex_t *mutex, const struct timespec *abstime) {
+    if (!real_pmtdl) resolve_lock_calls();
+    note_main_lock(mutex);
+    return real_pmtdl(mutex, abstime);
+}
+
+int pthread_mutex_clocklock(pthread_mutex_t *mutex, clockid_t clk, const struct timespec *abstime) {
+    if (!real_pmcl) resolve_lock_calls();
+    if (!real_pmcl) return ENOSYS; // glibc before 2.30
+    note_main_lock(mutex);
+    return real_pmcl(mutex, clk, abstime);
+}
+
+int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
+    if (!real_pcw) resolve_lock_calls();
+    take_back_wait_clock_reads(mutex);
+    return real_pcw(cond, mutex);
+}
+
 int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *abstime) {
-    static int (*real_pctw)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
-    if (!real_pctw) real_pctw = (int (*)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *))dlsym(RTLD_NEXT, "pthread_cond_timedwait");
+    if (!real_pctw) resolve_lock_calls();
+    take_back_wait_clock_reads(mutex);
     tls_in_sync_wait++;
     int rc = real_pctw(cond, mutex, abstime);
     tls_in_sync_wait--;
@@ -6994,6 +7088,7 @@ static void tear_det_init(void) {
     g_real_uid = (uid_t)tear_raw_syscall6(SYS_getuid, 0, 0, 0, 0, 0, 0);
     g_real_gid = (gid_t)tear_raw_syscall6(SYS_getgid, 0, 0, 0, 0, 0, 0);
     tls_is_main = true;
+    resolve_lock_calls();
     setup_trampoline_page();
 
     Dl_info dli;
