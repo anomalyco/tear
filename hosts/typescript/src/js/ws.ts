@@ -229,6 +229,7 @@ const dataViewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, "buff
 const dataViewByteOffset = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset")!.get!;
 const dataViewByteLength = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength")!.get!;
 const arrayBufferResizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable")?.get;
+const arrayBufferDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached")?.get;
 
 /** Reads a view's backing buffer without touching byteOffset/byteLength (which throw on out-of-bounds views). */
 function viewBuffer(view: ArrayBufferView): ArrayBufferLike {
@@ -270,6 +271,12 @@ function refuseShared(data: unknown, call: string): void {
     const message = `Argument 1 ('data') to WebSocket.${call} must be an instance of ArrayBuffer${view ? "View" : ""}`;
     throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
   }
+}
+
+/** `data`, or no bytes if its buffer is detached: Bun sends an empty frame, where Node throws. */
+function emptyIfDetached(data: unknown): unknown {
+  const backing = ArrayBuffer.isView(data) ? viewBuffer(data) : data;
+  return types.isArrayBuffer(backing) && arrayBufferDetached?.call(backing) ? new Uint8Array(0) : data;
 }
 
 /** `body`, unless it's more than Bun lets a ping or pong carry. */
@@ -948,7 +955,7 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
 
   override send(data: Frame): void {
     refuseShared(data, "send");
-    super.send(data);
+    super.send(emptyIfDetached(data) as Frame);
   }
 
   ping(data?: unknown): void {
@@ -966,7 +973,7 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
   /** Bun converts the data before it looks at the socket's state, and checks its size after that. */
   #sendControl(name: "ping" | "pong", data: unknown): void {
     refuseShared(data, name);
-    const payload = bunData(data, name) ?? undefined;
+    const payload = bunData(emptyIfDetached(data), name) ?? undefined;
     const body = controlBody(payload === undefined || isBufferSource(payload) ? payload : domString(payload));
     if (!canSend(this)) return;
     bunControl(body);
@@ -1069,7 +1076,7 @@ export class TearServerWebSocket<Data = unknown> {
 
   private sendData(call: string, data: Frame): number {
     if (this.readyState !== OPEN) return 0;
-    const body = frameBody(bunData(data, call));
+    const body = frameBody(bunData(emptyIfDetached(data), call));
     this[OUTGOING].frame("ws-message", () => body);
     return Math.max(1, frameSize(body));
   }
@@ -1079,7 +1086,7 @@ export class TearServerWebSocket<Data = unknown> {
   }
 
   sendBinary(data: ArrayBufferLike | ArrayBufferView | Blob, _compress?: boolean): number {
-    return this.sendData("sendBinary", ArrayBuffer.isView(data) || data instanceof Blob ? data : new Uint8Array(data));
+    return this.sendData("sendBinary", isBufferSource(data) || data instanceof Blob ? data : new Uint8Array(data));
   }
 
   close(code?: number, reason?: string): void {
@@ -1167,7 +1174,7 @@ export class TearServerWebSocket<Data = unknown> {
     if (data !== undefined && data !== null && typeof data !== "string" && !(data instanceof Blob) && !isBufferSource(data)) {
       throw new Error(`${name} expects a string, Blob, or BufferSource`);
     }
-    const body = bunControl(controlBody(bunData(data, name)));
+    const body = bunControl(controlBody(bunData(emptyIfDetached(data), name)));
     this[OUTGOING].frame(`ws-${name}`, () => body);
     return body === undefined ? 0 : frameSize(body);
   }
