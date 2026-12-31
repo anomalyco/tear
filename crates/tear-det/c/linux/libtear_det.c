@@ -29,6 +29,7 @@
 #include <sys/utsname.h>
 #include <sys/sysinfo.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/sysmacros.h>
@@ -189,6 +190,30 @@ static inline uint64_t pack_pid_map_entry(uint32_t real_pid, uint32_t virt_pid) 
     u.e.real_pid = real_pid;
     u.e.virt_pid = virt_pid;
     return u.u64;
+}
+// The shared pid_map has TEAR_SHM_PID_MAP_LEN (32) slots: one holds the root
+// mapping, leaving room for at most 31 live mapped children. A reserved slot
+// sets the high bit of real_pid until the spawn commits its real child pid.
+// The low 31 bits name the real pid of the process that reserved the slot, so
+// a reservation orphaned by a killed spawner can be reclaimed safely once that
+// owner is gone. Kernel pids stay below 2^31. Reserving a slot before
+// fork/clone/posix_spawn lets a full table fail the spawn explicitly with
+// EAGAIN instead of creating a child that cannot be mapped, so every returned
+// vpid resolves. Past 31 live mapped children, fork, _Fork, the fork-like
+// seccomp clone trap, posix_spawn and posix_spawnp return EAGAIN before
+// creating a child and consume no vpid; untrapped exec paths fail closed with
+// EAGAIN. Dead entries and orphaned reservations are reclaimed lazily for
+// later spawns. Every loop over pid_map skips the marker and treats a
+// reservation as neither empty nor a resolvable mapping.
+#define TEAR_PID_MAP_RESERVED_BIT 0x80000000u
+static inline bool pid_map_entry_reserved(uint32_t real_pid) {
+    return (real_pid & TEAR_PID_MAP_RESERVED_BIT) != 0;
+}
+static inline uint32_t pid_map_reservation_owner(uint32_t real_pid) {
+    return real_pid & ~TEAR_PID_MAP_RESERVED_BIT;
+}
+static inline uint32_t pid_map_reservation_word(pid_t owner_pid) {
+    return TEAR_PID_MAP_RESERVED_BIT | ((uint32_t)owner_pid & ~TEAR_PID_MAP_RESERVED_BIT);
 }
 static volatile int g_futex_filter_installed = 0;
 
@@ -1818,7 +1843,7 @@ static long handle_getdents64(int fd, void *dirp, size_t count) {
                 u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
                 uint32_t vp = u.e.virt_pid;
                 uint32_t rp = u.e.real_pid;
-                if (vp == 0 || rp == 0) continue;
+                if (vp == 0 || rp == 0 || pid_map_entry_reserved(rp)) continue;
                 if (tear_raw_syscall6(SYS_kill, (pid_t)rp, 0, 0, 0, 0, 0) == -ESRCH) continue;
                 bool dup = false;
                 for (size_t k = 0; k < nvp; k++) { if (vpids[k] == vp) { dup = true; break; } }
@@ -3368,29 +3393,506 @@ static inline pid_t alloc_next_vpid(void) {
     return (pid_t)(vp ? vp : 4243);
 }
 
+// Process-local history carries delayed SIGCHLD mappings beyond the 128
+// entries in the shared page ring, which remains for cross-process clears.
+// The local ring is 65536 entries and resets lazily when trial_gen changes.
+// Each slot carries the shared sequence number assigned when recorded so
+// local and shared entries can be compared newest-first.
+#define TEAR_LOCAL_PID_HISTORY_LEN 65536
+typedef struct {
+    volatile uint32_t ver;
+    uint64_t packed;
+    uint64_t seq;
+} tear_local_hist_slot_t;
+static tear_local_hist_slot_t g_local_pid_history[TEAR_LOCAL_PID_HISTORY_LEN];
+static volatile uint64_t g_local_pid_history_idx = 0;
+static volatile uint32_t g_local_pid_history_gen = 0;
+
+static int det_fmt_ulong_dec(unsigned long long v, char *out) {
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    } while (v != 0 && n < (int)sizeof(tmp));
+    for (int i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
+    return n;
+}
+
+// Read the Linux process state character from /proc/<pid>/stat using raw
+// syscalls so this stays usable from the SIGCHLD translation path. Returns 0
+// if the process is gone or /proc is unreadable.
+static char det_proc_state(pid_t real_pid) {
+    if (real_pid <= 0) return 0;
+    char path[40];
+    memcpy(path, "/proc/", 6);
+    int pos = 6 + det_fmt_ulong_dec((unsigned long long)real_pid, path + 6);
+    memcpy(path + pos, "/stat", 5);
+    pos += 5;
+    path[pos] = '\0';
+    long fd = tear_raw_syscall6(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) return 0;
+    char buf[256];
+    long n = tear_raw_syscall6(SYS_read, fd, (long)buf, (long)(sizeof(buf) - 1), 0, 0, 0);
+    tear_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    long last = -1;
+    for (long i = 0; i < n; i++) {
+        if (buf[i] == ')') last = i;
+    }
+    if (last < 0 || last + 2 >= n || buf[last + 1] != ' ') return 0;
+    return buf[last + 2];
+}
+
+static bool det_proc_gone_or_zombie(pid_t real_pid) {
+    if (real_pid <= 0) return true;
+    if (tear_raw_syscall6(SYS_kill, real_pid, 0, 0, 0, 0, 0) == -ESRCH) return true;
+    char st = det_proc_state(real_pid);
+    return st == 'Z' || st == 'X' || st == 'x';
+}
+
+static bool det_proc_running_non_zombie(pid_t real_pid) {
+    if (real_pid <= 0) return false;
+    if (tear_raw_syscall6(SYS_kill, real_pid, 0, 0, 0, 0, 0) == -ESRCH) return false;
+    char st = det_proc_state(real_pid);
+    return st != 0 && st != 'Z' && st != 'X' && st != 'x';
+}
+
+static void local_pid_history_sync_gen(void) {
+    if (!g_shm) return;
+    uint32_t gen = __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE);
+    if (gen == __atomic_load_n(&g_local_pid_history_gen, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&g_local_pid_history_idx, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_local_pid_history_gen, gen, __ATOMIC_RELEASE);
+}
+
+static void pid_history_record(pid_t real_pid, pid_t virt_pid) {
+    if (!g_shm || real_pid <= 0 || virt_pid <= 0) return;
+    uint64_t packed = pack_pid_map_entry((uint32_t)real_pid, (uint32_t)virt_pid);
+    // Publish the slot before advancing the index. Readers load the index
+    // first and never scan a slot whose publication has not completed. The
+    // CAS retry is lock-free and reentrant, so a signal handler recording
+    // history during another record cannot deadlock or publish stale data.
+    uint32_t shared_seq = 0;
+    for (;;) {
+        shared_seq = __atomic_load_n(&g_shm->pid_history_idx, __ATOMIC_ACQUIRE);
+        uint32_t slot = shared_seq % TEAR_SHM_PID_HISTORY_LEN;
+        __atomic_store_n((uint64_t *)&g_shm->pid_history[slot], packed, __ATOMIC_RELEASE);
+        if (__atomic_compare_exchange_n(&g_shm->pid_history_idx, &shared_seq, shared_seq + 1,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+    local_pid_history_sync_gen();
+    uint64_t lidx = __atomic_fetch_add(&g_local_pid_history_idx, 1, __ATOMIC_SEQ_CST);
+    tear_local_hist_slot_t *ls =
+        &g_local_pid_history[lidx & (TEAR_LOCAL_PID_HISTORY_LEN - 1u)];
+    uint32_t ver = __atomic_load_n(&ls->ver, __ATOMIC_RELAXED);
+    __atomic_store_n(&ls->ver, ver + 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ls->packed, packed, __ATOMIC_RELAXED);
+    __atomic_store_n(&ls->seq, (uint64_t)shared_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&ls->ver, ver + 2, __ATOMIC_SEQ_CST);
+}
+
+static pid_t lookup_pid_history(pid_t real_pid) {
+    if (real_pid <= 0) return 0;
+    uint64_t best_seq = 0;
+    pid_t best_virt = 0;
+    if (g_shm &&
+        __atomic_load_n(&g_shm->trial_gen, __ATOMIC_ACQUIRE) ==
+            __atomic_load_n(&g_local_pid_history_gen, __ATOMIC_ACQUIRE)) {
+        uint64_t idx = __atomic_load_n(&g_local_pid_history_idx, __ATOMIC_ACQUIRE);
+        uint64_t limit = idx < TEAR_LOCAL_PID_HISTORY_LEN ? idx : TEAR_LOCAL_PID_HISTORY_LEN;
+        for (uint64_t n = 1; n <= limit; n++) {
+            uint64_t slot = (idx - n) & (TEAR_LOCAL_PID_HISTORY_LEN - 1u);
+            tear_local_hist_slot_t *ls = &g_local_pid_history[slot];
+            uint32_t v1 = __atomic_load_n(&ls->ver, __ATOMIC_ACQUIRE);
+            if (v1 & 1u) continue;
+            uint64_t packed = __atomic_load_n(&ls->packed, __ATOMIC_RELAXED);
+            uint64_t seq = __atomic_load_n(&ls->seq, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint32_t v2 = __atomic_load_n(&ls->ver, __ATOMIC_ACQUIRE);
+            if (v1 != v2 || (v2 & 1u)) continue;
+            tear_pid_map_u64_t u;
+            u.u64 = packed;
+            if (u.e.real_pid != 0 && !pid_map_entry_reserved(u.e.real_pid) &&
+                u.e.virt_pid != 0 && (pid_t)u.e.real_pid == real_pid &&
+                (best_virt == 0 || seq > best_seq)) {
+                best_seq = seq;
+                best_virt = (pid_t)u.e.virt_pid;
+            }
+        }
+    }
+    if (!g_shm) return best_virt;
+    uint32_t cur = __atomic_load_n(&g_shm->pid_history_idx, __ATOMIC_ACQUIRE);
+    uint32_t limit = cur < TEAR_SHM_PID_HISTORY_LEN ? cur : TEAR_SHM_PID_HISTORY_LEN;
+    for (uint32_t n = 1; n <= limit; n++) {
+        uint32_t slot = (cur - n) % TEAR_SHM_PID_HISTORY_LEN;
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_history[slot], __ATOMIC_ACQUIRE);
+        if (u.e.real_pid != 0 && !pid_map_entry_reserved(u.e.real_pid) &&
+            u.e.virt_pid != 0 && (pid_t)u.e.real_pid == real_pid) {
+            uint64_t shared_seq = (uint64_t)cur - n;
+            if (best_virt == 0 || shared_seq >= best_seq) {
+                best_seq = shared_seq;
+                best_virt = (pid_t)u.e.virt_pid;
+            }
+            break;
+        }
+    }
+    return best_virt;
+}
+
+static bool group_map_live(pid_t real_pgid) {
+    if (real_pgid <= 0) return false;
+    return tear_raw_syscall6(SYS_kill, -(long)real_pgid, 0, 0, 0, 0, 0) != -ESRCH;
+}
+
+static pid_t group_map_find_virt(pid_t real_pgid) {
+    if (!g_shm || real_pgid <= 0) return 0;
+    for (int i = 0; i < TEAR_SHM_GROUP_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->group_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.real_pid == 0 || pid_map_entry_reserved(u.e.real_pid) ||
+            u.e.virt_pid == 0 || (pid_t)u.e.real_pid != real_pgid) {
+            continue;
+        }
+        if (!group_map_live(real_pgid)) {
+            uint64_t expected = u.u64;
+            (void)__atomic_compare_exchange_n((uint64_t *)&g_shm->group_map[i], &expected, 0,
+                                              false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            continue;
+        }
+        return (pid_t)u.e.virt_pid;
+    }
+    return 0;
+}
+
+static pid_t group_map_find_real(pid_t virt_pgid) {
+    if (!g_shm || virt_pgid <= 0) return 0;
+    for (int i = 0; i < TEAR_SHM_GROUP_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->group_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.real_pid == 0 || pid_map_entry_reserved(u.e.real_pid) ||
+            u.e.virt_pid == 0 || (pid_t)u.e.virt_pid != virt_pgid) {
+            continue;
+        }
+        if (!group_map_live((pid_t)u.e.real_pid)) {
+            uint64_t expected = u.u64;
+            (void)__atomic_compare_exchange_n((uint64_t *)&g_shm->group_map[i], &expected, 0,
+                                              false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            continue;
+        }
+        return (pid_t)u.e.real_pid;
+    }
+    return 0;
+}
+
+static void group_map_register(pid_t real_pgid, pid_t virt_pgid) {
+    if (!g_shm || real_pgid <= 0 || virt_pgid <= 0) return;
+    uint64_t desired = pack_pid_map_entry((uint32_t)real_pgid, (uint32_t)virt_pgid);
+    for (int i = 0; i < TEAR_SHM_GROUP_MAP_LEN; i++) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            tear_pid_map_u64_t cur;
+            cur.u64 = __atomic_load_n((uint64_t *)&g_shm->group_map[i], __ATOMIC_ACQUIRE);
+            if (cur.u64 == desired) return;
+            if (cur.e.real_pid == 0 || pid_map_entry_reserved(cur.e.real_pid) ||
+                (pid_t)cur.e.real_pid != real_pgid) {
+                break;
+            }
+            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->group_map[i], &cur.u64, desired,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                return;
+            }
+        }
+    }
+    for (int i = 0; i < TEAR_SHM_GROUP_MAP_LEN; i++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->group_map[i], __ATOMIC_ACQUIRE);
+        if (cur.u64 == 0 &&
+            __atomic_compare_exchange_n((uint64_t *)&g_shm->group_map[i], &cur.u64, desired,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+    for (int i = 0; i < TEAR_SHM_GROUP_MAP_LEN; i++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->group_map[i], __ATOMIC_ACQUIRE);
+        if (cur.u64 == 0 || pid_map_entry_reserved(cur.e.real_pid) || cur.e.virt_pid == 0) continue;
+        if (!group_map_live((pid_t)cur.e.real_pid) &&
+            __atomic_compare_exchange_n((uint64_t *)&g_shm->group_map[i], &cur.u64, desired,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static bool session_map_member_live(pid_t real_sid) {
+    if (!g_shm || real_sid <= 0) return false;
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.real_pid == 0 || pid_map_entry_reserved(u.e.real_pid) ||
+            u.e.virt_pid == 0 || u.e.real_pid > 0x7fffffffu) {
+            continue;
+        }
+        long raw = tear_raw_syscall6(SYS_getsid, (long)u.e.real_pid, 0, 0, 0, 0, 0);
+        if (raw == (long)real_sid) return true;
+    }
+    return false;
+}
+
+static pid_t session_map_find_virt(pid_t real_sid) {
+    if (!g_shm || real_sid <= 0) return 0;
+    for (int i = 0; i < TEAR_SHM_SESSION_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->session_map[i], __ATOMIC_ACQUIRE);
+        if (u.e.real_pid == 0 || pid_map_entry_reserved(u.e.real_pid) ||
+            u.e.virt_pid == 0 || (pid_t)u.e.real_pid != real_sid) {
+            continue;
+        }
+        if (!session_map_member_live(real_sid)) {
+            uint64_t expected = u.u64;
+            (void)__atomic_compare_exchange_n((uint64_t *)&g_shm->session_map[i], &expected, 0,
+                                              false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            continue;
+        }
+        return (pid_t)u.e.virt_pid;
+    }
+    return 0;
+}
+
+static void session_map_register(pid_t real_sid, pid_t virt_sid) {
+    if (!g_shm || real_sid <= 0 || virt_sid <= 0) return;
+    uint64_t desired = pack_pid_map_entry((uint32_t)real_sid, (uint32_t)virt_sid);
+    for (int i = 0; i < TEAR_SHM_SESSION_MAP_LEN; i++) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            tear_pid_map_u64_t cur;
+            cur.u64 = __atomic_load_n((uint64_t *)&g_shm->session_map[i], __ATOMIC_ACQUIRE);
+            if (cur.u64 == desired) return;
+            if (cur.e.real_pid == 0 || pid_map_entry_reserved(cur.e.real_pid) ||
+                (pid_t)cur.e.real_pid != real_sid) {
+                break;
+            }
+            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->session_map[i], &cur.u64, desired,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                return;
+            }
+        }
+    }
+    for (int i = 0; i < TEAR_SHM_SESSION_MAP_LEN; i++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->session_map[i], __ATOMIC_ACQUIRE);
+        if (cur.u64 == 0 &&
+            __atomic_compare_exchange_n((uint64_t *)&g_shm->session_map[i], &cur.u64, desired,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+    for (int i = 0; i < TEAR_SHM_SESSION_MAP_LEN; i++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->session_map[i], __ATOMIC_ACQUIRE);
+        if (cur.u64 == 0 || pid_map_entry_reserved(cur.e.real_pid) || cur.e.virt_pid == 0) continue;
+        if (!session_map_member_live((pid_t)cur.e.real_pid) &&
+            __atomic_compare_exchange_n((uint64_t *)&g_shm->session_map[i], &cur.u64, desired,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static void rollback_vpid_alloc(pid_t vpid) {
+    if (!g_shm || vpid <= 0) return;
+    uint64_t expected = (uint64_t)vpid + 1;
+    uint64_t desired = (uint64_t)vpid;
+    (void)__atomic_compare_exchange_n(&g_shm->vpid_alloc, &expected, desired,
+                                      false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+}
+
+static void clear_root_claim(pid_t real_pid) {
+    if (!g_shm || real_pid <= 0) return;
+    uint64_t expected = (uint64_t)real_pid;
+    (void)__atomic_compare_exchange_n(&g_shm->root_real_pid, &expected, 0,
+                                      false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+}
+
+static bool det_real_pid_exists(pid_t real_pid);
+
 static pid_t lookup_pid_map(pid_t real_pid) {
     if (!g_shm || real_pid <= 0) return 0;
     for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
         tear_pid_map_u64_t u;
         u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-        if (u.e.real_pid == (uint32_t)real_pid && u.e.virt_pid != 0) {
+        if (u.e.real_pid == (uint32_t)real_pid && u.e.virt_pid != 0 &&
+            !pid_map_entry_reserved(u.e.real_pid)) {
             return (pid_t)u.e.virt_pid;
         }
     }
     return 0;
 }
 
-static void register_pid_map(pid_t real_pid, pid_t virt_pid) {
-    if (!g_shm || real_pid <= 0 || virt_pid <= 0) return;
-    uint64_t desired = pack_pid_map_entry((uint32_t)real_pid, (uint32_t)virt_pid);
-    // Pass 1: update existing slot for real_pid if present
+static int pid_map_find_reservation(pid_t virt_pid) {
+    if (!g_shm || virt_pid <= 0) return -1;
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t u;
+        u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (pid_map_entry_reserved(u.e.real_pid) && u.e.virt_pid == (uint32_t)virt_pid) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Reserve one pid_map slot before a child is created. Returns the slot index
+// or -1 when every slot holds a live mapping or an uncommitted reservation.
+// Empty slots are claimed first, then entries whose real process is gone
+// (matching register_pid_map's slot reuse pass).
+static pid_t pid_map_current_real_pid(void) {
+    pid_t owner = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    return owner > 0 ? owner : 1;
+}
+
+static int pid_map_reserve_slot(void) {
+    if (!g_shm) return -1;
+    pid_t owner = pid_map_current_real_pid();
+    uint64_t reserved = pack_pid_map_entry(pid_map_reservation_word(owner), 0);
     for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
         tear_pid_map_u64_t cur;
         cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-        if (cur.e.real_pid == (uint32_t)real_pid) {
-            if (cur.u64 == desired) return;
-            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                return;
+        if (cur.u64 != 0) continue;
+        if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, reserved,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return i;
+        }
+    }
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (cur.e.real_pid == 0 || pid_map_entry_reserved(cur.e.real_pid) ||
+            cur.e.virt_pid == 0 || cur.e.real_pid > 0x7fffffffu) {
+            continue;
+        }
+        uint32_t old_real = cur.e.real_pid;
+        uint32_t old_virt = cur.e.virt_pid;
+        if (tear_raw_syscall6(SYS_kill, (pid_t)cur.e.real_pid, 0, 0, 0, 0, 0) == -ESRCH &&
+            __atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, reserved,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            pid_history_record((pid_t)old_real, (pid_t)old_virt);
+            return i;
+        }
+    }
+    // Reclaim a reservation whose owning process died before binding or
+    // committing it. The owner is encoded in the same atomic word, so this
+    // cannot race a live reservation's publication.
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (!pid_map_entry_reserved(cur.e.real_pid)) continue;
+        uint32_t owner_pid = pid_map_reservation_owner(cur.e.real_pid);
+        if (owner_pid == 0 || owner_pid > 0x7fffffffu) continue;
+        if (det_proc_gone_or_zombie((pid_t)owner_pid) &&
+            __atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, reserved,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool pid_map_bind_reserved_slot(int slot, pid_t virt_pid) {
+    if (!g_shm || slot < 0 || slot >= TEAR_SHM_PID_MAP_LEN || virt_pid <= 0) return false;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[slot], __ATOMIC_ACQUIRE);
+        if (!pid_map_entry_reserved(cur.e.real_pid)) return false;
+        if (cur.e.virt_pid == (uint32_t)virt_pid) return true;
+        if (cur.e.virt_pid != 0) return false;
+        uint32_t real_word = cur.e.real_pid;
+        uint64_t desired = pack_pid_map_entry(real_word, (uint32_t)virt_pid);
+        if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[slot], &cur.u64, desired,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pid_map_commit_slot(int slot, pid_t real_pid, pid_t virt_pid) {
+    if (!g_shm || slot < 0 || slot >= TEAR_SHM_PID_MAP_LEN || real_pid <= 0 || virt_pid <= 0) {
+        return false;
+    }
+    uint64_t desired = pack_pid_map_entry((uint32_t)real_pid, (uint32_t)virt_pid);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[slot], __ATOMIC_ACQUIRE);
+        if (cur.u64 == desired) return true;
+        if (!pid_map_entry_reserved(cur.e.real_pid)) return false;
+        if (cur.e.virt_pid != 0 && cur.e.virt_pid != (uint32_t)virt_pid) return false;
+        if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[slot], &cur.u64, desired,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Release only the exact reservation owned by owner_pid for virt_pid (0
+// while unbound). A stale slot index cannot clear a newer reservation that
+// another process reclaimed and published there.
+static void pid_map_release_slot(int slot, pid_t owner_pid, pid_t virt_pid) {
+    if (!g_shm || slot < 0 || slot >= TEAR_SHM_PID_MAP_LEN) return;
+    if (owner_pid <= 0) owner_pid = pid_map_current_real_pid();
+    uint64_t expected = pack_pid_map_entry(pid_map_reservation_word(owner_pid),
+                                           virt_pid > 0 ? (uint32_t)virt_pid : 0);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[slot], __ATOMIC_ACQUIRE);
+        if (cur.u64 != expected) return;
+        uint64_t zero = 0;
+        if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[slot], &cur.u64, zero,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static bool register_pid_map(pid_t real_pid, pid_t virt_pid) {
+    if (!g_shm || real_pid <= 0 || virt_pid <= 0) return false;
+    uint64_t desired = pack_pid_map_entry((uint32_t)real_pid, (uint32_t)virt_pid);
+    // Pass 0: commit a reservation bound to this virtual pid (parent and
+    // child may both reach this after fork/exec; commit is idempotent).
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            tear_pid_map_u64_t cur;
+            cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+            if (cur.u64 == desired) return true;
+            if (!pid_map_entry_reserved(cur.e.real_pid) ||
+                cur.e.virt_pid != (uint32_t)virt_pid) {
+                break;
+            }
+            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                return true;
+            }
+        }
+    }
+    // Pass 1: update existing slot for real_pid if present
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            tear_pid_map_u64_t cur;
+            cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+            if (cur.u64 == desired) return true;
+            if (cur.e.real_pid != (uint32_t)real_pid || pid_map_entry_reserved(cur.e.real_pid)) {
+                break;
+            }
+            uint32_t old_virt = cur.e.virt_pid;
+            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                if (old_virt != 0 && old_virt != (uint32_t)virt_pid) {
+                    pid_history_record(real_pid, (pid_t)old_virt);
+                }
+                return true;
             }
         }
     }
@@ -3398,13 +3900,10 @@ static void register_pid_map(pid_t real_pid, pid_t virt_pid) {
     for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
         tear_pid_map_u64_t cur;
         cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-        if (cur.e.real_pid == (uint32_t)real_pid) {
-            __atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
-            return;
-        }
-        if (cur.e.real_pid == 0) {
-            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                return;
+        if (cur.u64 == 0) {
+            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                return true;
             }
         }
     }
@@ -3412,13 +3911,85 @@ static void register_pid_map(pid_t real_pid, pid_t virt_pid) {
     for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
         tear_pid_map_u64_t cur;
         cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-        if (cur.e.real_pid != 0 && cur.e.real_pid != (uint32_t)real_pid &&
+        if (cur.e.real_pid != 0 && !pid_map_entry_reserved(cur.e.real_pid) &&
+            cur.e.virt_pid != 0 && cur.e.real_pid <= 0x7fffffffu &&
+            cur.e.real_pid != (uint32_t)real_pid &&
             tear_raw_syscall6(SYS_kill, (pid_t)cur.e.real_pid, 0, 0, 0, 0, 0) == -ESRCH) {
-            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                return;
+            uint32_t old_real = cur.e.real_pid;
+            uint32_t old_virt = cur.e.virt_pid;
+            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                pid_history_record((pid_t)old_real, (pid_t)old_virt);
+                return true;
             }
         }
     }
+    // Pass 4: reclaim a reservation whose owning process died before commit.
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        tear_pid_map_u64_t cur;
+        cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+        if (!pid_map_entry_reserved(cur.e.real_pid)) continue;
+        uint32_t owner_pid = pid_map_reservation_owner(cur.e.real_pid);
+        if (owner_pid == 0 || owner_pid > 0x7fffffffu) continue;
+        if (det_proc_gone_or_zombie((pid_t)owner_pid) &&
+            __atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, desired,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Commit the reservation bound to virt_pid when present (racing parent and
+// child may both commit it), otherwise fall back to an empty or reclaimed
+// slot. Returns false only when every slot is live or reserved.
+static bool pid_map_commit_or_register(pid_t real_pid, pid_t virt_pid) {
+    int slot = pid_map_find_reservation(virt_pid);
+    if (slot >= 0 && pid_map_commit_slot(slot, real_pid, virt_pid)) return true;
+    return register_pid_map(real_pid, virt_pid);
+}
+
+// Undo a committed mapping for a failed execve and return the slot to its
+// parent-owned reservation so a retrying exec path (execvp / posix_spawnp)
+// or the parent error path can reuse or release it.
+static bool pid_map_restore_reservation(pid_t real_pid, pid_t virt_pid, pid_t owner_pid) {
+    if (!g_shm || real_pid <= 0 || virt_pid <= 0) return false;
+    uint64_t expected = pack_pid_map_entry((uint32_t)real_pid, (uint32_t)virt_pid);
+    if (owner_pid <= 0) owner_pid = pid_map_current_real_pid();
+    uint64_t reserved = pack_pid_map_entry(pid_map_reservation_word(owner_pid), (uint32_t)virt_pid);
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            tear_pid_map_u64_t cur;
+            cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+            if (cur.u64 == reserved) return true;
+            if (cur.u64 != expected) break;
+            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, reserved,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Remove a mapping created for an exec attempt that failed before any
+// process identity was established. The failed attempt's vpid is rolled
+// back separately; this does not record history.
+static bool pid_map_remove_mapping(pid_t real_pid, pid_t virt_pid) {
+    if (!g_shm || real_pid <= 0 || virt_pid <= 0) return false;
+    uint64_t expected = pack_pid_map_entry((uint32_t)real_pid, (uint32_t)virt_pid);
+    for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            tear_pid_map_u64_t cur;
+            cur.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
+            if (cur.u64 != expected) break;
+            if (__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[i], &cur.u64, 0,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static bool parse_pid_pair(const char *s, pid_t *out_a, pid_t *out_b) {
@@ -3495,7 +4066,11 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
     bool seccomp_active = (tear_raw_syscall6(SYS_prctl, PR_GET_SECCOMP, 0, 0, 0, 0, 0) == 2);
     // Ensure LD_AUDIT, LD_PRELOAD, TEAR_SHM_PATH, TZ, LC_ALL survive (and prepend to any existing LD_PRELOAD/LD_AUDIT),
     // unless the child explicitly opts out via TEAR_NO_CHILD_PRELOAD=1 or is Chromium.
-    const char *new_env[512];
+    const char *new_env_stack[512];
+    const char **new_env = new_env_stack;
+    const char *new_env_heap = NULL;
+    size_t new_env_bytes = 0;
+    size_t new_env_cap = 512;
     // Keep these in .bss (not __thread TLS) so static TLS stays tiny (<100B) and never
     // exceeds Node's small PTHREAD_STACK_MIN signal-thread stack in pthread_create().
     static char audit_kv[PATH_MAX * 2 + 64], preload_kv[PATH_MAX * 2 + 64], shm_kv[PATH_MAX + 64];
@@ -3507,9 +4082,38 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
     const char *assigned_vpid_val = NULL;
     bool has_shm = false, has_tz = false, has_lc = false, has_tmode = false;
     bool has_strict = false, has_allow_ports = false, has_data_dir = false, has_shared_dir = false, has_ossl = false, has_bun_cgc = false;
+    bool exec_new_identity = false;
+    bool exec_pending_reservation = false;
+    bool exec_allocated_vpid = false;
+    bool exec_claimed_root = false;
+    pid_t exec_rollback_real = 0;
+    pid_t exec_rollback_vpid = 0;
+    pid_t exec_pending_owner = 0;
     int k = 0;
+    size_t envc = 0;
     if (envp) {
-        for (int i = 0; envp[i] && k < 490; i++) {
+        while (envp[envc]) envc++;
+    }
+    size_t need = envc + 32;
+    if (need < envc || need > (SIZE_MAX / sizeof(char *))) return -ENOMEM;
+    if (need > 512) {
+        size_t bytes = need * sizeof(char *);
+        long mp = tear_raw_syscall6(SYS_mmap, 0, (long)bytes, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if ((uintptr_t)mp >= (uintptr_t)-4095ULL) return -ENOMEM;
+        new_env_heap = (const char *)mp;
+        new_env = (const char **)mp;
+        new_env_bytes = bytes;
+        new_env_cap = need;
+    }
+#define EXEC_ENV_UNMAP() do { \
+    if (new_env_heap) { \
+        (void)tear_raw_syscall6(SYS_munmap, (long)new_env_heap, (long)new_env_bytes, 0, 0, 0, 0); \
+    } \
+} while (0)
+    (void)new_env_cap;
+    if (envp) {
+        for (size_t i = 0; envp[i]; i++) {
             if (strncmp(envp[i], "LD_AUDIT=", 9) == 0) { if (!no_preload) existing_audit = envp[i] + 9; continue; }
             if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) { if (!no_preload) existing_preload = envp[i] + 11; continue; }
             if (strncmp(envp[i], "TEAR_PENDING_VPID=", 18) == 0) { pending_vpid_val = envp[i] + 18; continue; }
@@ -3529,6 +4133,7 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
             else if (strncmp(envp[i], "TEAR_SHARED_DIR=", 16) == 0) has_shared_dir = true;
             else if (strncmp(envp[i], "TEAR_OSSL_MODE=", 15) == 0) has_ossl = true;
             else if (strncmp(envp[i], "BUN_JSC_useConcurrentGC=", 24) == 0) has_bun_cgc = true;
+            if ((size_t)k + 1 >= new_env_cap) { EXEC_ENV_UNMAP(); return -ENOMEM; }
             new_env[k++] = envp[i];
         }
     }
@@ -3592,8 +4197,11 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
             pid_t my_rppid = (pid_t)tear_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
             pid_t vp_for_child = 0;
             pid_t p_a = 0, p_b = 0;
+            bool pending_reservation = false;
             if (pending_vpid_val && parse_pid_pair(pending_vpid_val, &p_a, &p_b) && p_a == my_rppid) {
                 vp_for_child = p_b;
+                pending_reservation = true;
+                exec_pending_owner = p_a;
             } else if (assigned_vpid_val && parse_pid_pair(assigned_vpid_val, &p_a, &p_b) && p_a == my_rp) {
                 vp_for_child = p_b;
             } else if (__atomic_load_n(&g_cached_real_pid, __ATOMIC_ACQUIRE) == my_rp && g_my_vpid > 0) {
@@ -3605,14 +4213,49 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
                 // vfork() / clone(CLONE_VM|CLONE_VFORK) children are not trapped on clone/vfork,
                 // so assign their vpid synchronously here while the parent is still CLONE_VFORK-suspended,
                 // without touching parent globals shared under CLONE_VM (idempotent across execvp retries).
-                if (try_claim_root_slot(my_rp)) {
+                bool claimed_root = try_claim_root_slot(my_rp);
+                if (claimed_root) {
                     vp_for_child = (pid_t)__atomic_load_n(&g_shm->vpid, __ATOMIC_RELAXED);
-                } else {
-                    vp_for_child = alloc_next_vpid();
                 }
+                int slot = pid_map_reserve_slot();
+                if (slot < 0) {
+                    if (claimed_root) clear_root_claim(my_rp);
+                    EXEC_ENV_UNMAP();
+                    return -EAGAIN;
+                }
+                pid_t owner = pid_map_current_real_pid();
+                bool allocated = false;
+                if (!claimed_root) {
+                    vp_for_child = alloc_next_vpid();
+                    allocated = true;
+                }
+                bool bound = pid_map_bind_reserved_slot(slot, vp_for_child);
+                bool committed = bound && pid_map_commit_slot(slot, my_rp, vp_for_child);
+                if (!bound || !committed) {
+                    pid_map_release_slot(slot, owner, bound ? vp_for_child : 0);
+                    if (allocated) rollback_vpid_alloc(vp_for_child);
+                    if (claimed_root) clear_root_claim(my_rp);
+                    EXEC_ENV_UNMAP();
+                    return -EAGAIN;
+                }
+                exec_new_identity = true;
+                exec_allocated_vpid = allocated;
+                exec_claimed_root = claimed_root;
+                exec_rollback_real = my_rp;
+                exec_rollback_vpid = vp_for_child;
             }
             if (vp_for_child > 0) {
-                register_pid_map(my_rp, vp_for_child);
+                if (!exec_new_identity) {
+                    if (!register_pid_map(my_rp, vp_for_child)) {
+                        EXEC_ENV_UNMAP();
+                        return -EAGAIN;
+                    }
+                    if (pending_reservation) {
+                        exec_pending_reservation = true;
+                        exec_rollback_real = my_rp;
+                        exec_rollback_vpid = vp_for_child;
+                    }
+                }
                 snprintf(vpid_kv, sizeof(vpid_kv), "TEAR_ASSIGNED_VPID=%d:%d", (int)my_rp, (int)vp_for_child);
                 new_env[k++] = vpid_kv;
             }
@@ -3657,6 +4300,18 @@ static long handle_execve_common(bool is_at, int dirfd, const char *filename, ch
 #if defined(__x86_64__)
     if (g_tsc_trap) tear_raw_syscall6(SYS_prctl, PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0, 0);
 #endif
+    if (rc < 0) {
+        if (exec_new_identity) {
+            (void)pid_map_remove_mapping(exec_rollback_real, exec_rollback_vpid);
+            if (exec_allocated_vpid) rollback_vpid_alloc(exec_rollback_vpid);
+            if (exec_claimed_root) clear_root_claim(exec_rollback_real);
+        } else if (exec_pending_reservation) {
+            (void)pid_map_restore_reservation(exec_rollback_real, exec_rollback_vpid,
+                                              exec_pending_owner);
+        }
+    }
+    EXEC_ENV_UNMAP();
+#undef EXEC_ENV_UNMAP
     return rc;
 }
 
@@ -3939,8 +4594,14 @@ static pid_t current_vppid(void) {
     return g_my_vppid;
 }
 
+static bool det_resolve_group_real(pid_t group, pid_t *real_group_out);
+
 static pid_t translate_vpid_to_real(pid_t pid) {
     if (is_passthrough()) return pid;
+    if (pid < -1) {
+        pid_t real_group = 0;
+        if (det_resolve_group_real(-pid, &real_group)) return -real_group;
+    }
     pid_t my_vp = current_vpid();
     pid_t my_rp = g_cached_real_pid > 0
         ? g_cached_real_pid
@@ -3950,7 +4611,7 @@ static pid_t translate_vpid_to_real(pid_t pid) {
     for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
         tear_pid_map_u64_t u;
         u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-        if (u.e.virt_pid != 0 && u.e.real_pid != 0) {
+        if (u.e.virt_pid != 0 && u.e.real_pid != 0 && !pid_map_entry_reserved(u.e.real_pid)) {
             pid_t vp = (pid_t)u.e.virt_pid;
             pid_t rp = (pid_t)u.e.real_pid;
             if (vp == pid) return rp;
@@ -3972,9 +4633,10 @@ static pid_t virtual_root_vpid(void) {
 
 // Lazy liveness check for pid_map entries, in the same style as the
 // register_pid_map slot reuse pass and the /proc readdir pid filter above:
-// the shim does not trap wait4 and installs no SIGCHLD handler, so there is
-// no event that clears an entry when a child dies. Instead, every query
-// that resolves a mapped pid first checks the real pid with kill(real, 0);
+// the shim installs no SIGCHLD handler and does not clear entries when wait
+// reaps a child, so there is no event that removes an entry on child exit.
+// Instead, every query that resolves a mapped pid first checks the real pid
+// with kill(real, 0);
 // ESRCH means the process is gone (reaped, or dead and reaped by someone
 // else), the stale entry is cleared in place, and the pid resolves as
 // unknown. This also covers a warm reset that leaves dead entries from an
@@ -3991,24 +4653,38 @@ static bool det_real_pid_exists(pid_t real_pid) {
 
 static bool det_clear_pid_map_slot(int idx, uint64_t expected) {
     uint64_t cur = expected;
-    return __atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[idx], &cur, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    if (!__atomic_compare_exchange_n((uint64_t *)&g_shm->pid_map[idx], &cur, 0, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        return false;
+    }
+    tear_pid_map_u64_t old;
+    old.u64 = expected;
+    if (old.e.real_pid != 0 && !pid_map_entry_reserved(old.e.real_pid) &&
+        old.e.virt_pid != 0) {
+        pid_history_record((pid_t)old.e.real_pid, (pid_t)old.e.virt_pid);
+    }
+    return true;
 }
 
 // Resolve a caller supplied pid handle to its virtual and real pids.
 // Two handle spellings are accepted for a mapped process: its virtual pid
-// (returned by getpid in that process) and its real pid (returned by
-// fork() and posix_spawn() in the parent, which this shim does not
-// translate). Virtual matches win when a number is both a virtual pid and
-// a different process's real pid, preserving the pre-existing meaning of
-// virtual numbers. Map entries are validated for liveness as described
-// above and cleared when stale. The root vpid and the root parent sentinel
-// (shm.vppid) keep their existing virtual-only resolution when they have
-// no live map entry, with real_out left 0 for the sentinel: callers that
-// need a real target (pidfd_open) must reject that case.
+// (returned by getpid in that process and by fork()/posix_spawn() in the
+// parent) and its real pid (still accepted for callers that hold a host pid
+// from an untrapped vfork/clone-vfork path or an older handle). Virtual
+// matches win when a number is both a virtual pid and a different process's
+// real pid, preserving the pre-existing meaning of virtual numbers. Map
+// entries are validated for liveness as described above and cleared when
+// stale. The root vpid and the root parent sentinel (shm.vppid) keep their
+// existing virtual-only resolution when they have no live map entry, with
+// real_out left 0 for the sentinel: callers that need a real target
+// (pidfd_open) must reject that case.
 // Returns true when the handle is known, with any requested outputs set.
-static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
+// virt_match_out is true when the number resolved as a virtual pid rather
+// than as a real handle.
+static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out, bool *virt_match_out) {
     if (virt_out) *virt_out = 0;
     if (real_out) *real_out = 0;
+    if (virt_match_out) *virt_match_out = false;
     if (pid <= 0 || !g_shm) return false;
     pid_t my_vp = current_vpid();
     pid_t my_rp = g_cached_real_pid > 0
@@ -4017,16 +4693,21 @@ static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
     if (pid == my_vp) {
         if (virt_out) *virt_out = pid;
         if (real_out) *real_out = my_rp;
+        if (virt_match_out) *virt_match_out = true;
         return true;
     }
     bool stale_virtual_match = false;
     for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
         tear_pid_map_u64_t u;
         u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-        if (u.e.virt_pid == 0 || u.e.real_pid == 0 || (pid_t)u.e.virt_pid != pid) continue;
+        if (u.e.virt_pid == 0 || u.e.real_pid == 0 ||
+            pid_map_entry_reserved(u.e.real_pid) || (pid_t)u.e.virt_pid != pid) {
+            continue;
+        }
         if (det_real_pid_exists((pid_t)u.e.real_pid)) {
             if (virt_out) *virt_out = pid;
             if (real_out) *real_out = (pid_t)u.e.real_pid;
+            if (virt_match_out) *virt_match_out = true;
             return true;
         }
         stale_virtual_match = true;
@@ -4041,7 +4722,10 @@ static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
     for (int i = 0; i < TEAR_SHM_PID_MAP_LEN; i++) {
         tear_pid_map_u64_t u;
         u.u64 = __atomic_load_n((uint64_t *)&g_shm->pid_map[i], __ATOMIC_ACQUIRE);
-        if (u.e.virt_pid == 0 || u.e.real_pid == 0 || (pid_t)u.e.real_pid != pid) continue;
+        if (u.e.virt_pid == 0 || u.e.real_pid == 0 ||
+            pid_map_entry_reserved(u.e.real_pid) || (pid_t)u.e.real_pid != pid) {
+            continue;
+        }
         if (det_real_pid_exists((pid_t)u.e.real_pid)) {
             if (virt_out) *virt_out = (pid_t)u.e.virt_pid;
             if (real_out) *real_out = pid;
@@ -4051,17 +4735,173 @@ static bool det_resolve_pid(pid_t pid, pid_t *virt_out, pid_t *real_out) {
     }
     if (!stale_virtual_match && pid == virtual_root_vpid()) {
         if (virt_out) *virt_out = pid;
+        if (virt_match_out) *virt_match_out = true;
         return true;
     }
     if (pid == (pid_t)__atomic_load_n(&g_shm->vppid, __ATOMIC_RELAXED)) {
         if (virt_out) *virt_out = pid;
+        if (virt_match_out) *virt_match_out = true;
         return true;
     }
     return false;
 }
 
 static bool is_known_virtual_pid(pid_t pid) {
-    return det_resolve_pid(pid, NULL, NULL);
+    return det_resolve_pid(pid, NULL, NULL, NULL);
+}
+
+static bool det_pid_leads_own_group(pid_t real_pid) {
+    if (real_pid <= 0) return false;
+    long pg = tear_raw_syscall6(SYS_getpgid, real_pid, 0, 0, 0, 0, 0);
+    return pg > 0 && pg == (long)real_pid;
+}
+
+// Virtual process-group ids name the virtual pid of a mapped process that
+// leads its own real process group (setpgid(child, child) or setpgid(0, 0)).
+// The default root group fallback stays virtual-only and is not mapped to the
+// host session/group here; such negative handles keep their prior behavior.
+static bool det_resolve_group_real(pid_t group, pid_t *real_group_out) {
+    if (!g_shm || group <= 0) return false;
+    pid_t mapped_real = group_map_find_real(group);
+    if (mapped_real > 0) {
+        if (real_group_out) *real_group_out = mapped_real;
+        return true;
+    }
+    pid_t virt = 0, real = 0;
+    bool virt_match = false;
+    if (!det_resolve_pid(group, &virt, &real, &virt_match)) return false;
+    if (real <= 0 && virt == virtual_root_vpid()) {
+        uint64_t root_rp = __atomic_load_n(&g_shm->root_real_pid, __ATOMIC_ACQUIRE);
+        if (root_rp > 0 && root_rp <= 0x7fffffffULL && det_real_pid_exists((pid_t)root_rp)) {
+            real = (pid_t)root_rp;
+        }
+    }
+    if (real <= 0 || !det_pid_leads_own_group(real)) return false;
+    // Persist the group leader mapping independently of pid_map so later
+    // members still resolve the group after this leader is reaped.
+    group_map_register(real, virt > 0 ? virt : group);
+    if (real_group_out) *real_group_out = real;
+    return true;
+}
+
+// Wait family translation. A positive wait pid may be a virtual pid or a
+// real handle of a mapped child; both resolve to the real pid passed to the
+// kernel. The result or siginfo.si_pid is mapped back to the virtual pid
+// only when the caller used a known virtual handle. A caller that passed a
+// real-only handle (for example a real pid from an untrapped clone path such
+// as glibc's internal spawn) or an unresolved positive pid gets the kernel's
+// real pid back, so waitpid(pid) == pid still holds for real handles.
+// pid 0 (same process group) and -1 (any child) keep their kernel spelling
+// and keep result translation for wait-any callers. A negative process-group
+// handle (-pgid, other than -1) whose positive virtual id names a mapped
+// process group leader translates to -real_pgid and keeps result translation;
+// other negative handles pass through unchanged as before. Returns whether
+// the wait result should be translated to virtual.
+static bool det_translate_wait_pid_arg(pid_t pid, pid_t *real_out) {
+    *real_out = pid;
+    if (is_passthrough() || !g_shm) return false;
+    if (pid == 0 || pid == -1) return true;
+    if (pid < -1) {
+        pid_t real_group = 0;
+        if (det_resolve_group_real(-pid, &real_group)) *real_out = -real_group;
+        return true;
+    }
+    pid_t virt = 0, real = 0;
+    bool virt_match = false;
+    if (det_resolve_pid(pid, &virt, &real, &virt_match) && real > 0) {
+        *real_out = real;
+        return virt_match;
+    }
+    return false;
+}
+
+static long det_translate_wait_result(long real_pid) {
+    if (is_passthrough() || !g_shm || real_pid <= 0) return real_pid;
+    pid_t virt = lookup_pid_map((pid_t)real_pid);
+    return virt > 0 ? (long)virt : real_pid;
+}
+
+static void det_translate_siginfo_pid(siginfo_t *si) {
+    if (!si || is_passthrough() || !g_shm) return;
+    pid_t real_pid = si->si_pid;
+    if (real_pid <= 0) return;
+    pid_t live_virt = lookup_pid_map(real_pid);
+    bool terminated = si->si_code == CLD_EXITED || si->si_code == CLD_KILLED ||
+                      si->si_code == CLD_DUMPED;
+    if (live_virt > 0) {
+        // A terminated-child notification whose live real pid is still a
+        // running non-zombie process belongs to an older generation of that
+        // reused host pid; the newer live child has not exited. Prefer the
+        // recent mapping so blocked signals survive host pid reuse.
+        if (terminated && det_proc_running_non_zombie(real_pid)) {
+            pid_t hist_virt = lookup_pid_history(real_pid);
+            if (hist_virt > 0) {
+                si->si_pid = hist_virt;
+                return;
+            }
+        }
+        si->si_pid = live_virt;
+        return;
+    }
+    pid_t hist_virt = lookup_pid_history(real_pid);
+    if (hist_virt > 0) si->si_pid = hist_virt;
+}
+
+static long det_wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage) {
+    pid_t real_pid = pid;
+    bool translate_pid = det_translate_wait_pid_arg(pid, &real_pid);
+    long r = tear_raw_syscall6(SYS_wait4, real_pid, (long)wstatus, options, (long)rusage, 0, 0);
+    if (r > 0 && translate_pid) r = det_translate_wait_result(r);
+    return r;
+}
+
+static long det_waitid(int which, id_t id, siginfo_t *infop, int options, struct rusage *rusage) {
+    if (is_passthrough() || !g_shm) {
+        return tear_raw_syscall6(SYS_waitid, which, (long)id, (long)infop, options, (long)rusage, 0);
+    }
+    id_t req_id = id;
+    bool translate_pid = false;
+    if (which == P_PID && id > 0) {
+        pid_t real_id = (pid_t)id;
+        translate_pid = det_translate_wait_pid_arg((pid_t)id, &real_id);
+        req_id = (id_t)real_id;
+    } else if (which == P_ALL) {
+        // waitid(P_ALL) is wait-any, like waitpid(-1): keep virtual result
+        // translation for mapped children.
+        translate_pid = true;
+    } else if (which == P_PGID) {
+        if (id == 0) {
+            // waitid(P_PGID, 0) waits in the caller's process group; it is
+            // wait-any like P_ALL, so translate the returned si_pid.
+            translate_pid = true;
+        } else if (id > 0) {
+            pid_t real_group = 0;
+            if (det_resolve_group_real((pid_t)id, &real_group)) {
+                req_id = (id_t)real_group;
+                translate_pid = true;
+            }
+        }
+    }
+    if (!infop) {
+        return tear_raw_syscall6(SYS_waitid, which, (long)req_id, 0, options, (long)rusage, 0);
+    }
+    siginfo_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    long r = tear_raw_syscall6(SYS_waitid, which, (long)req_id, (long)&tmp, options, (long)rusage, 0);
+    if (r != 0) return r;
+    if (translate_pid) det_translate_siginfo_pid(&tmp);
+    // Copyout can fault on a bad siginfo pointer, matching the host kernel
+    // EFAULT after the wait has already been consumed. Hold no lock here.
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return -EFAULT;
+    }
+    memcpy(infop, &tmp, sizeof(tmp));
+    tls_fault_guard = prev_guard;
+    return 0;
 }
 
 typedef struct {
@@ -4080,16 +4920,172 @@ _Static_assert(sizeof(tear_sched_attr_t) == 56, "tear_sched_attr_t must match st
 
 static long det_getsid(pid_t pid) {
     if (is_passthrough()) return tear_raw_syscall6(SYS_getsid, pid, 0, 0, 0, 0, 0);
-    if (pid == 0) return virtual_root_vpid();
-    if (pid < 0 || !is_known_virtual_pid(pid)) return -ESRCH;
-    return virtual_root_vpid();
+    pid_t real_pid = 0;
+    pid_t virt_pid = 0;
+    if (pid == 0) {
+        real_pid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        virt_pid = current_vpid();
+    } else {
+        if (pid < 0) return -ESRCH;
+        bool virt_match = false;
+        bool known = det_resolve_pid(pid, &virt_pid, &real_pid, &virt_match);
+        if (!known && pid == virtual_root_vpid()) known = true;
+        if (!known) return -ESRCH;
+        if (real_pid <= 0) {
+            uint64_t root_rp = __atomic_load_n(&g_shm->root_real_pid, __ATOMIC_ACQUIRE);
+            if (pid == virtual_root_vpid() && root_rp > 0 && root_rp <= 0x7fffffffULL &&
+                det_real_pid_exists((pid_t)root_rp)) {
+                real_pid = (pid_t)root_rp;
+                virt_pid = pid;
+            } else {
+                return (long)virtual_root_vpid();
+            }
+        }
+    }
+    long raw_sid = tear_raw_syscall6(SYS_getsid, real_pid, 0, 0, 0, 0, 0);
+    if (raw_sid < 0) return raw_sid;
+    pid_t sv = session_map_find_virt((pid_t)raw_sid);
+    if (sv > 0) return (long)sv;
+    if (raw_sid == (long)real_pid) {
+        if (virt_pid > 0) return (long)virt_pid;
+        pid_t vp = group_map_find_virt((pid_t)raw_sid);
+        if (vp > 0) return (long)vp;
+        vp = lookup_pid_map((pid_t)raw_sid);
+        if (vp > 0) return (long)vp;
+    } else {
+        pid_t vp = group_map_find_virt((pid_t)raw_sid);
+        if (vp > 0) return (long)vp;
+        vp = lookup_pid_map((pid_t)raw_sid);
+        if (vp > 0) return (long)vp;
+    }
+    return (long)virtual_root_vpid();
+}
+
+static long det_setsid(void) {
+    if (is_passthrough() || !g_shm) {
+        return tear_raw_syscall6(SYS_setsid, 0, 0, 0, 0, 0, 0);
+    }
+    long r = tear_raw_syscall6(SYS_setsid, 0, 0, 0, 0, 0, 0);
+    if (r < 0) return r;
+    pid_t real_pid = (pid_t)r;
+    pid_t vp = current_vpid();
+    group_map_register(real_pid, vp);
+    session_map_register(real_pid, vp);
+    return (long)vp;
 }
 
 static long det_getpgid(pid_t pid) {
     if (is_passthrough()) return tear_raw_syscall6(SYS_getpgid, pid, 0, 0, 0, 0, 0);
-    if (pid == 0) return virtual_root_vpid();
-    if (pid < 0 || !is_known_virtual_pid(pid)) return -ESRCH;
-    return virtual_root_vpid();
+    pid_t real_pid = 0;
+    pid_t virt_pid = 0;
+    if (pid == 0) {
+        real_pid = g_cached_real_pid > 0
+            ? g_cached_real_pid
+            : (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        virt_pid = current_vpid();
+    } else {
+        if (pid < 0) return -ESRCH;
+        bool virt_match = false;
+        bool known = det_resolve_pid(pid, &virt_pid, &real_pid, &virt_match);
+        if (!known && pid == virtual_root_vpid()) known = true;
+        if (!known) return -ESRCH;
+        if (real_pid <= 0) {
+            uint64_t root_rp = __atomic_load_n(&g_shm->root_real_pid, __ATOMIC_ACQUIRE);
+            if (pid == virtual_root_vpid() && root_rp > 0 && root_rp <= 0x7fffffffULL &&
+                det_real_pid_exists((pid_t)root_rp)) {
+                real_pid = (pid_t)root_rp;
+                virt_pid = pid;
+            } else {
+                return (long)virtual_root_vpid();
+            }
+        }
+    }
+    long raw_pgid = tear_raw_syscall6(SYS_getpgid, real_pid, 0, 0, 0, 0, 0);
+    if (raw_pgid < 0) return raw_pgid;
+    if (raw_pgid == (long)real_pid) {
+        // The process leads its own process group (for example after
+        // setpgid(child, child)): report its virtual pid as the group id.
+        if (virt_pid > 0) return (long)virt_pid;
+        pid_t vp = group_map_find_virt((pid_t)raw_pgid);
+        if (vp > 0) return (long)vp;
+        vp = lookup_pid_map((pid_t)raw_pgid);
+        if (vp > 0) return (long)vp;
+    } else {
+        // Joined group: map the real process-group id back to the virtual
+        // group id retained in group_map (or the live leader's mapping).
+        pid_t gv = group_map_find_virt((pid_t)raw_pgid);
+        if (gv > 0) return (long)gv;
+        pid_t vp = lookup_pid_map((pid_t)raw_pgid);
+        if (vp > 0) return (long)vp;
+    }
+    return (long)virtual_root_vpid();
+}
+
+static long det_setpgid(pid_t pid, pid_t pgid) {
+    if (is_passthrough() || !g_shm) {
+        return tear_raw_syscall6(SYS_setpgid, pid, pgid, 0, 0, 0, 0);
+    }
+    if (pgid < 0) return -EINVAL;
+    if (pid < 0) return tear_raw_syscall6(SYS_setpgid, pid, pgid, 0, 0, 0, 0);
+    pid_t real_pid = 0;
+    pid_t target_virt = 0;
+    if (pid == 0) {
+        real_pid = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        target_virt = current_vpid();
+    } else {
+        pid_t virt = 0, real = 0;
+        bool virt_match = false;
+        if (det_resolve_pid(pid, &virt, &real, &virt_match) && real > 0) {
+            real_pid = real;
+            target_virt = virt;
+        } else {
+            real_pid = pid;
+        }
+    }
+    pid_t real_pgid = 0;
+    pid_t virt_pgid = 0;
+    bool root_virtual_group = (pgid == virtual_root_vpid());
+    if (pgid > 0) {
+        if (root_virtual_group) {
+            // The default virtual root group names the root process's actual
+            // host process group, not its pid. Map to that group for the
+            // kernel call; do not register a persistent virtual group entry
+            // for the default host group, which avoids turning negative
+            // root-group signals into signals to outer host process groups.
+            uint64_t root_rp = __atomic_load_n(&g_shm->root_real_pid, __ATOMIC_ACQUIRE);
+            if (root_rp > 0 && root_rp <= 0x7fffffffULL && det_real_pid_exists((pid_t)root_rp)) {
+                long root_pg = tear_raw_syscall6(SYS_getpgid, (pid_t)root_rp, 0, 0, 0, 0, 0);
+                real_pgid = root_pg > 0 ? (pid_t)root_pg : (pid_t)root_rp;
+            } else {
+                real_pgid = pgid;
+            }
+        } else {
+            pid_t virt = 0, resolved = 0;
+            bool virt_match = false;
+            if (det_resolve_pid(pgid, &virt, &resolved, &virt_match) && resolved > 0) {
+                real_pgid = resolved;
+                virt_pgid = virt > 0 ? virt : pgid;
+            } else {
+                pid_t real_group = 0;
+                if (det_resolve_group_real(pgid, &real_group)) {
+                    real_pgid = real_group;
+                    virt_pgid = pgid;
+                } else {
+                    real_pgid = pgid;
+                }
+            }
+        }
+    } else if (pgid == 0) {
+        // pgid == 0 is preserved: the kernel uses the translated real pid.
+        real_pgid = 0;
+        virt_pgid = target_virt;
+    }
+    long r = tear_raw_syscall6(SYS_setpgid, real_pid, real_pgid, 0, 0, 0, 0);
+    if (r == 0 && virt_pgid > 0) {
+        pid_t group_real = (pgid == 0) ? real_pid : real_pgid;
+        if (group_real > 0) group_map_register(group_real, virt_pgid);
+    }
+    return r;
 }
 
 static long det_sched_getattr(pid_t pid, tear_sched_attr_t *attr, unsigned int size, unsigned int flags) {
@@ -4145,7 +5141,7 @@ static long det_pidfd_open(pid_t pid, unsigned int flags) {
     // which has no real process to open.
     pid_t virt_pid = 0;
     pid_t real_pid = 0;
-    if (!det_resolve_pid(pid, &virt_pid, &real_pid) || real_pid <= 0) return -ESRCH;
+    if (!det_resolve_pid(pid, &virt_pid, &real_pid, NULL) || real_pid <= 0) return -ESRCH;
     return tear_raw_syscall6(SYS_pidfd_open, real_pid, flags, 0, 0, 0, 0);
 }
 
@@ -5107,9 +6103,19 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
             ret = det_getsid((pid_t)a1);
             break;
 #endif
+#ifdef SYS_setsid
+        case SYS_setsid:
+            ret = det_setsid();
+            break;
+#endif
 #ifdef SYS_getpgid
         case SYS_getpgid:
             ret = det_getpgid((pid_t)a1);
+            break;
+#endif
+#ifdef SYS_setpgid
+        case SYS_setpgid:
+            ret = det_setpgid((pid_t)a1, (pid_t)a2);
             break;
 #endif
 #ifdef SYS_sched_getattr
@@ -5168,6 +6174,16 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
             break;
         }
 #endif
+#ifdef SYS_wait4
+        case SYS_wait4:
+            ret = det_wait4((pid_t)a1, (int *)a2, (int)a3, (struct rusage *)a4);
+            break;
+#endif
+#ifdef SYS_waitid
+        case SYS_waitid:
+            ret = det_waitid((int)a1, (id_t)a2, (siginfo_t *)a3, (int)a4, (struct rusage *)a5);
+            break;
+#endif
 #ifdef SYS_clone3
         case SYS_clone3:
             // Return -ENOSYS so glibc posix_spawn/pthread_create falls back to clone() without CLONE_CLEAR_SIGHAND,
@@ -5183,20 +6199,72 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
                 ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
                 break;
             }
+#ifdef SYS_clone
+            if (nr == SYS_clone && (((unsigned long)a1 & (CLONE_VM | CLONE_THREAD)) != 0 || a2 != 0)) {
+                ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+                break;
+            }
+#endif
             ensure_vpid();
             pid_t parent_vpid = current_vpid();
-            pid_t assigned_vpid = tls_pending_fork_vpid != 0 ? tls_pending_fork_vpid : alloc_next_vpid();
+            bool from_libc_fork = (tls_pending_fork_vpid != 0);
+            int reserved_slot = -1;
+            pid_t reserved_owner = 0;
+            pid_t assigned_vpid = 0;
+            if (from_libc_fork) {
+                assigned_vpid = tls_pending_fork_vpid;
+                if (pid_map_find_reservation(assigned_vpid) < 0) {
+                    ret = -EAGAIN;
+                    break;
+                }
+            } else {
+                reserved_owner = pid_map_current_real_pid();
+                reserved_slot = pid_map_reserve_slot();
+                if (reserved_slot < 0) {
+                    ret = -EAGAIN;
+                    break;
+                }
+                assigned_vpid = alloc_next_vpid();
+                if (!pid_map_bind_reserved_slot(reserved_slot, assigned_vpid)) {
+                    pid_map_release_slot(reserved_slot, reserved_owner, 0);
+                    rollback_vpid_alloc(assigned_vpid);
+                    ret = -EAGAIN;
+                    break;
+                }
+            }
             ret = tear_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
             if (ret > 0) {
-                register_pid_map((pid_t)ret, assigned_vpid);
+                if (!pid_map_commit_or_register((pid_t)ret, assigned_vpid)) {
+                    // Unreachable while the reservation exists; never hand
+                    // back an unmapped vpid after a child was created.
+                    if (reserved_slot < 0 || !pid_map_commit_slot(reserved_slot, (pid_t)ret, assigned_vpid)) {
+                        tear_raw_syscall6(SYS_kill, ret, SIGKILL, 0, 0, 0, 0);
+                        if (reserved_slot >= 0) {
+                            pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+                            rollback_vpid_alloc(assigned_vpid);
+                        }
+                        ret = -EAGAIN;
+                        break;
+                    }
+                }
+                // A direct fork-like syscall returns the virtual pid. The
+                // libc fork and _Fork wrappers set tls_pending_fork_vpid and
+                // translate the raw result themselves, so leave it raw for
+                // them to return the same virtual pid exactly once.
+                if (!from_libc_fork) ret = assigned_vpid;
             } else if (ret == 0) {
                 pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
                 g_vpid_lk = 0;
                 g_is_root_proc = false;
                 g_my_vpid = assigned_vpid;
                 g_my_vppid = parent_vpid;
-                register_pid_map(my_rp, assigned_vpid);
+                if (!pid_map_commit_or_register(my_rp, assigned_vpid) && reserved_slot >= 0) {
+                    (void)pid_map_commit_slot(reserved_slot, my_rp, assigned_vpid);
+                }
                 __atomic_store_n(&g_cached_real_pid, my_rp, __ATOMIC_RELEASE);
+            } else if (reserved_slot >= 0) {
+                pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+                rollback_vpid_alloc(assigned_vpid);
             }
             break;
         }
@@ -5259,9 +6327,605 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
 // ---------------- Signal & pthread Interceptors ----------------
 static int g_sigsys_installed = 0;
 
+// The app's SIGCHLD action is installed under a per-slot trampoline so an
+// SA_SIGINFO handler sees the virtual pid for children in pid_map rather
+// than the host pid. Each slot has its own trampoline entry point, and the
+// trampoline pointer plus the matching kernel flags and mask are installed
+// in one sigaction call, so a delivered signal cannot pair one action's
+// handler with another action's kernel flags or mask. Repeated installs of
+// the same action reuse the existing slot without rewriting it. Writers
+// serialize through an owner-aware recursive lock; readers and signal
+// handlers never block on a lock. Shared-VM children bypass this state.
+#define TEAR_SIGCHLD_SLOTS 128
+typedef struct {
+    struct sigaction act;
+    volatile uint32_t refs;
+    volatile uint32_t ver;
+} tear_sigchld_slot_t;
+
+static tear_sigchld_slot_t g_sigchld_slots[TEAR_SIGCHLD_SLOTS];
+static uint8_t g_sigchld_slot_busy[TEAR_SIGCHLD_SLOTS];
+static int g_sigchld_kernel_slot = -1;
+static volatile uint32_t g_sigchld_ticket = 0;
+static volatile pid_t g_sigchld_owner_pid = 0;
+
+static void det_sigchld_dispatch_idx(int idx, int sig, siginfo_t *info, void *uctx);
+#define TEAR_SIGCHLD_TRAMP(n) \
+    static void det_sigchld_tramp_##n(int sig, siginfo_t *info, void *uctx) { \
+        det_sigchld_dispatch_idx((n), sig, info, uctx); \
+    }
+TEAR_SIGCHLD_TRAMP(0)
+TEAR_SIGCHLD_TRAMP(1)
+TEAR_SIGCHLD_TRAMP(2)
+TEAR_SIGCHLD_TRAMP(3)
+TEAR_SIGCHLD_TRAMP(4)
+TEAR_SIGCHLD_TRAMP(5)
+TEAR_SIGCHLD_TRAMP(6)
+TEAR_SIGCHLD_TRAMP(7)
+TEAR_SIGCHLD_TRAMP(8)
+TEAR_SIGCHLD_TRAMP(9)
+TEAR_SIGCHLD_TRAMP(10)
+TEAR_SIGCHLD_TRAMP(11)
+TEAR_SIGCHLD_TRAMP(12)
+TEAR_SIGCHLD_TRAMP(13)
+TEAR_SIGCHLD_TRAMP(14)
+TEAR_SIGCHLD_TRAMP(15)
+TEAR_SIGCHLD_TRAMP(16)
+TEAR_SIGCHLD_TRAMP(17)
+TEAR_SIGCHLD_TRAMP(18)
+TEAR_SIGCHLD_TRAMP(19)
+TEAR_SIGCHLD_TRAMP(20)
+TEAR_SIGCHLD_TRAMP(21)
+TEAR_SIGCHLD_TRAMP(22)
+TEAR_SIGCHLD_TRAMP(23)
+TEAR_SIGCHLD_TRAMP(24)
+TEAR_SIGCHLD_TRAMP(25)
+TEAR_SIGCHLD_TRAMP(26)
+TEAR_SIGCHLD_TRAMP(27)
+TEAR_SIGCHLD_TRAMP(28)
+TEAR_SIGCHLD_TRAMP(29)
+TEAR_SIGCHLD_TRAMP(30)
+TEAR_SIGCHLD_TRAMP(31)
+TEAR_SIGCHLD_TRAMP(32)
+TEAR_SIGCHLD_TRAMP(33)
+TEAR_SIGCHLD_TRAMP(34)
+TEAR_SIGCHLD_TRAMP(35)
+TEAR_SIGCHLD_TRAMP(36)
+TEAR_SIGCHLD_TRAMP(37)
+TEAR_SIGCHLD_TRAMP(38)
+TEAR_SIGCHLD_TRAMP(39)
+TEAR_SIGCHLD_TRAMP(40)
+TEAR_SIGCHLD_TRAMP(41)
+TEAR_SIGCHLD_TRAMP(42)
+TEAR_SIGCHLD_TRAMP(43)
+TEAR_SIGCHLD_TRAMP(44)
+TEAR_SIGCHLD_TRAMP(45)
+TEAR_SIGCHLD_TRAMP(46)
+TEAR_SIGCHLD_TRAMP(47)
+TEAR_SIGCHLD_TRAMP(48)
+TEAR_SIGCHLD_TRAMP(49)
+TEAR_SIGCHLD_TRAMP(50)
+TEAR_SIGCHLD_TRAMP(51)
+TEAR_SIGCHLD_TRAMP(52)
+TEAR_SIGCHLD_TRAMP(53)
+TEAR_SIGCHLD_TRAMP(54)
+TEAR_SIGCHLD_TRAMP(55)
+TEAR_SIGCHLD_TRAMP(56)
+TEAR_SIGCHLD_TRAMP(57)
+TEAR_SIGCHLD_TRAMP(58)
+TEAR_SIGCHLD_TRAMP(59)
+TEAR_SIGCHLD_TRAMP(60)
+TEAR_SIGCHLD_TRAMP(61)
+TEAR_SIGCHLD_TRAMP(62)
+TEAR_SIGCHLD_TRAMP(63)
+TEAR_SIGCHLD_TRAMP(64)
+TEAR_SIGCHLD_TRAMP(65)
+TEAR_SIGCHLD_TRAMP(66)
+TEAR_SIGCHLD_TRAMP(67)
+TEAR_SIGCHLD_TRAMP(68)
+TEAR_SIGCHLD_TRAMP(69)
+TEAR_SIGCHLD_TRAMP(70)
+TEAR_SIGCHLD_TRAMP(71)
+TEAR_SIGCHLD_TRAMP(72)
+TEAR_SIGCHLD_TRAMP(73)
+TEAR_SIGCHLD_TRAMP(74)
+TEAR_SIGCHLD_TRAMP(75)
+TEAR_SIGCHLD_TRAMP(76)
+TEAR_SIGCHLD_TRAMP(77)
+TEAR_SIGCHLD_TRAMP(78)
+TEAR_SIGCHLD_TRAMP(79)
+TEAR_SIGCHLD_TRAMP(80)
+TEAR_SIGCHLD_TRAMP(81)
+TEAR_SIGCHLD_TRAMP(82)
+TEAR_SIGCHLD_TRAMP(83)
+TEAR_SIGCHLD_TRAMP(84)
+TEAR_SIGCHLD_TRAMP(85)
+TEAR_SIGCHLD_TRAMP(86)
+TEAR_SIGCHLD_TRAMP(87)
+TEAR_SIGCHLD_TRAMP(88)
+TEAR_SIGCHLD_TRAMP(89)
+TEAR_SIGCHLD_TRAMP(90)
+TEAR_SIGCHLD_TRAMP(91)
+TEAR_SIGCHLD_TRAMP(92)
+TEAR_SIGCHLD_TRAMP(93)
+TEAR_SIGCHLD_TRAMP(94)
+TEAR_SIGCHLD_TRAMP(95)
+TEAR_SIGCHLD_TRAMP(96)
+TEAR_SIGCHLD_TRAMP(97)
+TEAR_SIGCHLD_TRAMP(98)
+TEAR_SIGCHLD_TRAMP(99)
+TEAR_SIGCHLD_TRAMP(100)
+TEAR_SIGCHLD_TRAMP(101)
+TEAR_SIGCHLD_TRAMP(102)
+TEAR_SIGCHLD_TRAMP(103)
+TEAR_SIGCHLD_TRAMP(104)
+TEAR_SIGCHLD_TRAMP(105)
+TEAR_SIGCHLD_TRAMP(106)
+TEAR_SIGCHLD_TRAMP(107)
+TEAR_SIGCHLD_TRAMP(108)
+TEAR_SIGCHLD_TRAMP(109)
+TEAR_SIGCHLD_TRAMP(110)
+TEAR_SIGCHLD_TRAMP(111)
+TEAR_SIGCHLD_TRAMP(112)
+TEAR_SIGCHLD_TRAMP(113)
+TEAR_SIGCHLD_TRAMP(114)
+TEAR_SIGCHLD_TRAMP(115)
+TEAR_SIGCHLD_TRAMP(116)
+TEAR_SIGCHLD_TRAMP(117)
+TEAR_SIGCHLD_TRAMP(118)
+TEAR_SIGCHLD_TRAMP(119)
+TEAR_SIGCHLD_TRAMP(120)
+TEAR_SIGCHLD_TRAMP(121)
+TEAR_SIGCHLD_TRAMP(122)
+TEAR_SIGCHLD_TRAMP(123)
+TEAR_SIGCHLD_TRAMP(124)
+TEAR_SIGCHLD_TRAMP(125)
+TEAR_SIGCHLD_TRAMP(126)
+TEAR_SIGCHLD_TRAMP(127)
+#undef TEAR_SIGCHLD_TRAMP
+
+static void (*const g_sigchld_tramps[TEAR_SIGCHLD_SLOTS])(int, siginfo_t *, void *) = {
+    det_sigchld_tramp_0,
+    det_sigchld_tramp_1,
+    det_sigchld_tramp_2,
+    det_sigchld_tramp_3,
+    det_sigchld_tramp_4,
+    det_sigchld_tramp_5,
+    det_sigchld_tramp_6,
+    det_sigchld_tramp_7,
+    det_sigchld_tramp_8,
+    det_sigchld_tramp_9,
+    det_sigchld_tramp_10,
+    det_sigchld_tramp_11,
+    det_sigchld_tramp_12,
+    det_sigchld_tramp_13,
+    det_sigchld_tramp_14,
+    det_sigchld_tramp_15,
+    det_sigchld_tramp_16,
+    det_sigchld_tramp_17,
+    det_sigchld_tramp_18,
+    det_sigchld_tramp_19,
+    det_sigchld_tramp_20,
+    det_sigchld_tramp_21,
+    det_sigchld_tramp_22,
+    det_sigchld_tramp_23,
+    det_sigchld_tramp_24,
+    det_sigchld_tramp_25,
+    det_sigchld_tramp_26,
+    det_sigchld_tramp_27,
+    det_sigchld_tramp_28,
+    det_sigchld_tramp_29,
+    det_sigchld_tramp_30,
+    det_sigchld_tramp_31,
+    det_sigchld_tramp_32,
+    det_sigchld_tramp_33,
+    det_sigchld_tramp_34,
+    det_sigchld_tramp_35,
+    det_sigchld_tramp_36,
+    det_sigchld_tramp_37,
+    det_sigchld_tramp_38,
+    det_sigchld_tramp_39,
+    det_sigchld_tramp_40,
+    det_sigchld_tramp_41,
+    det_sigchld_tramp_42,
+    det_sigchld_tramp_43,
+    det_sigchld_tramp_44,
+    det_sigchld_tramp_45,
+    det_sigchld_tramp_46,
+    det_sigchld_tramp_47,
+    det_sigchld_tramp_48,
+    det_sigchld_tramp_49,
+    det_sigchld_tramp_50,
+    det_sigchld_tramp_51,
+    det_sigchld_tramp_52,
+    det_sigchld_tramp_53,
+    det_sigchld_tramp_54,
+    det_sigchld_tramp_55,
+    det_sigchld_tramp_56,
+    det_sigchld_tramp_57,
+    det_sigchld_tramp_58,
+    det_sigchld_tramp_59,
+    det_sigchld_tramp_60,
+    det_sigchld_tramp_61,
+    det_sigchld_tramp_62,
+    det_sigchld_tramp_63,
+    det_sigchld_tramp_64,
+    det_sigchld_tramp_65,
+    det_sigchld_tramp_66,
+    det_sigchld_tramp_67,
+    det_sigchld_tramp_68,
+    det_sigchld_tramp_69,
+    det_sigchld_tramp_70,
+    det_sigchld_tramp_71,
+    det_sigchld_tramp_72,
+    det_sigchld_tramp_73,
+    det_sigchld_tramp_74,
+    det_sigchld_tramp_75,
+    det_sigchld_tramp_76,
+    det_sigchld_tramp_77,
+    det_sigchld_tramp_78,
+    det_sigchld_tramp_79,
+    det_sigchld_tramp_80,
+    det_sigchld_tramp_81,
+    det_sigchld_tramp_82,
+    det_sigchld_tramp_83,
+    det_sigchld_tramp_84,
+    det_sigchld_tramp_85,
+    det_sigchld_tramp_86,
+    det_sigchld_tramp_87,
+    det_sigchld_tramp_88,
+    det_sigchld_tramp_89,
+    det_sigchld_tramp_90,
+    det_sigchld_tramp_91,
+    det_sigchld_tramp_92,
+    det_sigchld_tramp_93,
+    det_sigchld_tramp_94,
+    det_sigchld_tramp_95,
+    det_sigchld_tramp_96,
+    det_sigchld_tramp_97,
+    det_sigchld_tramp_98,
+    det_sigchld_tramp_99,
+    det_sigchld_tramp_100,
+    det_sigchld_tramp_101,
+    det_sigchld_tramp_102,
+    det_sigchld_tramp_103,
+    det_sigchld_tramp_104,
+    det_sigchld_tramp_105,
+    det_sigchld_tramp_106,
+    det_sigchld_tramp_107,
+    det_sigchld_tramp_108,
+    det_sigchld_tramp_109,
+    det_sigchld_tramp_110,
+    det_sigchld_tramp_111,
+    det_sigchld_tramp_112,
+    det_sigchld_tramp_113,
+    det_sigchld_tramp_114,
+    det_sigchld_tramp_115,
+    det_sigchld_tramp_116,
+    det_sigchld_tramp_117,
+    det_sigchld_tramp_118,
+    det_sigchld_tramp_119,
+    det_sigchld_tramp_120,
+    det_sigchld_tramp_121,
+    det_sigchld_tramp_122,
+    det_sigchld_tramp_123,
+    det_sigchld_tramp_124,
+    det_sigchld_tramp_125,
+    det_sigchld_tramp_126,
+    det_sigchld_tramp_127,
+};
+
+static void det_sigchld_slot_read(int idx, struct sigaction *out, bool hold_ref) {
+    tear_sigchld_slot_t *s = &g_sigchld_slots[idx];
+    if (hold_ref) __atomic_fetch_add(&s->refs, 1, __ATOMIC_ACQ_REL);
+    for (;;) {
+        uint32_t v1 = __atomic_load_n(&s->ver, __ATOMIC_ACQUIRE);
+        if (v1 & 1u) {
+#if defined(__x86_64__)
+            __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+            continue;
+        }
+        memcpy(out, &s->act, sizeof(*out));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t v2 = __atomic_load_n(&s->ver, __ATOMIC_ACQUIRE);
+        if (v1 == v2 && !(v2 & 1u)) break;
+    }
+    if (hold_ref) __atomic_fetch_sub(&s->refs, 1, __ATOMIC_ACQ_REL);
+}
+
+static void det_sigchld_dispatch_idx(int idx, int sig, siginfo_t *info, void *uctx) {
+    struct sigaction user;
+    det_sigchld_slot_read(idx, &user, true);
+    siginfo_t translated;
+    const siginfo_t *si = info;
+    if (info) {
+        translated = *info;
+        det_translate_siginfo_pid(&translated);
+        si = &translated;
+    }
+    if (user.sa_flags & SA_SIGINFO) {
+        if (user.sa_sigaction) user.sa_sigaction(sig, (siginfo_t *)si, uctx);
+    } else if (user.sa_handler && user.sa_handler != SIG_DFL && user.sa_handler != SIG_IGN) {
+        user.sa_handler(sig);
+    }
+}
+
+static bool det_sigchld_copy_from_user(void *dst, const void *src, size_t n) {
+    if (!src) return false;
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return false;
+    }
+    memcpy(dst, src, n);
+    tls_fault_guard = prev_guard;
+    return true;
+}
+
+static bool det_sigchld_copy_to_user(void *dst, const void *src, size_t n) {
+    if (!dst) return true;
+    sigjmp_buf jb;
+    sigjmp_buf *volatile prev_guard = tls_fault_guard;
+    tls_fault_guard = &jb;
+    if (_setjmp(jb) != 0) {
+        tls_fault_guard = prev_guard;
+        return false;
+    }
+    memcpy(dst, src, n);
+    tls_fault_guard = prev_guard;
+    return true;
+}
+
+static int det_sigchld_slot_from_handler(void (*handler)(int, siginfo_t *, void *)) {
+    for (int i = 0; i < TEAR_SIGCHLD_SLOTS; i++) {
+        if (g_sigchld_tramps[i] == handler) return i;
+    }
+    return -1;
+}
+
+static bool det_sigchld_app_from_kernel(const struct sigaction *kern, struct sigaction *app) {
+    if (!(kern->sa_flags & SA_SIGINFO)) return false;
+    int idx = det_sigchld_slot_from_handler(kern->sa_sigaction);
+    if (idx < 0) return false;
+    det_sigchld_slot_read(idx, app, false);
+    return true;
+}
+
+static bool det_sigchld_shared_vm_child(pid_t my_real) {
+    pid_t cached = __atomic_load_n(&g_cached_real_pid, __ATOMIC_ACQUIRE);
+    if (cached > 0) return cached != my_real;
+    pid_t owner = __atomic_load_n(&g_sigchld_owner_pid, __ATOMIC_ACQUIRE);
+    return owner > 0 && owner != my_real;
+}
+
+// Writer serialization for concurrent sigaction(SIGCHLD) calls so slot
+// selection, kernel disposition updates, and old-action returns are
+// linearizable. The owner word packs (real pid, tid): same-thread recursion
+// increments depth, another thread waits with owner-liveness recovery, and a
+// fork child resets its inherited private lock copy. Shared-VM children
+// bypass this state entirely. All signals except SIGSYS stay blocked during
+// the critical section, which touches no user memory and no cancellation
+// point, so faults and asynchronous longjmps cannot leak the lock.
+static volatile uint64_t g_sigchld_wlock = 0;
+static volatile uint32_t g_sigchld_wdepth = 0;
+
+static void det_sigchld_lock(void) {
+    uint64_t me_pid = (uint64_t)(uint32_t)pid_map_current_real_pid();
+    uint64_t me_tid = (uint64_t)(uint32_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    uint64_t me = (me_pid << 32) | (me_tid & 0xffffffffULL);
+    uint32_t spins = 0;
+    for (;;) {
+        uint64_t cur = __atomic_load_n(&g_sigchld_wlock, __ATOMIC_ACQUIRE);
+        if (cur != 0) {
+            if ((cur >> 32) != me_pid) {
+                __atomic_store_n(&g_sigchld_wdepth, 0, __ATOMIC_RELAXED);
+                uint64_t expected = cur;
+                (void)__atomic_compare_exchange_n(&g_sigchld_wlock, &expected, 0,
+                                                  false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                continue;
+            }
+            if ((cur & 0xffffffffULL) == (me_tid & 0xffffffffULL)) {
+                __atomic_fetch_add(&g_sigchld_wdepth, 1, __ATOMIC_RELAXED);
+                return;
+            }
+            if ((++spins & 0x3ffu) == 0) {
+                long alive = tear_raw_syscall6(SYS_tgkill, (long)(cur >> 32),
+                                               (long)(uint32_t)cur, 0, 0, 0, 0);
+                if (alive == -ESRCH) {
+                    uint64_t expected = cur;
+                    if (__atomic_compare_exchange_n(&g_sigchld_wlock, &expected, 0,
+                                                    false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                        __atomic_store_n(&g_sigchld_wdepth, 0, __ATOMIC_RELAXED);
+                        continue;
+                    }
+                }
+            }
+#if defined(__x86_64__)
+            __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+            continue;
+        }
+        uint64_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_sigchld_wlock, &expected, me,
+                                        false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_sigchld_wdepth, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+}
+
+static void det_sigchld_unlock(void) {
+    uint32_t depth = __atomic_sub_fetch(&g_sigchld_wdepth, 1, __ATOMIC_ACQ_REL);
+    if (depth != 0) return;
+    uint64_t cur = __atomic_load_n(&g_sigchld_wlock, __ATOMIC_RELAXED);
+    (void)__atomic_compare_exchange_n(&g_sigchld_wlock, &cur, 0,
+                                      false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+}
+
+static bool det_sigaction_same(const struct sigaction *a, const struct sigaction *b) {
+    if (a->sa_handler != b->sa_handler) return false;
+    if (a->sa_flags != b->sa_flags) return false;
+    return memcmp(&a->sa_mask, &b->sa_mask, sizeof(sigset_t)) == 0;
+}
+
+static int det_sigchld_choose_slot(const struct sigaction *act, bool *rewrite) {
+    *rewrite = false;
+    // Reuse an identical slot without rewriting it, so alternating common
+    // actions never overwrite a slot a signal handler might be reading.
+    for (int i = 0; i < TEAR_SIGCHLD_SLOTS; i++) {
+        int idx = (g_sigchld_kernel_slot >= 0)
+            ? (g_sigchld_kernel_slot + 1 + i) % TEAR_SIGCHLD_SLOTS
+            : i;
+        if (g_sigchld_slot_busy[idx]) continue;
+        if (__atomic_load_n(&g_sigchld_slots[idx].refs, __ATOMIC_ACQUIRE) != 0) continue;
+        if (det_sigaction_same(act, &g_sigchld_slots[idx].act)) {
+            g_sigchld_slot_busy[idx] = 1;
+            return idx;
+        }
+    }
+    uint32_t start = __atomic_fetch_add(&g_sigchld_ticket, 1, __ATOMIC_RELAXED);
+    for (uint32_t n = 0; n < TEAR_SIGCHLD_SLOTS; n++) {
+        int idx = (int)((start + n) & (TEAR_SIGCHLD_SLOTS - 1u));
+        if (idx == g_sigchld_kernel_slot || g_sigchld_slot_busy[idx]) continue;
+        if (__atomic_load_n(&g_sigchld_slots[idx].refs, __ATOMIC_ACQUIRE) != 0) continue;
+        g_sigchld_slot_busy[idx] = 1;
+        if (__atomic_load_n(&g_sigchld_slots[idx].refs, __ATOMIC_ACQUIRE) != 0) {
+            g_sigchld_slot_busy[idx] = 0;
+            continue;
+        }
+        *rewrite = true;
+        return idx;
+    }
+    return -1;
+}
+
+static void det_block_all_signals(sigset_t *oldmask) {
+    sigset_t full;
+    sigfillset(&full);
+    sigdelset(&full, SIGSYS);
+    (void)tear_raw_syscall6(SYS_rt_sigprocmask, SIG_BLOCK, (long)&full, (long)oldmask, 8, 0, 0);
+}
+
+static void det_restore_signals(const sigset_t *oldmask) {
+    (void)tear_raw_syscall6(SYS_rt_sigprocmask, SIG_SETMASK, (long)oldmask, 0, 8, 0, 0);
+}
+
+static int det_sigchld_shared_child_call(int (*real_sa)(int, const struct sigaction *, struct sigaction *),
+                                         int sig, const struct sigaction *act,
+                                         struct sigaction *old) {
+    struct sigaction prev;
+    memset(&prev, 0, sizeof(prev));
+    int rc = real_sa(sig, act, &prev);
+    int saved_errno = errno;
+    if (rc != 0) {
+        errno = saved_errno;
+        return rc;
+    }
+    if (old) {
+        struct sigaction old_local;
+        if (!det_sigchld_app_from_kernel(&prev, &old_local)) old_local = prev;
+        if (!det_sigchld_copy_to_user(old, &old_local, sizeof(old_local))) {
+            errno = EFAULT;
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
     static int (*real_sa)(int, const struct sigaction *, struct sigaction *);
     if (!real_sa) real_sa = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+    if (sig == SIGCHLD) {
+        struct sigaction act_local;
+        const struct sigaction *actp = NULL;
+        if (act) {
+            if (!det_sigchld_copy_from_user(&act_local, act, sizeof(act_local))) {
+                errno = EFAULT;
+                return -1;
+            }
+            actp = &act_local;
+        }
+        pid_t my_real = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        if (det_sigchld_shared_vm_child(my_real)) {
+            return det_sigchld_shared_child_call(real_sa, sig, actp, old);
+        }
+        __atomic_store_n(&g_sigchld_owner_pid, my_real, __ATOMIC_RELEASE);
+        sigset_t oldmask;
+        det_block_all_signals(&oldmask);
+        det_sigchld_lock();
+        int rc = 0;
+        int saved_errno = 0;
+        struct sigaction old_local;
+        memset(&old_local, 0, sizeof(old_local));
+        bool have_old = false;
+        if (!actp) {
+            struct sigaction cur;
+            memset(&cur, 0, sizeof(cur));
+            rc = real_sa(sig, NULL, &cur);
+            saved_errno = errno;
+            if (rc == 0) {
+                if (!det_sigchld_app_from_kernel(&cur, &old_local)) old_local = cur;
+                have_old = true;
+            }
+        } else if (actp->sa_handler == SIG_DFL || actp->sa_handler == SIG_IGN) {
+            struct sigaction prev;
+            memset(&prev, 0, sizeof(prev));
+            rc = real_sa(sig, actp, &prev);
+            saved_errno = errno;
+            if (rc == 0) {
+                if (!det_sigchld_app_from_kernel(&prev, &old_local)) old_local = prev;
+                have_old = true;
+                g_sigchld_kernel_slot = -1;
+            }
+        } else {
+            bool rewrite = false;
+            int slot = det_sigchld_choose_slot(actp, &rewrite);
+            if (slot < 0) {
+                rc = -1;
+                saved_errno = EAGAIN;
+            } else {
+                tear_sigchld_slot_t *s = &g_sigchld_slots[slot];
+                if (rewrite) {
+                    __atomic_fetch_add(&s->ver, 1, __ATOMIC_SEQ_CST);
+                    s->act = *actp;
+                    __atomic_fetch_add(&s->ver, 1, __ATOMIC_SEQ_CST);
+                }
+                struct sigaction wrapper = *actp;
+                wrapper.sa_sigaction = g_sigchld_tramps[slot];
+                wrapper.sa_flags = actp->sa_flags | SA_SIGINFO;
+                struct sigaction prev;
+                memset(&prev, 0, sizeof(prev));
+                rc = real_sa(sig, &wrapper, &prev);
+                saved_errno = errno;
+                if (rc == 0) {
+                    if (!det_sigchld_app_from_kernel(&prev, &old_local)) old_local = prev;
+                    have_old = true;
+                    g_sigchld_kernel_slot = slot;
+                }
+                g_sigchld_slot_busy[slot] = 0;
+            }
+        }
+        det_sigchld_unlock();
+        det_restore_signals(&oldmask);
+        if (rc != 0) {
+            errno = saved_errno;
+            return rc;
+        }
+        if (old && have_old) {
+            if (!det_sigchld_copy_to_user(old, &old_local, sizeof(old_local))) {
+                errno = EFAULT;
+                return -1;
+            }
+        }
+        return 0;
+    }
     if (sig == SIGSYS && act && g_sigsys_installed) {
         if (old) memset(old, 0, sizeof(*old));
         return 0;
@@ -5627,8 +7291,14 @@ static void install_seccomp_trap(void) {
 #ifdef SYS_getsid
     ADD_SC(SYS_getsid);
 #endif
+#ifdef SYS_setsid
+    ADD_SC(SYS_setsid);
+#endif
 #ifdef SYS_getpgid
     ADD_SC(SYS_getpgid);
+#endif
+#ifdef SYS_setpgid
+    ADD_SC(SYS_setpgid);
 #endif
 #ifdef SYS_sched_getattr
     ADD_SC(SYS_sched_getattr);
@@ -5647,6 +7317,12 @@ static void install_seccomp_trap(void) {
 #endif
 #ifdef SYS_fork
     ADD_SC(SYS_fork);
+#endif
+#ifdef SYS_wait4
+    ADD_SC(SYS_wait4);
+#endif
+#ifdef SYS_waitid
+    ADD_SC(SYS_waitid);
 #endif
     ADD_SC(SYS_getuid);
     ADD_SC(SYS_geteuid);
@@ -5828,10 +7504,22 @@ pid_t getsid(pid_t pid) {
     return (pid_t)r;
 }
 
+pid_t setsid(void) {
+    long r = det_setsid();
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
 pid_t getpgid(pid_t pid) {
     long r = det_getpgid(pid);
     if (r < 0) { errno = (int)(-r); return -1; }
     return (pid_t)r;
+}
+
+int setpgid(pid_t pid, pid_t pgid) {
+    long r = det_setpgid(pid, pgid);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return 0;
 }
 
 // glibc 2.44 <sched.h> declares sched_getattr with struct sched_attr *.
@@ -5874,6 +7562,32 @@ int tgkill(int tgid, int tid, int sig) {
     long r = tear_raw_syscall6(SYS_tgkill, real_tgid, real_tid, sig, 0, 0, 0);
     if (r < 0) { errno = (int)(-r); return -1; }
     return 0;
+}
+
+pid_t waitpid(pid_t pid, int *wstatus, int options) {
+    long r = det_wait4(pid, wstatus, options, NULL);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
+pid_t wait(int *wstatus) {
+    return waitpid(-1, wstatus, 0);
+}
+
+pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage) {
+    long r = det_wait4(pid, wstatus, options, rusage);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (pid_t)r;
+}
+
+pid_t wait3(int *wstatus, int options, struct rusage *rusage) {
+    return wait4(-1, wstatus, options, rusage);
+}
+
+int waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options) {
+    long r = det_waitid((int)idtype, id, infop, options, NULL);
+    if (r < 0) { errno = (int)(-r); return -1; }
+    return (int)r;
 }
 
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
@@ -5928,57 +7642,123 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
     return r;
 }
 
-pid_t fork(void) {
-    static pid_t (*real_fork)(void);
-    if (!real_fork) real_fork = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
-    if (is_passthrough() || !g_shm) return real_fork();
+// vfork shares the parent stack and memory until the child execs or exits,
+// so a C wrapper frame around the syscall could be overwritten by the child.
+// On x86_64 the libc vfork wrapper pops the caller return address into a
+// register before the syscall and pushes it back afterwards; the override
+// below uses the same pattern and translates the parent result only after
+// the child has released the shared address space. Python subprocess and
+// Bun spawn use vfork, so their Popen.pid/child.pid must see the virtual pid
+// that handle_execve assigned to the child before the parent resumes.
+#if defined(__x86_64__) && defined(SYS_vfork)
+__attribute__((used, noinline, visibility("hidden")))
+long tear_vfork_parent_result(long r) {
+    if (r < 0) {
+        errno = (int)(-r);
+        return -1;
+    }
+    if (r == 0 || is_passthrough() || !g_shm) return r;
+    pid_t real_pid = (pid_t)r;
+    // Only an exec'd vfork child (or one assigned through an env mapping)
+    // has an established identity. A vfork child that exits without exec
+    // never calls execve and never consumes a vpid: hand the parent the raw
+    // real pid on a miss and leave the pid_map and vpid allocator untouched.
+    pid_t virt_pid = lookup_pid_map(real_pid);
+    if (virt_pid > 0) return (long)virt_pid;
+    return r;
+}
+#define TEAR_VFORK_STR1(x) #x
+#define TEAR_VFORK_STR(x) TEAR_VFORK_STR1(x)
+__asm__(
+    ".text\n"
+    ".globl vfork\n"
+    ".type vfork, @function\n"
+    "vfork:\n"
+    "  endbr64\n"
+    "  pop %rdi\n"
+    "  mov $" TEAR_VFORK_STR(SYS_vfork) ", %eax\n"
+    "  syscall\n"
+    "  test %rax, %rax\n"
+    "  jz 1f\n"
+    "  push %rdi\n"
+    "  sub $8, %rsp\n"
+    "  mov %rax, %rdi\n"
+    "  call tear_vfork_parent_result\n"
+    "  add $8, %rsp\n"
+    "  ret\n"
+    "1:\n"
+    "  push %rdi\n"
+    "  xor %eax, %eax\n"
+    "  ret\n"
+    ".size vfork, .-vfork\n"
+);
+#endif
+
+static pid_t det_fork_common(pid_t (*real_fn)(void)) {
+    if (is_passthrough() || !g_shm) return real_fn();
     ensure_vpid();
+    pid_t reserved_owner = pid_map_current_real_pid();
+    int reserved_slot = pid_map_reserve_slot();
+    if (reserved_slot < 0) {
+        errno = EAGAIN;
+        return -1;
+    }
     pid_t parent_vpid = current_vpid();
     pid_t assigned_vpid = alloc_next_vpid();
+    if (!pid_map_bind_reserved_slot(reserved_slot, assigned_vpid)) {
+        pid_map_release_slot(reserved_slot, reserved_owner, 0);
+        rollback_vpid_alloc(assigned_vpid);
+        errno = EAGAIN;
+        return -1;
+    }
     tls_pending_fork_vpid = assigned_vpid;
-    pid_t r = real_fork();
+    pid_t r = real_fn();
     int saved_err = errno;
     tls_pending_fork_vpid = 0;
     if (r > 0) {
-        register_pid_map(r, assigned_vpid);
+        // The seccomp clone/fork trap registered the mapping and returned the
+        // raw real pid because tls_pending_fork_vpid was set, or real_fn took
+        // an untrapped path and returned the real pid itself. Commit the
+        // reservation (idempotent with the trap) and hand the parent the
+        // virtual pid.
+        if (!pid_map_commit_or_register(r, assigned_vpid) &&
+            !pid_map_commit_slot(reserved_slot, r, assigned_vpid)) {
+            tear_raw_syscall6(SYS_kill, r, SIGKILL, 0, 0, 0, 0);
+            pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+            rollback_vpid_alloc(assigned_vpid);
+            errno = EAGAIN;
+            return -1;
+        }
+        r = assigned_vpid;
     } else if (r == 0) {
         pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
         g_vpid_lk = 0;
         g_is_root_proc = false;
         g_my_vpid = assigned_vpid;
         g_my_vppid = parent_vpid;
-        register_pid_map(my_rp, assigned_vpid);
+        if (!pid_map_commit_or_register(my_rp, assigned_vpid)) {
+            (void)pid_map_commit_slot(reserved_slot, my_rp, assigned_vpid);
+        }
         __atomic_store_n(&g_cached_real_pid, my_rp, __ATOMIC_RELEASE);
+    } else {
+        pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+        rollback_vpid_alloc(assigned_vpid);
     }
     errno = saved_err;
     return r;
+}
+
+pid_t fork(void) {
+    static pid_t (*real_fork)(void);
+    if (!real_fork) real_fork = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
+    return det_fork_common(real_fork);
 }
 
 pid_t _Fork(void) {
     static pid_t (*real_Fork)(void);
     if (!real_Fork) real_Fork = (pid_t (*)(void))dlsym(RTLD_NEXT, "_Fork");
     if (!real_Fork) return fork();
-    if (is_passthrough() || !g_shm) return real_Fork();
-    ensure_vpid();
-    pid_t parent_vpid = current_vpid();
-    pid_t assigned_vpid = alloc_next_vpid();
-    tls_pending_fork_vpid = assigned_vpid;
-    pid_t r = real_Fork();
-    int saved_err = errno;
-    tls_pending_fork_vpid = 0;
-    if (r > 0) {
-        register_pid_map(r, assigned_vpid);
-    } else if (r == 0) {
-        pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-        g_vpid_lk = 0;
-        g_is_root_proc = false;
-        g_my_vpid = assigned_vpid;
-        g_my_vppid = parent_vpid;
-        register_pid_map(my_rp, assigned_vpid);
-        __atomic_store_n(&g_cached_real_pid, my_rp, __ATOMIC_RELEASE);
-    }
-    errno = saved_err;
-    return r;
+    return det_fork_common(real_Fork);
 }
 
 static int posix_spawn_common(
@@ -5991,6 +7771,8 @@ static int posix_spawn_common(
 ) {
     pid_t local_pid = 0;
     pid_t assigned_vpid = 0;
+    int reserved_slot = -1;
+    pid_t reserved_owner = 0;
     char pending_kv[64];
     char *stack_env[512];
     char **heap_env = NULL;
@@ -5998,7 +7780,15 @@ static int posix_spawn_common(
 
     if (!is_passthrough() && g_shm) {
         ensure_vpid();
+        reserved_owner = pid_map_current_real_pid();
+        reserved_slot = pid_map_reserve_slot();
+        if (reserved_slot < 0) return EAGAIN;
         assigned_vpid = alloc_next_vpid();
+        if (!pid_map_bind_reserved_slot(reserved_slot, assigned_vpid)) {
+            pid_map_release_slot(reserved_slot, reserved_owner, 0);
+            rollback_vpid_alloc(assigned_vpid);
+            return EAGAIN;
+        }
         pid_t my_rp = g_cached_real_pid > 0
             ? g_cached_real_pid
             : (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
@@ -6007,26 +7797,32 @@ static int posix_spawn_common(
         if (envp) {
             while (envp[n]) n++;
         }
+        if (n > (SIZE_MAX / sizeof(char *)) - 2) {
+            pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+            rollback_vpid_alloc(assigned_vpid);
+            return ENOMEM;
+        }
         char **dst = stack_env;
         if (n + 2 > 512) {
             heap_env = (char **)malloc((n + 2) * sizeof(char *));
-            if (heap_env) dst = heap_env;
-        }
-        if (dst == stack_env && n + 2 > 512) {
-            use_env = envp;
-        } else {
-            size_t k = 0;
-            for (size_t i = 0; i < n; i++) {
-                if (strncmp(envp[i], "TEAR_PENDING_VPID=", 18) == 0 ||
-                    strncmp(envp[i], "TEAR_ASSIGNED_VPID=", 19) == 0) {
-                    continue;
-                }
-                dst[k++] = envp[i];
+            if (!heap_env) {
+                pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+                rollback_vpid_alloc(assigned_vpid);
+                return ENOMEM;
             }
-            dst[k++] = pending_kv;
-            dst[k] = NULL;
-            use_env = dst;
+            dst = heap_env;
         }
+        size_t k = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (strncmp(envp[i], "TEAR_PENDING_VPID=", 18) == 0 ||
+                strncmp(envp[i], "TEAR_ASSIGNED_VPID=", 19) == 0) {
+                continue;
+            }
+            dst[k++] = envp[i];
+        }
+        dst[k++] = pending_kv;
+        dst[k] = NULL;
+        use_env = dst;
     }
 
 #if defined(__x86_64__)
@@ -6037,9 +7833,30 @@ static int posix_spawn_common(
 #if defined(__x86_64__)
     if (g_tsc_trap) tear_raw_syscall6(SYS_prctl, PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0, 0);
 #endif
-    if (assigned_vpid > 0 && r == 0) {
-        if (local_pid > 0) register_pid_map(local_pid, assigned_vpid);
-        if (pid) *pid = local_pid;
+    if (assigned_vpid > 0) {
+        if (r == 0) {
+            if (local_pid > 0) {
+                if (!pid_map_commit_or_register(local_pid, assigned_vpid) &&
+                    !pid_map_commit_slot(reserved_slot, local_pid, assigned_vpid)) {
+                    tear_raw_syscall6(SYS_kill, local_pid, SIGKILL, 0, 0, 0, 0);
+                    pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+                    rollback_vpid_alloc(assigned_vpid);
+                    if (heap_env) free(heap_env);
+                    errno = saved_err;
+                    return EAGAIN;
+                }
+            } else {
+                pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+                rollback_vpid_alloc(assigned_vpid);
+                if (heap_env) free(heap_env);
+                errno = saved_err;
+                return EAGAIN;
+            }
+            if (pid) *pid = assigned_vpid;
+        } else {
+            pid_map_release_slot(reserved_slot, reserved_owner, assigned_vpid);
+            rollback_vpid_alloc(assigned_vpid);
+        }
     }
     if (heap_env) free(heap_env);
     errno = saved_err;
@@ -6991,6 +8808,9 @@ static int tear_sql_is_main_thread(void) { return tls_is_main ? 1 : 0; }
 __attribute__((constructor(101)))
 static void tear_det_init(void) {
     g_main_tid = (pid_t)tear_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    __atomic_store_n(&g_sigchld_owner_pid,
+                     (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                     __ATOMIC_RELEASE);
     g_real_uid = (uid_t)tear_raw_syscall6(SYS_getuid, 0, 0, 0, 0, 0, 0);
     g_real_gid = (gid_t)tear_raw_syscall6(SYS_getgid, 0, 0, 0, 0, 0, 0);
     tls_is_main = true;
