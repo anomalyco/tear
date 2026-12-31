@@ -13,6 +13,7 @@ import type { Database } from "bun:sqlite";
 import { configureJournal, openDatabase } from "./sqlite.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { types } from "node:util";
 
 /** How long after a write another node may still read the previous value. */
 export const KV_STALE_MS = 60_000;
@@ -224,7 +225,7 @@ export class KvStore {
         const bytes =
           typeof value === "string"
             ? encoder.encode(value)
-            : value instanceof ArrayBuffer
+            : types.isAnyArrayBuffer(value)
               ? new Uint8Array(value.slice(0))
               : ArrayBuffer.isView(value)
                 ? new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength))

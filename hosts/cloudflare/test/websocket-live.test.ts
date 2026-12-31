@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { addressed } from "@tear/host/effect";
 import type { Schedule, ScheduleLog } from "@tear/host/system";
-import { validateCloseCode } from "../src/websocket.ts";
+import { TearWebSocket, validateCloseCode } from "../src/websocket.ts";
 import { log } from "./fixtures/log.ts";
 import { MS, Rig, T0, fixtureHost } from "./helpers.ts";
 
@@ -410,6 +410,16 @@ test("a live socket closes once with 1011 through an SDK-style close override", 
   rig.wsSend(ws, "close-1011");
   await rig.run();
   expect(rig.frames(ws)).toEqual(["ws-accept", "close:1011:internal"]);
+});
+
+test("a buffer over shared memory is sent as its bytes, as on workerd", () => {
+  const shared = new SharedArrayBuffer(2);
+  new Uint8Array(shared).set([255, 1]);
+  const sent: unknown[] = [];
+  const ws = new TearWebSocket("pair");
+  ws.bind("c", { send: (body) => sent.push(body), close: () => {} });
+  ws.send(shared as unknown as ArrayBuffer);
+  expect(sent).toEqual([{ bytes: Buffer.from([255, 1]).toString("base64") }]);
 });
 
 test("close codes match workerd's range", () => {
