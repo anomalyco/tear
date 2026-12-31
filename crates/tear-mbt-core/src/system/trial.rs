@@ -107,7 +107,7 @@ struct OpenCallState {
     method: String,
     path: String,
     headers: BTreeMap<String, HeaderValue>,
-    body: Value,
+    body: Box<RawValue>,
 }
 
 impl OpenCallState {
@@ -118,8 +118,7 @@ impl OpenCallState {
             method: self.method.clone(),
             path: self.path.clone(),
             headers: self.headers.clone(),
-            body: serde_json::value::to_raw_value(&self.body)
-                .unwrap_or_else(|_| serde_json::value::to_raw_value(&Value::Null).expect("null")),
+            body: self.body.clone(),
             started: true,
         }
     }
@@ -239,13 +238,33 @@ impl<'a> Trial<'a> {
             let n = self.next_call.entry(req.service.clone()).or_insert(0);
             *n += 1;
             let id = format!("{}#{}", req.service, *n);
+            self.events.push(Event {
+                node: req.service.clone(),
+                name: "request".to_owned(),
+                t_ns: self.fabric.now,
+                data: serde_json::value::to_raw_value(&json!({
+                    "call": id,
+                    "method": req.method,
+                    "path": req.path,
+                }))
+                .ok(),
+            });
+            // A later message in the same batch can already have reset or replaced
+            // this connection. The request keeps its id and event, but no open body.
+            if !self.fabric.service_conn_open(req.conn) {
+                continue;
+            }
             let content_type = req
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.as_str());
             let body = decode_open_call_body(content_type, &req.body);
+            // The decoder can preserve the sender's JSON spelling. Normalize through
+            // Value once per call so every world gets the same compact driver bytes.
             let body = serde_json::from_str(body.get()).unwrap_or(Value::Null);
+            let body = serde_json::value::to_raw_value(&body)
+                .unwrap_or_else(|_| RawValue::NULL.to_owned());
             let mut headers: BTreeMap<String, HeaderValue> = BTreeMap::new();
             for (name, value) in req.headers {
                 match headers.get_mut(&name) {
@@ -260,24 +279,13 @@ impl<'a> Trial<'a> {
                 }
             }
             self.calls.push(OpenCallState {
-                id: id.clone(),
-                service: req.service.clone(),
+                id,
+                service: req.service,
                 conn: req.conn,
-                method: req.method.clone(),
-                path: req.path.clone(),
+                method: req.method,
+                path: req.path,
                 headers,
                 body,
-            });
-            self.events.push(Event {
-                node: req.service.clone(),
-                name: "request".to_owned(),
-                t_ns: self.fabric.now,
-                data: serde_json::value::to_raw_value(&json!({
-                    "call": id,
-                    "method": req.method,
-                    "path": req.path,
-                }))
-                .ok(),
             });
         }
     }

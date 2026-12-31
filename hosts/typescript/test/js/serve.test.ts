@@ -31,6 +31,19 @@ function server() {
           app.handled++;
           const url = new URL(req.url);
           if (url.pathname === "/hello") return Response.json({ hello: await req.text() });
+          if (url.pathname === "/views") {
+            const start = (c: ReadableStreamDefaultController) => {
+              // Detached before it's read: Bun sends nothing for it, and goes on.
+              const detached = new ArrayBuffer(2);
+              c.enqueue(new DataView(detached));
+              c.enqueue(detached);
+              structuredClone(detached, { transfer: [detached] });
+              c.enqueue(new DataView(new TextEncoder().encode("-ab-").buffer, 1, 2));
+              c.enqueue(new Uint16Array(new Uint8Array([99, 100]).buffer));
+              c.close();
+            };
+            return new Response(new ReadableStream({ start }));
+          }
           if (url.pathname === "/later") {
             await new Promise((r) => setTimeout(r, 20));
             return new Response("done");
@@ -99,6 +112,8 @@ describe("js(): Bun.serve is captured as the node's inbound side", () => {
     expect(json(r.out)).toEqual([
       { conn: "client/0", from: "server", to: "client", kind: "response", status: 200, headers: { "content-type": "application/json;charset=utf-8" }, body: { text: '{"hello":"there"}' } },
     ]);
+    const views = ok(await h.deliver(msg.request("client/1", "client", "server", "GET", "http://server.tear.test/views")));
+    expect(json(views.out)).toMatchObject([{ kind: "response", body: { text: "abcd" } }]);
   });
 
   test("a handler waiting on a timer replies in the turn its timer fires", async () => {

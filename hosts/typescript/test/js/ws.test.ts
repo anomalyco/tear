@@ -53,6 +53,13 @@ const [foreignBuffer, foreignShared] = ["ArrayBuffer", "SharedArrayBuffer"].map(
   runInNewContext(`const buffer = new ${type}(2); new Uint8Array(buffer).set([97, 98]); buffer`),
 ) as [ArrayBuffer, SharedArrayBuffer];
 
+/** Detached buffers of this realm and another, and views on them. */
+const detached = [new ArrayBuffer(4), runInNewContext("new ArrayBuffer(4)") as ArrayBuffer].flatMap((buffer) => {
+  const all = [buffer, new Uint8Array(buffer, 1, 2), new DataView(buffer, 1, 2)];
+  structuredClone(buffer, { transfer: [buffer] });
+  return all;
+});
+
 describe("the client WebSocket", () => {
   function client() {
     const log: unknown[] = [];
@@ -1323,14 +1330,14 @@ describe("the client WebSocket", () => {
 type BunSocket = WebSocket & Record<"ping" | "pong", (...data: unknown[]) => unknown>;
 
 describe("ping() and pong() on Bun's global WebSocket", () => {
-  /** A real Bun server that logs the control frames it gets, and pings the client with each message. */
+  /** A real Bun server that logs the binary and control frames it gets, and pings the client with each text. */
   function realServer(frames: string[][]) {
     const log = (kind: string) => (_ws: unknown, data: Buffer) => void frames.push([kind, data.toString("base64")]);
     return Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
-      websocket: { message: (ws, data) => void ws.ping(data), ping: log("ws-ping"), pong: log("ws-pong") },
+      websocket: { message: (ws, data) => void (typeof data === "string" ? ws.ping(data) : log("ws-message")(ws, data)), ping: log("ws-ping"), pong: log("ws-pong") },
     });
   }
 
@@ -1372,7 +1379,7 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
           [{ toString: () => "own" }],
           [{ toString: () => { throw new RangeError("the app's own"); } }],
           [new Uint8Array([9, 1, 255, 9]).subarray(1, 3)], [new DataView(new ArrayBuffer(2))], [new Uint8Array([1, 2]).buffer], [foreignBuffer], [new Uint8Array(0)], [overridden],
-          ...refused(),
+          ...refused(), ...detached.map((data) => [data]),
           [new Blob(["a", new Uint8Array([0, 255])])], [new Blob([])], [new File(["f"], "f")],
           ["x".repeat(125)], ["x".repeat(126)], ["\u00e9".repeat(63)], [new Uint8Array(126)], [new Blob(["x".repeat(126)])],
         ];
@@ -1380,7 +1387,7 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
       /** What each call returns or throws. */
       const calls = (socket: BunSocket) =>
         (["ping", "pong", "send"] as const).flatMap((name) =>
-          (name === "send" ? refused() : payloads()).map((data) => {
+          (name === "send" ? [...refused(), ...detached.map((data) => [data])] : payloads()).map((data) => {
             try {
               return String((socket[name] as BunSocket["ping"])(...data));
             } catch (err) {
@@ -1425,9 +1432,9 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
       expect(results).toEqual(real);
       expect(closing.out.map((m) => m.kind)).toEqual(["ws-close"]);
       expect(closed.out).toEqual([]);
-      const frames = out.map((m) => [m.kind, (m as { body?: { bytes: string } }).body?.bytes ?? ""]);
+      const frames = out.map((m) => [m.kind, ((m as { body?: { bytes: string } }).body ?? { bytes: "" }).bytes]);
       expect(frames).toEqual(realFrames.filter(([, data]) => data !== Buffer.from("done").toString("base64")));
-      expect(frames).toHaveLength(2 * 24); // the other 14 of the 38 throw
+      expect(frames).toHaveLength(2 * 30 + 6); // the other 14 of the 44 pings and pongs throw, and 8 of the 14 sends
       expect(new Set(real[1])).toEqual(
         new Set([
           "undefined",
@@ -1844,7 +1851,7 @@ describe("Bun.serve's websocket handlers", () => {
   });
 
   // What Bun 1.4.4, 1.4.5 and 1.5.0 do over a real connection.
-  test("Bun.serve's sockets send the bytes of a Blob or another realm's buffer in the order of the calls, or throw, as Bun does", async () => {
+  test("Bun.serve's sockets send the bytes of a Blob, or another realm's or a detached buffer, in the order of the calls, or throw, as Bun does", async () => {
     type Send = "ping" | "pong" | "send" | "sendBinary";
     type Socket = Record<Send, (data: unknown) => number> & Record<"publish" | "publishBinary", (topic: string, data: unknown) => number> & { close(): void };
     let sock: Socket | null = null;
@@ -1908,6 +1915,12 @@ describe("Bun.serve's websocket handlers", () => {
       expect(await attempt(() => sock!.ping(data))).toEqual([2, ["a/0", "ws-ping", "ab"]]);
       expect(await attempt(() => sock!.send(data))).toEqual([2, ["a/0", "ws-message", "ab"]]);
     }
+    for (const data of detached) {
+      for (const name of ["ping", "pong"] as const) expect(await attempt(() => sock![name](data))).toEqual([0, ["a/0", `ws-${name}`, ""]]);
+      for (const name of ["send", "sendBinary"] as const) expect((await attempt(() => sock![name](data))).slice(1)).toEqual([["a/0", "ws-message", ""]]);
+      for (const name of ["publish", "publishBinary"] as const) expect((await attempt(() => sock![name]("room", data))).slice(1)).toEqual([["b/0", "ws-message", ""]]);
+      expect((await attempt(() => server!.publish("room", data))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", ""]));
+    }
     expect(await attempt(() => [sock!.ping(new Blob(["1"])), sock!.sendBinary(Buffer.from("2")), sock!.pong(new Blob(["3"]))])).toEqual([
       [1, 1, 1],
       ["a/0", "ws-ping", "1"],
@@ -1923,8 +1936,8 @@ describe("Bun.serve's websocket handlers", () => {
 
     next = () => sock!.close();
     ok(await h.act({}));
-    for (const data of [parts(), file, new Blob(["x".repeat(126)])]) {
-      for (const name of ["ping", "pong", "send"] as const) expect(await attempt(() => sock![name](data))).toEqual([0]);
+    for (const data of [parts(), file, new Blob(["x".repeat(126)]), ...detached]) {
+      for (const name of ["ping", "pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](data))).toEqual([0]);
     }
   });
 });

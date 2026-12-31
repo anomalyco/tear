@@ -31,6 +31,7 @@
 import { EventEmitter, getEventListeners } from "node:events";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
+import { types } from "node:util";
 import { SystemFailure } from "./contract.ts";
 import { libuvErrno } from "./errno.ts";
 import { nodeLoader, setDeterministicRuntimeActive, syncBuiltinESMExports } from "./runtime-state.ts";
@@ -4433,8 +4434,7 @@ function wrapSqlite(req: ReturnType<typeof createRequire>): void {
       out[0] !== undefined &&
       out[0] !== null &&
       typeof out[0] !== "string" &&
-      !(out[0] instanceof Uint8Array) &&
-      !(out[0] instanceof ArrayBuffer) &&
+      !types.isAnyArrayBuffer(out[0]) &&
       !ArrayBuffer.isView(out[0])
     ) {
       out[0] = out[0] instanceof URL ? out[0].href : String(out[0]);

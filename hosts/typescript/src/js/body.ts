@@ -18,6 +18,13 @@ export function bytesOf(body: Body): Uint8Array<ArrayBuffer> {
   return new Uint8Array(Buffer.from(body.bytes, "base64"));
 }
 
+/** The bytes of a buffer or a view on one. A detached one has none, as on Bun. */
+export function bufferBytes(data: ArrayBufferLike | ArrayBufferView): Uint8Array {
+  const view = ArrayBuffer.isView(data);
+  if ((view ? data.buffer : data).byteLength === 0) return new Uint8Array(0);
+  return view ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+}
+
 export function concat(parts: readonly Uint8Array[]): Uint8Array {
   if (parts.length === 1) return parts[0]!;
   let size = 0;

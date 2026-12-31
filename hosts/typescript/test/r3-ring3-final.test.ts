@@ -53,6 +53,7 @@ describe("Round-3 Ring-3 final fixes", () => {
   });
 
   test("2. bun:sqlite Database.open() and Database.deserialize() are wrapped", async () => {
+    const foreignBuffer = vm.runInNewContext("(size) => new ArrayBuffer(size)") as (size: number) => ArrayBuffer;
     const rt = effect();
     const clock = createVirtualClock(T0);
     rt.install(7n, clock);
@@ -64,7 +65,11 @@ describe("Round-3 Ring-3 final fixes", () => {
         const bytes = db1.serialize();
         db1.close();
 
-        const db2 = Database.deserialize(bytes);
+        // Another realm's buffer: opened as a path, it would make a file named "[object ArrayBuffer]".
+        const foreign = foreignBuffer(bytes.length);
+        new Uint8Array(foreign).set(bytes);
+        expect(() => new Database(foreign as never)).toThrow("Expected 'filename' to be a string");
+        const db2 = Database.deserialize(foreign as never);
         const row = db2.query("SELECT x FROM t").get() as { x: number };
         db2.close();
         return row.x;
